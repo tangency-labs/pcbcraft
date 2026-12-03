@@ -160,22 +160,81 @@ fn graph_components_distinguish_overlapping_floating_and_connected_groups() {
     );
 }
 
-/// A discarded positive witness list is distinguishable from an unfinished exact query.
+/// Overlapping contained rectangles cannot consume the proof budget before the whole plane,
+/// even when the stable fill order puts that plane last. These overlaps have one graph root.
 #[test]
-fn output_and_work_budget_exhaustion_are_explicit() {
+fn one_covering_plane_is_not_defeated_by_redundant_islands() {
+    let mut reference = fill(vec![zone(200, L2, GND, plane(), vec![])], &[]);
+    let control = check(&reference);
+    assert_eq!(control.state, State::Covered);
+    assert!(!control.evidence_truncated);
+    assert_eq!(control.matching.len(), 1);
+    let root = reference.island_components[0].clone();
+    for i in 0..100 {
+        let x = 4_000_000 + i as i64 * 100_000;
+        // Every rectangle is wholly inside the existing plane, so the completed graph assigns
+        // the same root. Avoid recomputing quadratic joining merely to exercise this query.
+        reference.zones.push(zone(1000 + i as u128, L2, GND, rect([x, 5_900_000, x + 200_000, 6_100_000]), vec![]));
+        reference.island_components.push(root.clone());
+    }
+    assert_eq!(check(&reference), control);
+    reference.zones.rotate_left(1);
+    reference.island_components.rotate_left(1);
+    assert_eq!(check(&reference), control);
+}
+
+/// A fragmented but proved deficit can lose optional components without losing its verdict.
+/// Real proof exhaustion still returns no interim findings or passing geometry.
+#[test]
+fn output_and_proof_budget_exhaustion_are_explicit() {
     let window = |i: usize| {
         let x = i as i64 * 100_000 + 3_000_000;
         zone(100 + i as u128, L2, GND, rect([x, 5_800_000, x + 50_000, 6_200_000]), vec![])
     };
-    let solved = check(&fill((0..MAX_COMPONENTS + 1).map(window).collect(), &[]));
+    let mut fragments = fill((0..MAX_COMPONENTS + 1).map(window).collect(), &[]);
+    let solved = check(&fragments);
     assert_eq!(solved.state, State::Uncovered);
     assert!(solved.evidence_truncated);
     assert_eq!(solved.matching.len(), MAX_COMPONENTS);
     assert_eq!(solved.findings.len(), MAX_FINDINGS);
-    let stopped = check(&fill((0..MAX_BOOLEANS / 2 + 1).map(window).collect(), &[]));
+    // Irrelevant material cannot spend either stage's expected-net budget or satisfy coverage.
+    fragments.zones.extend((0..100).map(|i| zone(1000 + i, L3, GND, plane(), vec![])));
+    assert_eq!(check(&fragments), solved);
+    let stopped = check(&fill((0..MAX_PROOF_BOOLEANS + 1).map(window).collect(), &[]));
     assert_eq!(stopped.state, State::Incomplete);
     assert!(stopped.findings.is_empty() && stopped.matching.is_empty());
     assert!(!stopped.evidence_truncated);
+}
+
+/// Missing expected material and processed wrong-net witnesses survive optional budget
+/// exhaustion; a residual containing unchecked foreign material is not reported as empty copper.
+#[test]
+fn partial_foreign_attribution_never_labels_unchecked_material_a_void() {
+    let arm = |i: usize| {
+        let x = 4_000_000 + i as i64 * 100_000;
+        zone(100 + i as u128, L2, VCC, rect([x, 5_800_000, x + 50_000, 6_200_000]), vec![])
+    };
+    let control = check(&fill(vec![arm(0)], &[]));
+    assert_eq!(control.state, State::Uncovered);
+    assert!(control.findings.iter().any(|row| row.kind == FindingKind::NoZoneFill));
+    assert!(!control.evidence_truncated);
+    let report = check(&fill((0..MAX_EVIDENCE_BOOLEANS).map(arm).collect(), &[]));
+    assert_eq!(report.state, State::Uncovered);
+    assert!(report.evidence_truncated);
+    assert_eq!(report.findings[0], control.findings[0]);
+    assert_eq!(report.findings[1], control.findings[1]);
+    assert!(report.findings[1..].iter().all(|row| matches!(row.kind, FindingKind::WrongNet { .. })));
+}
+
+/// Neither a corrupt retained island nor missing completed provenance becomes a passing verdict.
+#[test]
+fn invalid_fill_geometry_and_missing_provenance_are_errors() {
+    let mut reference = fill(vec![zone(10, L2, GND, plane(), vec![])], &[]);
+    reference.island_components.clear();
+    assert!(analyze_cancellable(&reference, &track(), L2, GND, None).unwrap_err().contains("no completed graph component"));
+    let mut reference = fill(vec![zone(10, L2, GND, plane(), vec![])], &[]);
+    reference.zones[0].islands[0].region = Regions::default();
+    assert!(analyze_cancellable(&reference, &track(), L2, GND, None).unwrap_err().contains("has no bounds"));
 }
 
 /// A pre-canceled query and a segment outside the authored track range return no coverage result.

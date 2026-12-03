@@ -515,8 +515,8 @@ fn reference_side(ui: &mut Ui, side: &str, key: &str, copper: &[(Uuid, String)],
 }
 
 impl Generation {
-    /// The selected layer and review are UI-only. Only saved defaults are offered here; choosing
-    /// one never applies, resolves or copies any unsaved setup inputs into the command.
+    /// Only saved defaults are offered; this shortcut creates zones on layers without authored
+    /// zones and can confirm an exact match without editing. It does not consume setup drafts.
     fn show(
         &mut self,
         ui: &mut Ui,
@@ -527,7 +527,8 @@ impl Generation {
         available: bool,
     ) -> Option<Action> {
         let saved = &choices.saved_defaults;
-        ui.label("Use a saved plane default to review a whole-board zone. Unapplied changes in Board setup are not used.");
+        ui.label("Use a saved plane default to preview a whole-board zone. This shortcut only creates a zone on a layer without existing zones.");
+        ui.label("Unapplied changes in Board setup are not used.");
         form::card(ui, |ui| {
             if saved.is_empty() {
                 ui.label("No saved plane defaults. Set a default net, Apply board setup, and reopen this page.");
@@ -562,8 +563,9 @@ impl Generation {
             }
             if let Some(review) = &self.review {
                 show_review(ui, review, unit);
+                let label = if review.plan.existing_zone.is_some() { "Confirm existing zone" } else { "Create plane zone" };
                 ui.horizontal_wrapped(|ui| {
-                    if controls::named_button(ui, available, "Create plane zone", format!("{HANDLE}:generate:create")).clicked() {
+                    if controls::named_button(ui, available, label, format!("{HANDLE}:generate:create")).clicked() {
                         action = Some(Action::Create);
                     }
                     if controls::named_button(ui, true, "Discard zone preview", format!("{HANDLE}:generate:discard")).clicked() {
@@ -603,21 +605,11 @@ fn show_review(ui: &mut Ui, review: &PlaneZoneReview, unit: units::Unit) {
     if settings.min_island_area_nm2 > 0 {
         ui.label(format!("Minimum island area: {} nm²", settings.min_island_area_nm2));
     }
-    if !plan.preserved_foreign_zones.is_empty() {
-        ui.label(format!("{} existing different-net zones keep priority over this background zone.", plan.preserved_foreign_zones.len()))
-            .on_hover_text(
-                plan.preserved_foreign_zones
-                    .iter()
-                    .map(|zone| format!("Zone {} · Net {} · Priority {}", zone.zone, zone.net, zone.priority))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            );
-    }
-    ui.label(if plan.existing_zone.is_some() {
-        "This zone already exists; accepting will not add another."
+    if let Some(zone) = plan.existing_zone {
+        ui.label(format!("Zone {zone} already matches this preview. Confirming it will not edit the board."));
     } else {
-        "Creates one ordinary editable zone. Its fixed outline will not follow future board-outline changes. Normal pouring clips copper to the board and cutouts."
-    });
+        ui.label("Creates one ordinary editable zone. Its fixed outline will not follow future board-outline changes. Normal pouring clips copper to the board and cutouts.");
+    }
 }
 
 impl PcbApp {

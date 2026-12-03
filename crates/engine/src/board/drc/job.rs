@@ -48,10 +48,14 @@ impl Session {
         let (view, effective) = self.design_check_inputs(params)?;
         let target = view.target;
         let zone_worker = if view.zones().is_empty() || !view.zone_fill_enabled() { None } else { Some(self.prepare_zone_fill(target, false)?) };
+        // An empty board needs no pour; keep any already available connectivity just as
+        // the synchronous checker does, without letting the worker revisit the live cache.
+        let zone_fill = if view.zones().is_empty() { view.filled_zones().and_then(Result::ok) } else { None };
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
         Ok(CheckJob {
             source: CheckSource {
-                fill_authority: snapshot.fill_authority(),
+                fill_authority: zone_worker.as_ref().map_or_else(|| snapshot.fill_authority(), |job| job.source().fill_authority.clone()),
+                fill_slot_stamp: zone_worker.as_ref().and_then(|job| job.source().fill_slot_stamp.clone()),
                 snapshot,
                 session: self.clearance_identity.clone(),
                 opening: self.history_root_revision(),
@@ -79,7 +83,7 @@ impl Session {
             report: None,
             zone_worker,
             zone_problems: None,
-            zone_fill: None,
+            zone_fill,
         })
     }
 }
@@ -144,7 +148,8 @@ impl CheckJob {
     /// Advance at most `budget` pair/outline units, yielding at every stage boundary.
     /// Footprint projection uses ranges of at most 32 placements; remaining preparation/
     /// finalization stages yield at phase boundaries and retain supported model/report bounds.
-    /// A zero budget does no work. Completion returns no partial findings; take the report once.
+    /// Zone diagnostics consume material from this check's captured slot, or the isolated
+    /// worker on web. A zero budget does no work; take only a complete report, once.
     pub fn step(&mut self, budget: usize) -> bool {
         if self.phase == 11 {
             return true;
@@ -234,13 +239,27 @@ impl CheckJob {
                 view.check_dimensions(rules, self.class_rules.as_ref(), &mut self.found);
                 if let Some(g) = &self.geometry {
                     view.check_plated_rings(&g.lands, rules, self.class_rules.as_ref(), &mut self.found);
-                    if let Some(problems) = self.zone_problems.take() {
-                        BoardView::add_zone_problems(problems, &mut self.found);
+                    let problems = if let Some(problems) = self.zone_problems.take() {
+                        // An isolated browser worker has supplied both diagnostics and material.
+                        problems
+                    } else if let Some(mut job) = self.zone_worker.take() {
+                        // Native work can compute into its captured slot, never reclaim the live
+                        // slot from a newer snapshot. Diagnostics share that exact material.
+                        job.step(budget);
+                        match job.take_result() {
+                            Ok(Some(fill)) => {
+                                let problems = super::super::fill::diagnostics_for_fill(view, g, rules, &fill);
+                                self.zone_fill = Some(fill);
+                                problems
+                            }
+                            Ok(None) => super::super::fill::unavailable(view, "Copper fill changed during design check.".into()),
+                            Err(message) => super::super::fill::unavailable(view, message),
+                        }
                     } else {
-                        let (fill, problems) = super::super::fill::diagnostics_with_fill(view, g, rules);
-                        self.zone_fill = fill;
-                        BoardView::add_zone_problems(problems, &mut self.found);
-                    }
+                        // No job was captured for empty or explicitly unfilled boards.
+                        super::super::fill::unavailable(view, "Copper pours are removed. Use Pour copper to fill zones.".into())
+                    };
+                    BoardView::add_zone_problems(problems, &mut self.found);
                     let members = self.zone_fill.as_ref().map_or(&g.members, |fill| &fill.members);
                     view.check_shorts(&g.lands, members, &g.items, &mut self.found);
                 }

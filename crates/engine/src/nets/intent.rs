@@ -207,7 +207,7 @@ impl<'de, T: Deserialize<'de>> Visitor<'de> for NamedFields<T> {
 /// Decode a record from an object only. A positional array is refused rather than read in field
 /// declaration order (or, for an internally tagged enum, with its first element as the tag),
 /// which is not part of the command contract or the native format.
-fn named<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<T, D::Error> {
+pub(crate) fn named<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<T, D::Error> {
     de.deserialize_map(NamedFields(PhantomData))
 }
 

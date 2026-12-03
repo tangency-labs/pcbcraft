@@ -1256,6 +1256,133 @@ fn named_reference_copper_check_locates_and_rejects_a_stale_fill() {
     assert!(command(&mut h, "ui.at", json!({"window":0,"handle":locate})).is_err());
 }
 
+/// All prefix matches are actionable, and a real split invalidates even a still-active UUID.
+#[test]
+fn named_reference_net_picker_reaches_every_match_and_revalidates_lineage() {
+    use pcbcraft_engine::{ADD_TRACKS, CONNECT_PINS, DELETE_WIRE, INITIALIZE_BOARD_SETUP, MOVE_TRACKS, PLACE_SYMBOL, net_labels};
+
+    let mut h = crate::tests::harness();
+    h.set_size(egui::vec2(1600., 850.));
+    let edit = |h: &mut Harness<'_, PcbApp>, command, mut params: Value| {
+        params["expected_revision"] = json!(h.state().session.revision());
+        h.state_mut().session.execute(command, &params).unwrap();
+    };
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    assert!(h.state().message.is_none());
+    edit(&mut h, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    for i in 0..4 {
+        edit(&mut h, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":i*25_400_000,"y_nm":0}));
+    }
+    let (pins, at) = {
+        let symbols = h.state().session.project().unwrap().symbols();
+        let pins = symbols.iter().map(|symbol| json!({"symbol":symbol.id(),"terminal":"1"})).collect::<Vec<_>>();
+        (pins, symbols[0].pins()[0])
+    };
+    edit(&mut h, CONNECT_PINS, json!({"from":pins[0],"to":pins[1]}));
+    edit(&mut h, CONNECT_PINS, json!({"from":pins[1],"to":pins[2]}));
+    let middle = h.state().session.project().unwrap().wires().last().unwrap().id();
+    edit(&mut h, CONNECT_PINS, json!({"from":pins[2],"to":pins[3]}));
+    edit(&mut h, net_labels::ADD, json!({"name":"GND","style":"global","x_nm":at.x_nm,"y_nm":at.y_nm}));
+    let gnd_label = h.state().session.project().unwrap().net_labels()[0].object_id();
+    for (i, suffix) in ('A'..='L').enumerate() {
+        edit(&mut h, net_labels::ADD, json!({"name":format!("GND_{suffix}"),"style":"global","x_nm":i as i64*2_540_000,"y_nm":25_400_000}));
+    }
+    let (board, front, back, nets) = {
+        let project = h.state().session.project().unwrap();
+        let view = project.boards().next().unwrap();
+        let mut layers = view.setup().unwrap().copper_stack();
+        let nets = view.reference_net_names().map(|row| (row.id, row.name.to_owned())).collect::<Vec<_>>();
+        (view.target.board, layers.next().unwrap().layer, layers.next().unwrap().layer, nets)
+    };
+    assert_eq!(nets.len(), 13);
+    let gnd = nets.iter().find(|(_, name)| name == "GND").unwrap().0;
+    let gnd_row = format!("reference_copper:net:{gnd}");
+    edit(&mut h, ADD_TRACKS, json!({"board":board,"layer":back,"width_nm":250000,"points":[{"x_nm":0,"y_nm":0},{"x_nm":3000000,"y_nm":0}]}));
+    let track = h.state().session.project().unwrap().boards().next().unwrap().tracks()[0].id;
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    app.views.active.switch(crate::editor_view::Workspace::Board, &app.session);
+    app.views.active.board.tracks.selected.insert(track);
+    app.live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    app.automation.observing = true;
+    h.run();
+    click_handle(&mut h, "tab:Analyze");
+    click_handle(&mut h, "toolbar:Checks:Reference copper");
+    click_handle(&mut h, "reference_copper:layer");
+    click_handle(&mut h, &format!("reference_copper:layer:{front}"));
+
+    let key = |h: &mut Harness<'_, PcbApp>, key| {
+        command(h, "ui.key", json!({"window":0,"key":key})).unwrap();
+        assert_eq!(finish(h)["state"], "completed");
+        h.run();
+    };
+    let page = |h: &mut Harness<'_, PcbApp>| -> std::collections::BTreeSet<String> {
+        command(h, "ui.handles", json!({"window":0,"prefix":"reference_copper:net:"})).unwrap()["handles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| {
+                let name = row["name"].as_str()?;
+                uuid::Uuid::parse_str(name.strip_prefix("reference_copper:net:")?).ok()?;
+                row["enabled"].as_bool().filter(|enabled| *enabled).map(|_| name.to_owned())
+            })
+            .collect()
+    };
+    let before = h.state().session.snapshot().unwrap();
+    click_handle(&mut h, "reference_copper:net");
+    click_handle(&mut h, "reference_copper:net:search");
+    command(&mut h, "ui.text", json!({"window":0,"text":"gNd"})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    h.run();
+    let first = page(&mut h);
+    assert_eq!(first.len(), 12);
+    click_handle(&mut h, "reference_copper:net:next");
+    let last = page(&mut h);
+    assert_eq!(last.len(), 1);
+    assert_eq!(
+        first.union(&last).cloned().collect::<std::collections::BTreeSet<_>>(),
+        nets.iter().map(|(id, _)| format!("reference_copper:net:{id}")).collect()
+    );
+    click_handle(&mut h, "reference_copper:net:previous");
+    click_handle(&mut h, "reference_copper:net:search");
+    key(&mut h, "ArrowUp");
+    assert_eq!(page(&mut h), last, "keyboard reaches the row beyond the first page");
+    key(&mut h, "Enter");
+    assert!(page(&mut h).is_empty(), "keyboard accepts and closes the menu");
+    let last_name = &nets.last().unwrap().1;
+    assert!(h.query_by_label(last_name.as_str()).is_some(), "keyboard did not choose {last_name}");
+    key(&mut h, "Enter"); // The accepted menu returns focus to its trigger.
+    if !page(&mut h).contains(&gnd_row) {
+        click_handle(&mut h, "reference_copper:net:previous");
+    }
+    click_handle(&mut h, &gnd_row);
+    assert!(page(&mut h).is_empty(), "pointer accepts and closes the menu");
+    assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()), "temporary choices do not publish an edit");
+
+    edit(&mut h, MOVE_TRACKS, json!({"board":board,"tracks":[track],"dx_nm":0,"dy_nm":500000}));
+    h.run();
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"reference_copper:check"})).is_ok());
+    edit(&mut h, net_labels::SET, json!({"id":gnd_label,"name":"RETURN","style":"global","x_nm":at.x_nm,"y_nm":at.y_nm}));
+    h.run();
+    assert!(h.query_by_label("RETURN").is_some(), "rename did not keep the exact active selection");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"reference_copper:check"})).is_ok());
+
+    edit(&mut h, DELETE_WIRE, json!({"wire":middle}));
+    h.run();
+    assert_eq!(h.state().session.project().unwrap().zone_net_state(gnd), "active", "fixture must split with a surviving UUID");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"reference_copper:check"})).unwrap_err().contains("disabled"));
+    assert!(h.query_by_label("Choose expected net…").is_some());
+    click_handle(&mut h, "reference_copper:net");
+    if !page(&mut h).contains(&gnd_row) {
+        click_handle(&mut h, "reference_copper:net:next");
+    }
+    click_handle(&mut h, &gnd_row);
+    assert!(
+        command(&mut h, "ui.at", json!({"window":0,"handle":"reference_copper:check"})).is_ok(),
+        "explicit reselection accepts the current branch"
+    );
+}
+
 /// The same page and draft actions work through the rail and compact Board Setup chooser.
 #[test]
 fn named_board_setup_pages_stage_and_apply_copper_layers() {

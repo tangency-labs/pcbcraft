@@ -121,7 +121,9 @@ or `board_setup:reference:profile:PROFILE_ID:SIGNAL_LAYER_ID:SIDE:reaffirm`
 After selecting one straight track on the canvas, choose
 `reference_copper:layer:LAYER_ID` and `reference_copper:net:NET_ID` under
 `reference_copper:layer` and `reference_copper:net`, or choose
-`reference_copper:profile:PROFILE_ID` under `reference_copper:profile`. Then
+`reference_copper:profile:PROFILE_ID` under `reference_copper:profile`. The
+net chooser publishes `reference_copper:net:search`, `reference_copper:net:previous`
+and `reference_copper:net:next` when their corresponding controls are shown. Then
 use `reference_copper:check`. Current result locations use
 `reference_copper:locate:LAYER_ID:ROW`, where `ROW` starts at zero in that
 layer's report. A stale fill removes result locations without editing copper.

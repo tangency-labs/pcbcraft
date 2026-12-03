@@ -1,5 +1,8 @@
 //! View-local reference-copper checks. The native bounded queue owns calculation; cards never pour copper.
-use crate::board_drc::jobs::{Queue, Request};
+use crate::{
+    board_drc::jobs::{Queue, Request},
+    board_net_choice::ReferencePicker,
+};
 use egui::{Rect, Ui};
 use pcbcraft_chrome::{automation, controls, properties, shell, workspace};
 use pcbcraft_engine::{
@@ -10,6 +13,7 @@ use pcbcraft_engine::{
             coverage::{FindingKind, State as CoverageState},
         },
         reference_check::{Evidence, Job, Report, Side},
+        reference_intent::{ManualReferenceNet, ReferenceNetBasis},
         view::{BoardTarget, BoardView},
         work::Source,
     },
@@ -55,12 +59,10 @@ impl Choice {
     }
 }
 
-/// Searchable net labels captured once for the board's current authored revision.
+/// Searchable presentation cached by electrical input, independent of PCB-only edits.
 #[derive(Debug)]
 struct NetLabels {
-    board: BoardTarget,
-    opening: u64,
-    revision: u64,
+    basis: ReferenceNetBasis,
     labels: Vec<(Uuid, String)>,
 }
 
@@ -72,11 +74,12 @@ pub(super) struct State {
     collapsed: bool,
     profile: Option<Uuid>,
     manual_layer: Option<Uuid>,
-    manual_net: Option<Uuid>,
+    manual_net: Option<ManualReferenceNet>,
+    owner: Option<(BoardTarget, u64)>,
     /// Labels are presentation only; never recalculate the net graph on every painted frame.
     nets: Option<NetLabels>,
     submitted: Option<Choice>,
-    net_search: String,
+    net_picker: ReferencePicker,
     queue: Queue<Job>,
     generation: u64,
     waiting: bool,
@@ -95,9 +98,10 @@ impl Default for State {
             profile: None,
             manual_layer: None,
             manual_net: None,
+            owner: None,
             nets: None,
             submitted: None,
-            net_search: String::new(),
+            net_picker: ReferencePicker::default(),
             queue: Queue::default(),
             generation: 0,
             waiting: false,
@@ -167,6 +171,7 @@ impl State {
     pub(super) fn close(&mut self) {
         self.cancel();
         self.open = false;
+        self.net_picker.reset();
         self.rect = Rect::NOTHING;
         self.focused = None;
     }
@@ -178,46 +183,49 @@ impl State {
             && source.target() == board
             && source.is_current(session)
             && Some(report.track) == track
-            && self.submitted.is_some_and(|choice| choice.matches(self.profile, self.manual_layer, self.manual_net)))
+            && self
+                .submitted
+                .is_some_and(|choice| choice.matches(self.profile, self.manual_layer, self.manual_net.as_ref().map(ManualReferenceNet::id))))
         .then_some(self.focused)
         .flatten()
     }
 
-    /// Refresh readable net choices once per source; retain exact IDs and disambiguate duplicate names.
-    fn refresh_nets(&mut self, session: &Session, board: BoardView<'_>) {
-        let stamp = (board.target, session.history_root_revision(), session.revision());
-        if self.nets.as_ref().is_some_and(|previous| (previous.board, previous.opening, previous.revision) == stamp) {
-            return;
-        }
-        if self.nets.as_ref().is_some_and(|previous| (previous.board, previous.opening) != (stamp.0, stamp.1)) {
+    /// Temporary choices are scoped to one board/opening and cannot survive new split lineage.
+    fn retain_selection(&mut self, session: &Session, board: BoardView<'_>) {
+        let owner = (board.target, session.history_root_revision());
+        if self.owner != Some(owner) {
+            self.owner = Some(owner);
             self.profile = None;
             self.manual_layer = None;
             self.manual_net = None;
-            self.net_search.clear();
+            self.net_picker.reset();
+        } else if self.manual_net.as_mut().is_some_and(|net| !net.retain(board)) {
+            self.manual_net = None;
+            self.net_picker.reset();
+            self.notice = Some("The expected net changed electrically. Choose it again before checking.".into());
         }
-        let names = board
-            .inspect_zone_nets()
-            .ok()
-            .map(|registry| {
-                let rows = crate::board_net_choice::net_choices(&registry);
-                let mut counts = std::collections::BTreeMap::new();
-                for row in &rows {
-                    *counts.entry(&row.label).or_insert(0usize) += 1;
-                }
-                rows.iter()
-                    .filter_map(|row| {
-                        let id = row.id?;
-                        let label = if counts.get(&row.label).copied().unwrap_or_default() > 1 {
-                            format!("{} · {id}", row.label)
-                        } else {
-                            row.label.clone()
-                        };
-                        Some((id, label))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        self.nets = Some(NetLabels { board: stamp.0, opening: stamp.1, revision: stamp.2, labels: names });
+    }
+
+    /// Refresh readable, exact choices when electrical inputs change; duplicate names get an
+    /// identity prefix so even a clipped long name remains distinguishable in the menu.
+    fn refresh_nets(&mut self, board: BoardView<'_>) {
+        let basis = board.reference_net_basis();
+        if let Some(previous) = self.nets.as_mut().filter(|previous| previous.basis.is_current(board)) {
+            previous.basis = basis;
+            return;
+        }
+        let mut labels: Vec<_> = board.reference_net_names().map(|net| (net.id, net.name.to_owned())).collect();
+        let mut counts = std::collections::BTreeMap::new();
+        for (_, label) in &labels {
+            *counts.entry(label.clone()).or_insert(0usize) += 1;
+        }
+        for (id, label) in &mut labels {
+            if counts[label] > 1 {
+                *label = format!("{id} · {label}");
+            }
+        }
+        self.nets = Some(NetLabels { basis, labels });
+        self.net_picker.reset();
     }
 
     /// Draw a read-only result and return the chosen extent, never a guessed point.
@@ -227,7 +235,7 @@ impl State {
             return None;
         }
         let track_layer = track.and_then(|id| board.tracks().binary_search_by_key(&id, |t| t.id).ok()).map(|index| board.tracks()[index].layer);
-        self.refresh_nets(session, board);
+        self.retain_selection(session, board);
         let layers: Vec<_> = board
             .setup()
             .into_iter()
@@ -267,8 +275,6 @@ impl State {
                         .response;
                     automation::publish(ui, &trigger, "reference_copper:profile");
                 }
-                let nets = self.nets.as_ref().map_or(&[][..], |nets| nets.labels.as_slice());
-                let net_name = |net: Uuid| nets.iter().find(|(id, _)| *id == net).map_or_else(|| net.to_string(), |(_, name)| name.clone());
                 let choice = if track.is_none() {
                     ui.label(shell::dim("Select one straight track in Layout."));
                     None
@@ -289,16 +295,17 @@ impl State {
                         layers.iter().enumerate().filter(|(index, _)| *index != signal).map(|(_, layer)| (layer.id, layer.name.as_str())),
                         &mut self.manual_layer,
                     );
-                    let net_choice = self.manual_net.map(net_name);
-                    pick_net(ui, net_choice.as_deref().unwrap_or("Choose expected net…"), nets, &mut self.net_search, &mut self.manual_net);
+                    self.refresh_nets(board);
+                    let nets = self.nets.as_ref().map_or(&[][..], |nets| nets.labels.as_slice());
+                    let selected = self.manual_net.as_ref().map(ManualReferenceNet::id);
+                    let net_label = if nets.is_empty() { "No registered nets on this board" } else { "Choose expected net…" };
+                    let label = selected.and_then(|id| net_name(nets, id)).unwrap_or(net_label);
+                    if let Some(net) = self.net_picker.show(ui, nets, selected, label) {
+                        self.manual_net = ManualReferenceNet::choose(board, net);
+                        self.notice = None;
+                    }
                     layers.iter().enumerate().find(|(index, layer)| *index != signal && Some(layer.id) == self.manual_layer).and_then(
-                        |(index, layer)| {
-                            self.manual_net.filter(|id| nets.iter().any(|(net, _)| net == id)).map(|net| Choice::Manual {
-                                layer: layer.id,
-                                net,
-                                above: index < signal,
-                            })
-                        },
+                        |(index, layer)| self.manual_net.as_ref().map(|net| Choice::Manual { layer: layer.id, net: net.id(), above: index < signal }),
                     )
                 } else {
                     None
@@ -320,6 +327,13 @@ impl State {
                 } else if let Some(notice) = &self.notice {
                     ui.label(shell::dim(notice));
                 }
+                if track.is_some()
+                    && self.result.as_ref().is_some_and(|(source, report)| {
+                        source.target() == board.target && source.is_current(session) && Some(report.track) == track && self.submitted == choice
+                    })
+                {
+                    self.refresh_nets(board);
+                }
                 let Some((source, report)) = &self.result else { return };
                 let current = source.target() == board.target && source.is_current(session);
                 if !current {
@@ -332,6 +346,8 @@ impl State {
                 }
                 ui.label(shell::dim("Zone-fill coverage only; not a high-frequency return-path check."));
                 let layers = board.layers();
+                let nets = self.nets.as_ref().map_or(&[][..], |nets| nets.labels.as_slice());
+                let display_net = |net| net_name(nets, net).map_or_else(|| net.to_string(), str::to_owned);
                 egui::ScrollArea::vertical().max_height(280.).id_salt("reference_copper_findings").show(ui, |ui| {
                     for row in &report.references {
                         let side = match row.side {
@@ -341,7 +357,7 @@ impl State {
                         let layer =
                             layers.iter().find(|layer| layer.id == row.reference.layer).map_or("Reference layer", |layer| layer.name.as_str());
                         ui.label(format!("{side} · {layer}"));
-                        ui.label(shell::dim(format!("Expected net: {}", net_name(row.reference.net))));
+                        ui.label(shell::dim(format!("Expected net: {}", display_net(row.reference.net))));
                         match &row.evidence {
                             Evidence::Pending { reason } | Evidence::Unavailable { reason } => {
                                 ui.label(reason);
@@ -365,7 +381,7 @@ impl State {
                                 for (index, finding) in geometry.findings.iter().enumerate() {
                                     let (label, zone) = match &finding.kind {
                                         FindingKind::MissingExpected => ("Show missing-fill range".to_owned(), None),
-                                        FindingKind::WrongNet { net, zone } => (format!("Reveal {} zone", net_name(*net)), Some(*zone)),
+                                        FindingKind::WrongNet { net, zone } => (format!("Reveal {} zone", display_net(*net)), Some(*zone)),
                                         FindingKind::NoZoneFill => ("Show no-fill range".to_owned(), None),
                                     };
                                     let handle = format!("reference_copper:locate:{}:{index}", row.reference.layer);
@@ -374,7 +390,7 @@ impl State {
                                     }
                                 }
                                 if geometry.evidence_truncated {
-                                    ui.label(shell::dim("Only the first findings are listed."));
+                                    ui.label(shell::dim("Some findings or matching groups were omitted."));
                                 }
                             }
                         }
@@ -387,6 +403,7 @@ impl State {
             self.cancel();
         }
         if collapse {
+            self.net_picker.reset();
             self.collapsed = !self.collapsed;
         }
         if close {
@@ -399,7 +416,9 @@ impl State {
         if focus.is_some() {
             self.focused = focus;
         } else if self.result.as_ref().is_some_and(|(_, report)| Some(report.track) != track)
-            || self.submitted.is_some_and(|choice| !choice.matches(self.profile, self.manual_layer, self.manual_net))
+            || self
+                .submitted
+                .is_some_and(|choice| !choice.matches(self.profile, self.manual_layer, self.manual_net.as_ref().map(ManualReferenceNet::id)))
         {
             self.focused = None;
         }
@@ -422,28 +441,7 @@ fn pick<'a>(ui: &mut Ui, handle: &str, label: &str, options: impl IntoIterator<I
     automation::publish(ui, &response, handle);
 }
 
-/// Keep the number of painted net rows bounded, including for a board with many named nets.
-fn pick_net(ui: &mut Ui, label: &str, nets: &[(Uuid, String)], search: &mut String, current: &mut Option<Uuid>) {
-    let response = controls::Choice::from_id_salt("reference_copper:net")
-        .selected_text(label)
-        .width(ui.available_width())
-        .show_ui(ui, |ui| {
-            if nets.len() > 12 {
-                properties::named_text(ui, "Find net", search, "reference_copper:net:search");
-            }
-            let query = if nets.len() > 12 { search.trim().to_lowercase() } else { String::new() };
-            let mut matching = nets.iter().filter(|(_, name)| query.is_empty() || name.to_lowercase().contains(&query)).peekable();
-            if matching.peek().is_none() {
-                ui.label(shell::dim(if nets.is_empty() { "No registered nets on this board." } else { "No matching nets." }));
-            }
-            for (id, name) in matching.by_ref().take(12) {
-                let option = ui.selectable_value(current, Some(*id), name);
-                automation::publish(ui, &option, format!("reference_copper:net:{id}"));
-            }
-            if matching.next().is_some() {
-                ui.label(shell::dim("More matches. Refine the net name."));
-            }
-        })
-        .response;
-    automation::publish(ui, &response, "reference_copper:net");
+/// Resolve the current label without searching or coercing any other identity.
+fn net_name(nets: &[(Uuid, String)], net: Uuid) -> Option<&str> {
+    nets.binary_search_by_key(&net, |(id, _)| *id).ok().map(|index| nets[index].1.as_str())
 }

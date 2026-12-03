@@ -230,6 +230,8 @@ fn version_gate_preserves_local_nets_and_refuses_invalid_native_fields() {
     check(&invalid, "must be nonempty");
     invalid["reference_intent"] = Value::Null;
     check(&invalid, "invalid type");
+    invalid["reference_intent"] = json!([valid["reference_intent"]["plane_defaults"], [], []]);
+    check(&invalid, "object with named fields");
     invalid = valid.clone();
     invalid["reference_intent"]["plane_defaults"][0]["net"] = json!(Uuid::from_u128(888));
     check(&invalid, "not registered on this board");

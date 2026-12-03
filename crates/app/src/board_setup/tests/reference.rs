@@ -4,7 +4,7 @@ use pcbcraft_engine::{
     ADD_DRAWING, CONNECT_PINS, PLACE_RESISTOR,
     board::{
         plane_zone::{APPLY_PLANE_ZONE, PREVIEW_PLANE_ZONE, PlaneZoneReview},
-        zones::SET_ZONE,
+        zones::{ADD_ZONE, Connection, Options, SET_ZONE},
     },
     nets::PROMOTE,
 };
@@ -259,6 +259,70 @@ fn named_plane_review_is_read_only_and_creation_matches_the_command() {
     assert_eq!(h.state().session.project().unwrap().boards().next().unwrap().zones()[0].options.priority, 7);
     rpc(&mut h, "edit.undo", json!({})).unwrap();
     rpc(&mut h, "edit.undo", json!({})).unwrap();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// The named preview offers no Create action when a zone would overlap existing intent. An
+/// exact match is still confirmable without mutating the occupied layer.
+#[test]
+fn named_plane_review_refuses_occupied_layer_and_confirms_exact_match_without_editing() {
+    let (mut h, f) = fixture(1600.);
+    let layer = f.layers[1];
+    let revision = h.state().session.revision();
+    let setup = h.state().session.project().unwrap().board_setup().unwrap().clone();
+    rpc(
+        &mut h,
+        SET_BOARD_SETUP,
+        json!({"board":f.board,"expected_revision":revision,"setup":setup,
+        "reference_intent":{"plane_defaults":[{"layer":layer,"net":f.ground}]}}),
+    )
+    .unwrap();
+    let revision = h.state().session.revision();
+    let params = json!({"board":f.board,"expected_revision":revision,"layer":layer});
+    let initial = rpc(&mut h, PREVIEW_PLANE_ZONE, params).unwrap();
+    let local_points = [(1_000_000, 1_000_000), (3_000_000, 1_000_000), (3_000_000, 3_000_000), (1_000_000, 3_000_000)]
+        .map(|(x_nm, y_nm)| json!({"x_nm":x_nm,"y_nm":y_nm}));
+    let local_options = Options { priority: 10, connection: Connection::None, ..Options::default() };
+    rpc(
+        &mut h,
+        ADD_ZONE,
+        json!({"board":f.board,"expected_revision":revision,"layer":layer,"net":f.ground,"points":local_points,"options":local_options}),
+    )
+    .unwrap();
+    h.run();
+    let session = &h.state().session;
+    let revision = session.revision();
+    let blocker = session.project().unwrap().boards().next().unwrap().zones()[0].id;
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    let params = json!({"board":f.board,"expected_revision":revision,"layer":layer});
+    let error = rpc(&mut h, PREVIEW_PLANE_ZONE, params).unwrap_err();
+    assert!(error.contains(&blocker.to_string()) && error.contains("explicit boundaries or holes"));
+
+    let preview = format!("{REF}:generate:preview");
+    let create = format!("{REF}:generate:create");
+    open(&mut h);
+    named(&mut h, &format!("{REF}:tab:generate"));
+    named(&mut h, &preview);
+    assert!(handles(&mut h, &create).is_empty());
+    assert!(matches!(&h.state().dialog, Dialog::BoardSetup(edit) if edit.error.as_deref().is_some_and(|msg| {
+        msg.contains(&blocker.to_string()) && msg.contains("explicit boundaries or holes")
+    })));
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    named(&mut h, "button:Cancel");
+
+    rpc(&mut h, ADD_ZONE, json!({"board":f.board,"expected_revision":revision,"layer":layer,"net":f.ground,"points":initial["plan"]["points"]}))
+        .unwrap();
+    h.run();
+    let session = &h.state().session;
+    let revision = session.revision();
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    open(&mut h);
+    named(&mut h, &format!("{REF}:tab:generate"));
+    named(&mut h, &preview);
+    named(&mut h, &create);
+    assert!(matches!(&h.state().dialog, Dialog::BoardSetup(edit) if edit.error.is_none()));
+    assert_eq!(h.state().session.revision(), revision);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 

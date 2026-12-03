@@ -1,6 +1,7 @@
 //! Reviewed creation of an ordinary editable zone from a board's explicit plane default.
 //! Neither preview nor apply calculates fill or adds another geometry or ownership record.
 use super::{
+    fill::FillObservation,
     reference_intent::{ReferenceBinding, ReferenceBindingState},
     view::{BoardTarget, BoardView},
     zones::{self, Options, Zone, ZoneDraft},
@@ -11,9 +12,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-/// Review the ordinary zone that would realize a layer's active plane default.
+/// Review a whole-board zone from an active plane default on a zone-free layer, or an exact match.
 pub const PREVIEW_PLANE_ZONE: &str = "pcb.preview_plane_zone";
-/// Create the exact reviewed ordinary zone, or identify an exact existing zone without editing it.
+/// Create the exact reviewed zone on a zone-free layer, or return an exact match without editing it.
 pub const APPLY_PLANE_ZONE: &str = "pcb.apply_plane_zone";
 
 /// The proposed authored outline, not a prediction of the eventual filled copper.
@@ -26,17 +27,6 @@ pub struct PlaneZonePlan {
     pub options: Options,
     /// The existing UUID when these exact authored settings and rectangle already exist.
     pub existing_zone: Option<Uuid>,
-    /// Explicit different-net regions that take priority over this background zone.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub preserved_foreign_zones: Vec<PreservedZone>,
-}
-
-/// Authored different-net zone left in place ahead of the generated background.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-pub struct PreservedZone {
-    pub zone: Uuid,
-    pub net: Uuid,
-    pub priority: u16,
 }
 
 /// Complete review and deterministic digest bound to the addressed opening and revision.
@@ -75,8 +65,8 @@ pub struct PlaneZoneChange {
 }
 
 impl PlaneZonePlan {
-    /// Validate one layer's explicit active default, stock, foreign priorities and ordinary zone
-    /// limits. No layer role, net name, current fill or guessed overlap can grant permission.
+    /// Resolve one layer's explicit active default and valid stock. A new whole-board zone needs
+    /// a layer without authored zones; an exact existing match is safe because it changes nothing.
     fn on_board(view: BoardView<'_>, layer: Uuid, options: Options) -> Result<Self, CommandError> {
         if !view.setup().is_some_and(|setup| setup.copper_stack().any(|copper| copper.layer == layer)) {
             return Err(CommandError::InvalidParams("Choose a copper layer on this board.".into()));
@@ -98,29 +88,6 @@ impl PlaneZonePlan {
             }
         }
         options.validate().map_err(CommandError::InvalidParams)?;
-        let mut preserved_foreign_zones = Vec::new();
-        let mut conflicts = Vec::new();
-        for zone in view.zones().iter().filter(|zone| zone.layer == layer && zone.net != net) {
-            let state = view.zone_net_state(zone.net);
-            if state != "active" {
-                return Err(CommandError::InvalidParams(format!(
-                    "Different-net zone {} on this layer has an unresolved net {} ({state}). Review the zone's net in Properties before generating a full-board zone; no zone was changed.",
-                    zone.id, zone.net
-                )));
-            }
-            if zone.options.priority <= options.priority {
-                conflicts.push((zone.id, zone.options.priority));
-            }
-            preserved_foreign_zones.push(PreservedZone { zone: zone.id, net: zone.net, priority: zone.options.priority });
-        }
-        if !conflicts.is_empty() {
-            conflicts.sort_unstable();
-            let ids = conflicts.iter().map(|(zone, priority)| format!("{zone} (priority {priority})")).collect::<Vec<_>>().join(", ");
-            return Err(CommandError::InvalidParams(format!(
-                "Full-board zone priority {} conflicts with different-net zones on this layer: {ids}. Review their priorities or draw the intended regions as ordinary zones; no priority was changed.",
-                options.priority
-            )));
-        }
         let [left, top, right, bottom] = view.closed_stock_bounds().map_err(CommandError::InvalidParams)?;
         let points = [
             Point { x_nm: left, y_nm: top },
@@ -129,19 +96,35 @@ impl PlaneZonePlan {
             Point { x_nm: left, y_nm: bottom },
         ];
         zones::validate_outline(&points).map_err(CommandError::InvalidParams)?;
-        let plan = Self { layer, net, points, options, existing_zone: None, preserved_foreign_zones };
-        let coincident = view.zones().iter().filter(|zone| plan.same_envelope(zone));
-        let existing_zone = coincident.clone().filter(|zone| zone.options == plan.options).map(|zone| zone.id).min();
-        if existing_zone.is_none() {
-            if let Some(zone) = coincident.min_by_key(|zone| zone.id) {
-                return Err(CommandError::InvalidParams(format!(
-                    "An ordinary zone ({}) already uses this full-board outline and net with different settings. Edit it in Properties instead.",
-                    zone.id
-                )));
-            }
-            zones::validate_addition_capacity(view.zones(), points.len()).map_err(CommandError::InvalidParams)?;
+        let plan = Self { layer, net, points, options, existing_zone: None };
+        let on_layer = view.zones().iter().filter(|zone| zone.layer == layer);
+        let coincident = on_layer.clone().filter(|zone| plan.same_envelope(zone));
+        if let Some(id) = coincident.clone().filter(|zone| zone.options == plan.options).map(|zone| zone.id).min() {
+            return Ok(Self { existing_zone: Some(id), ..plan });
         }
-        Ok(Self { existing_zone, ..plan })
+        if let Some(zone) = coincident.min_by_key(|zone| zone.id) {
+            return Err(CommandError::InvalidParams(format!(
+                "An ordinary zone ({}) already uses this full-board outline and net with different settings. Edit it in Properties instead.",
+                zone.id
+            )));
+        }
+        // Retained fill cannot authorize overwriting an authored region: same-net zones may
+        // connect pads differently, and another net's islands may be removed before this pours.
+        let mut blockers: Vec<_> = on_layer.map(|zone| (zone, view.zone_net_state(zone.net))).collect();
+        if !blockers.is_empty() {
+            blockers.sort_unstable_by_key(|(zone, _)| zone.id);
+            let ids = blockers
+                .iter()
+                .map(|&(zone, state)| if state == "active" { zone.id.to_string() } else { format!("{} (net {} is {state})", zone.id, zone.net) })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let properties = if blockers.iter().any(|&(_, state)| state != "active") { " Review unresolved zone nets in Properties." } else { "" };
+            return Err(CommandError::InvalidParams(format!(
+                "Cannot generate a full-board zone on a layer that already has copper zones. In Layout, use Place → Zone to draw the intended regions, or edit ordinary zones with explicit boundaries or holes.{properties} Existing zones: {ids}."
+            )));
+        }
+        zones::validate_addition_capacity(view.zones(), points.len()).map_err(CommandError::InvalidParams)?;
+        Ok(plan)
     }
 
     /// A simple four-corner zone with exactly these points is the same rectangle regardless of
@@ -228,13 +211,11 @@ impl Session {
         };
         let target = BoardTarget { project: review.project, board: review.board };
         let fill_state = self.project().and_then(|project| project.board_view(target)).map_or(PlaneZoneFillState::Unavailable, |view| {
-            if !view.zone_fill_enabled() {
-                return PlaneZoneFillState::Unfilled;
-            }
-            match view.filled_zones() {
-                None => PlaneZoneFillState::Pending,
-                Some(Ok(fill)) if fill.zones.iter().any(|filled| filled.id == zone) => PlaneZoneFillState::Ready,
-                Some(_) => PlaneZoneFillState::Unavailable,
+            match view.observe_zone_fill().1 {
+                FillObservation::Suppressed => PlaneZoneFillState::Unfilled,
+                FillObservation::Pending => PlaneZoneFillState::Pending,
+                FillObservation::Ready { fill, .. } if fill.zones.iter().any(|filled| filled.id == zone) => PlaneZoneFillState::Ready,
+                _ => PlaneZoneFillState::Unavailable,
             }
         });
         Ok(json!(PlaneZoneChange { revision: self.revision(), zone, created, fill_state }))

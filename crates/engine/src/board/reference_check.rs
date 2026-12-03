@@ -173,6 +173,8 @@ fn layer_basis(view: BoardView<'_>, profile: Option<Uuid>, signal_layer: Uuid, s
     let Some(first) = zones.next() else { return LayerBasis::NoAuthoredZones };
     if std::iter::once(first).chain(zones).any(|zone| view.zone_net_state(zone.net) != "active") {
         LayerBasis::Unresolved("An authored zone on the reference layer has an unresolved net; review the zone before interpreting coverage.".into())
+    } else if let Err(reason) = view.require_no_teardrops() {
+        LayerBasis::Unresolved(reason)
     } else {
         LayerBasis::NeedsFill
     }
@@ -216,7 +218,6 @@ pub struct Job {
     source: Source,
     track: Track,
     profile: Option<Uuid>,
-    fill_generation: Option<u64>,
     pending: std::vec::IntoIter<(Side, ReferenceTarget, Basis)>,
     rows: Vec<ResultRow>,
     total: usize,
@@ -225,8 +226,8 @@ pub struct Job {
 
 impl Session {
     /// Validate exact board-local identities and capture only already available evidence.
-    /// Explicit same-revision unfill/repour revokes the job. Ordinary completion of an existing
-    /// slot does not change the source, and pending reports describe only their capture instant.
+    /// Explicit unfill/repour revokes the job, and Ready evidence additionally requires the
+    /// same completed slot. Pending reports describe only their capture instant.
     pub fn reference_check_job(&self, params: &Value) -> Result<Job, CommandError> {
         self.authorize_command(CHECK)?;
         self.refuse_stale(CHECK, params)?;
@@ -258,8 +259,8 @@ impl Session {
                 (side, reference, basis)
             })
             .collect();
-        let (fill_authority, fill_generation) = match fill {
-            Some((authority, FillObservation::Ready { generation, .. })) => (authority, Some(generation)),
+        let (fill_authority, fill_slot_stamp) = match fill {
+            Some((authority, FillObservation::Ready { stamp, .. })) => (authority, Some(stamp)),
             Some((authority, _)) => (authority, None),
             None => (snapshot.fill_authority(), None),
         };
@@ -269,6 +270,7 @@ impl Session {
             source: Source {
                 snapshot,
                 fill_authority,
+                fill_slot_stamp,
                 session: self.clearance_identity.clone(),
                 opening: self.history_root_revision(),
                 revision: self.revision(),
@@ -277,7 +279,6 @@ impl Session {
             },
             track,
             profile,
-            fill_generation,
             pending: pending.into_iter(),
             rows: Vec::with_capacity(total),
             total,
@@ -338,7 +339,7 @@ impl Job {
                 track: self.track.id,
                 signal_layer: self.track.layer,
                 profile: self.profile,
-                fill_generation: self.fill_generation,
+                fill_generation: self.source.fill_slot_stamp.as_ref().map(|stamp| stamp.generation),
                 references: std::mem::take(&mut self.rows),
             }
         })

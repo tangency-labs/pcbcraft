@@ -1547,9 +1547,32 @@ mod checker_tests {
         let elapsed = start.elapsed();
         assert_eq!(reply.try_recv().unwrap()["result"], expected);
 
-        let (r, stale) = request(&app, body.clone());
+        // A different authored projection can replace the shared slot without an explicit
+        // pour or a revision change in this editor. Even a worker already done cannot reply.
+        let (r, stale_slot) = request(&app, body.clone());
         app.start_remote_check(&ctx, r, false);
         let revision = app.session.revision();
+        let board = before.board_target().unwrap();
+        let mut alternate = Session::default();
+        alternate.open_snapshot(before.clone());
+        alternate
+            .execute(
+                pcbcraft_engine::PLACE_SYMBOL,
+                &json!({"definition":"resistor","x_nm":175_000_000,"y_nm":25_400_000,"expected_revision":alternate.revision()}),
+            )
+            .unwrap();
+        alternate.prepare_zone_fill(board, false).unwrap();
+        drain(&mut app, &ctx);
+        let stale_slot = stale_slot.try_recv().unwrap();
+        assert_eq!(stale_slot["code"], "stale_revision", "{stale_slot}");
+        assert_eq!(stale_slot["details"]["current_revision"], revision);
+        assert!(stale_slot.get("result").is_none());
+        let mut repour = app.session.prepare_zone_fill(board, false).unwrap();
+        assert!(repour.step(1));
+        assert!(repour.take_result().unwrap().is_some());
+
+        let (r, stale) = request(&app, body.clone());
+        app.start_remote_check(&ctx, r, false);
         app.session.execute(pcbcraft_engine::UNFILL_ZONES, &json!({"board":params["board"]})).unwrap();
         let cancel_start = Instant::now();
         drain(&mut app, &ctx);

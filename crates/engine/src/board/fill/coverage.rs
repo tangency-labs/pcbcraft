@@ -1,19 +1,17 @@
 //! Geometric support under one straight trace, from the retained zone fill on a selected layer.
 //! This does not inspect bare pads/tracks/vias on that layer or predict electrical return quality.
 
-use super::{Fill, IslandComponent, clip, cuts};
+use super::{Fill, IslandComponent, ZoneFill, clip, cuts};
 use crate::board::{geometry::Contour, track::Track};
 use pcbcraft_geometry::planar::{Operation, Regions};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::BTreeSet,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use std::sync::atomic::{AtomicBool, Ordering};
 use uuid::Uuid;
 
-// The scan, number of indivisible checked kernel calls and response each have a separate bound.
+// Each stage has its own scan and indivisible Boolean limits; the report is separately bounded.
 const MAX_SCANNED_ISLANDS: usize = 4_096;
-const MAX_BOOLEANS: usize = 96;
+const MAX_PROOF_BOOLEANS: usize = 96;
+const MAX_EVIDENCE_BOOLEANS: usize = 32;
 const MAX_FINDINGS: usize = 64;
 const MAX_COMPONENTS: usize = 32;
 
@@ -35,7 +33,7 @@ pub enum State {
     Covered,
     /// The difference contains positive-area material without the required zone fill.
     Uncovered,
-    /// The analytic work limit was reached; the geometry and component results are unknown.
+    /// The proof work limit was reached before coverage could be determined.
     Incomplete,
 }
 
@@ -78,7 +76,7 @@ pub struct Coverage {
     pub projected_bounds_nm: [f64; 4],
     pub findings: Vec<Finding>,
     pub matching: Vec<MatchingComponent>,
-    /// Presentation limits omitted witnesses or components from a completed geometric verdict.
+    /// Advisory work or presentation limits omitted witnesses or components from a proved verdict.
     pub evidence_truncated: bool,
 }
 
@@ -86,7 +84,8 @@ pub struct Coverage {
 /// the authored track, layer and persistent net from the same current source as `fill`, not a
 /// stale or unfilled board. A checked kernel refusal is an error, never empty (or full) coverage.
 /// Cancellation is sampled between kernel operations and returns no partial classification.
-/// Work limits produce `Incomplete`; observation limits only set `evidence_truncated`.
+/// Only the expected-net subtraction can produce `Incomplete`. Advisory work limits set
+/// `evidence_truncated` instead; an encountered geometry or provenance error remains unavailable.
 pub fn analyze_cancellable(
     fill: &Fill,
     track: &Track,
@@ -94,32 +93,39 @@ pub fn analyze_cancellable(
     expected_net: Uuid,
     canceled: Option<&AtomicBool>,
 ) -> Result<Coverage, String> {
-    let mut budget = Budget { remaining_islands: MAX_SCANNED_ISLANDS, remaining_booleans: MAX_BOOLEANS, canceled };
+    let mut budget = Budget::new(MAX_PROOF_BOOLEANS, canceled);
     let (projected, mut report) = project(track, &budget, Method::ProjectedTrackCapsuleZoneFill)?;
-    match evaluate(fill, reference_layer, expected_net, &projected, &mut budget, &mut report) {
-        Ok(()) => Ok(report),
+    let (missing, witnesses) = match prove(fill, reference_layer, expected_net, &projected, report.projected_bounds_nm, &mut budget) {
+        Ok(proof) => proof,
         Err(Stop::WorkLimit) => {
             budget.sample().map_err(Stop::message)?;
-            // No partition or component list was proved complete. Do not return interim evidence
-            // as a substitute for a completed coverage result.
-            report.state = State::Incomplete;
-            report.findings.clear();
-            report.matching.clear();
-            report.evidence_truncated = false;
-            Ok(report)
+            return Ok(report);
         }
-        Err(error) => Err(error.message()),
+        Err(error) => return Err(error.message()),
+    };
+    report.state = if missing.is_empty() { State::Covered } else { State::Uncovered };
+    append_findings(&mut report, &budget, FindingKind::MissingExpected, &missing).map_err(Stop::message)?;
+    let matching = matching_evidence(fill, reference_layer, expected_net, &projected, witnesses, &mut report, canceled);
+    report.evidence_truncated |= advisory_truncated(matching)?;
+    if !missing.is_empty() && report.findings.len() < MAX_FINDINGS {
+        let attribution = deficit_evidence(fill, reference_layer, expected_net, &missing, &mut report, canceled);
+        report.evidence_truncated |= advisory_truncated(attribution)?;
+    } else if !missing.is_empty() {
+        report.evidence_truncated = true;
     }
+    budget.sample().map_err(Stop::message)?;
+    Ok(report)
 }
 
 /// Classify the full projection as lacking zone fill. Only call this after the addressed
 /// snapshot proves there are no authored zones on the selected layer, not after a failed pour.
 pub(crate) fn analyze_no_authored_zones(track: &Track, canceled: &AtomicBool) -> Result<Coverage, String> {
-    let budget = Budget { remaining_islands: 0, remaining_booleans: 0, canceled: Some(canceled) };
+    let budget = Budget::new(0, Some(canceled));
     let (projected, mut report) = project(track, &budget, Method::ProjectedTrackCapsuleNoAuthoredZones)?;
     for kind in [FindingKind::MissingExpected, FindingKind::NoZoneFill] {
         append_findings(&mut report, &budget, kind, &projected).map_err(Stop::message)?;
     }
+    budget.sample().map_err(Stop::message)?;
     report.state = State::Uncovered;
     Ok(report)
 }
@@ -160,7 +166,12 @@ struct Budget<'a> {
     canceled: Option<&'a AtomicBool>,
 }
 
-impl Budget<'_> {
+impl<'a> Budget<'a> {
+    /// Start an independent stage of bounded geometry work.
+    fn new(remaining_booleans: usize, canceled: Option<&'a AtomicBool>) -> Self {
+        Self { remaining_islands: MAX_SCANNED_ISLANDS, remaining_booleans, canceled }
+    }
+
     /// Sample even during the candidate scan; a skipped candidate still counts as work.
     fn scan(&mut self) -> Checked<()> {
         self.sample()?;
@@ -189,67 +200,143 @@ fn bounds(region: &Regions) -> Checked<[f64; 4]> {
     region.bounds_nm().ok_or_else(|| Stop::Unavailable("Reference coverage material has no bounds.".into()))
 }
 
-/// Subtract all expected material, then classify the same deficit against all foreign zones.
-/// Matching components are measured on the original projection, not just the remaining deficit.
-fn evaluate(fill: &Fill, layer: Uuid, net: Uuid, projected: &Regions, budget: &mut Budget<'_>, report: &mut Coverage) -> Checked<()> {
-    let mut foreign = Vec::new();
+/// Bounds only prioritize a possible one-island proof; they never certify coverage.
+fn encloses(outer: [f64; 4], inner: [f64; 4]) -> bool {
+    outer[0] <= inner[0] && outer[1] <= inner[1] && outer[2] >= inner[2] && outer[3] >= inner[3]
+}
+
+/// Select only the addressed layer, preserving the fill's graph indices.
+fn on_layer(fill: &Fill, layer: Uuid) -> impl Iterator<Item = (usize, &ZoneFill)> {
+    fill.zones.iter().enumerate().filter(move |(_, zone)| zone.layer == layer)
+}
+
+/// An exact difference against expected material determines coverage; component and foreign
+/// work cannot spend this budget. Try islands that might cover the projection outright before
+/// smaller ones, irrespective of authored priority/UUID order. Once the residual is empty,
+/// later matching material cannot change the answer. Retain a full-projection witness only
+/// when one subtraction proved it, to avoid clipping the identical overlap again.
+fn prove(
+    fill: &Fill,
+    layer: Uuid,
+    net: Uuid,
+    projected: &Regions,
+    projected_bounds: [f64; 4],
+    budget: &mut Budget<'_>,
+) -> Checked<(Regions, Option<MatchingComponent>)> {
+    let mut deferred = Vec::new();
     let mut missing = projected.clone();
-    let mut components = BTreeSet::new();
-    for (zone_index, zone) in fill.zones.iter().enumerate().filter(|(_, zone)| zone.layer == layer) {
+    let mut missing_bounds = projected_bounds;
+    for (zone_index, zone) in on_layer(fill, layer).filter(|(_, zone)| zone.net == net) {
         for (island_index, island) in zone.islands.iter().enumerate() {
             budget.scan()?;
             let envelope = bounds(&island.region)?;
-            if !cuts::near(report.projected_bounds_nm, envelope, cuts::BOUND_RESERVE_NM) {
+            if !cuts::near(envelope, missing_bounds, cuts::BOUND_RESERVE_NM) {
                 continue;
             }
-            if zone.net != net {
-                foreign.push((zone, island, envelope));
+            if !encloses(envelope, projected_bounds) {
+                deferred.push((&island.region, envelope));
+                continue;
+            }
+            let next = budget.boolean(&missing, &island.region, Operation::Difference)?;
+            if next.is_empty() {
+                let witness = if &missing == projected {
+                    Some(MatchingComponent { zone: zone.id, component: component(fill, zone_index, island_index)?, bounds_nm: projected_bounds })
+                } else {
+                    None
+                };
+                return Ok((next, witness));
+            }
+            missing = next;
+            missing_bounds = bounds(&missing)?;
+        }
+    }
+    for (region, envelope) in deferred {
+        if cuts::near(envelope, missing_bounds, cuts::BOUND_RESERVE_NM) {
+            missing = budget.boolean(&missing, region, Operation::Difference)?;
+            if missing.is_empty() {
+                break;
+            }
+            missing_bounds = bounds(&missing)?;
+        }
+    }
+    Ok((missing, None))
+}
+
+/// A missing graph entry is inconsistent fill evidence, not an unconnected island.
+fn component(fill: &Fill, zone: usize, island: usize) -> Checked<IslandComponent> {
+    fill.island_component(zone, island).ok_or_else(|| Stop::Unavailable("Reference fill island has no completed graph component.".into()))
+}
+
+/// Record one exact representative overlap per component. Skip further intersections in a
+/// witnessed group; sharing a net alone does not make two islands one component.
+fn matching_evidence(
+    fill: &Fill,
+    layer: Uuid,
+    net: Uuid,
+    projected: &Regions,
+    witness: Option<MatchingComponent>,
+    report: &mut Coverage,
+    canceled: Option<&AtomicBool>,
+) -> Checked<()> {
+    report.matching.extend(witness);
+    let mut budget = Budget::new(MAX_EVIDENCE_BOOLEANS, canceled);
+    for (zone_index, zone) in on_layer(fill, layer).filter(|(_, zone)| zone.net == net) {
+        for (island_index, island) in zone.islands.iter().enumerate() {
+            budget.scan()?;
+            if !cuts::near(report.projected_bounds_nm, bounds(&island.region)?, cuts::BOUND_RESERVE_NM) {
+                continue;
+            }
+            let component = component(fill, zone_index, island_index)?;
+            if report.matching.iter().any(|group| group.component == component) {
                 continue;
             }
             let overlap = budget.boolean(projected, &island.region, Operation::Intersection)?;
-            if overlap.is_empty() {
+            if !overlap.is_empty() {
+                if report.matching.len() == MAX_COMPONENTS {
+                    return Err(Stop::WorkLimit);
+                }
+                report.matching.push(MatchingComponent { zone: zone.id, component, bounds_nm: bounds(&overlap)? });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Attribute the proved deficit to actual other-net zones. Only claim absent zone fill after
+/// subtracting every relevant foreign island; a partially processed residual is not a void.
+fn deficit_evidence(fill: &Fill, layer: Uuid, net: Uuid, missing: &Regions, report: &mut Coverage, canceled: Option<&AtomicBool>) -> Checked<()> {
+    let mut budget = Budget::new(MAX_EVIDENCE_BOOLEANS, canceled);
+    let missing_bounds = bounds(missing)?;
+    let mut voids = missing.clone();
+    for (_, zone) in on_layer(fill, layer).filter(|(_, zone)| zone.net != net) {
+        for island in &zone.islands {
+            budget.scan()?;
+            if !cuts::near(missing_bounds, bounds(&island.region)?, cuts::BOUND_RESERVE_NM) {
                 continue;
             }
-            let component = fill
-                .island_component(zone_index, island_index)
-                .ok_or_else(|| Stop::Unavailable("Reference fill island has no completed graph component.".into()))?;
-            if components.insert(component) {
-                if report.matching.len() < MAX_COMPONENTS {
-                    report.matching.push(MatchingComponent { zone: zone.id, component, bounds_nm: bounds(&overlap)? });
-                } else {
-                    report.evidence_truncated = true;
+            if report.findings.len() == MAX_FINDINGS {
+                return Err(Stop::WorkLimit);
+            }
+            let overlap = budget.boolean(missing, &island.region, Operation::Intersection)?;
+            if !overlap.is_empty() {
+                append_findings(report, &budget, FindingKind::WrongNet { zone: zone.id, net: zone.net }, &overlap)?;
+                if !voids.is_empty() {
+                    voids = budget.boolean(&voids, &island.region, Operation::Difference)?;
                 }
             }
-            if !missing.is_empty() {
-                missing = budget.boolean(&missing, &island.region, Operation::Difference)?;
-            }
         }
     }
-    budget.sample()?;
-    if missing.is_empty() {
-        report.state = State::Covered;
-        return Ok(());
-    }
+    append_findings(report, &budget, FindingKind::NoZoneFill, &voids)
+}
 
-    append_findings(report, budget, FindingKind::MissingExpected, &missing)?;
-    let missing_bounds = bounds(&missing)?;
-    let mut voids = missing.clone();
-    for (zone, island, envelope) in foreign {
-        if !cuts::near(missing_bounds, envelope, cuts::BOUND_RESERVE_NM) {
-            continue;
-        }
-        let overlap = budget.boolean(&missing, &island.region, Operation::Intersection)?;
-        if !overlap.is_empty() {
-            append_findings(report, budget, FindingKind::WrongNet { zone: zone.id, net: zone.net }, &overlap)?;
-            if !voids.is_empty() {
-                voids = budget.boolean(&voids, &island.region, Operation::Difference)?;
-            }
-        }
+/// Only advisory exhaustion preserves the proved verdict; cancellation and checked failures
+/// invalidate the report rather than disguising bad geometry or provenance as omitted detail.
+fn advisory_truncated(result: Checked<()>) -> Result<bool, String> {
+    match result {
+        Ok(()) => Ok(false),
+        Err(Stop::WorkLimit) => Ok(true),
+        Err(error) => Err(error.message()),
     }
-    append_findings(report, budget, FindingKind::NoZoneFill, &voids)?;
-    budget.sample()?;
-    report.state = State::Uncovered;
-    Ok(())
 }
 
 /// Retain one navigable envelope per connected piece, never more than the response budget.

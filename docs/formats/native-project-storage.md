@@ -379,7 +379,8 @@ are unchanged. Without intent, the writer selects the previous format as before.
   order; below means toward the back. The layers must belong to the board's
   copper stack. Adjacency and specific copper roles are not required.
 - `reviewed_lineage` optionally stores `{ "binding": selector, "splits_seen": n }`
-  for bindings reviewed after a net split. Selectors are
+  when a new or changed binding selects a net with existing split descendants,
+  or when an unchanged binding is explicitly reaffirmed after a split. Selectors are
   `{ "kind": "plane_default", "layer": UUID }` or
   `{ "kind": "profile_side", "profile": UUID, "signal_layer": UUID, "side": "above" | "below" }`.
   Rows sort by kind (defaults first), then by their UUID keys and side (above

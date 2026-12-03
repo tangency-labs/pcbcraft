@@ -18,7 +18,8 @@ pub const PREVIEW_BOARD_SETUP: &str = "pcb.preview_board_setup";
 /// Revoke the named session-local setup review without an authored edit.
 pub const CANCEL_BOARD_SETUP_PREVIEW: &str = "pcb.cancel_board_setup_preview";
 const MAX_REPORT_BYTES: usize = 8 * 1024 * 1024;
-// Bound the complete changes list independently of report metadata and refusal text.
+// Keep the affected layer/object review bounded independently of the typed reference records.
+// Those records have model limits and still count towards the complete transport envelope.
 const MAX_CHANGES_BYTES: usize = 2 * 1024 * 1024;
 
 /// Changes to stable layer identities and physical copper positions.
@@ -233,8 +234,8 @@ fn changes(
         affected_objects: Vec::new(),
         affected_groups: before.stackup.layer_groups.iter().filter(|group| !after.stackup.layer_groups.contains(group)).cloned().collect(),
         pruned_group_memberships,
-        reference_intent: request.reference_intent.as_ref().filter(|intent| *intent != project.board.reference_intent.intent()).cloned(),
-        review_reference_bindings: request.review_reference_bindings.clone(),
+        reference_intent: None,
+        review_reference_bindings: Vec::new(),
     };
     let mut budget = ReportSize::new(MAX_CHANGES_BYTES);
     serde_json::to_writer(&mut budget, &report).map_err(report_budget)?;
@@ -284,6 +285,10 @@ fn changes(
     }
     objects.sort_by(|a, b| (a.kind, &a.id).cmp(&(b.kind, &b.id)));
     report.affected_objects = objects;
+    // These typed, size-limited inputs are not enumerated affected objects. Keep the complete
+    // choices in both the report and its cached request; MAX_REPORT_BYTES still caps the reply.
+    report.reference_intent = request.reference_intent.as_ref().filter(|intent| *intent != project.board.reference_intent.intent()).cloned();
+    report.review_reference_bindings = request.review_reference_bindings.clone();
     Ok(report)
 }
 

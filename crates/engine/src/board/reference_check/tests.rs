@@ -194,6 +194,79 @@ fn same_slot_pending_to_ready_is_a_historical_observation() {
     assert!(row.get("geometry").is_none());
 }
 
+/// Releasing an obsolete native checker at its fill phase cannot replace the completed slot
+/// for the edited schematic, even though the obsolete worker has not seen cancellation.
+#[test]
+fn late_design_check_cannot_reclaim_current_reference_fill() {
+    let (mut s, layers, nets) = fixture();
+    add_stock(&mut s);
+    add_zone(&mut s, layers[0], nets[0]);
+    let target = view(&s).target;
+    let mut old = s.design_check_job(&json!({"board":target.board})).unwrap();
+    while old.progress().stage != "Dimensions and shorts" {
+        assert!(!old.step(4096));
+    }
+    edit(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":175_000_000,"y_nm":25_400_000}));
+    assert!(!old.source().is_current(&s));
+    let mut current = s.prepare_zone_fill(target, false).unwrap();
+    assert!(current.step(1));
+    let current_fill = current.take_result().unwrap().unwrap();
+    let params = manual(&s, json!({"above":{"layer":layers[0],"net":nets[0]}}));
+    let mut held = s.reference_check_job(&params).unwrap();
+    let before = s.execute(CHECK, &params).unwrap();
+    assert_eq!(before["reference_copper"]["references"][0]["geometry"]["state"], "covered");
+
+    assert!(!old.step(4096));
+    assert_eq!(old.progress().stage, "Copper clearance");
+    assert_eq!(s.zone_fill_status(target).unwrap()["zone_fill"]["result"]["state"], "ready");
+    let (generation, live_fill) = view(&s).completed_zone_fill().unwrap();
+    assert_eq!(before["reference_copper"]["fill_generation"], generation);
+    assert!(Arc::ptr_eq(&current_fill, &live_fill));
+    assert!(held.source().is_current(&s));
+    assert!(held.step());
+    assert_eq!(held.take_report().unwrap().reply(held.source()), before);
+    assert_eq!(s.execute(CHECK, &params).unwrap(), before);
+}
+
+/// Two sessions sharing the immutable history can disagree on the active fill input. A normal
+/// request on the second session replaces the slot without an explicit unfill/repour on the first.
+/// Never publish completed Ready evidence from the replaced slot, including after its source is refilled.
+#[test]
+fn ready_reference_authority_requires_exact_matching_slot() {
+    let (mut s, layers, nets) = fixture();
+    add_stock(&mut s);
+    add_zone(&mut s, layers[0], nets[0]);
+    let target = view(&s).target;
+    let mut pour = s.prepare_zone_fill(target, false).unwrap();
+    assert!(pour.step(1));
+    let drc = s.design_check_job(&json!({"board":target.board})).unwrap();
+    let params = manual(&s, json!({"above":{"layer":layers[0],"net":nets[0]}}));
+    let mut completed = s.reference_check_job(&params).unwrap();
+    let mut retained = s.reference_check_job(&params).unwrap();
+    assert!(completed.step() && retained.step());
+    let report = retained.take_report().unwrap();
+    let generation = report.fill_generation.unwrap();
+    assert!(retained.source().is_current(&s));
+
+    let mut alternate = Session::default();
+    alternate.open_snapshot(s.snapshot().unwrap());
+    edit(&mut alternate, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":175_000_000,"y_nm":25_400_000}));
+    alternate.prepare_zone_fill(target, false).unwrap();
+    assert!(!pour.source().is_current(&s));
+    assert!(!drc.source().is_current(&s));
+    assert!(!s.fail_zone_fill(pour.source(), "Late host failure must not reclaim the slot".into()));
+    assert!(!retained.source().is_current(&s));
+    assert!(completed.take_report().is_none());
+    assert_eq!(s.execute(CHECK, &params).unwrap()["reference_copper"]["references"][0]["status"], "pending");
+
+    let mut replacement = s.prepare_zone_fill(target, false).unwrap();
+    assert!(replacement.step(1));
+    let fresh = s.execute(CHECK, &params).unwrap();
+    assert_eq!(fresh["reference_copper"]["references"][0]["geometry"]["state"], "covered");
+    assert_ne!(fresh["reference_copper"]["fill_generation"], generation);
+    assert!(!retained.source().is_current(&s));
+}
+
 /// An authored layer cannot be interpreted as empty after a failed real fill or net retirement.
 #[test]
 fn failed_fill_and_unresolved_authored_zone_are_not_modeled_absences() {

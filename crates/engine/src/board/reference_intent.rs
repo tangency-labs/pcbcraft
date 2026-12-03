@@ -13,7 +13,10 @@ use crate::nets::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Weak},
+};
 use uuid::Uuid;
 
 /// A whole-layer plane-net expectation. Changing it never creates or retargets copper.
@@ -356,8 +359,7 @@ pub(crate) struct ReviewedLineage {
 
 /// The board snapshot owns last-reviewed lineage next to the editable choices. Only the latter
 /// are exposed to Setup editors; updates attest from the addressed registry, not caller claims.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(try_from = "StoredIntentRecords")]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct StoredReferenceIntent {
     intent: ReferenceIntent,
     reviewed_lineage: Vec<ReviewedLineage>,
@@ -372,6 +374,14 @@ struct StoredIntentRecords {
     profiles: Vec<ReferenceProfile>,
     #[serde(default)]
     reviewed_lineage: Vec<ReviewedLineage>,
+}
+
+impl<'de> Deserialize<'de> for StoredReferenceIntent {
+    /// Native intent is a named object; reject positional encodings and keep duplicate-key checks.
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        let fields = crate::nets::intent::named::<_, StoredIntentRecords>(de)?;
+        Self::try_from(fields).map_err(serde::de::Error::custom)
+    }
 }
 
 impl TryFrom<StoredIntentRecords> for StoredReferenceIntent {
@@ -487,7 +497,128 @@ fn validate_net(registry: &Registry, net: Uuid, allow_historical: bool) -> Resul
     }
 }
 
+/// Process-local cache basis for active reference net names and lineage. It retains neither a
+/// project snapshot nor a graph and cannot be used as electrical authority or serialized.
+#[derive(Debug)]
+pub struct ReferenceNetBasis {
+    board: super::view::BoardTarget,
+    registry: Weak<Registry>,
+    components: Weak<BTreeMap<u64, crate::PartInstance>>,
+    sheets: Weak<Vec<crate::sheets::SchematicSheet>>,
+}
+
+impl ReferenceNetBasis {
+    /// Compare authored inputs, not the disposable graph caches (which a board-only edit can
+    /// invalidate in a project with named nets). An expired old input is conservatively different.
+    pub fn is_current(&self, board: BoardView<'_>) -> bool {
+        let project = board.project();
+        self.board == board.target
+            && self.registry.as_ptr() == Arc::as_ptr(&project.net_registry)
+            && self.components.as_ptr() == Arc::as_ptr(&project.components)
+            && (self.sheets.as_ptr() == Arc::as_ptr(&project.sheets)
+                || self.sheets.upgrade().is_some_and(|previous| {
+                    previous.len() == project.sheets.len()
+                        && previous.iter().zip(project.sheets.iter()).all(|(old, new)| {
+                            old.sheet_id == new.sheet_id
+                                && old.sheet_name == new.sheet_name
+                                && old.occurrence_id == new.occurrence_id
+                                && Arc::ptr_eq(&old.symbols, &new.symbols)
+                                && Arc::ptr_eq(&old.wires, &new.wires)
+                                && Arc::ptr_eq(&old.junctions, &new.junctions)
+                                && Arc::ptr_eq(&old.labels, &new.labels)
+                                && Arc::ptr_eq(&old.net_labels, &new.net_labels)
+                                && Arc::ptr_eq(&old.subsheets, &new.subsheets)
+                        })
+                }))
+    }
+}
+
+/// The current display name of an eligible registered net, not a derived or historical target.
+#[derive(Clone, Copy, Debug)]
+pub struct ReferenceNetName<'a> {
+    pub id: Uuid,
+    pub name: &'a str,
+}
+
+/// A manual reference net choice attested against the current branch identities. This belongs
+/// to the view, not the board's saved per-binding reviews.
+#[derive(Debug)]
+pub struct ManualReferenceNet {
+    id: Uuid,
+    registry: Weak<Registry>,
+    branches: Vec<Uuid>,
+}
+
+impl ManualReferenceNet {
+    /// The exact chosen UUID, never a followed successor.
+    pub fn id(&self) -> Uuid {
+        self.id
+    }
+
+    /// Capture an active selection without resolving or following any historical UUID.
+    pub fn choose(board: BoardView<'_>, id: Uuid) -> Option<Self> {
+        let registry = &board.project().net_registry;
+        matches!(net_state(registry, id), Some(State::Active {})).then(|| Self {
+            id,
+            registry: Arc::downgrade(registry),
+            branches: lineage_branches(registry, id).collect(),
+        })
+    }
+
+    /// Retain an active choice only when no new meaningful lineage branch appeared. Undo can
+    /// remove branches; advance the local attestation so redo requires a fresh selection.
+    pub fn retain(&mut self, board: BoardView<'_>) -> bool {
+        let registry = &board.project().net_registry;
+        if self.registry.as_ptr() == Arc::as_ptr(registry) {
+            return true;
+        }
+        if !matches!(net_state(registry, self.id), Some(State::Active {})) {
+            return false;
+        }
+        let branches: Vec<_> = lineage_branches(registry, self.id).collect();
+        if branches.iter().any(|id| self.branches.binary_search(id).is_err()) {
+            return false;
+        }
+        self.branches = branches;
+        self.registry = Arc::downgrade(registry);
+        true
+    }
+}
+
+/// Registry records are UUID sorted; lineage names exact meaningful successors of an edit.
+/// Branch identity (not just a count) also detects two different splits on alternate histories.
+fn lineage_branches(registry: &Registry, id: Uuid) -> impl Iterator<Item = Uuid> + '_ {
+    registry.records.iter().filter(move |record| record.lineage.iter().any(|parent| parent.net == Some(id))).map(|record| record.id)
+}
+
 impl<'a> BoardView<'a> {
+    /// Capture the source of active names without walking a graph or retaining its snapshot.
+    pub fn reference_net_basis(self) -> ReferenceNetBasis {
+        let project = self.project();
+        ReferenceNetBasis {
+            board: self.target,
+            registry: Arc::downgrade(&project.net_registry),
+            components: Arc::downgrade(&project.components),
+            sheets: Arc::downgrade(&project.sheets),
+        }
+    }
+
+    /// Enumerate active, exact reference nets. Names use the shared electrical display cache;
+    /// even a missing display label cannot hide a registered net or make it ineligible.
+    pub fn reference_net_names(self) -> impl Iterator<Item = ReferenceNetName<'a>> + 'a {
+        let project = self.project();
+        project.net_registry.records.iter().filter(|record| matches!(record.state, State::Active {})).map(move |record| {
+            let electrical = project.borrowed_electrical_connectivity();
+            let name = record
+                .anchors()
+                .filter_map(|anchor| project.anchor_endpoint(anchor))
+                .find_map(|endpoint| electrical.overview_net_index(endpoint))
+                .and_then(|index| electrical.borrowed_net_name(index))
+                .unwrap_or("Unresolved net");
+            ReferenceNetName { id: record.id, name }
+        })
+    }
+
     /// Borrow authored intent for this board, without inferring connections or promoting a net.
     pub fn reference_intent(self) -> &'a ReferenceIntent {
         self.project().board.reference_intent.intent()

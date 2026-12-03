@@ -268,6 +268,7 @@ impl Session {
         ClearanceQuery::from_geometry(
             &super::work::Source {
                 fill_authority: snapshot.fill_authority(),
+                fill_slot_stamp: None,
                 snapshot,
                 session: self.clearance_identity.clone(),
                 target,
@@ -319,6 +320,7 @@ impl ClearanceQuery {
         let source = super::work::Source {
             snapshot: self.authority.snapshot.clone(),
             fill_authority: self.authority.fill_authority.clone(),
+            fill_slot_stamp: None,
             session: self.authority.session.clone(),
             target: self.authority.target,
             opening: self.authority.opening,

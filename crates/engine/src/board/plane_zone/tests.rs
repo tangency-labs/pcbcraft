@@ -150,9 +150,11 @@ fn reviewed_plan_does_not_replay_in_another_session() {
 /// Rejected or stale reviews must leave the exact snapshot and both history stacks intact.
 fn refuses(s: &mut Session, command: &str, params: &Value) -> CommandError {
     let (revision, snapshot, undo, redo) = (s.revision(), s.snapshot().unwrap(), s.undo.len(), s.redo.len());
+    let fill = snapshot.fill_authority();
     let error = s.execute(command, params).unwrap_err();
     assert_eq!(s.revision(), revision);
     assert!(Arc::ptr_eq(&s.snapshot().unwrap(), &snapshot));
+    assert!(Arc::ptr_eq(&s.project().unwrap().fill_authority(), &fill));
     assert_eq!((s.undo.len(), s.redo.len()), (undo, redo));
     error
 }
@@ -224,57 +226,129 @@ fn strict_outline_refuses_missing_open_touching_and_invalid_stock() {
     assert!(refuses(&mut s, PREVIEW_PLANE_ZONE, &args).to_string().contains("Invalid Board Outline"));
 }
 
-/// Every foreign zone with numeric priority <= the proposal is identified, even if disjoint.
-/// Higher-priority foreign areas and another layer remain authored and are handled by normal fill.
+/// Add an explicit region through the ordinary paths, including optional authored holes.
+fn add_region(s: &mut Session, layer: Uuid, net: Uuid, ring: [[i64; 2]; 4], holes: &[[[i64; 2]; 4]], options: Options) -> Uuid {
+    let points = |ring: [[i64; 2]; 4]| ring.map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    let before: Vec<_> = view(s).zones().iter().map(|zone| zone.id).collect();
+    let holes: Vec<_> = holes.iter().copied().map(points).collect();
+    s.apply(
+        zones::ADD_ZONE,
+        &json!({"expected_revision":s.revision(),"layer":layer,"net":net,"points":points(ring),"holes":holes,"options":options}),
+    )
+    .unwrap();
+    view(s).zones().iter().find(|zone| !before.contains(&zone.id)).unwrap().id
+}
+
+/// Both command paths enforce occupied-layer refusal independently of the supplied digest.
+fn occupied_layer(s: &mut Session, mut args: Value, acceptance: &str, blocker: Uuid) -> String {
+    let error = refuses(s, PREVIEW_PLANE_ZONE, &args);
+    assert!(matches!(&error, CommandError::InvalidParams(_)));
+    let diagnostic = error.to_string();
+    assert!(diagnostic.contains(&blocker.to_string()), "{diagnostic}");
+    assert!(diagnostic.contains("explicit boundaries or holes"), "{diagnostic}");
+    args["acceptance"] = json!(acceptance);
+    assert_eq!(refuses(s, APPLY_PLANE_ZONE, &args).to_string(), diagnostic);
+    diagnostic
+}
+
+/// Existing same-net land isolation and a foreign zone whose islands are removed are both
+/// authored intent. The shortcut must refuse each independently, before or after filling.
 #[test]
-fn same_layer_priority_conflicts_refuse_and_higher_priority_is_preserved() {
+fn whole_board_shortcut_refuses_same_net_no_connection_and_removed_foreign_region() {
+    use crate::board::fill::RemovalReason;
+
     let (mut s, layer, net, foreign) = fixture();
     drawing(&mut s, &STOCK, true);
-    let [outside, inside] = [[[30_000_000, 30_000_000], [32_000_000, 30_000_000], [32_000_000, 32_000_000], [30_000_000, 32_000_000]], CUTOUT]
-        .map(|ring| ring.map(|[x_nm, y_nm]| Point { x_nm, y_nm }));
-    let other_layer = copper_layers(&s)[1];
-    for (layer, priority, points) in [(layer, 0, outside), (layer, 1, inside), (layer, 2, inside), (other_layer, 0, inside)] {
-        let options = Options { priority, connection: Connection::Solid, ..Options::default() };
-        s.apply(zones::ADD_ZONE, &json!({"expected_revision":s.revision(),"layer":layer,"net":foreign,"points":points,"options":options})).unwrap();
-    }
-    let foreign_zones = view(&s).zones().to_vec();
-    let options = Options { priority: 1, connection: Connection::Solid, ..Options::default() };
-    let args = params(&s, layer, options.clone());
-    let conflict = refuses(&mut s, PREVIEW_PLANE_ZONE, &args).to_string();
-    for zone in &foreign_zones {
-        assert_eq!(conflict.contains(&zone.id.to_string()), zone.layer == layer && zone.options.priority <= options.priority);
-    }
-    let blockers: Vec<_> = foreign_zones.iter().filter(|z| conflict.contains(&z.id.to_string())).map(|z| z.id).collect();
-    s.apply(zones::DELETE_ZONES, &json!({"expected_revision":s.revision(),"zones":blockers})).unwrap();
-    let args = params(&s, layer, options.clone());
-    let review = preview(&mut s, &args);
-    assert_eq!(review.plan.options.priority, options.priority);
-    let mut preserved: Vec<_> = foreign_zones
-        .iter()
-        .filter(|zone| zone.layer == layer && !blockers.contains(&zone.id))
-        .map(|zone| PreservedZone { zone: zone.id, net: zone.net, priority: zone.options.priority })
-        .collect();
-    preserved.sort_unstable_by_key(|zone| zone.zone);
-    assert_eq!(review.plan.preserved_foreign_zones, preserved);
-    assert!(!preserved.is_empty());
-    let change = accept(&mut s, args, &review);
-    assert!(change.created);
-    let retained: Vec<_> = foreign_zones.into_iter().filter(|zone| !blockers.contains(&zone.id)).collect();
-    for zone in retained {
-        assert!(view(&s).zones().contains(&zone));
+    let saved = s.snapshot().unwrap();
+    let args = params(&s, layer, Options::default());
+    let original = preview(&mut s, &args);
+    let no_connect = [[-2_000_000, 0], [20_000_000, 0], [20_000_000, 4_000_000], [-2_000_000, 4_000_000]];
+    let local = add_region(&mut s, layer, net, no_connect, &[], Options { priority: 10, connection: Connection::None, ..Options::default() });
+    let mut stale = args;
+    stale["acceptance"] = json!(original.acceptance);
+    assert!(matches!(refuses(&mut s, APPLY_PLANE_ZONE, &stale), CommandError::StaleRevision { .. }));
+    for connection in [Connection::Thermal, Connection::Solid, Connection::None] {
+        let args = params(&s, layer, Options { connection, ..Options::default() });
+        occupied_layer(&mut s, args, &original.acceptance, local);
     }
     let board = view(&s).target.board;
     s.execute(REFILL_ZONES, &json!({"board":board})).unwrap();
     let (_, fill) = view(&s).completed_zone_fill().unwrap();
-    let generated = fill.zones.iter().find(|zone| zone.id == change.zone && zone.net == net).unwrap();
-    let is_inside = |point| generated.islands.iter().any(|island| island.region.contains(point).unwrap() == Some(true));
-    assert!(!is_inside([11_000_000, 11_000_000])); // Existing high-priority foreign zone.
-    assert!(!is_inside([12_100_000, 11_000_000])); // Its ordinary inter-net clearance.
-    assert!(is_inside([13_000_000, 11_000_000]));
+    let local_fill = fill.zones.iter().find(|zone| zone.id == local).unwrap();
+    assert!(!local_fill.islands.is_empty() && local_fill.islands.iter().all(|island| island.contacts.is_empty()));
+    let args = params(&s, layer, Options::default());
+    occupied_layer(&mut s, args, &original.acceptance, local);
+    assert!(Arc::ptr_eq(&fill, &view(&s).completed_zone_fill().unwrap().1));
+
+    s.open_snapshot(saved);
+    let foreign_options = Options { priority: 10, min_island_area_nm2: 5_000_000_000_000, ..Options::default() };
+    let foreign_zone = add_region(&mut s, layer, foreign, CUTOUT, &[], foreign_options);
+    s.execute(REFILL_ZONES, &json!({"board":board})).unwrap();
+    let (_, fill) = view(&s).completed_zone_fill().unwrap();
+    let foreign_fill = fill.zones.iter().find(|zone| zone.id == foreign_zone).unwrap();
+    assert!(foreign_fill.islands.is_empty());
+    assert_eq!(foreign_fill.removed.len(), 1);
+    assert_eq!(foreign_fill.removed[0].reason, RemovalReason::MinimumArea);
+    let args = params(&s, layer, Options::default());
+    occupied_layer(&mut s, args, &original.acceptance, foreign_zone);
+    assert!(Arc::ptr_eq(&fill, &view(&s).completed_zone_fill().unwrap().1));
 }
 
-/// An unresolved same-layer foreign zone is not preserved, regardless of relative priority.
-/// A retired ordinary zone on another layer is outside this review and stays authored.
+/// Geometry, priorities and hole rings cannot grant an exception. Nearby zones on a different
+/// layer stay untouched and that layer's zones do not prevent creation after removing blockers.
+#[test]
+fn every_zone_on_the_selected_layer_blocks_but_other_layers_do_not() {
+    let (mut s, layer, net, foreign) = fixture();
+    drawing(&mut s, &STOCK, true);
+    let other = copper_layers(&s)[1];
+    let unaffected = add_region(&mut s, other, foreign, CUTOUT, &[], Options::default());
+    let args = params(&s, layer, Options::default());
+    let initial = preview(&mut s, &args);
+    let outside = [[30_000_000, 30_000_000], [32_000_000, 30_000_000], [32_000_000, 32_000_000], [30_000_000, 32_000_000]];
+    let holes = add_region(&mut s, layer, net, STOCK, &[CUTOUT], Options::default());
+    let disjoint = add_region(&mut s, layer, foreign, outside, &[], Options::default());
+    let args = params(&s, layer, Options { priority: 1, ..Options::default() });
+    let diagnostic = occupied_layer(&mut s, args, &initial.acceptance, holes);
+    assert!(diagnostic.contains(&disjoint.to_string()));
+    assert!(!diagnostic.contains(&unaffected.to_string()));
+    s.apply(zones::DELETE_ZONES, &json!({"expected_revision":s.revision(),"zones":[holes,disjoint]})).unwrap();
+    let retained = view(&s).zones()[0].clone();
+    let args = params(&s, layer, Options::default());
+    let review = preview(&mut s, &args);
+    assert!(accept(&mut s, args, &review).created);
+    assert_eq!(retained.id, unaffected);
+    assert!(view(&s).zones().contains(&retained));
+}
+
+/// An exact authored rectangle wins over both competing zones and a same-envelope settings
+/// mismatch. Confirmation after Remove pours changes no authored or derived state.
+#[test]
+fn exact_existing_proposal_wins_without_mutating_an_occupied_layer() {
+    let (mut s, layer, net, foreign) = fixture();
+    drawing(&mut s, &STOCK, true);
+    let altered = add_region(&mut s, layer, net, STOCK, &[], Options { priority: 10, ..Options::default() });
+    add_region(&mut s, layer, foreign, CUTOUT, &[], Options { priority: 20, ..Options::default() });
+    let args = params(&s, layer, Options::default());
+    let diagnostic = refuses(&mut s, PREVIEW_PLANE_ZONE, &args).to_string();
+    assert!(diagnostic.contains(&altered.to_string()) && diagnostic.contains("Edit it in Properties"));
+    let [a, b, c, d] = STOCK;
+    let exact = add_region(&mut s, layer, net, [c, b, a, d], &[], Options::default());
+    let args = params(&s, layer, Options::default());
+    let review = preview(&mut s, &args);
+    assert_eq!(review.plan.existing_zone, Some(exact));
+    let board = view(&s).target.board;
+    s.execute(UNFILL_ZONES, &json!({"board":board})).unwrap();
+    let (snapshot, undo, redo) = (s.snapshot().unwrap(), s.undo.len(), s.redo.len());
+    let fill = snapshot.fill_authority();
+    let change = accept(&mut s, args, &review);
+    assert_eq!(change, PlaneZoneChange { zone: exact, revision: review.expected_revision, created: false, fill_state: PlaneZoneFillState::Unfilled });
+    assert!(Arc::ptr_eq(&s.snapshot().unwrap(), &snapshot));
+    assert!(Arc::ptr_eq(&s.project().unwrap().fill_authority(), &fill));
+    assert_eq!((s.undo.len(), s.redo.len()), (undo, redo));
+}
+
+/// A retired same-layer zone reports its unresolved identity and the Properties recovery path.
+/// The same zone on an unselected layer is outside the shortcut's admission decision.
 #[test]
 fn retired_foreign_zone_refuses_both_preview_and_apply() {
     let mut s = Session::default();
@@ -303,34 +377,28 @@ fn retired_foreign_zone_refuses_both_preview_and_apply() {
     )
     .unwrap();
 
-    let points = CUTOUT.map(|[x_nm, y_nm]| Point { x_nm, y_nm });
-    let ordinary = Options { priority: 10, ..Options::default() };
-    s.apply(zones::ADD_ZONE, &json!({"expected_revision":s.revision(),"layer":layer,"net":foreign,"points":points,"options":ordinary})).unwrap();
-    let authored = view(&s).zones().to_vec();
     let args = params(&s, layer, Options::default());
-    let review = preview(&mut s, &args);
-    assert_eq!(review.plan.preserved_foreign_zones, [PreservedZone { zone: authored[0].id, net: foreign, priority: 10 }]);
+    let initial = preview(&mut s, &args);
+    let id = add_region(&mut s, layer, foreign, CUTOUT, &[], Options { priority: 10, ..Options::default() });
+    let authored = view(&s).zones().to_vec();
 
     connect(&mut s, 3, 4);
     assert_eq!(view(&s).zone_net_state(foreign), "retired");
-    let old = &authored[0];
     for priority in [0, 10, 11] {
-        let mut args = params(&s, layer, Options { priority, ..Options::default() });
-        let diagnostic = refuses(&mut s, PREVIEW_PLANE_ZONE, &args).to_string();
-        assert!(diagnostic.contains(&old.id.to_string()) && diagnostic.contains(&foreign.to_string()));
+        let args = params(&s, layer, Options { priority, ..Options::default() });
+        let diagnostic = occupied_layer(&mut s, args, &initial.acceptance, id);
+        assert!(diagnostic.contains(&foreign.to_string()));
         assert!(diagnostic.contains("retired") && diagnostic.contains("Properties"));
-        args["acceptance"] = json!(review.acceptance);
-        assert_eq!(refuses(&mut s, APPLY_PLANE_ZONE, &args).to_string(), diagnostic);
         assert_eq!(view(&s).zones(), authored);
     }
     let args = params(&s, other, Options::default());
     let review_other = preview(&mut s, &args);
-    assert!(review_other.plan.preserved_foreign_zones.is_empty());
     assert!(accept(&mut s, args, &review_other).created);
-    assert!(view(&s).zones().contains(old));
+    assert!(view(&s).zones().contains(&authored[0]));
     s.apply("edit.undo", &Value::Null).unwrap();
     assert_eq!(view(&s).zones(), authored);
     s.apply("edit.undo", &Value::Null).unwrap();
     let args = params(&s, layer, Options::default());
-    assert_eq!(preview(&mut s, &args).plan.preserved_foreign_zones, review.plan.preserved_foreign_zones);
+    let diagnostic = occupied_layer(&mut s, args, &initial.acceptance, id);
+    assert!(!diagnostic.contains("retired"));
 }

@@ -344,8 +344,9 @@ fn cancellation_and_replaced_sources_never_publish_partial_or_current_copper() {
     let new = s.prepare_zone_fill(target, false).unwrap();
     assert!(!old.source().is_current(&s));
     assert!(new.source().is_current(&s));
+    // The replaced slot no longer owns this work: don't even return obsolete local material.
     assert!(old.step(1));
-    assert!(old.take_result().unwrap().is_some());
+    assert!(old.take_result().unwrap().is_none());
     assert!(view(&s).filled_zones().is_none());
 }
 
@@ -683,6 +684,43 @@ fn browser_fill_failure_continues_other_checks_but_invalid_responses_fail() {
     assert!(job.accept_browser_zones(&response).is_err());
 }
 
+/// Browser DRC cannot consume a winning-looking reply when the same slot already recorded
+/// an unavailable fill; equal independently computed material may reuse the canonical winner.
+#[test]
+fn browser_checker_uses_only_canonical_same_slot_material() {
+    for failure in [false, true] {
+        let s = fixture(Connection::Solid, 0);
+        let target = view(&s).target;
+        let mut fill_job = s.prepare_zone_fill(target, false).unwrap();
+        let params = json!({"board":target.board});
+        let mut checker = s.design_check_job(&params).unwrap();
+        let request = checker.browser_zone_request().unwrap().unwrap();
+        let response = super::worker::execute(&request);
+        assert!(serde_json::from_str::<serde_json::Value>(&response).unwrap()["result"]["Ok"].is_object());
+        let expected = if failure {
+            assert!(s.fail_zone_fill(fill_job.source(), "Automatic fill worker failed".into()));
+            assert!(view(&s).filled_zones().unwrap().is_err());
+            None
+        } else {
+            let request = fill_job.worker_request().unwrap();
+            Some(fill_job.accept_worker_response(&super::worker::execute(&request)).unwrap().unwrap())
+        };
+        checker.accept_browser_zones(&response).unwrap();
+        assert!(checker.source().is_current(&s));
+        while !checker.step(32) {}
+        let report = checker.take_report().unwrap();
+        let unavailable = super::super::drc::Kind::ZoneFillUnavailable;
+        if let Some(expected) = expected {
+            assert!(!report.counts.contains_key(&unavailable));
+            assert!(Arc::ptr_eq(&view(&s).filled_zones().unwrap().unwrap(), &expected));
+        } else {
+            assert!(report.counts.contains_key(&unavailable));
+            assert_eq!(view(&s).filled_zones().unwrap().unwrap_err(), "Automatic fill worker failed");
+        }
+        assert_eq!(json!(report), s.check_design(&params).unwrap());
+    }
+}
+
 /// Incremental phases use the material accepted with zone diagnostics even after the shared
 /// slot is replaced. Hosts still reject jobs whose live authority has been revoked.
 #[test]
@@ -768,6 +806,67 @@ fn assigned_via_only_net_joins_its_zone_and_survives_report_worker_transport() {
     let index = geometry.lands.len() + v.tracks().len() + v.vias().iter().position(|v| v.id == via.id).unwrap();
     assert!(fill.zones.iter().any(|z| z.islands.iter().any(|i| i.contacts.contains(&index))));
     assert_eq!(v.copper_nets().unwrap().get(&via.id).map(String::as_str), Some("Via only fill"));
+    assert_eq!(crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
+}
+
+/// A via in an authored void must not join the plane, even with the same assigned net
+/// and a coincident zone envelope. Preserve another same-net via as a positive control.
+#[test]
+fn through_via_inside_explicit_void_is_not_joined_to_the_plane() {
+    let mut s = fixture(Connection::Solid, 0);
+    let v = view(&s);
+    let board = v.target;
+    let zone = v.zones()[0].clone();
+    let accepted = v.ratsnest().unwrap().lines[0].from.clone();
+    let key = (accepted.footprint, accepted.pad.number.as_str().to_owned());
+    let target = v.net_class_target_for_copper(&format!("{}:{}", key.0, key.1)).unwrap().unwrap();
+    let at = |x_nm, y_nm| Point { x_nm, y_nm };
+    let void = [at(11_000_000, 19_000_000), at(13_000_000, 19_000_000), at(13_000_000, 21_000_000), at(11_000_000, 21_000_000)];
+    s.execute(super::super::zones::SET_ZONE, &json!({"board":board.board,"zone":zone.id,"holes":[void],"expected_revision":s.revision()})).unwrap();
+    let inside = at(12_000_000, 20_000_000);
+    let outside = at(18_000_000, 20_000_000);
+    for point in [inside, outside] {
+        s.execute(crate::ADD_VIA, &json!({"board":board.board,"at":point,"target":target,"expected_revision":s.revision()})).unwrap();
+    }
+    s.execute(
+        crate::net_labels::ADD,
+        &json!({"name":"Foreign via control","style":"global","x_nm":-90_000_000,"y_nm":0,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let registry = s.project().unwrap().inspect_net_registry().unwrap();
+    let foreign_net = &registry["nets"].as_array().unwrap().iter().find(|row| row["name"] == "Foreign via control").unwrap()["anchor"];
+    let foreign = at(18_000_000, 26_000_000);
+    s.execute(
+        crate::ADD_VIA,
+        &json!({"board":board.board,"at":foreign,"target":{"kind":"derived","anchor":foreign_net},"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let bytes = crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    assert!(view(&s).filled_zones().is_none());
+    let mut job = s.prepare_zone_fill(board, false).unwrap();
+    job.cancellation().store(true, Ordering::Release);
+    assert!(job.step(1) && job.take_result().unwrap().is_none());
+    assert!(view(&s).filled_zones().is_none());
+    s.execute(REFILL_ZONES, &json!({"board":board.board})).unwrap();
+    let v = view(&s);
+    let fill = v.filled_zones().unwrap().unwrap();
+    let via = |point| v.vias().iter().find(|via| via.at == point).unwrap();
+    let root = |point| fill.copper.vias[&via(point).id];
+    assert_eq!(root(outside), fill.copper.pads[&key]);
+    assert_ne!(root(inside), root(outside));
+    assert_ne!(root(foreign), root(outside));
+    let keepout =
+        region(&Contour::capsule(foreign, foreign, via(foreign).diameter_nm as f64 / 2.0), v.effective_rules().values.clearance_nm).unwrap();
+    let outside_hit = Regions::circle([outside.x_nm + 200_000, outside.y_nm], 60_000).unwrap();
+    let bore_void = Regions::circle([inside.x_nm, inside.y_nm], 1_600_000).unwrap();
+    let islands = &fill.zones.iter().find(|filled| filled.id == zone.id).unwrap().islands;
+    assert!(islands.iter().any(|island| !clip(&island.region, &outside_hit, Operation::Intersection).unwrap().is_empty()));
+    for island in islands {
+        assert!(clip(&island.region, &bore_void, Operation::Intersection).unwrap().is_empty());
+        assert!(clip(&island.region, &keepout, Operation::Intersection).unwrap().is_empty());
+    }
+    s.execute(UNFILL_ZONES, &json!({"board":board.board})).unwrap();
+    assert!(view(&s).filled_zones().is_none());
     assert_eq!(crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
 }
 

@@ -25,7 +25,7 @@ pub(crate) mod reference;
 mod templates;
 pub mod worker;
 pub use cache::FillJob;
-pub(crate) use cache::{Cache, Observation as FillObservation};
+pub(crate) use cache::{Cache, Observation as FillObservation, SlotStamp};
 use cuts::{Cuts, near};
 use templates::{Keepout, Memo, Thermal};
 
@@ -47,7 +47,7 @@ pub const UNFILL_ZONES: &str = "pcb.unfill_zones";
 pub const INSPECT_FILL: &str = "pcb.inspect_zone_fill";
 
 /// Typed fill diagnostics retain their meaning independently of human-readable messages.
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ProblemKind {
     NetUnavailable,
     RemovedIslandPads,
@@ -57,7 +57,7 @@ pub enum ProblemKind {
 }
 
 /// An explicit zone problem; unavailable copper is never an empty successful fill.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Problem {
     pub kind: ProblemKind,
     pub zone: Uuid,
@@ -615,11 +615,20 @@ pub(super) fn diagnostics_with_fill(view: BoardView<'_>, geometry: &BoardGeometr
     if view.zones().is_empty() {
         return (view.filled_zones().and_then(Result::ok), Vec::new());
     }
-    let mut captured = None;
-    let inspect = |captured: &mut Option<Arc<Fill>>| -> Result<Vec<Problem>, String> {
-        let filled = view.fill_for_check()?;
-        *captured = Some(filled.clone());
-        let mut problems = filled.problems.clone();
+    match view.fill_for_check() {
+        Ok(fill) => {
+            let problems = diagnostics_for_fill(view, geometry, rules, &fill);
+            (Some(fill), problems)
+        }
+        Err(message) => (None, unavailable(view, message)),
+    }
+}
+
+/// Check the fill already captured by the caller. This never reads, claims or populates a
+/// live fill slot, and it keeps a diagnostic failure distinct from absent conductive copper.
+pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry, rules: super::rules::Values, fill: &Fill) -> Vec<Problem> {
+    let inspect = || -> Result<Vec<Problem>, String> {
+        let mut problems = fill.problems.clone();
         // A successful, source-matched pour has already applied the authoring clearance
         // and edge inset, including the numerical reserve. Repeat the geometric checks only
         // where a request asks for more than the corresponding cuts guaranteed.
@@ -628,7 +637,7 @@ pub(super) fn diagnostics_with_fill(view: BoardView<'_>, geometry: &BoardGeometr
         let inset = (rules.edge_clearance_nm > authored_rules.edge_clearance_nm)
             .then(|| board_region(view)?.offset(-rules.edge_clearance_nm).map_err(|e| e.to_string()))
             .transpose()?;
-        for (index, zone) in filled.zones.iter().enumerate() {
+        for (index, zone) in fill.zones.iter().enumerate() {
             let authored = view.zones().iter().find(|z| z.id == zone.id).ok_or("Missing authored fill zone")?;
             for island in &zone.islands {
                 if let Some(inset) = &inset
@@ -645,7 +654,7 @@ pub(super) fn diagnostics_with_fill(view: BoardView<'_>, geometry: &BoardGeometr
                 // Check in the same deterministic priority order used to build the cuts.
                 // Expanding the earlier plane also avoids offsetting a more complex low-priority
                 // island that was already carved around that plane.
-                for other in filled.zones.iter().skip(index + 1).filter(|other| other.net != zone.net && other.layer == zone.layer) {
+                for other in fill.zones.iter().skip(index + 1).filter(|other| other.net != zone.net && other.layer == zone.layer) {
                     let guaranteed = zone.clearance_nm.max(other.clearance_nm);
                     if rules.clearance_nm <= guaranteed - CLEARANCE_RESERVE_NM {
                         continue;
@@ -683,11 +692,7 @@ pub(super) fn diagnostics_with_fill(view: BoardView<'_>, geometry: &BoardGeometr
         }
         Ok(problems)
     };
-    let problems = match inspect(&mut captured) {
-        Ok(problems) => problems,
-        Err(message) => unavailable(view, message),
-    };
-    (captured, problems)
+    inspect().unwrap_or_else(|message| unavailable(view, message))
 }
 
 /// Associate a valid-source calculation failure with authored zone intent, without inventing copper.
