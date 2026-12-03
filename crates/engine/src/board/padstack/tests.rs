@@ -610,6 +610,32 @@ fn windowed_paste_openings_report_invalid_geometry() {
     valid.validate().unwrap();
 }
 
+/// A reference land with an out-of-range width is reported as a validation error before it is
+/// placed, so negating `i64::MIN` cannot overflow.
+#[test]
+fn windowed_paste_openings_reject_an_invalid_reference_land_without_overflow() {
+    let mut definition = windowed_resistor();
+    definition.pads[0].width_nm = i64::MIN;
+    let pad = &definition.pads[0];
+    let stack = pad.pad_stack.as_deref().unwrap();
+    let error = stack.validate_paste_openings(pad).unwrap_err();
+    assert!(error.contains("copper land with a positive size"), "unexpected error: {error}");
+    assert!(!pad.valid());
+}
+
+/// A component-side pad has no opposite-face copper, so opposite-face windows are refused even
+/// though they would fit on the mounting land. The same windows on the mounting face pass.
+#[test]
+fn windowed_paste_openings_reject_opposite_face_on_component_side_pad() {
+    let mut definition = windowed_resistor();
+    assert_eq!(definition.pads[0].copper, CopperBinding::ComponentSide);
+    definition.pads[0].pad_stack = Some(Box::new(PadStack { opposite_paste_openings: windows(), ..PadStack::default() }));
+    let error = definition.validate().unwrap_err();
+    assert!(error.starts_with("pad 1 paste openings: ") && error.contains("no opposite-face copper"), "unexpected error: {error}");
+    assert!(!definition.pads[0].valid());
+    windowed_resistor().validate().unwrap();
+}
+
 /// A placed 2×2 window pattern flashes four openings on the mounting paste layer, adds no
 /// copper and follows a flip to the bottom paste layer. The other pad keeps its single
 /// derived opening, and a board-local single opening replaces the pattern with one flash.

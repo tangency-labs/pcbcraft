@@ -146,7 +146,8 @@ pad with one opening keeps its format 9 `mounting_paste` or `opposite_paste`
 encoding. A face lists either one opening or several, not both. Each opening
 is a rectangle, rounded rectangle, circle or oval with a positive size. Its
 bounding rectangle must lie on the copper land of the same face: that face's
-copper override, otherwise the shared land. The land must be convex, so
+copper override, otherwise the shared land. A component-side pad has no
+opposite-face copper, so it cannot list opposite-face openings. The land must be convex, so
 compound, chamfered, trapezoid and concave lands cannot hold windows yet. Two
 openings must not overlap or touch. Process paste margins and ratios do not
 resize the openings.

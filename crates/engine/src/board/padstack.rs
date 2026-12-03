@@ -229,7 +229,10 @@ impl PadStack {
     /// aperture. Every opening is a rectangle, rounded rectangle, circle or oval with positive
     /// size and a valid offset; its bounding rectangle lies on the convex copper land of the same
     /// face (the face's copper override, else the shared land); and no two openings overlap or
-    /// touch. Process paste margins do not resize them. Returns the first rule broken.
+    /// touch. A component-side pad has no opposite-face copper, so it rejects opposite-face
+    /// openings. The reference land's own size and offset are checked before it is placed, so an
+    /// out-of-range land is reported instead of overflowing. Process paste margins do not resize
+    /// the openings. Returns the first rule broken.
     pub(crate) fn validate_paste_openings(&self, pad: &super::definition::RectPad) -> Result<(), &'static str> {
         for mounting in [true, false] {
             let openings = self.paste_openings(mounting);
@@ -243,9 +246,15 @@ impl PadStack {
             if single.is_some() {
                 return Err("a face uses either one paste opening or a list of openings, not both");
             }
+            if !mounting && pad.copper == CopperBinding::ComponentSide {
+                return Err("separate paste openings need a copper land on the same face; a component-side pad has no opposite-face copper");
+            }
             let reference = self.paste_reference_land(pad, mounting).ok_or("separate paste openings need a copper land on the same face")?;
             if reference.geometry.shape.uses_analytic_material() || reference.geometry.shape.needs_concave_format() {
                 return Err("separate paste openings need a convex rectangle, rounded rectangle, circle, oval or polygon land");
+            }
+            if !reference.valid(pad.center, None) {
+                return Err("separate paste openings need a copper land with a positive size and an offset within bounds");
             }
             let land = reference.place(pad.center, &|point| point).ok_or("the copper land offset is outside native bounds")?;
             let contour = land.contour();
