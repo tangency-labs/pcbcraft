@@ -1115,3 +1115,68 @@ fn a_net_locality_direct_net_tie_contact_is_not_an_affected_short() {
         }
     }
 }
+
+/// On a standalone board a track can carry its own board-local net. A relation island whose
+/// second net comes only from such a track is shorted for relation checks, as it is for the
+/// copper short check. Deleting a branch of that island refuses atomically through the relation
+/// preview, the command and the budgeted copper job; with the track clear of the pad the same
+/// delete applies.
+#[test]
+fn a_net_locality_board_local_track_net_is_an_affected_short() {
+    const SOURCE: &str = r#"(kicad_pcb (version 20260206)
+        (footprint "Original:Test" (layer "F.Cu") (at 10 10) (property "Reference" "R1")
+            (pad "1" smd circle (at 0 0) (size 0.8 0.8) (layers "F.Cu") (net "alpha")))
+        (segment (start 13 10) (end 16 10) (width 0.25) (layer "F.Cu") (net "beta"))
+        (segment (start 16 10) (end 16 14) (width 0.25) (layer "F.Cu") (net "beta")))"#;
+    for (touches, path) in [(true, 0), (true, 1), (true, 2), (false, 0), (false, 1), (false, 2)] {
+        let mut project = crate::kicad_import::board::import_standalone("Standalone", SOURCE, &mut |_| None).unwrap().project;
+        let target = project.board_target().unwrap();
+        let center = project.board_view(target).unwrap().footprints().next().unwrap().pads[0].center;
+        if touches {
+            // Import refuses connected copper on two nets, so the stored track is joined to the pad afterwards.
+            let board = Arc::make_mut(&mut Arc::make_mut(&mut project).board);
+            let track = board.tracks.iter_mut().find(|track| track.start.y_nm == track.end.y_nm).unwrap();
+            let distance = |p: Point| (p.x_nm - center.x_nm).abs() + (p.y_nm - center.y_nm).abs();
+            let end = if distance(track.start) < distance(track.end) { &mut track.start } else { &mut track.end };
+            *end = center;
+        }
+        let mut s = Session::default();
+        s.open_snapshot(project);
+        assert_eq!(shorts(&s, 0).len(), usize::from(touches), "the copper short check reads the board-local track net");
+        let reference = pick(&mut s, 0, "pad.center", Some("1"));
+        add(&mut s, "horizontal", origin(), reference);
+        let branch = view(&s).tracks().iter().find(|track| track.start.x_nm == track.end.x_nm).unwrap().id;
+        let board = view(&s).target.board;
+        let (saved, revision) = (bytes(&s), s.revision());
+        let attempt = |s: &mut Session| -> Result<Value, crate::CommandError> {
+            match path {
+                0 => run(s, PREVIEW, json!({"intent":{"command":"pcb.delete_items","params":{"items":{"tracks":[branch]}}}})),
+                1 => run(s, crate::DELETE_TRACKS, json!({"board":board,"tracks":[branch]})),
+                _ => {
+                    let mut job =
+                        s.prepare_copper_edit(crate::DELETE_TRACKS, &json!({"board":board,"tracks":[branch],"expected_revision":s.revision()}))?;
+                    while !job.step(16) {}
+                    let edit = job.take_result()?.expect("a finished job holds its result");
+                    s.commit_copper_edit(edit).map(Value::from)
+                }
+            }
+        };
+        if touches {
+            let error = unchanged(&mut s, attempt);
+            assert_eq!(error.details()["reason"], "affected_short", "path {path}: {error:?}");
+            let details = error.details();
+            let mut nets: Vec<_> = details["rows"]["nets"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+            nets.sort_unstable();
+            assert_eq!(nets, ["alpha", "beta"], "path {path}");
+            assert_eq!(bytes(&s), saved);
+        } else {
+            let result = attempt(&mut s).unwrap();
+            if path == 0 {
+                run(&mut s, super::commands::APPLY, super::tests::decision(&result["relation_preview"])).unwrap();
+            }
+            assert!(s.revision() > revision, "path {path}");
+            assert_eq!(view(&s).tracks().len(), 1, "path {path}");
+            assert!(shorts(&s, 0).is_empty());
+        }
+    }
+}

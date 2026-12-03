@@ -117,6 +117,7 @@ struct Copper<'a> {
     lands: Cow<'a, [track::Land]>,
     tracks: &'a [Track],
     vias: &'a [Via],
+    local: &'a board::local_nets::LocalNets,
     land_nodes: Vec<LandNode>,
     via_nodes: Vec<ViaNode<'a>>,
     land_index: HashMap<(String, String, usize), usize>,
@@ -137,7 +138,7 @@ impl<'a> Copper<'a> {
         };
         let (tracks, vias) = (view.tracks(), view.vias());
         let memberships = project.board_intent_memberships();
-        // Tracks carry no intrinsic membership; pass no tracks so we only allocate for lands + vias.
+        // Only lands and vias are allocated here; a track's board-local net is read by ID on demand.
         let net = board::via_nets::node_membership(project, &lands, &[], vias, &memberships);
         let layers = (!vias.is_empty()).then(|| {
             canonical_layers(
@@ -181,24 +182,24 @@ impl<'a> Copper<'a> {
                 binding: Binding::Via { state, target: (state == "active").then_some(via.net_assignment).flatten() },
             });
         }
-        Some(Self { lands, tracks, vias, land_nodes, via_nodes, land_index, via_index, memberships })
+        Some(Self { lands, tracks, vias, local: &project.board.local_nets, land_nodes, via_nodes, land_index, via_index, memberships })
     }
 
-    /// Return the electrical net membership for a land or via graph index, or `None`
-    /// for tracks, which have no intrinsic net binding.
+    /// Return the intrinsic net membership for a graph index, matching native copper checks:
+    /// pad or via intent, and for tracks only a board-local net assigned to the track ID.
     fn node_net(&self, index: usize) -> Option<usize> {
         if index < self.lands.len() {
             self.land_nodes[index].net
         } else if index < self.lands.len() + self.tracks.len() {
-            None
+            self.local.copper(self.tracks[index - self.lands.len()].id)
         } else {
             self.via_nodes[index - self.lands.len() - self.tracks.len()].net
         }
     }
 
     /// Compare the partition on the same local land/via nodes, not net names, ordinal changes or
-    /// remote peers. Tracks have fixed binding and no intrinsic net; new tracks are already marked
-    /// physically changed before this check runs.
+    /// remote peers. Tracks have a fixed binding, and a board-local track net stays with the track
+    /// ID; new tracks are already marked physically changed before this check runs.
     fn electrical_changed(&self, before: &Self, group: &[usize]) -> bool {
         let n_lands = self.lands.len();
         let n_tracks = self.tracks.len();
