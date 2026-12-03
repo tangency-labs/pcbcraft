@@ -16,6 +16,7 @@ use crate::{
 };
 
 mod archive;
+pub(crate) mod assets;
 pub use archive::ArchiveEncoder;
 mod documents;
 pub(crate) use documents::{BoardSizeCheck, check_board_document_size};
@@ -515,6 +516,9 @@ impl Encoder {
     /// drawings, rotation, active footprint and designator locks, test-point marks, occurrence IDs,
     /// sheet paper, net classes, and part groups require split documents or an archive; refuse loss.
     pub fn new(project: Arc<Project>) -> Result<Self, String> {
+        if !project.asset_payloads.is_empty() {
+            return Err("Binary project assets require split documents or a packed archive.".into());
+        }
         if project.board.has_test_points() {
             return Err("legacy diagnostic encoding cannot represent test-point marks; use split documents".into());
         }
@@ -1112,6 +1116,7 @@ fn validate_with_hierarchy(
         schematic_packages: Arc::default(),
         board: Arc::new(layout),
         named_graph: Arc::default(),
+        asset_payloads: Arc::default(),
         board_graphics: Arc::default(),
         board_fill: Arc::default(),
         upgraded_from,

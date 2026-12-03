@@ -715,7 +715,7 @@ fn route_target(
     let free = camera.unsnapped(pointer, rect);
     let pads = view.footprints().flat_map(|footprint| footprint.pads).filter_map(|pad| {
         let land = pad.copper_land_on(layer?)?;
-        let corners = land.corners.map(|corner| camera.screen(corner, rect));
+        let corners = land.bounds_points().map(|corner| camera.screen(corner, rect));
         let over = egui::Rect::from_points(&corners).expand(1.).contains(pointer) && land.contains_point(free);
         let center = if pad.through_hole { pad.center } else { land.center };
         let distance = camera.screen(center, rect).distance(pointer);
@@ -1010,8 +1010,14 @@ pub(super) fn interact(
                 segments: Vec::new(),
                 vias: vec![at],
             });
-            let mut params =
-                json!({"at":at,"via_diameter_nm":state.via_diameter_nm,"via_drill_nm":state.via_drill_nm,"expected_revision":source.revision});
+            // Leave defaults to the engine, which can discover a zone net during placement.
+            let mut params = json!({"at":at,"expected_revision":source.revision});
+            if let Some(diameter) = state.via_diameter_override {
+                params["via_diameter_nm"] = json!(diameter);
+            }
+            if let Some(drill) = state.via_drill_override {
+                params["via_drill_nm"] = json!(drill);
+            }
             if let Some(target) = &state.via_target {
                 params["target"] = json!(target);
             }

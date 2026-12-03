@@ -11,8 +11,8 @@
 //! and solder mask checks.
 use super::{
     clearance::{BoardGeometry, Object as Item},
+    footprint_rule_area::{CopperKeepouts, Restriction},
     geometry::Contour,
-    setup::LayerPurpose,
     track::Land,
     update::TerminalKey,
     view::BoardView,
@@ -75,6 +75,7 @@ pub enum Kind {
     OutsideBoard,
     EdgeClearance,
     CourtyardOverlap,
+    RuleArea,
 }
 
 /// Intended membership participating in a short. `net` is snapshot-local accepted or logical
@@ -316,7 +317,12 @@ impl BoardView<'_> {
     fn check_design_resolved(self, effective: super::rules::Effective) -> Report {
         let rules = effective.values;
         let mut found = Findings::default();
-        let geometry = match self.require_no_teardrops().and_then(|()| BoardGeometry::try_with_arcs(self)) {
+        let geometry = match self
+            .require_post_machining_support()
+            .and_then(|()| self.require_pad_group_drc_support())
+            .and_then(|()| self.require_no_teardrops())
+            .and_then(|()| BoardGeometry::try_with_arcs(self))
+        {
             Ok(geometry) => geometry,
             Err(message) => return self.unsupported_geometry(&effective, message),
         };
@@ -359,12 +365,39 @@ impl BoardView<'_> {
             }
         }
 
-        self.check_outline(items, rules, class_rules.as_ref(), &mut found);
-        self.check_courtyards(&mut found);
+        let keepouts = CopperKeepouts::new(self);
+        match &keepouts {
+            Ok(keepouts) => Self::check_copper_keepouts(keepouts, items, &mut found),
+            Err(message) => Self::rule_area_error(message.clone(), &mut found),
+        }
+        Self::check_outline(&self.outline_edges(), items, rules, class_rules.as_ref(), &mut found);
+        self.check_courtyards(keepouts.as_ref().ok(), &mut found);
 
         let mut report = found.finish(rules, effective.sources);
         report.class_rules = class_rules;
         report
+    }
+
+    fn check_copper_keepouts(keepouts: &CopperKeepouts, items: &[Item], found: &mut Findings) {
+        for item in items {
+            let Some(restriction) = Restriction::for_copper(item.kind) else { continue };
+            for hit in keepouts.matches(&item.contour, &item.layers, restriction, None) {
+                match hit {
+                    Ok((owner, name)) => found.push(Violation {
+                        kind: Kind::RuleArea,
+                        message: format!("Restricted copper overlaps {name}."),
+                        at: item.at,
+                        items: vec![owner.into(), item.name.clone()],
+                        nets: Vec::new(),
+                    }),
+                    Err(message) => Self::rule_area_error(message, found),
+                }
+            }
+        }
+    }
+
+    fn rule_area_error(message: String, found: &mut Findings) {
+        found.push(Violation { kind: Kind::UnsupportedGeometry, message, at: Point { x_nm: 0, y_nm: 0 }, items: Vec::new(), nets: Vec::new() });
     }
 
     /// Check authored track/via dimensions without preparing connectivity or changing state.
@@ -414,6 +447,21 @@ impl BoardView<'_> {
 
     /// Report slot and layer-specific pad ring minima on the resolved copper geometry.
     fn check_plated_rings(self, lands: &[Land], rules: Rules, context: Option<&super::class_rules::Context>, found: &mut Findings) {
+        if let Ok(mouths) = self.plated_recess_mouths() {
+            for mouth in mouths {
+                let key = format!("{}:{}", mouth.id, mouth.pad);
+                let minimum = context.map_or(rules, |context| context.limits_for(&key, rules)).min_annular_ring_nm;
+                if mouth.ring_nm < minimum as f64 {
+                    found.push(Violation {
+                        kind: Kind::AnnularRing,
+                        message: format!("Plated recess annular ring is {}, below the {} minimum", mm(mouth.ring_nm), mm(minimum as f64)),
+                        at: mouth.center,
+                        items: vec![key],
+                        nets: Vec::new(),
+                    });
+                }
+            }
+        }
         for land in lands {
             let (kind, ring) = if let Some(slot) = land.plated_slot {
                 ("Plated slot", slot.annular_ring_nm(&land.contour()))
@@ -442,15 +490,23 @@ impl BoardView<'_> {
     /// capped at [`MAX_LISTED`] (1,000); `report.total > report.violations.len()` indicates
     /// truncation. Only `violations`, `counts` and `total` carry meaning on the returned
     /// [`Report`] (`rules` is default and `sources` is empty). Does not run clearance, dimension,
-    /// outline or courtyard DRC checks; refuses teardrop boards.
+    /// outline or courtyard DRC checks. Requires a complete unbroken conductor projection.
     pub fn copper_shorts(self) -> Result<Report, String> {
+        self.require_pad_group_support()?;
         self.require_no_teardrops()?;
+        if self.project().board.definitions.values().any(|definition| definition.non_plated_holes.iter().any(|hole| !hole.machining.is_empty()))
+            && self.machined_recesses_for(Some(false)).next().is_some()
+        {
+            return Err("Copper shorts cannot resolve non-plated post-machined holes.".into());
+        }
+        self.require_post_machining_support()?;
         let lands = super::track::lands(self);
+        lands.iter().try_for_each(Land::validate_material)?;
         let (tracks, vias, arcs) = (self.tracks(), self.vias(), self.arc_tracks());
         let arc_geoms = arcs.iter().map(super::arc::geometry::ArcGeometry::from_track).collect::<Result<Vec<_>, _>>()?;
         let items = super::track::CopperItems { lands: &lands, tracks, vias, arcs };
         let (copper, members) = super::track::islands_with_arc_geoms(items, &arc_geoms);
-        let members = super::track::with_pad_contacts(&lands, &copper, members);
+        let members = super::track::with_logical_pad_contacts(&lands, &copper, members, &super::pad_groups::DirectPadTies::capture(self));
         let mut found = Findings::default();
         self.collect_shorts(
             items,
@@ -585,9 +641,17 @@ impl BoardView<'_> {
     /// contours continue to nest by even-odd parity so a cut-out away from an overlap stays a
     /// cut-out and names its drawing. Penetration remains a finding at zero required clearance.
     /// Open outline paths still count as edges.
-    fn check_outline(self, items: &[Item], rules: Rules, context: Option<&super::class_rules::Context>, found: &mut Findings) {
-        let outline = self.outline_edges();
-        let Outline { drawn, polygons, ambiguous, edges, .. } = &outline;
+    fn check_outline(outline: &Outline, items: &[Item], rules: Rules, context: Option<&super::class_rules::Context>, found: &mut Findings) {
+        let Outline { drawn, polygons, ambiguous, edges, .. } = outline;
+        if let Some((at, ids, message)) = &outline.cutout_error {
+            found.push(Violation {
+                kind: Kind::AmbiguousOutline,
+                message: message.clone(),
+                at: *at,
+                items: ids.iter().map(Uuid::to_string).collect(),
+                nets: Vec::new(),
+            });
+        }
         if polygons.is_empty() {
             if !items.is_empty() || *drawn {
                 found.push(Violation {
@@ -649,9 +713,12 @@ impl BoardView<'_> {
     /// Report same-side footprints whose courtyard interiors overlap, through the checker shared
     /// with the resumable job. Touching courtyards pass; unsupported geometry is compared by its
     /// bounds and reported as conservative. Pairs follow placement order.
-    fn check_courtyards(self, found: &mut Findings) {
+    fn check_courtyards(self, keepouts: Option<&CopperKeepouts>, found: &mut Findings) {
         let courtyards: Vec<_> = self.footprints().filter_map(|footprint| courtyard::Courtyard::capture(&footprint)).collect();
         for (i, a) in courtyards.iter().enumerate() {
+            if let Some(keepouts) = keepouts {
+                a.check_rule_areas(self, keepouts, found);
+            }
             for b in &courtyards[i + 1..] {
                 if let Some(violation) = a.overlap(b) {
                     found.push(violation);
@@ -684,6 +751,7 @@ pub(super) struct Outline {
     /// Multi-polygon components whose boundaries meet: marker point and sorted drawing UUIDs.
     ambiguous: Vec<(Point, Vec<Uuid>)>,
     pub(super) edges: Vec<OutlineEdge>,
+    cutout_error: Option<(Point, Vec<Uuid>, String)>,
 }
 
 pub(super) struct OutlineEdge {
@@ -764,6 +832,9 @@ fn outline_anchors(contour: &Contour) -> impl Iterator<Item = Point> + '_ {
 impl Outline {
     /// Closed outlines constrain copper placement and enforce the effective edge clearance.
     pub(super) fn allows_copper(&self, contour: &Contour, clearance_nm: i64) -> bool {
+        if self.cutout_error.is_some() {
+            return false;
+        }
         if self.polygons.is_empty() {
             return true;
         }
@@ -783,6 +854,9 @@ impl Outline {
     /// Resolve closed material and enclosed voids using the same even-odd rule as copper checks.
     pub(super) fn closed_material(&self) -> Result<(Regions, Regions), String> {
         use pcbcraft_geometry::planar::Operation;
+        if let Some((_, _, error)) = &self.cutout_error {
+            return Err(error.clone());
+        }
         let components = self.closed_components();
         if components.len() < 2 {
             let parts = components
@@ -835,7 +909,7 @@ impl Outline {
     /// it lies inside an odd number of boundary-meeting components, so a disjoint contour
     /// nested inside the board stays a cut-out even when other contours overlap each other.
     pub(super) fn contains(&self, contour: &Contour) -> bool {
-        outline_anchors(contour).all(|point| self.on_board(point))
+        self.cutout_error.is_none() && outline_anchors(contour).all(|point| self.on_board(point))
     }
 
     /// Even-odd parity of the boundary-meeting components containing `point`.
@@ -922,12 +996,12 @@ impl BoardView<'_> {
     /// Collect Board Outline drawings shared by DRC and route planning. Open paths contribute
     /// edges only; closed drawings contribute a polygon and their closing edge.
     pub(super) fn outline_edges(self) -> Outline {
-        let layers = self.layers();
-        let outline: Vec<_> = self
-            .drawings()
-            .into_iter()
-            .filter(|drawing| layers.iter().any(|layer| layer.id == drawing.layer && layer.purpose == LayerPurpose::Outline))
-            .collect();
+        let mut outline = self.authored_outline();
+        let owned: Vec<_> = self.footprint_outline().collect();
+        let cutout_error = self
+            .resolve_profile(&mut outline, &owned)
+            .err()
+            .map(|error| (owned[0].points[0], owned.iter().map(|drawing| drawing.id).collect(), error));
         let polygons: Vec<Vec<Point>> = outline.iter().filter(|drawing| drawing.closed).map(|drawing| drawing.points.clone()).collect();
         let drawings: Vec<Uuid> = outline.iter().filter(|drawing| drawing.closed).map(|drawing| drawing.id).collect();
         let edges = outline
@@ -974,7 +1048,7 @@ impl BoardView<'_> {
             component_count += 1;
         }
         ambiguous.sort_by(|a, b| a.1.cmp(&b.1));
-        Outline { drawn: !outline.is_empty(), polygons, drawings, component, component_count, ambiguous, edges }
+        Outline { drawn: !outline.is_empty(), polygons, drawings, component, component_count, ambiguous, edges, cutout_error }
     }
 }
 
@@ -996,6 +1070,8 @@ impl Session {
         let project = self.open_project()?;
         let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+        view.require_post_machining_support().map_err(CommandError::Unavailable)?;
+        view.require_pad_group_drc_support().map_err(CommandError::Unavailable)?;
         view.require_no_teardrops().map_err(CommandError::Unavailable)?;
         let mut overrides = params.clone();
         if overrides.is_null() {

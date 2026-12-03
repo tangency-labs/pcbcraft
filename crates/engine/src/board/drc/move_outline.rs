@@ -1,8 +1,9 @@
 //! Copper moves need edge and containment decisions, not the DRC ambiguity report.
 //! Enumerate authored edges once and union only closed boundaries that actually meet.
-use super::{BoardView, CommandError, Contour, LayerPurpose, Outline, OutlineEdge, Uuid, courtyard};
+use super::{BoardView, CommandError, Contour, Outline, OutlineEdge, Uuid, courtyard};
 use crate::board::{
     drawing::Drawing,
+    setup::LayerPurpose,
     teardrop::spatial::{Hit, Index, Search},
 };
 use std::collections::BTreeSet;

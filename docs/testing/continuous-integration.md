@@ -19,6 +19,11 @@ aggregate `checks` result reports whether the selected stage passed.
 | Release branch push or manual run on `release` | Full CI, followed by desktop packaging and a GitHub release draft |
 | Unrelated label change on an approved PR | Repository checks and reuse of an actual approved native pass for the identical head and merge commit; no new native build |
 
+Automatic PR triage labels run when GitHub requests PR CI. The triage workflow
+uses GitHub's API to match the open PR to the source branch and exact revision.
+It reads PR metadata without checking out contributor code or using CI
+artifacts. New and reopened issues trigger triage directly.
+
 Windows and macOS tests, browser packaging, WASI, doctests and the opt-in performance harness do
 not run on ordinary PR events, even after approval. Removing `approved-for-ci`
 returns later pushes to quick feedback. Adding it enables affected native tests;
@@ -113,8 +118,9 @@ exact-revision reuse. Actual full Windows desktop qualification requires a full
 hosted run; local Linux results do not establish it.
 
 [Desktop packages](desktop-builds-and-releases.md) are available from the manual
-preview workflow. For full CI on `main`, nightly packages build alongside the
-platform checks and are staged as workflow artifacts. CI updates the rolling
+preview workflow. The daily scheduled CI run and manual CI runs on `main` build
+nightly packages alongside the platform checks and stage them as workflow
+artifacts. CI updates the rolling
 Nightly prerelease after all checks and package builds succeed and the commit
 is still current.
 

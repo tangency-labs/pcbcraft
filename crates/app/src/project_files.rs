@@ -133,6 +133,8 @@ pub(super) enum KiCadInput {
 pub(super) struct ProjectFiles {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) recent: crate::recent_projects::RecentProjects,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) open_picker_directory: Option<std::path::PathBuf>,
     saved: Option<Saved>,
     job: Option<Job>,
     /// How the last file operation ended, for editor inspection.
@@ -150,6 +152,8 @@ pub(super) struct ProjectFiles {
     /// In tests, the next open fails before a worker starts, without taking a job.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(super) open_setup_fault: Option<String>,
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) open_project_source: Option<std::path::PathBuf>,
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(super) kicad_import_source: Option<std::path::PathBuf>,
     #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -317,10 +321,14 @@ impl ProjectFiles {
         }
     }
 
-    /// Restore desktop history from app storage without reading any project files at startup.
+    /// Restore desktop history and the Open Project directory without reading project files.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn with_recent(text: Option<&str>) -> Self {
-        Self { recent: text.map(crate::recent_projects::RecentProjects::parse).unwrap_or_default(), ..Self::default() }
+    pub(super) fn with_desktop_history(recent: Option<&str>, open_directory: Option<String>) -> Self {
+        Self {
+            recent: recent.map(crate::recent_projects::RecentProjects::parse).unwrap_or_default(),
+            open_picker_directory: open_directory.map(std::path::PathBuf::from).filter(|path| path.is_absolute()),
+            ..Self::default()
+        }
     }
 
     /// Reopen a recent path through the ordinary native worker and revision check. No picker
@@ -404,24 +412,34 @@ impl ProjectFiles {
         })
     }
 
-    /// Start opening a file. The completed result is ignored if the editor changes in the meantime.
-    pub(super) fn open(&mut self, revision: u64, ctx: &egui::Context, folder: bool) -> Result<(), String> {
+    /// Start the project picker, preferring the current local project directory on desktop.
+    /// The completed result is ignored if the editor changes in the meantime.
+    pub(super) fn open(&mut self, session: &Session, ctx: &egui::Context) -> Result<(), String> {
         if self.busy() {
             return Err("A project file operation is already running".to_owned());
         }
         let (send, receive) = mpsc::channel();
         let ctx = ctx.clone();
         #[cfg(not(target_arch = "wasm32"))]
-        std::thread::Builder::new()
-            .name("pcbcraft-open".to_owned())
-            .spawn(move || {
-                let _ = send.send(native::open(folder));
-                ctx.request_repaint();
-            })
-            .map_err(|error| format!("Could not start opening the project: {error}"))?;
+        {
+            let active = self.project_directory(session).map(std::path::Path::to_owned);
+            let remembered = self.open_picker_directory.clone();
+            #[cfg(test)]
+            let picked = self.open_project_source.take();
+            std::thread::Builder::new()
+                .name("pcbcraft-open".to_owned())
+                .spawn(move || {
+                    #[cfg(not(test))]
+                    let pick = native::pick_project_file;
+                    #[cfg(test)]
+                    let pick = |_: Option<&std::path::Path>| picked;
+                    let _ = send.send(native::open([active.as_deref(), remembered.as_deref()], pick));
+                    ctx.request_repaint();
+                })
+                .map_err(|error| format!("Could not start opening the project: {error}"))?;
+        }
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = folder;
             let file = web::pick_file();
             wasm_bindgen_futures::spawn_local(async move {
                 let _ = send.send(web::open(file).await);
@@ -430,7 +448,7 @@ impl ProjectFiles {
         }
         self.job = Some(Job {
             receiver: receive,
-            revision,
+            revision: session.revision(),
             operation: "open",
             destination: None,
             #[cfg(target_arch = "wasm32")]
@@ -655,6 +673,13 @@ impl ProjectFiles {
                 let opened = saved.opened.as_ref().unwrap_or(&saved.snapshot);
                 #[cfg(not(target_arch = "wasm32"))]
                 {
+                    // The interactive Open is the only open job without a path up front.
+                    if operation == "open"
+                        && finished.path.is_none()
+                        && let Some(directory) = saved.target.project_directory().filter(|path| path.to_str().is_some())
+                    {
+                        self.open_picker_directory = Some(directory.to_owned());
+                    }
                     self.recent.remember_project(Arc::clone(opened), saved.target.path().to_owned());
                     finished.path = Some(saved.target.path().display().to_string());
                 }

@@ -262,6 +262,7 @@ fn the_empty_workspace_reports_no_project() {
 }
 
 /// The first frame shows the Home actions, and cancelling Open does not enter the empty editor.
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn startup_opens_home_and_cancelled_dialogs_leave_it_visible() {
     let mut harness = startup_harness();
@@ -275,8 +276,9 @@ fn startup_opens_home_and_cancelled_dialogs_leave_it_visible() {
     assert!(harness.get_by_label("Save").accesskit_node().is_disabled());
 
     click(&mut harness, "Open Project");
-    harness.get_by_label("Project file or archive…");
-    click(&mut harness, "Cancel");
+    recent_projects::finish_file(&mut harness);
+    assert_eq!(harness.state().files.inspect(harness.state().session())["last"]["status"], "cancelled");
+    assert!(matches!(harness.state().dialog, Dialog::None));
     new_project_tile(&harness);
     assert!(harness.state().home);
     assert!(harness.state().session().project().is_none());
@@ -2576,19 +2578,12 @@ fn assert_equivalent_sessions(actual: &Session, expected: &Session) {
     assert_eq!(a, b);
 }
 
-/// File and folder choices stay visible on narrow windows without opening an OS picker.
+/// Save As choices stay visible on narrow windows without opening an OS picker.
 #[test]
-fn project_location_and_save_choices_fit_a_narrow_window() {
+fn project_save_choices_fit_a_narrow_window() {
     let mut harness = harness();
     harness.set_size(egui::vec2(320.0, 520.0));
     harness.run();
-    harness.state_mut().dialog = Dialog::OpenLocation;
-    harness.run();
-    for label in ["Project file or archive…", "Project folder…", "Cancel"] {
-        let rect = harness.get_by_label(label).rect();
-        assert!(rect.left() >= 0.0 && rect.right() <= 320.0);
-    }
-    click(&mut harness, "Cancel");
     harness.state_mut().dialog = Dialog::SaveEncoding;
     harness.run();
     for label in ["Project folder…", "Packed project (.pc)…", "Cancel"] {

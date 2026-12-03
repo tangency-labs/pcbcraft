@@ -100,7 +100,7 @@ impl PcbApp {
         let open_caption = if IN_BROWSER {
             "Choose a .pc project file".to_owned()
         } else {
-            format!("Choose a .pc project file ({})", ui.ctx().format_shortcut(&COMMAND_O))
+            format!("Choose project.json or a .pc file ({})", ui.ctx().format_shortcut(&COMMAND_O))
         };
         let tiles = [
             (

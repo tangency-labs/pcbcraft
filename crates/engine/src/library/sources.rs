@@ -3,6 +3,7 @@ mod deletion;
 mod export;
 pub mod inventory;
 pub mod lifecycle;
+mod reference_images;
 mod updates;
 pub mod where_used;
 use super::parts::{Category, ManufacturerPart, ModelRecord, PartDefinition, Reference};
@@ -490,6 +491,7 @@ pub struct NativeSource {
     problems: Vec<String>,
     /// The original text, kept so the whole library can be exported unchanged.
     documents: Documents,
+    reference_images: BTreeMap<String, Arc<[u8]>>,
 }
 impl NativeSource {
     /// Stable manifest identity, including for sources with no valid item documents.
@@ -526,6 +528,7 @@ impl NativeSource {
             assertions: Vec::new(),
             problems: Vec::new(),
             documents: documents.clone(),
+            reference_images: BTreeMap::new(),
         };
         for (path, text) in documents.iter().filter(|(path, _)| path.as_str() != "library.json") {
             if path.starts_with("lifecycle-assertions/") {
@@ -873,6 +876,7 @@ impl Catalog {
                 assertions: Vec::new(),
                 problems: vec![error],
                 documents: Documents::new(),
+                reference_images: BTreeMap::new(),
             });
             // Embedded registrations are bounded by this repository's delivery adapter.
             let source_id = format!("bundled-{id}");

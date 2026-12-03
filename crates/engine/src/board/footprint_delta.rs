@@ -76,7 +76,7 @@ impl<'a> Land<'a> {
             copper_layers: CopperLayers::resolve(setup, pad.copper, placement.bottom),
             mask_sides,
             paste_sides,
-            contour: pad.land().place(pad.center, &|point| placement.point(point)).contour(),
+            contour: pad.land().place_on(pad.center, placement).contour(),
         }
     }
 

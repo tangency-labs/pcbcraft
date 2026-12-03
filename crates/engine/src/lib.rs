@@ -264,6 +264,10 @@ enum ParamKind {
     AuthoredIntent,
     /// Requested current in exact amperes for the track-capacity analysis.
     CurrentAmpere,
+    /// Load pads with currents for the voltage-drop analysis.
+    DropLoads,
+    /// Optional voltage-drop limit in exact volts.
+    DropLimitVolt,
     /// Allowed temperature rise in exact kelvin for the track-capacity analysis.
     TemperatureKelvin,
     /// Sparse schematic wire appearance patch, or null to reset to theme defaults.
@@ -467,6 +471,8 @@ impl ParamKind {
             Self::IntentTarget => nets::intent::target_schema(),
             Self::AuthoredIntent => nets::intent::intent_schema(),
             Self::CurrentAmpere => board::power::current_schema(),
+            Self::DropLoads => board::power::loads_schema(),
+            Self::DropLimitVolt => board::power::drop_limit_schema(),
             Self::TemperatureKelvin => board::power::temperature_schema(),
             Self::NetAppearance => nets::appearance_param_schema(),
             Self::NetPropertyTargets => nets::property_targets_schema(),
@@ -869,6 +875,8 @@ impl ParamKind {
             Self::IntentTarget => nets::intent::validate_target(value),
             Self::AuthoredIntent => nets::intent::validate_intent(value),
             Self::CurrentAmpere => board::power::validate_current(value),
+            Self::DropLoads => board::power::validate_loads(value),
+            Self::DropLimitVolt => board::power::validate_drop_limit(value),
             Self::TemperatureKelvin => board::power::validate_temperature(value),
             Self::ClassTarget => nets::ClassTarget::parse(value)
                 .map(|_| ())
@@ -2903,6 +2911,34 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: board::power::VOLTAGE_DROP,
+        title: "Analyze Voltage Drop",
+        summary: "Accumulate the DC drop from one source pad to load pads over the addressed net's routed tree, straight and arc tracks at true lengths and via barrels bounded by the published plating range, without editing. Unknown inputs, parallel copper and zone crossings are explicit statuses with reasons.",
+        params: &[
+            BOARD,
+            Param {
+                name: "target",
+                required: true,
+                summary: "A scoped net target of this board, persistent or derived",
+                kind: ParamKind::ClassTarget,
+            },
+            Param { name: "source", required: true, summary: "Pad the current enters the net through", kind: ParamKind::PadAddress },
+            Param { name: "loads", required: true, summary: "Load pads with the currents they draw", kind: ParamKind::DropLoads },
+            Param {
+                name: "temperature_rise",
+                required: true,
+                summary: "Allowed rise that scales copper resistivity",
+                kind: ParamKind::TemperatureKelvin,
+            },
+            Param {
+                name: "max_drop",
+                required: false,
+                summary: "Drop limit in volts; findings name optimistic-bound exceedances",
+                kind: ParamKind::DropLimitVolt,
+            },
+        ],
+    },
+    Command {
         id: board::route::PLAN_ROUTE,
         title: "Plan Route",
         summary: "Plan one route on a copper layer with effective width, clearance and board-edge rules, without editing. To commit a fresh reached plan, submit the full route including any fixed prefix and layer changes, replacements, via_moves, merge_same_net and expected_revision to pcb.add_tracks.",
@@ -3538,6 +3574,8 @@ pub struct Project {
     board: Arc<Board>,
     /// Project-wide name resolution shared by all immutable sheet projections.
     named_graph: Arc<OnceLock<Connectivity>>,
+    /// Exact binary payloads addressed by their project asset paths.
+    asset_payloads: Arc<persistence::assets::Payloads>,
     /// Disposable technical graphics, keyed to immutable board and component allocations.
     board_graphics: Arc<std::sync::Mutex<board::view::GraphicsCache>>,
     /// One disposable fill slot, keyed by immutable board/electrical/rule input allocations.
@@ -3573,6 +3611,11 @@ impl Project {
     pub fn id(&self) -> uuid::Uuid {
         self.id
     }
+    /// Resolve a packaged asset from this immutable project snapshot.
+    pub fn asset_payload(&self, path: &str) -> Option<&[u8]> {
+        self.asset_payloads.get(path).map(AsRef::as_ref)
+    }
+
     /// The exact lifecycle assertions and project policy adopted into this snapshot.
     pub fn lifecycle(&self) -> &library::sources::lifecycle::Assessments {
         &self.lifecycle
@@ -4223,6 +4266,7 @@ impl Session {
             | board::fill::INSPECT_FILL
             | board::class_rules::ROUTE_RULES
             | board::power::TRACK_CAPACITY
+            | board::power::VOLTAGE_DROP
             | board::route::PLAN_ROUTE
             | EXPORT_FABRICATION
             | netlist::EXPORT_BOARD_NETLIST
@@ -4295,13 +4339,15 @@ impl Session {
     /// use, or null when an outline-attached origin has no outline to attach to.
     /// Project inspection includes its UUID for qualified queries and pinned profiles;
     /// each board lists its exact adopted revisions. Authored recipes appear only when present.
+    /// The board's `footprint_outline` contains footprint-owned paths projected into board
+    /// coordinates. Editable board drawings and the assembled fabrication profile are separate.
     pub fn inspect(&self) -> Value {
         let project = self.project.as_ref().map(|p| {
             let mut inspected = json!({
                 "id": p.id(),
                 "name": p.name,
                 "assembly_profiles":p.assembly_profiles(),
-                "boards": p.boards().map(|board| json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "zones":p.inspect_zones(), "pour_keepouts":board.pour_keepouts(), "tracks":board.tracks().iter().map(board::track::Track::inspect).collect::<Vec<_>>(), "arcs":board.arc_tracks(), "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":board.inspect_vias(), "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()})).collect::<Vec<_>>(),
+                "boards": p.boards().map(|board| json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "footprint_outline":board.footprint_outline().collect::<Vec<_>>(), "zones":p.inspect_zones(), "pour_keepouts":board.pour_keepouts(), "tracks":board.tracks().iter().map(board::track::Track::inspect).collect::<Vec<_>>(), "arcs":board.arc_tracks(), "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":board.inspect_vias(), "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()})).collect::<Vec<_>>(),
                 "sheets": p.sheets().map(|sheet| json!({"id":sheet.target.sheet, "name":sheet.name, "parent":p.parent_sheet(sheet.target).map(|s|s.id()), "file":format!("sheets/{}.json",sheet.target.sheet), "page":p.for_sheet(sheet.target).and_then(|sheet|sheet.page()).map(sheets::page::Page::inspect), "schematic":p.for_sheet(sheet.target).map(|sheet|sheet.inspect_schematic())})).collect::<Vec<_>>(),
                 "netlist":p.electrical_connectivity().inspect(),
                 "components": p.components.values().map(|part| {
@@ -4509,6 +4555,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.track_capacity_query(params);
         }
+        if id == board::power::VOLTAGE_DROP {
+            self.validate_project_command(id, params)?;
+            return self.voltage_drop_query(params);
+        }
         if id == board::route::PLAN_ROUTE {
             self.validate_project_command(id, params)?;
             return self.route_plan_query(params);
@@ -4702,7 +4752,13 @@ impl Session {
         if check_copper_geometry
             && !matches!(
                 id,
-                board::arc::SET_ARCS | CHECK_DESIGN | REFILL_ZONES | UNFILL_ZONES | board::fill::INSPECT_FILL | board::power::TRACK_CAPACITY
+                board::arc::SET_ARCS
+                    | CHECK_DESIGN
+                    | REFILL_ZONES
+                    | UNFILL_ZONES
+                    | board::fill::INSPECT_FILL
+                    | board::power::TRACK_CAPACITY
+                    | board::power::VOLTAGE_DROP
             )
             && let Some(project) = self.project().filter(|p| !p.board.arcs.is_empty())
         {
@@ -4760,6 +4816,7 @@ impl Session {
                 | board::fill::INSPECT_FILL
                 | board::class_rules::ROUTE_RULES
                 | board::power::TRACK_CAPACITY
+                | board::power::VOLTAGE_DROP
                 | board::route::PLAN_ROUTE
                 | EXPORT_FABRICATION
                 | netlist::EXPORT_BOARD_NETLIST
@@ -4919,6 +4976,7 @@ impl Session {
                     schematic_packages: Arc::default(),
                     board: Arc::new(Board::for_new_project(params["create_board"].as_bool().unwrap_or(false))?),
                     named_graph: Arc::default(),
+                    asset_payloads: Arc::default(),
                     board_graphics: Arc::default(),
                     board_fill: Arc::default(),
                     upgraded_from: None,
@@ -5147,6 +5205,9 @@ impl Session {
             }
             board::power::TRACK_CAPACITY => {
                 self.track_capacity_query(params)?;
+            }
+            board::power::VOLTAGE_DROP => {
+                self.voltage_drop_query(params)?;
             }
             board::route::PLAN_ROUTE => {
                 self.route_plan_query(params)?;

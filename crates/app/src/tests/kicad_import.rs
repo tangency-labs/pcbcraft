@@ -154,7 +154,7 @@ fn open_and_save_cannot_replace_a_pending_import() {
     app.begin_kicad_import(project_files::KiCadInput::Paths { schematic, board: None }, &ctx).unwrap();
     let operation = app.files.inspect(&app.session)["operation"].clone();
 
-    let error = app.files.open(app.session.revision(), &ctx, false).unwrap_err();
+    let error = app.files.open(&app.session, &ctx).unwrap_err();
     assert_eq!(error, "A project file operation is already running");
     assert_eq!(app.files.inspect(&app.session)["operation"], operation);
 
