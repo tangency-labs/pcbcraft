@@ -612,7 +612,7 @@ fn oriented_footprint_with_npth_round_trip() {
 }
 
 #[test]
-fn oriented_footprint_preserves_plated_slots_and_fabrication_guard() {
+fn oriented_footprint_preserves_plated_slots() {
     let mut slotted = package("resistor-0402", "slotted-orientation", Some(json!({"polarized":true,"pin_1":"1"})));
     for pad in slotted["pads"].as_array_mut().unwrap() {
         pad["copper"] = json!("all_copper");
@@ -632,7 +632,6 @@ fn oriented_footprint_preserves_plated_slots_and_fabrication_guard() {
     assert_eq!(encode_documents(reopened.clone()).unwrap(), documents);
     let board = reopened.boards().next().unwrap();
     assert!(board.footprints().next().unwrap().pads.iter().all(|pad| pad.plated_slot.is_some()));
-    refused(board.fabrication(), "cannot yet machine plated slots");
 }
 
 /// A project pins the format 7 copy and saves it again byte for byte; the editor declines to

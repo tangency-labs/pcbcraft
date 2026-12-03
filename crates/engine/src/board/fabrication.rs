@@ -707,6 +707,37 @@ fn board_graphics(gerber: &mut Gerber, view: BoardView<'_>, purpose: LayerPurpos
     }
 }
 
+/// Plot both the boundary stroke and filled interior of an explicit process graphic.
+fn footprint_process_graphics(
+    gerber: &mut Gerber,
+    graphics: &[super::view::UserGraphicView],
+    layers: &[Layer],
+    purpose: LayerPurpose,
+    side: Side,
+    selection: Selection<'_>,
+) {
+    if graphics.is_empty() {
+        return;
+    }
+    let included: BTreeSet<_> = layers
+        .iter()
+        .filter(|layer| layer.purpose == purpose && layer.side == Some(side) && selection.layer(layer.id))
+        .map(|layer| layer.id)
+        .collect();
+    for graphic in graphics.iter().filter(|graphic| included.contains(&graphic.layer)) {
+        if !graphic.triangles.is_empty() {
+            gerber.region(&graphic.points, ApertureFunction::Material);
+        }
+        if graphic.stroke_nm > 0 {
+            let mut points = graphic.points.clone();
+            if graphic.closed && points.first() != points.last() {
+                points.extend(graphic.points.first().copied());
+            }
+            gerber.stroke(&points, graphic.stroke_nm, Some(ApertureFunction::Material));
+        }
+    }
+}
+
 /// Keep file names portable: ASCII letters, digits and `-` are kept, and every other
 /// character, including spaces, dots and non-ASCII letters, becomes `_`. A name with nothing
 /// left but underscores, such as an empty one, falls back to `board`.
@@ -783,7 +814,7 @@ impl BoardView<'_> {
     /// Sanitized layer names are disambiguated against all outputs, preserving fixed file names.
     /// X2 attributes describe pad, track and via functions and intended copper membership.
     /// Ambiguous routed copper does not acquire an arbitrary net name.
-    /// A placed slot is refused until the plated machining output can preserve its geometry.
+    /// Straight slots are routed in the drill file for their plating.
     pub fn fabrication(self) -> Result<Fabrication, String> {
         self.fabrication_selection(Selection::default())
     }
@@ -795,6 +826,7 @@ impl BoardView<'_> {
     /// cannot be generated the whole set is refused and no file is returned. Reading the package
     /// back, once it is a ZIP, is [`Session::fabrication`]'s step.
     fn fabrication_selection(self, selection: Selection<'_>) -> Result<Fabrication, String> {
+        self.require_post_machining_support()?;
         let layers = self.layers();
         if let Some(content) = selection.0 {
             if content.units != Units::Mm {
@@ -817,11 +849,6 @@ impl BoardView<'_> {
             self.require_linear_copper()?;
         }
         let board = &self.project().board;
-        if selection.drill()
-            && board.footprints().iter().filter_map(|footprint| board.definition_for(footprint)).any(|definition| definition.has_plated_slots())
-        {
-            return Err("Fabrication output cannot yet machine plated slots; no files were generated.".into());
-        }
         let setup = self.setup().ok_or("Initialize the board setup before generating fabrication outputs.")?;
         let copper: Vec<_> = setup.layers().iter().filter(|layer| layer.purpose == LayerPurpose::Copper).collect();
         // Copper layers in physical stack order, top first.
@@ -832,14 +859,8 @@ impl BoardView<'_> {
             .filter_map(|stratum| if let Stratum::Copper { layer, .. } = stratum { Some(*layer) } else { None })
             .collect();
         let profile_selected = selection.purpose(&layers, LayerPurpose::Outline, None);
-        let closed_outline: Vec<_> = self
-            .drawings()
-            .into_iter()
-            .filter(|drawing| {
-                drawing.closed
-                    && layers.iter().any(|layer| layer.id == drawing.layer && layer.purpose == LayerPurpose::Outline && selection.layer(layer.id))
-            })
-            .collect();
+        let closed_outline: Vec<_> =
+            self.profile_drawings()?.into_iter().filter(|drawing| drawing.closed && selection.layer(drawing.layer)).collect();
         if profile_selected && closed_outline.is_empty() {
             return Err(OUTLINE_REQUIRED.into());
         }
@@ -885,6 +906,21 @@ impl BoardView<'_> {
                 })
             })
             .collect();
+        let process_graphics: Vec<_> = if board.definitions.values().any(|definition| {
+            definition.layer_artwork.iter().any(|item| {
+                matches!(
+                    item.layer(),
+                    super::user_artwork::LayerRef::Technical {
+                        purpose: super::user_artwork::TechnicalPurpose::Mask | super::user_artwork::TechnicalPurpose::Paste,
+                        ..
+                    }
+                )
+            })
+        }) {
+            self.footprints().flat_map(|footprint| footprint.user_graphics).collect()
+        } else {
+            Vec::new()
+        };
         let mut files = Vec::new();
 
         for (index, layer_id) in order.iter().enumerate() {
@@ -942,7 +978,20 @@ impl BoardView<'_> {
                     gerber.pad(&land, *placed_cardinal && land.cardinal, ApertureFunction::Material)?;
                 }
             }
+            for footprint in board.footprints() {
+                let Some(definition) = board.definition_for(footprint) else { continue };
+                let mounting = (surface == Side::Back) == footprint.bottom;
+                for slot in &definition.mechanical_slots {
+                    let open = if mounting { slot.mounting_mask } else { slot.opposite_mask };
+                    if open && let Some(placed) = slot.resolve(footprint.point(slot.center), footprint.rotation, footprint.bottom) {
+                        let ends = placed.cap_centres();
+                        let points = if ends[0] == ends[1] { &ends[..1] } else { &ends[..] };
+                        gerber.stroke(points, placed.width_nm(), Some(ApertureFunction::Material));
+                    }
+                }
+            }
             board_graphics(&mut gerber, self, LayerPurpose::Mask, Some(surface), selection);
+            footprint_process_graphics(&mut gerber, &process_graphics, &layers, LayerPurpose::Mask, surface, selection);
             files.push(Output { name: format!("{base}-{label}.gbr"), contents: gerber.finish(&format!("Soldermask,{side}"), "Negative", &frame_id) });
         }
         for (side, label, layer) in [("Top", "Paste_Top", front), ("Bot", "Paste_Bottom", back)] {
@@ -958,6 +1007,7 @@ impl BoardView<'_> {
                 }
             }
             board_graphics(&mut gerber, self, LayerPurpose::Paste, Some(surface), selection);
+            footprint_process_graphics(&mut gerber, &process_graphics, &layers, LayerPurpose::Paste, surface, selection);
             files.push(Output { name: format!("{base}-{label}.gbr"), contents: gerber.finish(&format!("Paste,{side}"), "Positive", &frame_id) });
         }
 
@@ -992,11 +1042,11 @@ impl BoardView<'_> {
         let span = order.len();
         let drill_chart = DrillChart::new(&plated, &non_plated);
         if selection.drill() {
-            files.push(Output { name: format!("{base}-PTH.drl"), contents: drill_file(frame, &frame_id, DrillPlating::Plated, span, plated) });
+            files.push(Output { name: format!("{base}-PTH.drl"), contents: drill_file(frame, &frame_id, DrillPlating::Plated, span, plated)? });
             if !non_plated.is_empty() {
                 files.push(Output {
                     name: format!("{base}-NPTH.drl"),
-                    contents: drill_file(frame, &frame_id, DrillPlating::NonPlated, span, non_plated),
+                    contents: drill_file(frame, &frame_id, DrillPlating::NonPlated, span, non_plated)?,
                 });
             }
         }
@@ -1009,19 +1059,21 @@ impl BoardView<'_> {
         Ok(Fabrication { origin, files, drill_chart, outline: outline_view })
     }
 
-    /// Group via and plated pad drill hits by diameter.
-    /// A plated pad drill below half the output unit returns an error because its tool size would round to zero.
-    fn plated_drill_hits(self) -> Result<BTreeMap<i64, Vec<Point>>, String> {
-        let mut holes: BTreeMap<i64, Vec<Point>> = BTreeMap::new();
+    /// Group via hits, plated pad drills and finished plated slots by tool diameter.
+    fn plated_drill_hits(self) -> Result<DrillHits, String> {
+        let mut holes = DrillHits::new();
         for via in self.vias() {
-            holes.entry(via.drill_nm).or_default().push(via.at);
+            holes.entry(via.drill_nm).or_default().push([via.at; 2]);
         }
         for pad in self.footprints().flat_map(|footprint| footprint.pads) {
             if let Some(drill) = pad.drill_nm {
                 if drill < DRILL_UNIT_NM / 2 {
                     return Err(format!("Plated drill diameter {drill} nm rounds to zero at the 0.001 mm output resolution."));
                 }
-                holes.entry(drill).or_default().push(pad.center);
+                holes.entry(drill).or_default().push([pad.center; 2]);
+            }
+            if let Some(slot) = pad.plated_slot {
+                add_routed_opening(&mut holes, slot, "Plated")?;
             }
         }
         Ok(holes)
@@ -1029,9 +1081,9 @@ impl BoardView<'_> {
 
     /// Resolve mechanical openings from the pinned footprint with no copper or pad projection.
     /// A diameter below half the output unit would write an unusable zero tool size.
-    fn non_plated_drill_hits(self) -> Result<BTreeMap<i64, Vec<Point>>, String> {
+    fn non_plated_drill_hits(self) -> Result<DrillHits, String> {
         let board = &self.project().board;
-        let mut holes: BTreeMap<i64, Vec<Point>> = BTreeMap::new();
+        let mut holes = DrillHits::new();
         for footprint in board.footprints() {
             let Some(definition) = board.definition_for(footprint) else { continue };
             for hole in footprint.non_plated_holes(definition) {
@@ -1041,11 +1093,31 @@ impl BoardView<'_> {
                         hole.diameter_nm, footprint.id
                     ));
                 }
-                holes.entry(hole.diameter_nm).or_default().push(hole.center);
+                holes.entry(hole.diameter_nm).or_default().push([hole.center; 2]);
+            }
+            for (_, slot) in footprint.mechanical_slots(definition) {
+                add_routed_opening(&mut holes, slot, "Non-plated")?;
             }
         }
         Ok(holes)
     }
+}
+
+/// Tool diameter mapped to the cap centres of each finished opening. Equal centres are a drill.
+type DrillHits = BTreeMap<i64, Vec<[Point; 2]>>;
+
+/// Preserve a finished slot, refusing widths or cap centres lost before output.
+fn add_routed_opening(holes: &mut DrillHits, slot: super::slot::ResolvedPlatedSlot, plating: &str) -> Result<(), String> {
+    let width = slot.width_nm();
+    if width < DRILL_UNIT_NM / 2 {
+        return Err(format!("{plating} slot width {width} nm rounds to zero at the 0.001 mm output resolution."));
+    }
+    let [start, end] = slot.cap_centres();
+    if start == end && slot.length_nm() != width {
+        return Err(format!("{plating} slot endpoints coincide on the board coordinate grid."));
+    }
+    holes.entry(width).or_default().push([start, end]);
+    Ok(())
 }
 
 const DRILL_DECIMALS: usize = 3;
@@ -1084,7 +1156,7 @@ fn same_coordinates_id(origin: Resolved) -> String {
 /// The header carries X2 file attributes as XNC standard comments (`; #@! `, XNC 2021.11 §4.1):
 /// the generating software, the shared coordinate frame of this export's Gerber layers (Gerber
 /// §5.6.5) and the file function spanning copper layers 1 to `copper_layers` (§5.6.3).
-fn drill_file(frame: Frame, same_coordinates: &str, plating: DrillPlating, copper_layers: usize, mut holes: BTreeMap<i64, Vec<Point>>) -> String {
+fn drill_file(frame: Frame, same_coordinates: &str, plating: DrillPlating, copper_layers: usize, mut holes: DrillHits) -> Result<String, String> {
     let (description, kind, function) = match plating {
         DrillPlating::Plated => ("plated", "PLATED", format!("Plated,1,{copper_layers},PTH")),
         DrillPlating::NonPlated => ("non-plated", "NON_PLATED", format!("NonPlated,1,{copper_layers},NPTH")),
@@ -1099,14 +1171,28 @@ fn drill_file(frame: Frame, same_coordinates: &str, plating: DrillPlating, coppe
     }
     text.push_str("%\nG90\nG05\n");
     for (index, points) in holes.values_mut().enumerate() {
-        points.sort_by_key(|point| (point.x_nm, point.y_nm));
+        points.sort_by_key(|[a, b]| (a.x_nm, a.y_nm, b.x_nm, b.y_nm));
         let _ = writeln!(text, "T{}", index + 1);
-        for point in points.iter().map(|point| frame.to_output(*point)) {
-            let _ = writeln!(text, "X{}Y{}", mm(point.x_nm, DRILL_DECIMALS), mm(point.y_nm, DRILL_DECIMALS));
+        for [a, b] in points {
+            let xy = |point| {
+                let point = frame.to_output(point);
+                format!("X{}Y{}", mm(point.x_nm, DRILL_DECIMALS), mm(point.y_nm, DRILL_DECIMALS))
+            };
+            let start = xy(*a);
+            if a == b {
+                let _ = writeln!(text, "{start}");
+            } else {
+                let end = xy(*b);
+                if start == end {
+                    return Err("A slot's routing endpoints coincide at the 0.001 mm drill output resolution.".into());
+                }
+                // Ucamco XNC 2021.11 §§3.6–3.12. Use the finished width, after plating for PTH.
+                let _ = writeln!(text, "G00{start}\nM15\nG01{end}\nM16\nG05");
+            }
         }
     }
     text.push_str("M30\n");
-    text
+    Ok(text)
 }
 
 /// Pack the outputs and their `manifest.json` with fixed timestamps and Unix file metadata.

@@ -103,6 +103,10 @@ impl PartialEq for Regions {
 }
 
 impl Regions {
+    pub(super) fn into_profiles(self) -> Vec<Region2> {
+        self.regions
+    }
+
     /// Convert the substrate's validated, nested outline into planar material.
     pub(super) fn from_outline(regions: Vec<crate::substrate::Region>) -> Result<Self> {
         let contour = |points: Vec<crate::substrate::BoardPoint>, positive| {

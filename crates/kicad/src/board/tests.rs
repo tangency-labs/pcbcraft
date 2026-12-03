@@ -100,13 +100,8 @@ fn reads_footprint_and_pad_clearances_and_reports_graphical_properties() {
 }
 
 #[test]
-fn reports_unrepresentable_artwork_and_manufacturing_settings_independently() {
-    for setting in [
-        "(thermal_bridge_width 0.3)",
-        "(thermal_width 0.3)",
-        "(front_post_machining counterbore (size 1.4) (depth 0.3))",
-        "(back_post_machining countersink (size 1.4) (angle 90))",
-    ] {
+fn reads_post_machining_and_reports_unrepresentable_artwork_independently() {
+    for setting in ["(front_post_machining counterbore (size 1.4) (depth 0.3))", "(back_post_machining countersink (size 1.4) (angle 90))"] {
         let source = format!(
             r#"(kicad_pcb (version 20260206)
             (footprint "Own:Marker" (layer "F.Cu") (at 1 2) (property "Reference" "TP1")
@@ -117,10 +112,7 @@ fn reports_unrepresentable_artwork_and_manufacturing_settings_independently() {
         let board = read_board(&source).unwrap();
         assert_eq!(board.footprints[0].artwork.len(), 1);
         assert_eq!(board.footprints[0].pads[0].drill.unwrap().size_nm, [500_000; 2]);
-        assert_eq!(
-            board.notes.iter().collect::<Vec<_>>(),
-            [("additional pad manufacturing settings left out", 1), ("footprint \"TP1\": artwork left out", 1)]
-        );
+        assert_eq!(board.notes.iter().collect::<Vec<_>>(), [("footprint \"TP1\": artwork left out", 1)]);
     }
 }
 
@@ -228,7 +220,10 @@ fn parses_edge_cuts_by_layer() {
     let footprint = r#"(kicad_pcb (version 20260206) (footprint "Original:Fixture"
       (layer "F.Cu") (at 2 2) (property "Reference" "J1")
       (fp_circle (center 0 0) (end 1 0) (layer "Edge.Cuts"))))"#;
-    assert!(read_board(footprint).unwrap_err().to_string().contains("footprint J1: footprint-local Edge.Cuts"));
+    let local = read_board(footprint).unwrap();
+    assert!(local.edges.is_empty());
+    assert!(matches!(local.footprints[0].edges.as_slice(), [Edge::Circle(..)]));
+    assert!(local.footprints[0].artwork.is_empty());
 }
 
 #[test]

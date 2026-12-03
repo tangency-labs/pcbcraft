@@ -6,6 +6,9 @@ use crate::{
 };
 use std::collections::BTreeMap;
 
+pub mod assets;
+pub mod dimension;
+pub mod machining;
 mod outline;
 mod process;
 mod routing;
@@ -14,7 +17,7 @@ pub use silkscreen::{SilkPolygon, SilkText};
 mod stackup;
 mod zones;
 pub use outline::Edge;
-pub use process::ProcessClearances;
+pub use process::{PadProcess, ProcessClearances};
 pub use routing::{Route, RouteGeometry};
 pub use stackup::{StackLayer, Stackup};
 pub use zones::{CachedFill, PourKeepout, Zone, ZoneConnection};
@@ -30,6 +33,8 @@ pub struct Board {
     pub version: u32,
     /// Canonical copper layer names in physical order when a layer table is present.
     pub copper_layers: Vec<String>,
+    /// Optional display names for canonical user layers.
+    pub user_layer_names: BTreeMap<String, String>,
     /// Legacy board net codes and their written names.
     pub net_names: BTreeMap<u32, String>,
     pub footprints: Vec<Footprint>,
@@ -61,15 +66,31 @@ pub struct Footprint {
     pub board_only: bool,
     pub pads: Vec<Pad>,
     pub artwork: Vec<Artwork>,
+    pub fields: Vec<Field>,
+    pub models: Vec<assets::BodyModel>,
     /// Aperture overrides shared by the footprint's pads.
     pub process_clearances: ProcessClearances,
+    pub pad_process: PadProcess,
+    pub private_layers: Vec<String>,
+    pub pour_keepouts: Vec<PourKeepout>,
+    pub edges: Vec<Edge>,
 }
 
-/// An unfilled local footprint graphic on a named KiCad layer.
+/// A named source property and its optional supported user-layer presentation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Field {
+    pub name: String,
+    pub value: String,
+    pub visible: bool,
+    pub artwork: Option<Artwork>,
+}
+
+/// A local footprint graphic on a named KiCad layer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Artwork {
     pub layer: String,
     pub stroke_nm: i64,
+    pub filled: bool,
     pub shape: ArtworkShape,
 }
 
@@ -78,7 +99,10 @@ pub enum ArtworkShape {
     Line(Point, Point),
     Rectangle(Point, Point),
     Circle(Point, Point),
+    Arc(Point, Point, Point),
     Polygon(Vec<Point>),
+    Text(silkscreen::SilkText),
+    Dimension(Box<dimension::Dimension>),
 }
 
 /// Coordinates as written in the file. Footprint positions are board-relative and pad positions
@@ -109,25 +133,44 @@ pub struct Pad {
     pub shape: String,
     /// Whether this land carries additional primitives or corner alterations.
     pub altered_shape: bool,
-    /// A supported custom land uses one filled polygon and a circular anchor.
+    /// A supported custom land uses one filled polygon with its authored anchor.
     pub polygon: Option<CustomPolygon>,
+    pub straight_corners: Option<StraightCorners>,
     pub at: Pose,
     pub size_nm: [i64; 2],
     pub layers: Vec<String>,
     pub roundrect_ratio: Option<f64>,
     pub drill: Option<Drill>,
+    pub machining: machining::PostMachining,
     pub net: Option<PadNet>,
     /// Additional per-layer geometry, distinct from the authored default land and drill.
     pub padstack: Option<PadStack>,
     /// Aperture overrides belonging to this pad.
     pub process_clearances: ProcessClearances,
+    pub pad_process: PadProcess,
 }
 
 /// Pad-local polygon geometry, including the authored closed boundary stroke.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CustomPolygon {
+    pub anchor: CustomPadAnchor,
     pub points: Vec<Point>,
     pub stroke_nm: i64,
+    pub additional: Vec<Vec<Point>>,
+}
+
+/// The base copper shape under the custom primitives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CustomPadAnchor {
+    Circle,
+    Rectangle,
+}
+
+/// A land whose modified edges have a straight, convex outline.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum StraightCorners {
+    Trapezoid { delta_nm: [i64; 2] },
+    Chamfered { ratio: f64, corners: [bool; 4] },
 }
 
 /// Source-relative layer overrides on a KiCad pad. Layer names are retained as written.
@@ -175,6 +218,7 @@ pub fn read_board(text: &str) -> Result<Board, Error> {
     }
     let mut version = None;
     let mut copper_layers = None;
+    let mut user_layer_names = BTreeMap::new();
     let mut net_names = BTreeMap::new();
     let mut footprints = Vec::new();
     let mut notes = Notes::default();
@@ -210,6 +254,12 @@ pub fn read_board(text: &str) -> Result<Board, Error> {
                 }
                 copper_layers =
                     Some(item.args().iter().filter_map(|layer| layer.text(0)).filter(|name| name.ends_with(".Cu")).map(str::to_owned).collect());
+                for layer in item.args() {
+                    let Some(name) = layer.text(0).filter(|name| is_user_artwork_layer(name)) else { continue };
+                    if let Some(alias) = layer.text(2).filter(|alias| !alias.is_empty()) {
+                        user_layer_names.entry(name.to_owned()).or_insert_with(|| alias.to_owned());
+                    }
+                }
             }
             Some("footprint") => {
                 if footprints.len() == MAX_FOOTPRINTS {
@@ -299,6 +349,7 @@ pub fn read_board(text: &str) -> Result<Board, Error> {
     Ok(Board {
         version,
         copper_layers: copper_layers.unwrap_or_default(),
+        user_layer_names,
         net_names,
         footprints,
         routes: routes.items,
@@ -333,8 +384,16 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes) -> Result<Fo
         }
     };
     let reference = reference.ok_or_else(|| Error::InvalidRecord(format!("footprint {index} has a missing or invalid reference")))?;
-    if node.args().iter().any(outline::is_edge) {
-        return Err(Error::InvalidRecord(format!("KiCad footprint {reference}: footprint-local Edge.Cuts geometry is unsupported")));
+    let edges = node
+        .args()
+        .iter()
+        .filter(|item| outline::is_edge(item))
+        .take(257)
+        .enumerate()
+        .map(|(index, item)| outline::read(item, index + 1))
+        .collect::<Result<Vec<_>, _>>()?;
+    if edges.len() > 256 {
+        return Err(Error::TooLarge(format!("footprint {reference} has more than 256 Board Outline primitives")));
     }
     let bad = |field: &str| Error::InvalidRecord(format!("footprint {reference} has an invalid or missing {field}"));
     let library_id = match node.args().first() {
@@ -347,6 +406,7 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes) -> Result<Fo
     let schematic_path = optional_word(node, "path").map_err(bad)?.map(str::to_owned);
     let board_only = node.all("attr").any(|attributes| attributes.flag("board_only"));
     let process_clearances = ProcessClearances::local(node, true).map_err(bad)?;
+    let pad_process = PadProcess::local(node).map_err(bad)?;
     let mut pads = Vec::new();
     for pad in node.all("pad") {
         if pads.len() == MAX_PADS_PER_FOOTPRINT {
@@ -357,7 +417,7 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes) -> Result<Fo
                 pad.text(0).filter(|text| !text.is_empty()).map_or_else(|| format!("at index {}", pads.len() + 1), |text| format!("{text:?}"));
             Error::InvalidRecord(format!("footprint {reference}, pad {label} has an invalid or missing {field}"))
         })?;
-        if parsed.altered_shape && parsed.polygon.is_none() {
+        if parsed.altered_shape && parsed.polygon.is_none() && parsed.straight_corners.is_none() {
             notes.add("custom or altered pad shape geometry left out");
         }
         if has_manufacturing_settings(pad) {
@@ -371,11 +431,57 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes) -> Result<Fo
     if has_manufacturing_settings(node) {
         notes.add("footprint manufacturing settings left out");
     }
+    for _ in node.all("net_tie_pad_groups") {
+        notes.add("footprint net-tie definitions left out");
+    }
+    let mut pour_keepouts = Vec::new();
+    for (index, item) in node.all("zone").enumerate() {
+        if index >= 128 {
+            notes.add("footprint rule area exceeds the 128-area import limit");
+            continue;
+        }
+        let label = format!("footprint {reference:?} rule area {}", index + 1);
+        match zones::read_footprint_keepout(item, label.clone()) {
+            Ok(area) => pour_keepouts.push(area),
+            Err(why) => notes.add(&format!("{label}: {why}; area left out")),
+        }
+    }
+    let mut models = Vec::new();
+    for (index, entry) in node.all("model").enumerate() {
+        if index >= 32 {
+            notes.add("footprint model exceeds the 32-model import limit");
+            continue;
+        }
+        match assets::body_model(entry) {
+            Ok(model) => models.push(model),
+            Err(why) => notes.add(&format!("footprint {reference:?}, model {}: {why}; reference left out", index + 1)),
+        }
+    }
+    for _ in node.all("image") {
+        notes.add("footprint reference image bytes left out");
+    }
     let mut artwork = Vec::new();
+    let mut fields = Vec::new();
     let mut artwork_omission = None;
     for item in node.args() {
         let graphical_property = item.head() == Some("property") && ["at", "layer", "effects"].iter().any(|key| item.child(key).is_some());
-        if graphical_property || item.head().is_some_and(|name| name.starts_with("fp_")) {
+        if item.head() == Some("property")
+            && let Some(field) = read_field(item)
+        {
+            if fields.len() == 64 {
+                notes.add("footprint field exceeds the 64-field import limit");
+                continue;
+            }
+            let retained_presentation = field.artwork.is_some();
+            fields.push(field);
+            if retained_presentation || !graphical_property {
+                continue;
+            }
+        }
+        if graphical_property || item.head().is_some_and(|name| name.starts_with("fp_") || name == "dimension") {
+            if outline::is_edge(item) {
+                continue;
+            }
             if let Some(graphic) = read_artwork(item).filter(|_| artwork.len() < 256) {
                 artwork.push(graphic);
             } else {
@@ -387,24 +493,103 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes) -> Result<Fo
             }
         }
     }
-    Ok(Footprint { library_id, reference: reference.to_owned(), layer, at, uuid, schematic_path, board_only, pads, artwork, process_clearances })
+    let private_layers = node
+        .all("private_layers")
+        .flat_map(Node::args)
+        .filter_map(Node::word)
+        .filter(|layer| is_user_artwork_layer(layer))
+        .take(64)
+        .map(str::to_owned)
+        .collect();
+    Ok(Footprint {
+        library_id,
+        reference: reference.to_owned(),
+        layer,
+        at,
+        uuid,
+        schematic_path,
+        board_only,
+        pads,
+        artwork,
+        fields,
+        models,
+        private_layers,
+        pour_keepouts,
+        edges,
+        process_clearances,
+        pad_process,
+    })
 }
 
-/// Decode supported unfilled geometry, retaining unknown and filled shapes as reported omissions.
-fn read_artwork(node: &Node<'_>) -> Option<Artwork> {
-    if node.child("fill").and_then(|fill| fill.text(0)).is_some_and(|fill| !matches!(fill, "none" | "no")) {
+/// Keep custom property metadata and positioned text on supported documentation layers.
+fn read_field(item: &Node<'_>) -> Option<Field> {
+    let name = item.text(0)?;
+    let value = item.text(1)?;
+    let annotation_layer = item.child("layer").and_then(|layer| layer.text(0)).filter(|layer| is_annotation_layer(layer));
+    if name == "Reference" && annotation_layer.is_none() {
         return None;
     }
-    if let Some(style) = node.child("stroke").and_then(|stroke| stroke.child("type"))
-        && !matches!(single_word(style), Some("solid" | "default"))
+    if name.trim().is_empty()
+        || name.chars().count() > 128
+        || name.chars().any(char::is_control)
+        || value.trim().is_empty()
+        || value.chars().count() > 2048
+        || value.chars().any(char::is_control)
     {
         return None;
     }
+    let visible = !(item.child("hide").is_some_and(|hide| hide.text(0) != Some("no"))
+        || item.args().iter().skip(2).any(|part| part.word() == Some("hide"))
+        || item.child("effects").is_some_and(|effects| effects.flag("hide")));
+    let artwork = annotation_layer.and_then(|layer| {
+        let text = silkscreen::property_text(item).ok()?;
+        Some(Artwork { layer: layer.into(), stroke_nm: text.thickness_nm, filled: false, shape: ArtworkShape::Text(text) })
+    });
+    Some(Field { name: name.into(), value: value.into(), visible, artwork })
+}
+
+/// Whether the source layer holds nondirectional user documentation.
+pub fn is_user_artwork_layer(layer: &str) -> bool {
+    matches!(layer, "Dwgs.User" | "Cmts.User" | "Eco1.User" | "Eco2.User" | "User.Drawings" | "User.Comments" | "User.Eco1" | "User.Eco2")
+        || layer.strip_prefix("User.").and_then(|index| index.parse::<u8>().ok()).is_some_and(|index| (1..=45).contains(&index))
+}
+
+/// Whether independent footprint graphics can plot mask or paste openings.
+pub fn is_process_artwork_layer(layer: &str) -> bool {
+    layer.split_once('.').is_some_and(|(face, kind)| matches!(face, "F" | "B") && matches!(kind, "Mask" | "Paste"))
+}
+
+/// Whether the source layer is a sided fabrication drawing.
+pub fn is_fabrication_artwork_layer(layer: &str) -> bool {
+    matches!(layer, "F.Fab" | "B.Fab")
+}
+
+fn is_annotation_layer(layer: &str) -> bool {
+    is_user_artwork_layer(layer) || is_fabrication_artwork_layer(layer)
+}
+
+/// Decode supported footprint geometry and literal user-layer text.
+fn read_artwork(node: &Node<'_>) -> Option<Artwork> {
+    let layer = required_word(node, "layer").ok()?.to_owned();
+    if node.head() == Some("dimension") && is_annotation_layer(&layer) {
+        let dimension = dimension::read(node)?;
+        return Some(Artwork { layer, stroke_nm: dimension.stroke_nm, filled: false, shape: ArtworkShape::Dimension(Box::new(dimension)) });
+    }
+    if node.head() == Some("fp_text") && node.text(0) == Some("user") && is_annotation_layer(&layer) {
+        let text = silkscreen::text(node, false).ok()?;
+        return Some(Artwork { layer, stroke_nm: text.thickness_nm, filled: false, shape: ArtworkShape::Text(text) });
+    }
+    let filled = match optional_word(node, "fill").ok()? {
+        None | Some("none" | "no") => false,
+        Some("solid" | "yes") if is_annotation_layer(&layer) || is_process_artwork_layer(&layer) => true,
+        _ => return None,
+    };
     let at = |key| node.child(key).and_then(point);
     let shape = match node.head()? {
         "fp_line" => ArtworkShape::Line(at("start")?, at("end")?),
         "fp_rect" => ArtworkShape::Rectangle(at("start")?, at("end")?),
         "fp_circle" => ArtworkShape::Circle(at("center")?, at("end")?),
+        "fp_arc" => ArtworkShape::Arc(at("start")?, at("mid")?, at("end")?),
         "fp_poly" => {
             let points = node.child("pts")?.all("xy").take(65).map(point).collect::<Option<Vec<_>>>()?;
             if !(3..=64).contains(&points.len()) {
@@ -414,37 +599,16 @@ fn read_artwork(node: &Node<'_>) -> Option<Artwork> {
         }
         _ => return None,
     };
-    let stroke_nm = node
-        .child("stroke")
-        .and_then(|stroke| stroke.child("width"))
-        .or_else(|| node.child("width"))
-        .and_then(|width| width.text(0)?.parse().ok())
-        .and_then(nm)?;
-    let layer = required_word(node, "layer").ok()?.to_owned();
-    Some(Artwork { layer, stroke_nm, shape })
+    let stroke_nm = silkscreen::stroke_width(node, filled)?;
+    Some(Artwork { layer, stroke_nm, filled, shape })
 }
 
 /// Identify unsupported settings such as unused copper removal, thermal rules and machining.
 /// Mask margin, paste margin and paste ratio are read separately and produce no omission note here.
 fn has_manufacturing_settings(node: &Node<'_>) -> bool {
     node.args().iter().any(|item| {
-        matches!(
-            item.head(),
-            Some(
-                "remove_unused_layers"
-                    | "remove_unused_layer"
-                    | "keep_end_layers"
-                    | "zone_connect"
-                    | "zone_connection"
-                    | "thermal_bridge_angle"
-                    | "thermal_gap"
-                    | "thermal_width"
-                    | "thermal_bridge_width"
-                    | "front_post_machining"
-                    | "back_post_machining"
-                    | "clearance"
-            )
-        )
+        matches!(item.head(), Some("remove_unused_layers" | "remove_unused_layer" | "keep_end_layers"))
+            || node.head() != Some("pad") && matches!(item.head(), Some("front_post_machining" | "back_post_machining"))
     })
 }
 
@@ -477,34 +641,156 @@ fn read_pad(node: &Node<'_>) -> Result<Pad, &'static str> {
     let uuid = source_id(node)?;
     let padstack = unique(node, "padstack")?.map(read_padstack).transpose()?;
     let process_clearances = ProcessClearances::local(node, false)?;
-    let altered_shape = ["options", "primitives", "chamfer", "rect_delta"].iter().any(|key| node.child(key).is_some());
+    let pad_process = PadProcess::local(node)?;
+    let machining = machining::PostMachining::read(node)?;
+    let altered_shape = ["options", "primitives", "chamfer", "chamfer_ratio", "rect_delta"].iter().any(|key| node.child(key).is_some());
     let polygon = if shape == "custom" { read_pad_polygon(node) } else { None };
-    Ok(Pad { number, uuid, kind, shape, altered_shape, polygon, at, size_nm, layers, roundrect_ratio, drill, net, padstack, process_clearances })
+    let straight_corners = read_straight_corners(node, &shape, roundrect_ratio);
+    Ok(Pad {
+        number,
+        uuid,
+        kind,
+        shape,
+        altered_shape,
+        polygon,
+        straight_corners,
+        at,
+        size_nm,
+        layers,
+        roundrect_ratio,
+        drill,
+        machining,
+        net,
+        padstack,
+        process_clearances,
+        pad_process,
+    })
 }
 
-/// Recognize one filled polygon with its original stroke. Other custom primitives keep
-/// the unsupported-geometry diagnostic at the conversion boundary.
+/// Accept only the standalone modifiers whose whole outline can be retained.
+fn read_straight_corners(node: &Node<'_>, shape: &str, roundrect_ratio: Option<f64>) -> Option<StraightCorners> {
+    if ["options", "primitives"].iter().any(|key| node.child(key).is_some()) {
+        return None;
+    }
+    match shape {
+        "trapezoid" if node.child("chamfer").is_none() && node.child("chamfer_ratio").is_none() && roundrect_ratio.is_none() => {
+            let delta_nm = match unique(node, "rect_delta").ok()? {
+                Some(delta) if delta.args().len() == 2 => [nm(delta.number(0)?)?, nm(delta.number(1)?)?],
+                None => [0, 0],
+                _ => return None,
+            };
+            Some(StraightCorners::Trapezoid { delta_nm })
+        }
+        "roundrect" if node.child("rect_delta").is_none() && roundrect_ratio.unwrap_or_default() == 0.0 => {
+            let ratio = required_word(node, "chamfer_ratio").ok()?.parse().ok()?;
+            if !(0.0..=0.5).contains(&ratio) {
+                return None;
+            }
+            let chamfer = unique(node, "chamfer").ok()??;
+            let mut corners = [false; 4];
+            for corner in chamfer.args() {
+                let index = match corner.word()? {
+                    "top_left" => 0,
+                    "top_right" => 1,
+                    "bottom_right" => 2,
+                    "bottom_left" => 3,
+                    _ => return None,
+                };
+                if std::mem::replace(&mut corners[index], true) {
+                    return None;
+                }
+            }
+            corners.contains(&true).then_some(StraightCorners::Chamfered { ratio, corners })
+        }
+        _ => None,
+    }
+}
+
+/// Recognize filled straight-edged pieces in pad coordinates. A compound with a curved
+/// or stroked piece stays unsupported until every piece can be represented.
 fn read_pad_polygon(node: &Node<'_>) -> Option<CustomPolygon> {
     let options = unique(node, "options").ok()??;
-    if required_word(options, "anchor").ok()? != "circle" || node.child("chamfer").is_some() || node.child("rect_delta").is_some() {
+    if ["chamfer", "chamfer_ratio", "rect_delta"].iter().any(|key| node.child(key).is_some()) {
         return None;
     }
+    let anchor = match required_word(options, "anchor").ok()? {
+        "circle" => CustomPadAnchor::Circle,
+        "rect" => CustomPadAnchor::Rectangle,
+        _ => return None,
+    };
     let primitives = unique(node, "primitives").ok()??;
-    let [polygon] = primitives.args() else { return None };
-    if polygon.head()? != "gr_poly" || required_word(polygon, "fill").ok()? != "yes" || polygon.args().len() != 3 {
+    let (first, rest) = primitives.args().split_first()?;
+    if rest.len() >= 32 {
         return None;
     }
-    let vertices = unique(polygon, "pts").ok()??;
-    if !(3..=32).contains(&vertices.args().len()) {
+    let (points, stroke_nm) = pad_polygon_piece(first)?;
+    let clearance = optional_word(options, "clearance").ok()?;
+    if !matches!(clearance, None | Some("outline" | "convexhull")) || (!rest.is_empty() && (stroke_nm != 0 || clearance == Some("convexhull"))) {
         return None;
     }
-    let points = vertices
-        .args()
-        .iter()
-        .map(|vertex| (vertex.head()? == "xy" && vertex.args().len() == 2).then(|| point(vertex)).flatten())
-        .collect::<Option<Vec<_>>>()?;
-    let stroke_nm = nm(required_word(polygon, "width").ok()?.parse().ok()?)?;
-    (stroke_nm >= 0).then_some(CustomPolygon { points, stroke_nm })
+    if clearance == Some("convexhull") && !convex_pad_outline(&points) {
+        return None;
+    }
+    let additional =
+        rest.iter().map(|piece| pad_polygon_piece(piece).and_then(|(points, stroke)| (stroke == 0).then_some(points))).collect::<Option<Vec<_>>>()?;
+    Some(CustomPolygon { anchor, points, stroke_nm, additional })
+}
+
+/// Convex-hull clearance can use the copper outline only when the two coincide.
+fn convex_pad_outline(points: &[Point]) -> bool {
+    let count = points.len();
+    let turns = (0..count).map(|i| {
+        let (a, b, c) = (points[i], points[(i + 1) % count], points[(i + 2) % count]);
+        let (x, y) = (i128::from(b.x_nm) - i128::from(a.x_nm), i128::from(b.y_nm) - i128::from(a.y_nm));
+        let (u, v) = (i128::from(c.x_nm) - i128::from(b.x_nm), i128::from(c.y_nm) - i128::from(b.y_nm));
+        (x * v - y * u).signum()
+    });
+    let mut nonzero = turns.filter(|turn| *turn != 0);
+    nonzero.next().is_some_and(|side| nonzero.all(|turn| turn == side))
+}
+
+fn pad_polygon_piece(piece: &Node<'_>) -> Option<(Vec<Point>, i64)> {
+    if required_word(piece, "fill").ok()? != "yes" {
+        return None;
+    }
+    let stroke_nm = nm(required_word(piece, "width").ok()?.parse().ok()?)?;
+    if stroke_nm < 0 {
+        return None;
+    }
+    let points = match piece.head()? {
+        "gr_poly" if piece.args().len() == 3 => {
+            let vertices = unique(piece, "pts").ok()??;
+            if !(3..=32).contains(&vertices.args().len()) {
+                return None;
+            }
+            vertices
+                .args()
+                .iter()
+                .map(|vertex| (vertex.head()? == "xy" && vertex.args().len() == 2).then(|| point(vertex)).flatten())
+                .collect::<Option<Vec<_>>>()?
+        }
+        "gr_rect" if piece.args().len() == 4 => {
+            let corner = |key| unique(piece, key).ok().flatten().filter(|at| at.args().len() == 2).and_then(point);
+            let start = corner("start")?;
+            let end = corner("end")?;
+            if start.x_nm == end.x_nm || start.y_nm == end.y_nm {
+                return None;
+            }
+            vec![start, Point { x_nm: end.x_nm, y_nm: start.y_nm }, end, Point { x_nm: start.x_nm, y_nm: end.y_nm }]
+        }
+        _ => return None,
+    };
+    let count = points.len();
+    // Remove only redundant vertices on a straight edge, preserving reversals for validation.
+    let points: Vec<_> = (0..count)
+        .filter_map(|i| {
+            let (a, b, c) = (points[(i + count - 1) % count], points[i], points[(i + 1) % count]);
+            let (x, y) = (i128::from(b.x_nm) - i128::from(a.x_nm), i128::from(b.y_nm) - i128::from(a.y_nm));
+            let (u, v) = (i128::from(c.x_nm) - i128::from(b.x_nm), i128::from(c.y_nm) - i128::from(b.y_nm));
+            (!(x * v == y * u && x * u + y * v > 0)).then_some(b)
+        })
+        .collect();
+    (points.len() >= 3).then_some((points, stroke_nm))
 }
 
 /// Decode legacy net codes and current inline names without conflating quoted digits with codes.

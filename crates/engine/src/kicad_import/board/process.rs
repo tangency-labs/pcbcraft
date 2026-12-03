@@ -7,6 +7,10 @@ use pcbcraft_kicad::{MAX_NM, board::ProcessClearances};
 /// First board format where a written zero overrides an inherited clearance.
 const EXPLICIT_ZERO: u32 = 20240202;
 
+pub(super) fn has_explicit_zero(version: u32) -> bool {
+    version >= EXPLICIT_ZERO
+}
+
 /// Effective signed mask and paste margins for one source pad.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Clearances {
@@ -20,7 +24,7 @@ impl Clearances {
     pub(super) fn resolve(version: u32, board: ProcessClearances, footprint: ProcessClearances, pad: ProcessClearances) -> Self {
         /// Legacy zero overrides inherit. Board setup remains the fallback in every version.
         fn effective<T: Copy + Default + PartialEq>(version: u32, board: Option<T>, footprint: Option<T>, pad: Option<T>) -> T {
-            let written = |value: &T| version >= EXPLICIT_ZERO || *value != T::default();
+            let written = |value: &T| has_explicit_zero(version) || *value != T::default();
             pad.filter(written).or_else(|| footprint.filter(written)).or(board).unwrap_or_default()
         }
         Self {
@@ -28,6 +32,11 @@ impl Clearances {
             paste_nm: effective(version, board.paste_nm, footprint.paste_nm, pad.paste_nm),
             paste_ratio: effective(version, board.paste_ratio, footprint.paste_ratio, pad.paste_ratio),
         }
+    }
+
+    /// Identify a resolved offset that changes the size of a mask aperture.
+    pub(super) fn has_mask_margin(self) -> bool {
+        self.mask_nm != 0
     }
 
     /// Flag omitted clearances only where the source pad actually has a process layer.
@@ -59,6 +68,9 @@ fn aperture(present: bool, inherited: bool, mut geometry: LandGeometry, margin: 
     let dy = edge_delta(geometry.height_nm, margin, ratio)?;
     if dx == 0 && dy == 0 {
         return Ok((!inherited).then(|| shape(geometry)));
+    }
+    if geometry.shape.needs_concave_format() {
+        return Err("a nonzero clearance on a concave pad opening cannot be represented exactly");
     }
     let old_min = geometry.width_nm.min(geometry.height_nm);
     geometry.width_nm += 2 * dx;

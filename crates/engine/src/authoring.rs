@@ -37,6 +37,7 @@ const EXACT_SYMBOL_FORMAT: &str = "pcbcraft-library-item/6";
 const SHARED_CONTACT_FORMAT: &str = "pcbcraft-library-item/7";
 const WIDE_SYMBOL_FORMAT: &str = "pcbcraft-library-item/8";
 const PADSTACK_ITEM_FORMAT: &str = "pcbcraft-library-item/9";
+const USER_ARTWORK_ITEM_FORMAT: &str = "pcbcraft-library-item/10";
 const HISTORY: usize = 64;
 
 /// Explain why a chosen file that failed to decode as an editor item cannot be opened. The
@@ -216,7 +217,7 @@ impl Primitive {
                 pad.center = at(pad.center)?;
                 Self::Pad { pad }
             }
-            Self::NonPlatedHole { hole } => Self::NonPlatedHole { hole: footprint::CircularNpth { center: at(hole.center)?, ..*hole } },
+            Self::NonPlatedHole { hole } => Self::NonPlatedHole { hole: footprint::CircularNpth { center: at(hole.center)?, ..hole.clone() } },
             Self::Outline { graphic } => {
                 let mut graphic = graphic.clone();
                 graphic.center = at(graphic.center)?;
@@ -263,6 +264,29 @@ pub struct Item {
     pub reference_offset: Option<Point>,
     /// Read-only provenance from a forked footprint, independent of its editable source summary.
     pub original_source: Option<footprint::Source>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub user_layers: Vec<crate::board::user_artwork::Layer>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layer_artwork: Vec<crate::board::user_artwork::Artwork>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<crate::board::user_artwork::Field>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+    pub process: Option<crate::board::pad_process::Process>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outline_cutouts: Vec<Vec<Point>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outline_segments: Vec<Vec<Point>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mechanical_slots: Vec<crate::board::slot::MechanicalSlot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rule_areas: Vec<crate::board::footprint_rule_area::RuleArea>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assets: Vec<crate::board::footprint_assets::Asset>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub imported_body_models: Vec<crate::board::footprint_assets::BodyModel>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reference_images: Vec<crate::board::footprint_assets::ReferenceImage>,
+
     allocation: Allocation,
     #[serde(deserialize_with = "unique_objects")]
     pub objects: BTreeMap<u64, Primitive>,
@@ -402,6 +426,10 @@ pub enum Action {
         objects: Vec<u64>,
         transform: crate::library_graphics::Transform,
     },
+    /// Rebase the drawing and its footprint-local geometry at the given anchor.
+    SetOrigin {
+        at: Point,
+    },
     Duplicate {
         objects: Vec<u64>,
         offset: Point,
@@ -429,6 +457,39 @@ pub enum Action {
         symbol_settings: Option<SymbolSettings>,
         #[serde(default)]
         footprint_reference: Option<FootprintReferenceSettings>,
+    },
+    /// Replace the footprint-local layer catalog and its artwork in one undoable edit.
+    SetUserArtwork {
+        user_layers: Vec<crate::board::user_artwork::Layer>,
+        layer_artwork: Vec<crate::board::user_artwork::Artwork>,
+    },
+    /// Replace the Board Outline cutouts and optionally its open paths.
+    SetFootprintOutline {
+        outline_cutouts: Vec<Vec<Point>>,
+        #[serde(default)]
+        outline_segments: Option<Vec<Vec<Point>>>,
+    },
+    /// Replace the named footprint fields, keeping artwork bindings valid.
+    SetFootprintFields {
+        fields: Vec<crate::board::user_artwork::Field>,
+    },
+    /// Set or clear the footprint default for pad zone connections.
+    SetFootprintProcess {
+        process: Option<crate::board::pad_process::Process>,
+    },
+    /// Replace linked assets and their reference placements together.
+    SetFootprintAssets {
+        assets: Vec<crate::board::footprint_assets::Asset>,
+        imported_body_models: Vec<crate::board::footprint_assets::BodyModel>,
+        reference_images: Vec<crate::board::footprint_assets::ReferenceImage>,
+    },
+    /// Replace the footprint-owned copper exclusion areas.
+    SetFootprintRuleAreas {
+        rule_areas: Vec<crate::board::footprint_rule_area::RuleArea>,
+    },
+    /// Replace the finished non-plated slots on the footprint.
+    SetMechanicalSlots {
+        mechanical_slots: Vec<crate::board::slot::MechanicalSlot>,
     },
     /// Generate a closed courtyard polygon enclosing pads and optional body graphics.
     GenerateCourtyard {
@@ -487,6 +548,17 @@ impl Item {
             reference_font: None,
             reference_offset: None,
             original_source: None,
+            user_layers: Vec::new(),
+            layer_artwork: Vec::new(),
+            fields: Vec::new(),
+            process: None,
+            outline_cutouts: Vec::new(),
+            outline_segments: Vec::new(),
+            mechanical_slots: Vec::new(),
+            rule_areas: Vec::new(),
+            assets: Vec::new(),
+            imported_body_models: Vec::new(),
+            reference_images: Vec::new(),
             allocation: Allocation { object: 3, revision: 1 },
             objects: BTreeMap::new(),
         };
@@ -531,8 +603,10 @@ impl Item {
                             corner_radius_nm: 125_000,
                             drill_nm: None,
                             plated_slot: None,
+                            machining: Vec::new(),
                             opposite_copper: None,
                             pad_stack: None,
+                            process: None,
                         },
                     },
                 );
@@ -673,12 +747,23 @@ impl Item {
         item.reference_font = definition.reference.clone();
         item.reference_offset = definition.reference_offset;
         item.original_source = Some(definition.source.clone());
+        item.user_layers.clone_from(&definition.user_layers);
+        item.layer_artwork.clone_from(&definition.layer_artwork);
+        item.fields.clone_from(&definition.fields);
+        item.process = definition.process;
+        item.outline_cutouts.clone_from(&definition.outline_cutouts);
+        item.outline_segments.clone_from(&definition.outline_segments);
+        item.mechanical_slots.clone_from(&definition.mechanical_slots);
+        item.rule_areas.clone_from(&definition.rule_areas);
+        item.assets.clone_from(&definition.assets);
+        item.imported_body_models.clone_from(&definition.imported_body_models);
+        item.reference_images.clone_from(&definition.reference_images);
         for primitive in definition
             .pads
             .iter()
             .cloned()
             .map(|pad| Primitive::Pad { pad })
-            .chain(definition.non_plated_holes.iter().copied().map(|hole| Primitive::NonPlatedHole { hole }))
+            .chain(definition.non_plated_holes.iter().cloned().map(|hole| Primitive::NonPlatedHole { hole }))
             .chain(definition.graphics.iter().cloned().map(|graphic| Primitive::Outline { graphic }))
             .chain(definition.artwork.iter().cloned().map(|artwork| Primitive::Artwork { artwork }))
             .chain(definition.silkscreen.iter().cloned().map(|path| Primitive::Silkscreen { path }))
@@ -700,6 +785,25 @@ impl Item {
 
     /// Select the lowest editor format preserving all hole and pad-stack primitives in the draft.
     fn footprint_format(&self) -> &'static str {
+        if !self.user_layers.is_empty()
+            || !self.layer_artwork.is_empty()
+            || !self.fields.is_empty()
+            || self.process.is_some()
+            || self.objects.values().any(|object| match object {
+                Primitive::Pad { pad } => pad.process.is_some() || pad.has_concave_polygon() || !pad.machining.is_empty(),
+                Primitive::NonPlatedHole { hole } => !hole.machining.is_empty(),
+                _ => false,
+            })
+            || !self.outline_cutouts.is_empty()
+            || !self.outline_segments.is_empty()
+            || !self.mechanical_slots.is_empty()
+            || !self.rule_areas.is_empty()
+            || !self.assets.is_empty()
+            || !self.imported_body_models.is_empty()
+            || !self.reference_images.is_empty()
+        {
+            return USER_ARTWORK_ITEM_FORMAT;
+        }
         if self.objects.values().any(|object| matches!(object, Primitive::Pad { pad } if pad.pad_stack.is_some() || pad.opposite_copper.is_some())) {
             return PADSTACK_ITEM_FORMAT;
         }
@@ -828,13 +932,28 @@ impl Item {
                 match object {
                     Primitive::Artwork { artwork: a } => artwork.push(a.clone()),
                     Primitive::Pad { pad } => pads.push(pad.clone()),
-                    Primitive::NonPlatedHole { hole } => non_plated_holes.push(*hole),
+                    Primitive::NonPlatedHole { hole } => non_plated_holes.push(hole.clone()),
                     Primitive::Outline { graphic } => graphics.push(graphic.clone()),
                     Primitive::Silkscreen { path } => silkscreen.push(path.clone()),
                     _ => return Err("A footprint cannot contain schematic primitives.".into()),
                 }
             }
-            let format = if pads.iter().any(footprint::RectPad::has_polygon) {
+            let format = if !self.user_layers.is_empty()
+                || !self.layer_artwork.is_empty()
+                || !self.fields.is_empty()
+                || self.process.is_some()
+                || pads.iter().any(|pad| pad.process.is_some() || pad.has_concave_polygon() || !pad.machining.is_empty())
+                || non_plated_holes.iter().any(|hole| !hole.machining.is_empty())
+                || !self.outline_cutouts.is_empty()
+                || !self.outline_segments.is_empty()
+                || !self.mechanical_slots.is_empty()
+                || !self.rule_areas.is_empty()
+                || !self.assets.is_empty()
+                || !self.imported_body_models.is_empty()
+                || !self.reference_images.is_empty()
+            {
+                footprint::USER_ARTWORK_FORMAT
+            } else if pads.iter().any(footprint::RectPad::has_polygon) {
                 footprint::POLYGON_PAD_FORMAT
             } else if pads.iter().any(|pad| pad.pad_stack.is_some()) {
                 for pad in &mut pads {
@@ -856,6 +975,17 @@ impl Item {
                 source: footprint::Source { kind: "native-editor".into(), reference: self.source.clone(), locator: self.id.clone() },
                 pads,
                 non_plated_holes,
+                mechanical_slots: self.mechanical_slots.clone(),
+                rule_areas: self.rule_areas.clone(),
+                assets: self.assets.clone(),
+                imported_body_models: self.imported_body_models.clone(),
+                reference_images: self.reference_images.clone(),
+                user_layers: self.user_layers.clone(),
+                layer_artwork: self.layer_artwork.clone(),
+                fields: self.fields.clone(),
+                process: self.process,
+                outline_cutouts: self.outline_cutouts.clone(),
+                outline_segments: self.outline_segments.clone(),
                 graphics,
                 artwork,
                 silkscreen,
@@ -898,8 +1028,22 @@ impl Item {
                 | SHARED_CONTACT_FORMAT
                 | WIDE_SYMBOL_FORMAT
                 | PADSTACK_ITEM_FORMAT
+                | USER_ARTWORK_ITEM_FORMAT
         ) || (self.kind == Kind::Footprint && self.format != self.footprint_format())
-            || (self.kind == Kind::Symbol && matches!(self.format.as_str(), NPTH_FORMAT | SLOT_FORMAT | PADSTACK_ITEM_FORMAT))
+            || (self.kind == Kind::Symbol
+                && matches!(self.format.as_str(), NPTH_FORMAT | SLOT_FORMAT | PADSTACK_ITEM_FORMAT | USER_ARTWORK_ITEM_FORMAT))
+            || (self.kind != Kind::Footprint
+                && (!self.user_layers.is_empty()
+                    || !self.layer_artwork.is_empty()
+                    || !self.fields.is_empty()
+                    || self.process.is_some()
+                    || !self.outline_cutouts.is_empty()
+                    || !self.outline_segments.is_empty()
+                    || !self.mechanical_slots.is_empty()
+                    || !self.rule_areas.is_empty()
+                    || !self.assets.is_empty()
+                    || !self.imported_body_models.is_empty()
+                    || !self.reference_images.is_empty()))
             || (!matches!(self.format.as_str(), PIN_FUNCTION_FORMAT | EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT)
                 && self.has_alternate_functions())
             || (!self.other_units.is_empty() && (self.format == FORMAT || self.kind != Kind::Symbol))
@@ -1178,6 +1322,7 @@ impl Session {
                             next.objects.insert(id, primitive.transformed(transform)?);
                         }
                     }
+                    Action::SetOrigin { at } => next.set_origin(at)?,
                     Action::Duplicate { objects, offset } => {
                         let originals = operations::selected(&next, &objects)?;
                         operations::paste(&mut next, &originals, offset, &mut cursor)?;
@@ -1246,6 +1391,54 @@ impl Session {
                                 next.reference_offset = None;
                             }
                         }
+                    }
+                    Action::SetUserArtwork { user_layers, layer_artwork } => {
+                        if next.kind != Kind::Footprint {
+                            return Err("User artwork requires a footprint document.".into());
+                        }
+                        next.user_layers = user_layers;
+                        next.layer_artwork = layer_artwork;
+                    }
+                    Action::SetFootprintOutline { outline_cutouts, outline_segments } => {
+                        if next.kind != Kind::Footprint {
+                            return Err("Board Outline cutouts require a footprint document.".into());
+                        }
+                        next.outline_cutouts = outline_cutouts;
+                        if let Some(segments) = outline_segments {
+                            next.outline_segments = segments;
+                        }
+                    }
+                    Action::SetFootprintFields { fields } => {
+                        if next.kind != Kind::Footprint {
+                            return Err("Named fields require a footprint document.".into());
+                        }
+                        next.fields = fields;
+                    }
+                    Action::SetFootprintProcess { process } => {
+                        if next.kind != Kind::Footprint {
+                            return Err("Pad process settings require a footprint document.".into());
+                        }
+                        next.process = process;
+                    }
+                    Action::SetFootprintAssets { assets, imported_body_models, reference_images } => {
+                        if next.kind != Kind::Footprint {
+                            return Err("Reference assets require a footprint document.".into());
+                        }
+                        next.assets = assets;
+                        next.imported_body_models = imported_body_models;
+                        next.reference_images = reference_images;
+                    }
+                    Action::SetFootprintRuleAreas { rule_areas } => {
+                        if next.kind != Kind::Footprint {
+                            return Err("Footprint rule areas require a footprint document.".into());
+                        }
+                        next.rule_areas = rule_areas;
+                    }
+                    Action::SetMechanicalSlots { mechanical_slots } => {
+                        if next.kind != Kind::Footprint {
+                            return Err("Mechanical slots require a footprint document.".into());
+                        }
+                        next.mechanical_slots = mechanical_slots;
                     }
                     Action::GenerateCourtyard { clearance_nm, source, stroke_nm, replace_existing } => {
                         if next.kind != Kind::Footprint {
@@ -1354,6 +1547,54 @@ enum Planned {
 }
 
 /// Stable snake-case operation name matching the serialized [`Action`] tag.
+impl Item {
+    fn set_origin(&mut self, at: Point) -> Result<(), String> {
+        let zero = Point { x_nm: 0, y_nm: 0 };
+        if at == zero {
+            return Ok(());
+        }
+        let offset =
+            Point { x_nm: at.x_nm.checked_neg().ok_or("X coordinate overflow.")?, y_nm: at.y_nm.checked_neg().ok_or("Y coordinate overflow.")? };
+        let transform = crate::library_graphics::Transform { pivot: zero, offset, quarter_turns: 0, mirror_x: false, mirror_y: false };
+        for primitive in self.objects.values_mut() {
+            *primitive = primitive.transformed(transform)?;
+        }
+        if self.kind != Kind::Footprint {
+            return Ok(());
+        }
+        if self.reference_font.is_some() {
+            self.reference_offset = Some(transform.point(self.reference_offset.unwrap_or(crate::board::DEFAULT_REFERENCE_OFFSET))?);
+        }
+        for at in self.outline_cutouts.iter_mut().chain(&mut self.outline_segments).flatten() {
+            *at = transform.point(*at)?;
+        }
+        for area in &mut self.rule_areas {
+            for at in area.boundary.iter_mut().chain(area.holes.iter_mut().flatten()) {
+                *at = transform.point(*at)?;
+            }
+        }
+        for slot in &mut self.mechanical_slots {
+            slot.center = transform.point(slot.center)?;
+        }
+        for item in &mut self.layer_artwork {
+            item.translate(transform)?;
+        }
+        for at in self.fields.iter_mut().filter_map(|field| field.at.as_mut()) {
+            *at = transform.point(*at)?;
+        }
+        for image in &mut self.reference_images {
+            image.center = transform.point(image.center)?;
+        }
+        for model in &mut self.imported_body_models {
+            use crate::library::parts::PointNm;
+            let current = model.offset.unwrap_or(PointNm { x_nm: 0, y_nm: 0, z_nm: 0 });
+            let moved = transform.point(Point { x_nm: current.x_nm, y_nm: current.y_nm })?;
+            model.offset = Some(PointNm { x_nm: moved.x_nm, y_nm: moved.y_nm, ..current });
+        }
+        Ok(())
+    }
+}
+
 fn action_name(action: &Action) -> &'static str {
     match action {
         Action::SelectUnit { .. } => "select_unit",
@@ -1365,10 +1606,18 @@ fn action_name(action: &Action) -> &'static str {
         Action::RemapPins { .. } => "remap_pins",
         Action::Delete { .. } => "delete",
         Action::Transform { .. } => "transform",
+        Action::SetOrigin { .. } => "set_origin",
         Action::Duplicate { .. } => "duplicate",
         Action::Paste { .. } => "paste",
         Action::Array { .. } => "array",
         Action::Metadata { .. } => "metadata",
+        Action::SetUserArtwork { .. } => "set_user_artwork",
+        Action::SetFootprintOutline { .. } => "set_footprint_outline",
+        Action::SetFootprintFields { .. } => "set_footprint_fields",
+        Action::SetFootprintProcess { .. } => "set_footprint_process",
+        Action::SetFootprintAssets { .. } => "set_footprint_assets",
+        Action::SetFootprintRuleAreas { .. } => "set_footprint_rule_areas",
+        Action::SetMechanicalSlots { .. } => "set_mechanical_slots",
         Action::GenerateCourtyard { .. } => "generate_courtyard",
         Action::Undo => "undo",
         Action::Redo => "redo",
@@ -1464,6 +1713,54 @@ fn bounded_text(mut text: String, limit: usize) -> String {
 mod tests {
     use super::*;
     /// Rotate and reflect offset vectors without translating them or tying their angle to the base land.
+    #[test]
+    fn set_origin_rebases_primitives_and_footprint_owned_geometry_together() {
+        use crate::board::{
+            slot::MechanicalSlot,
+            user_artwork::{Artwork, Dimension, DimensionNote, LayerRef, LocalSide, TechnicalPurpose},
+        };
+        let point = |x_nm, y_nm| Point { x_nm, y_nm };
+        let mut item = Item::new(Kind::Footprint).unwrap();
+        item.outline_segments.push(vec![point(2_000_000, 4_000_000), point(5_000_000, 4_000_000)]);
+        item.mechanical_slots.push(MechanicalSlot {
+            center: point(5_000_000, 6_000_000),
+            width_nm: 500_000,
+            length_nm: 1_500_000,
+            rotation_mdeg: 45_000,
+            mounting_mask: false,
+            opposite_mask: false,
+        });
+        item.layer_artwork.push(Artwork::Dimension(Box::new(DimensionNote {
+            layer: LayerRef::Technical { purpose: TechnicalPurpose::Fabrication, side: LocalSide::Mounting },
+            dimension: Dimension::Aligned { from: point(2_000_000, 4_000_000), to: point(5_000_000, 4_000_000), offset_nm: 1_000_000 },
+            style: None,
+            units: None,
+            precision: None,
+            prefix: None,
+            suffix: None,
+            override_text: None,
+            label_at: Some(point(4_000_000, 3_000_000)),
+        })));
+        item.format = item.footprint_format().into();
+        let mut session = Session::new(item, true).unwrap();
+        let before = session.snapshot();
+        let (id, primitive) = before.objects.iter().next().unwrap();
+        session.execute(0, Action::SetOrigin { at: point(2_000_000, 4_000_000) }).unwrap();
+        let after = session.snapshot();
+        let anchor = primitive.anchor();
+        assert_eq!(after.objects[id].anchor(), point(anchor.x_nm - 2_000_000, anchor.y_nm - 4_000_000));
+        assert_eq!(after.outline_segments[0], vec![point(0, 0), point(3_000_000, 0)]);
+        assert_eq!(after.mechanical_slots[0].center, point(3_000_000, 2_000_000));
+        let Artwork::Dimension(note) = &after.layer_artwork[0] else { panic!("missing dimension") };
+        assert_eq!(note.dimension, Dimension::Aligned { from: point(0, 0), to: point(3_000_000, 0), offset_nm: 1_000_000 });
+        assert_eq!(note.label_at, Some(point(2_000_000, -1_000_000)));
+        session.execute(session.revision(), Action::Undo).unwrap();
+        let restored = session.snapshot();
+        assert_eq!(restored.outline_segments, before.outline_segments);
+        assert_eq!(restored.mechanical_slots, before.mechanical_slots);
+        assert_eq!(restored.layer_artwork, before.layer_artwork);
+    }
+
     #[test]
     fn pad_stack_features_follow_authoring_transform() {
         use crate::board::padstack::{CopperOverride, CopperSelector, LayerFeature, OffsetLand, PadStack};

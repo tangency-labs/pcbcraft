@@ -1,5 +1,5 @@
 //! Supported copper contours shared by connectivity, clearance and board-edge checks.
-//! A convex integer core expanded by a floating radius preserves the existing nanometer
+//! Integer cores expanded by a floating radius preserve the existing nanometer
 //! projection, including rotated pad rounding and half-nanometer track/via radii.
 use super::arc::{
     ArcTrack,
@@ -8,22 +8,25 @@ use super::arc::{
 use crate::schematic::Point;
 use std::sync::Arc;
 
-/// Exact rounded copper: a convex core or a native circular sweep.
+pub(crate) mod polygon;
+
+/// Copper from a rounded convex core, simple polygon or native circular sweep.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Contour {
     pub(crate) core: [Point; 4],
     pub(crate) radius: f64,
     polygon: Option<Arc<[Point]>>,
+    concave: bool,
     pub(super) arc: Option<Box<ArcGeometry>>,
 }
 
 impl Contour {
-    /// Return the convex core and expansion radius in nanometres, or no core for an arc.
+    /// Return a convex core and its expansion radius in nanometres.
     pub fn rounded_core(&self) -> Option<(&[Point], f64)> {
-        self.arc.is_none().then(|| (self.vertices(), self.radius))
+        (self.arc.is_none() && !self.concave).then(|| (self.vertices(), self.radius))
     }
 
-    /// The convex core, using the inline points for existing compact primitives.
+    /// The outline vertices, using the inline points for compact primitives.
     pub(crate) fn vertices(&self) -> &[Point] {
         self.polygon.as_deref().unwrap_or(&self.core)
     }
@@ -33,14 +36,37 @@ impl Contour {
         (self.arc.is_none() && self.polygon.is_none()).then_some(self.core)
     }
 
-    /// Use an already validated convex pad outline and its optional round stroke.
+    /// Use an already validated pad outline and its optional round stroke.
     pub(crate) fn polygon(points: Arc<[Point]>, stroke_nm: i64) -> Self {
-        Self { core: [points[0]; 4], radius: stroke_nm as f64 / 2., polygon: Some(points), arc: None }
+        let concave = stroke_nm == 0 && !polygon::strictly_convex(&points);
+        Self { core: [points[0]; 4], radius: stroke_nm as f64 / 2., polygon: Some(points), concave, arc: None }
+    }
+
+    /// Resolve a non-arc conductor to exact planar material in the caller's coordinate frame.
+    /// Convex cores retain the analytic rounded path. Simple concave outlines are polygons,
+    /// with a positive clearance offset applied to the entire outline.
+    pub fn planar_region(
+        &self,
+        point: impl Fn(Point) -> [i64; 2],
+        expansion_nm: i64,
+    ) -> pcbcraft_geometry::Result<pcbcraft_geometry::planar::Regions> {
+        use pcbcraft_geometry::{ErrorCode, GeometryError, planar::Regions};
+        if self.arc.is_some() {
+            return Err(GeometryError::new(ErrorCode::InvalidParams, "Circular sweeps need their own planar construction"));
+        }
+        let points: Vec<_> = self.vertices().iter().copied().map(point).collect();
+        if self.concave {
+            debug_assert_eq!(self.radius, 0., "validated concave copper has no stroke");
+            let core = Regions::polygon(&points)?;
+            if expansion_nm == 0 { Ok(core) } else { core.offset(expansion_nm) }
+        } else {
+            Regions::rounded_core(&points, self.radius + expansion_nm as f64)
+        }
     }
 
     /// Build an unexpanded polygon with four inline points.
     pub(super) fn quadrilateral(core: [Point; 4]) -> Self {
-        Self { core, radius: 0., polygon: None, arc: None }
+        Self { core, radius: 0., polygon: None, concave: false, arc: None }
     }
 
     /// Capture the exact sweep of a validated native arc for candidate enumeration and probes.
@@ -55,7 +81,7 @@ impl Contour {
 
     /// Store the sweep and an authored centerline anchor for outline containment.
     pub(super) fn from_arc(arc: ArcGeometry) -> Self {
-        Self { core: [arc.start_point(); 4], radius: arc.half_width(), polygon: None, arc: Some(Box::new(arc)) }
+        Self { core: [arc.start_point(); 4], radius: arc.half_width(), polygon: None, concave: false, arc: Some(Box::new(arc)) }
     }
 
     /// Normalize numerical equality for comparisons involving a circular sweep.
@@ -105,7 +131,7 @@ impl Contour {
             x_nm: (x + a * ux / w.max(1.) + b * vx / h.max(1.)).round() as i64,
             y_nm: (y + a * uy / w.max(1.) + b * vy / h.max(1.)).round() as i64,
         });
-        Self { core, radius, polygon: None, arc: None }
+        Self { core, radius, polygon: None, concave: false, arc: None }
     }
 
     /// A round-ended segment in board nanometers. A zero-length skeleton is supported for
@@ -122,7 +148,7 @@ impl Contour {
 
     /// Construct a trusted native segment or circle, preserving fractional radii.
     pub(crate) fn capsule(start: Point, end: Point, radius: f64) -> Self {
-        Self { core: [start, end, end, start], radius, polygon: None, arc: None }
+        Self { core: [start, end, end, start], radius, polygon: None, concave: false, arc: None }
     }
 
     /// Only straight, nondegenerate capsule cores describe track centerlines.
@@ -189,7 +215,7 @@ impl Contour {
 
     /// Check containment in a core with area. Line and point cores are handled by edge distance.
     pub(crate) fn contains_core(&self, p: Point) -> bool {
-        self.orientation() != 0 && inside(p, self.vertices())
+        if self.concave { polygon::contains_closed(self.vertices(), p) } else { self.orientation() != 0 && inside(p, self.vertices()) }
     }
 
     /// Signed distance from a point to the boundary, positive inside. Inside an area core,
@@ -198,6 +224,16 @@ impl Contour {
     pub(crate) fn boundary_margin_nm(&self, point: Point) -> f64 {
         let distance = self.edges().map(|(a, b)| point_distance(point, a, b)).fold(f64::INFINITY, f64::min);
         if self.contains_core(point) { self.radius + distance } else { self.radius - distance }
+    }
+
+    /// Check a rectangular anchor, including re-entrant edges that can cut between its corners.
+    pub(crate) fn encloses_centered_rectangle(&self, x: i64, y: i64) -> bool {
+        let corners = [(-x, -y), (x, -y), (x, y), (-x, y)].map(|(x_nm, y_nm)| Point { x_nm, y_nm });
+        corners.iter().all(|&corner| self.boundary_margin_nm(corner) >= 0.)
+            && (!self.concave || {
+                let anchor = Self::quadrilateral(corners);
+                self.edges().all(|(a, b)| !anchor.penetrates_segment(a, b))
+            })
     }
 
     /// Test a round-ended segment against the pad, with a zero-length segment for an endpoint or via.
@@ -216,7 +252,7 @@ impl Contour {
                 || self.contains_core(end)
                 || self.edges().any(|(a, b)| segment_distance(start, end, a, b) < self.radius);
         }
-        self.segment_enters_core(start, end)
+        if self.concave { polygon::penetrates(self.vertices(), start, end) } else { self.segment_enters_core(start, end) }
     }
 
     /// Clip a segment to the open convex core. Boundary-only contact has no interior interval;

@@ -84,6 +84,7 @@ fn label(kind: Kind) -> &'static str {
         Kind::OutsideBoard => "Outside board",
         Kind::EdgeClearance => "Edge clearance",
         Kind::CourtyardOverlap => "Courtyard overlap",
+        Kind::RuleArea => "Rule area",
     }
 }
 

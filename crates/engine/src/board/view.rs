@@ -261,13 +261,13 @@ pub struct GraphicView {
 pub(crate) struct GraphicsCache {
     board: Weak<super::Board>,
     components: Weak<BTreeMap<u64, crate::PartInstance>>,
-    slots: BTreeMap<u64, Arc<OnceLock<Vec<GraphicView>>>>,
+    slots: BTreeMap<u64, Arc<OnceLock<FootprintPaths>>>,
 }
 
 impl GraphicsCache {
     /// Capture a per-placement slot under the short cache lock; expensive path generation runs
     /// after releasing that lock. Weak keys keep allocation identity without retaining history.
-    fn slot(&mut self, project: &Project, id: u64) -> Arc<OnceLock<Vec<GraphicView>>> {
+    fn slot(&mut self, project: &Project, id: u64) -> Arc<OnceLock<FootprintPaths>> {
         if self.board.as_ptr() != Arc::as_ptr(&project.board) || self.components.as_ptr() != Arc::as_ptr(&project.components) {
             self.board = Arc::downgrade(&project.board);
             self.components = Arc::downgrade(&project.components);
@@ -275,6 +275,23 @@ impl GraphicsCache {
         }
         self.slots.entry(id).or_default().clone()
     }
+}
+
+/// A placement path on a user layer, a technical surface or Board Outline.
+#[derive(Clone, Debug)]
+pub struct UserGraphicView {
+    pub layer: Uuid,
+    pub points: Vec<Point>,
+    pub closed: bool,
+    pub stroke_nm: i64,
+    pub triangles: Vec<[u32; 3]>,
+}
+
+/// Cached paths for both manufacturing and documentation graphics.
+#[derive(Clone, Debug, Default)]
+struct FootprintPaths {
+    physical: Vec<GraphicView>,
+    user: Vec<UserGraphicView>,
 }
 
 /// A placement resolved in one addressed board, including its logical component association.
@@ -294,7 +311,9 @@ pub struct FootprintView<'a> {
     pub pads: Vec<PadView>,
     /// Circular through openings in board coordinates, with no copper or net membership.
     pub non_plated_holes: Vec<super::definition::CircularNpth>,
+    pub mechanical_slots: Vec<super::slot::ResolvedPlatedSlot>,
     pub graphics: Vec<GraphicView>,
+    pub user_graphics: Vec<UserGraphicView>,
     /// Use generated silk rather than an editor-only label. A definition-owned reference
     /// retains this mode while hidden; definitions without one require explicitly enabled local ink.
     pub physical_reference: bool,
@@ -494,14 +513,23 @@ impl<'a> BoardView<'a> {
                 .or_else(|| component.map(|component| component.reference()))
                 .or_else(|| historical.map(|component| component.reference.as_str()))?;
             let definition = self.project.board.definition_for(footprint);
-            let value = component
-                .map(|component| component.display_value())
-                .or_else(|| historical.map(|part| part.display_value()))
-                .unwrap_or_else(|| definition.map(|definition| definition.name.as_str()).unwrap_or_default().into());
+            let value =
+                component.map(|component| component.display_value()).or_else(|| historical.map(|part| part.display_value())).unwrap_or_else(|| {
+                    definition
+                        .map_or("", |definition| {
+                            definition
+                                .fields
+                                .iter()
+                                .find(|field| field.role == super::user_artwork::FieldRole::Value)
+                                .map_or(definition.name.as_str(), |field| field.value.as_str())
+                        })
+                        .into()
+                });
             let pins = footprint.terminals_by_pad();
             let live = footprint.schematic_owner().filter(|_| accepted.is_none()).map(|owner| self.project.first_component_terminals(owner));
             #[cfg(test)]
             FOOTPRINT_GEOMETRY_RESOLUTIONS.with(|count| count.set(count.get() + 1));
+            let paths = graphics(self.project, footprint, reference, &value);
             Some(FootprintView {
                 board: self.target,
                 id: format!("footprint-{}", footprint.id),
@@ -551,7 +579,9 @@ impl<'a> BoardView<'a> {
                     })
                     .collect(),
                 non_plated_holes: self.project.board.definition_for(footprint).into_iter().flat_map(|d| footprint.non_plated_holes(d)).collect(),
-                graphics: graphics(self.project, footprint, reference),
+                mechanical_slots: definition.into_iter().flat_map(|d| footprint.mechanical_slots(d)).map(|(_, slot)| slot).collect(),
+                graphics: paths.physical,
+                user_graphics: paths.user,
                 physical_reference: definition
                     .is_some_and(|d| d.reference.is_some() || footprint.reference_text.as_ref().is_some_and(|text| text.visible == Some(true))),
                 reference_offset: footprint.reference_offset.unwrap_or(super::DEFAULT_REFERENCE_OFFSET),
@@ -690,16 +720,67 @@ impl<'a> BoardView<'a> {
     }
 }
 
+/// Project documentation paths using the same footprint transform as all other local artwork.
+fn user_graphics(
+    project: &Project,
+    footprint: &super::Footprint,
+    definition: Option<&super::definition::FootprintDefinition>,
+    reference: &str,
+    value: &str,
+) -> Vec<UserGraphicView> {
+    let Some(definition) = definition else { return Vec::new() };
+    let layers: std::collections::BTreeMap<_, _> = definition
+        .user_layers
+        .iter()
+        .filter(|layer| layer.visibility == super::user_artwork::Visibility::Board)
+        .filter_map(|layer| super::user_artwork::bound_layer(project, layer).map(|id| (layer.id.as_str(), id)))
+        .collect();
+    let installed = project.board.setup.as_ref().map(|setup| setup.layers()).unwrap_or_default();
+    let resolve = |layer: &super::user_artwork::LayerRef| match layer {
+        super::user_artwork::LayerRef::User { id } => layers.get(id.as_str()).copied(),
+        _ => layer.technical_layer(installed, footprint.bottom),
+    };
+    let mut graphics: Vec<_> =
+        super::user_artwork::paths(&definition.layer_artwork, &definition.fields, Some((reference, value)), |layer| resolve(layer).is_some())
+            .filter_map(|(local_layer, path)| {
+                Some(UserGraphicView {
+                    layer: resolve(local_layer)?,
+                    points: path.points.into_iter().map(|point| footprint.point(point)).collect(),
+                    closed: path.closed,
+                    stroke_nm: path.stroke_nm,
+                    triangles: path.triangles,
+                })
+            })
+            .collect();
+    if (!definition.outline_cutouts.is_empty() || !definition.outline_segments.is_empty())
+        && let Some(layer) =
+            project.boards().next().and_then(|board| board.layers().into_iter().find(|layer| layer.purpose == super::setup::LayerPurpose::Outline))
+    {
+        let paths = definition.outline_cutouts.iter().map(|ring| (ring, true)).chain(definition.outline_segments.iter().map(|line| (line, false)));
+        graphics.extend(paths.map(|(points, closed)| UserGraphicView {
+            layer: layer.id,
+            points: points.iter().map(|&point| footprint.point(point)).collect(),
+            closed,
+            stroke_nm: 0,
+            triangles: Vec::new(),
+        }));
+    }
+    graphics
+}
+
 /// Reuse saved technical paths for identical immutable board/component inputs. The short cache
 /// lock only captures a slot; generation and cloning happen outside it. Contention or poisoning
 /// falls back to uncached geometry. Cold readers may duplicate work instead of waiting for
 /// another worker's geometry generation, without changing the pinned definition.
-fn graphics(project: &Project, footprint: &super::Footprint, reference: &str) -> Vec<GraphicView> {
+fn graphics(project: &Project, footprint: &super::Footprint, reference: &str, value: &str) -> FootprintPaths {
     let slot = project.board_graphics.try_lock().ok().map(|mut cache| cache.slot(project, footprint.id));
     if let Some(cached) = slot.as_ref().and_then(|slot| slot.get()) {
         return cached.clone();
     }
-    let paths = build_graphics(project, footprint, reference);
+    let paths = FootprintPaths {
+        physical: build_graphics(project, footprint, reference),
+        user: user_graphics(project, footprint, project.board.definition_for(footprint), reference, value),
+    };
     if let Some(slot) = slot {
         let _ = slot.set(paths.clone());
     }
@@ -994,7 +1075,7 @@ mod tests {
         Arc::make_mut(&mut candidate.board).silkscreen = Some(super::super::silkscreen::Settings { text_height_nm: 2_000_000, ..Default::default() });
         let new = project.board_graphics.lock().unwrap().slot(&candidate, ordinal);
         assert!(!Arc::ptr_eq(&old, &new));
-        old.get_or_init(Vec::new);
+        old.get_or_init(FootprintPaths::default);
         assert!(new.get().is_none());
         check_graphics(Arc::new(candidate));
     }

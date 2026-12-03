@@ -460,7 +460,9 @@ impl<'a> Walker<'a> {
             legal = false;
         }
         let edge_blocked = !self.outline.allows_copper(&contour, rules.edge_clearance_nm);
-        legal &= !edge_blocked;
+        use crate::board::footprint_rule_area::Restriction;
+        let rule_blocked = self.query.authority().restricted_area(&contour, &self.layers, Restriction::Tracks).map_err(Stop::Failed)?.is_some();
+        legal &= !edge_blocked && !rule_blocked;
         if legal {
             self.clear.insert(key);
         }

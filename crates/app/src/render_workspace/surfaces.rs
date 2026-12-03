@@ -48,14 +48,12 @@ pub(super) fn visit(
     let stock = display_outline(board)?;
     let footprints: Vec<_> = board.footprints().collect();
     let drawings = board.drawings();
-    let drills = copper::round_drills(board, &footprints);
-    let max_drill = drills.iter().map(|(_, diameter)| *diameter).max().unwrap_or_default();
-    let drill_openings = if selected.iter().any(|layer| layer.purpose == LayerPurpose::Mask) {
-        drills.iter().map(|&(at, diameter)| Regions::circle(at, diameter)).collect::<Result<Vec<_>>>()?
-    } else {
-        Vec::new()
-    };
+    let through_drills = copper::round_drills(board, &footprints);
+    let recesses: Vec<_> = board.machined_recesses().collect();
     for side in [Side::Front, Side::Back] {
+        let depth = if side == Side::Front { 0 } else { thickness_nm };
+        let drills = copper::drill_at_depth(&through_drills, &recesses, depth, thickness_nm);
+        let max_drill = drills.iter().map(|(_, diameter)| *diameter).max().unwrap_or_default();
         let mask = selected.iter().find(|layer| layer.purpose == LayerPurpose::Mask && layer.side == Some(side));
         let silk = selected.iter().find(|layer| layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(side));
         let sign = if side == Side::Front { 1.0 } else { -1.0 };
@@ -64,11 +62,18 @@ pub(super) fn visit(
         let silk_z = face + sign * copper_offset_mm * 3.0;
         if let Some(mask) = mask {
             let copper_layer = layers.iter().find(|layer| layer.purpose == LayerPurpose::Copper && layer.side == Some(side)).map(|layer| layer.id);
-            let mut openings = drill_openings.clone();
+            let mut openings = drills.iter().map(|&(at, diameter)| Regions::circle(at, diameter)).collect::<Result<Vec<_>>>()?;
             for footprint in &footprints {
                 for land in footprint.pads.iter().filter_map(|pad| outer_pad_land(pad, footprint.bottom, side, copper_layer)) {
-                    let (core, radius) = land.rounded_core();
-                    openings.push(Regions::rounded_core(&core.into_iter().map(board1_xy).collect::<Vec<_>>(), radius)?);
+                    openings.push(land.contour().planar_region(board1_xy, 0)?);
+                }
+                for graphic in footprint.user_graphics.iter().filter(|graphic| graphic.layer == mask.id) {
+                    if !graphic.triangles.is_empty() {
+                        openings.push(Regions::polygon(&graphic.points.iter().copied().map(board1_xy).collect::<Vec<_>>())?);
+                    }
+                    if graphic.stroke_nm > 0 {
+                        openings.extend(strokes(&graphic.points, graphic.closed, graphic.stroke_nm)?);
+                    }
                 }
             }
             for drawing in drawings.iter().filter(|drawing| {

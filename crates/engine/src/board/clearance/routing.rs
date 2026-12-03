@@ -34,6 +34,7 @@ impl RouteFragments {
             intended_nets,
             island,
             net: None,
+            local_clearance_nm: 0,
             mechanical: false,
         });
         let len = self.objects.len();
@@ -90,6 +91,11 @@ impl<'a> RouteObstacles<'a> {
     /// Resolve the same pair requirement for original and inherited memberships.
     pub(in crate::board) fn membership_clearance(&self, left: &[usize], right: &[usize]) -> i64 {
         self.base.membership_clearance(left, right)
+    }
+
+    /// Include local pad spacing when walking around an original obstacle.
+    pub(in crate::board) fn obstacle_clearance(&self, probe: &[usize], obstacle: &Object) -> i64 {
+        self.base.obstacle_clearance(probe, obstacle)
     }
 
     /// Append only hits from the packed fragment blocks and their unfinished tail.

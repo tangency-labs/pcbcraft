@@ -24,6 +24,8 @@ pub struct CheckJob {
     copper: Copper,
     members: Vec<Vec<usize>>,
     geometry: Option<BoardGeometry>,
+    outline: Option<Outline>,
+    keepouts: Option<Result<CopperKeepouts, String>>,
     class_rules: Option<super::super::class_rules::Context>,
     clearance_walk: Option<PairWalk>,
     cursor: (usize, usize),
@@ -62,6 +64,8 @@ impl Session {
             copper: Copper::default(),
             members: Vec::new(),
             geometry: None,
+            outline: None,
+            keepouts: None,
             class_rules: None,
             clearance_walk: None,
             cursor: (0, 1),
@@ -281,15 +285,18 @@ impl CheckJob {
             7 => {
                 if let Some(g) = &self.geometry {
                     let end = self.work.saturating_add(budget).min(g.items.len());
-                    view.check_outline(&g.items[self.work..end], rules, self.class_rules.as_ref(), &mut self.found);
+                    let outline = self.outline.get_or_insert_with(|| view.outline_edges());
+                    BoardView::check_outline(outline, &g.items[self.work..end], rules, self.class_rules.as_ref(), &mut self.found);
+                    match self.keepouts.get_or_insert_with(|| CopperKeepouts::new(view)) {
+                        Ok(keepouts) => BoardView::check_copper_keepouts(keepouts, &g.items[self.work..end], &mut self.found),
+                        Err(message) if self.work == 0 => BoardView::rule_area_error(message.clone(), &mut self.found),
+                        Err(_) => {}
+                    }
                     self.work = end;
                     if end < g.items.len() {
                         return false;
                     }
-                    // Empty boards still check authored outlines.
-                    if g.items.is_empty() {
-                        view.check_outline(&[], rules, self.class_rules.as_ref(), &mut self.found);
-                    }
+                    self.outline = None;
                 }
                 self.cursor = (0, 1);
             }
@@ -298,6 +305,11 @@ impl CheckJob {
                     let (i, j) = self.cursor;
                     if i >= self.courtyards.len() {
                         break;
+                    }
+                    if j == i + 1
+                        && let Some(Ok(keepouts)) = &self.keepouts
+                    {
+                        self.courtyards[i].check_rule_areas(view, keepouts, &mut self.found);
                     }
                     if j >= self.courtyards.len() {
                         self.cursor = (i + 1, i + 2);

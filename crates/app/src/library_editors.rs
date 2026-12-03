@@ -59,6 +59,7 @@ struct Document {
     /// The library reference preview is derived once per authoring revision: the unclipped
     /// strokes and whether the default pad clearance trims them (#613).
     reference_preview: Option<(u64, ReferencePaths, bool)>,
+    user_artwork_paths: Option<(u64, Vec<pcbcraft_engine::board::user_artwork::Path>)>,
     bound_view: Option<crate::ViewId>,
     presentations: BTreeMap<crate::ViewId, views::Presentation>,
     selected: Option<u64>,
@@ -326,6 +327,7 @@ impl Editors {
             id,
             Document {
                 reference_preview: None,
+                user_artwork_paths: None,
                 session: Session::new(item, saved)?,
                 publish_source: None,
                 bound_view: None,

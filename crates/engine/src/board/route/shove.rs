@@ -78,12 +78,13 @@ impl FixedCopper {
     }
     /// Resolve supported exact copper and explicit layers without mutating a board.
     fn geometry(&self, query: &ClearanceQuery) -> Result<(Contour, Vec<Uuid>), CommandError> {
-        match *self {
+        use crate::board::footprint_rule_area::Restriction;
+        let (shape, layers, restriction): (_, Vec<_>, _) = match *self {
             Self::Segment { start, end, layer, width_nm } => {
                 if start == end {
                     return Err(CommandError::InvalidParams("Fixed route segments need distinct ends.".into()));
                 }
-                Ok((Contour::segment(start, end, width_nm)?, vec![layer]))
+                (Contour::segment(start, end, width_nm)?, vec![layer], Restriction::Tracks)
             }
             Self::Via { at, diameter_nm } => {
                 if !(crate::board::track::MIN_VIA_DRILL_NM + 1..=crate::board::track::MAX_VIA_DIAMETER_NM).contains(&diameter_nm) {
@@ -91,9 +92,13 @@ impl FixedCopper {
                 }
                 let view = query.authority().view().ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
                 let layers = view.layers().into_iter().filter(|l| l.purpose == crate::board::setup::LayerPurpose::Copper).map(|l| l.id).collect();
-                Ok((Contour::segment(at, at, diameter_nm)?, layers))
+                (Contour::segment(at, at, diameter_nm)?, layers, Restriction::Vias)
             }
+        };
+        if let Some(area) = query.authority().restricted_area(&shape, &layers, restriction)? {
+            return Err(CommandError::InvalidParams(format!("Fixed route copper violates {area}.")));
         }
+        Ok((shape, layers))
     }
 }
 
