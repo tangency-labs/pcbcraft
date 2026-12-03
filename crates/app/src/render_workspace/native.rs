@@ -187,19 +187,21 @@ impl State {
         }
     }
 
-    /// Retarget only this view. Clear displayed geometry until the new target is ready.
+    /// Preserve presentation set before the first board exists. A board switch
+    /// starts with the new board's default camera and geometry filters.
     fn set_target(&mut self, target: BoardTarget) {
-        if self.target != Some(target) {
-            self.target = Some(target);
+        let previous = self.target.replace(target);
+        if previous != Some(target) {
             self.layers = None;
             self.surface_layers.clear();
-            self.visibility = Visibility::default();
             self.request = None;
             self.displayed = None;
             self.mesh = None;
             self.error = None;
-            self.trace.clear_frames();
-            self.camera = Camera::default();
+            if previous.is_some() {
+                self.visibility = Visibility::default();
+                self.camera = Camera::default();
+            }
             self.fit();
         } else if self.error.take().is_some() {
             self.request = None;
@@ -1132,7 +1134,7 @@ fn wait_for_preview_matching(h: &mut egui_kittest::Harness<'_, PcbApp>, matches:
 mod tests {
     use super::super::copper;
     use super::*;
-    use crate::tests::{click, click_canvas_at, harness, queue_click, resistor_with_board_at_origin};
+    use crate::tests::{click, click_canvas_at, harness, queue_click, resistor_at_origin, resistor_with_board_at_origin};
     use egui_kittest::kittest::{NodeT, Queryable};
     use pcbcraft_board_solid::display_board;
     use pcbcraft_engine::{
@@ -1286,6 +1288,42 @@ mod tests {
 
         assert_eq!(app.views.view(schematic).unwrap().camera.saved_state(), other_camera);
         assert_eq!(app.session.inspect(), project_before);
+    }
+
+    #[test]
+    fn presentation_before_the_first_board_survives_paint_and_layer_changes() {
+        for layer_first in [false, true] {
+            let mut h = harness();
+            resistor_at_origin(&mut h);
+            let ctx = h.ctx.clone();
+            let app = h.state_mut();
+            app.place_render(&ctx, Placement::Here).unwrap();
+            let view = app.views.active.id();
+            assert!(app.views.active.render.as_ref().unwrap().target.is_none());
+            app.run_window_command(&ctx, "view.set_render_orientation", &json!({"view":view.0,"orientation":"top"})).unwrap();
+            app.run_window_command(&ctx, "view.set_render_visibility", &json!({"view":view.0,"filter":"tracks","visible":false})).unwrap();
+            app.run_window_command(&ctx, "view.set_render_card", &json!({"view":view.0,"card":"browser","collapsed":true})).unwrap();
+            app.session.apply("pcb.create_board", &json!({"expected_revision":app.session.revision()})).unwrap();
+            let target = app.session.project().unwrap().board_target().unwrap();
+            let changed_layer = if layer_first {
+                app.session.apply("pcb.initialize_board_setup", &json!({"copper_layers":2,"expected_revision":app.session.revision()})).unwrap();
+                let board = app.session.project().unwrap().board_view(target).unwrap();
+                let layer = super::super::scene::layers(board).first().unwrap().id;
+                app.run_window_command(&ctx, "view.set_layer", &json!({"view":view.0,"layer":layer,"visible":false})).unwrap();
+                Some(layer)
+            } else {
+                None
+            };
+            h.step();
+            let state = h.state().views.view(view).unwrap().render.as_ref().unwrap();
+            assert_eq!(state.target, Some(target));
+            assert_eq!(state.orientation(), Some("top"));
+            assert!(!state.visibility.tracks);
+            assert!(state.browser_collapsed);
+            if let Some(layer) = changed_layer {
+                assert!(!state.layers.as_ref().unwrap().contains(&layer));
+            }
+        }
     }
 
     /// Only the focused workspace publishes cards, and they keep pointer input across the split.
