@@ -1,10 +1,10 @@
-# KiCad schematic import
+# KiCad project, schematic and board import
 
 PCBcraft can import a KiCad schematic as a new, editable project
 ([#60](https://github.com/tangency-labs/pcbcraft/issues/60)). The desktop importer and command line
 load the root `.kicad_sch` and its child sheets, including repeated
 occurrences of a source sheet. The headless engine command accepts one
-self-contained sheet. Board import is tracked separately.
+self-contained sheet. The desktop importer and CLI also open standalone routed boards.
 
 The import is exact or refused: a project it produces connects the same pins
 the file describes. Anything that would change a connection refuses the whole
@@ -14,14 +14,16 @@ out and listed.
 ## Running it
 
 - **Desktop:** choose **File → Import…** or **Import…** on Home. The file
-  picker lists KiCad projects and schematics. A root `.kicad_sch` imports
+  picker lists KiCad projects, schematics and boards. A root `.kicad_sch` imports
   its schematic hierarchy. A `.kicad_pro` also finds its same-name board
   and imports supported board limits and default routing sizes. If the
-  schematic is missing, the picker asks where to find it. The editor opens
+  schematic is missing, the picker asks where to find it. A standalone
+  `.kicad_pcb` opens directly in PCB Layout. The editor opens
   a new unsaved project and shows the import report. Use **Save As** to
   choose its native location. Canceling or a refusal leaves the previous
   project open. Live MCP can use `file.import_kicad` with an absolute
-  project or schematic `path` and an optional absolute `board` path.
+  project, schematic or standalone board `path`. Use the optional absolute `board` path
+  to pair a schematic with a matching board explicitly.
 - **Headless MCP and agents:** `project.import_kicad_schematic` with `text` (the
   file's UTF-8 contents, at most 8 MiB) and an optional `name`. It replaces the
   open project in one undoable step and returns the revision and a `report` of
@@ -32,12 +34,13 @@ out and listed.
   typical 8 MiB schematic once escaped as JSON; text that escapes heavily
   (many quotes, backslashes or control characters, or non-ASCII text from a
   client that escapes it) can exceed that, and the CLI has no such limit.
-- **Command line:** `pcbcraft-cli import-kicad SOURCE DESTINATION` takes a `.kicad_pro` or root
-  `.kicad_sch` and writes a
+- **Command line:** `pcbcraft-cli import-kicad SOURCE DESTINATION` takes a `.kicad_pro`, root
+  `.kicad_sch` or standalone `.kicad_pcb` and writes a
   new project folder, or a `.pc` package when the destination ends in `.pc`, and
   prints the report. Keep referenced files within the root schematic’s
   directory tree. Paths resolve relative to the sheet that declares them.
-  The CLI accepts up to 8 MiB of source text and 64 sheet occurrences.
+  The CLI accepts up to 8 MiB of schematic source text and 64 sheet occurrences.
+  The board source limit is 32 MiB.
   Existing destinations are never replaced.
 
 Ordinary symbol pins that touch in the KiCad schematic keep their electrical
@@ -55,6 +58,13 @@ the PCB without creating schematic parts or being removed by Update PCB.
 Unsupported pad geometry, a board-only pad with an explicit net, or an
 unmatched footprint without that designation stops the import with a source
 reference.
+
+A standalone board keeps its footprint placements, outline, copper layers, pad
+net assignments, tracks, arcs and supported vias. The project has an empty
+schematic. Board nets remain assigned even when copper is physically disconnected,
+and the native project reopens offline. Standalone copper zones are listed in
+the conversion report. Boards with circular tracks currently open in a view-only
+PCB canvas.
 
 The board importer resolves solder-mask and paste clearances from the pad,
 footprint and board setup, in that order. For board formats older than

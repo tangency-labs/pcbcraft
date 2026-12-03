@@ -1,4 +1,4 @@
-//! Convert board geometry onto its matching imported schematic in one snapshot.
+//! Convert KiCad board geometry and connectivity into one native snapshot.
 
 use super::Imported;
 use crate::{
@@ -51,10 +51,34 @@ pub fn import_with_settings(imported: Imported, text: &str, settings: Option<&se
 /// Import native file identities supplied by the storage caller's explicit source context.
 /// Unresolved model paths are preserved as provenance.
 pub fn import_with_model_files(
+    imported: Imported,
+    text: &str,
+    settings: Option<&serde_json::Value>,
+    resolve_model: &mut dyn FnMut(&str) -> Option<board::footprint_assets::Asset>,
+) -> Result<Imported, CommandError> {
+    convert(imported, text, settings, resolve_model, false)
+}
+
+/// Import a routed board and its own electrical assignments without schematic components.
+pub fn import_standalone(
+    name: &str,
+    text: &str,
+    resolve_model: &mut dyn FnMut(&str) -> Option<board::footprint_assets::Asset>,
+) -> Result<Imported, CommandError> {
+    let mut session = crate::Session::default();
+    let name = super::symbols::clip(name, 200).unwrap_or_else(|| "Imported".into());
+    session.apply("project.new", &serde_json::json!({"name":name}))?;
+    let project = session.snapshot().ok_or_else(|| CommandError::NotFound("imported project is missing".into()))?;
+    convert(Imported { project, report: Default::default() }, text, None, resolve_model, true)
+}
+
+/// Convert geometry once in either mode. Only paired imports consult schematic terminals.
+fn convert(
     mut imported: Imported,
     text: &str,
     settings: Option<&serde_json::Value>,
     resolve_model: &mut dyn FnMut(&str) -> Option<board::footprint_assets::Asset>,
+    standalone: bool,
 ) -> Result<Imported, CommandError> {
     let source = source::read_board(text).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
     let copper = if source.copper_layers.is_empty() { vec!["F.Cu".to_owned(), "B.Cu".to_owned()] } else { source.copper_layers };
@@ -109,7 +133,7 @@ pub fn import_with_model_files(
     let library = format!("kicad-{}", project.id().simple());
     for footprint in &source.footprints {
         let error = |why: String| CommandError::InvalidParams(format!("KiCad footprint {}: {why}", footprint.reference));
-        let owner = if footprint.board_only {
+        let owner = if standalone || footprint.board_only {
             crate::schematic::check_reference(&footprint.reference).map_err(error)?;
             None
         } else {
@@ -214,10 +238,13 @@ pub fn import_with_model_files(
             let angle = (pad.at.angle_mdeg.rem_euclid(360_000) - i32::from(rotation) * 1_000).rem_euclid(360_000);
             let anchor = local(pad.at.position, bottom);
             let net = source_net(pad.net.as_ref(), &source.net_names).map_err(pad_error)?;
-            if owner.is_none() && net.is_some() {
+            if !standalone && owner.is_none() && net.is_some() {
                 return Err(pad_error("board-only pad has an explicit net; importing board-only net connections is unsupported"));
             }
             let has_copper = pad.layers.iter().any(|layer| layer == "*.Cu" || copper.contains(layer));
+            if standalone && net.is_some() && !has_copper {
+                return Err(pad_error("its assigned net has no copper layer"));
+            }
             let non_plated_slot = pad.kind == PadKind::NonPlated && pad.drill.is_some_and(|drill| drill.oval);
             let mut clearances = if has_copper || non_plated_slot {
                 process::Clearances::resolve(source.version, source.process_clearances, footprint.process_clearances, pad.process_clearances)
@@ -313,8 +340,11 @@ pub fn import_with_model_files(
                 }
                 mapping.entry(pad.number.clone()).or_default().push(number);
             } else {
-                if net.is_some() {
-                    return Err(pad_error("its connected pad has no matching schematic terminal"));
+                if let Some(net) = net {
+                    if !standalone {
+                        return Err(pad_error("its connected pad has no matching schematic terminal"));
+                    }
+                    pad_nets.insert((format!("footprint-{next}"), number.clone()), net);
                 }
                 unconnected.push(number);
             }
@@ -459,7 +489,7 @@ pub fn import_with_model_files(
             crate::library::parts::mapping::validate(&mapping, &unconnected, &part.definition, &definition).map_err(error)?;
         }
         let mut placed = board::Footprint::new(next, owner.map_or(0, |(component, _)| component), 0, local(footprint.at.position, false));
-        placed.board_reference = footprint.board_only.then(|| footprint.reference.clone());
+        placed.board_reference = (standalone || footprint.board_only).then(|| footprint.reference.clone());
         placed.library = Some(library.clone());
         placed.definition.clone_from(&definition.id);
         placed.mapping = Some(mapping);
@@ -469,7 +499,9 @@ pub fn import_with_model_files(
         board.definitions.insert(definition.key(), Arc::new(definition));
         board.append(placed).map_err(|why| error(why.into()))?;
     }
-    verify_nets(&project, &terminals, &source_nets)?;
+    if !standalone {
+        verify_nets(&project, &terminals, &source_nets)?;
+    }
     board::padstack::validate_board(&board).map_err(CommandError::InvalidParams)?;
     project.board = Arc::new(board);
     project.asset_payloads = Arc::new(asset_payloads);
@@ -484,17 +516,29 @@ pub fn import_with_model_files(
         imported.report.note(&error);
     }
     silkscreen::import(&mut project, &source.silk_polygons, &source.silk_text, &mut imported.report)?;
-    routing::import(&mut project, &copper, &source.routes, &source.net_names, &pad_nets, &source_nets, &mut imported.report)?;
-    let complete_keepouts = zones::import_pour_keepouts(&mut project, &source.pour_keepouts, &copper, &mut imported.report)?;
-    zones::import(
+    routing::import(
         &mut project,
-        &source.zones,
-        &source.net_names,
         &copper,
-        &source_nets,
-        source.zone_record_count - complete_keepouts,
+        &source.routes,
+        &source.net_names,
+        &pad_nets,
+        (!standalone).then_some(&source_nets),
         &mut imported.report,
     )?;
+    let complete_keepouts = zones::import_pour_keepouts(&mut project, &source.pour_keepouts, &copper, &mut imported.report)?;
+    if standalone {
+        imported.report.add("standalone copper zones left out; tracks, arcs, vias and pad assignments retained", source.zones.len());
+    } else {
+        zones::import(
+            &mut project,
+            &source.zones,
+            &source.net_names,
+            &copper,
+            &source_nets,
+            source.zone_record_count - complete_keepouts,
+            &mut imported.report,
+        )?;
+    }
     for (note, count) in source.notes.iter() {
         imported.report.add(note, count);
     }
@@ -1741,6 +1785,65 @@ mod tests {
         assert_eq!(names[&track.id], names[&arc.id]);
         assert_eq!(names[&via.id], names[&arc.id]);
         assert!(!names.contains_key(&inner.id));
+    }
+
+    /// Standalone nets survive a native edit and offline reopen without logical terminals.
+    #[test]
+    fn standalone_board_keeps_pad_and_isolated_route_nets() {
+        use crate::persistence::{decode_packed, encode_packed};
+        let source = ROUTED_BOARD.replace("(layer \"In1.Cu\") (net 0)", "(layer \"In1.Cu\") (net \"isolated\")");
+        let imported = import_standalone("Board alone", &source, &mut |_| None).unwrap();
+        let project = imported.project;
+        assert!(project.components.is_empty());
+        assert!(project.all_symbols().next().is_none());
+        let target = project.board_target().unwrap();
+        let view = project.board_view(target).unwrap();
+        let placements: Vec<_> = view.footprints().collect();
+        assert!(placements.iter().all(|footprint| footprint.component.is_empty()));
+        assert_eq!(placements[0].reference, "R1");
+        assert_eq!(placements[1].reference, "R2");
+        let front = &placements[0].pads[1];
+        let back = &placements[1].pads[0];
+        assert_eq!(front.net.as_deref(), Some("joined"));
+        assert_eq!(back.net_membership, front.net_membership);
+        assert_eq!(placements[0].pads[0].net, None);
+
+        let mut arcs = view.arc_tracks().to_vec();
+        arcs[0].width_nm = 220_000;
+        let mut session = crate::Session::default();
+        session.open_snapshot(project.clone());
+        session.apply(board::arc::SET_ARCS, &json!({"board":target.board,"arcs":arcs,"expected_revision":session.revision()})).unwrap();
+        let saved = encode_packed(session.snapshot().unwrap()).unwrap();
+        let reopened = decode_packed(&saved).unwrap().project;
+        assert_eq!(encode_packed(reopened.clone()).unwrap(), saved);
+        let after = reopened.board_view(target).unwrap();
+        assert_eq!(after.arc_tracks(), arcs);
+        let (copper, names) = after.copper_with_nets().unwrap();
+        let arc = after.arc_tracks()[0].id;
+        let via = after.vias()[0].id;
+        assert_eq!(copper.pads[&(placements[0].id.clone(), front.number.clone())], copper.arcs[&arc]);
+        assert_eq!(copper.pads[&(placements[1].id.clone(), back.number.clone())], copper.vias[&via]);
+        assert_eq!(names[&arc], "joined");
+        assert_eq!(names[&via], "joined");
+        for track in after.tracks() {
+            let expected = if copper.tracks[&track.id] == copper.vias[&via] { "joined" } else { "isolated" };
+            assert_eq!(names[&track.id], expected);
+        }
+    }
+
+    /// A removed route cannot leave a dangling stored assignment or reassign it to another route.
+    #[test]
+    fn standalone_board_removes_deleted_route_assignment() {
+        use crate::persistence::{decode_packed, encode_packed};
+        let imported = import_standalone("Board alone", ROUTED_BOARD, &mut |_| None).unwrap();
+        let mut session = crate::Session::default();
+        let target = imported.project.board_target().unwrap();
+        session.open_snapshot(imported.project);
+        session.apply(board::arc::SET_ARCS, &json!({"board":target.board,"arcs":[],"expected_revision":session.revision()})).unwrap();
+        let bytes = encode_packed(session.snapshot().unwrap()).unwrap();
+        let reopened = decode_packed(&bytes).unwrap().project;
+        assert!(reopened.board.arcs.is_empty());
+        assert_eq!(encode_packed(reopened).unwrap(), bytes);
     }
 
     /// Refuse changed copper connectivity and malformed geometry without returning a project.

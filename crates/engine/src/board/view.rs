@@ -691,6 +691,8 @@ impl<'a> BoardView<'a> {
                         let net = net_membership.and_then(|index| {
                             if let Some((baseline, _)) = &accepted { baseline.net_name(index) } else { Some(graph().net_name(index)) }
                         });
+                        let local = self.project.board.local_nets.pad(super::Pad { board: None, footprint: footprint.id, number: pad });
+                        let (net_membership, net) = local.map_or((net_membership, net), |(member, name)| (Some(member), Some(name.to_owned())));
                         PadView {
                             number: pad.as_str().to_owned(),
                             center,

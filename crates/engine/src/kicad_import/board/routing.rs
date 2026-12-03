@@ -5,6 +5,7 @@ use crate::{
     CommandError, Project,
     board::{
         arc::{self, ArcTrack, Direction},
+        local_nets::{LocalNets, Row},
         track::{self, Track, Via},
     },
     kicad_import::Report,
@@ -26,10 +27,10 @@ pub(super) fn import<'a>(
     routes: &[Route],
     names: &BTreeMap<u32, String>,
     pad_nets: &BTreeMap<(String, String), SourceNet<'a>>,
-    source_nets: &BTreeMap<SourceNet<'a>, BTreeSet<TerminalRef>>,
+    source_nets: Option<&BTreeMap<SourceNet<'a>, BTreeSet<TerminalRef>>>,
     report: &mut Report,
 ) -> Result<(), CommandError> {
-    if routes.is_empty() {
+    if routes.is_empty() && (source_nets.is_some() || pad_nets.is_empty()) {
         return Ok(());
     }
     let setup = project.board.setup.as_ref().ok_or_else(|| CommandError::InvalidParams("imported board has no setup".into()))?;
@@ -109,7 +110,11 @@ pub(super) fn import<'a>(
     board.vias = vias;
     board.arcs = arcs;
     arc::validate(project, &project.board.arcs).map_err(CommandError::InvalidParams)?;
-    verify_contacts(project, &route_nets, pad_nets, source_nets, report)
+    verify_contacts(project, &route_nets, pad_nets, source_nets, report)?;
+    if source_nets.is_none() {
+        install_local_nets(project, pad_nets, &route_nets)?;
+    }
+    Ok(())
 }
 
 /// Match source net membership against imported copper islands. Disconnected routes can exist in
@@ -119,7 +124,7 @@ fn verify_contacts<'a>(
     project: &mut Project,
     routes: &[(&Route, Uuid, Option<SourceNet<'a>>)],
     pad_nets: &BTreeMap<(String, String), SourceNet<'a>>,
-    source_nets: &BTreeMap<SourceNet<'a>, BTreeSet<TerminalRef>>,
+    source_nets: Option<&BTreeMap<SourceNet<'a>, BTreeSet<TerminalRef>>>,
     report: &mut Report,
 ) -> Result<(), CommandError> {
     let view = project
@@ -144,6 +149,7 @@ fn verify_contacts<'a>(
             detached.entry(island).or_insert((net, 0)).1 += 1;
         }
     }
+    let Some(source_nets) = source_nets else { return Ok(()) };
     let mut unanchored = detached.values().map(|(_, count)| count).sum::<usize>();
     let scope = project.net_scope();
     let owner = project.id();
@@ -171,6 +177,35 @@ fn verify_contacts<'a>(
     if unanchored != 0 {
         report.add("routing records kept without recoverable net intent; omitted zones may supply that connection", unanchored);
     }
+    Ok(())
+}
+
+/// Preserve source net assignments even when a routed island has no pad or via contact.
+fn install_local_nets<'a>(
+    project: &mut Project,
+    pad_nets: &BTreeMap<(String, String), SourceNet<'a>>,
+    routes: &[(&Route, Uuid, Option<SourceNet<'a>>)],
+) -> Result<(), CommandError> {
+    let unique: BTreeSet<_> = pad_nets.values().copied().chain(routes.iter().filter_map(|(_, _, net)| *net)).collect();
+    let ids: BTreeMap<_, _> = unique.into_iter().zip(1..).collect();
+    let mut rows: Vec<_> = ids
+        .iter()
+        .map(|(net, &id)| Row::Net {
+            id,
+            name: match net {
+                SourceNet::Name(name) => (*name).to_owned(),
+                SourceNet::Code(code) => format!("Net {code}"),
+            },
+        })
+        .collect();
+    for ((footprint, pad), net) in pad_nets {
+        let footprint = crate::schematic::wiring::parse_id(footprint, "footprint-")
+            .ok_or_else(|| CommandError::InvalidParams("Invalid imported placement identity".into()))?;
+        rows.push(Row::Pad { footprint, pad: pad.clone(), net: ids[net] });
+    }
+    rows.extend(routes.iter().filter_map(|(_, object, net)| Some(Row::Copper { object: *object, net: ids[&(*net)?] })));
+    let nets = LocalNets::from_rows(rows, &project.board).map_err(CommandError::InvalidParams)?;
+    Arc::make_mut(&mut project.board).local_nets = Arc::new(nets);
     Ok(())
 }
 
