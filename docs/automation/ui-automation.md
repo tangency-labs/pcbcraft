@@ -25,6 +25,13 @@ require the existing local connection token. Geometry is collected only after a
 UI query opts in; if the first call reports that geometry is not ready, wait for
 the window to paint and retry the query.
 
+When a document or window command is refused because a dialog is open, its error
+`details.dialog` and `inspect_editor`'s `dialog` give the dialog's `kind`, `window`
+and, for dialogs that publish one, a `dismiss` target. Click that target in that
+window to close the dialog without applying it, or locate the dialog's own controls
+with `ui.handles`, then retry the command. See
+[the MCP guide](../mcp.md#live-mcp-in-the-desktop-editor) for the fields.
+
 ## Locate a control
 
 ```json
@@ -363,7 +370,8 @@ and its `mime_type`.
 
 Requests are refused at once for an unknown or detached window, a minimized
 window, a view that is not visible in the window or has no model canvas (Parts
-Library browsing), and a `max_side` out of range. Up to four screenshots can be
+Library browsing, a 3D render pane or a Manufacturing pane: capture the whole
+window instead), and a `max_side` out of range. Up to four screenshots can be
 in progress at once, counting pictures still being encoded for callers that have
 gone. A view that stops being shown before its picture is taken, for example
 because Home opens, is answered that it is no longer visible.

@@ -608,6 +608,45 @@ fn native_resize_recovers_after_the_compositor_consumes_release() {
     }
 }
 
+/// A compositor can end a title-bar move or edge resize without the client seeing the release
+/// or the pointer leave (#816). Nothing may still look held afterwards: live UI input is gated
+/// on held buttons, and the next ordinary click must work.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn native_grab_leaves_no_held_button_when_the_release_never_arrives() {
+    for start_move in [false, true] {
+        let (mut h, _peer) = multi_window();
+        h.state_mut().integrated_titlebar = true;
+        detach(&mut h);
+        h.input_mut().focused = true;
+        h.run_steps(3);
+        let before = h.state().session.inspect();
+        let send = |h: &mut Harness<'_, PcbApp>, event| {
+            h.event(event);
+            h.step();
+        };
+        let start = if start_move { pos2(18.0, 24.0) } else { pos2(1400.0 - 2.0, 900.0 - 2.0) };
+        send(&mut h, Event::PointerMoved(start));
+        send(&mut h, Event::PointerButton { pos: start, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        if start_move {
+            send(&mut h, Event::PointerMoved(start + vec2(20., 8.)));
+        }
+        let command = if start_move { ViewportCommand::StartDrag } else { ViewportCommand::BeginResize(egui::ResizeDirection::SouthEast) };
+        assert!(h.output().viewport_output[&editor_windows::viewport(HostId::ROOT)].commands.contains(&command), "move={start_move}");
+        // The compositor consumed the release; the pointer stayed over the focused window.
+        h.run_steps(2);
+        assert!(!h.ctx.input(|input| input.pointer.any_down()), "move={start_move}: a button still looks held");
+        assert!(
+            !h.output().viewport_output[&editor_windows::viewport(HostId::ROOT)].commands.contains(&command),
+            "move={start_move}: grab restarted"
+        );
+        let preferences = h.get_by_label("Preferences").rect();
+        window_click(&mut h, None, preferences.center());
+        assert!(matches!(h.state().dialog, Dialog::Preferences(_)), "move={start_move}: the next click works");
+        assert_eq!(h.state().session.inspect(), before);
+    }
+}
+
 /// Home, a dialog in the main host and a queued project replacement block child editing and
 /// project actions, but its integrated titlebar must still control that native window.
 #[test]

@@ -242,6 +242,12 @@ pub trait Editor {
     /// Consulted before document and presentation commands. UI input uses the host's separate
     /// automation lifecycle so it can operate ordinary modal controls and focused fields.
     fn refusal(&self, command: &str) -> Option<String>;
+    /// The refusal as a failure, so an editor can add machine-readable `details` (what holds the
+    /// editor, say). Live dispatch consults this; the default wraps [`Editor::refusal`] as
+    /// `unavailable` with no details. An override must refuse exactly when `refusal` does.
+    fn refusal_failure(&self, command: &str) -> Option<Failure> {
+        self.refusal(command).map(|reason| Failure::new(ErrorCode::Unavailable, reason))
+    }
     /// The window commands this editor offers, described like engine commands.
     fn window_commands(&self) -> Vec<Value>;
     /// The editor's windows, views, panels and settings, without project data.
@@ -360,8 +366,8 @@ fn call_editor_with_commit_limit(
             if pcbcraft_engine::headless_only(id) {
                 return Err(headless_only_refusal(id));
             }
-            if let Some(reason) = editor.refusal(id) {
-                return Err(Failure::new(ErrorCode::Unavailable, reason));
+            if let Some(failure) = editor.refusal_failure(id) {
+                return Err(failure);
             }
             if matches!(id, pcbcraft_engine::UNFILL_ZONES | pcbcraft_engine::REFILL_ZONES) {
                 check_deferred_version(id, params)?;
@@ -540,6 +546,26 @@ mod reply_size_tests {
         assert!(error.message().contains("headless MCP"));
         assert!(Arc::ptr_eq(&snapshot, &editor.0.snapshot().unwrap()));
         assert_eq!(editor.0.inspect(), before);
+    }
+
+    /// The live editor offers the symbol definition read and answers it with the definition,
+    /// even with inspection suppressed, without touching the project or its history.
+    #[test]
+    fn live_editor_reads_a_symbol_definition_without_editing() {
+        let mut editor = TestEditor(Session::default());
+        editor.0.apply("project.new", &json!({})).unwrap();
+        let snapshot = editor.0.snapshot().unwrap();
+        let revision = editor.0.revision();
+        let command = pcbcraft_engine::library::sources::READ_SYMBOL;
+        let list = call_editor(&mut editor, &json!({"method":"engine.commands"})).unwrap();
+        assert!(list.as_array().unwrap().iter().any(|entry| entry["id"] == command));
+        let params = json!({"library":"basic-components","definition":"inductor","definition_revision":2});
+        let request = json!({"method":"engine.execute","params":{"command":command,"inspect":false,"params":params}});
+        let reply = call_editor(&mut editor, &request).unwrap();
+        assert_eq!(reply["source"], "library");
+        assert_eq!(reply["definition"]["units"][0]["pins"][0]["orientation"], "down");
+        assert!(Arc::ptr_eq(&snapshot, &editor.0.snapshot().unwrap()));
+        assert_eq!(editor.0.revision(), revision);
     }
 
     /// Match the actual frame reader's success-wrapper budget, accepting the last JSON byte

@@ -38,6 +38,8 @@ mod canvas_camera;
 mod clipboard;
 mod component_table;
 mod definition_graphics;
+#[cfg(not(target_arch = "wasm32"))]
+mod dialog_report;
 mod editor_layout;
 mod editor_view;
 mod editor_windows;
@@ -3057,7 +3059,7 @@ impl PcbApp {
                 }
                 project_files::Update::Message(text) => self.file_notice = Some(text),
                 #[cfg(not(target_arch = "wasm32"))]
-                project_files::Update::Imported(report) => self.finish_kicad_import(report),
+                project_files::Update::Imported { report, standalone_board } => self.finish_kicad_import(report, standalone_board),
                 project_files::Update::Error(error) => {
                     #[cfg(not(target_arch = "wasm32"))]
                     if matches!(self.dialog, Dialog::KiCadImport(kicad_import_ui::Status::Loading)) {
