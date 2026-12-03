@@ -101,6 +101,27 @@ impl LocalNets {
         self.names.iter().map(|(&id, name)| (Self::membership(id), name.clone()))
     }
 
+    /// Give each fresh replacement fragment the original track's authored net.
+    /// Reusing the original ID already preserves its assignment.
+    pub(super) fn with_track_fragments(&self, origins: &BTreeMap<Uuid, Uuid>) -> Option<Self> {
+        if self.copper.is_empty() {
+            return None;
+        }
+        let mut assignments = origins
+            .iter()
+            .filter(|(fragment, original)| fragment != original)
+            .filter_map(|(&fragment, original)| self.copper.get(original).map(|&net| (fragment, net)))
+            .peekable();
+        assignments.peek()?;
+        let mut nets = self.clone();
+        for (object, net) in assignments {
+            nets.copper.insert(object, net);
+            nets.rows.push(Row::Copper { object, net });
+        }
+        nets.rows.sort_unstable();
+        Some(nets)
+    }
+
     /// Preserve the existing table unless an edit removed an assigned object.
     pub(crate) fn without_deleted_objects(&self, board: &Board) -> Option<Self> {
         let has_placement = |footprint| board.placement(footprint).is_some();

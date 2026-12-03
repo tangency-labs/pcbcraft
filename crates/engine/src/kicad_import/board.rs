@@ -242,8 +242,13 @@ fn convert(
                 return Err(pad_error("board-only pad has an explicit net; importing board-only net connections is unsupported"));
             }
             let has_copper = pad.layers.iter().any(|layer| layer == "*.Cu" || copper.contains(layer));
-            if standalone && net.is_some() && !has_copper {
-                return Err(pad_error("its assigned net has no copper layer"));
+            if standalone && net.is_some() {
+                if !has_copper {
+                    return Err(pad_error("its assigned net has no copper layer"));
+                }
+                if pad.kind == PadKind::NonPlated {
+                    return Err(pad_error("the assigned net on a non-plated hole or slot cannot be preserved"));
+                }
             }
             let non_plated_slot = pad.kind == PadKind::NonPlated && pad.drill.is_some_and(|drill| drill.oval);
             let mut clearances = if has_copper || non_plated_slot {
@@ -1828,6 +1833,22 @@ mod tests {
         for track in after.tracks() {
             let expected = if copper.tracks[&track.id] == copper.vias[&via] { "joined" } else { "isolated" };
             assert_eq!(names[&track.id], expected);
+        }
+    }
+
+    /// A non-plated drill with a wildcard copper layer must still preserve or refuse its net.
+    #[test]
+    fn standalone_board_refuses_netted_non_plated_drills() {
+        for (shape, size, drill) in [("circle", "1 1", "1"), ("oval", "2 1", "oval 2 1")] {
+            let source = format!(
+                r#"(kicad_pcb (version 20260206)
+                  (footprint "Original:Mount" (layer "F.Cu") (at 10 10) (property "Reference" "H1")
+                    (pad "1" np_thru_hole {shape} (at 0 0) (size {size}) (drill {drill})
+                      (layers "*.Cu" "*.Mask") (net "mount"))))"#
+            );
+            let error = import_standalone("Board alone", &source, &mut |_| None).unwrap_err().to_string();
+            assert!(error.contains(r#"footprint H1: pad "1" (record 1)"#), "{error}");
+            assert!(error.contains("assigned net on a non-plated hole or slot cannot be preserved"), "{error}");
         }
     }
 
