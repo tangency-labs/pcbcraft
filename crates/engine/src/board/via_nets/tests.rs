@@ -602,3 +602,85 @@ fn a_zone_via_in_empty_copper_adds_no_whole_board_work() {
     assert_eq!((unassigned, assigned), (None, Some(net)));
     assert_eq!(inside, outside, "placing inside the zone added (island passes, footprint projections)");
 }
+
+/// The chooser target of the net whose canonical first anchor is `component`'s `terminal`,
+/// read from the identity inspection rather than from a display name.
+fn first_anchor_target(s: &Session, component: u64, terminal: &str) -> Value {
+    let rows = s.project().unwrap().inspect_net_registry().unwrap();
+    let row = rows["nets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["anchor"]["object"] == json!(component) && row["anchor"]["terminal"] == json!(terminal))
+        .unwrap()
+        .clone();
+    json!({"kind":"derived","anchor":row["anchor"]})
+}
+
+/// Every zone and explicit via sits on the active `net`, and the design check reports no zone
+/// or via net left on an unusable identity.
+fn assert_board_follows(s: &Session, net: Uuid) {
+    assert_eq!(s.project().unwrap().zone_net_state(net), "active");
+    assert!(view(s).zones().iter().all(|zone| zone.net == net));
+    assert!(view(s).vias().iter().all(|via| via.net_assignment.is_some_and(|address| address.net == net)));
+    assert!(view(s).inspect_vias().iter().all(|row| row["net_state"] == "active"));
+    let report = view(s).check_design(Rules::default());
+    let unresolved: Vec<_> =
+        report.violations.iter().filter(|v| matches!(v.kind, Kind::ViaNetUnresolved | Kind::ZoneNetUnavailable)).map(|v| &v.message).collect();
+    assert!(unresolved.is_empty(), "{unresolved:?}");
+}
+
+/// #842: deleting the symbol that holds a net's primary anchor, while the net continues through
+/// other terminals, keeps its zone and explicit via on a live identity. Undo restores the exact
+/// earlier project, including the board references.
+#[test]
+fn deleting_a_symbol_on_a_continuing_net_keeps_zones_and_vias_live() {
+    let mut s = routed_fixture();
+    let layers = copper_layers(&s);
+    let symbols: Vec<_> = s.project().unwrap().symbols.iter().map(|symbol| (symbol.id(), symbol.component)).collect();
+    run(&mut s, crate::CONNECT_PINS, json!({"from":{"symbol":symbols[1].0,"terminal":"1"},"to":{"symbol":symbols[2].0,"terminal":"1"}})).unwrap();
+    let target = first_anchor_target(&s, symbols[0].1, "1");
+    let net = zone(&mut s, &target, layers[0], &square(-30_000_000, 5_000_000));
+    via(&mut s, Some(&target), -30_000_000);
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    run(&mut s, crate::DELETE_SYMBOL, json!({"symbol":symbols[0].0})).unwrap();
+    assert_board_follows(&s, net);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+}
+
+/// #853: joining two meaningful nets retires both identities in favor of a fresh merged one.
+/// Their zones and explicit vias follow the recorded successor in the same edit; Undo restores
+/// both original targets and Redo the merged state, byte for byte.
+#[test]
+fn merging_two_nets_moves_their_zones_and_vias_to_the_merged_net() {
+    let mut s = routed_fixture();
+    let layers = copper_layers(&s);
+    let symbols: Vec<_> = s.project().unwrap().symbols.iter().map(|symbol| (symbol.id(), symbol.component)).collect();
+    let first = first_anchor_target(&s, symbols[0].1, "1");
+    let second = first_anchor_target(&s, symbols[1].1, "2");
+    let a = zone(&mut s, &first, layers[0], &square(-30_000_000, 5_000_000));
+    let b = zone(&mut s, &second, layers[0], &square(10_000_000, 5_000_000));
+    assert_ne!(a, b);
+    via(&mut s, Some(&first), -30_000_000);
+    via(&mut s, Some(&second), 10_000_000);
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    run(&mut s, crate::CONNECT_PINS, json!({"from":{"symbol":symbols[0].0,"terminal":"1"},"to":{"symbol":symbols[1].0,"terminal":"2"}})).unwrap();
+    let merged = view(&s).zones()[0].net;
+    assert!(![a, b].contains(&merged));
+    for source in [a, b] {
+        let record = s.project().unwrap().net_registry.record(source).unwrap();
+        assert!(matches!(&record.state, State::Retired { successors, .. } if successors == &vec![merged]), "{:?}", record.state);
+    }
+    assert_board_follows(&s, merged);
+    let after = encode_documents(s.snapshot().unwrap()).unwrap();
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    let mut nets: Vec<_> = view(&s).zones().iter().map(|zone| zone.net).collect();
+    nets.sort();
+    let mut expected = vec![a, b];
+    expected.sort();
+    assert_eq!(nets, expected);
+    s.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), after);
+}

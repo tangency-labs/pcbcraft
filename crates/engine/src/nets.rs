@@ -21,6 +21,7 @@ mod reconcile;
 mod record_encoding;
 pub(crate) use record_encoding::RecordEncoding;
 mod selection;
+mod successors;
 mod validation;
 pub(crate) use anchor::schema as anchor_schema;
 pub use anchor::{Anchor, AnchorKind, Scope, ScopeKind};

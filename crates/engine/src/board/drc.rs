@@ -550,7 +550,13 @@ impl BoardView<'_> {
             if let Some(address) = via.net_assignment.filter(|a| project.via_net_state(*a) != "active") {
                 found.push(Violation {
                     kind: Kind::ViaNetUnresolved,
-                    message: format!("Via net assignment is {}; review or clear its target.", project.via_net_state(address)),
+                    message: format!(
+                        "Via net assignment is {}; review or clear its target.",
+                        match project.via_net_state(address) {
+                            "foreign" => "foreign".into(),
+                            _ => project.inactive_net_detail(address.net),
+                        }
+                    ),
                     at: via.at,
                     items: vec![via.id.to_string()],
                     nets: Vec::new(),

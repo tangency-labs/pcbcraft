@@ -441,7 +441,7 @@ fn compute_cancellable(view: BoardView<'_>, canceled: Option<&AtomicBool>, repor
             fill.problems.push(Problem {
                 kind: ProblemKind::NetUnavailable,
                 zone: zone.id,
-                message: format!("Zone net is {}.", view.project().zone_net_state(zone.net)),
+                message: format!("Zone net is {}.", view.project().inactive_net_detail(zone.net)),
                 at: zone.points[0],
                 items: Vec::new(),
             });

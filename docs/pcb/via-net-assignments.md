@@ -36,9 +36,13 @@ including islands containing only vias and tracks.
 
 Assignments use the existing persistent registry, qualified by project and board
 scope; names are presentation only. Renaming or uniquely continuing a net retains
-its identity. Retired, ambiguous, missing and foreign saved targets remain
-inspectable and produce an unresolved-via DRC finding. They never select a
-successor by name. Choose a reviewed current target or Automatic to repair them.
+its identity. When an edit merges the assigned net into a fresh identity, or an
+ambiguity resolution retires it in favor of the resolved net, the assignment moves
+to that single recorded successor in the same undoable edit. Retired targets
+without a successor, ambiguous, missing and foreign saved targets remain
+inspectable and produce an unresolved-via DRC finding; an ambiguous finding names
+the candidate nets. They never select a successor by name or among several
+branches. Choose a reviewed current target or Automatic to repair them.
 
 Accepted pad connectivity remains separate from current schematic topology. An
 explicit target aliases an accepted net only when the complete accepted
