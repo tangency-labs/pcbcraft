@@ -1,7 +1,7 @@
 # Headless MCP
 
 Each headless process is its own session: the project `revision` its results
-report, and that `expected_revision` checks, counts that process's edits only and
+report, and that `expected_revision` checks, is that process's own counter and
 is not saved with the project, so it cannot be compared across sessions
 ([command API](command-api.md#error-codes)).
 

@@ -209,9 +209,10 @@ part and library document revisions that some window commands take are reported
 as `unavailable` when stale, for now.
 
 The project `revision` that results report and `expected_revision` checks is local
-to one session. It counts that session's authored changes and is not saved with the
-project; opening a project does not reset it, and each new session keeps its own
-count, so two sessions can report different revisions for the same saved file. Use it only to order edits within one
+to one session: a counter that advances with that session's edits and project
+lifecycle steps such as opening and closing a project. It is not saved with the
+project and never goes back, so two sessions can report different revisions for
+the same saved file. Use it only to order edits within one
 session; it does not identify a saved project version across sessions.
 At direct command and live control dispatch, catalog validation treats omitted
 or null parameters as an empty map; required keys still apply. Other non-object
