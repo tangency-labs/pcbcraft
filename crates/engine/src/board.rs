@@ -30,9 +30,9 @@ pub mod identity;
 pub mod land_pattern;
 mod library_migration;
 pub(crate) mod local_nets;
-pub(crate) mod net_successors;
 #[cfg(test)]
 mod lock_storage_tests;
+pub(crate) mod net_successors;
 pub mod user_artwork;
 
 #[cfg(test)]
