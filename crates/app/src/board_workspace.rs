@@ -588,7 +588,7 @@ impl PcbApp {
     fn active_layer_field(&mut self, ui: &mut Ui, compact: bool) {
         let Some(board) = self.session.project().and_then(|project| self.views.active.board.target.and_then(|target| project.board_view(target)))
         else {
-            workspace::ribbon_field(ui, "Active layer", compact, |ui| {
+            workspace::ribbon_field_with_extra_width(ui, "Active layer", compact, 3.0, |ui| {
                 let mut empty = 0usize;
                 ui.add_enabled_ui(false, |ui| workspace::layer_choice(ui, "Active layer", &mut empty, &[(0, "No board", egui::Color32::TRANSPARENT)]))
                     .inner
@@ -612,7 +612,8 @@ impl PcbApp {
         let mut selected =
             layers.iter().position(|layer| self.views.active.board.active_layer.as_deref() == Some(layer.id.to_string().as_str())).unwrap_or(0);
         let mut edit_color = false;
-        let changed = workspace::ribbon_field(ui, "Active layer", compact, |ui| {
+        // Wider than a plain field: the picker shares the slot with Color… and shows layer names.
+        let changed = workspace::ribbon_field_with_extra_width(ui, "Active layer", compact, 3.0, |ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                 edit_color =
                     pcbcraft_chrome::controls::enabled_button(ui, !options.is_empty(), "Color…").on_hover_text("Change active layer color").clicked();
