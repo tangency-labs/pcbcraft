@@ -375,6 +375,8 @@ pub struct PcbApp {
     #[cfg(not(target_arch = "wasm32"))]
     live_control: Option<live_control::LiveControl>,
     #[cfg(not(target_arch = "wasm32"))]
+    startup_live_mcp: Option<std::path::PathBuf>,
+    #[cfg(not(target_arch = "wasm32"))]
     remote_check: live_control::RemoteCheck,
     #[cfg(not(target_arch = "wasm32"))]
     remote_copper: live_control::RemoteCopper,
@@ -598,6 +600,13 @@ impl PcbApp {
         self.startup_open = Some(path);
     }
 
+    /// Enable live MCP for this launch after the requested startup project has opened.
+    /// This option comes from the native launcher, outside the live command surface.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_startup_live_mcp(&mut self, path: std::path::PathBuf) {
+        self.startup_live_mcp = Some(path);
+    }
+
     pub fn session(&self) -> &Session {
         &self.session
     }
@@ -775,6 +784,7 @@ impl PcbApp {
         let path = Self::resolve_startup_path(path);
         self.file_notice = None;
         if let Some(error) = self.files.open_startup_path(path, self.session.revision(), ctx).err() {
+            self.startup_live_mcp = None;
             self.print_startup_failure(&error);
             self.message = Some(error);
         } else {
@@ -807,10 +817,34 @@ impl PcbApp {
     #[cfg(not(target_arch = "wasm32"))]
     fn report_startup_open(&mut self, update: Option<&project_files::Update>) {
         let Some(update) = update else { return };
-        if std::mem::take(&mut self.startup_open_pending)
-            && let project_files::Update::Error(error) = update
-        {
-            self.print_startup_failure(error);
+        if std::mem::take(&mut self.startup_open_pending) {
+            if !matches!(update, project_files::Update::Opened) {
+                self.startup_live_mcp = None;
+            }
+            if let project_files::Update::Error(error) = update {
+                self.print_startup_failure(error);
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn begin_startup_live_mcp(&mut self, ctx: &egui::Context) {
+        if self.startup_open_pending {
+            return;
+        }
+        let Some(path) = self.startup_live_mcp.take() else { return };
+        let result = if self.live_control.is_some() {
+            Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "a local MCP connection is already enabled"))
+        } else {
+            live_control::LiveControl::start_with_file(ctx, &path)
+        };
+        match result {
+            Ok(control) => self.live_control = Some(control),
+            Err(error) => {
+                let message = format!("Could not start the local MCP connection using {}: {error}", path.display());
+                self.print_startup_failure(&message);
+                self.message = Some(message);
+            }
         }
     }
 
@@ -3034,6 +3068,8 @@ impl PcbApp {
             }
             self.repaint_editors(ctx);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.begin_startup_live_mcp(ctx);
         self.finish_waiting(ctx);
     }
 
