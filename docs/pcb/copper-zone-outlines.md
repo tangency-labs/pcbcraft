@@ -250,7 +250,9 @@ retained order. Selected islands are returned whole until the next one would
 exceed `max_points`; that island and every later selected island are omitted.
 `geometry` reports `max_points`, the returned `points`, `truncated` and
 `omitted_islands`, so a truncated reply is the same prefix every time. Narrow
-`zones` or `region`, or raise `max_points`, to read the rest.
+`zones` or `region`, or raise `max_points`, to read the rest. An island with more
+than 65,536 vertices is always omitted, even when the filters select it alone, so
+its geometry cannot be read through this command.
 
 ## Holes in a zone outline
 
