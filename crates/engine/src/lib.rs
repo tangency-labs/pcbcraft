@@ -238,6 +238,10 @@ enum ParamKind {
     FootprintPitch,
     BoardSide,
     RuleLength,
+    /// A design-check page start in the canonical finding order, from 0.
+    FindingOffset,
+    /// Most findings one design-check page lists, from 1 to its listing cap.
+    FindingLimit,
     BoardRules,
     PlacementOrigin,
     TestPointTarget,
@@ -479,6 +483,8 @@ impl ParamKind {
             Self::NetPropertyChanges => nets::property_changes_schema(),
             Self::ClassId => json!({"type":"string","format":"uuid"}),
             Self::RuleLength => json!({"type":"integer","minimum":0,"maximum":MAX_CENTER_NM}),
+            Self::FindingOffset => json!({"type":"integer","minimum":0,"maximum":board::drc::MAX_PAGE_OFFSET}),
+            Self::FindingLimit => json!({"type":"integer","minimum":1,"maximum":board::drc::MAX_LISTED}),
             Self::ViaDiameter => json!({"type":"integer","minimum":board::track::MIN_VIA_DRILL_NM + 1,"maximum":board::track::MAX_VIA_DIAMETER_NM}),
             Self::ViaDrill => json!({"type":"integer","minimum":board::track::MIN_VIA_DRILL_NM,"maximum":board::track::MAX_VIA_DIAMETER_NM - 1}),
             Self::TrackWidth => json!({"type":"integer","minimum":board::track::MIN_WIDTH_NM,"maximum":board::track::MAX_WIDTH_NM}),
@@ -921,6 +927,10 @@ impl ParamKind {
             Self::AssemblyProfileRevision => Err("must be a positive content revision or null"),
             Self::RuleLength if value.as_i64().is_some_and(|n| (0..=MAX_CENTER_NM).contains(&n)) => Ok(()),
             Self::RuleLength => Err("must be a length from 0 to the board coordinate range"),
+            Self::FindingOffset if value.as_u64().is_some_and(|n| n <= board::drc::MAX_PAGE_OFFSET) => Ok(()),
+            Self::FindingOffset => Err("must be an integer finding offset from 0 to 4294967295"),
+            Self::FindingLimit if value.as_u64().is_some_and(|n| (1..=board::drc::MAX_LISTED as u64).contains(&n)) => Ok(()),
+            Self::FindingLimit => Err("must be an integer page size from 1 to 1000"),
             Self::BoardSide if matches!(value.as_str(), Some("front" | "back")) => Ok(()),
             Self::BoardSide => Err("must be front or back"),
             Self::ViaMoves => {
@@ -3020,9 +3030,16 @@ const CATALOG: &[Command] = &[
     Command {
         id: CHECK_DESIGN,
         title: "Check Design Rules",
-        summary: "Check the board for clearance, track width, annular ring, unrouted connections, board outline and courtyard problems. Edits nothing; execute returns the report.",
+        summary: "Check the board for clearance, track width, annular ring, unrouted connections, board outline and courtyard problems. Edits nothing; execute returns the report, counting every finding and listing one page of the canonical finding order.",
         params: &[
             BOARD,
+            Param {
+                name: "offset",
+                required: false,
+                summary: "Findings to skip in the canonical order; defaults to 0. Use the report's next_offset to read the next page",
+                kind: ParamKind::FindingOffset,
+            },
+            Param { name: "limit", required: false, summary: "Most findings to list, 1 to 1000; defaults to 1000", kind: ParamKind::FindingLimit },
             Param {
                 name: "clearance_nm",
                 required: false,

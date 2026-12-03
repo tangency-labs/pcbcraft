@@ -45,7 +45,7 @@ impl Session {
     /// project serialization, authored changes or an undo entry.
     pub fn design_check_job(&self, params: &Value) -> Result<CheckJob, CommandError> {
         self.validate_project_command(CHECK_DESIGN, params)?;
-        let (view, effective) = self.design_check_inputs(params)?;
+        let (view, effective, page) = self.design_check_inputs(params)?;
         let target = view.target;
         let zone_worker = if view.zones().is_empty() || !view.zone_fill_enabled() { None } else { Some(self.prepare_zone_fill(target, false)?) };
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
@@ -72,7 +72,7 @@ impl Session {
             clearance_walk: None,
             cursor: (0, 1),
             work: 0,
-            found: Findings::default(),
+            found: Findings::new(page),
             courtyards: Vec::new(),
             silk: None,
             silk_check: None,
@@ -177,7 +177,7 @@ impl CheckJob {
                 match arcs {
                     Ok(arcs) => self.arcs = arcs,
                     Err(message) => {
-                        self.report = Some(view.unsupported_geometry(&self.source.effective, message));
+                        self.report = Some(view.unsupported_geometry(&self.source.effective, self.found.page, message));
                         self.phase = 11;
                         return true;
                     }
@@ -465,5 +465,50 @@ mod tests {
         assert_eq!(report.violations.len(), MAX_LISTED);
         assert_eq!(report.violations[0].at.x_nm, 0);
         assert_eq!(report.violations.last().unwrap().at.x_nm, 999);
+        assert_eq!((report.offset, report.limit, report.next_offset), (0, MAX_LISTED, Some(MAX_LISTED)));
+    }
+
+    /// Stream `count` findings whose positions repeat, so equal keys fall back to discovery
+    /// order, and return the requested page. Messages carry the discovery index.
+    fn page_of(count: usize, page: Page) -> Report {
+        let mut findings = Findings::new(page);
+        for index in (0..count).rev() {
+            findings.push(Violation {
+                kind: Kind::Clearance,
+                message: format!("{index}"),
+                at: Point { x_nm: (index % 7) as i64, y_nm: 0 },
+                items: Vec::new(),
+                nets: Vec::new(),
+            });
+            assert!(findings.listed.len() <= page.offset + page.limit);
+        }
+        findings.finish(Rules::default(), BTreeMap::new())
+    }
+
+    /// Walking `next_offset` lists every counted finding exactly once in canonical order, past
+    /// the first 1,000; each page keeps the full total and counts, and an offset at or past the
+    /// end is an empty last page.
+    #[test]
+    fn findings_pages_partition_the_canonical_order_past_the_listing_cap() {
+        for (count, limit) in [(2_500, MAX_LISTED), (2_500, 999), (23, 1), (23, 2), (23, 7)] {
+            let mut expected: Vec<usize> = (0..count).rev().collect();
+            expected.sort_by_key(|index| index % 7);
+            let mut listed = Vec::new();
+            let mut offset = Some(0);
+            while let Some(at) = offset {
+                let report = page_of(count, Page { offset: at, limit });
+                assert_eq!((report.total, report.counts[&Kind::Clearance]), (count, count));
+                assert_eq!((report.offset, report.limit), (at, limit));
+                assert_eq!(report.violations.len(), limit.min(count - at));
+                listed.extend(report.violations.iter().map(|violation| violation.message.parse::<usize>().unwrap()));
+                offset = report.next_offset;
+            }
+            assert_eq!(listed, expected, "count={count} limit={limit}");
+        }
+        for offset in [2_500, 2_501, MAX_PAGE_OFFSET as usize] {
+            let report = page_of(2_500, Page { offset, limit: MAX_LISTED });
+            assert!(report.violations.is_empty());
+            assert_eq!((report.total, report.next_offset), (2_500, None));
+        }
     }
 }
