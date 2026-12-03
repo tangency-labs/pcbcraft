@@ -543,8 +543,8 @@ impl PcbApp {
             request.answer(Err(Failure::new(ErrorCode::Busy, "A design check is already running; retry after it completes")));
             return;
         }
-        if let Some(reason) = (LiveEditor { app: self, ctx }).refusal(pcbcraft_engine::CHECK_DESIGN) {
-            request.answer(Err(Failure::new(ErrorCode::Unavailable, reason)));
+        if let Some(failure) = (LiveEditor { app: self, ctx }).refusal_failure(pcbcraft_engine::CHECK_DESIGN) {
+            request.answer(Err(failure));
             return;
         }
         if let Err(failure) = check_deferred_version(pcbcraft_engine::CHECK_DESIGN, &request.body()["params"]) {
@@ -623,8 +623,8 @@ impl PcbApp {
             request.answer(Err(Failure::new(ErrorCode::Busy, format!("{subject} is already preparing; retry after it completes"))));
             return;
         }
-        if let Some(reason) = (LiveEditor { app: self, ctx }).refusal(&command) {
-            request.answer(Err(Failure::new(ErrorCode::Unavailable, reason)));
+        if let Some(failure) = (LiveEditor { app: self, ctx }).refusal_failure(&command) {
+            request.answer(Err(failure));
             return;
         }
         if let Err(failure) = check_deferred_version(&command, &request.body()["params"]) {
@@ -677,7 +677,7 @@ impl PcbApp {
         {
             let revision = self.session.revision();
             let command = request.body()["params"]["command"].as_str().unwrap_or_default();
-            let refusal = (LiveEditor { app: self, ctx }).refusal(command);
+            let refusal = (LiveEditor { app: self, ctx }).refusal_failure(command);
             let subject = edit_subject(command);
             let obsolete_message = || format!("{subject} canceled or project changed");
             let result = if request.expired() {
@@ -685,8 +685,8 @@ impl PcbApp {
             } else if !completion.source.is_current(&self.session) {
                 Err(Failure::new(ErrorCode::StaleRevision, obsolete_message())
                     .with_details(serde_json::Map::from_iter([("current_revision".into(), revision.into())])))
-            } else if let Some(reason) = refusal {
-                Err(Failure::new(ErrorCode::Unavailable, reason))
+            } else if let Some(failure) = refusal {
+                Err(failure)
             } else {
                 completion.report.map_err(|message| snapshot_worker_failure(completion.schedule_failure, message)).and_then(|edit| {
                     let edit = edit.ok_or_else(|| Failure::new(ErrorCode::Cancelled, format!("{subject} canceled")))??;
@@ -737,8 +737,8 @@ impl PcbApp {
             request.answer(Err(Failure::new(ErrorCode::Busy, "Package completion is already preparing; retry after it completes")));
             return;
         }
-        if let Some(reason) = (LiveEditor { app: self, ctx }).refusal(pcbcraft_engine::COMPLETE_PACKAGES) {
-            request.answer(Err(Failure::new(ErrorCode::Unavailable, reason)));
+        if let Some(failure) = (LiveEditor { app: self, ctx }).refusal_failure(pcbcraft_engine::COMPLETE_PACKAGES) {
+            request.answer(Err(failure));
             return;
         }
         if let Err(failure) = check_deferred_version(pcbcraft_engine::COMPLETE_PACKAGES, &request.body()["params"]) {
@@ -808,15 +808,15 @@ impl PcbApp {
             return;
         };
         let revision = self.session.revision();
-        let refusal = (LiveEditor { app: self, ctx }).refusal(pcbcraft_engine::COMPLETE_PACKAGES);
+        let refusal = (LiveEditor { app: self, ctx }).refusal_failure(pcbcraft_engine::COMPLETE_PACKAGES);
         let reply_limit = self.remote_package_completion.reply_limit();
         let result = if request.expired() {
             Err(Failure::new(ErrorCode::Cancelled, "Package completion canceled, disconnected or stale"))
         } else if !source.is_current(&self.session) {
             Err(Failure::new(ErrorCode::StaleRevision, "Package completion canceled, disconnected or stale")
                 .with_details(serde_json::Map::from_iter([("current_revision".into(), revision.into())])))
-        } else if let Some(reason) = refusal {
-            Err(Failure::new(ErrorCode::Unavailable, reason))
+        } else if let Some(failure) = refusal {
+            Err(failure)
         } else {
             outcome.and_then(|worker_result| {
                 let prepared =
@@ -1580,6 +1580,11 @@ mod copper_tests {
                     _ => "cancelled",
                 };
                 assert_eq!(result["code"], code, "{mode}: {result}");
+                if mode == 5 {
+                    // The deferred path keeps what holds the editor, as direct dispatch does.
+                    assert_eq!(result["details"]["blocker"], "dialog", "{result}");
+                    assert_eq!(result["details"]["dialog"]["kind"], "about", "{result}");
+                }
             }
             assert!(app.session.project().unwrap().boards().next().unwrap().tracks().is_empty());
             assert!(!app.remote_copper.queue.busy());
