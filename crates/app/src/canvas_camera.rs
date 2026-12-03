@@ -941,7 +941,6 @@ fn board_extent(footprint: pcbcraft_engine::board::view::FootprintView<'_>) -> i
             g.points.into_iter().flat_map(move |p| extents(p, half))
         }))
         .chain(footprint.non_plated_holes.into_iter().flat_map(|hole| extents(hole.center, (hole.diameter_nm + 1) / 2)))
-        .chain(footprint.mechanical_slots.into_iter().flat_map(|slot| slot.extents()))
 }
 
 /// Opposite corners of a square enclosing a round opening or stroke cap.

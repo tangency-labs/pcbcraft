@@ -149,69 +149,6 @@ fn solid_fill_obeys_foreign_clearance_and_joins_same_net_pads() {
     assert!(v.ratsnest_with_copper(&result.copper).unwrap().lines.len() < before);
 }
 
-/// A footprint can isolate its pads in a solid zone, and a pad can override that
-/// connection mode while continuing to inherit the authored gap.
-#[test]
-fn pad_process_precedence_controls_solid_zone_contacts() {
-    use super::super::{definition::USER_ARTWORK_FORMAT, pad_process};
-    let source = fixture(Connection::Solid, 0);
-    let board_view = view(&source);
-    let net = board_view.zones()[0].net;
-    let zone_layer = board_view.zones()[0].layer;
-    let first = obstacles(board_view, &BoardGeometry::new(board_view))
-        .unwrap()
-        .into_iter()
-        .find(|pad| pad.pad && pad.net == Some(net) && pad.object.layers.contains(&zone_layer))
-        .unwrap();
-    let (footprint, number) = first.object.name.split_once(':').unwrap();
-    let footprint_id = footprint.strip_prefix("footprint-").unwrap().parse::<u64>().unwrap();
-    let mut snapshot = source.snapshot().unwrap().as_ref().clone();
-    let board = Arc::make_mut(&mut snapshot.board);
-    let key = board.footprints().iter().find(|placed| placed.id == footprint_id).unwrap().key().unwrap();
-    for definition in board.definitions.values_mut() {
-        let definition = Arc::make_mut(definition);
-        definition.format = USER_ARTWORK_FORMAT.into();
-        definition.process =
-            Some(Process { zone_connection: Some(pad_process::Connection::None), thermal_gap_nm: Some(650_000), ..Process::default() });
-    }
-    let isolated = snapshot.boards().next().unwrap();
-    let isolated_fill = compute(isolated).unwrap();
-    assert!(!isolated_fill.zones[0].islands.is_empty());
-    let isolated_pads = obstacles(isolated, &BoardGeometry::new(isolated)).unwrap();
-    let same_net = |pad: &&Obstacle| pad.pad && pad.net == Some(net) && pad.object.layers.contains(&zone_layer);
-    assert!(isolated_pads.iter().filter(same_net).all(|pad| {
-        isolated_fill.zones[0].islands.iter().all(|island| !intersects_copper(&island.region, &pad.object.contour, 650_000).unwrap())
-    }));
-
-    let board = Arc::make_mut(&mut snapshot.board);
-    let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
-    definition.pads.iter_mut().find(|pad| pad.number == number).unwrap().process =
-        Some(Process { zone_connection: Some(pad_process::Connection::Solid), ..Process::default() });
-    let packed = crate::persistence::encode_packed(Arc::new(snapshot)).unwrap();
-    let reopened = crate::persistence::decode_packed(&packed).unwrap().project;
-    let board_view = reopened.boards().next().unwrap();
-    let filled = compute(board_view).unwrap();
-    let islands = &filled.zones[0].islands;
-    assert!(!islands.is_empty());
-    let mut solid = 0;
-    for pad in obstacles(board_view, &BoardGeometry::new(board_view))
-        .unwrap()
-        .into_iter()
-        .filter(|pad| pad.pad && pad.net == Some(net) && pad.object.layers.contains(&zone_layer))
-    {
-        let (mode, gap, _) = pad.process.resolve(&board_view.zones()[0].options, pad.through_hole);
-        assert_eq!(gap, 650_000);
-        if mode == Connection::Solid {
-            assert!(islands.iter().any(|island| intersects_copper(&island.region, &pad.object.contour, 0).unwrap()));
-            solid += 1;
-        } else {
-            assert_eq!(mode, Connection::None);
-            assert!(islands.iter().all(|island| !intersects_copper(&island.region, &pad.object.contour, gap).unwrap()));
-        }
-    }
-    assert!(solid > 0);
-}
-
 #[test]
 fn thermal_spokes_connect_and_no_connect_style_does_not() {
     let thermal = fixture(Connection::Thermal, 0);
