@@ -70,11 +70,11 @@ impl PcbApp {
         let older = !(draft.copy || different) && latest > 0 && base.as_ref().is_none_or(|base| latest > base.revision);
         let mut create = false;
         let scope = format!("library_publish:{}", draft.document);
-        // Shares the item form's id so either form's Cancel is `library_publish:cancel`, the
-        // dismiss target `editor.inspect` reports for the `library_publish` dialog.
+        // Its Cancel is `part_publish:cancel`, the dismiss target `dialog_report` gives a part
+        // draft of the `library_publish` dialog.
         let action = pcbcraft_chrome::catalog::property_form_enabled(
             ctx,
-            "library_publish",
+            "part_publish",
             &format!("Publish {name}"),
             452.,
             if verifying {

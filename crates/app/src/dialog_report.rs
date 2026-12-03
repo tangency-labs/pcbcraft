@@ -194,8 +194,15 @@ fn owned(target: String) -> Option<Cow<'static, str>> {
 
 impl PcbApp {
     /// The open dialog, or `None` when no dialog is open.
+    /// A part draft of the `library_publish` dialog is drawn by the part publishing form, whose
+    /// Cancel is `part_publish:cancel`; `describe` cannot tell it apart without the open documents.
     pub(crate) fn dialog_report(&self) -> Option<DialogReport> {
-        let (kind, title, dismiss) = describe(&self.dialog)?;
+        let (kind, title, mut dismiss) = describe(&self.dialog)?;
+        if let Dialog::LibraryPublish(draft) = &self.dialog
+            && self.library_editors.parts.contains_key(&draft.document)
+        {
+            dismiss = fixed("part_publish:cancel");
+        }
         Some(DialogReport { kind, title, window: self.dialog_host().0, dismiss })
     }
 
