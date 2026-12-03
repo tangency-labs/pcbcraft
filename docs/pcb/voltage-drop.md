@@ -39,9 +39,11 @@ separately for geometric constraints. The layout workflow refuses target nets
 with authored zones, placed net ties, or unsupported pad copper. This includes
 pad copper that failed to compile and analytic pad outlines whose track
 junctions the resistive model cannot locate. The workflow also refuses a board
-when the shared post-machining checks cannot establish supported copper
-geometry. It does not model how a supported recess changes resistance. The
-explicit query below retains its existing behavior and limitations.
+when the shared post-machining checks find an unsupported recess, such as one
+that can disconnect a pad from its plated barrel. These checks do not establish
+that a recess leaves nearby tracks intact. Check any machined area near the
+route separately before relying on a result. The explicit query below retains
+its existing behavior and limitations.
 
 ## Method
 
@@ -83,6 +85,9 @@ under both plating bounds. The model's boundaries are explicit, never silent:
   shift bounded by the overlap length; width-only overlaps on arcs are
   `unsupported` as ambiguous.
 - **Pad and pin barrels are not modeled**; vias are.
+- **Recesses are not removed from routed copper in the model.** It can return a
+  drop for an intact modeled track even where machining would cut the actual
+  track. It does not estimate the resistance of partially removed copper.
 - A layer whose finished copper thickness or stackup distance is unspecified
   leaves the net's drops `unknown` with that reason, never a guessed value.
 - A net with more than 4096 copper objects refuses. This bounds the pairwise
