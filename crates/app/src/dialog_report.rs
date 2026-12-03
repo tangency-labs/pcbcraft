@@ -6,7 +6,7 @@
 
 use serde_json::{Map, Value, json};
 
-use crate::{Dialog, PcbApp, editor_layout::HostId};
+use crate::{Dialog, PcbApp, dialog_target, editor_layout::HostId, name_prompt};
 
 /// The open dialog as live clients see it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,7 +93,7 @@ impl Blocker {
 fn describe(dialog: &Dialog) -> Option<(&'static str, Option<&'static str>, Option<&'static str>)> {
     Some(match dialog {
         Dialog::None => return None,
-        Dialog::NoConnects(_) => ("no_connect_check", Some("No-connect check"), None),
+        Dialog::NoConnects(_) => ("no_connect_check", Some("No-connect check"), Some(dialog_target!("no_connect_check", "close"))),
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::KiCadImport(status) => {
             use crate::kicad_import_ui::Status;
@@ -105,16 +105,17 @@ fn describe(dialog: &Dialog) -> Option<(&'static str, Option<&'static str>, Opti
         }
         Dialog::ComponentTable(_) => ("component_table", Some("Component fields"), None),
         Dialog::AddLibrary(_) => ("add_library", None, None),
-        Dialog::DeleteLibrary(_) => ("delete_library", Some("Delete library"), None),
+        Dialog::DeleteLibrary(_) => ("delete_library", Some("Delete library"), Some(dialog_target!("delete_library", "cancel"))),
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::DeleteLibraryItem(_) => ("delete_library_item", Some("Delete part"), None),
         Dialog::NativePart(_) => ("part_selection", Some("Part selection"), Some("native_part_selection:cancel")),
-        Dialog::PasteOptions(_) => ("paste_options", Some("Paste Options"), None),
-        Dialog::BoardPasteOptions(_) => ("board_paste_options", Some("PCB Paste Options"), None),
-        Dialog::ExternalPasteOptions(_) => ("external_paste_options", Some("Paste Text"), None),
+        Dialog::PasteOptions(_) => ("paste_options", Some("Paste Options"), Some(dialog_target!("paste_options", "cancel"))),
+        Dialog::BoardPasteOptions(_) => ("board_paste_options", Some("PCB Paste Options"), Some(dialog_target!("board_paste_options", "cancel"))),
+        Dialog::ExternalPasteOptions(_) => ("external_paste_options", Some("Paste Text"), Some(dialog_target!("external_paste_options", "cancel"))),
         Dialog::Name { command, .. } => {
             let title = pcbcraft_engine::command(command).map(|command| command.title);
-            (if *command == "project.rename" { "rename_project" } else { "name" }, title, None)
+            let prompt = name_prompt(command);
+            (prompt.kind, title, Some(prompt.cancel))
         }
         Dialog::Arrangement(_) => ("arrangement", None, None),
         Dialog::Sheet(_) => ("sheet", None, None),
@@ -129,7 +130,7 @@ fn describe(dialog: &Dialog) -> Option<(&'static str, Option<&'static str>, Opti
         Dialog::BoardColor(_) => ("board_color", None, None),
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::BrowseRenderBoard(_) => ("render_board", None, None),
-        Dialog::Zone(_) => ("zone", Some("New Zone"), None),
+        Dialog::Zone(_) => ("zone", Some("New Zone"), Some(dialog_target!("zone", "cancel"))),
         Dialog::CopperPour(_) => ("copper_pour", Some("Pouring copper"), None),
         Dialog::ViaNet(_) => ("via_net", Some("Choose via net"), None),
         Dialog::RoutingSize(_) => ("routing_size", None, None),
@@ -139,9 +140,13 @@ fn describe(dialog: &Dialog) -> Option<(&'static str, Option<&'static str>, Opti
         Dialog::BoardRules(_) => ("board_rules", Some("Board Rules"), None),
         Dialog::Rules(_) => ("rules", Some("Rules"), None),
         Dialog::EditFields(_) => ("symbol_properties", None, Some("edit_fields:cancel")),
-        Dialog::LibraryClose(id) => ("library_close", Some(if id.is_some() { "Close library item?" } else { "Unsaved library items" }), None),
+        Dialog::LibraryClose(id) => (
+            "library_close",
+            Some(if id.is_some() { "Close library item?" } else { "Unsaved library items" }),
+            Some(dialog_target!("library_close", "cancel")),
+        ),
         Dialog::LibraryProperties(..) => ("library_properties", Some("Library Properties"), None),
-        Dialog::LibraryArray(_) => ("library_array", Some("Create Array"), None),
+        Dialog::LibraryArray(_) => ("library_array", Some("Create Array"), Some(dialog_target!("library_array", "cancel"))),
         Dialog::LibraryCourtyard(_) => ("library_courtyard", Some("Generate Courtyard"), None),
         Dialog::LibraryPinRemap(_) => ("library_pin_remap", Some("Remap symbol pins"), None),
         Dialog::LibraryPinTable(_) => ("library_pin_table", Some("Pin table preview"), None),
@@ -153,15 +158,15 @@ fn describe(dialog: &Dialog) -> Option<(&'static str, Option<&'static str>, Opti
         Dialog::SaveEncoding => {
             ("save_as", Some(if crate::IN_BROWSER { "Download Project" } else { "Save Project As" }), Some("file:save_as:cancel"))
         }
-        Dialog::Report(_) => ("report_issue", Some("Report an Issue"), None),
+        Dialog::Report(_) => ("report_issue", Some("Report an Issue"), Some(dialog_target!("report_issue", "close"))),
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::ArchiveFolder { .. } => ("archive_folder", Some("Archive Project Folder"), Some("file:archive_folder:cancel")),
         #[cfg(not(target_arch = "wasm32"))]
-        Dialog::LocalMcp { .. } => ("local_mcp", Some("Connect AI assistants"), None),
+        Dialog::LocalMcp { .. } => ("local_mcp", Some("Connect AI assistants"), Some(dialog_target!("local_mcp", "close"))),
         Dialog::Preferences(_) => ("preferences", Some("Preferences"), Some("preferences:cancel")),
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::Agent { .. } => ("agent", None, None),
-        Dialog::About => ("about", Some("About PCBCraft"), None),
+        Dialog::About => ("about", Some("About PCBCraft"), Some(dialog_target!("about", "close"))),
     })
 }
 
@@ -211,7 +216,8 @@ impl PcbApp {
 mod tests {
     use super::*;
 
-    /// Kinds are snake_case and name one kind of dialog each; titles and handles are not blank.
+    /// Kinds are snake_case and name one kind of dialog each; titles and handles are not blank,
+    /// and scoped `dialog:` dismiss targets carry the dialog's kind.
     #[test]
     fn dialog_kinds_are_stable_snake_case_and_distinct() {
         let dialogs = [
@@ -228,14 +234,19 @@ mod tests {
             assert!(!kind.is_empty() && kind.split('_').all(|word| !word.is_empty() && word.bytes().all(|b| b.is_ascii_lowercase())), "{kind}");
             assert!(title.is_none_or(|title| !title.trim().is_empty()), "{kind}");
             assert!(dismiss.is_none_or(|handle| !handle.trim().is_empty()), "{kind}");
+            // A `dialog:` target names the dialog it closes by its kind.
+            assert!(dismiss.is_none_or(|handle| !handle.starts_with("dialog:") || handle.starts_with(&format!("dialog:{kind}:"))), "{kind}");
             if !kinds.contains(&kind) {
                 kinds.push(kind);
             }
         }
         assert_eq!(kinds, ["about", "save_as", "library_close", "rename_project", "name"]);
         assert!(describe(&Dialog::None).is_none());
-        let (_, title, _) = describe(&dialogs[4]).unwrap();
+        let (_, title, dismiss) = describe(&dialogs[4]).unwrap();
         assert_eq!(title, Some("Rename Project"));
+        assert_eq!(dismiss, Some("dialog:rename_project:cancel"));
+        assert_eq!(describe(&dialogs[5]).unwrap().2, Some("dialog:name:cancel"));
+        assert_eq!(describe(&Dialog::About).unwrap().2, Some("dialog:about:close"));
     }
 
     /// Each blocker names itself in `details.blocker`; a dialog also carries its report.

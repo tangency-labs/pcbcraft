@@ -1172,7 +1172,7 @@ impl PcbApp {
             ui.horizontal(|ui| {
                 review = pcbcraft_chrome::controls::button(ui, "Review edits").clicked();
                 discard = pcbcraft_chrome::controls::enabled_button(ui, !busy, "Discard library edits").clicked();
-                cancel = pcbcraft_chrome::controls::button(ui, "Cancel").clicked();
+                cancel = pcbcraft_chrome::controls::named_button(ui, true, "Cancel", crate::dialog_target!("library_close", "cancel")).clicked();
             });
         });
         if discard {

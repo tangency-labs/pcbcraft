@@ -194,7 +194,8 @@ fn inspected_dialog(h: &Harness<'_, PcbApp>) -> Value {
 }
 
 /// A dialog opened through named input is named by inspection and by the refusal of a held
-/// command (#797); dismissing it changes nothing, and the refused command then runs.
+/// command (#797); its scoped `dismiss` target closes it without changing revision, unsaved
+/// state or history, and the refused command then runs.
 #[test]
 fn an_open_dialog_is_named_by_inspection_and_the_live_refusal() {
     let mut h = ready();
@@ -203,16 +204,33 @@ fn an_open_dialog_is_named_by_inspection_and_the_live_refusal() {
     click_handle(&mut h, "menu:File");
     click_handle(&mut h, "file:project.rename");
     let dialog = inspected_dialog(&h);
-    assert_eq!(dialog, json!({"kind": "rename_project", "title": "Rename Project", "window": 0}));
+    let dismiss = "dialog:rename_project:cancel";
+    assert_eq!(dialog, json!({"kind": "rename_project", "title": "Rename Project", "window": 0, "dismiss": dismiss}));
     assert_eq!(crate::window_commands::inspect_editor(h.state())["dialog_open"], true);
     let refused = refusal(&mut h, "project.rename", json!({"name": "Renamed"}));
     assert_eq!(refused.code(), "unavailable");
-    assert_eq!(refused.message(), "The Rename Project dialog is open in window 0; close it or finish it before running `project.rename`");
+    assert_eq!(
+        refused.message(),
+        "The Rename Project dialog is open in window 0; close it (`dialog:rename_project:cancel`) or finish it before running `project.rename`"
+    );
     assert_eq!(refused.details()["blocker"], "dialog", "{refused:?}");
     assert_eq!(refused.details()["dialog"], dialog, "{refused:?}");
-    click_handle(&mut h, "button:Cancel");
+    // The scoped targets sit beside the generic button names, which keep working.
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"dialog:rename_project:"})).unwrap();
+    let names: Vec<_> = handles["handles"].as_array().unwrap().iter().map(|target| target["name"].clone()).collect();
+    assert_eq!(names, [json!("dialog:rename_project:ok"), json!(dismiss)], "{handles}");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"button:Cancel"})).is_ok());
+    let dirty = h.state().files.dirty(&h.state().session);
+    let history = |h: &Harness<'_, PcbApp>| {
+        let inspected = h.state().session.inspect();
+        (inspected["can_undo"].clone(), inspected["can_redo"].clone())
+    };
+    let undo = history(&h);
+    click_handle(&mut h, dismiss);
     assert!(inspected_dialog(&h).is_null());
     assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(h.state().files.dirty(&h.state().session), dirty);
+    assert_eq!(history(&h), undo);
 
     // Save As publishes a scoped cancel target, so both reports carry it as `dismiss`.
     click_handle(&mut h, "menu:File");

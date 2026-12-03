@@ -210,7 +210,10 @@ snake_case `kind` (such as `rename_project`, `preferences` or `save_as`), the
 dialog's `title` when it is fixed, the `window` ID (as in `windows[].id`) that
 draws it, and `dismiss`, a named UI target that cancels or closes the dialog
 without applying it. `title` and `dismiss` are omitted for dialogs that have none;
-`dismiss` exists only while the dialog is drawn. A command refused while the
+`dismiss` exists only while the dialog is drawn. Simple app-owned dialogs, such as
+Rename Project, About or the paste options, name their buttons
+`dialog:<kind>:<action>` (for example `dialog:rename_project:cancel` and
+`dialog:rename_project:ok`) beside the generic `button:<label>` names. A command refused while the
 editor is held fails with `unavailable`, a message naming the blocker and
 `details.blocker`: `dialog` (with `details.dialog`, the same object as
 inspection), `file_operation` or `project_action` (a save decision or project
