@@ -797,6 +797,77 @@ mod command {
             }
         }
 
+        /// Failed artwork leaves ordinary pads present, but cancels the whole placement's
+        /// overlay projection. Use the selected net's actual pad membership, not the owner
+        /// text in the first error, and keep a separate valid net usable.
+        #[test]
+        fn voltage_drop_context_refuses_failed_pad_copper_only_on_target_placements() {
+            use crate::{
+                board::{
+                    definition::USER_ARTWORK_FORMAT,
+                    power::VOLTAGE_DROP_CONTEXT,
+                    track::tests::route,
+                    user_artwork::{Artwork, CopperOwner, LayerRef, LocalSide},
+                },
+                library_graphics::{Fill, Geometry, Graphic},
+                schematic::Point,
+            };
+            use std::sync::Arc;
+
+            let (mut session, source, load, target, _) = routed_path();
+            let board = view(&session).target.board;
+            let target_track = view(&session).tracks()[0].id;
+            let layer = copper_layers(&session)[0];
+            let first = view(&session).footprints().next().unwrap();
+            let footprint = first.id.clone();
+            let target_membership = first.pads.iter().find(|pad| pad.number == "2").unwrap().net_membership.unwrap();
+            assert_eq!(first.pads.iter().find(|pad| pad.number == "1").unwrap().net_membership, None);
+            let other_pad = view(&session)
+                .footprints()
+                .skip(1)
+                .flat_map(|placed| placed.pads)
+                .find(|pad| pad.net_membership.is_some_and(|membership| membership != target_membership))
+                .expect("the fixture has two connected pad memberships");
+            let start = other_pad.center;
+            let end = Point { x_nm: start.x_nm, y_nm: start.y_nm + 3_000_000 };
+            route(&mut session, layer, &[start, end]).unwrap();
+            let other_track = view(&session).tracks().iter().find(|track| track.start == start || track.end == start).unwrap().id;
+            let params = |track| json!({"board":board,"track":track});
+            session.execute(VOLTAGE_DROP_CONTEXT, &params(target_track)).unwrap();
+            let other_before = session.execute(VOLTAGE_DROP_CONTEXT, &params(other_track)).unwrap();
+
+            // Pin a new definition only on this placement; put disconnected artwork far
+            // from its owner pad so the actual projection produces a deterministic error.
+            let mut snapshot = session.snapshot().unwrap();
+            let physical = Arc::make_mut(&mut Arc::make_mut(&mut snapshot).board);
+            let key = physical.footprints()[0].key().unwrap();
+            let mut definition = physical.definitions[&key].as_ref().clone();
+            definition.revision += 1;
+            definition.format = USER_ARTWORK_FORMAT.into();
+            definition.layer_artwork.push(Artwork::Shape {
+                layer: LayerRef::Copper { side: LocalSide::Mounting, owner: CopperOwner::Pad { number: "1".into() } },
+                shape: Graphic {
+                    geometry: Geometry::Rectangle { min: Point { x_nm: 0, y_nm: 5_000_000 }, max: Point { x_nm: 500_000, y_nm: 5_500_000 } },
+                    stroke_nm: 0,
+                    fill: Fill::Solid,
+                },
+            });
+            physical.footprints[0].definition_revision = definition.revision;
+            physical.definitions.insert((key.0, key.1, definition.revision), Arc::new(definition));
+            session.open_snapshot(snapshot);
+
+            let placed = view(&session).footprint(&footprint).unwrap();
+            let expected = placed.pad_copper_error.unwrap();
+            assert!(expected.contains("pad 1: the artwork and pad land must form one connected copper region"), "{expected}");
+            let before = session.snapshot().unwrap();
+            let error = session.execute(VOLTAGE_DROP_CONTEXT, &params(target_track)).unwrap_err();
+            assert!(matches!(error, crate::CommandError::Unavailable(ref reason) if reason == &expected), "{error}");
+            let other_after = session.execute(VOLTAGE_DROP_CONTEXT, &params(other_track)).unwrap();
+            assert_eq!(other_after["voltage_drop_context"], other_before["voltage_drop_context"]);
+            assert_eq!(drop_query(&mut session, &target, &source, &[(load, "0.5")]).unwrap()["voltage_drop"]["status"], "calculated");
+            assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        }
+
         /// The outer pad centers of the chosen net, for building routes.
         fn outer_centers(session: &crate::Session) -> (usize, crate::schematic::Point, crate::schematic::Point) {
             let (membership, pads, _) = net_pads(session);

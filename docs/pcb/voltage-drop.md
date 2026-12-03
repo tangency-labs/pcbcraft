@@ -17,10 +17,12 @@ through the same provenance field.
 ## Check a routed net in PCB Layout
 
 Select one editable straight track and open **Analyze → Checks → Voltage Drop**.
-The card takes the board and network from the selection. Choose the source and
-load pads from that network and enter the currents for the operating condition
-being checked. A pad on the network is a candidate, not proof that it sources
-or draws current. Board copper thickness is read from setup, not entered again.
+A new trial takes the board and net from the selection. Reopening a trial keeps
+its net. To try a different net, select one of its tracks and click **Change
+trial from selection**. Check the net shown on the card before choosing the
+source and load pads and entering the operating currents. A pad on the net is
+a candidate, not proof that it sources or draws current. Board copper thickness
+is read from setup, not entered again.
 
 Use existing design or manufacturer information for the operating conditions.
 A component rating is not a load current, and a total supply current does not
@@ -34,9 +36,12 @@ listed straight track to center and select it, edit **Properties → Width**, th
 run the same conditions again. Track contributions describe the listed solver
 edges, not the improvement a particular load is guaranteed to see. Run DRC
 separately for geometric constraints. The layout workflow refuses target nets
-with authored zones, placed net ties, or analytic/custom pad contours that the
-resistive junction model cannot localize. The explicit query below retains its
-existing behavior and limitations.
+with authored zones, placed net ties, or unsupported pad copper. This includes
+pad copper that failed to compile and analytic pad outlines whose track
+junctions the resistive model cannot locate. The result does not validate
+post-machining recesses or predict their effect on a pad-to-barrel connection;
+check them independently. The explicit query below retains its existing
+behavior and limitations.
 
 ## Method
 

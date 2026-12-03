@@ -1,17 +1,20 @@
 //! View-local DC voltage-drop trial. The card owns input and presentation, while the shared
 //! engine queries own net identity, eligible pads and all electrical calculation.
-use crate::{PcbApp, ViewId, editor_view::DocumentTarget};
+use crate::{PcbApp, ViewId, board_clipboard::editable_straight_track, editor_view::DocumentTarget};
 use egui::{Rect, Ui};
 use pcbcraft_chrome::{controls, properties, shell, workspace};
 use pcbcraft_engine::{
     Session,
-    board::{power::VOLTAGE_DROP, view::BoardTarget},
+    board::{
+        power::VOLTAGE_DROP,
+        view::{BoardTarget, BoardView},
+    },
     library::parts::Quantity,
     nets::ClassTarget,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 const CONTEXT: &str = "pcb.voltage_drop_context";
@@ -423,6 +426,28 @@ enum Action {
     Locate(Uuid, u64),
 }
 
+/// Current immutable board data and local selection controls used while painting result rows.
+#[derive(Clone, Copy)]
+struct TrackRows<'a> {
+    board: BoardView<'a>,
+    hidden_layers: &'a BTreeSet<String>,
+    tracks_enabled: bool,
+    idle: bool,
+}
+
+impl TrackRows<'_> {
+    /// Check only the displayed track's UUID and view filters; dispatch independently rechecks.
+    fn locate_availability(self, track: Uuid, current: bool) -> Result<(), &'static str> {
+        if !current {
+            return Err("Run again before locating an out-of-date result.");
+        }
+        if !self.idle {
+            return Err("Finish or cancel the current editor operation before locating a track.");
+        }
+        editable_straight_track(self.board, self.hidden_layers, self.tracks_enabled, track).map(|_| ())
+    }
+}
+
 impl Card {
     /// Discard the whole trial when its physical board or opening changes.
     fn retain(&mut self, opening: Opening) {
@@ -478,7 +503,7 @@ impl Card {
     }
 
     /// Close or hide details without renaming the draft; only a change to conditions clears results.
-    fn show(&mut self, ui: &Ui, area: Rect, view: ViewId, revision: u64, idle: bool, selection: Option<Uuid>) -> (Rect, Action) {
+    fn show(&mut self, ui: &Ui, area: Rect, view: ViewId, revision: u64, tracks: TrackRows<'_>, selection: Option<Uuid>) -> (Rect, Action) {
         if !self.open {
             return (Rect::NOTHING, Action::None);
         }
@@ -496,7 +521,7 @@ impl Card {
                 properties::inspector_body(ui);
                 let run = if self.report.is_some() { "Run again" } else { "Run" };
                 ui.horizontal(|ui| {
-                    if self.draft.is_some() && controls::named_button(ui, idle, run, format!("{scope}:run")).clicked() {
+                    if self.draft.is_some() && controls::named_button(ui, tracks.idle, run, format!("{scope}:run")).clicked() {
                         action = Action::Run;
                     }
                     close = controls::named_button(ui, true, "Close", format!("{scope}:close")).clicked();
@@ -507,7 +532,7 @@ impl Card {
                 let change = self.draft.is_some();
                 if controls::named_button(
                     ui,
-                    idle && selection.is_some(),
+                    tracks.idle && selection.is_some(),
                     if change { "Change trial from selection" } else { "Start trial from selection" },
                     format!("{scope}:rebind"),
                 )
@@ -549,7 +574,7 @@ impl Card {
                     if !current {
                         ui.label(shell::dim("Board changed. Run again to refresh these results."));
                     }
-                    if let Some(id) = results(ui, draft, report, &mut self.object_page, &scope, idle && current) {
+                    if let Some(id) = results(ui, draft, report, &mut self.object_page, &scope, |id| tracks.locate_availability(id, current)) {
                         action = Action::Locate(id, revision);
                     }
                 }
@@ -565,6 +590,11 @@ impl Card {
         }
         (rect, action)
     }
+}
+
+/// Leave one accepted pad outside the load list for a source, even before it is chosen.
+fn can_add_load(draft: &Draft) -> bool {
+    draft.loads.len() < MAX_LOADS && draft.loads.len() + 1 < draft.prepared.voltage_drop_context.pads.len()
 }
 
 /// Compose editable conditions and the bounded pad chooser with named toolkit controls.
@@ -592,15 +622,14 @@ fn fields(ui: &mut Ui, draft: &mut Draft, picker: &mut Picker, scope: &str) -> b
         draft.loads.retain(|load| load.pad != remove);
         changed = true;
     }
-    if controls::named_button(
-        ui,
-        draft.loads.len() < MAX_LOADS && pads.len() > draft.loads.len() + usize::from(draft.source.is_some()),
-        "Add load…",
-        format!("{scope}:add_load"),
-    )
-    .clicked()
+    if controls::named_button(ui, can_add_load(draft), "Add load…", format!("{scope}:add_load"))
+        .on_disabled_hover_text("Each trial needs a separate pad for its source and supports up to 64 loads.")
+        .clicked()
     {
         *picker = Picker { role: Some(Choose::Load), ..Picker::default() };
+    }
+    if picker.role == Some(Choose::Load) && !can_add_load(draft) {
+        *picker = Picker::default();
     }
     if let Some(role) = picker.role
         && let Some(address) = choose_pad(ui, draft, picker, role, scope)
@@ -677,7 +706,14 @@ fn pager(ui: &mut Ui, page: &mut usize, count: usize, scope: &str) {
 }
 
 /// Read the load estimates before object rows, and never use finding count as a pass verdict.
-fn results(ui: &mut Ui, draft: &Draft, report: &Report, page: &mut usize, scope: &str, navigable: bool) -> Option<Uuid> {
+fn results(
+    ui: &mut Ui,
+    draft: &Draft,
+    report: &Report,
+    page: &mut usize,
+    scope: &str,
+    locate_availability: impl Fn(Uuid) -> Result<(), &'static str>,
+) -> Option<Uuid> {
     ui.separator();
     if report.status != Status::Calculated {
         ui.strong(match report.status {
@@ -726,10 +762,13 @@ fn results(ui: &mut Ui, draft: &Draft, report: &Report, page: &mut usize, scope:
         };
         let title = row.total.map_or_else(|| format!("{kind} {}", &identity[..8]), |total| format!("{kind} {} · {}", &identity[..8], total.label()));
         if row.kind == Kind::Track {
-            if controls::named_button(ui, navigable, title, format!("{scope}:locate:{}:{id}", report.revision))
-                .on_hover_text("Select this line in the layout to inspect its Width")
-                .clicked()
-            {
+            let availability = locate_availability(id);
+            let response = controls::named_button(ui, availability.is_ok(), title, format!("{scope}:locate:{}:{id}", report.revision));
+            let response = match availability {
+                Ok(()) => response.on_hover_text("Select this line in the layout to inspect its Width"),
+                Err(reason) => response.on_disabled_hover_text(reason),
+            };
+            if response.clicked() {
                 return Some(id);
             }
         } else {
@@ -772,11 +811,14 @@ impl PcbApp {
     pub(super) fn voltage_drop_card(&mut self, ui: &Ui, area: Rect, id: ViewId) -> Rect {
         let Some(opening) = Opening::of(self, id) else { return Rect::NOTHING };
         let idle = self.straight_track_view_idle(id);
-        let selected = self.voltage_drop_seed(id, opening);
+        let Some(board) = self.session.project().and_then(|project| project.board_view(opening.board)) else { return Rect::NOTHING };
+        let revision = self.session.revision();
         let Some(view) = self.views.view_mut(id) else { return Rect::NOTHING };
+        let selected = crate::board_clipboard::selected_straight_track(view, board);
+        let tracks = TrackRows { board, hidden_layers: &view.board.hidden_layers, tracks_enabled: view.filters.tracks, idle };
         let card = &mut view.board.voltage_drop;
         card.retain(opening);
-        let (rect, action) = card.show(ui, area, id, self.session.revision(), idle, selected);
+        let (rect, action) = card.show(ui, area, id, revision, tracks, selected);
         match action {
             Action::None => {}
             Action::Rebind if idle => {

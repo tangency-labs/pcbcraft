@@ -128,10 +128,13 @@ fn named_layout_voltage_drop_locate_width_and_rerun() {
     let tools = command(&mut h, "ui.handles", json!({"window":0,"prefix":"toolbar:Checks:"})).unwrap();
     assert!(tools["handles"].as_array().unwrap().iter().any(|item| item["name"] == toolbar && item["enabled"] == true), "{tools}");
     click(&mut h, toolbar);
+    let add_load = format!("{scope}:add_load");
+    click(&mut h, &add_load);
+    click(&mut h, &format!("{scope}:pick:load:{}", load.key()));
+    // Two accepted pads: choosing a load first must not allow consuming the remaining source.
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":add_load})).unwrap_err().contains("disabled"));
     click(&mut h, &format!("{scope}:source"));
     click(&mut h, &format!("{scope}:pick:source:{}", source.key()));
-    click(&mut h, &format!("{scope}:add_load"));
-    click(&mut h, &format!("{scope}:pick:load:{}", load.key()));
     click(&mut h, &format!("{scope}:load:{}:current", load.key()));
     interact(&mut h, "ui.text", json!({"window":0,"text":"500 mA"}));
     click(&mut h, &format!("{scope}:run"));
@@ -148,6 +151,25 @@ fn named_layout_voltage_drop_locate_width_and_rerun() {
     assert_eq!(h.state().views.active.board.voltage_drop.report.as_ref().unwrap().revision, revision);
     h.state_mut().views.active.board.tracks.selected.clear();
     h.run();
+    let layer = before.board_view(target).unwrap().tracks()[0].layer;
+    let view = h.state().views.active.id().0;
+    let visibility = format!("board_layer:{view}:{layer}:visibility");
+    click(&mut h, &visibility);
+    assert_eq!(h.state().session.revision(), revision, "hiding a layer is view-only");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":row})).unwrap_err().contains("disabled"));
+    let opening = h.state().session.history_root_revision();
+    let error = command(
+        &mut h,
+        "view.locate_track",
+        json!({
+            "view":view,"board":target.board,"track":track,"expected_revision":revision,"history_root_revision":opening,
+        }),
+    )
+    .unwrap_err();
+    assert!(error.contains("Show its copper layer"), "{error}");
+    assert!(h.state().views.active.board.tracks.selected.is_empty());
+    click(&mut h, &visibility);
+    assert_eq!(h.state().session.revision(), revision);
     click(&mut h, &row);
     assert_eq!(h.state().views.active.board.tracks.selected, [track].into());
     assert_eq!(h.state().session.revision(), revision);
@@ -193,6 +215,7 @@ fn voltage_drop_card_service_time() {
     session.open_snapshot(snapshot);
     let opening = Opening { board: session.project().unwrap().board_target().unwrap(), root: session.history_root_revision() };
     let args = &request["arguments"]["params"];
+    let quantity = |value: &Value| format!("{} {}", value["value"].as_str().unwrap(), value["unit"].as_str().unwrap());
     let exact_width = session.project().unwrap().board_view(opening.board).unwrap().tracks().iter().find(|item| item.id == track).unwrap().width_nm;
     let mut card = Card::default();
     for index in 0..6 {
@@ -201,14 +224,17 @@ fn voltage_drop_card_service_time() {
         let opened = start.elapsed().as_secs_f64() * 1000.;
         let draft = card.draft.as_mut().expect("valid routed context");
         draft.source = Some(serde_json::from_value(args["source"].clone()).unwrap());
+        if let Some(rise) = args.get("temperature_rise") {
+            draft.rise = quantity(rise);
+        }
+        if let Some(budget) = args.get("max_drop") {
+            draft.budget = quantity(budget);
+        }
         draft.loads = args["loads"]
             .as_array()
             .unwrap()
             .iter()
-            .map(|row| Load {
-                pad: serde_json::from_value(row["target"].clone()).unwrap(),
-                current: format!("{} A", row["current"]["value"].as_str().unwrap()),
-            })
+            .map(|row| Load { pad: serde_json::from_value(row["target"].clone()).unwrap(), current: quantity(&row["current"]) })
             .collect();
         // Make the exact same circuit current again at a new revision, without timing the edits.
         session
@@ -225,6 +251,8 @@ fn voltage_drop_card_service_time() {
         let rerun = start.elapsed().as_secs_f64() * 1000.;
         let report = card.report.as_ref().unwrap_or_else(|| panic!("{:?}", card.notice));
         assert_eq!(report.status, Status::Calculated);
+        let expected_budget = args.get("max_drop").map(|value| Quantity::Voltage.parse(&quantity(value)).unwrap().value().parse::<f64>().unwrap());
+        assert_eq!(report.budget, expected_budget);
         assert_eq!(report.loads.len(), expected.len());
         for ((_, range), value) in report.loads.iter().zip(&expected) {
             assert!((range.low * 1000. - value).abs() < 1e-7);

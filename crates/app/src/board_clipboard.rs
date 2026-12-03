@@ -106,18 +106,24 @@ pub(super) fn selected_straight_track(view: &EditorView, board: BoardView<'_>) -
         return None;
     }
     let id = *state.tracks.selected.first()?;
-    editable_straight_track(view, board, id).ok().map(|_| id)
+    editable_straight_track(board, &state.hidden_layers, view.filters.tracks, id).ok().map(|_| id)
 }
 
-/// Resolve the same exact linear copper that Properties can edit; never change selection on failure.
-fn editable_straight_track<'a>(view: &EditorView, board: BoardView<'a>, id: Uuid) -> Result<&'a Track, &'static str> {
+/// Resolve one editable straight track from the immutable sorted records, without geometry work.
+/// Drawing controls and dispatch use the same view filters; a refusal changes no selection.
+pub(super) fn editable_straight_track<'a>(
+    board: BoardView<'a>,
+    hidden_layers: &BTreeSet<String>,
+    tracks_enabled: bool,
+    id: Uuid,
+) -> Result<&'a Track, &'static str> {
     let tracks = board.tracks();
     let index = tracks.binary_search_by_key(&id, |track| track.id).map_err(|_| "That straight track is not on this board.")?;
     let track = &tracks[index];
     if track.locked {
         return Err("That track is locked. Unlock it before editing its width.");
     }
-    if !view.filters.tracks || view.board.hidden_layers.contains(&track.layer.to_string()) {
+    if !tracks_enabled || hidden_layers.contains(&track.layer.to_string()) {
         return Err("Show its copper layer and enable Tracks in Selection Filters before locating it.");
     }
     Ok(track)
@@ -537,7 +543,7 @@ impl PcbApp {
         }
         let view = self.views.view(id).filter(|view| view.board.target == Some(target)).ok_or("This pane does not show the addressed board.")?;
         let board = self.session.project().and_then(|project| project.board_view(target)).ok_or("The addressed board is unavailable.")?;
-        let item = editable_straight_track(view, board, track)?;
+        let item = editable_straight_track(board, &view.board.hidden_layers, view.filters.tracks, track)?;
         let at = Point { x_nm: item.start.x_nm.midpoint(item.end.x_nm), y_nm: item.start.y_nm.midpoint(item.end.y_nm) };
         let host = self.views.owner(id).ok_or("The addressed pane closed.")?;
         let previous_host = self.views.host;

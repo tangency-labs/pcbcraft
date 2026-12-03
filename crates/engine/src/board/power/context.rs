@@ -6,12 +6,12 @@ use crate::{
     board::{
         Pad,
         clearance::{BoardGeometry, ObjectKind},
-        view::BoardView,
+        view::{BoardView, FootprintView},
     },
     nets::ClassTarget,
 };
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 /// At most this many distinct pad addresses are returned. Refuse larger lists
@@ -32,7 +32,9 @@ impl Session {
         view.tracks()
             .binary_search_by_key(&track, |row| row.id)
             .map_err(|_| CommandError::NotFound("No straight track with that UUID exists on the addressed board.".into()))?;
-        let geometry = BoardGeometry::try_with_arcs(view).map_err(CommandError::Unavailable)?;
+        let mut failed_pad_copper = FailedPadCopper::default();
+        let geometry =
+            BoardGeometry::try_with_arcs_observing_footprints(view, |placed| failed_pad_copper.record(placed)).map_err(CommandError::Unavailable)?;
         let track_address = track.to_string();
         let selected = geometry
             .items
@@ -58,6 +60,7 @@ impl Session {
                 "The selected net participates in a placed net tie. This voltage-drop context does not model that connection.".into(),
             ));
         }
+        failed_pad_copper.require_complete(membership)?;
         // The solver tests the actual region for contact, but its straight-track
         // split location uses gap_midpoint, which returns only the region anchor.
         if geometry
@@ -92,6 +95,30 @@ impl Session {
         Ok(json!({"revision":self.revision(),"voltage_drop_context":{
             "board":board,"track":track,"net":{"target":target,"name":view.net_membership_name(membership)},"pads":pads
         }}))
+    }
+}
+
+/// Pad-owned artwork is attached atomically per placement. Until the failure is
+/// repaired, even a target pad other than the named owner may lack its overlay.
+/// Use the projected pad's own membership, including pads with no usable land.
+#[derive(Default)]
+struct FailedPadCopper(BTreeMap<usize, String>);
+
+impl FailedPadCopper {
+    /// Retain the first original error affecting each net. A fully projected
+    /// footprint contributes no allocation here unless its artwork failed.
+    fn record(&mut self, placed: &FootprintView<'_>) {
+        if let Some(error) = &placed.pad_copper_error {
+            for membership in placed.pads.iter().filter_map(|pad| pad.net_membership) {
+                self.0.entry(membership).or_insert_with(|| error.clone());
+            }
+        }
+    }
+
+    /// Leave unrelated failures to the normal board checks, without substituting
+    /// a bare pad contour when this net's artwork could not be resolved.
+    fn require_complete(mut self, membership: usize) -> Result<(), CommandError> {
+        self.0.remove(&membership).map_or(Ok(()), |error| Err(CommandError::Unavailable(error)))
     }
 }
 
