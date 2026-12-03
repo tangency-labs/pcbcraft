@@ -78,6 +78,9 @@ impl Geometry {
         let [Primitive { shape: Shape::Circle { center, end }, stroke_nm, filled: true }] = self.primitives.as_slice() else { return None };
         let dx = i128::from(end.x_nm) - i128::from(center.x_nm);
         let dy = i128::from(end.y_nm) - i128::from(center.y_nm);
+        if [dx, dy].into_iter().any(|axis| axis.abs() > 2 * i128::from(crate::MAX_NM)) || *stroke_nm < 0 {
+            return None;
+        }
         let diameter_squared = 4 * (dx * dx + dy * dy);
         let diameter = diameter_squared.isqrt();
         if diameter == 0 || diameter_squared != diameter * diameter {
@@ -201,4 +204,25 @@ fn primitive(node: &Node<'_>) -> Option<Primitive> {
         _ => return None,
     };
     Some(Primitive { shape, stroke_nm, filled })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn circle_land_checks_coordinate_range_before_squaring() {
+        let mut geometry = Geometry {
+            anchor: Anchor::Circle,
+            clearance: Clearance::Outline,
+            primitives: vec![Primitive {
+                shape: Shape::Circle { center: Point { x_nm: i64::MIN, y_nm: 0 }, end: Point { x_nm: i64::MAX, y_nm: 0 } },
+                stroke_nm: 0,
+                filled: true,
+            }],
+        };
+        assert!(geometry.circle_land().is_none());
+        geometry.primitives[0].shape = Shape::Circle { center: Point { x_nm: -300_000, y_nm: -400_000 }, end: Point { x_nm: 0, y_nm: 0 } };
+        assert_eq!(geometry.circle_land().unwrap().diameter_nm, 1_000_000);
+    }
 }

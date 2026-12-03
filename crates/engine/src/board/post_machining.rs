@@ -318,7 +318,12 @@ impl<'a> BoardView<'a> {
         }
         let Some(stack) = stack else { return Ok(()) };
         for (name, hole) in recesses {
-            let depth: f64 = hole.machining.iter().map(|operation| operation.depth(hole.diameter_nm).ceil()).sum();
+            let written_pilot = super::fabrication::written_drill_nm(hole.diameter_nm);
+            if !valid(&hole.machining, Some(written_pilot)) {
+                return Err(format!("Round recess {name} does not widen the written drill diameter."));
+            }
+            let pilot = hole.diameter_nm.min(written_pilot);
+            let depth: f64 = hole.machining.iter().map(|operation| operation.depth(pilot).ceil()).sum();
             if !valid(&hole.machining, Some(hole.diameter_nm)) || depth >= stack.minimum_nm as f64 {
                 return Err(format!("Round recess {name} does not leave positive stock between the machining faces."));
             }
@@ -328,7 +333,13 @@ impl<'a> BoardView<'a> {
                 return Err(format!("Round recess {name} may intersect a plated barrel."));
             }
         }
-        let cuts: Vec<_> = self.machined_recesses_for(Some(false)).collect();
+        let cuts: Vec<_> = self
+            .machined_recesses_for(Some(false))
+            .map(|mut cut| {
+                cut.pilot_nm = cut.pilot_nm.min(super::fabrication::written_drill_nm(cut.pilot_nm));
+                cut
+            })
+            .collect();
         check_opposite_recess_overlap(&cuts, stack.minimum_nm)
     }
 
@@ -563,5 +574,17 @@ mod tests {
         let invalid = project.board_view(target).unwrap();
         assert!(invalid.require_post_machining_support().unwrap_err().contains("positive stock"));
         assert!(invalid.fabrication_outputs().unwrap_err().contains("positive stock"));
+
+        for (pilot, machining, expected) in [
+            (400_501, Operation::Counterbore { side: LocalSide::Mounting, diameter_nm: 400_600, depth_nm: 300_000 }, "widen"),
+            (400_499, Operation::Countersink { side: LocalSide::Mounting, diameter_nm: 2_400_000, angle_mdeg: 90_000 }, "positive stock"),
+        ] {
+            let board = Arc::make_mut(&mut Arc::make_mut(&mut project).board);
+            let hole = &mut Arc::make_mut(board.definitions.get_mut(&key).unwrap()).non_plated_holes[0];
+            hole.diameter_nm = pilot;
+            hole.machining = vec![machining];
+            let error = project.board_view(target).unwrap().require_post_machining_support().unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        }
     }
 }

@@ -185,7 +185,7 @@ fn node_membership_counts(
 ) -> Vec<Option<usize>> {
     let accepted = project.board.baseline.as_ref().map(|b| b.terminal_net_index());
     let graph = accepted.is_none().then(|| project.electrical_connectivity());
-    let jumpers = project.board_target().and_then(|target| project.board_view(target)).map(|view| super::pad_groups::accepted_jumpers(view, None));
+    let jumpers = project.board_target().and_then(|target| project.board_view(target)).map(super::pad_groups::accepted_jumpers);
     lands
         .iter()
         .map(|land| {

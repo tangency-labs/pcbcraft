@@ -38,7 +38,7 @@ fn retains_rotated_back_placement_distinct_shield_slots_and_unnumbered_lands() {
 fn reads_net_tie_and_jumper_records_without_merging_their_pad_sets() {
     let source = r#"(kicad_pcb (version 20260206)
         (footprint "Synthetic:Two bridges" (layer "F.Cu") (at 10 10) (property "Reference" "NT1")
-          (net_tie_pad_groups "01, 02" "S1 S2 S3" "orphan")
+          (net_tie_pad_groups "01, 02" "A B, S2, S\\,3" "orphan")
           (jumper_pad_groups ("P1" "P2") ("3" "4" "5"))
           (duplicate_pad_numbers_are_jumpers yes)
           (fp_rect (start -0.75 -0.2) (end 0.75 0.2) (stroke (width 0) (type default)) (fill yes) (layer "F.Cu"))
@@ -46,7 +46,7 @@ fn reads_net_tie_and_jumper_records_without_merging_their_pad_sets() {
           (pad "02" smd rect (at 1 0) (size 1 1) (layers "F.Cu") (net "Digital"))))"#;
     let board = read_board(source).unwrap();
     let footprint = &board.footprints[0];
-    assert_eq!(footprint.net_tie_pad_groups, [vec!["01", "02"], vec!["S1", "S2", "S3"]]);
+    assert_eq!(footprint.net_tie_pad_groups, [vec!["01", "02"], vec!["A B", "S2", "S,3"]]);
     assert_eq!(footprint.jumper_pad_groups, [vec!["P1", "P2"], vec!["3", "4", "5"]]);
     assert!(footprint.duplicate_pad_numbers_are_jumpers);
     assert!(footprint.artwork.iter().any(|artwork| artwork.layer == "F.Cu" && artwork.filled && artwork.stroke_nm == 0));

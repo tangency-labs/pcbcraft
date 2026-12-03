@@ -114,10 +114,10 @@ fn copper_bounds(footprint: &super::view::FootprintView<'_>, all_contours: bool)
     let relative = |p: Point| Point { x_nm: p.x_nm - origin.x_nm, y_nm: p.y_nm - origin.y_nm };
     let points = footprint.pads.iter().flat_map(|pad| {
         let extrema = pad.copper_lands().flat_map(|land| {
-            if !all_contours && !land.shape.is_polygon() && !land.shape.uses_analytic_material() {
+            if !all_contours && !land.shape.is_polygon() && land.analytic_material().is_none() && !land.shape.uses_analytic_material() {
                 return land.corners;
             }
-            let contour = if land.shape.uses_analytic_material() {
+            let contour = if land.analytic_material().is_some() || land.shape.uses_analytic_material() {
                 let [left, top, right, bottom] = land.contour().bounds();
                 return [
                     Point { x_nm: left.floor() as i64, y_nm: top.floor() as i64 },

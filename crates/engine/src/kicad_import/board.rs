@@ -792,7 +792,20 @@ fn convert_copper_artwork(
         let owner = if let Some(tie) = definition.net_ties.iter().find(|tie| contacts.iter().all(|pad| tie.pads.iter().any(|id| id == pad))) {
             CopperOwner::NetTie { id: tie.id.clone() }
         } else if contacts.len() == 1 {
-            CopperOwner::Pad { number: contacts.into_iter().next().unwrap_or_default().to_owned() }
+            let number = contacts.into_iter().next().unwrap_or_default();
+            let land = definition.pads.iter().find(|pad| pad.number == number).and_then(|pad| board::pad_groups::face_land(pad, side));
+            let Some(land) = land else { continue };
+            let mut material = Vec::with_capacity(group.len() + 1);
+            let base = land.contour().planar_region(|p| [p.x_nm, p.y_nm], 0);
+            let Ok(base) = base else { continue };
+            material.push(base);
+            let outlines = group.iter().map(|(contour, _)| contour.planar_region(|p| [p.x_nm, p.y_nm], 0)).collect::<Result<Vec<_>, _>>();
+            let Ok(outlines) = outlines else { continue };
+            material.extend(outlines);
+            if !pcbcraft_geometry::planar::Regions::union_all(&material).is_ok_and(|union| union.region_count() == 1) {
+                continue;
+            }
+            CopperOwner::Pad { number: number.to_owned() }
         } else {
             continue;
         };
@@ -1115,7 +1128,10 @@ fn offset_opening(opening: Option<LayerFeature>, offset: Point) -> Option<LayerF
     })
 }
 
-/// Convert the written copper, finished hole and resolved process clearances in the same pad frame.
+/// Convert copper, the finished hole, and process clearances in the same pad frame.
+/// Use a native simple land when it preserves the full outline, or a native compound land
+/// for supported primitives that need to retain their anchor. Reject copper or aperture geometry
+/// that cannot be preserved on its source layers or within the native geometry limits.
 fn convert_pad(
     pad: &source::Pad,
     number: String,
@@ -1161,15 +1177,7 @@ fn convert_pad(
         offset = custom_circle_offset(circle, pad.size_nm, rotation, bottom)?;
         land("circle", [circle.diameter_nm; 2], None, rotation)?
     } else if let Some(geometry) = analytic {
-        let geometry = if bottom { geometry.reflected_local_y() } else { geometry };
-        geometry.material(pad.size_nm)?;
-        LandGeometry {
-            width_nm: pad.size_nm[0],
-            height_nm: pad.size_nm[1],
-            rotation,
-            shape: PadShape::Compound { geometry: std::sync::Arc::new(geometry), offset_nm: 0, paste_anchor_height_nm: None },
-            corner_radius_nm: 0,
-        }
+        native_compound_land(geometry, pad.size_nm, rotation, bottom)?
     } else if let Some(polygon) = &polygon {
         if pad.kind != PadKind::Surface || pad.padstack.is_some() {
             return Err("custom polygon requires a surface anchor and one shared land".into());
@@ -1194,10 +1202,15 @@ fn convert_pad(
                 contour.encloses_centered_rectangle(x, y)
             }
         };
-        if !anchor_covered {
-            return Err("the custom pad anchor is not fully covered by its polygon".into());
+        if anchor_covered {
+            polygon_land(points, polygon.stroke_nm, rotation)
+        } else if polygon.anchor == source::custom::Anchor::Circle {
+            let source = pad.custom.as_ref().ok_or("missing compound source")?;
+            let geometry = compound::native_pad(source)?;
+            native_compound_land(geometry, pad.size_nm, rotation, bottom)?
+        } else {
+            return Err("the rectangular custom pad anchor is not fully covered by its polygon".into());
         }
-        polygon_land(points, polygon.stroke_nm, rotation)
     } else if pad.straight_corners == Some(source::StraightCorners::Trapezoid { delta_nm: [0, 0] }) {
         land("rect", pad.size_nm, None, rotation)?
     } else if let Some(corners) = pad.straight_corners {
@@ -1397,6 +1410,19 @@ fn convert_machining(source: source::machining::PostMachining, bottom: bool) -> 
 }
 
 /// Keep the real outline and the anchor at the source location, including on the back face.
+/// Preserve the source anchor and its primitives when copper cannot be lowered to one straight ring.
+fn native_compound_land(geometry: board::compound_pad::CompoundPad, size_nm: [i64; 2], rotation: u16, bottom: bool) -> Result<LandGeometry, String> {
+    let geometry = if bottom { geometry.reflected_local_y() } else { geometry };
+    geometry.material(size_nm)?;
+    Ok(LandGeometry {
+        width_nm: size_nm[0],
+        height_nm: size_nm[1],
+        rotation,
+        shape: PadShape::Compound { geometry: std::sync::Arc::new(geometry), offset_nm: 0, paste_anchor_height_nm: None },
+        corner_radius_nm: 0,
+    })
+}
+
 fn polygon_land(points: std::sync::Arc<[Point]>, stroke_nm: i64, rotation: u16) -> LandGeometry {
     let axis_span = |axis: fn(&Point) -> i64| 2 * points.iter().map(|point| axis(point).abs()).max().unwrap_or_default() + stroke_nm;
     LandGeometry {
@@ -1617,6 +1643,24 @@ mod tests {
         let outside = source.replace("(size 0.4 0.6)", "(size 3 0.6)");
         let error = import(schematic(), &outside).unwrap_err();
         assert!(error.to_string().contains("not fully covered"));
+    }
+
+    #[test]
+    fn custom_polygon_preserves_a_partially_covered_round_anchor() {
+        let source = r#"(kicad_pcb (version 20260206)
+          (footprint "Test:Polygon" (attr board_only) (layer "F.Cu") (at 10 10) (property "Reference" "U7")
+            (pad "1" smd custom (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask" "F.Paste")
+              (options (clearance outline) (anchor circle))
+              (primitives (gr_poly (pts (xy 0 -0.2) (xy 1 -0.2) (xy 1 0.2) (xy 0 0.2)) (width 0) (fill yes)))))
+          (gr_rect (start 0 0) (end 25 25) (layer "Edge.Cuts")))"#;
+        let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Round anchor").unwrap(), source).unwrap();
+        let board = imported.project.boards().next().unwrap();
+        let footprint = board.footprints().next().unwrap();
+        let pad = &footprint.pads[0];
+        for offset in [-450_000, 900_000] {
+            assert!(pad.contains_point(Point { x_nm: pad.center.x_nm + offset, y_nm: pad.center.y_nm }));
+        }
+        assert!(board.fabrication_outputs().is_ok());
     }
 
     /// Compare the native contour to the source copper plot for two straight-corner lands.
@@ -3506,6 +3550,19 @@ mod tests {
         let placement = board.footprints().next().unwrap();
         assert_eq!(placement.user_graphics.len(), 2);
         assert!(board.fabrication_outputs().is_ok());
+    }
+
+    #[test]
+    fn copper_artwork_touching_only_a_pad_corner_is_omitted() {
+        let source = r#"(kicad_pcb (version 20260206)
+          (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+          (footprint "Original:Extension" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "C1")
+            (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu"))
+            (fp_rect (start 0.5 0.5) (end 1 1) (stroke (width 0) (type default)) (fill yes) (layer "F.Cu"))))"#;
+        let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Corner copper").unwrap(), source).unwrap();
+        let definition = imported.project.board.definitions.values().next().unwrap();
+        assert!(definition.layer_artwork.is_empty());
+        assert!(imported.project.boards().next().unwrap().fabrication_outputs().is_ok());
     }
 
     #[test]

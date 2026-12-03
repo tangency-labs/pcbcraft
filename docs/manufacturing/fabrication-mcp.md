@@ -43,11 +43,7 @@ fabrication. An optional `origin` overrides the board's placement origin for
 this run. The command refuses unknown or unsupported layer IDs. Selecting
 Board Outline requires a closed loop, and selecting copper uses the board's
 current zone fill. Only requested files are returned, with an empty drill chart
-or a null outline when those outputs were left out. A drill selection also
-includes `<stem>-NPTH-Machining.csv` when the board has supported non-plated
-counterbores or countersinks. Use it with the non-plated pilot drill file.
-A qualified shallow plated recess adds `<stem>-PTH-Post-Plating.csv` for use
-with the plated pilot drill file.
+or a null outline when those outputs were left out.
 
 With `assembly_layers: true`, the package also carries one Gerber X3 component
 layer per side that has a populated placement: `<stem>-Assembly_Top.gbr` and

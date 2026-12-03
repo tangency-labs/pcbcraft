@@ -50,39 +50,36 @@ fn validate_groups(groups: &[Group], addresses: &BTreeSet<&str>, name: &str, dis
     Ok(())
 }
 
-/// Resolve contacts only against lands present on the artwork's physical face.
-pub(crate) fn face_land_contacts<'a>(
-    definition: &'a super::definition::FootprintDefinition,
-    side: super::user_artwork::LocalSide,
-    copper: &super::geometry::Contour,
-) -> impl Iterator<Item = &'a str> + use<'a> {
+/// Resolve the actual locally placed land on this physical face, including omissions.
+pub(crate) fn face_land(pad: &RectPad, side: super::user_artwork::LocalSide) -> Option<super::view::PadLand> {
     use super::{
         definition::CopperBinding,
         padstack::{CopperSelector, LayerFeature},
         user_artwork::LocalSide,
     };
+    if side == LocalSide::Opposite && pad.copper != CopperBinding::AllCopper {
+        return None;
+    }
     let selector = if side == LocalSide::Mounting { CopperSelector::Mounting } else { CopperSelector::Opposite };
-    let contacts: Vec<_> = definition
-        .pads
-        .iter()
-        .filter_map(|pad| {
-            if side == LocalSide::Opposite && pad.copper != CopperBinding::AllCopper {
-                return None;
-            }
-            let land = match pad.pad_stack.as_ref().and_then(|stack| stack.copper.iter().find(|entry| entry.layer == selector)) {
-                Some(entry) => match &entry.feature {
-                    LayerFeature::Omitted => return None,
-                    LayerFeature::Shape { land } => land.place(pad.center, &|p| p)?,
-                },
-                None => {
-                    let legacy = (side == LocalSide::Opposite).then_some(pad.opposite_copper.as_ref()).flatten();
-                    legacy.cloned().unwrap_or_else(|| pad.land()).place(pad.center, &|p| p)
-                }
-            };
-            copper.touches(&land.contour()).then_some(pad.number.as_str())
-        })
-        .collect();
-    contacts.into_iter()
+    match pad.pad_stack.as_ref().and_then(|stack| stack.copper.iter().find(|entry| entry.layer == selector)) {
+        Some(entry) => match &entry.feature {
+            LayerFeature::Omitted => None,
+            LayerFeature::Shape { land } => land.place(pad.center, &|p| p),
+        },
+        None => {
+            let legacy = (side == LocalSide::Opposite).then_some(pad.opposite_copper.as_ref()).flatten();
+            Some(legacy.cloned().unwrap_or_else(|| pad.land()).place(pad.center, &|p| p))
+        }
+    }
+}
+
+/// Resolve contacts only against lands present on the artwork's physical face.
+pub(crate) fn face_land_contacts<'a>(
+    definition: &'a super::definition::FootprintDefinition,
+    side: super::user_artwork::LocalSide,
+    copper: &super::geometry::Contour,
+) -> Vec<&'a str> {
+    definition.pads.iter().filter_map(|pad| copper.touches(&face_land(pad, side)?.contour()).then_some(pad.number.as_str())).collect()
 }
 
 /// Check the stored owner references. Installed contact is checked against the resolved copper face.
@@ -146,36 +143,77 @@ pub(super) fn jumper_sets<'a>(groups: &'a [Group], net_of: impl Fn(&str) -> Opti
 }
 
 /// Project only jumper-bearing footprints on the board addressed by the accepted baseline.
-pub(super) fn accepted_jumpers<'a>(view: BoardView<'a>, selected: Option<&[usize]>) -> BTreeMap<u64, Vec<JumperSet<'a>>> {
+pub(super) fn accepted_jumpers(view: BoardView<'_>) -> BTreeMap<u64, Vec<JumperSet<'_>>> {
     let board = &view.project().board;
     if !board.definitions.values().any(|definition| !definition.jumper_groups.is_empty()) || !view.has_accepted_connectivity() {
         return BTreeMap::new();
     }
     let Some(baseline) = &board.baseline else { return BTreeMap::new() };
-    let components = selected.map(|selection| {
-        selection
-            .iter()
-            .filter_map(|&index| baseline.nets.get(index))
-            .flat_map(|net| net.terminals.iter().map(|terminal| terminal.component))
-            .collect::<BTreeSet<_>>()
-    });
     let nets = baseline.terminal_net_index();
     board
         .footprints()
         .iter()
         .filter_map(|footprint| {
             let groups = &board.definition_for(footprint)?.jumper_groups;
-            if groups.is_empty() || components.as_ref().is_some_and(|ids| !ids.contains(&footprint.component)) {
+            if groups.is_empty() {
                 return None;
             }
             let terminals = footprint.terminals_by_pad();
-            let sets = jumper_sets(groups, |pad| nets.get(&(footprint.component, *terminals.get(pad)?)).copied())
-                .into_iter()
-                .filter(|set| selected.is_none_or(|nets| nets.binary_search(&set.net).is_ok()))
-                .collect();
+            let sets = jumper_sets(groups, |pad| nets.get(&(footprint.component, *terminals.get(pad)?)).copied());
             Some((footprint.id, sets))
         })
         .collect()
+}
+
+/// Find candidates through the selected terminals, then retain all accepted assignments
+/// for those candidates so an unselected net can still disprove a jumper set.
+pub(super) async fn accepted_jumpers_for_nets<'a, const COOPERATIVE: bool>(
+    view: BoardView<'a>,
+    selected: &[usize],
+) -> BTreeMap<u64, Vec<JumperSet<'a>>> {
+    let board = &view.project().board;
+    let Some(baseline) = &board.baseline else { return BTreeMap::new() };
+    let mut candidates = BTreeMap::new();
+    for &index in selected {
+        let Some(net) = baseline.nets.get(index) else { continue };
+        for terminal in &net.terminals {
+            if COOPERATIVE {
+                super::work::yield_unit().await;
+            }
+            if candidates.contains_key(&terminal.component) {
+                continue;
+            }
+            let Some(footprint) = board.footprint_for_part_instance(terminal.component) else { continue };
+            let Some(definition) = board.definition_for(footprint).filter(|d| !d.jumper_groups.is_empty()) else { continue };
+            candidates.insert(terminal.component, (footprint, &definition.jumper_groups, footprint.terminals_by_pad()));
+        }
+    }
+    if candidates.is_empty() {
+        return BTreeMap::new();
+    }
+    let mut nets = BTreeMap::new();
+    for (index, net) in baseline.nets.iter().enumerate() {
+        for terminal in &net.terminals {
+            if COOPERATIVE {
+                super::work::yield_unit().await;
+            }
+            if candidates.contains_key(&terminal.component) {
+                nets.insert((terminal.component, terminal.terminal.as_str()), index);
+            }
+        }
+    }
+    let mut result = BTreeMap::new();
+    for (component, (footprint, groups, terminals)) in candidates {
+        if COOPERATIVE {
+            super::work::yield_unit().await;
+        }
+        let sets = jumper_sets(groups, |pad| nets.get(&(component, *terminals.get(pad)?)).copied())
+            .into_iter()
+            .filter(|set| selected.binary_search(&set.net).is_ok())
+            .collect();
+        result.insert(footprint.id, sets);
+    }
+    result
 }
 
 /// Require a single accepted net for each connected set of internal jumpers.
@@ -190,7 +228,7 @@ fn check_jumpers(footprint: u64, groups: &[Group], verified: &BTreeMap<u64, Vec<
     }
 }
 
-fn has_pad_copper(definition: &super::definition::FootprintDefinition) -> bool {
+pub(super) fn has_pad_copper(definition: &super::definition::FootprintDefinition) -> bool {
     use super::user_artwork::{CopperOwner, LayerRef};
     definition.layer_artwork.iter().any(|artwork| matches!(artwork.layer(), LayerRef::Copper { owner: CopperOwner::Pad { .. }, .. }))
 }
@@ -363,7 +401,7 @@ impl BoardView<'_> {
         let layers: Vec<_> = self.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Copper).map(|layer| layer.id).collect();
         let placements: Vec<_> = self.footprints().collect();
         let mut artwork = Vec::new();
-        let verified_jumpers = accepted_jumpers(self, None);
+        let verified_jumpers = accepted_jumpers(self);
         let mut copper = None;
         for footprint in board.footprints() {
             let Some(definition) = board.definition_for(footprint).filter(|definition| has_connections(definition)) else { continue };
@@ -398,7 +436,7 @@ impl BoardView<'_> {
         if !board.definitions.values().any(|definition| has_connections(definition)) {
             return Ok(());
         }
-        let verified_jumpers = accepted_jumpers(self, None);
+        let verified_jumpers = accepted_jumpers(self);
         let layers: Vec<_> = self.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Copper).map(|layer| layer.id).collect();
         let ids: BTreeSet<_> = board
             .footprints()

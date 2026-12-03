@@ -294,6 +294,18 @@ mod live {
                     json!({"type":"object","description":"A bounded native reusable or manufacturer part record; inspection returns the current draft."})
                 }
                 Self::LibraryAction => {
+                    let pad_groups = json!({
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "id": {"type": "string"},
+                                "pads": {"type": "array", "items": {"type": "string"}}
+                            },
+                            "required": ["id", "pads"]
+                        }
+                    });
                     json!({
                         "type": "object",
                         "properties": {
@@ -358,7 +370,7 @@ mod live {
                         }, {
                             "if": {"properties": {"operation": {"const": "set_footprint_pad_groups"}}, "required": ["operation"]},
                             "then": {
-                                "properties": {"net_ties": {"type": "array"}, "jumper_groups": {"type": "array"}},
+                                "properties": {"net_ties": pad_groups, "jumper_groups": pad_groups},
                                 "required": ["net_ties", "jumper_groups"]
                             }
                         }],
@@ -2543,6 +2555,12 @@ mod live {
                     }
                 }
             }
+            if let Some(items) = obj.get("items")
+                && let Some(values) = instance.as_array()
+                && !values.iter().all(|value| schema_accepts(items, value))
+            {
+                return false;
+            }
             if let Some(cond) = obj.get("if") {
                 if schema_accepts(cond, instance) {
                     if let Some(then_schema) = obj.get("then")
@@ -2637,6 +2655,15 @@ mod live {
                     let mut incomplete = groups.clone();
                     incomplete.as_object_mut().unwrap().remove(missing);
                     assert!(!schema_accepts(schema, &incomplete), "{source}: {missing} is required");
+                }
+                for field in ["net_ties", "jumper_groups"] {
+                    let mut populated = groups.clone();
+                    populated[field] = json!([{"id": "join", "pads": ["1", "2"]}]);
+                    assert!(schema_accepts(schema, &populated), "{source}: {field} advertises the group structure");
+                    for malformed in [Value::Null, json!({"pads": []}), json!({"id": "join", "pads": "1"}), json!({"id": "join", "pads": [1]})] {
+                        populated[field] = json!([malformed]);
+                        assert!(!schema_accepts(schema, &populated), "{source}: {field} rejects invalid group items");
+                    }
                 }
                 let edit_pins = json!({"operation": "edit_pins", "changes": [{"change": "delete", "unit": "A", "object": 1}]});
                 assert!(schema_accepts(schema, &edit_pins), "{source}: edit_pins with changes must not require clearance_nm");

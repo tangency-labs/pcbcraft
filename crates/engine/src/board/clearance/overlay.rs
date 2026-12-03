@@ -211,19 +211,26 @@ impl Overlay<'_> {
         let unchanged = |id| matches!(id, ObstacleId::Source(index) if !self.changed.contains_key(&index));
         // A changed overlay can sever a source route's original path to its net even when
         // the touching route itself is unchanged. Pad terminals have independent intent.
+        let policy = &self.query.geometry.tie_clearance;
         let mut affected_islands = BTreeSet::new();
-        if self.changed.is_empty() {
+        if !policy.bridges.is_empty() && self.changed.is_empty() {
+            if let Some(ObstacleId::Source(index)) = intended_from {
+                affected_islands.extend(policy.logical_island(index));
+            }
             for added in self.added.values() {
                 for index in self.query.candidates(&added.contour, &added.layers)? {
                     let source = &self.query.objects()[index];
                     if added.contour.touches(&source.contour) {
-                        affected_islands.insert(source.island);
+                        affected_islands.extend(policy.logical_island(index));
                     }
                 }
             }
         }
         let trusted = |id, item: &Object| {
-            unchanged(id) && (item.kind == ObjectKind::Pad || (self.changed.is_empty() && !affected_islands.contains(&item.island)))
+            let ObstacleId::Source(index) = id else { return false };
+            unchanged(id)
+                && (item.kind == ObjectKind::Pad
+                    || (self.changed.is_empty() && policy.logical_island(index).is_none_or(|island| !affected_islands.contains(&island))))
         };
         let incoming = intended_from
             .map(|id| {
@@ -244,9 +251,10 @@ impl Overlay<'_> {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
+        let incoming_pad = incoming.filter(|(item, _)| item.kind == ObjectKind::Pad);
         let bridge_net = self.query.bridge_probe_net(
             &connected,
-            incoming,
+            incoming_pad,
             gaps.iter().filter(|(_, _, gap)| *gap <= 0.).map(|(id, item, _)| (*item, trusted(*id, item))),
         );
         let rules = self
@@ -263,7 +271,7 @@ impl Overlay<'_> {
                 let required = self.query.obstacle_clearance(&connected, item);
                 let gap = contour.clearance_gap(&item.contour, gap, required as f64);
                 let mut d = decision(None, 0, gap, &connected, self.query.probe_contact_nets(item), false, required);
-                self.query.geometry.tie_clearance.apply_probe(&mut d, item, bridge_net, unchanged(id));
+                policy.apply_probe(&mut d, item, bridge_net, incoming_pad.map(|(pad, _)| pad), unchanged(id));
                 let d = if item.mechanical { d.mechanical_clearance() } else { d };
                 OverlayDecision {
                     obstacle: id,

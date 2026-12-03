@@ -15896,9 +15896,47 @@
                 "then": {
                   "properties": {
                     "jumper_groups": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "pads": {
+                            "items": {
+                              "type": "string"
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "pads"
+                        ],
+                        "type": "object"
+                      },
                       "type": "array"
                     },
                     "net_ties": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "pads": {
+                            "items": {
+                              "type": "string"
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "pads"
+                        ],
+                        "type": "object"
+                      },
                       "type": "array"
                     }
                   },

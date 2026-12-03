@@ -503,8 +503,7 @@ impl ClearanceQuery {
         replaced: Option<usize>,
     ) -> Result<Results, CommandError> {
         let candidates = self.candidates(contour, layers)?.into_iter().filter(|i| Some(*i) != replaced).map(|i| (i, &self.objects()[i]));
-        let incoming = replaced.and_then(|i| self.objects().get(i)).filter(|object| object.intended_nets.as_slice() == nets);
-        self.evaluate_probe_with_source(contour, nets, incoming, candidates)
+        self.evaluate_probe_with_source(contour, nets, replaced, candidates)
     }
 
     /// Remove absent originals before collecting contacted nets as well as before testing gaps.
@@ -545,7 +544,7 @@ impl ClearanceQuery {
         &self,
         contour: &Contour,
         nets: &[usize],
-        incoming: Option<&Object>,
+        replaced: Option<usize>,
         objects: impl Iterator<Item = (usize, &'a Object)>,
     ) -> Result<Results, CommandError> {
         let gaps: Vec<_> = objects.map(|(i, object)| (i, object, contour.gap(&object.contour))).collect();
@@ -556,12 +555,17 @@ impl ClearanceQuery {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
+        let policy = &self.geometry.tie_clearance;
+        let replaced_island = replaced.and_then(|index| policy.logical_island(index));
+        let incoming_pad = replaced.and_then(|index| self.objects().get(index)).filter(|item| item.kind == ObjectKind::Pad);
         let bridge_net = self.bridge_probe_net(
             &connected,
-            incoming.map(|item| (item, true)),
-            gaps.iter()
-                .filter(|(_, _, gap)| *gap <= 0.)
-                .map(|(i, item, _)| (*item, self.objects().get(*i).is_some_and(|source| std::ptr::eq(source, *item)))),
+            incoming_pad.map(|item| (item, true)),
+            gaps.iter().filter(|(_, _, gap)| *gap <= 0.).map(|(i, item, _)| {
+                let unchanged = self.objects().get(*i).is_some_and(|source| std::ptr::eq(source, *item));
+                let independent = item.kind == ObjectKind::Pad || replaced_island.is_none() || policy.logical_island(*i) != replaced_island;
+                (*item, unchanged && independent)
+            }),
         );
         let decisions = gaps
             .into_iter()
@@ -570,7 +574,7 @@ impl ClearanceQuery {
                 let gap = contour.clearance_gap(&item.contour, gap, required as f64);
                 let mut decision = decision(None, index, gap, &connected, self.probe_contact_nets(item), false, required);
                 let unchanged = self.geometry.tie_probe_source && self.objects().get(index).is_some_and(|source| std::ptr::eq(source, item));
-                self.geometry.tie_clearance.apply_probe(&mut decision, item, bridge_net, unchanged);
+                policy.apply_probe(&mut decision, item, bridge_net, incoming_pad, unchanged);
                 if item.mechanical { decision.mechanical_clearance() } else { decision }
             })
             .collect();
@@ -610,9 +614,15 @@ struct TieClearance {
     bridges: BTreeMap<String, (usize, Vec<usize>)>,
     resolved_routes: BTreeMap<String, usize>,
     resolved_pads: BTreeMap<String, usize>,
+    logical_islands: Vec<usize>,
 }
 
 impl TieClearance {
+    /// Index into the merged contact graph, which can join several raw routed islands.
+    fn logical_island(&self, index: usize) -> Option<usize> {
+        self.logical_islands.get(index).copied()
+    }
+
     /// Use member classes for spacing without assigning an electrical net to a bridge.
     fn bridge_members(&self, object: &Object) -> Option<&[usize]> {
         (object.kind == ObjectKind::Other && !object.mechanical).then_some(())?;
@@ -655,11 +665,13 @@ impl TieClearance {
     }
 
     /// Keep unauthorized bridge contacts actionable even with a zero spacing rule.
-    fn apply_probe(&self, decision: &mut Decision, item: &Object, net: Option<usize>, unchanged: bool) {
+    fn apply_probe(&self, decision: &mut Decision, item: &Object, net: Option<usize>, incoming_pad: Option<&Object>, unchanged: bool) {
         if decision.touches
-            && let Some(members) = self.bridge_members(item)
+            && self.bridge_members(item).is_some()
+            && let Some(bridge) = self.bridges.get(&item.name)
         {
-            let approved = unchanged && net.is_some_and(|net| members.contains(&net));
+            let approved = unchanged
+                && incoming_pad.map_or_else(|| net.is_some_and(|net| bridge.1.contains(&net)), |pad| self.approves_bridge_contact(bridge, pad));
             decision.clearance_violation = !approved;
         }
     }
@@ -709,6 +721,71 @@ impl TieClearance {
 mod tie_clearance_tests {
     use super::*;
 
+    #[test]
+    fn bridge_probe_checks_replacement_ownership_and_logical_overlay_contacts() {
+        use crate::board::track::tests::{copper_layers, routed_fixture, view};
+
+        let session = routed_fixture();
+        let layer = copper_layers(&session)[0];
+        let mut query = session.clearance_query(view(&session).target, 0).unwrap();
+        let circle = |x_nm, radius| {
+            let at = Point { x_nm, y_nm: 0 };
+            Contour::capsule(at, at, radius)
+        };
+        let object = |name: &str, kind, x_nm, island, nets: &[usize]| Object {
+            name: name.into(),
+            kind,
+            contour: circle(x_nm, 50_000.),
+            layers: vec![layer],
+            intended_nets: nets.into(),
+            at: Point { x_nm, y_nm: 0 },
+            island,
+            net: None,
+            mechanical: false,
+            local_clearance_nm: 0,
+        };
+        let items = vec![
+            object("route", ObjectKind::Track, 0, 0, &[0]),
+            object("pad", ObjectKind::Pad, 4_000_000, 1, &[0]),
+            object("foreign", ObjectKind::Pad, 2_000_000, 2, &[0]),
+            object("bridge", ObjectKind::Other, 160_000, 3, &[]),
+        ];
+        query.geometry = Arc::new(BoardGeometry {
+            items,
+            lands: Vec::new(),
+            members: Vec::new(),
+            fill_unknown_nodes: Vec::new(),
+            tie_clearance: Arc::new(TieClearance {
+                pads: [("foreign".into(), (8, Some(0)))].into(),
+                bridges: [("bridge".into(), (7, vec![0, 1]))].into(),
+                resolved_routes: [("route".into(), 0)].into(),
+                resolved_pads: [("pad".into(), 0), ("foreign".into(), 0)].into(),
+                logical_islands: vec![0, 0, 2],
+            }),
+            tie_probe_source: true,
+            index: OnceLock::new(),
+        });
+
+        let moved = circle(80_000, 110_000.);
+        for replaced in [0, 2] {
+            let result = query.probe(&moved, &[layer], Some(replaced)).unwrap();
+            let bridge = result.decisions.iter().find(|decision| decision.second == 3).unwrap();
+            assert!(bridge.touches && bridge.clearance_violation);
+        }
+
+        let mut overlay = query.overlay();
+        overlay.add(Uuid::from_u128(1), circle(6_000_000, 50_000.), vec![layer], None).unwrap();
+        let bridge_is_blocked = |overlay: &Overlay<'_>| {
+            let result = overlay.probe(&moved, &[layer], None).unwrap();
+            let bridge = result.decisions.iter().find(|decision| decision.obstacle == ObstacleId::Source(3)).unwrap();
+            assert!(bridge.touches);
+            bridge.clearance_violation
+        };
+        assert!(!bridge_is_blocked(&overlay));
+        overlay.add(Uuid::from_u128(2), circle(4_000_000, 50_000.), vec![layer], None).unwrap();
+        assert!(bridge_is_blocked(&overlay));
+    }
+
     /// Every bridge exemption is local or independently resolved, including at zero clearance.
     #[test]
     fn bridge_clearance_requires_exact_ownership_or_resolved_member_copper() {
@@ -723,6 +800,7 @@ mod tie_clearance_tests {
             bridges: [("bridge".into(), (1, vec![10, 20])), ("other-bridge".into(), (2, vec![10, 20]))].into(),
             resolved_routes: [("member-route".into(), 10), ("foreign-route".into(), 30)].into(),
             resolved_pads: [("owner-a".into(), 10), ("owner-b".into(), 20)].into(),
+            logical_islands: Vec::new(),
         };
         let object = |name: &str, kind: ObjectKind, nets: &[usize]| {
             let at = Point { x_nm: 0, y_nm: 0 };
@@ -778,7 +856,7 @@ mod tie_clearance_tests {
             let net = policy.probe_net(connected, incoming, contacts.into_iter());
             assert_eq!(net, expected);
             let mut probe = decision(None, 0, 0., connected, &[], false, 0);
-            policy.apply_probe(&mut probe, &bridge, net, unchanged_bridge);
+            policy.apply_probe(&mut probe, &bridge, net, None, unchanged_bridge);
             assert_eq!(probe.clearance_violation, expected.is_none() || !unchanged_bridge);
         }
     }
@@ -936,10 +1014,13 @@ impl BoardGeometry {
         let members = merged;
         let ties = DirectPadTies::capture(view);
         let mut tie_clearance = TieClearance::default();
+        if !ties.bridges.is_empty() {
+            tie_clearance.logical_islands.resize(intrinsic.len(), usize::MAX);
+        }
         let mut resolved_routes = if ties.bridges.is_empty() { Vec::new() } else { vec![None; intrinsic.len() - lands.len()] };
         let mut node_nets = vec![Vec::new(); intrinsic.len()];
         let mut fill_unknown_nodes = Vec::new();
-        for nodes in &members {
+        for (logical_island, nodes) in members.iter().enumerate() {
             let nets: Vec<_> = nodes.iter().filter_map(|node| intrinsic.get(*node).copied().flatten()).collect::<BTreeSet<_>>().into_iter().collect();
             let fill_unknown = !arcs.is_empty() && nets.len() == 1 && has_unresolved_via(project, nodes, vias, via_start);
             if !resolved_routes.is_empty()
@@ -954,6 +1035,9 @@ impl BoardGeometry {
                 fill_unknown_nodes.resize(intrinsic.len(), false);
             }
             for &node in nodes {
+                if let Some(island) = tie_clearance.logical_islands.get_mut(node) {
+                    *island = logical_island;
+                }
                 node_nets[node] = nets.clone();
                 if fill_unknown && (node >= lands.len() || intrinsic[node].is_none()) {
                     fill_unknown_nodes[node] = true;

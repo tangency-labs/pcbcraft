@@ -535,15 +535,9 @@ fn read_pad_groups(node: &Node<'_>, reference: &str, jumper: bool, notes: &mut N
     let reference: String = reference.chars().take(64).collect();
     for (index, group) in records.by_ref().take(128).enumerate() {
         let members = if jumper {
-            group.head().into_iter().chain(group.args().iter().filter_map(Node::word)).take(129).collect::<Vec<_>>()
+            group.head().into_iter().chain(group.args().iter().filter_map(Node::word)).take(129).map(str::to_owned).collect::<Vec<_>>()
         } else {
-            group
-                .word()
-                .unwrap_or_default()
-                .split(|ch: char| ch == ',' || ch.is_ascii_whitespace())
-                .filter(|member| !member.is_empty())
-                .take(129)
-                .collect::<Vec<_>>()
+            split_net_tie_members(group.word().unwrap_or_default())
         };
         if !(2..=128).contains(&members.len())
             || (jumper && group.args().len() + 1 != members.len())
@@ -552,12 +546,39 @@ fn read_pad_groups(node: &Node<'_>, reference: &str, jumper: bool, notes: &mut N
             notes.add(&format!("footprint {reference:?} {name} group {} is invalid or over the import limit; group left out", index + 1));
             continue;
         }
-        groups.push(members.into_iter().map(str::to_owned).collect());
+        groups.push(members);
     }
     if records.next().is_some() {
         notes.add(&format!("footprint {reference:?} exceeds the 128-group {name} import limit"));
     }
     groups
+}
+
+/// Split the decoded KiCad group on unescaped commas and preserve internal pad-name spaces.
+fn split_net_tie_members(group: &str) -> Vec<String> {
+    let mut members = Vec::new();
+    let mut member = String::new();
+    let mut escaped = false;
+    for ch in group.chars() {
+        if std::mem::take(&mut escaped) {
+            member.push(ch);
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == ',' {
+            members.push(member.trim().to_owned());
+            member.clear();
+            if members.len() == 129 {
+                return members;
+            }
+        } else {
+            member.push(ch);
+        }
+    }
+    if escaped {
+        member.push('\\');
+    }
+    members.push(member.trim().to_owned());
+    members
 }
 
 /// Keep custom property metadata and positioned text on supported documentation layers.

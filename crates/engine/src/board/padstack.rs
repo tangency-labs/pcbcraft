@@ -347,8 +347,8 @@ impl PlatedPadStack {
             layers,
             drill_center: transform(self.center),
             drill_nm: self.drill_nm,
-            default_land: self.default_land.place(self.center, &transform),
-            opposite_land: self.opposite_land.as_ref().map(|land| (opposite_layer, land.place(self.center, &transform))),
+            default_land: self.default_land.place_with_pose(self.center, &transform, rotation, bottom),
+            opposite_land: self.opposite_land.as_ref().map(|land| (opposite_layer, land.place_with_pose(self.center, &transform, rotation, bottom))),
         })
     }
 }

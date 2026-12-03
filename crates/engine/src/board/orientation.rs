@@ -386,14 +386,12 @@ pub fn orientation_marked(definition: &FootprintDefinition, silkscreen: Settings
         return false;
     }
     let Some(frame) = Frame::new(definition) else { return true };
-    if definition.pads.iter().any(|pad| pad.shape.uses_analytic_material()) {
-        return false;
-    }
+    let analytic = definition.pads.iter().any(|pad| pad.shape.uses_analytic_material());
     let base = pad_forms(definition, &frame, 0);
     let printed = marks(definition, &frame, 0, silkscreen);
     (1..4).all(|q| {
         let turned = pad_forms(definition, &frame, q);
-        if turned.iter().map(|(form, _)| form).ne(base.iter().map(|(form, _)| form)) || turned == base {
+        if !analytic && (turned.iter().map(|(form, _)| form).ne(base.iter().map(|(form, _)| form)) || turned == base) {
             return true;
         }
         marks(definition, &frame, q, silkscreen) != printed

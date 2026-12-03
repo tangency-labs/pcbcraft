@@ -139,6 +139,7 @@ board faces. With a complete physical stackup, clearance and zone fill account
 for round non-plated secondary cuts on the copper layers those cuts can reach.
 Fabrication packages that include drilling retain the non-plated pilot in
 the XNC file and include a separate `NPTH-Machining.csv` for the fabricator.
+The same files are included when the MCP fabrication command selects drilling.
 The schedule uses the pilot drill's output coordinates and identifies the
 actual board face, opening diameter and depth or included angle. A plated
 recess qualifies for `PTH-Post-Plating.csv` when the finished copper minimum

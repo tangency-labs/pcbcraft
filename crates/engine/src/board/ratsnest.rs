@@ -134,7 +134,10 @@ impl BoardView<'_> {
             net_count: baseline.nets.len(),
             terminal_count: 0,
         };
-        let internal_groups = super::pad_groups::accepted_jumpers(self, nets);
+        let internal_groups = match nets {
+            Some(nets) => super::pad_groups::accepted_jumpers_for_nets::<COOPERATIVE>(self, nets).await,
+            None => super::pad_groups::accepted_jumpers(self),
+        };
         let mut jumper_islands = BTreeMap::<_, Vec<_>>::new();
         for (&footprint, sets) in &internal_groups {
             let id = format!("footprint-{footprint}");

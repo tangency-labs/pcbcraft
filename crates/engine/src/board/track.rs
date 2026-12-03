@@ -340,6 +340,7 @@ impl<'a> BoardView<'a> {
             return Ok(fill.copper.clone());
         }
         let lands = lands(self);
+        lands.iter().try_for_each(Land::validate_material)?;
         let items = CopperItems { lands: &lands, tracks: self.tracks(), vias: self.vias(), arcs: self.arc_tracks() };
         Ok(islands_with_arcs(items)?.0)
     }
