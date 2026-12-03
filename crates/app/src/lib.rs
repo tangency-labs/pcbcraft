@@ -1554,7 +1554,7 @@ impl PcbApp {
 
     /// Select and center a Browser pick only in its originating view and revision. Selection is
     /// view state, so the project and its revision are unchanged; stale picks do not move a camera.
-    /// Returns whether the pick was selected.
+    /// Returns whether the pick was selected; selection filters can exclude it.
     fn show_pick(&mut self, source: ViewInput, pick: project_browser::Pick) -> bool {
         if self.views.active.workspace != Workspace::Schematic
             || self.home
@@ -1565,7 +1565,7 @@ impl PcbApp {
         }
         self.select(if pick.wire { Selection::one_wire(pick.id) } else { Selection::one_symbol(pick.id) });
         self.views.active.camera.center_on(pick.at);
-        true
+        !self.views.active.schematic.selection.is_empty()
     }
 
     /// Apply a Browser intent after deferred view validation. Only the originating pane
