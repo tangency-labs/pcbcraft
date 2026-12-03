@@ -823,13 +823,21 @@ fn add_library_uses_standard_menu_rows_and_dismissal() {
     assert!(h.query_by_label("Choose folder…").is_none());
     assert!(!h.state().library_sources.busy());
     // The caption and command fallback follow the same row style and Escape behavior.
+    // This path is the `add_library` dialog that inspection reports. It is an action menu, so
+    // it names no dismiss target: Escape closes it and leaves the project as it was (#797).
+    let (revision, project) = (h.state().session.revision(), h.state().session.inspect());
     click(&mut h, "Sources menu");
     h.get_all_by_label("Add library").last().unwrap().click();
     h.run();
     h.get_by_label("Choose folder…");
+    let report = h.state().dialog_report().expect("the menu is reported while open");
+    assert_eq!((report.kind, report.dismiss), ("add_library", None));
     h.key_press(egui::Key::Escape);
     h.run();
     assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(h.state().dialog_report().is_none());
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(h.state().session.inspect(), project);
 }
 
 /// Read-only cameras own wheel and drag only over their canvas, remain independent,
