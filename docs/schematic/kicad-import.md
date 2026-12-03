@@ -172,6 +172,13 @@ above also applies to label selection and editing. Layout and Gerber export
 both draw the PCBcraft Technical stroke font. The import report identifies
 omitted text boxes, custom fonts, stylized or hidden text, variable expressions,
 overbar, superscript and subscript markup, and text on other artwork layers.
+Standard footprint reference text on the mounting-side silkscreen imports as
+an editable printed reference. It follows the footprint and appears in Layout,
+3D, and Gerber export. It uses the PCBcraft Technical font and retains the
+source anchor, height, stroke width, justification, and whole-degree rotation.
+Hidden references stay hidden in print. The report identifies reference styles
+or faces the native printed reference cannot represent.
+
 Text on Edge.Cuts is an invalid outline record. The report also covers other
 unsupported board graphics, omitted via treatments, and circular-track locks.
 
