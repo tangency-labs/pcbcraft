@@ -106,16 +106,17 @@ fn net_id(project: &Value, name: &str) -> Value {
     row["id"].clone()
 }
 
-/// Save a renamed four-layer design with real poured copper through both native file formats.
-/// The reopens retain explicit reference and zone IDs, but the saved records contain no fill.
+/// A populated split layer may clear its role without changing copper or the reference verdict.
+/// Read-only operations preserve its Redo; native folder and packed files retain only authored data.
 #[test]
 fn live_native_files_preserve_four_layer_reference_intent_without_fill() {
     use pcbcraft_engine::{
-        ADD_DRAWING, INITIALIZE_BOARD_SETUP, SET_BOARD_SETUP,
+        ADD_DRAWING, ADD_TRACKS, EXPORT_FABRICATION, INITIALIZE_BOARD_SETUP, REFILL_ZONES, SET_BOARD_SETUP,
         board::{
             fill::INSPECT_FILL,
             identity::CREATE_BOARD,
             plane_zone::{APPLY_PLANE_ZONE, PREVIEW_PLANE_ZONE},
+            reference_check::CHECK,
             zones::ADD_ZONE,
         },
         net_labels,
@@ -142,7 +143,7 @@ fn live_native_files_preserve_four_layer_reference_intent_without_fill() {
     inner_plane["role"] = json!("plane");
     inner_mixed["role"] = json!("mixed");
     back["role"] = json!("signal");
-    let (signal, plane, mixed) = (front["layer"].clone(), inner_plane["layer"].clone(), inner_mixed["layer"].clone());
+    let (signal, plane, mixed, bottom) = (front["layer"].clone(), inner_plane["layer"].clone(), inner_mixed["layer"].clone(), back["layer"].clone());
     let ground = edit(&mut h, net_labels::ADD, json!({"name":"GND","style":"global","x_nm":0,"y_nm":0}));
     let ground = &ground["project"];
     let ground_label = &ground["schematic"]["net_labels"][0]["id"];
@@ -152,14 +153,14 @@ fn live_native_files_preserve_four_layer_reference_intent_without_fill() {
     let profile = uuid::Uuid::from_u128(1);
     let intent = json!({
         "plane_defaults":[{"layer":plane,"net":gnd}],
-        "profiles":[{"id":profile,"name":"Front over ground","signals":[{"signal_layer":signal,"below":{"layer":plane,"net":gnd}}]}]
+        "profiles":[{"id":profile,"name":"Front over ground","signals":[{"signal_layer":signal,"below":{"layer":mixed,"net":gnd}}]}]
     });
     edit(&mut h, SET_BOARD_SETUP, json!({"board":board,"setup":setup,"reference_intent":intent}));
 
     let rect =
         |left, right, top, bottom| [[left, top], [right, top], [right, bottom], [left, bottom]].map(|[x_nm, y_nm]| json!({"x_nm":x_nm,"y_nm":y_nm}));
     let catalog = setup["layers"].as_array_mut().unwrap();
-    let outline = &catalog.iter().find(|layer| layer["purpose"] == "outline").unwrap()["id"];
+    let outline = catalog.iter().find(|layer| layer["purpose"] == "outline").unwrap()["id"].clone();
     edit(&mut h, ADD_DRAWING, json!({"board":board,"layer":outline,"points":rect(0, 8_000_000, 0, 6_000_000),"closed":true}));
     let review = edit(&mut h, PREVIEW_PLANE_ZONE, json!({"board":board,"layer":plane}));
     let generated = edit(&mut h, APPLY_PLANE_ZONE, json!({"board":board,"layer":plane,"acceptance":review["acceptance"]}));
@@ -167,8 +168,27 @@ fn live_native_files_preserve_four_layer_reference_intent_without_fill() {
     for (net, left, right) in [(&gnd, 500_000, 3_500_000), (&vdd, 4_500_000, 7_500_000)] {
         edit(&mut h, ADD_ZONE, json!({"board":board,"layer":mixed,"net":net,"points":rect(left, right, 500_000, 5_500_000)}));
     }
+    let point = |x_nm, y_nm| json!({"x_nm":x_nm,"y_nm":y_nm});
+    // The top leg crosses the split and continues on Plane and Bottom through two vias.
+    // A separate mixed-layer leg exercises the layer whose role will be removed.
+    edit(
+        &mut h,
+        ADD_TRACKS,
+        json!({"board":board,"layer":signal,"width_nm":250_000,"points":[point(1_000_000,2_000_000),point(6_000_000,2_000_000),point(6_500_000,3_000_000),point(7_000_000,4_000_000)],"layer_changes":[{"at":1,"layer":plane},{"at":2,"layer":bottom}],"via_diameter_nm":600_000,"via_drill_nm":300_000}),
+    );
+    edit(
+        &mut h,
+        ADD_TRACKS,
+        json!({"board":board,"layer":mixed,"width_nm":250_000,"points":[point(1_500_000,4_500_000),point(3_000_000,4_500_000)]}),
+    );
     let before = payload(tool(&mut h, connection, "inspect_project", json!({})));
-    let zones = &before["project"]["boards"][0]["zones"];
+    let physical = &before["project"]["boards"][0];
+    let tracks = physical["tracks"].as_array().unwrap();
+    assert_eq!(tracks.len(), 4);
+    assert!(tracks.iter().any(|track| track["layer"] == plane));
+    assert_eq!(physical["vias"].as_array().unwrap().len(), 2);
+    let track = &tracks.iter().find(|track| track["layer"] == signal).unwrap()["id"];
+    let zones = &physical["zones"];
     let rows = zones.as_array().unwrap();
     assert_eq!(rows.len(), 3);
     assert!(rows.iter().any(|zone| zone["id"] == generated["zone"] && zone["layer"] == plane && zone["net"] == gnd));
@@ -182,16 +202,80 @@ fn live_native_files_preserve_four_layer_reference_intent_without_fill() {
     }
     edit(&mut h, SET_BOARD_SETUP, json!({"board":board,"setup":setup}));
     edit(&mut h, net_labels::SET, json!({"id":ground_label,"name":"RETURN","style":"global","x_nm":0,"y_nm":0}));
-    h.run();
-    let fill = window(&mut h, connection, INSPECT_FILL, json!({"board":board}));
-    let fill = &fill["zone_fill"]["result"];
-    assert_eq!(fill["state"], "ready", "{fill}");
+    // Acquire actual Ready after each asynchronous refill, never rely on the job finishing
+    // before the next socket request or let a historical Pending check stand in for geometry.
+    let wait_for_fill = |h: &mut Harness<'_, PcbApp>| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let status = window(h, connection, INSPECT_FILL, json!({"board":board}));
+            let fill = &status["zone_fill"]["result"];
+            if fill["state"] == "ready" {
+                break fill.clone();
+            }
+            assert_eq!(fill["state"], "pending", "{status}");
+            assert!(Instant::now() < deadline, "The current pour did not finish: {status}");
+        }
+    };
+    let fill = wait_for_fill(&mut h);
     let poured = fill["zones"].as_array().unwrap();
     assert_eq!(poured.len(), rows.len());
     assert!(poured.iter().all(|zone| zone["islands"].as_u64().is_some_and(|count| count > 0)), "{fill}");
 
+    let foreign_zone = &rows.iter().find(|zone| zone["net"] == vdd).unwrap()["id"];
+    let query = |h: &mut Harness<'_, PcbApp>| {
+        let revision = h.state().session().revision();
+        let reply = window(h, connection, CHECK, json!({"board":board,"track":track,"profile":profile,"expected_revision":revision}));
+        assert_eq!(reply["revision"], revision);
+        let row = &reply["reference_copper"]["references"][0];
+        assert_eq!(row["status"], "evaluated", "{reply}");
+        assert_eq!(row["geometry"]["state"], "uncovered", "{reply}");
+        let findings = row["geometry"]["findings"].as_array().unwrap();
+        assert!(findings.iter().any(|f| f["kind"] == "wrong_net" && f["net"] == vdd && f["zone"] == *foreign_zone), "{reply}");
+        assert!(findings.iter().any(|f| f["kind"] == "no_zone_fill"), "{reply}");
+        row.clone()
+    };
+    let export = |h: &mut Harness<'_, PcbApp>| {
+        let result = window(
+            h,
+            connection,
+            EXPORT_FABRICATION,
+            json!({"board":board,"configuration":{"board":board,"name":"Roles","file_stem":"roles","units":"mm","gerber_layers":[signal,plane,mixed,bottom,outline],"drill":true,"origin":{"kind":"board_zero"}}}),
+        );
+        assert_eq!(result["fabrication"]["manifest"]["selected_outputs"], true);
+        let files = result["fabrication"]["files"].as_array().unwrap();
+        assert_eq!(files.len(), 6, "{result}");
+        files.clone()
+    };
+    let specified = authored(&h);
+    let original_result = query(&mut h);
+    let original_artwork = export(&mut h);
+    // Keep the net mapping untouched. The full setup carries neither a null nor an inferred role.
+    setup["stackup"]["strata"].as_array_mut().unwrap().iter_mut().find(|s| s["layer"] == mixed).unwrap().as_object_mut().unwrap().remove("role");
+    edit(&mut h, SET_BOARD_SETUP, json!({"board":board,"setup":setup}));
+    let unspecified = authored(&h);
+    assert_ne!(specified, unspecified);
+    window(&mut h, connection, "edit.undo", json!({}));
+    assert_eq!(authored(&h), specified);
+    assert!(h.state().session().available("edit.redo"));
+    window(&mut h, connection, REFILL_ZONES, json!({"board":board}));
+    wait_for_fill(&mut h);
+    let undone = payload(tool(&mut h, connection, "inspect_project", json!({})));
+    assert_eq!(query(&mut h), original_result);
+    assert_eq!(export(&mut h), original_artwork);
+    assert_eq!(payload(tool(&mut h, connection, "inspect_project", json!({}))), undone);
+    assert_eq!(authored(&h), specified);
+    assert!(h.state().session().available("edit.redo"));
+    window(&mut h, connection, "edit.redo", json!({}));
+    assert_eq!(authored(&h), unspecified);
+    window(&mut h, connection, REFILL_ZONES, json!({"board":board}));
+    wait_for_fill(&mut h);
+    assert_eq!(query(&mut h), original_result);
+    assert_eq!(export(&mut h), original_artwork);
+
     native_file_command(&mut h, connection, "file.save_as", json!({"path":folder,"format":"folder"}), &folder, "folder");
     let saved_folder = folder_bytes(&folder);
+    // First Save As adopts the native layout and can name the formerly Untitled design.
+    let saved_authored = authored(&h);
     let board_path = h.state().session().project().unwrap().board_document_path().unwrap();
     let board_document: Value = serde_json::from_slice(&saved_folder[&board_path]).unwrap();
     assert_eq!(board_document["setup"], setup);
@@ -216,7 +300,10 @@ fn live_native_files_preserve_four_layer_reference_intent_without_fill() {
         assert_eq!(reopened["id"], *board, "{format}");
         assert_eq!(reopened["reference_intent"], intent, "{format}");
         assert_eq!(reopened["zones"], *zones, "{format}");
+        assert_eq!(reopened["tracks"], physical["tracks"], "{format}");
+        assert_eq!(reopened["vias"], physical["vias"], "{format}");
         assert_eq!(project["board"]["setup"], setup, "{format}");
+        assert!(authored(&h) == saved_authored, "{format} reopened authored data changed");
         assert_eq!(net_id(project, "RETURN"), gnd, "{format}");
         assert_eq!(net_id(project, "VDD"), vdd, "{format}");
         native_file_command(&mut h, connection, "file.save", json!({}), path, format);
