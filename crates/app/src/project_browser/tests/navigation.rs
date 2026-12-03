@@ -128,6 +128,31 @@ fn browser_rows_zoom_to_their_object_without_document_edits() {
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
 }
 
+/// A wired net row's Zoom to Selection selects the wire that row stands for and frames it,
+/// leaving the project unchanged.
+#[test]
+fn a_net_row_zooms_to_its_wire() {
+    let mut h = project_harness(1400.0);
+    let before = h.state().session.inspect();
+    let project = h.state().session.project().unwrap();
+    let connectivity = project.connectivity();
+    // The row stands for the first wire, in drawing order, that joins its net.
+    let (label, wire) = project
+        .wires()
+        .iter()
+        .find_map(|wire| {
+            let net = wire.endpoints().into_iter().find_map(|end| connectivity.net_index_for_endpoint(end))?;
+            Some((connectivity.net_name(net), wire.id()))
+        })
+        .unwrap();
+    let fitted = h.state().views.active.camera.zoom();
+    click(&mut h, "Expand Nets");
+    crate::tests::open_browser_row(&mut h, &label, "Zoom to Selection");
+    assert_eq!(h.state().views.active.schematic.selection.wires.iter().collect::<Vec<_>>(), [&wire]);
+    assert!(h.state().views.active.camera.zoom() > fitted);
+    assert_eq!(h.state().session.inspect(), before);
+}
+
 /// Zoom to Selection on a symbol of a sheet the pane has not shown yet opens that sheet,
 /// selects the symbol and frames it once the new canvas has its geometry; centering alone
 /// keeps the zoom.
