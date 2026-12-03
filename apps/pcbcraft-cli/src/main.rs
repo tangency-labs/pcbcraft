@@ -133,8 +133,8 @@ fn headless_options(mut options: &[OsString]) -> Option<(SessionScope, Option<&P
     Some((scope, path))
 }
 
-/// A project opened for a headless session: the snapshot it serves and, in edit scope, the
-/// snapshot exactly as saved with the storage baseline that `file.save` writes back against.
+/// A project opened for a headless session: the snapshot it serves and, in edit scope, that
+/// same snapshot with the storage baseline that `file.save` writes back against.
 struct Opened {
     project: Arc<Project>,
     saved: Option<(Arc<Project>, Baseline)>,
@@ -154,13 +154,16 @@ fn load_project(path: &Path, scope: SessionScope) -> Result<Opened, String> {
     opened.map_err(|error| format!("could not open {}: {error}", path.display()))
 }
 
-/// Open `path` (made absolute against the working folder) through the desktop's reader,
-/// keeping the decoded snapshot and its baseline for `file.save`, and serve the snapshot with
-/// the desktop's in-memory opening upgrades applied, which the next save writes.
+/// Open `path` (made absolute against the working folder) through the desktop's reader and
+/// serve the snapshot with the desktop's in-memory opening upgrades applied, such as paper for
+/// a sheet without any. The upgraded snapshot is what `file.save` compares against, so an
+/// upgrade alone writes nothing: a document keeps its bytes until the session edits it, and
+/// then it is written with the upgrade. The baseline's disk check still uses the bytes read.
 fn open_for_edit(path: &Path) -> Result<Opened, String> {
     let path = std::path::absolute(path).map_err(|error| error.to_string())?;
-    let (saved, baseline) = pcbcraft_storage::in_place::open(&path)?;
-    Ok(Opened { project: prepare_opened(Arc::clone(&saved))?, saved: Some((saved, baseline)) })
+    let (read, baseline) = pcbcraft_storage::in_place::open(&path)?;
+    let project = prepare_opened(read)?;
+    Ok(Opened { project: Arc::clone(&project), saved: Some((project, baseline)) })
 }
 
 /// A headless session whose `file.save_as` writes new project copies through [`save_copy`] and
@@ -458,6 +461,23 @@ mod tests {
     /// The bytes of a project folder's files, or of an archive.
     fn project_bytes(path: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
         if path.is_dir() { files(path) } else { std::collections::BTreeMap::from([(path.to_owned(), std::fs::read(path).unwrap())]) }
+    }
+
+    /// Opening the checked-in project adds paper to its sheet in memory; saving it without edits
+    /// leaves every file byte-identical, since that upgrade alone is not an edit.
+    #[test]
+    fn headless_save_of_an_unedited_opened_project_changes_no_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let entry = source_project(&root);
+        let before = files(&root.join("source"));
+        let opened = load_project(&entry, SessionScope::Edit).unwrap();
+        let read = pcbcraft_storage::open(&entry).unwrap();
+        assert!(!Arc::ptr_eq(&prepare_opened(Arc::clone(&read)).unwrap(), &read), "the fixture should need an opening upgrade");
+        let mut session = headless(SessionScope::Edit, Some(entry.as_path()), Some(opened));
+        let written = save(&mut session);
+        assert_ne!(written["isError"], true, "{written}");
+        assert_eq!(files(&root.join("source")), before);
     }
 
     /// An editable session opened with `--project` writes its edits back with `file.save`; the
