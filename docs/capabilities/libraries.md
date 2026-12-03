@@ -162,6 +162,13 @@ physical placements and showing whether a newer loaded revision exists. See
 [where-used](../libraries/native-library-sources.md#find-where-a-revision-is-used) for the
 read-only result and its limits.
 
+`library.read_symbol` returns one symbol definition's pins (number, name,
+electrical type, position, orientation and length), drawings and default field
+placement in nanometres. It reads a loaded library record, or the definition
+pinned in the open project for a placed symbol, including imported symbols. It
+changes nothing and works in headless, read-only and live MCP sessions; see
+[reading a symbol definition](../libraries/native-library-sources.md#reading-a-symbol-definition).
+
 [Lifecycle assertions](../libraries/native-library-sources.md#lifecycle-assertions) are separate
 publisher records. With the publishing source loaded, projects can preview, adopt
 and undo an exact assessment through shared commands; inspecting an adopted

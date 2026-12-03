@@ -250,6 +250,12 @@ inspection is too large, use visible Cancel or send an addressed Cancel with kno
 routing fields and `inspect:false`. Disconnect does not roll back a captured review
 or an applied edit, and cannot guarantee delivery of a returned error.
 
+`library.read_symbol` reads one symbol definition's pins, drawings and default
+field placement, either from a loaded library record or from a placed symbol's
+definition pinned in the open project. It keeps its reply with `inspect:false`
+and changes nothing; see
+[reading a symbol definition](libraries/native-library-sources.md#reading-a-symbol-definition).
+
 It also lists presentation commands, marked `"scope": "window"`, which run through
 the same handlers as the editor's own controls without editing the project, its
 revision or undo history. `file.save` and `file.save_as` change the unsaved
