@@ -1051,13 +1051,18 @@ fn a_net_locality_polygon_pad_same_anchor_refuses_affected_short() {
 /// declaration the same touching pads still refuse atomically on both paths.
 #[test]
 fn a_net_locality_direct_net_tie_contact_is_not_an_affected_short() {
-    use crate::board::{definition::PadShape, pad_groups::Group};
+    use crate::board::{
+        definition::{PadShape, USER_ARTWORK_FORMAT},
+        pad_groups::Group,
+    };
     for (tied, prepared) in [(true, true), (true, false), (false, true), (false, false)] {
         let mut s = routed_fixture();
         let mut project = s.snapshot().unwrap();
         let board = Arc::make_mut(&mut Arc::make_mut(&mut project).board);
         let key = board.footprints()[0].key().unwrap();
         let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+        // Both cases use the footprint format that can declare net ties.
+        definition.format = USER_ARTWORK_FORMAT.to_owned();
         if tied {
             definition.net_ties = vec![Group { id: "bridge".into(), pads: vec!["1".into(), "2".into()] }];
         }
