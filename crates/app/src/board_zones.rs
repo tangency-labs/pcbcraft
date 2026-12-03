@@ -80,6 +80,7 @@ impl PcbApp {
 }
 
 /// Edit the selected authored zone through the same command as MCP, retaining full settings.
+/// Describe retained material for this zone, not just completion of the current pour.
 /// Missing/retired net identities remain visible and are never silently substituted.
 /// Popup choices commit when their values change, independently of the trigger's response flags.
 pub(super) fn properties(
@@ -102,8 +103,11 @@ pub(super) fn properties(
         "Unfilled"
     } else {
         match &fill {
-            Some(Ok(result)) if result.zones.iter().any(|z| z.id == zone.id) => "Filled copper",
-            Some(Ok(_)) => "Net unavailable",
+            Some(Ok(result)) => match result.zones.iter().find(|filled| filled.id == zone.id) {
+                Some(filled) if filled.islands.is_empty() => "No retained copper",
+                Some(_) => "Filled copper",
+                None => "Net unavailable",
+            },
             Some(Err(_)) => "Fill unavailable",
             None => "Fill pending",
         }
