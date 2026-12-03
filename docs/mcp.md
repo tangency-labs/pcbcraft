@@ -183,7 +183,9 @@ without applying it. `title` and `dismiss` are omitted for dialogs that have non
 editor is held fails with `unavailable`, a message naming the blocker and
 `details.blocker`: `dialog` (with `details.dialog`, the same object as
 inspection), `file_operation` or `project_action` (a save decision or project
-close in progress). To recover from a dialog, `ui.click` its `dismiss` target, or
+close in progress). A refusal for another reason that comes first, such as an
+inline text edit in progress, has its own message and no `details.blocker`, even
+while a dialog is open. To recover from a dialog, `ui.click` its `dismiss` target, or
 find the dialog's controls with `ui.handles` for `window`, then retry the command.
 Its `file` object gives
 the open project's saved `location` (`path` and `format`), the
