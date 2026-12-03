@@ -1822,13 +1822,11 @@ mod tests {
         use crate::library_graphics::Transform;
 
         let mut pad = footprint::basic_components("header-1x02-254").unwrap().pads[0].clone();
-        let feature = LayerFeature::Shape {
-            land: OffsetLand {
-                geometry: crate::board::padstack::LandGeometry { rotation: 25, ..pad.land() },
-                offset: Point { x_nm: 90_000, y_nm: -40_000 },
-            },
+        let opening = OffsetLand {
+            geometry: crate::board::padstack::LandGeometry { rotation: 25, ..pad.land() },
+            offset: Point { x_nm: 90_000, y_nm: -40_000 },
         };
-        let LayerFeature::Shape { land: opening } = feature.clone() else { unreachable!() };
+        let feature = LayerFeature::Shape { land: opening.clone() };
         pad.pad_stack = Some(Box::new(PadStack {
             copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: feature.clone() }],
             mounting_mask: Some(feature.clone()),
