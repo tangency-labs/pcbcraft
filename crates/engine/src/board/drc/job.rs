@@ -32,6 +32,8 @@ pub struct CheckJob {
     work: usize,
     found: Findings,
     courtyards: Vec<super::courtyard::Courtyard>,
+    silk: Option<silkscreen::Capture>,
+    silk_check: Option<silkscreen::Check>,
     report: Option<Report>,
     zone_worker: Option<super::super::fill::FillJob>,
     zone_problems: Option<Vec<super::super::fill::Problem>>,
@@ -72,6 +74,8 @@ impl Session {
             work: 0,
             found: Findings::default(),
             courtyards: Vec::new(),
+            silk: None,
+            silk_check: None,
             report: None,
             zone_worker,
             zone_problems: None,
@@ -113,6 +117,7 @@ impl CheckJob {
             "Unrouted connections",
             "Board outline",
             "Courtyards",
+            "Silkscreen",
             "Finishing report",
             "Complete",
         ];
@@ -141,7 +146,7 @@ impl CheckJob {
     /// finalization stages yield at phase boundaries and retain supported model/report bounds.
     /// A zero budget does no work. Completion returns no partial findings; take the report once.
     pub fn step(&mut self, budget: usize) -> bool {
-        if self.phase == 10 {
+        if self.phase == 11 {
             return true;
         }
         if budget == 0 {
@@ -155,6 +160,10 @@ impl CheckJob {
             0 => {
                 let footprints: Vec<_> = view.footprints_range(self.work, budget.min(32)).collect();
                 self.courtyards.extend(footprints.iter().filter_map(super::courtyard::Courtyard::capture));
+                let silk = self.silk.get_or_insert_with(|| silkscreen::Capture::new(view));
+                for footprint in &footprints {
+                    silk.footprint(view, footprint);
+                }
                 self.lands.extend(lands_from_footprints(footprints.into_iter()));
                 self.work = self.work.saturating_add(budget.min(32));
                 if self.work < self.source.snapshot.board.footprints.len() {
@@ -169,7 +178,7 @@ impl CheckJob {
                     Ok(arcs) => self.arcs = arcs,
                     Err(message) => {
                         self.report = Some(view.unsupported_geometry(&self.source.effective, message));
-                        self.phase = 10;
+                        self.phase = 11;
                         return true;
                     }
                 }
@@ -332,6 +341,18 @@ impl CheckJob {
                 }
             }
             9 => {
+                if let Some(silk) = self.silk.take() {
+                    self.silk_check = Some(silk.finish(view, &mut self.found));
+                    return false;
+                }
+                if let Some(silk) = &mut self.silk_check
+                    && !silk.step(budget, &mut self.found)
+                {
+                    return false;
+                }
+                self.silk_check = None;
+            }
+            10 => {
                 let mut report = std::mem::take(&mut self.found).finish(rules, self.source.effective.sources.clone());
                 report.class_rules = self.class_rules.take();
                 self.report = Some(report);
@@ -340,7 +361,7 @@ impl CheckJob {
         }
         self.phase += 1;
         self.work = 0;
-        self.phase == 10
+        self.phase == 11
     }
     /// Consume a complete report once; pending and canceled work never masquerades as a pass.
     pub fn take_report(&mut self) -> Option<Report> {

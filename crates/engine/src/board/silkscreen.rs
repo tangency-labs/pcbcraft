@@ -42,7 +42,7 @@ impl TryFrom<RawSettings> for Settings {
         Ok(Self { text_height_nm: raw.text_height_nm, stroke_width_nm: raw.stroke_width_nm, pad_clearance_nm: raw.pad_clearance_nm })
     }
 }
-/// Original sample geometry uses the same physical lettering and pad-clipping path as boards.
+/// Sample geometry shows full lettering and the pad envelopes for the clearance overlay.
 #[derive(Debug)]
 pub struct Preview {
     pub paths: Vec<Vec<Point>>,
@@ -86,7 +86,7 @@ pub fn preview(settings: Settings) -> Result<Preview, String> {
         Point { x_nm: -1_400_000, y_nm: 800_000 },
         Point { x_nm: -1_400_000, y_nm: -800_000 },
     ]);
-    Ok(Preview { paths: clipped(paths, pads.iter(), settings), pads })
+    Ok(Preview { paths, pads })
 }
 
 impl Session {

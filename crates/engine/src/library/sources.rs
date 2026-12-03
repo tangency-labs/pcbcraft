@@ -3,6 +3,7 @@ mod deletion;
 mod export;
 pub mod inventory;
 pub mod lifecycle;
+mod read_symbol;
 mod reference_images;
 mod updates;
 pub mod where_used;
@@ -55,6 +56,9 @@ pub const WHERE_USED: &str = "library.where_used";
 pub const PREVIEW_FOOTPRINT_REVISION: &str = "library.preview_footprint_revision";
 /// Resolve a part's exact dependencies and validate its typed values and complete package maps.
 pub const RESOLVE_PART: &str = "library.resolve_part";
+/// Read one symbol definition's pins, drawings and default fields from a loaded library record
+/// or a placed symbol's pinned definition, without editing the project.
+pub const READ_SYMBOL: &str = "library.read_symbol";
 /// Normalize typed quantity input into the canonical base-unit representation.
 pub const PARSE_QUANTITY: &str = "library.parse_quantity";
 /// Prepare validated native revision documents; only a host can confirm a durable publication.
@@ -97,7 +101,7 @@ const SOURCE: Param = Param {
     required: true,
     kind: ParamKind::LibrarySource,
 };
-pub(crate) const COMMANDS: [Command; 16] = [
+pub(crate) const COMMANDS: [Command; 17] = [
     Command {
         id: PREVIEW_PIN_REMAP,
         title: "Preview symbol pin remap",
@@ -204,6 +208,22 @@ pub(crate) const COMMANDS: [Command; 16] = [
             Param { name: "library", summary: "Exact library identity", required: true, kind: ParamKind::LibrarySource },
             Param { name: "definition", summary: "Exact native part identity", required: true, kind: ParamKind::LibrarySource },
             Param { name: "definition_revision", summary: "Pinned part revision", required: true, kind: ParamKind::DefinitionRevision },
+        ],
+    },
+    Command {
+        id: READ_SYMBOL,
+        title: "Read symbol definition",
+        summary: "Return one symbol's pins, drawings and default fields in nanometres, by library record or placed symbol. No project edit.",
+        params: &[
+            Param { name: "library", summary: "Exact library identity; use with definition", required: false, kind: ParamKind::LibrarySource },
+            Param { name: "definition", summary: "Exact native symbol identity", required: false, kind: ParamKind::LibrarySource },
+            Param { name: "definition_revision", summary: "Exact symbol revision", required: false, kind: ParamKind::DefinitionRevision },
+            Param {
+                name: "symbol",
+                summary: "Placed symbol ID; reads the definition pinned in the project instead",
+                required: false,
+                kind: ParamKind::SymbolId,
+            },
         ],
     },
     Command {
@@ -1402,6 +1422,7 @@ impl Session {
                 };
                 self.libraries.resolve_part(&reference).map(|part| part.inspect()).map_err(CommandError::InvalidParams)
             }
+            READ_SYMBOL => self.read_symbol(params),
             SEARCH => {
                 let query = params["query"].as_str().unwrap_or_default().trim().to_lowercase();
                 let kind = params

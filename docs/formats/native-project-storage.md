@@ -370,6 +370,13 @@ same historical records.
 
 ### Current board records
 
+Boards with board-owned copper net assignments use `pcbcraft-board/66`. The
+`local_nets` array declares a positive numeric net ID and its display name, then
+assigns nets to existing board-owned pads by placement and pad number or to
+tracks, arcs and vias by object UUID. These assignments persist independently of
+physical copper contacts and need no schematic terminal. Boards without a local
+net table retain their existing storage format.
+
 Boards with standalone silkscreen text use `pcbcraft-board/65`. A text
 drawing uses one point as its anchor, a physical `stroke_nm`, and an open,
 unfilled graphic on a silkscreen layer. Its `text` record contains the
