@@ -75,7 +75,9 @@ object's reference point for a zone-to-object clearance. Saved board defaults ap
 supported hard-limit override; authored minimums can only tighten upward and
 maximums downward. The report includes per-property `sources`. Kinds are `short`,
 `clearance`, `track_width`, `via_diameter`, `via_drill`, `annular_ring`, `unconnected`,
-`no_outline`, `ambiguous_outline`, `outside_board`, `edge_clearance` and `courtyard_overlap`.
+`no_outline`, `ambiguous_outline`, `outside_board`, `edge_clearance`, `courtyard_overlap` and
+`silkscreen_clearance`. A `silkscreen_unavailable` finding indicates that an opening could
+not be resolved or measured.
 Closed Board Outline drawings whose boundaries cross, touch or share an edge are grouped into one
 union component and reported as `ambiguous_outline` (listing those drawings' UUIDs), while
 disjoint closed outlines still nest by even-odd parity so a cut-out away from an overlap remains

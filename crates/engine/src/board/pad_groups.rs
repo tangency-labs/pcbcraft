@@ -514,7 +514,7 @@ mod tests {
             assert_eq!(shown.net_membership, expected);
             let lands = lands(view);
             let pad = lands.iter().position(|pad| pad.key.0 == id && pad.key.1 == "3").unwrap();
-            let intrinsic = via_nets::node_membership(&project, &lands, 0, &[], &Default::default());
+            let intrinsic = via_nets::node_membership(&project, &lands, &[], &[], &Default::default());
             assert_eq!(intrinsic[pad], expected);
             assert_eq!(view.require_pad_group_drc_support().is_err(), conflicting);
             if !conflicting {

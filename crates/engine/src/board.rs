@@ -29,6 +29,7 @@ pub mod geometry;
 pub mod identity;
 pub mod land_pattern;
 mod library_migration;
+pub(crate) mod local_nets;
 #[cfg(test)]
 mod lock_storage_tests;
 pub mod user_artwork;
@@ -474,6 +475,7 @@ fn placed_point(origin: Point, rotation: u16, bottom: bool, local: Point) -> Poi
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Board {
     pub(crate) relations: Option<Arc<relations::Relations>>,
+    pub(crate) local_nets: Arc<local_nets::LocalNets>,
     pub(crate) zones: Vec<zones::Zone>,
     pub(crate) pour_keepouts: Vec<zones::PourKeepout>,
     pub(crate) ownership: identity::Ownership,
@@ -507,6 +509,7 @@ impl Board {
     pub(crate) fn same_physical(&self, other: &Self) -> bool {
         let Self {
             relations: _,
+            local_nets,
             zones,
             pour_keepouts,
             ownership,
@@ -528,7 +531,8 @@ impl Board {
             footprints,
             by_component,
         } = self;
-        zones == &other.zones
+        local_nets == &other.local_nets
+            && zones == &other.zones
             && pour_keepouts == &other.pour_keepouts
             && ownership == &other.ownership
             && pad_override_format == &other.pad_override_format

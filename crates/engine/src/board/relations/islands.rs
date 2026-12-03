@@ -137,8 +137,8 @@ impl<'a> Copper<'a> {
         };
         let (tracks, vias) = (view.tracks(), view.vias());
         let memberships = project.board_intent_memberships();
-        // Tracks carry no intrinsic membership; pass 0 for tracks so we only allocate for lands + vias.
-        let net = board::via_nets::node_membership(project, &lands, 0, vias, &memberships);
+        // Tracks carry no intrinsic membership; pass no tracks so we only allocate for lands + vias.
+        let net = board::via_nets::node_membership(project, &lands, &[], vias, &memberships);
         let layers = (!vias.is_empty()).then(|| {
             canonical_layers(
                 project

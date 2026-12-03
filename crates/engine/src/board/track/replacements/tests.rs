@@ -76,6 +76,47 @@ fn compound_route_preserves_branch_width_layer_identity_and_one_history_entry() 
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), after);
 }
 
+/// Every split fragment retains imported net intent after its copper island separates.
+#[test]
+fn standalone_track_replacement_retains_net_after_deletion_and_reopen() {
+    let source = r#"(kicad_pcb (version 20260206)
+        (segment (start 10 0) (end 10 20) (width 0.25) (layer "F.Cu") (net "isolated")
+          (uuid "fb9d4c11-ac36-478a-8f6d-e543077c0da2")))"#;
+    let project = crate::kicad_import::board::import_standalone("Standalone", source, &mut |_| None).unwrap().project;
+    let mut s = Session::default();
+    s.open_snapshot(project);
+    let original = view(&s).tracks()[0].id;
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let command = params(&s, json!([{"track":original,"points":[p(10,0),p(10,5),p(10,10),p(10,20)]}]));
+    let prepared = finish(s.prepare_copper_edit(ADD_TRACKS, &command).unwrap()).unwrap();
+    s.commit_copper_edit(prepared).unwrap();
+    let split = encode_documents(s.snapshot().unwrap()).unwrap();
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    s.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), split);
+
+    let middle = view(&s).tracks().iter().find(|track| track.start == p(10, 5)).unwrap().id;
+    let tail = view(&s).tracks().iter().find(|track| track.start == p(10, 10)).unwrap().id;
+    for removed in [middle, original] {
+        s.apply(DELETE_TRACKS, &json!({"board":view(&s).target.board,"tracks":[removed],"expected_revision":s.revision()})).unwrap();
+        let (copper, nets) = view(&s).copper_with_nets().unwrap();
+        assert_eq!(nets.get(&tail).map(String::as_str), Some("isolated"));
+        if removed == middle {
+            assert_ne!(copper.tracks[&original], copper.tracks[&tail]);
+        }
+    }
+
+    let deleted = encode_documents(s.snapshot().unwrap()).unwrap();
+    s.apply("edit.undo", &Value::Null).unwrap();
+    s.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), deleted);
+    let reopened = decode_documents(&deleted).unwrap();
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), deleted);
+    let board = reopened.boards().next().unwrap();
+    assert_eq!(board.copper_nets().unwrap().get(&tail).map(String::as_str), Some("isolated"));
+}
+
 /// A moved via's follower may keep its far contact on a later fragment of a displaced track.
 #[test]
 fn a_via_follower_keeps_its_contact_on_a_later_replacement_fragment() {

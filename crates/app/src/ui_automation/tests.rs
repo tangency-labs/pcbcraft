@@ -6,6 +6,7 @@ use egui_kittest::{Harness, kittest::Queryable};
 mod native;
 #[cfg(target_os = "linux")]
 mod native_detached;
+mod screenshot;
 mod window_size;
 
 /// Use the ordinary resistor fixture and an explicitly enabled local endpoint.

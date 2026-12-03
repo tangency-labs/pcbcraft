@@ -29,6 +29,10 @@ use serde_json::{Value, json};
 
 use crate::{Dialog, PcbApp, window_commands};
 
+mod connection_file;
+#[cfg(windows)]
+pub(crate) use connection_file::restrict_to_user;
+
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const EDITOR_TIMEOUT: Duration = Duration::from_secs(2);
 const ACCEPT_POLL: Duration = Duration::from_millis(20);
@@ -44,6 +48,8 @@ pub(super) struct LiveControl {
     /// it when it authenticates.
     generation: Arc<AtomicU64>,
     worker: Thread,
+    /// Keeps the startup descriptor alive until the listener is revoked.
+    _connection_file: Option<tempfile::TempPath>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -141,7 +147,12 @@ impl Request {
 
     /// Whether the peer has given up waiting, so an answer would be dropped.
     pub(super) fn expired(&self) -> bool {
-        Instant::now() >= self.deadline || self.authority.cancelled()
+        self.expired_at(Instant::now())
+    }
+
+    /// Whether the peer has given up waiting by `now`: its deadline passed or it disconnected.
+    pub(super) fn expired_at(&self, now: Instant) -> bool {
+        now >= self.deadline || self.authority.cancelled()
     }
 
     /// Dispatch on the editor thread. Effectful package completion and bulk component edits
@@ -166,6 +177,15 @@ impl Request {
     }
 }
 
+#[cfg(test)]
+impl Request {
+    /// A request as an authenticated peer sends it, with the receiver its answer goes to.
+    pub(super) fn local(body: Value, deadline: Instant, generation: u64) -> (Self, Receiver<Value>) {
+        let (reply, response) = mpsc::sync_channel(1);
+        (Request { body, deadline, reply, generation, authority: Arc::new(RequestAuthority::default()) }, response)
+    }
+}
+
 fn failed_reply(failure: &Failure) -> Value {
     json!({"error": failure.message(), "code": failure.code(), "details": failure.details()})
 }
@@ -181,6 +201,14 @@ impl LiveControl {
     /// Bind a fresh loopback endpoint and start the socket worker after explicit opt-in.
     pub(super) fn start(ctx: &egui::Context) -> io::Result<Self> {
         Self::start_with_wait(ctx, EDITOR_TIMEOUT)
+    }
+
+    /// Start a desktop endpoint and publish its credential only after the file is private.
+    /// On publication failure the endpoint drops before the app can dispatch any request.
+    pub(super) fn start_with_file(ctx: &egui::Context, path: &std::path::Path) -> io::Result<Self> {
+        let mut endpoint = Self::start(ctx)?;
+        endpoint._connection_file = Some(connection_file::publish(path, endpoint.port(), endpoint.secret())?);
+        Ok(endpoint)
     }
 
     /// Like [`Self::start`], but each request may wait up to `wait` for the editor: long enough
@@ -203,7 +231,7 @@ impl LiveControl {
             drop(send);
             ctx.request_repaint();
         })?;
-        Ok(Self { port, token, requests, stop, generation, worker: worker.thread().clone() })
+        Ok(Self { port, token, requests, stop, generation, worker: worker.thread().clone(), _connection_file: None })
     }
 
     /// Start a new request generation, revoking every request that arrived before: the chat
@@ -273,6 +301,25 @@ impl LiveControl {
 pub(super) struct RemoteCheck {
     queue: crate::board_drc::jobs::Queue,
     request: Option<(Request, bool, u16)>,
+}
+
+/// Live requests whose `ui.screenshot` was accepted, waiting for the picture: the request,
+/// whether it came from the Assistant's chat, the endpoint's port and the automation token.
+#[derive(Debug, Default)]
+pub(super) struct RemoteScreenshots(Vec<(Request, bool, u16, u64)>);
+
+/// A held screenshot still waiting this close to its connection's deadline is answered with
+/// why, since the endpoint closes an expired request's socket without a reply.
+const SCREENSHOT_ANSWER_MARGIN: Duration = Duration::from_millis(150);
+
+/// The automation token of an accepted `ui.screenshot`, whose request waits for the picture
+/// rather than taking this pending reply.
+fn screenshot_token(body: &Value, result: &Result<Value, Failure>) -> Option<u64> {
+    if body["method"] != "engine.execute" || body["params"]["command"] != "ui.screenshot" {
+        return None;
+    }
+    let result = result.as_ref().ok().filter(|result| result["state"] == "pending")?;
+    result["screenshot"].as_u64()
 }
 
 /// One deferred mutation shares the checker worker limit and retains an authenticated lease.
@@ -424,6 +471,62 @@ fn obsolete(valid: bool, message: &str, revision: u64) -> Failure {
 }
 
 impl PcbApp {
+    /// Answer a dispatched request, except an accepted `ui.screenshot`, which is held until its
+    /// picture is ready. `chat`: the request came from the Assistant's chat.
+    pub(super) fn answer_or_hold(&mut self, request: Request, result: Result<Value, Failure>, chat: bool) {
+        match screenshot_token(request.body(), &result) {
+            Some(token) => {
+                let port = self.live_control.as_ref().map_or(0, LiveControl::port);
+                self.remote_screenshots.0.push((request, chat, port, token));
+            }
+            None => request.answer(result),
+        }
+    }
+
+    /// Answer held screenshots whose picture is ready or failed. A request that expired, or
+    /// whose endpoint or chat turn ended, is answered as cancelled and its picture discarded;
+    /// one about to reach its connection's deadline is answered with why. Runs every frame, so
+    /// a frame or encoding that arrives after its request was dropped is released at once
+    /// rather than kept until the next screenshot.
+    pub(super) fn poll_remote_screenshots(&mut self, ctx: &egui::Context) {
+        self.poll_remote_screenshots_at(ctx, Instant::now());
+    }
+
+    /// [`Self::poll_remote_screenshots`] as of `now`, so expiry and the answer margin read one
+    /// clock. Finished pictures are collected first, so one that is ready is delivered even
+    /// inside the margin. A request that is still unfinished near its deadline is told the
+    /// stage it reached: no frame yet (the window may be hidden) or still encoding (a smaller
+    /// `max_side` encodes sooner).
+    pub(super) fn poll_remote_screenshots_at(&mut self, ctx: &egui::Context, now: Instant) {
+        let mut finished = self.automation_screenshots(ctx);
+        let held = std::mem::take(&mut self.remote_screenshots.0);
+        for (request, chat, port, token) in held {
+            let valid = !request.expired_at(now)
+                && if chat {
+                    self.assistant.turn_open() && self.assistant.generation() == Some(request.generation())
+                } else {
+                    self.live_control.as_ref().is_some_and(|live| live.port() == port && live.current() == request.generation())
+                };
+            if !valid {
+                self.automation_forget_screenshot(token);
+                request.answer(Err(Failure::new(ErrorCode::Cancelled, "Screenshot request expired or its connection closed")));
+            } else if let Some(index) = finished.iter().position(|(answered, _)| *answered == token) {
+                let (_, result) = finished.swap_remove(index);
+                request.answer(result.map_err(Failure::from));
+            } else if request.deadline.saturating_duration_since(now) <= SCREENSHOT_ANSWER_MARGIN {
+                let why = if self.automation_screenshot_awaits_frame(token) {
+                    "The window presented no frame within this connection's reply time; it may be hidden or covered"
+                } else {
+                    "The screenshot was not encoded within this connection's reply time; retry, or ask for a smaller max_side"
+                };
+                self.automation_forget_screenshot(token);
+                request.answer(Err(Failure::new(ErrorCode::Unavailable, why)));
+            } else {
+                self.remote_screenshots.0.push((request, chat, port, token));
+            }
+        }
+    }
+
     /// Recognize the existing read-only command while preserving the live dispatcher's policy.
     pub(super) fn defer_design_check(&mut self, _ctx: &egui::Context, body: &Value) -> bool {
         body["method"] == "engine.execute" && body["params"]["command"] == pcbcraft_engine::CHECK_DESIGN
@@ -818,7 +921,7 @@ impl PcbApp {
             self.file_notice = Some(format!("{title} by the Assistant"));
             self.assistant.note(format!("Edited: {title}. Undo reverts it."));
         }
-        request.answer(result);
+        self.answer_or_hold(request, result, true);
         self.repaint_editors(ctx);
     }
 }

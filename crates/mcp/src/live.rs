@@ -1,7 +1,7 @@
 //! The live editor's MCP adapter. Document commands run on the editor's own session, sharing
 //! its undo history; window commands run through the editor's own handlers.
 
-use std::{io, time::Duration};
+use std::{io, path::Path, time::Duration};
 
 use craft_control::loopback::{Connection, Token};
 use pcbcraft_engine::{
@@ -20,8 +20,8 @@ use crate::{
 pub const TOKEN_ENV: &str = "PCBCRAFT_CONTROL_TOKEN";
 /// The longest reply wait [`Remote::with_wait`] allows.
 pub const MAX_WAIT: Duration = Duration::from_secs(900);
-/// Files bigger than this are not token files.
-const MAX_TOKEN_FILE: u64 = 4096;
+/// Bound credential file reads before parsing.
+const MAX_CREDENTIAL_FILE: u64 = 4096;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 const VERSIONED_EXECUTE: &str = "engine.execute_versioned";
@@ -110,15 +110,24 @@ impl Remote {
 
     /// Read the credential from a token file the editor wrote (the in-app chat's bridge), so it
     /// never passes through the agent that starts this server.
-    pub fn from_token_file(port: u16, path: &std::path::Path) -> Result<Self, String> {
-        use std::io::Read;
-        let unreadable = |error: std::io::Error| format!("could not read the token file {}: {error}", path.display());
-        let mut text = String::new();
-        std::fs::File::open(path).and_then(|file| file.take(MAX_TOKEN_FILE + 1).read_to_string(&mut text)).map_err(unreadable)?;
-        if text.len() as u64 > MAX_TOKEN_FILE {
-            return Err(format!("{} is too large to be a token file", path.display()));
+    pub fn from_token_file(port: u16, path: &Path) -> Result<Self, String> {
+        Self::new(port, read_credential_file(path, "token")?.trim())
+    }
+
+    /// Read a desktop launch's port and credential together. Invalid descriptor
+    /// errors deliberately omit input content, which may include the credential.
+    pub fn from_connection_file(path: &Path) -> Result<Self, String> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Descriptor<'a> {
+            port: u16,
+            token: &'a str,
         }
-        Self::new(port, text.trim())
+
+        let text = read_credential_file(path, "connection")?;
+        let bad_file = || format!("invalid editor connection file {}", path.display());
+        let descriptor: Descriptor<'_> = serde_json::from_str(&text).map_err(|_| bad_file())?;
+        Self::new(descriptor.port, descriptor.token).map_err(|_| bad_file())
     }
 
     /// Wait up to `seconds` (at least the default five, at most [`MAX_WAIT`]) for each reply, for
@@ -150,6 +159,18 @@ impl Remote {
             _ => Err(Failure::new(ErrorCode::NoReply, "Invalid reply from the PCBCraft editor")),
         }
     }
+}
+
+fn read_credential_file(path: &Path, kind: &str) -> Result<String, String> {
+    use std::io::Read;
+
+    let unreadable = |error: io::Error| format!("could not read the {kind} file {}: {error}", path.display());
+    let mut text = String::new();
+    std::fs::File::open(path).and_then(|file| file.take(MAX_CREDENTIAL_FILE + 1).read_to_string(&mut text)).map_err(unreadable)?;
+    if text.len() as u64 > MAX_CREDENTIAL_FILE {
+        return Err(format!("{} is too large to be a {kind} file", path.display()));
+    }
+    Ok(text)
 }
 
 impl Backend for Remote {
