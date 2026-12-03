@@ -67,9 +67,9 @@ fn profile_round_trip_observations_and_real_fill() {
     assert!(manifest_len < 512 && (1..4_096).contains(&island_bytes));
     println!("Ready fixture: {manifest_len} manifest bytes, {island_bytes} selected island bytes");
     let selected = view(&s).zones().iter().find(|zone| zone.layer == layers[3]).unwrap().id;
-    let (_, _, chunks) = pack(s.reference_check_job(&params).unwrap(), &s);
+    let (host, _, chunks) = pack(s.reference_check_job(&params).unwrap(), &s);
     assert_eq!(chunks.len(), 1);
-    assert_eq!(decode_island(&chunks[0], 0).unwrap().zone, selected);
+    assert_eq!(decode_island(&chunks[0], host.nonce, 0).unwrap().zone, selected);
     let (host, manifest, chunks) = pack(s.reference_check_job(&params).unwrap(), &s);
     let mut result = evaluate_zone_worker(&manifest.unwrap(), &chunks, &AtomicBool::new(false)).unwrap();
     result.rows[1].result.as_mut().unwrap().matching[0].zone = Uuid::from_u128(1);
@@ -84,6 +84,14 @@ fn profile_round_trip_observations_and_real_fill() {
             .iter()
             .any(|finding| finding["kind"] == "wrong_net" && finding["zone"] == json!(selected))
     );
+    let (host, manifest, chunks) = pack(s.reference_check_job(&manual).unwrap(), &s);
+    let mut impossible = evaluate_zone_worker(&manifest.unwrap(), &chunks, &AtomicBool::new(false)).unwrap();
+    let geometry = impossible.rows[0].result.as_mut().unwrap();
+    geometry.state = coverage::State::Covered;
+    geometry.findings.clear();
+    geometry.matching.clear();
+    assert_eq!(host.accept(&s, Some(impossible)).err(), Some(ZoneWorkerError::Invalid));
+
     let (host, manifest, chunks) = pack(s.reference_check_job(&params).unwrap(), &s);
     let ready = evaluate_zone_worker(&manifest.unwrap(), &chunks, &AtomicBool::new(false)).unwrap();
     s.execute(UNFILL_ZONES, &json!({"board":target.board})).unwrap();
@@ -162,7 +170,9 @@ fn checked_wire_limits_and_structural_decode() {
     let evaluate = |manifest: &[u8], chunks: &[Vec<u8>]| evaluate_zone_worker(manifest, chunks, &canceled);
     assert_eq!(chunks.len(), 1);
     assert!(evaluate(&manifest, &chunks).is_ok());
-    for offset in [0, 34, ISLAND_HEADER] {
+    let (_, _, foreign_chunks) = pack(s.reference_check_job(&params).unwrap(), &s);
+    assert_eq!(evaluate(&manifest, &foreign_chunks).unwrap_err(), ZoneWorkerError::Invalid);
+    for offset in [0, 16, 50, ISLAND_HEADER] {
         let mut bad = chunks.clone();
         bad[0][offset] = 255;
         assert_eq!(evaluate(&manifest, &bad).unwrap_err(), ZoneWorkerError::Invalid);
@@ -221,7 +231,8 @@ fn scan_order_and_provenance_survive_wire() {
             track: track.clone(),
             rows: vec![RowSpec::Retained { net: nets[0], islands: islands.len() }],
         };
-        let chunks: Vec<_> = islands.iter().enumerate().map(|(i, island)| encode_island(*island, i, MAX_CHUNK_BYTES).unwrap()).collect();
+        let chunks: Vec<_> =
+            islands.iter().enumerate().map(|(i, island)| encode_island(*island, manifest.nonce, i, MAX_CHUNK_BYTES).unwrap()).collect();
         let calculated = evaluate_zone_worker(&encode_bounded(&manifest, MAX_MANIFEST_BYTES).unwrap(), &chunks, &AtomicBool::new(false)).unwrap();
         let native = coverage::analyze_islands(islands.into_iter(), &track, nets[0], None).unwrap();
         assert_eq!(calculated.rows[0].result.as_ref().unwrap(), &native);

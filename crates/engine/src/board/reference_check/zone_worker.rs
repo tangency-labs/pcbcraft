@@ -15,7 +15,7 @@ const MAX_ISLAND_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ISLANDS: usize = 16_384;
 const MAX_REPORT_BYTES: usize = 128 * 1024;
 // Ordinal (u16), zone UUID, net UUID, graph component tag and ID (u32).
-const ISLAND_HEADER: usize = 39;
+const ISLAND_HEADER: usize = 16 + 39;
 
 /// Transport/admission failures are not geometric results or incomplete proofs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,7 +75,8 @@ pub struct ZoneWorkerHost {
 
 struct HostRow {
     spec: RowSpec,
-    // Original selected-row provenance, not a graph or a worker-supplied identity map.
+    // Net first so host checks can address a complete expected-net range without a scan.
+    // This is captured provenance, not a second graph or a worker-supplied identity map.
     provenance: BTreeSet<(Uuid, Uuid, Option<IslandComponent>)>,
 }
 
@@ -252,14 +253,14 @@ impl ZoneWorkerPreparation {
                         && let Some(island) = zone.islands.get(self.cursor.island)
                     {
                         let island = coverage::ZoneIsland::from_fill(fill, self.cursor.zone, zone, self.cursor.island, island);
-                        let bytes = encode_island(island, self.budget.count, self.budget.chunk_limit()?)?;
+                        let bytes = encode_island(island, self.host.nonce, self.budget.count, self.budget.chunk_limit()?)?;
                         self.budget.charge(bytes.len())?;
                         self.cursor.island += 1;
                         let row = &mut self.host.rows[self.cursor.computed];
                         if let RowSpec::Retained { islands, .. } = &mut row.spec {
                             *islands += 1;
                         }
-                        row.provenance.insert((island.zone, island.net, island.component));
+                        row.provenance.insert((island.net, island.zone, island.component));
                         return Ok(ZoneWorkerDispatch::Island(bytes));
                     }
                     self.cursor.zone += 1;
@@ -379,7 +380,7 @@ pub fn evaluate_zone_worker(manifest: &[u8], chunks: &[Vec<u8>], canceled: &Atom
                     .take(islands)
                     .map(|(ordinal, bytes)| {
                         check_canceled(canceled)?;
-                        decode_island(bytes, ordinal)
+                        decode_island(bytes, manifest.nonce, ordinal)
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 coverage::analyze_islands(islands.iter().map(DecodedIsland::view), &manifest.track, net, Some(canceled))
@@ -429,7 +430,7 @@ fn valid_row(result: &Result<Coverage, String>, row: &HostRow, track: &Track) ->
         RowSpec::Retained { net, .. } => {
             geometry.method == Method::ProjectedTrackCapsuleZoneFill
                 && match geometry.state {
-                    State::Covered => geometry.findings.is_empty(),
+                    State::Covered => geometry.findings.is_empty() && has_expected_island(row, net),
                     State::Uncovered => geometry.findings.first().is_some_and(|finding| finding.kind == FindingKind::MissingExpected),
                     State::Incomplete => geometry.findings.is_empty() && geometry.matching.is_empty() && !geometry.evidence_truncated,
                 }
@@ -439,17 +440,23 @@ fn valid_row(result: &Result<Coverage, String>, row: &HostRow, track: &Track) ->
                         && match finding.kind {
                             FindingKind::MissingExpected | FindingKind::NoZoneFill => true,
                             FindingKind::WrongNet { zone, net: foreign } if net != foreign => {
-                                row.provenance.range((zone, foreign, None)..).next().is_some_and(|(z, n, _)| *z == zone && *n == foreign)
+                                row.provenance.range((foreign, zone, None)..).next().is_some_and(|(n, z, _)| *n == foreign && *z == zone)
                             }
                             _ => false,
                         }
                 })
                 && geometry.matching.iter().all(|matching| {
-                    valid_bounds(matching.bounds_nm, projected) && row.provenance.contains(&(matching.zone, net, Some(matching.component)))
+                    valid_bounds(matching.bounds_nm, projected) && row.provenance.contains(&(net, matching.zone, Some(matching.component)))
                 })
                 && geometry.matching.iter().map(|matching| matching.component).collect::<BTreeSet<_>>().len() == geometry.matching.len()
         }
     }
+}
+
+/// The trusted same-build worker performs the proof. The host rejects a claimed cover
+/// when the dispatch did not contain even one possible expected-net source.
+fn has_expected_island(row: &HostRow, net: Uuid) -> bool {
+    row.provenance.range((net, Uuid::nil(), None)..).next().is_some_and(|(owner, _, _)| *owner == net)
 }
 
 /// A capsule's envelope is known from its two ends and radius; the kernel may round one
@@ -478,7 +485,7 @@ fn valid_bounds(b: [f64; 4], projected: [f64; 4]) -> bool {
 }
 
 /// Exact geometry is opaque inside each binary chunk; framing avoids JSON byte-array inflation.
-fn encode_island(island: coverage::ZoneIsland<'_>, ordinal: usize, limit: usize) -> Result<Vec<u8>, ZoneWorkerError> {
+fn encode_island(island: coverage::ZoneIsland<'_>, nonce: Uuid, ordinal: usize, limit: usize) -> Result<Vec<u8>, ZoneWorkerError> {
     let mut writer = BoundedWriter::new(limit);
     let (tag, id) = match island.component {
         None => (0, 0),
@@ -488,7 +495,8 @@ fn encode_island(island: coverage::ZoneIsland<'_>, ordinal: usize, limit: usize)
     let ordinal = u16::try_from(ordinal).map_err(|_| ZoneWorkerError::Limit)?;
     let id = u32::try_from(id).map_err(|_| ZoneWorkerError::Limit)?;
     let header = writer
-        .write_all(&ordinal.to_le_bytes())
+        .write_all(nonce.as_bytes())
+        .and_then(|()| writer.write_all(&ordinal.to_le_bytes()))
         .and_then(|()| writer.write_all(island.zone.as_bytes()))
         .and_then(|()| writer.write_all(island.net.as_bytes()))
         .and_then(|()| writer.write_all(&[tag]))
@@ -513,10 +521,13 @@ impl DecodedIsland {
     }
 }
 
-/// Reject missing/reordered records, nil identities, malformed components and invalid profiles.
-fn decode_island(bytes: &[u8], ordinal: usize) -> Result<DecodedIsland, ZoneWorkerError> {
+/// Reject foreign request chunks, missing/reordered records and malformed analytic payloads.
+fn decode_island(bytes: &[u8], nonce: Uuid, ordinal: usize) -> Result<DecodedIsland, ZoneWorkerError> {
     let Some((header, profile)) = bytes.split_first_chunk::<ISLAND_HEADER>() else { return Err(ZoneWorkerError::Invalid) };
     let mut fields = header.as_slice();
+    if Uuid::from_bytes(read_field(&mut fields)?) != nonce {
+        return Err(ZoneWorkerError::Invalid);
+    }
     let encoded_ordinal = u16::from_le_bytes(read_field(&mut fields)?);
     let zone = Uuid::from_bytes(read_field(&mut fields)?);
     let net = Uuid::from_bytes(read_field(&mut fields)?);
