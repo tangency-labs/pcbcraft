@@ -603,18 +603,23 @@ fn a_zone_via_in_empty_copper_adds_no_whole_board_work() {
     assert_eq!(inside, outside, "placing inside the zone added (island passes, footprint projections)");
 }
 
-/// The chooser target of the net whose canonical first anchor is `component`'s `terminal`,
-/// read from the identity inspection rather than from a display name.
-fn first_anchor_target(s: &Session, component: u64, terminal: &str) -> Value {
-    let rows = s.project().unwrap().inspect_net_registry().unwrap();
-    let row = rows["nets"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|row| row["anchor"]["object"] == json!(component) && row["anchor"]["terminal"] == json!(terminal))
-        .unwrap()
-        .clone();
-    json!({"kind":"derived","anchor":row["anchor"]})
+/// The active registry records for the routed fixture's two nets: the first holds a stored anchor
+/// on `component`, the second holds none. Identity comes from typed record anchors, not names,
+/// display order or the order in which components were allocated.
+fn nets_by_component(s: &Session, component: u64) -> (Uuid, Uuid) {
+    let project = s.project().unwrap();
+    let active: Vec<_> = project.net_registry.records.iter().filter(|record| matches!(record.state, State::Active {})).collect();
+    assert_eq!(active.len(), 2, "{active:?}");
+    let holds = |record: &&&crate::nets::Record| std::iter::once(&record.primary).chain(&record.fallbacks).any(|anchor| anchor.object == component);
+    let with = active.iter().find(holds).unwrap().id;
+    let without = active.iter().find(|record| !holds(record)).unwrap().id;
+    (with, without)
+}
+
+/// A persistent chooser target for `net` in the session's current project and scope.
+fn persistent_target(s: &Session, net: Uuid) -> Value {
+    let project = s.project().unwrap();
+    json!({"kind":"persistent","project":project.id,"scope":project.net_scope(),"net":net})
 }
 
 /// Every zone and explicit via sits on the active `net`, and the design check reports no zone
@@ -631,40 +636,48 @@ fn assert_board_follows(s: &Session, net: Uuid) {
 }
 
 /// #842: deleting the symbol that holds a net's primary anchor, while the net continues through
-/// other terminals, keeps its zone and explicit via on a live identity. Undo restores the exact
-/// earlier project, including the board references.
+/// other terminals, keeps its zone and explicit via on a live identity. Undo restores the earlier
+/// board itself and every saved document apart from the retained numeric-ID watermark.
 #[test]
 fn deleting_a_symbol_on_a_continuing_net_keeps_zones_and_vias_live() {
     let mut s = routed_fixture();
     let layers = copper_layers(&s);
     let symbols: Vec<_> = s.project().unwrap().symbols.iter().map(|symbol| (symbol.id(), symbol.component)).collect();
+    // Close the triangle on the shared net so it continues whichever symbol is deleted.
     run(&mut s, crate::CONNECT_PINS, json!({"from":{"symbol":symbols[1].0,"terminal":"1"},"to":{"symbol":symbols[2].0,"terminal":"1"}})).unwrap();
-    let target = first_anchor_target(&s, symbols[0].1, "1");
-    let net = zone(&mut s, &target, layers[0], &square(-30_000_000, 5_000_000));
+    let (net, _) = nets_by_component(&s, symbols[0].1);
+    let target = persistent_target(&s, net);
+    assert_eq!(zone(&mut s, &target, layers[0], &square(-30_000_000, 5_000_000)), net);
     via(&mut s, Some(&target), -30_000_000);
-    let before = encode_documents(s.snapshot().unwrap()).unwrap();
-    run(&mut s, crate::DELETE_SYMBOL, json!({"symbol":symbols[0].0})).unwrap();
+    let primary = s.project().unwrap().net_registry.record(net).unwrap().primary.object;
+    let holder = symbols.iter().find(|(_, component)| *component == primary).unwrap().0.clone();
+    let before_delete = s.snapshot().unwrap();
+    let before = encode_documents(before_delete.clone()).unwrap();
+    run(&mut s, crate::DELETE_SYMBOL, json!({"symbol":holder})).unwrap();
     assert_board_follows(&s, net);
     s.apply("edit.undo", &Value::Null).unwrap();
-    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    assert!(Arc::ptr_eq(&s.snapshot().unwrap().board, &before_delete.board));
+    crate::board::net_successors::assert_restored_documents(&encode_documents(s.snapshot().unwrap()).unwrap(), &before);
 }
 
 /// #853: joining two meaningful nets retires both identities in favor of a fresh merged one.
-/// Their zones and explicit vias follow the recorded successor in the same edit; Undo restores
-/// both original targets and Redo the merged state, byte for byte.
+/// Their zones and explicit vias follow the recorded successor in the same edit. Undo restores the
+/// earlier board itself and both original targets (only the numeric-ID watermark stays raised);
+/// Redo restores the merged state byte for byte.
 #[test]
 fn merging_two_nets_moves_their_zones_and_vias_to_the_merged_net() {
     let mut s = routed_fixture();
     let layers = copper_layers(&s);
     let symbols: Vec<_> = s.project().unwrap().symbols.iter().map(|symbol| (symbol.id(), symbol.component)).collect();
-    let first = first_anchor_target(&s, symbols[0].1, "1");
-    let second = first_anchor_target(&s, symbols[1].1, "2");
-    let a = zone(&mut s, &first, layers[0], &square(-30_000_000, 5_000_000));
-    let b = zone(&mut s, &second, layers[0], &square(10_000_000, 5_000_000));
-    assert_ne!(a, b);
+    let (a, b) = nets_by_component(&s, symbols[0].1);
+    let (first, second) = (persistent_target(&s, a), persistent_target(&s, b));
+    assert_eq!(zone(&mut s, &first, layers[0], &square(-30_000_000, 5_000_000)), a);
+    assert_eq!(zone(&mut s, &second, layers[0], &square(10_000_000, 5_000_000)), b);
     via(&mut s, Some(&first), -30_000_000);
     via(&mut s, Some(&second), 10_000_000);
-    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let before_merge = s.snapshot().unwrap();
+    let before = encode_documents(before_merge.clone()).unwrap();
+    // The first symbol's terminal 1 is on the first net; the second symbol's terminal 2 on the other.
     run(&mut s, crate::CONNECT_PINS, json!({"from":{"symbol":symbols[0].0,"terminal":"1"},"to":{"symbol":symbols[1].0,"terminal":"2"}})).unwrap();
     let merged = view(&s).zones()[0].net;
     assert!(![a, b].contains(&merged));
@@ -675,12 +688,8 @@ fn merging_two_nets_moves_their_zones_and_vias_to_the_merged_net() {
     assert_board_follows(&s, merged);
     let after = encode_documents(s.snapshot().unwrap()).unwrap();
     s.apply("edit.undo", &Value::Null).unwrap();
-    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
-    let mut nets: Vec<_> = view(&s).zones().iter().map(|zone| zone.net).collect();
-    nets.sort();
-    let mut expected = vec![a, b];
-    expected.sort();
-    assert_eq!(nets, expected);
+    assert!(Arc::ptr_eq(&s.snapshot().unwrap().board, &before_merge.board));
+    crate::board::net_successors::assert_restored_documents(&encode_documents(s.snapshot().unwrap()).unwrap(), &before);
     s.apply("edit.redo", &Value::Null).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), after);
 }

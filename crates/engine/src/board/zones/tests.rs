@@ -338,7 +338,8 @@ fn zone_identity_follows_anchored_split_and_merge_successor() {
     assert_eq!(s.project().unwrap().board.zones[0].net, original);
     assert_eq!(s.project().unwrap().zone_net_state(original), "active");
     assert!(s.project().unwrap().net_registry.records.iter().any(|r| r.id != original && matches!(r.state, State::Active {})));
-    let split = encode_documents(s.snapshot().unwrap()).unwrap();
+    let before_merge = s.snapshot().unwrap();
+    let split = encode_documents(before_merge.clone()).unwrap();
     edit(&mut s, CONNECT_PINS, json!({"from":pins[1],"to":pins[2]})).unwrap();
     let p = s.snapshot().unwrap();
     let merged = p.board.zones[0].net;
@@ -353,7 +354,9 @@ fn zone_identity_follows_anchored_split_and_merge_successor() {
     assert_eq!(encode_documents(reopened).unwrap(), docs);
     s.apply("edit.undo", &Value::Null).unwrap();
     assert_eq!(s.project().unwrap().board.zones[0].net, original);
-    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), split);
+    assert!(Arc::ptr_eq(&s.snapshot().unwrap().board, &before_merge.board), "Undo restores the earlier board itself");
+    assert_eq!(s.project().unwrap().net_registry, before_merge.net_registry);
+    crate::board::net_successors::assert_restored_documents(&encode_documents(s.snapshot().unwrap()).unwrap(), &split);
     s.apply("edit.redo", &Value::Null).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), docs);
 }

@@ -31,3 +31,27 @@ pub(crate) fn retarget(board: &mut Arc<Board>, successors: &BTreeMap<Uuid, Uuid>
         }
     }
 }
+
+/// Compare an encoding restored by Undo with the one taken before the undone edit. Undo keeps
+/// the higher numeric-ID watermark in `project.json` by design, so numeric IDs allocated by the
+/// undone edit are never reused; every other entry field and every other document must match
+/// byte for byte. A failing document is printed in full on both sides.
+#[cfg(test)]
+pub(crate) fn assert_restored_documents(restored: &crate::persistence::Documents, earlier: &crate::persistence::Documents) {
+    use crate::persistence::ENTRY_POINT;
+    assert_eq!(restored.keys().collect::<Vec<_>>(), earlier.keys().collect::<Vec<_>>());
+    for (path, bytes) in earlier.iter().filter(|(path, _)| path.as_str() != ENTRY_POINT) {
+        assert!(
+            restored[path] == *bytes,
+            "{path} differs after Undo.\nbefore:\n{}\nrestored:\n{}",
+            String::from_utf8_lossy(bytes),
+            String::from_utf8_lossy(&restored[path])
+        );
+    }
+    let entry = |documents: &crate::persistence::Documents| {
+        let mut entry: serde_json::Value = serde_json::from_slice(&documents[ENTRY_POINT]).unwrap();
+        entry.as_object_mut().unwrap().remove("numeric_id_high_water");
+        entry
+    };
+    assert_eq!(entry(restored), entry(earlier));
+}
