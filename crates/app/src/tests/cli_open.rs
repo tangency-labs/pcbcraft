@@ -64,8 +64,10 @@ fn startup_live_mcp_serves_the_opened_project_and_the_dialog_revokes_it() {
     });
 
     h.state_mut().dialog = Dialog::LocalMcp { error: None, copied: false };
-    h.run();
-    click(&mut h, "Disable connection");
+    // Lay out the dialog and process the click without waiting for the listener's repaints.
+    h.run_steps(2);
+    h.get_by_label("Disable connection").click();
+    h.step();
     assert!(h.state().live_control.is_none());
     assert!(!connection.exists());
     assert!(remote.call("project.inspect", json!({})).is_err());
