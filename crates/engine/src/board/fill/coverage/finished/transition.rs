@@ -215,7 +215,8 @@ impl<'a> LocalMaterial<'a> {
         Ok((piece, contact(&material, annulus, &mut budget)?))
     }
 
-    /// Clip only this retained source region, never a union of visually connected zones or lands.
+    /// Clip the whole retained source region against physical cuts, not ordinary copper.
+    /// A remote cut may split this piece, so the query is not cropped to the signal or return via.
     fn finish_piece(&self, retained: &Regions, envelope: [f64; 4], layer: Uuid, budget: &mut Budget<'_>) -> Result<Regions, Failure> {
         let mut result = if self.stock.covers_box(envelope).map_err(geometry_error)? {
             retained.clone()
@@ -241,18 +242,17 @@ impl<'a> LocalMaterial<'a> {
                 result = budget.boolean(&result, &contour_region(hole)?, Operation::Difference)?;
             }
         }
-        for node in self.geometry.on_layer(envelope, layer, cuts::BOUND_RESERVE_NM) {
+        for opening in self.geometry.mechanical_candidates(envelope, &[layer], cuts::BOUND_RESERVE_NM) {
             budget.scan()?;
-            let item = &self.geometry.items[node];
-            if item.mechanical && !result.is_empty() {
-                result = budget.boolean(&result, &contour_region(&item.contour)?, Operation::Difference)?;
+            if !result.is_empty() {
+                result = budget.boolean(&result, &contour_region(&opening.contour)?, Operation::Difference)?;
             }
         }
         Ok(result)
     }
 
-    /// Require stock around the entire nominal land. Any nearby through or secondary cut must
-    /// be proved separate from the outer disk, otherwise one intact plated barrel is unproved.
+    /// Require stock around the entire nominal land. Nearby through or secondary cuts must be
+    /// proved separate from the disk; ordinary copper cannot obstruct the plated opening.
     fn intact_annulus(&self, via: &Via, node: usize, budget: &mut Budget<'_>) -> Result<Regions, Failure> {
         via.validate().map_err(Stop::Unavailable)?;
         let contour = &self.geometry.items[node].contour;
@@ -276,12 +276,9 @@ impl<'a> LocalMaterial<'a> {
             ensure_cut_separate(envelope, &disk, mouth, budget)?;
         }
         for &layer in &self.geometry.items[node].layers {
-            for other in self.geometry.on_layer(envelope, layer, cuts::BOUND_RESERVE_NM) {
+            for opening in self.geometry.mechanical_candidates(envelope, &[layer], cuts::BOUND_RESERVE_NM) {
                 budget.scan()?;
-                let item = &self.geometry.items[other];
-                if item.mechanical {
-                    ensure_cut_separate(envelope, &disk, &item.contour, budget)?;
-                }
+                ensure_cut_separate(envelope, &disk, &opening.contour, budget)?;
             }
         }
         let bore = bore.ok_or_else(|| Stop::Unavailable("The captured via's through opening is missing.".into()))?;
