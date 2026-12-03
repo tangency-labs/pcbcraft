@@ -152,19 +152,20 @@ impl Index {
             }
         }
         let mut parents: Vec<_> = (0..index.extents.len()).collect();
+        let mut overlapping = vec![false; index.extents.len()];
         for i in 0..index.extents.len() {
-            let others = index.neighbors(index.extents[i], i);
-            if !others.is_empty() {
-                index.overlapping.push(i);
-            }
-            for other in others {
+            // Overlap detection is symmetric, so each pair is joined once, from its later body.
+            index.for_each_earlier_neighbor(i, |other| {
+                overlapping[i] = true;
+                overlapping[other] = true;
                 let a = root(&mut parents, i);
                 let b = root(&mut parents, other);
                 if a != b {
                     parents[a] = b;
                 }
-            }
+            });
         }
+        index.overlapping = (0..overlapping.len()).filter(|&i| overlapping[i]).collect();
         let mut groups = BTreeMap::<usize, Vec<usize>>::new();
         for &i in &index.overlapping {
             groups.entry(root(&mut parents, i)).or_default().push(i);
@@ -194,23 +195,26 @@ impl Index {
         self.neighbor(extent, None).is_some()
     }
 
-    /// Every indexed body other than `except` that overlaps `extent`, in ascending order without
-    /// repeats: oversized bodies and cell candidates, or every body for an oversized query.
-    fn neighbors(&self, extent: Extent, except: usize) -> Vec<usize> {
-        let overlaps = |i: &usize| *i != except && self.extents[*i].overlaps(&extent);
-        let mut found: Vec<usize> = match cells(extent) {
-            None => (0..self.extents.len()).filter(overlaps).collect(),
-            Some((left, top, right, bottom)) => self
-                .large
-                .iter()
-                .copied()
-                .chain((left..=right).flat_map(|x| (top..=bottom).flat_map(move |y| self.cells.get(&(x, y)).into_iter().flatten().copied())))
-                .filter(overlaps)
-                .collect(),
+    /// Call `visit` with every indexed body before `i` that overlaps body `i`: oversized bodies
+    /// and cell candidates, or every earlier body when `i` is oversized. A body sharing several
+    /// cells with `i` is visited once per shared cell; joining a pair twice is harmless.
+    fn for_each_earlier_neighbor(&self, i: usize, mut visit: impl FnMut(usize)) {
+        let extent = self.extents[i];
+        let mut check = |other: usize| {
+            if other < i && self.extents[other].overlaps(&extent) {
+                visit(other);
+            }
         };
-        found.sort_unstable();
-        found.dedup();
-        found
+        let Some((left, top, right, bottom)) = cells(extent) else {
+            (0..i).for_each(check);
+            return;
+        };
+        self.large.iter().copied().for_each(&mut check);
+        for x in left..=right {
+            for y in top..=bottom {
+                self.cells.get(&(x, y)).into_iter().flatten().copied().for_each(&mut check);
+            }
+        }
     }
 
     /// The first indexed body other than `except` that overlaps `extent`: oversized bodies
