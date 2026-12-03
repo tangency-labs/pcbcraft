@@ -72,6 +72,8 @@ pub(in crate::board) struct Regeneration {
     rules: Option<NetRules>,
     outline: Option<Outline>,
     clearance: i64,
+    /// Search margin: the greatest class rule, raised to every indexed authored pad clearance.
+    margin: i64,
     check_next: usize,
     probe: Option<Probe>,
     edge: Option<MoveEdge>,
@@ -98,6 +100,7 @@ impl Regeneration {
             rules,
             outline: None,
             clearance,
+            margin: clearance,
             check_next: 0,
             probe: None,
             edge: None,
@@ -172,6 +175,7 @@ impl Regeneration {
         }
         if let Some(item) = self.geometry.items.get(self.indexed) {
             self.index.insert(&item.contour, &item.layers, self.indexed);
+            self.margin = self.margin.max(item.local_clearance_nm);
             self.indexed += 1;
             #[cfg(test)]
             WORK.with_borrow_mut(|work| work.indexed += 1);
@@ -194,7 +198,7 @@ impl Regeneration {
                 let source = self.track_source(board, addition.intent.track)?;
                 let item = self.geometry.items.get(source).ok_or_else(|| CommandError::Unavailable("missing teardrop clearance source".into()))?;
                 let shape = contour(addition);
-                let search = Search::new(&self.index, &shape, addition.copper.layer, self.clearance as f64);
+                let search = Search::new(&self.index, &shape, addition.copper.layer, self.margin as f64);
                 Probe {
                     source,
                     island: item.island,
@@ -292,7 +296,11 @@ impl Regeneration {
                 let obstacle = self.obstacle(board, position)?;
                 let item =
                     self.geometry.items.get(obstacle.source).ok_or_else(|| CommandError::Unavailable("missing teardrop obstacle source".into()))?;
-                let required_nm = self.rules.as_ref().map_or(probe.clearance, |rules| probe.clearance.max(rules.clearance(&item.intended_nets)));
+                // As in authoring, a net-tie bridge is spaced by its member nets' classes and an
+                // authored pad clearance raises the requirement for that pad.
+                let spacing = self.geometry.spacing_memberships(obstacle.source);
+                let required_nm =
+                    self.rules.as_ref().map_or(probe.clearance, |rules| probe.clearance.max(rules.clearance(spacing))).max(item.local_clearance_nm);
                 let block = |rule| RuleBlock {
                     rule,
                     other_object: obstacle.added.map_or_else(|| item.name.clone(), |id| id.to_string()),

@@ -1087,6 +1087,11 @@ mod tests {
     /// The routed fixture with its first footprint's two pads joined by an authored net-tie
     /// bridge, and the clearance rule set to zero.
     fn tie_bridge_fixture() -> Session {
+        tie_bridge_fixture_with(100_000)
+    }
+
+    /// The net-tie fixture with a 1.8 mm wide bridge of the given half height.
+    fn tie_bridge_fixture_with(half_height_nm: i64) -> Session {
         use crate::board::{
             definition::USER_ARTWORK_FORMAT,
             pad_groups::Group,
@@ -1108,7 +1113,7 @@ mod tests {
         definition.layer_artwork.push(Artwork::Shape {
             layer: LayerRef::Copper { side: LocalSide::Mounting, owner: CopperOwner::NetTie { id: "bridge".into() } },
             shape: Graphic {
-                geometry: Geometry::Rectangle { min: point(-900_000, -100_000), max: point(900_000, 100_000) },
+                geometry: Geometry::Rectangle { min: point(-900_000, -half_height_nm), max: point(900_000, half_height_nm) },
                 stroke_nm: 0,
                 fill: Fill::Solid,
             },
@@ -1271,6 +1276,149 @@ mod tests {
         assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
         assert_eq!(record.on(target).derive(view(&s)), Ok(original));
     }
+
+    /// Drive a teardropped via toward the lower left corner of a 1.8 mm x 3 mm obstacle centred
+    /// on the first footprint that requires 400,000 nm. At the near position only the taper is
+    /// too close (309,511 nm; the via is 443,398 nm and the track 450,000 nm away). Authoring
+    /// refuses that taper, the stepped job and apply refuse the move that would regenerate it
+    /// with the same rule, object and requirement, and leave the snapshot, revision and history
+    /// unchanged. A move 100,000 nm farther in x and y publishes and Undo restores the bytes.
+    /// Returns the session and the blocking object's name.
+    fn regenerated_taper_spacing_matches_authoring(mut s: Session) -> (Session, String) {
+        use crate::board::{
+            setup::LayerPurpose,
+            teardrop::{EDIT_TEARDROPS, Length, Parameters, Record},
+        };
+
+        let point = |x_nm, y_nm| Point { x_nm, y_nm };
+        let layer = copper_layers(&s)[0];
+        let board = view(&s).target.board;
+        let outline = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+        let corners = [point(-5_000_000, -5_000_000), point(25_000_000, -5_000_000), point(25_000_000, 45_000_000), point(-5_000_000, 45_000_000)];
+        s.apply(crate::ADD_DRAWING, &json!({"board":board,"layer":outline,"points":corners,"closed":true,"expected_revision":s.revision()})).unwrap();
+        let at = view(&s).footprints().next().unwrap().position;
+        let start = point(at.x_nm - 1_700_000, at.y_nm - 2_150_000);
+        s.apply(ADD_VIA, &json!({"at":start,"via_diameter_nm":1_000_000,"via_drill_nm":300_000,"expected_revision":s.revision()})).unwrap();
+        let stub = [start, point(start.x_nm + 1_100_000, start.y_nm)];
+        s.apply(ADD_TRACKS, &json!({"layer":layer,"width_nm":100_000,"points":stub,"expected_revision":s.revision()})).unwrap();
+        let (via, track) = (view(&s).vias()[0].id, view(&s).tracks()[0].id);
+        let parameters = Parameters { length: Length::Percent(50), max_length_nm: None, width_pct: 90, max_width_nm: None };
+        let record = Record { id: Uuid::from_u128(0x7ea5), via, track, parameters };
+        let add = |s: &mut Session| {
+            let edits = json!({"add":[record],"remove":[]});
+            s.execute(EDIT_TEARDROPS, &json!({"board":board,"edits":edits,"expected_revision":s.revision()})).unwrap()
+        };
+        let toward = |s: &Session| json!({"tracks":[track],"vias":[via],"dx_nm":0,"dy_nm":150_000,"expected_revision":s.revision()});
+
+        // Without a teardrop the via and track may stand at the near position; authoring
+        // then refuses the taper against the obstacle.
+        s.apply(MOVE_TRACKS, &toward(&s)).unwrap();
+        let revision = s.revision();
+        let report = add(&mut s);
+        assert_eq!(report["teardrops"]["added"], json!([]));
+        let reason = &report["teardrops"]["rejected"][0]["reason"];
+        assert_eq!((reason["kind"].as_str(), reason["detail"]["rule"].as_str()), (Some("rule"), Some("copper_clearance")), "{report}");
+        assert_eq!(reason["detail"]["required_nm"], json!(400_000), "{report}");
+        let gap = reason["detail"]["actual_nm"].as_f64().unwrap();
+        assert!((309_000.0..310_000.0).contains(&gap), "{report}");
+        let other = reason["detail"]["other_object"].as_str().unwrap().to_owned();
+        assert!(view(&s).teardrops().is_empty());
+        assert_eq!(s.revision(), revision);
+
+        // From the start position the taper is clear; moving it to the near position is refused
+        // by both entry points.
+        s.apply("edit.undo", &Value::Null).unwrap();
+        assert_eq!(add(&mut s)["teardrops"]["rejected"], json!([]));
+        assert_eq!(view(&s).teardrops(), &[record]);
+        let state = |s: &Session| (s.snapshot().unwrap(), s.revision(), s.undo.len(), s.redo.len());
+        let unchanged = |s: &Session, (snapshot, revision, undo, redo): &(Arc<_>, u64, usize, usize)| {
+            assert!(Arc::ptr_eq(snapshot, &s.snapshot().unwrap()));
+            assert_eq!((s.revision(), s.undo.len(), s.redo.len()), (*revision, *undo, *redo));
+        };
+        let refused = |error: CommandError| {
+            let message = error.to_string();
+            let blocked = format!("blocked by CopperClearance at {other} (gap ");
+            assert!(message.contains(&blocked) && message.ends_with("required 400000 nm)"), "{message}");
+        };
+        let near = toward(&s);
+        let before = state(&s);
+        let mut job = s.prepare_copper_edit(MOVE_TRACKS, &near).unwrap();
+        while !job.step(1) {}
+        refused(job.take_result().err().unwrap());
+        refused(s.apply(MOVE_TRACKS, &near).unwrap_err());
+        unchanged(&s, &before);
+
+        let target = view(&s).target;
+        let original = record.on(target).derive(view(&s)).unwrap();
+        let bytes = encode_documents(s.snapshot().unwrap()).unwrap();
+        let (dx, dy) = (-100_000, -100_000);
+        s.apply(MOVE_TRACKS, &json!({"tracks":[track],"vias":[via],"dx_nm":dx,"dy_nm":dy,"expected_revision":s.revision()})).unwrap();
+        assert_eq!(view(&s).teardrops(), &[record]);
+        let moved = record.on(target).derive(view(&s)).unwrap();
+        assert_eq!(moved.vertices, original.vertices.map(|p| point(p.x_nm + dx, p.y_nm + dy)));
+        s.apply("edit.undo", &Value::Null).unwrap();
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
+        (s, other)
+    }
+
+    /// A net-tie bridge carries no net of its own but is spaced by its member nets' classes.
+    /// A regenerated taper must keep that spacing, as authoring does, rather than the baseline.
+    #[test]
+    fn regenerated_tapers_keep_net_tie_bridge_class_spacing() {
+        let mut s = tie_bridge_fixture_with(1_500_000);
+        s.apply(crate::net_classes::CREATE, &json!({"name":"Tie spacing","rules":{"clearance_nm":400_000},"expected_revision":s.revision()}))
+            .unwrap();
+        let class = s.project().unwrap().net_classes().definitions.last().unwrap().id;
+        let targets: Vec<_> = s.project().unwrap().inspect_net_registry().unwrap()["nets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| json!({"kind":"derived","anchor":row["anchor"]}))
+            .collect();
+        assert!(!targets.is_empty());
+        for target in targets {
+            s.apply(crate::nets::SET_CLASSES, &json!({"target":target,"classes":[class],"expected_revision":s.revision()})).unwrap();
+        }
+
+        let (s, other) = regenerated_taper_spacing_matches_authoring(s);
+        let query = s.teardrop_base_query(view(&s).target).unwrap();
+        let bridge = query.objects().iter().position(|object| object.name == other).unwrap();
+        assert!(query.is_tie_bridge(bridge), "{other}");
+    }
+
+    /// An authored pad clearance raises the requirement for that pad above the board rule.
+    /// Regeneration must search far enough to find the pad and apply it, as authoring does.
+    #[test]
+    fn regenerated_tapers_keep_authored_pad_clearance() {
+        use crate::board::{
+            definition::{PadShape, USER_ARTWORK_FORMAT},
+            pad_process::Process,
+            rules::SET_RULES,
+        };
+
+        let mut s = routed_fixture();
+        let mut project = s.snapshot().unwrap();
+        let point = |x_nm, y_nm| Point { x_nm, y_nm };
+        let board = Arc::make_mut(&mut Arc::make_mut(&mut project).board);
+        let key = board.footprints()[0].key().unwrap();
+        let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+        definition.format = USER_ARTWORK_FORMAT.to_owned();
+        let pad = &mut definition.pads[0];
+        pad.center = point(0, 0);
+        (pad.width_nm, pad.height_nm, pad.rotation, pad.corner_radius_nm) = (1_800_000, 3_000_000, 0, 0);
+        pad.shape = PadShape::Rectangle;
+        pad.process = Some(Process { clearance_nm: Some(400_000), ..Process::default() });
+        let number = pad.number.clone();
+        definition.pads[1].center = point(3_000_000, 0);
+        s.open_snapshot(project);
+        let mut rules = view(&s).effective_rules().values;
+        rules.clearance_nm = 0;
+        s.apply(SET_RULES, &json!({"board":view(&s).target.board,"rules":rules,"expected_revision":s.revision()})).unwrap();
+
+        let (_, other) = regenerated_taper_spacing_matches_authoring(s);
+        assert!(other.ends_with(&format!(":{number}")), "{other}");
+    }
+
     /// Preparation and abandoned work preserve the exact snapshot, bytes and history; publication
     /// adopts the validated candidate once and ordinary Undo restores the original document.
     #[test]
