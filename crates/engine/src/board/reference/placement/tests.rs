@@ -88,7 +88,8 @@ fn crowded_neighbour_moves_the_reference_below_in_one_undo_step() {
 #[test]
 fn the_choice_is_deterministic_and_repeating_it_changes_nothing() {
     let (mut first, a, b) = crowded();
-    let (mut second, ..) = crowded();
+    let mut second = Session::default();
+    second.open_snapshot(first.snapshot().unwrap());
     tidy(&mut first, &[&a, &b], None).unwrap();
     tidy(&mut second, &[&b, &a], None).unwrap();
     let saved = encode_documents(first.snapshot().unwrap()).unwrap();
