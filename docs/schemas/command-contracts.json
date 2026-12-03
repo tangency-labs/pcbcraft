@@ -18602,6 +18602,98 @@
       },
       "scope": "window"
     },
+    "view.set_render_card": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "card": {
+            "enum": [
+              "browser",
+              "layers",
+              "visibility_filters"
+            ],
+            "type": "string"
+          },
+          "collapsed": {
+            "type": "boolean"
+          },
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "view",
+          "card",
+          "collapsed"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "view.set_render_orientation": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "orientation": {
+            "enum": [
+              "isometric",
+              "top",
+              "bottom",
+              "front",
+              "back",
+              "left",
+              "right"
+            ],
+            "type": "string"
+          },
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "view",
+          "orientation"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "view.set_render_visibility": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "filter": {
+            "enum": [
+              "substrate",
+              "tracks",
+              "pours",
+              "smd",
+              "through_hole",
+              "vias",
+              "plating",
+              "layout_copper_colors"
+            ],
+            "type": "string"
+          },
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "visible": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "view",
+          "filter",
+          "visible"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
     "view.set_selection_filters": {
       "params": {
         "additionalProperties": false,

@@ -271,12 +271,15 @@ view and arrangement IDs they take, with each view's workspace, selection, zoom,
 | Commands | Matching control |
 |---|---|
 | `view.focus`, `view.split`, `view.open_beside`, `view.close`, `view.open_window`, `view.detach`, `view.dock` | Project and definition pane headers and **View → Split / Detach / New window**. `view.open_beside` takes optional `beside` and `side` to open source `view` inside a destination pane. `view.open_window` opens a new window laid out like the one holding `view`, with the same panes, split and cameras as independent views, focused on `view`'s pane or on the window's focused pane when `view` is a cached document; a pane header's **Open in new window** opens that pane alone. `view.dock` accepts source `view`, destination `beside` and optional `side` (`top`, `bottom`, `left`, `right`) for an explicit move within or across windows; `scope: "window"` splits the entire destination window. |
-| `view.fit`, `view.center`, `view.zoom` | **Fit**, Browser centering and wheel zoom |
+| `view.fit`, `view.center`, `view.zoom` | **Fit** works in 3D Render and keeps the current orientation. Centering and percentage zoom apply to 2D canvases. |
 | `view.zoom_to_selection` | **View → Zoom to selection**: frames the view's selected schematic or board objects; fails when the view has nothing selected |
 | `view.open_sheet` | A sheet row in the Browser; takes the view ID and sheet UUID |
 | `app.set_workspace` | Choose a workspace in an addressed pane, here, beside it or in a native window. Use `render` for the desktop board preview. |
-| `app.set_render_board` | **Browse…** in 3D render. Takes the view ID and a board UUID from the open project. |
-| `app.board_image` | In a 3D render pane, enable GPU ray tracing (`render`) or return to the raster preview (`preview` or `cancel`). `inspect_editor` reports the pane's `ray_tracing` status. |
+| `app.set_render_board` | **Browse…** in 3D Render. Takes the view ID and a board UUID from the open project. |
+| `view.set_render_orientation` | Set the compass to `isometric`, `top`, `bottom`, `front`, `back`, `left` or `right`. Call `view.fit` afterwards to reframe the board. |
+| `view.set_render_card` | Collapse or expand the `browser`, `layers` or `visibility_filters` card in the addressed render pane. |
+| `view.set_layer`, `view.set_render_visibility` | Show or hide a board layer by UUID, or set the render pane's substrate, geometry filters and layout copper color option. In 3D Render, `view.set_layer` takes `visible` and refuses drawing-layer activation. |
+| `app.board_image` | Enable GPU ray tracing (`render`) or return to the raster preview (`preview` or `cancel`). `inspect_editor` reports the pane's `ray_tracing` status and current `ray_tracing_progress` message. Wait for `ready` before capturing a ray-traced frame. |
 | `view.set_workspace` | Project view placement: schematic or PCB layout, here, beside or in a new window |
 | `app.library_new`, `app.library_fork_selected`, `app.library_edit`, `app.library_focus`, `app.library_view`, `app.library_open`, `app.library_save`, `app.library_close` | Definition creation/forking, revision-checked edits, document focus, per-pane authoring ribbon/panels/navigation and open/save/export/close |
 | `app.library_pin_remap` | Library **Remap pins…**: preview explicit numbers/current pinned evidence, then apply/cancel the captured review; definition-only, no placed adoption |
