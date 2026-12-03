@@ -249,6 +249,117 @@ fn an_open_dialog_is_named_by_inspection_and_the_live_refusal() {
     assert_eq!(h.state().session.revision(), revision + 1);
 }
 
+/// Opens one dialog in the harness through the same entry point its command or menu uses.
+type Opener = fn(&mut Harness<'static, PcbApp>);
+
+/// Dialogs the GUI harness opens for the dismiss test below, one or more from each group:
+/// simple forms, forms whose targets are named from a view or sheet, and forms with their
+/// own close logic (shared settings forms, reviews, a report).
+const DISMISS_OPENERS: &[(&str, Opener)] = &[
+    ("about", |h| h.state_mut().dialog = crate::Dialog::About),
+    ("save_as", |h| h.state_mut().dialog = crate::Dialog::SaveEncoding),
+    ("rename_project", |h| {
+        h.state_mut().dialog = crate::Dialog::Name { command: "project.rename", text: String::new(), error: None, focused: false };
+    }),
+    ("local_mcp", |h| h.state_mut().dialog = crate::Dialog::LocalMcp { error: None, copied: false }),
+    ("preferences", |h| {
+        let app = h.state_mut();
+        app.dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::at_shortcuts(app.preferences));
+    }),
+    ("new_library", |h| h.state_mut().dialog = crate::Dialog::NewLibrary(Default::default())),
+    ("report_issue", |h| h.state_mut().open_report()),
+    ("component_table", |h| h.state_mut().open_component_table()),
+    ("no_connect_check", |h| h.state_mut().inspect_no_connects()),
+    ("sheet", |h| {
+        let app = h.state_mut();
+        app.begin_sheet_edit(app.views.active.id(), pcbcraft_engine::sheets::CREATE_SHEET, None);
+    }),
+    ("text", |h| h.state_mut().begin_text()),
+    ("net_label", |h| h.state_mut().begin_net_label(pcbcraft_engine::net_labels::Style::Local)),
+    ("kicad_import", |h| h.state_mut().dialog = crate::Dialog::KiCadImport(crate::kicad_import_ui::Status::Failed("Unreadable file".into()))),
+    ("rules", |h| h.state_mut().begin_rules()),
+    ("board_rules", |h| h.state_mut().begin_board_rules()),
+    ("annotate", |h| {
+        let app = h.state_mut();
+        app.begin_annotation(app.views.active.id()).unwrap();
+    }),
+    ("board_update", |h| {
+        let app = h.state_mut();
+        app.begin_board_update(app.views.active.id()).unwrap();
+    }),
+    // Last: Board setup opens from the PCB workspace, so this leaves the view on the board.
+    ("board_setup", |h| {
+        let app = h.state_mut();
+        app.views.active.switch(crate::Workspace::Board, &app.session);
+        h.run();
+        let app = h.state_mut();
+        app.begin_board_setup(app.views.active.id());
+    }),
+];
+
+/// The resistor fixture with a physical board, and an explicitly enabled local endpoint.
+fn ready_with_board() -> Harness<'static, PcbApp> {
+    let mut h = crate::tests::harness();
+    h.set_size(egui::vec2(1600.0, 1000.0));
+    crate::tests::resistor_with_board_at_origin(&mut h);
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.run();
+    h
+}
+
+/// Revision, unsaved state and undo/redo availability, which dismissing must not change.
+fn document_state(h: &Harness<'_, PcbApp>) -> (u64, bool, Value, Value) {
+    let app = h.state();
+    let inspected = app.session.inspect();
+    (app.session.revision(), app.files.dirty(&app.session), inspected["can_undo"].clone(), inspected["can_redo"].clone())
+}
+
+/// For each dialog the harness can open, `inspect_editor` reports its kind and a `dismiss`
+/// target that `ui.at` resolves to exactly one enabled control and `ui.handles` lists once;
+/// clicking it closes the dialog without changing revision, unsaved state or history (#797).
+#[test]
+fn each_opened_dialog_reports_a_unique_dismiss_target_that_closes_it_without_edits() {
+    let mut h = ready_with_board();
+    for (kind, open) in DISMISS_OPENERS {
+        open(&mut h);
+        h.run();
+        let dialog = inspected_dialog(&h);
+        assert_eq!(dialog["kind"], *kind, "{dialog}");
+        assert_eq!(dialog["window"], 0, "{dialog}");
+        let dismiss = dialog["dismiss"].as_str().unwrap_or_else(|| panic!("{kind} reports no dismiss: {dialog}")).to_owned();
+        command(&mut h, "ui.at", json!({"window":0,"handle":dismiss})).unwrap_or_else(|error| panic!("{kind}: {error}"));
+        let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":dismiss})).unwrap();
+        let named = handles["handles"].as_array().unwrap().iter().filter(|target| target["name"] == dismiss.as_str()).count();
+        assert_eq!(named, 1, "{kind}: {handles}");
+        let before = document_state(&h);
+        click_handle(&mut h, &dismiss);
+        assert!(inspected_dialog(&h).is_null(), "{kind} stayed open: {}", inspected_dialog(&h));
+        assert_eq!(document_state(&h), before, "{kind}");
+    }
+}
+
+/// A held command is refused while Rules is open, names its dismiss target, and runs once that
+/// target has closed the dialog.
+#[test]
+fn a_command_refused_by_the_rules_dialog_runs_after_its_dismiss_target() {
+    let mut h = ready_with_board();
+    let revision = h.state().session.revision();
+    h.state_mut().begin_rules();
+    h.run();
+    let dialog = inspected_dialog(&h);
+    assert_eq!(dialog, json!({"kind": "rules", "title": "Rules", "window": 0, "dismiss": "dialog:rules:cancel"}));
+    let refused = refusal(&mut h, "project.rename", json!({"name": "Renamed"}));
+    assert_eq!(refused.details()["dialog"], dialog, "{refused:?}");
+    assert!(refused.message().contains("close it (`dialog:rules:cancel`)"), "{refused}");
+    assert_eq!(h.state().session.revision(), revision);
+    click_handle(&mut h, "dialog:rules:cancel");
+    assert!(inspected_dialog(&h).is_null());
+    command(&mut h, "project.rename", json!({"name": "Renamed"})).unwrap();
+    assert_eq!(h.state().session.revision(), revision + 1);
+}
+
 #[test]
 fn stale_resize_focus_disable_timeout_and_physical_input_cancel_pending_events() {
     for reason in ["stale", "resize", "focus", "disable", "replacement", "generation", "timeout", "physical", "leave"] {

@@ -209,11 +209,23 @@ dialog is open, otherwise `{"kind", "title", "window", "dismiss"}`: a stable
 snake_case `kind` (such as `rename_project`, `preferences` or `save_as`), the
 dialog's `title` when it is fixed, the `window` ID (as in `windows[].id`) that
 draws it, and `dismiss`, a named UI target that cancels or closes the dialog
-without applying it. `title` and `dismiss` are omitted for dialogs that have none;
-`dismiss` exists only while the dialog is drawn. Simple app-owned dialogs, such as
-Rename Project, About or the paste options, name their buttons
+without applying it. `title` is omitted for dialogs whose heading depends on their
+state. Every dialog reports `dismiss` except `add_library`, an anchored action menu
+that Escape (`ui.key`) or a click outside closes; the target exists only while the
+dialog is drawn. Simple app-owned dialogs, such as Rename Project, About, the paste
+options, Rules, Board Rules and Board setup, name their buttons
 `dialog:<kind>:<action>` (for example `dialog:rename_project:cancel` and
-`dialog:rename_project:ok`) beside the generic `button:<label>` names. A command refused while the
+`dialog:rename_project:ok`) beside the generic `button:<label>` names. Dialogs bound
+to a view, sheet, board object or library document report their own scoped Cancel,
+such as `sheet_edit:<view>:<command>:<sheet>:cancel`, `routing_size:<view>:width:cancel`
+or `pin_remap:<document>:cancel`, so the target is unique while it is drawn. A few
+dismiss targets do more than close: `copper_pour`'s cancels the running pour and
+removes derived copper until the next explicit pour, as **Remove Pours** does
+(outlines, revision and history are unchanged),
+`board_color` and `agent` return to the Rules or Preferences dialog they came from,
+and `library_pin_table` reports `pin_table:<document>:discard` while its
+discard question replaces the footer. The Add agent form keeps its fields and Save
+disabled for automated input; only its Cancel accepts it. A command refused while the
 editor is held fails with `unavailable`, a message naming the blocker and
 `details.blocker`: `dialog` (with `details.dialog`, the same object as
 inspection), `file_operation` or `project_action` (a save decision or project

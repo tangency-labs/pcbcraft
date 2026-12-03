@@ -260,8 +260,12 @@ enum Help {
 /// The scoped live target `dialog:<kind>:<action>` of a button in a simple app-owned dialog.
 /// `kind` is the dialog's `kind` in `editor.inspect`'s `dialog` report, so a target names the
 /// dialog it acts on. The dialog publishes it with `controls::named_button`, which keeps the
-/// generic `button:<label>` name working beside it.
+/// generic `button:<label>` name working beside it. With only `kind` it gives the scope
+/// `dialog:<kind>` for a shared form that appends its own `:<action>` names.
 macro_rules! dialog_target {
+    ($kind:literal) => {
+        concat!("dialog:", $kind)
+    };
     ($kind:literal, $action:literal) => {
         concat!("dialog:", $kind, ":", $action)
     };

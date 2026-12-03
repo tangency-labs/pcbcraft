@@ -51,6 +51,12 @@ struct Row {
     name: String,
 }
 impl Draft {
+    /// The dialog's Cancel target `pin_remap:<document>:cancel`, which `editor.inspect` reports
+    /// as its dismiss. Cancelling also releases a pending review token.
+    pub(crate) fn dismiss_target(&self) -> String {
+        format!("pin_remap:{}:cancel", self.document)
+    }
+
     /// Tests can distinguish an unreviewed form from one that captured a token without exposing it.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(super) fn has_captured_review(&self) -> bool {
@@ -423,7 +429,7 @@ impl PcbApp {
                 preview = pcbcraft_chrome::controls::named_button(ui, true, "Preview current nets", format!("{scope}:preview")).clicked();
                 apply =
                     pcbcraft_chrome::controls::named_button(ui, draft.token.is_some() && !changed, "Apply remap", format!("{scope}:apply")).clicked();
-                cancel = pcbcraft_chrome::controls::named_button(ui, true, "Cancel", format!("{scope}:cancel")).clicked();
+                cancel = pcbcraft_chrome::controls::named_button(ui, true, "Cancel", draft.dismiss_target()).clicked();
             });
         });
         if changed {

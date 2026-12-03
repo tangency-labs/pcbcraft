@@ -29,9 +29,11 @@ When a document or window command is refused because a dialog is open, its error
 `details.dialog` and `inspect_editor`'s `dialog` give the dialog's `kind`, `window`
 and, for dialogs that publish one, a `dismiss` target. Click that target in that
 window to close the dialog without applying it, or locate the dialog's own controls
-with `ui.handles`, then retry the command. Simple dialogs scope their buttons by
-kind, such as `dialog:rename_project:ok` and `dialog:rename_project:cancel`, so
-`ui.handles` with prefix `dialog:<kind>:` lists them. See
+with `ui.handles`, then retry the command. Every dialog has a dismiss target except
+the Add library action menu, which Escape closes. Simple dialogs scope their buttons
+by kind, such as `dialog:rename_project:ok` and `dialog:rename_project:cancel`, so
+`ui.handles` with prefix `dialog:<kind>:` lists them; dialogs bound to a view or
+document name their Cancel from that identity. See
 [the MCP guide](../mcp.md#live-mcp-in-the-desktop-editor) for the fields.
 
 ## Locate a control
