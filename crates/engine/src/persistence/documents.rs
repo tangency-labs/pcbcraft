@@ -1794,13 +1794,13 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     Arc::make_mut(&mut project_data.board).pad_override_format = board.format == PAD_OVERRIDE_BOARD_FORMAT
         || (supports_board_only && project_data.board.footprints().iter().any(|footprint| !footprint.pad_overrides.is_empty()));
     for assignment in board.assignments.into_iter().flatten() {
-        if !assignment.valid(project_data) || project_data.board.assignments.contains_key(&assignment.component) {
+        if assignment.check(project_data).is_err() || project_data.board.assignments.contains_key(&assignment.component) {
             return Err("board.json: duplicate, unresolved or incompatible footprint assignment".into());
         }
         Arc::make_mut(&mut project_data.board).assignments.insert(assignment.component, assignment);
     }
     for assignment in footprint_choices.into_iter().flatten() {
-        if !assignment.valid(project_data) || project_data.schematic_packages.assignments.contains_key(&assignment.component) {
+        if assignment.check(project_data).is_err() || project_data.schematic_packages.assignments.contains_key(&assignment.component) {
             return Err("project.json: duplicate, unresolved or incompatible footprint choice".into());
         }
         Arc::make_mut(&mut project_data.schematic_packages).assignments.insert(assignment.component, assignment);
