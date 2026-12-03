@@ -33,8 +33,7 @@ impl Session {
             .binary_search_by_key(&track, |row| row.id)
             .map_err(|_| CommandError::NotFound("No straight track with that UUID exists on the addressed board.".into()))?;
         let mut failed_pad_copper = FailedPadCopper::default();
-        let geometry =
-            BoardGeometry::try_with_arcs_observing_footprints(view, |placed| failed_pad_copper.record(placed)).map_err(CommandError::Unavailable)?;
+        let geometry = BoardGeometry::try_with_validated_lands(view, |placed| failed_pad_copper.record(placed)).map_err(CommandError::Unavailable)?;
         let track_address = track.to_string();
         let selected = geometry
             .items

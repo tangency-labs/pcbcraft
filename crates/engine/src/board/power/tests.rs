@@ -868,6 +868,69 @@ mod command {
             assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
         }
 
+        /// The straight-only path must honor a plated recess that can sever a target pad's
+        /// barrel connection. A shallower cut in the same pad leaves the context usable.
+        #[test]
+        fn voltage_drop_context_checks_post_machining_on_linear_boards() {
+            use crate::board::{
+                definition::{CopperBinding, USER_ARTWORK_FORMAT},
+                post_machining::Operation,
+                power::VOLTAGE_DROP_CONTEXT,
+                setup::{Stratum, ThicknessBasis},
+                user_artwork::LocalSide,
+            };
+            use std::sync::Arc;
+
+            let (mut session, source, load, target, _) = routed_path();
+            let board = view(&session).target.board;
+            let track = view(&session).tracks()[0].id;
+            let params = json!({"board":board,"track":track});
+            let baseline = session.execute(VOLTAGE_DROP_CONTEXT, &params).unwrap();
+            let original = session.snapshot().unwrap();
+            let pad_number = source["pad"].as_str().unwrap();
+            for depth_nm in [20_000, 40_000] {
+                let mut snapshot = original.clone();
+                let physical = Arc::make_mut(&mut Arc::make_mut(&mut snapshot).board);
+                let setup = physical.setup.as_ref().unwrap();
+                let mut stack = setup.stackup().clone();
+                for stratum in &mut stack.strata {
+                    if let Stratum::Copper { thickness_basis, .. } = stratum {
+                        *thickness_basis = Some(ThicknessBasis::Minimum);
+                    }
+                }
+                physical.setup = Some(setup.with_physical_stackup(stack, setup.materials().to_vec()).unwrap());
+                let key = physical.footprints()[0].key().unwrap();
+                let definition = Arc::make_mut(physical.definitions.get_mut(&key).unwrap());
+                definition.format = USER_ARTWORK_FORMAT.into();
+                let pad = definition.pads.iter_mut().find(|pad| pad.number == pad_number).unwrap();
+                pad.copper = CopperBinding::AllCopper;
+                pad.drill_nm = Some(200_000);
+                pad.machining = vec![Operation::Counterbore { side: LocalSide::Mounting, diameter_nm: 300_000, depth_nm }];
+                assert!(pad.valid(), "the operation is structurally valid before checking the board's copper depth");
+                assert!(!definition.pads.iter().any(|pad| pad.has_analytic_lands()));
+                session.open_snapshot(snapshot);
+                assert!(view(&session).arc_tracks().is_empty());
+
+                let before = session.snapshot().unwrap();
+                let revision = session.revision();
+                let machining = view(&session).require_post_machining_support();
+                let context = session.execute(VOLTAGE_DROP_CONTEXT, &params);
+                if depth_nm == 20_000 {
+                    machining.unwrap();
+                    assert_eq!(context.unwrap()["voltage_drop_context"], baseline["voltage_drop_context"]);
+                } else {
+                    let reason = machining.unwrap_err();
+                    assert!(reason.contains("the recess may cut through the copper layer and disconnect it from the plated barrel"), "{reason}");
+                    let error = context.expect_err("the layout context must not use a pad whose recess can disconnect its barrel");
+                    assert!(matches!(error, crate::CommandError::Unavailable(ref actual) if actual == &reason), "{error}");
+                }
+                let standalone = drop_query(&mut session, &target, &source, &[(load.clone(), "0.5")]).unwrap();
+                assert_eq!(standalone["voltage_drop"]["status"], "calculated");
+                assert_eq!(session.revision(), revision);
+                assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+            }
+        }
+
         /// The outer pad centers of the chosen net, for building routes.
         fn outer_centers(session: &crate::Session) -> (usize, crate::schematic::Point, crate::schematic::Point) {
             let (membership, pads, _) = net_pads(session);

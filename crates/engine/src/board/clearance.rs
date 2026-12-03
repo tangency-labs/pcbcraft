@@ -896,23 +896,28 @@ impl BoardGeometry {
 
     /// Prepare arcs once and retain the existing projection for boards containing straight copper.
     pub(super) fn try_with_arcs(view: BoardView<'_>) -> Result<Self, String> {
-        Self::try_with_arcs_and_lands(view, || lands(view))
+        if Self::uses_linear_projection(view) {
+            return Ok(Self::new(view));
+        }
+        Self::try_with_physical_islands(view).map(|(geometry, _, _)| geometry)
     }
 
-    /// Observe each canonical placed footprint during land projection, including
-    /// its original artwork errors and pad bindings, without changing the lands.
-    pub(super) fn try_with_arcs_observing_footprints<'a>(view: BoardView<'a>, observe: impl FnMut(&FootprintView<'a>)) -> Result<Self, String> {
-        Self::try_with_arcs_and_lands(view, || lands_from_footprints(view.footprints().inspect(observe)))
-    }
-
-    /// Preserve the linear/analytic projection paths and their order of checks.
-    fn try_with_arcs_and_lands(view: BoardView<'_>, load_lands: impl FnOnce() -> Vec<Land>) -> Result<Self, String> {
-        if view.arc_tracks().is_empty()
-            && !view.project().board.definitions.values().any(|definition| definition.pads.iter().any(|pad| pad.has_analytic_lands()))
-        {
-            return Ok(Self::from_linear_lands(view, load_lands));
+    /// Keep the legacy straight-copper island semantics, but require the same post-machining
+    /// and material preflight on both paths. Observe each canonical placed footprint during
+    /// land projection without replacing the lands or suppressing its artwork errors.
+    pub(super) fn try_with_validated_lands<'a>(view: BoardView<'a>, observe: impl FnMut(&FootprintView<'a>)) -> Result<Self, String> {
+        let load_lands = || lands_from_footprints(view.footprints().inspect(observe));
+        if Self::uses_linear_projection(view) {
+            let lands = Self::load_validated_lands(view, load_lands)?;
+            return Ok(Self::from_linear_lands(view, || lands));
         }
         Self::physical_islands_from_lands(view, load_lands).map(|(geometry, _, _)| geometry)
+    }
+
+    /// Use the original straight-copper projection unless curved copper or authored analytic pad lands require the physical path.
+    fn uses_linear_projection(view: BoardView<'_>) -> bool {
+        view.arc_tracks().is_empty()
+            && !view.project().board.definitions.values().any(|definition| definition.pads.iter().any(|pad| pad.has_analytic_lands()))
     }
 
     /// Return shared clearance contours plus their original routed islands for fill to merge.
@@ -921,11 +926,17 @@ impl BoardGeometry {
         Self::physical_islands_from_lands(view, || lands(view))
     }
 
-    /// Check post-machining and projected pad material before building physical islands.
-    fn physical_islands_from_lands(view: BoardView<'_>, load_lands: impl FnOnce() -> Vec<Land>) -> Result<(Self, Copper, Vec<Vec<usize>>), String> {
+    /// Reject unsupported machining and unresolved material before proving copper contacts.
+    fn load_validated_lands(view: BoardView<'_>, load_lands: impl FnOnce() -> Vec<Land>) -> Result<Vec<Land>, String> {
         view.require_post_machining_support()?;
         let lands = load_lands();
         lands.iter().try_for_each(Land::validate_material)?;
+        Ok(lands)
+    }
+
+    /// Keep the checked land projection and prepared arc contours together with their physical islands.
+    fn physical_islands_from_lands(view: BoardView<'_>, load_lands: impl FnOnce() -> Vec<Land>) -> Result<(Self, Copper, Vec<Vec<usize>>), String> {
+        let lands = Self::load_validated_lands(view, load_lands)?;
         let items = super::track::CopperItems { lands: &lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks() };
         let arcs = items.arcs.iter().map(ArcGeometry::from_track).collect::<Result<Vec<_>, _>>()?;
         let (copper, members) =

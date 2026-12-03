@@ -38,10 +38,10 @@ edges, not the improvement a particular load is guaranteed to see. Run DRC
 separately for geometric constraints. The layout workflow refuses target nets
 with authored zones, placed net ties, or unsupported pad copper. This includes
 pad copper that failed to compile and analytic pad outlines whose track
-junctions the resistive model cannot locate. The result does not validate
-post-machining recesses or predict their effect on a pad-to-barrel connection;
-check them independently. The explicit query below retains its existing
-behavior and limitations.
+junctions the resistive model cannot locate. The workflow also refuses a board
+when the shared post-machining checks cannot establish supported copper
+geometry. It does not model how a supported recess changes resistance. The
+explicit query below retains its existing behavior and limitations.
 
 ## Method
 
