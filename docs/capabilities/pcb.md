@@ -79,6 +79,12 @@
   relationship. Vias, pads and zones are named as not checked, unknown copper thickness stays
   unknown, and the read-only report is identical headless and live; see
   [Track current capacity](../pcb/track-capacity.md).
+- One command accumulates the DC voltage drop of one addressed net from a source
+  pad to load pads over the routed tree: straight and arc tracks at true lengths,
+  via barrels bounded by the published plating range with both bounds reported,
+  zones as ideal nodes, and branch currents resolved. Parallel copper, zone
+  crossings and unspecified thickness are explicit statuses with reasons, never
+  guesses; see [DC voltage drop](../pcb/voltage-drop.md).
 - Closed outlines use even-odd nesting for cutouts. Meeting outlines form one union component and
   report `ambiguous_outline`, while disjoint cutouts stay cutouts.
 - Native background and browser incremental DRC support cancellation, stage progress, coalesced
@@ -87,7 +93,8 @@
   automatically. Copper edits that would short nets are refused.
 - Footprint reference text can be selected and moved with owner highlighting and airwires.
   Properties can set board-local text appearance or rename the shared designator. The changes
-  appear in silkscreen output.
+  appear in silkscreen output. Footprints without silkscreen reference lettering show an
+  editor-only label that grows with zoom up to a fixed size.
 - Properties accepts exact footprint X, Y, rotation and side. The Modify menu and
   `pcb.align_footprints` align or distribute footprints, with
   [exact origin pitch](../pcb/set-pitch-distribution.md) and

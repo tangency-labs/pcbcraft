@@ -329,6 +329,15 @@ keeps its report with `inspect: false`. See
 [Track current capacity](pcb/track-capacity.md) for the method, sources and
 net resolution.
 
+`pcb.analyze_voltage_drop` accumulates the DC drop from a source pad to load
+pads over one addressed net's routed tree, with request-local currents and
+temperature rise, via barrels bounded by the published plating range, zones as
+ideal nodes, and branch currents resolved under both bounds. Parallel copper,
+zone crossings, mid-arc contacts and unspecified thickness are explicit
+statuses with reasons; the read-only, versioned report is identical headless
+and live. See [DC voltage drop](pcb/voltage-drop.md) for the method, sources
+and net resolution.
+
 ## MCP reference
 
 - <a name="command-api-version"></a>[Command API version](automation/command-api.md#command-api-version),

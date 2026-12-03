@@ -76,6 +76,18 @@ impl Draft {
         }
         Self { document, revision, rows, token: None, page: 0, error: None }
     }
+
+    /// Start the form with new numbers already entered, keyed by the current terminal number, as
+    /// the pin table hands them over. Terminals not listed keep their current number.
+    pub(super) fn with_numbers(document: u64, revision: u64, item: &Item, numbers: &BTreeMap<String, String>) -> Self {
+        let mut draft = Self::new(document, revision, item);
+        for row in &mut draft.rows {
+            if let Some(number) = numbers.get(&row.before) {
+                row.pin.number.clone_from(number);
+            }
+        }
+        draft
+    }
     /// Only changed logical pins are submitted; simultaneous swaps need no temporary number.
     fn pins(&self) -> Vec<PinRemap> {
         self.rows.iter().filter(|row| row.before != row.pin.number).map(|row| row.pin.clone()).collect()

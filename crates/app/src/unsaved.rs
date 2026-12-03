@@ -185,7 +185,7 @@ impl PcbApp {
             Then::New => self.start_new_project(),
             Then::CloseProject => self.unload_project(),
             Then::NewBoard => self.start_new_project_in(crate::editor_view::Workspace::Board),
-            Then::Open => self.choose_open_location(ctx),
+            Then::Open => self.pick_project_file(ctx),
             #[cfg(not(target_arch = "wasm32"))]
             Then::ImportKiCad => self.pick_kicad_source(ctx),
             #[cfg(not(target_arch = "wasm32"))]

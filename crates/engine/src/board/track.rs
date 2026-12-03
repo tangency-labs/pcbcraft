@@ -630,6 +630,8 @@ fn build_islands(items: CopperItems<'_>, join_pad_pairs: bool) -> Result<(Copper
 
 /// Build islands from pre-validated arc geometries, reusing pad contours when sweeping pad pairs.
 fn build_islands_with_geoms(items: CopperItems<'_>, arc_geoms: &[ArcGeometry], join_pad_pairs: bool) -> (Copper, Vec<Vec<usize>>) {
+    #[cfg(test)]
+    WHOLE_BOARD_ISLANDS.set(WHOLE_BOARD_ISLANDS.get() + 1);
     let pad_contours: Vec<_> = items.lands.iter().map(Land::contour).collect();
     let mut builder = IslandBuilder::with_arcs_and_pads(items, &pad_contours, arc_geoms);
     while !builder.step(usize::MAX) {}
@@ -637,6 +639,44 @@ fn build_islands_with_geoms(items: CopperItems<'_>, arc_geoms: &[ArcGeometry], j
         for_each_pad_contact(items.lands, &pad_contours, &builder.bounds[..items.lands.len()], |i, j| join(&mut builder.parent, i, j));
     }
     builder.finish_with_arcs(items)
+}
+
+// Counts unbounded whole-board island passes on the test thread, so a regression can show that
+// an edit adds none.
+#[cfg(test)]
+thread_local! {
+    pub(in crate::board) static WHOLE_BOARD_ISLANDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether a through via touches any pad, straight or arc track, or other via, by the island
+/// builder's own contact tests. One pass over the board's copper without resolving islands; a
+/// bounding-box test rejects distant items before any contour is built.
+/// Invalid arc geometry is an error, as it is for island building.
+pub(super) fn via_touches_copper(view: BoardView<'_>, via: &Via) -> Result<bool, String> {
+    let radius = via.diameter_nm as f64 / 2.;
+    let shape = CopperShape::Linear(PadContour::capsule(via.at, via.at, radius));
+    let reach = shape.bounds();
+    let near = |b: [f64; 4]| b[0] <= reach[2] && b[2] >= reach[0] && b[1] <= reach[3] && b[3] >= reach[1];
+    let segment = |a: Point, b: Point, half: f64| {
+        near([a.x_nm.min(b.x_nm) as f64 - half, a.y_nm.min(b.y_nm) as f64 - half, a.x_nm.max(b.x_nm) as f64 + half, a.y_nm.max(b.y_nm) as f64 + half])
+            && CopperShape::Linear(PadContour::capsule(a, b, half)).touches(&shape)
+    };
+    if view.tracks().iter().any(|t| segment(t.start, t.end, t.width_nm as f64 / 2.))
+        || view.vias().iter().any(|v| v.id != via.id && segment(v.at, v.at, v.diameter_nm as f64 / 2.))
+        || lands_from_footprints(view.footprints_meeting(reach))
+            .iter()
+            .map(Land::contour)
+            .any(|contour| near(contour.bounds()) && CopperShape::Linear(contour).touches(&shape))
+    {
+        return Ok(true);
+    }
+    for arc in view.arc_tracks() {
+        let arc = CopperShape::Arc(ArcGeometry::from_track(arc)?);
+        if near(arc.bounds()) && arc.touches(&shape) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Copper contact primitive for island building: a linear pad/track/via contour or an arc.
@@ -1666,8 +1706,36 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
     let board = std::sync::Arc::make_mut(&mut next.board);
     board.tracks = tracks;
     board.vias = vias;
+    if command == ADD_VIA
+        && promoted.is_none()
+        && let Some(&via) = added.first()
+        && let Some(address) = super::via_nets::inherit_zone_net(&mut next, via)?
+        && needs_defaults
+    {
+        size_from_zone_net(&mut next, via, address, params)?;
+    }
     protect_locked(project, &next)?;
     Ok(CandidateEdit { candidate: Some(next), added, replacements })
+}
+
+/// Give a via that took a zone's net the default dimensions of that net's class policy, as an
+/// explicit target for the same net would. Dimensions the caller gave are checked against the
+/// policy rather than replaced; without class dimensions the board defaults stay.
+fn size_from_zone_net(next: &mut Project, via: Uuid, address: crate::nets::NetAddress, params: &Value) -> Result<(), CommandError> {
+    let resolved = next.resolve_net_assignment(address)?;
+    let Some(policy) = Some(super::class_rules::Applied { nets: vec![address], bindings: resolved.bindings, resolution: resolved.resolution })
+        .filter(|policy| policy.has_dimensions())
+    else {
+        return Ok(());
+    };
+    let explicit = |name| params.get(name).map(|_| param(params, name)).transpose();
+    let (diameter_nm, drill_nm) = policy.via_sizes(explicit("via_diameter_nm")?, explicit("via_drill_nm")?)?;
+    let board = std::sync::Arc::make_mut(&mut next.board);
+    if let Some(placed) = board.vias.iter_mut().find(|v| v.id == via) {
+        (placed.diameter_nm, placed.drill_nm) = (diameter_nm, drill_nm);
+    }
+    let (mut tracks, mut vias) = (board.tracks.clone(), board.vias.clone());
+    validate(next, &mut tracks, &mut vias).map_err(CommandError::InvalidParams)
 }
 
 /// Describe a route's layer changes for command clients.

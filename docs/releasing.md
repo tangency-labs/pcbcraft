@@ -57,12 +57,13 @@ commit. Pull requests and branch CI still build the browser app for validation.
 After this workflow reaches `main`, open the `github-pages` environment in
 GitHub's repository settings before publishing the first stable release. Under
 **Deployment branches and tags**, add `v*.*.*` as a tag rule and remove the old `main`
-branch rule. The deployment job checks GitHub's latest stable release and the
-tagged commit immediately before deploying the site.
+branch rule. Deployment jobs queue and run one at a time, so an older build
+that finishes late cannot replace a waiting deployment. Each job checks
+GitHub's latest stable release and the tagged commit before deploying the site.
 
 ## Nightly builds
 
-Full CI on `main` continues to update the rolling **PCBcraft Nightly** prerelease
-under the `nightly` tag. Nightly builds use the workspace version and identify
-the source commit in the app and release notes. See the
+Scheduled and manual CI runs on `main` update the rolling **PCBcraft Nightly**
+prerelease under the `nightly` tag after validation. Nightly builds use the
+workspace version and identify the source commit in the app and release notes. See the
 [desktop builds guide](testing/desktop-builds-and-releases.md#nightlies) for downloads.

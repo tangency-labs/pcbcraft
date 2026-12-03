@@ -437,3 +437,168 @@ fn route_and_automatic_vias_inherit_assigned_island_without_pads() {
     assert!(view.tracks().iter().all(|t| nets[&t.id] == net));
     assert!(view.inspect_vias().iter().all(|v| v["connected_to_pad"] == false));
 }
+
+/// Add an authored zone outline for `target` on `layer`, returning the zone's persistent net.
+fn zone(s: &mut Session, target: &Value, layer: Uuid, points: &[(i64, i64)]) -> Uuid {
+    let points: Vec<_> = points.iter().map(|&(x, y)| json!({"x_nm":x,"y_nm":y})).collect();
+    let before: BTreeSet<_> = view(s).zones().iter().map(|zone| zone.id).collect();
+    run(s, crate::board::zones::ADD_ZONE, json!({"layer":layer,"target":target,"points":points})).unwrap();
+    view(s).zones().iter().find(|zone| !before.contains(&zone.id)).unwrap().net
+}
+
+/// The registry's display name for a persistent net, as error messages show it.
+fn net_name(s: &Session, net: Uuid) -> String {
+    let rows = s.project().unwrap().inspect_net_registry().unwrap();
+    rows["nets"].as_array().unwrap().iter().find(|row| row["id"] == json!(net)).unwrap()["name"].as_str().unwrap().to_owned()
+}
+
+/// A current target for any net other than `net`, read after earlier promotions.
+fn other_target(s: &Session, net: Uuid) -> Value {
+    let rows = s.project().unwrap().inspect_net_registry().unwrap();
+    let row = rows["nets"].as_array().unwrap().iter().find(|row| row["id"] != json!(net)).unwrap().clone();
+    json!({"kind":"derived","anchor":row["anchor"]})
+}
+
+/// A square around (x, -30 mm), well below the fixture's pads.
+fn square(x: i64, half: i64) -> Vec<(i64, i64)> {
+    let y = -30_000_000;
+    vec![(x - half, y - half), (x + half, y - half), (x + half, y + half), (x - half, y + half)]
+}
+
+/// A via dropped with no explicit net inside one zone, or inside overlapping zones of the same
+/// net on different layers, takes that net as a retained assignment. Outside every zone it stays
+/// automatic. Undo removes the via and its assignment in one step.
+#[test]
+fn a_via_dropped_in_a_zone_takes_the_zone_net() {
+    let mut s = routed_fixture();
+    let layers = copper_layers(&s);
+    let target = targets(&s).remove(0);
+    let net = zone(&mut s, &target, layers[0], &square(-30_000_000, 5_000_000));
+    assert_eq!(zone(&mut s, &target, layers[1], &square(-28_000_000, 5_000_000)), net);
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+
+    let inside = via(&mut s, None, -29_000_000);
+    let placed = view(&s).vias().iter().find(|v| v.id == inside).unwrap().clone();
+    assert_eq!(placed.net_assignment.map(|a| a.net), Some(net));
+    let row = view(&s).inspect_vias().into_iter().find(|row| row["id"] == json!(inside)).unwrap();
+    assert_eq!((row["assignment_mode"].as_str(), row["net_state"].as_str()), (Some("explicit"), Some("active")));
+    assert_eq!(row["connected_to_pad"], false, "an unfilled outline is no physical connection");
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+
+    let outside = via(&mut s, None, 10_000_000);
+    assert_eq!(view(&s).vias().iter().find(|v| v.id == outside).unwrap().net_assignment, None);
+}
+
+/// Overlapping zones of different nets never pick one: placement without a net is refused with
+/// both readable names and changes nothing, and an explicit choice places the via on that net.
+#[test]
+fn different_zone_nets_are_refused_until_one_is_chosen() {
+    let mut s = routed_fixture();
+    let layers = copper_layers(&s);
+    let first_target = targets(&s).remove(0);
+    let first = zone(&mut s, &first_target, layers[0], &square(-30_000_000, 5_000_000));
+    let second_target = other_target(&s, first);
+    let second = zone(&mut s, &second_target, layers[1], &square(-30_000_000, 5_000_000));
+    assert_ne!(first, second);
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let revision = s.revision();
+
+    let error = run(&mut s, crate::ADD_VIA, json!({"at":{"x_nm":-30_000_000,"y_nm":-30_000_000}})).unwrap_err().to_string();
+    for net in [first, second] {
+        assert!(error.contains(&net_name(&s, net)), "{error}");
+    }
+    assert_eq!(s.revision(), revision);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+
+    let chosen = via(&mut s, Some(&second_target), -30_000_000);
+    assert_eq!(view(&s).vias().iter().find(|v| v.id == chosen).unwrap().net_assignment.map(|a| a.net), Some(second));
+}
+
+/// Copper the via touches decides first: a via dropped on a pad inside a zone of another net
+/// keeps automatic mode and the pad's net instead of taking the zone's.
+#[test]
+fn a_contacted_pad_net_wins_over_the_zone() {
+    let mut s = routed_fixture();
+    let layers = copper_layers(&s);
+    let pad = view(&s)
+        .footprints()
+        .flat_map(|f| f.pads.clone())
+        .find(|p| p.net.is_some() && p.through_hole)
+        .or_else(|| view(&s).footprints().flat_map(|f| f.pads.clone()).find(|p| p.net.is_some()));
+    let pad = pad.unwrap();
+    let pad_net = pad.net.clone().unwrap();
+    let other = targets(&s)
+        .into_iter()
+        .find(|t| {
+            let anchor = &t["anchor"];
+            s.project().unwrap().inspect_net_registry().unwrap()["nets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| &row["anchor"] == anchor && row["name"].as_str() != Some(pad_net.as_str()))
+        })
+        .unwrap();
+    let c = pad.center;
+    let half = 3_000_000;
+    let points = [(c.x_nm - half, c.y_nm - half), (c.x_nm + half, c.y_nm - half), (c.x_nm + half, c.y_nm + half), (c.x_nm - half, c.y_nm + half)];
+    for layer in &layers {
+        zone(&mut s, &other, *layer, &points);
+    }
+    let before: BTreeSet<_> = view(&s).vias().iter().map(|v| v.id).collect();
+    run(&mut s, crate::ADD_VIA, json!({"at":c})).unwrap();
+    let id = view(&s).vias().iter().find(|v| !before.contains(&v.id)).unwrap().id;
+    assert_eq!(view(&s).vias().iter().find(|v| v.id == id).unwrap().net_assignment, None);
+    assert_eq!(view(&s).copper_nets().unwrap().get(&id), Some(&pad_net));
+}
+
+/// A via that takes a zone's net gets that net's class default size, the same via an explicit
+/// target for the net gives, even when the class limits exclude the board default. Explicit
+/// sizes that weaken the class limits stay refused.
+#[test]
+fn a_zone_net_via_takes_the_class_default_size() {
+    let mut s = routed_fixture();
+    let layers = copper_layers(&s);
+    let target = targets(&s).remove(0);
+    run(
+        &mut s,
+        crate::net_classes::CREATE,
+        json!({"name":"Power via","rules":{"min_via_diameter_nm":800_000,"preferred_via_diameter_nm":1_000_000,"preferred_via_drill_nm":400_000}}),
+    )
+    .unwrap();
+    let class = s.project().unwrap().net_classes().definitions.last().unwrap().id;
+    run(&mut s, crate::nets::SET_CLASSES, json!({"target":target,"classes":[class]})).unwrap();
+    let net = zone(&mut s, &target, layers[0], &square(-30_000_000, 5_000_000));
+    let revision = s.revision();
+    let weak = run(&mut s, crate::ADD_VIA, json!({"at":{"x_nm":-31_000_000,"y_nm":-30_000_000},"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    assert!(weak.is_err(), "{weak:?}");
+    assert_eq!(s.revision(), revision);
+
+    let inherited = via(&mut s, None, -30_000_000);
+    let explicit = via(&mut s, Some(&target), -29_000_000);
+    let size = |id: Uuid| view(&s).vias().iter().find(|v| v.id == id).map(|v| (v.diameter_nm, v.drill_nm, v.net_assignment.map(|a| a.net))).unwrap();
+    assert_eq!(size(inherited), (1_000_000, 400_000, Some(net)));
+    assert_eq!(size(inherited), size(explicit));
+}
+
+/// Taking a zone net in empty copper adds no whole-board work to placement: no island pass and
+/// no extra footprint projection. The via is checked against the copper it could touch.
+#[test]
+fn a_zone_via_in_empty_copper_adds_no_whole_board_work() {
+    use crate::board::{track::WHOLE_BOARD_ISLANDS, view::FOOTPRINT_GEOMETRY_RESOLUTIONS};
+    let mut s = routed_fixture();
+    let layers = copper_layers(&s);
+    let target = targets(&s).remove(0);
+    let net = zone(&mut s, &target, layers[0], &square(-30_000_000, 5_000_000));
+    let work = || (WHOLE_BOARD_ISLANDS.get(), FOOTPRINT_GEOMETRY_RESOLUTIONS.with(|count| count.get()));
+    let passes = |s: &mut Session, x: i64| {
+        let before = work();
+        let id = via(s, None, x);
+        let after = work();
+        ((after.0 - before.0, after.1 - before.1), view(s).vias().iter().find(|v| v.id == id).unwrap().net_assignment.map(|a| a.net))
+    };
+    let (outside, unassigned) = passes(&mut s, 10_000_000);
+    let (inside, assigned) = passes(&mut s, -30_000_000);
+    assert_eq!((unassigned, assigned), (None, Some(net)));
+    assert_eq!(inside, outside, "placing inside the zone added (island passes, footprint projections)");
+}

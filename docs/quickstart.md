@@ -54,9 +54,12 @@ Named nets and explicitly promoted nets use a [sparse persistent registry](forma
 in those same instance homes. Opening or inspecting an older project leaves its
 net identities unchanged.
 
-On Home, choose **Open Project**, then **Project file or archive…**, and select
+On Home, choose **Open Project** and select
 `crates/app/tests/fixtures/split/two-resistors/project.json` from your checkout.
 The folder contains two wired resistors and their pinned symbol definition.
+The desktop picker also opens packed `.pc` and `.zip` projects. It starts in
+the open project's directory or, from Home with no local project, in the
+directory last used to open a project.
 
 [![The Start screen offers New Schematic, New PCB, and Open Project.](book/images/home.png)](book/images/home.png)
 
