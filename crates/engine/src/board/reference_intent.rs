@@ -7,7 +7,10 @@ use super::{
     setup::{self, BoardSetup},
     view::BoardView,
 };
-use crate::nets::{Registry, State};
+use crate::{
+    board::update::SourceCapture,
+    nets::{Record, Registry, Retirement, State},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -570,6 +573,7 @@ pub struct ManualReferenceNet {
     id: Uuid,
     registry: Weak<Registry>,
     branches: Vec<Uuid>,
+    resolution: Option<[u8; 32]>,
 }
 
 impl ManualReferenceNet {
@@ -581,15 +585,14 @@ impl ManualReferenceNet {
     /// Capture an active selection without resolving or following any historical UUID.
     pub fn choose(board: BoardView<'_>, id: Uuid) -> Option<Self> {
         let registry = &board.project().net_registry;
-        matches!(net_state(registry, id), Some(State::Active {})).then(|| Self {
-            id,
-            registry: Arc::downgrade(registry),
-            branches: lineage_branches(registry, id).collect(),
+        matches!(net_state(registry, id), Some(State::Active {})).then(|| {
+            let (branches, resolution) = manual_branch_evidence(registry, id);
+            Self { id, registry: Arc::downgrade(registry), branches, resolution }
         })
     }
 
-    /// Retain an active choice only when no new meaningful lineage branch appeared. Undo can
-    /// remove branches; advance the local attestation so redo requires a fresh selection.
+    /// Retain an active choice only if its resolution is unchanged and no new meaningful branch
+    /// appeared. Undo can remove branches; advance the local attestation so redo needs a new choice.
     pub fn retain(&mut self, board: BoardView<'_>) -> bool {
         let registry = &board.project().net_registry;
         if self.registry.as_ptr() == Arc::as_ptr(registry) {
@@ -598,8 +601,8 @@ impl ManualReferenceNet {
         if !matches!(net_state(registry, self.id), Some(State::Active {})) {
             return false;
         }
-        let branches: Vec<_> = lineage_branches(registry, self.id).collect();
-        if branches.iter().any(|id| self.branches.binary_search(id).is_err()) {
+        let (branches, resolution) = manual_branch_evidence(registry, self.id);
+        if resolution != self.resolution || branches.iter().any(|id| self.branches.binary_search(id).is_err()) {
             return false;
         }
         self.branches = branches;
@@ -608,46 +611,133 @@ impl ManualReferenceNet {
     }
 }
 
-/// Registry records are UUID sorted; lineage names exact meaningful successors of an edit.
-/// Branch identity (not just a count) also detects two different splits on alternate histories.
-fn lineage_branches(registry: &Registry, id: Uuid) -> impl Iterator<Item = Uuid> + '_ {
-    registry.records.iter().filter(move |record| record.lineage.iter().any(|parent| parent.net == Some(id))).map(|record| record.id)
+/// Explicit resolution retires the chosen branch in favor of the revived UUID. The branch can
+/// itself be a merge result, so do not require it to be a direct descendant of that UUID.
+fn resolution(record: &Record) -> Option<(&SourceCapture, &[Uuid])> {
+    match &record.state {
+        State::Retired { snapshot, reason: Retirement::Resolution, successors } => Some((snapshot, successors)),
+        _ => None,
+    }
 }
 
-/// Domain-separated digest of a parent and the sorted, distinct UUIDs of its direct lineage branches.
-/// Include historical descendants and exclude display names and registry positions.
-fn start_branch_fingerprint(parent: Uuid) -> Sha256 {
-    let mut digest = Sha256::new();
-    digest.update(b"pcbcraft:reference-branches:1\0");
-    digest.update(parent.as_bytes());
-    digest
+/// Visit exact direct branches and reverse resolution edges in canonical source UUID order.
+fn net_history(registry: &Registry, net: Uuid) -> impl Iterator<Item = (Uuid, bool, Option<&SourceCapture>)> + '_ {
+    registry.records.iter().filter_map(move |record| {
+        let branch = record.lineage.iter().any(|parent| parent.net == Some(net));
+        let chosen = resolution(record).filter(|(_, targets)| targets.binary_search(&net).is_ok()).map(|(capture, _)| capture);
+        (branch || chosen.is_some()).then_some((record.id, branch, chosen))
+    })
+}
+
+/// Add the chosen branch and its immutable capture, not today's anchors or graph membership.
+/// All fields have fixed widths (UUID, UUID, 64 lowercase digest bytes).
+fn add_resolution(digest: &mut Option<Sha256>, parent: Uuid, branch: Uuid, capture: &SourceCapture) {
+    let digest = digest.get_or_insert_with(|| {
+        let mut digest = Sha256::new();
+        digest.update(b"pcbcraft:reference-resolutions:1\0");
+        digest.update(parent.as_bytes());
+        digest
+    });
+    digest.update(branch.as_bytes());
+    digest.update(capture.capture_id.as_bytes());
+    digest.update(capture.content_digest.as_bytes());
+}
+
+/// Keep manual choices across disappearing direct branches as before, but not across resolution
+/// changes skipped between observations. Storage and transient selection use the same records.
+fn manual_branch_evidence(registry: &Registry, parent: Uuid) -> (Vec<Uuid>, Option<[u8; 32]>) {
+    let mut branches = Vec::new();
+    let mut resolutions = None;
+    for (id, branch, chosen) in net_history(registry, parent) {
+        if branch {
+            branches.push(id);
+        }
+        if let Some(capture) = chosen {
+            add_resolution(&mut resolutions, parent, id, capture);
+        }
+    }
+    (branches, resolutions.map(|digest| digest.finalize().into()))
+}
+
+/// Collect branch and resolution evidence without keeping all registry edges or rebuilding a graph.
+struct BranchFingerprint {
+    parent: Uuid,
+    branches: Option<(Uuid, Sha256)>,
+    resolutions: Option<Sha256>,
+}
+
+impl BranchFingerprint {
+    /// Keep the original domain for descendant-only reviews to avoid unnecessary re-review.
+    fn new(parent: Uuid) -> Self {
+        Self { parent, branches: None, resolutions: None }
+    }
+
+    /// Multiple provenance entries from the same child to the same parent are one branch.
+    fn branch(&mut self, id: Uuid) {
+        let (last, digest) = self.branches.get_or_insert_with(|| {
+            let mut digest = Sha256::new();
+            digest.update(b"pcbcraft:reference-branches:1\0");
+            digest.update(self.parent.as_bytes());
+            (Uuid::nil(), digest)
+        });
+        if *last != id {
+            digest.update(id.as_bytes());
+            *last = id;
+        }
+    }
+
+    /// Add an immutable explicit resolution in source UUID order.
+    fn resolution(&mut self, id: Uuid, capture: &SourceCapture) {
+        add_resolution(&mut self.resolutions, self.parent, id, capture);
+    }
+
+    /// Resolved histories cannot match old descendant-only attestations. Keep their on-disk
+    /// shape and syntax unchanged: only a deliberate review replaces an obsolete digest.
+    fn finish(self) -> Option<String> {
+        let branches = self.branches.map(|(_, digest)| digest.finalize());
+        if let Some(resolutions) = self.resolutions {
+            let mut digest = Sha256::new();
+            digest.update(b"pcbcraft:reference-branches:2\0");
+            digest.update([u8::from(branches.is_some())]);
+            if let Some(branches) = branches {
+                digest.update(branches);
+            }
+            digest.update(resolutions.finalize());
+            Some(format!("{:x}", digest.finalize()))
+        } else {
+            branches.map(|hash| format!("{hash:x}"))
+        }
+    }
 }
 
 /// Fingerprint one selected net without building all board review rows.
 fn branch_fingerprint(registry: &Registry, parent: Uuid) -> Option<String> {
-    let mut branches = lineage_branches(registry, parent).peekable();
-    branches.peek()?;
-    let mut digest = start_branch_fingerprint(parent);
-    for branch in branches {
-        digest.update(branch.as_bytes());
+    let mut digest = BranchFingerprint::new(parent);
+    for (id, branch, chosen) in net_history(registry, parent) {
+        if branch {
+            digest.branch(id);
+        }
+        if let Some(capture) = chosen {
+            digest.resolution(id, capture);
+        }
     }
-    Some(format!("{:x}", digest.finalize()))
+    digest.finish()
 }
 
-/// Bulk query for setup forms, hashing in the same registry order once. Multiple lineage entries
-/// for one parent inside one child are a single branch, even when their source anchors differ.
+/// Bulk query for setup forms, hashing the same evidence in the same registry order once.
 fn branch_fingerprints(registry: &Registry) -> BTreeMap<Uuid, String> {
     let mut digests = BTreeMap::new();
     for record in &registry.records {
         for parent in record.lineage.iter().filter_map(|source| source.net) {
-            let (last, digest) = digests.entry(parent).or_insert_with(|| (None, start_branch_fingerprint(parent)));
-            if *last != Some(record.id) {
-                digest.update(record.id.as_bytes());
-                *last = Some(record.id);
+            digests.entry(parent).or_insert_with(|| BranchFingerprint::new(parent)).branch(record.id);
+        }
+        if let Some((capture, targets)) = resolution(record) {
+            for &parent in targets {
+                digests.entry(parent).or_insert_with(|| BranchFingerprint::new(parent)).resolution(record.id, capture);
             }
         }
     }
-    digests.into_iter().map(|(parent, (_, digest))| (parent, format!("{:x}", digest.finalize()))).collect()
+    digests.into_iter().filter_map(|(parent, digest)| digest.finish().map(|hash| (parent, hash))).collect()
 }
 
 impl<'a> BoardView<'a> {

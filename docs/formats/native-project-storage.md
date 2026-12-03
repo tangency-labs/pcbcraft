@@ -380,16 +380,25 @@ are unchanged. Boards without exact reviews keep their previous write format.
   order; below means toward the back. The layers must belong to the board's
   copper stack. Adjacency and specific copper roles are not required.
 - `reviewed_lineage` optionally stores `{ "binding": selector, "branch_fingerprint": hex }`
-  when a new or changed binding selects a net with existing split descendants,
-  or when an unchanged binding is explicitly reaffirmed after a split. Selectors are
+  when a new or changed binding selects a net with existing split descendants or
+  explicit resolutions, or when an unchanged binding is explicitly reaffirmed. Selectors are
   `{ "kind": "plane_default", "layer": UUID }` or
   `{ "kind": "profile_side", "profile": UUID, "signal_layer": UUID, "side": "above" | "below" }`.
   Rows sort by kind (defaults first), then by their UUID keys and side (above first),
   and require an existing binding. The fingerprint is lowercase SHA-256 of the
   bytes `pcbcraft:reference-branches:1` followed by a zero byte, the parent UUID
   (16 bytes), and the distinct direct descendant UUIDs (16 bytes each) in sorted
-  order, including historical descendants. A mismatch requires reaffirmation,
-  not a repair on open. A missing row authorizes only a net without descendants.
+  order, including historical descendants. For a net with explicit resolutions,
+  compute a second SHA-256: `pcbcraft:reference-resolutions:1` followed by zero,
+  the parent UUID, and each historical `resolution` source pointing to the parent,
+  in source UUID order. For each source include its UUID, the retirement capture
+  UUID (16 bytes each), and its 64 ASCII content-digest bytes. The stored hash
+  is then SHA-256 of `pcbcraft:reference-branches:2`, zero, a presence byte (`0`
+  or `1`), the original descendant hash as 32 raw bytes if present, and that
+  second hash as 32 raw bytes. Old descendant-only hashes on resolved nets
+  remain readable but no longer authorize in the current reader. A mismatch
+  requires reaffirmation, not a repair on open. A missing row authorizes only
+  a net without descendants or recorded resolutions.
   Historical `{ "binding": selector, "splits_seen": n }` rows with a positive,
   bounded count remain readable and round-trip, but never authorize the binding.
   Format 68 can contain other bindings with these historical rows. The engine

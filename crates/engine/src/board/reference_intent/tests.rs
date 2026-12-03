@@ -337,7 +337,7 @@ fn surviving_uuid_requires_explicit_per_binding_reaffirmation() {
     let acknowledged = encode_documents(s.snapshot().unwrap()).unwrap();
     let native: Value = serde_json::from_slice(&acknowledged[&board_path]).unwrap();
     assert_eq!(native["format"], "pcbcraft-board/68");
-    let expected = branch_fingerprint(&s.project().unwrap().net_registry, net).unwrap();
+    let expected = descendant_only_digest(net, &[child]);
     assert_eq!(native["reference_intent"]["reviewed_lineage"], json!([{"binding":default,"branch_fingerprint":expected}]));
     let reopened = decode_documents(&acknowledged).unwrap();
     assert_eq!(pair(&reopened), (Ready, Split));
@@ -367,7 +367,7 @@ fn surviving_uuid_requires_explicit_per_binding_reaffirmation() {
     alternate.open_snapshot(branch_base);
     edit(&mut alternate, DELETE_WIRE, json!({"wire":alternate_cut}));
     assert_eq!(pair(alternate.project().unwrap()), (Split, Split));
-    let other: Vec<_> = lineage_branches(&alternate.project().unwrap().net_registry, net).collect();
+    let (other, _) = manual_branch_evidence(&alternate.project().unwrap().net_registry, net);
     assert_eq!(other.len(), 1);
     assert_ne!(other[0], child);
     let mut mixed = encode_documents(alternate.snapshot().unwrap()).unwrap();
@@ -424,4 +424,139 @@ fn surviving_uuid_requires_explicit_per_binding_reaffirmation() {
     invalid["format"] = json!("pcbcraft-board/67");
     malformed.insert(board_path, serde_json::to_vec(&invalid).unwrap());
     assert!(decode_documents(&malformed).unwrap_err().contains("exact reference review requires board format 68"));
+}
+
+/// Historical /68 descendant-only encoding, independent of the current review implementation.
+fn descendant_only_digest(net: Uuid, branches: &[Uuid]) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"pcbcraft:reference-branches:1\0");
+    digest.update(net.as_bytes());
+    for id in branches {
+        digest.update(id.as_bytes());
+    }
+    format!("{:x}", digest.finalize())
+}
+
+/// Saving a review after resolving a split cannot authorize a different resolution of that same
+/// split. Both histories have the same descendant IDs; it is the restored branch that differs.
+#[test]
+fn review_cannot_cross_resolutions_of_the_same_ambiguous_split() {
+    use crate::{
+        ADD_DRAWING, ADD_TRACKS, DELETE_ITEMS,
+        board::{plane_zone::PREVIEW_PLANE_ZONE, reference_check::CHECK},
+        nets::RESOLVE_AMBIGUITY,
+        selection::Selection,
+    };
+    use ReferenceBindingState::{Ambiguous, Ready, Split};
+
+    let mut left = Session::default();
+    left.apply("project.new", &json!({"create_board":true})).unwrap();
+    edit(&mut left, INITIALIZE_BOARD_SETUP, json!({"copper_layers":4}));
+    for x in 0..6 {
+        edit(&mut left, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":x*25_400_000,"y_nm":0}));
+    }
+    let pins = pins(&left);
+    edit(&mut left, CONNECT_PINS, json!({"from":pins[0],"to":pins[1]}));
+    let net = left.project().unwrap().net_registry.records[0].id;
+    for (a, b) in [(0, 2), (2, 3), (0, 4), (4, 5)] {
+        edit(&mut left, CONNECT_PINS, json!({"from":pins[a],"to":pins[b]}));
+    }
+
+    let view = left.project().unwrap().boards().next().unwrap();
+    let board = view.target.board;
+    let setup = view.setup().unwrap();
+    let layers: Vec<_> = setup.copper_stack().map(|row| row.layer).collect();
+    let outline = setup.layers().iter().find(|layer| layer.purpose == setup::LayerPurpose::Outline).unwrap().id;
+    let setup = json!(setup);
+    let points = [[0, 0], [5_000_000, 0], [5_000_000, 5_000_000], [0, 5_000_000]].map(|[x, y]| json!({"x_nm":x,"y_nm":y}));
+    edit(&mut left, ADD_DRAWING, json!({"board":board,"layer":outline,"points":points,"closed":true}));
+    edit(
+        &mut left,
+        ADD_TRACKS,
+        json!({"board":board,"layer":layers[0],"width_nm":250_000,
+        "points":[{"x_nm":1_000_000,"y_nm":2_000_000},{"x_nm":2_000_000,"y_nm":2_000_000}]}),
+    );
+    let track = left.project().unwrap().boards().next().unwrap().tracks()[0].id;
+    let profile = Uuid::from_u128(56);
+    let default = ReferenceBinding::PlaneDefault { layer: layers[1] };
+    let below = ReferenceBinding::ProfileSide { profile, signal_layer: layers[0], side: ReferenceSide::Below };
+    let intent = json!({"plane_defaults":[{"layer":layers[1],"net":net}],"profiles":[{"id":profile,"name":"L2 return",
+        "signals":[{"signal_layer":layers[0],"below":{"layer":layers[1],"net":net}}]}]});
+    edit(&mut left, SET_BOARD_SETUP, json!({"board":board,"setup":setup,"reference_intent":intent}));
+
+    let removed = Selection {
+        symbols: [pins[0]["symbol"].as_str().unwrap().into(), pins[1]["symbol"].as_str().unwrap().into()].into(),
+        ..Selection::default()
+    };
+    edit(&mut left, DELETE_ITEMS, json!({"items":removed}));
+    let common = left.snapshot().unwrap();
+    let path = common.board_document_path().unwrap();
+    let states = |project: &crate::Project| {
+        let view = project.boards().next().unwrap();
+        (view.reference_binding_state(default).unwrap(), view.reference_binding_state(below).unwrap())
+    };
+    let generation = |session: &Session| json!({"board":board,"layer":layers[1],"expected_revision":session.revision()});
+    let check = |session: &mut Session| {
+        session.execute(CHECK, &json!({"board":board,"track":track,"profile":profile,"expected_revision":session.revision()})).unwrap()
+    };
+    let review = json!({"board":board,"setup":setup,"review_reference_bindings":[default,below]});
+    assert_eq!(states(&common), (Ambiguous, Ambiguous));
+    let (branches, _) = manual_branch_evidence(&common.net_registry, net);
+    assert_eq!(branches.len(), 2);
+
+    edit(&mut left, RESOLVE_AMBIGUITY, json!({"net":net,"anchor":pins[2]}));
+    assert_eq!(states(left.project().unwrap()), (Split, Split));
+    edit(&mut left, SET_BOARD_SETUP, review.clone());
+    let left_snapshot = left.snapshot().unwrap();
+    assert_eq!(states(&left_snapshot), (Ready, Ready));
+    assert_eq!(left.execute(PREVIEW_PLANE_ZONE, &generation(&left)).unwrap()["plan"]["net"], json!(net));
+    assert_eq!(check(&mut left)["reference_copper"]["references"][0]["status"], "evaluated");
+    let left_docs = encode_documents(left_snapshot.clone()).unwrap();
+    assert_eq!(states(&decode_documents(&left_docs).unwrap()), (Ready, Ready));
+    let view = left_snapshot.boards().next().unwrap();
+    assert_eq!(view.reference_bindings_needing_review().count(), 0);
+    let mut manual = ManualReferenceNet::choose(view, net).unwrap();
+
+    // Exercise the previous /68 digest in the decoder: it is not a second authoring path.
+    let v1 = descendant_only_digest(net, &branches);
+    let current = branch_fingerprint(&left_snapshot.net_registry, net).unwrap();
+    assert_ne!(v1, current);
+    let mut old_docs = left_docs.clone();
+    let old_board = std::str::from_utf8(&left_docs[&path]).unwrap().replace(&current, &v1);
+    old_docs.insert(path.clone(), old_board.into_bytes());
+    let old = decode_documents(&old_docs).unwrap();
+    assert_eq!(encode_documents(old.clone()).unwrap(), old_docs);
+    assert_eq!(states(&old), (Split, Split));
+    assert!(manual.retain(old.boards().next().unwrap()), "only the board's persisted review changed");
+
+    let mut right = Session::default();
+    right.open_snapshot(common);
+    edit(&mut right, RESOLVE_AMBIGUITY, json!({"net":net,"anchor":pins[4]}));
+    let right_snapshot = right.snapshot().unwrap();
+    assert_eq!(states(&right_snapshot), (Split, Split));
+    assert_eq!(manual_branch_evidence(&left_snapshot.net_registry, net).0, branches);
+    assert_eq!(manual_branch_evidence(&right_snapshot.net_registry, net).0, branches);
+    assert_ne!(left_snapshot.net_registry.record(net).unwrap().primary, right_snapshot.net_registry.record(net).unwrap().primary);
+    assert!(!manual.retain(right_snapshot.boards().next().unwrap()), "a manual choice cannot skip across resolution histories");
+
+    // Both versions are command-authored. Combine only the independently saved board and
+    // schematic/network documents, as a folder history merge can do without touching records.
+    let mut mixed = encode_documents(right_snapshot).unwrap();
+    mixed.insert(path.clone(), left_docs[&path].clone());
+    let reopened = decode_documents(&mixed).unwrap();
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), mixed);
+    right.open_snapshot(reopened);
+    assert_eq!(states(right.project().unwrap()), (Split, Split), "a review of the other resolution is not authority");
+    assert!(right.execute(PREVIEW_PLANE_ZONE, &generation(&right)).unwrap_err().to_string().contains("split"));
+    let blocked = check(&mut right);
+    let row = &blocked["reference_copper"]["references"][0];
+    assert_eq!(row["status"], "unavailable");
+    assert!(row["reason"].as_str().unwrap().contains("saved reference binding is split"));
+    assert!(row.get("geometry").is_none());
+    assert_eq!(encode_documents(right.snapshot().unwrap()).unwrap(), mixed);
+
+    edit(&mut right, SET_BOARD_SETUP, review);
+    assert_eq!(states(right.project().unwrap()), (Ready, Ready));
+    assert_eq!(right.execute(PREVIEW_PLANE_ZONE, &generation(&right)).unwrap()["plan"]["net"], json!(net));
+    assert_eq!(check(&mut right)["reference_copper"]["references"][0]["status"], "evaluated");
 }
