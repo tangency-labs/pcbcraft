@@ -58,7 +58,7 @@ pub(crate) fn restrict_to_user(path: &std::path::Path) -> std::io::Result<()> {
                 let _ = child.kill();
                 return Err(Error::new(std::io::ErrorKind::TimedOut, "icacls did not finish in time"));
             }
-            None => std::thread::sleep(Duration::from_millis(20)),
+            None => std::thread::sleep(std::time::Duration::from_millis(20)),
         }
     }
 }
