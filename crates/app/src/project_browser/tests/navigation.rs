@@ -123,6 +123,54 @@ fn browser_rows_zoom_to_their_object_without_document_edits() {
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
 }
 
+/// A locked footprint the selection filters exclude is not selected, so a zoomed pick keeps the
+/// existing track selection and does not frame that track in place of the footprint.
+#[test]
+fn a_filtered_footprint_zoom_does_not_frame_another_selection() {
+    let mut h = project_harness(1400.0);
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}));
+    // There is no footprint lock command yet; a saved lock is the supported source.
+    let mut documents = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    for bytes in documents.values_mut() {
+        let mut document: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        if let Some(footprints) = document["footprints"].as_array_mut() {
+            footprints.iter_mut().for_each(|footprint| footprint["locked"] = json!(true));
+            *bytes = serde_json::to_vec(&document).unwrap();
+        }
+    }
+    let locked = pcbcraft_engine::persistence::decode_documents(&documents).unwrap();
+    h.state_mut().session.open_snapshot(locked);
+    h.run();
+    crate::tests::open_browser_row(&mut h, "Board Board", "Open in PCB layout");
+    click(&mut h, "Activate layer Top");
+    let layer = h.state().views.active.board.active_layer.clone().unwrap();
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::ADD_TRACKS,
+        &json!({"layer":layer,"width_nm":250_000,"points":[{"x_nm":0,"y_nm":2_540_000},{"x_nm":7_620_000,"y_nm":2_540_000}],"expected_revision":revision}),
+    );
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    h.run();
+    let project = h.state().session.project().unwrap();
+    let board = project.board_target().unwrap();
+    let view = project.board_view(board).unwrap();
+    let track = view.tracks()[0].id;
+    let footprint = view.footprints().next().unwrap();
+    let action = Action::Footprint { board, id: footprint.id, at: footprint.position, zoom: true };
+    h.state_mut().views.active.board.tracks.selected = std::collections::BTreeSet::from([track]);
+    h.state_mut().views.active.filters.include_locked = false;
+    let zoom = h.state().views.active.camera.zoom();
+    let ctx = h.ctx.clone();
+    let source = h.state().views.active.id();
+    h.state_mut().queue_view_action(&ctx, source, ViewAction::Browse(action));
+    h.state_mut().finish_view_actions(&ctx);
+    assert!(h.state().views.active.board.selection.is_empty());
+    assert_eq!(h.state().views.active.board.tracks.selected, std::collections::BTreeSet::from([track]));
+    assert_eq!(h.state().views.active.camera.zoom(), zoom);
+}
+
 /// A Browser tree fold, header collapse and visibility toggle are presentation changes. The
 /// shared visibility flag applies to PCB too, with Layers remaining available beneath it.
 #[test]

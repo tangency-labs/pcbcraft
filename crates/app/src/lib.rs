@@ -1645,9 +1645,11 @@ impl PcbApp {
             }
             Action::Inspection { source, modifiers } => self.pick_browser_inspection(source, modifiers),
             Action::Footprint { id, at, zoom, .. } => {
-                self.views.select_board(std::collections::BTreeSet::from([id]), &self.session, self.preferences.selection_follow);
+                self.views.select_board(std::collections::BTreeSet::from([id.clone()]), &self.session, self.preferences.selection_follow);
                 self.views.active.camera.request_center(at);
-                if zoom {
+                // Selection filters can refuse a locked footprint and keep another selection,
+                // which Zoom to selection must not frame instead.
+                if zoom && self.views.active.board.selection.contains(&id) {
                     let _ = self.zoom_to_selection(ctx, view);
                 }
             }
