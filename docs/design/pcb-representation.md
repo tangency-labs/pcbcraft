@@ -265,6 +265,17 @@ behind the same calculation interface. Altium [distinguishes its field solver
 from closed-form calculators](https://www.altium.com/documentation/knowledge-base/altium-designer/validate-transmission-impedance-computed-in-layer-stack);
 an initial estimate here must not claim equivalent accuracy.
 
+For the first explicit-section comparison (#257), keep the numerical estimate
+separate from the routing decision. The method owns applicability and supplies
+an impedance interval only when it has a supported error model. The shared
+engine comparison takes that interval and the requested band in ohms, both
+closed. It returns **keep** if the whole interval fits, **change** if the two
+are disjoint, or **too close to call** otherwise. Just touching from outside
+is not enough for either verdict. Missing or unsupported estimates stay
+separate from the three outcomes; do not substitute the point estimate or a
+default error allowance. This comparison does not certify reference copper or
+manufactured boards and does not authorize a route edit.
+
 After review, accepted width and pair spacing feed the shared net/class routing
 rules. Minimum clearance and fabrication limits remain separate constraints:
 an impedance calculation cannot override them. Material, thickness or profile
