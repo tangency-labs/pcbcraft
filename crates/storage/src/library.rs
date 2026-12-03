@@ -439,14 +439,23 @@ pub(crate) fn install(bytes: &[u8], destination: &Path, allowed: Destination) ->
     use std::io::Write;
     let documents = NativeSource::bundle_documents(bytes)?;
     let source = NativeSource::load(&documents)?;
-    let parent = destination.parent().ok_or("Installation requires a destination folder")?;
-    let parent = fs::canonicalize(parent).map_err(|e| e.to_string())?;
-    let name = destination.file_name().filter(|name| *name != "." && *name != "..").ok_or("Choose a new folder name")?;
-    let destination = parent.join(name);
-    let created = match fs::create_dir(&destination) {
-        Ok(()) => true,
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && allowed == Destination::NewOrEmptyFolder => false,
-        Err(error) => return Err(format!("Choose an unused destination; no existing folder is overwritten: {error}")),
+    // A folder to create needs a parent and a name. A root such as `\\server\share\` has
+    // neither, but may still be chosen as an existing empty folder.
+    let named = destination.parent().zip(destination.file_name().filter(|name| *name != "." && *name != ".."));
+    let (destination, parent, created) = match named {
+        Some((parent, name)) => {
+            let parent = fs::canonicalize(parent).map_err(|e| e.to_string())?;
+            let destination = parent.join(name);
+            let created = match fs::create_dir(&destination) {
+                Ok(()) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && allowed == Destination::NewOrEmptyFolder => false,
+                Err(error) => return Err(format!("Choose an unused destination; no existing folder is overwritten: {error}")),
+            };
+            (destination, Some(parent), created)
+        }
+        None if allowed == Destination::NewOrEmptyFolder => (destination.to_owned(), None, false),
+        None if destination.parent().is_none() => return Err("Installation requires a destination folder".into()),
+        None => return Err("Choose a new folder name".into()),
     };
     let not_a_folder = || "Choose a folder for the library; this path is a file or a link. Nothing was written.".to_owned();
     let root = super::bound::Directory::open(&destination)
@@ -498,7 +507,10 @@ pub(crate) fn install(bytes: &[u8], destination: &Path, allowed: Destination) ->
         }
         // Only a folder this call made is a new entry in the parent. A chosen empty folder's
         // parent is unchanged and may be writable without being readable.
-        if created { super::folder::sync_dir(&parent) } else { Ok(()) }
+        match (&parent, created) {
+            (Some(parent), true) => super::folder::sync_dir(parent),
+            _ => Ok(()),
+        }
     };
     if let Err(error) = write() {
         // Newest first, so files go before the subfolders that held them.
@@ -507,8 +519,8 @@ pub(crate) fn install(bytes: &[u8], destination: &Path, allowed: Destination) ->
                 if *is_folder { folder.remove_dir(name) } else { folder.remove_file(name) }
             },
         );
-        if created && cleanup.is_ok() {
-            cleanup = super::bound::Directory::open(&parent).and_then(|parent| parent.remove_dir(&name.to_string_lossy()));
+        if let (Some(parent), Some(name), true, true) = (&parent, destination.file_name(), created, cleanup.is_ok()) {
+            cleanup = super::bound::Directory::open(parent).and_then(|parent| parent.remove_dir(&name.to_string_lossy()));
         }
         return match cleanup {
             Ok(()) => Err(error),
