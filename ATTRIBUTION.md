@@ -287,6 +287,22 @@ workspace tile and edge-anchored cards; SolidCraft's application panel runtime
 and saved workspace layouts are not imported. The toolkit revision was already a dependency, so this adds no
 package or third-party content.
 
+The canvas navigation bar in `crates/chrome/src/canvas_navigation.rs` (#773)
+follows SolidCraft's bottom navigation bar in `crates/ui-kit/src/nav_bar.rs` and
+its catalogue in `crates/ui-egui/src/navigation_slots.rs` at revision
+`de3c68956eebed3aa0ac0ba26e91492fa6adaea8` (MIT OR Apache-2.0, copyright (c)
+2026 SolidCraft contributors). It measures the bar with the pinned toolkit's
+`nav_bar_layout::measure` and draws its surface, buttons and More menu with the
+toolkit's navigation components. PCBcraft adapts the hover delay and placement
+from `crates/ui-kit/src/navigation_menu.rs` and uses the standard toolkit tooltip
+frame. The per-slot loop gives disabled buttons the proper input state. PCBcraft supplies its own four
+zoom slots and leaves out the customisable bar and its context menu. The
+`zoom_in`, `zoom_out` and `zoom_selection` masters in
+`crates/chrome/assets/navigation/` keep the magnifier of SolidCraft's
+`crates/look/icons/design/svg/flat/zoom.svg` at the same revision and add a
+plus, a minus or a filled square. The toolkit and look revision was already a
+dependency, so this adds no package.
+
 `crates/craft-agents/` recreates SolidCraft's agent chat core from
 `crates/ui-egui/src/agent_chat/` at `c553365a2197a689e749389a6fbf707a38df9b61`
 (MIT OR Apache-2.0, copyright (c) 2026 SolidCraft contributors) until SolidCraft

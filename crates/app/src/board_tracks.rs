@@ -1010,8 +1010,14 @@ pub(super) fn interact(
                 segments: Vec::new(),
                 vias: vec![at],
             });
-            let mut params =
-                json!({"at":at,"via_diameter_nm":state.via_diameter_nm,"via_drill_nm":state.via_drill_nm,"expected_revision":source.revision});
+            // Leave defaults to the engine, which can discover a zone net during placement.
+            let mut params = json!({"at":at,"expected_revision":source.revision});
+            if let Some(diameter) = state.via_diameter_override {
+                params["via_diameter_nm"] = json!(diameter);
+            }
+            if let Some(drill) = state.via_drill_override {
+                params["via_drill_nm"] = json!(drill);
+            }
             if let Some(target) = &state.via_target {
                 params["target"] = json!(target);
             }

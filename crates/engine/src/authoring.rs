@@ -4,6 +4,7 @@ pub mod ball_grid;
 mod basics_tests;
 pub mod courtyard;
 mod operations;
+pub mod pin_edit;
 pub mod pin_table;
 pub mod publishing;
 #[cfg(test)]
@@ -385,6 +386,10 @@ pub enum Action {
     },
     ReplaceMany {
         primitives: BTreeMap<u64, Primitive>,
+    },
+    /// Change, add and remove symbol pins in any unit as one transaction, keeping terminal numbers.
+    EditPins {
+        changes: Vec<pin_edit::PinChange>,
     },
     /// Renumber explicitly selected logical pins simultaneously, including shared unit appearances.
     RemapPins {
@@ -1155,6 +1160,7 @@ impl Session {
                         }
                         next.objects.extend(primitives);
                     }
+                    Action::EditPins { changes } => pin_edit::apply(&mut next, changes, &mut cursor)?,
                     Action::RemapPins { pins } => remap::apply(&mut next, &pins)?,
                     Action::Delete { objects } => {
                         if objects.is_empty() {
@@ -1355,6 +1361,7 @@ fn action_name(action: &Action) -> &'static str {
         Action::Insert { .. } => "insert",
         Action::Replace { .. } => "replace",
         Action::ReplaceMany { .. } => "replace_many",
+        Action::EditPins { .. } => "edit_pins",
         Action::RemapPins { .. } => "remap_pins",
         Action::Delete { .. } => "delete",
         Action::Transform { .. } => "transform",

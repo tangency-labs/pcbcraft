@@ -317,6 +317,7 @@ enum Dialog {
     LibraryCourtyard(Box<library_editors::courtyard::CourtyardDraft>),
     LibraryPinRemap(Box<library_editors::remap::Draft>),
     LibraryPinTable(Box<library_editors::pin_table::Draft>),
+    LibraryPinList(Box<library_editors::pin_list::Draft>),
     LibraryPublish(library_editors::publishing::Draft),
     PartReference(Box<part_documents::picker::State>),
     NewLibrary(library_editors::publishing::NewLibrary),
@@ -1429,12 +1430,7 @@ impl PcbApp {
         // Zoom steps and Zoom to selection drive the sheet or board camera; other panes keep Fit.
         let active = &self.views.active;
         let canvas = has_project && !active.auxiliary();
-        let selected = canvas
-            && if schematic {
-                !active.schematic.selection.is_empty() || active.schematic.selected_hierarchy.is_some()
-            } else {
-                board_clipboard::any_selected(&active.board)
-            };
+        let selected = canvas && active.any_selected();
         let tool =
             |icon, label, description, shortcut, enabled| RibbonTool { icon, label, description, shortcut, enabled, active: false, menu_check: None };
         let mut navigate = vec![
@@ -2743,6 +2739,7 @@ impl PcbApp {
             Dialog::LibraryCourtyard(draft) => self.library_courtyard_dialog(ctx, draft),
             Dialog::LibraryPinRemap(draft) => self.library_pin_remap_dialog(ctx, draft),
             Dialog::LibraryPinTable(draft) => self.library_pin_table_dialog(ctx, draft),
+            Dialog::LibraryPinList(draft) => self.library_pin_list_dialog(ctx, draft),
             Dialog::Footprint(edit) => self.footprint_assignment_dialog(ctx, *edit),
             Dialog::BoardUpdate(edit) => self.board_update_dialog(ctx, edit),
             Dialog::Annotate(edit) => self.annotation_dialog(ctx, edit),

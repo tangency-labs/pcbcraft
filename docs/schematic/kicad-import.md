@@ -56,6 +56,24 @@ Unsupported pad geometry, a board-only pad with an explicit net, or an
 unmatched footprint without that designation stops the import with a source
 reference.
 
+The board importer resolves solder-mask and paste clearances from the pad,
+footprint and board setup, in that order. For board formats older than
+`20240202`, a written zero in a pad or footprint inherits the next setting.
+On later formats it overrides that setting. Paste combines its absolute
+clearance with its relative clearance along each pad axis. Copper-derived
+openings follow later copper edits when the clearances leave the copper shape
+and size intact. Openings that differ from the copper land are pinned as native
+geometry. Paste openings on plated through-hole pads are pinned even when they
+match the copper. Pads on process layers only keep their written shape and size.
+If a clearance closes an opening, the imported pad keeps the opening
+omitted. The report names any non-plated hole or layered copper pad stack whose
+clearance was left out. Unsupported aperture geometry stops import with the
+footprint, pad and process layer in the error.
+
+The clearance rules were checked against KiCad 10.0.8 Gerber exports from
+hand-written boards, including the two file versions at the zero-override
+boundary. The importer uses independently implemented geometry.
+
 A custom SMD pad with one filled, strictly convex polygon can be imported when
 its circular anchor lies entirely inside the stroked polygon. The converter
 keeps the pad number, outline, stroke, orientation and source layer membership.

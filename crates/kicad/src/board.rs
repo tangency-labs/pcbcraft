@@ -7,12 +7,14 @@ use crate::{
 use std::collections::BTreeMap;
 
 mod outline;
+mod process;
 mod routing;
 mod silkscreen;
 pub use silkscreen::{SilkPolygon, SilkText};
 mod stackup;
 mod zones;
 pub use outline::Edge;
+pub use process::ProcessClearances;
 pub use routing::{Route, RouteGeometry};
 pub use stackup::{StackLayer, Stackup};
 pub use zones::{CachedFill, PourKeepout, Zone, ZoneConnection};
@@ -34,6 +36,8 @@ pub struct Board {
     pub routes: Vec<Route>,
     pub edges: Vec<Edge>,
     pub stackup: Stackup,
+    /// Default mask and paste settings from board setup.
+    pub process_clearances: ProcessClearances,
     pub silk_polygons: Vec<SilkPolygon>,
     pub silk_text: Vec<SilkText>,
     pub zones: Vec<Zone>,
@@ -57,6 +61,8 @@ pub struct Footprint {
     pub board_only: bool,
     pub pads: Vec<Pad>,
     pub artwork: Vec<Artwork>,
+    /// Aperture overrides shared by the footprint's pads.
+    pub process_clearances: ProcessClearances,
 }
 
 /// An unfilled local footprint graphic on a named KiCad layer.
@@ -113,6 +119,8 @@ pub struct Pad {
     pub net: Option<PadNet>,
     /// Additional per-layer geometry, distinct from the authored default land and drill.
     pub padstack: Option<PadStack>,
+    /// Aperture overrides belonging to this pad.
+    pub process_clearances: ProcessClearances,
 }
 
 /// Pad-local polygon geometry, including the authored closed boundary stroke.
@@ -155,7 +163,8 @@ pub enum PadNet {
     CodeAndName { code: u32, name: String },
 }
 
-/// Read embedded footprints and routed copper. A malformed record stops the read with its source address.
+/// Read embedded footprints, routed copper and default process clearances. Malformed or repeated
+/// setup fields stop the read with the field name. Invalid footprint and pad records include their address.
 pub fn read_board(text: &str) -> Result<Board, Error> {
     if text.len() > MAX_BYTES {
         return Err(Error::TooLarge(format!("the board is larger than {} MiB", MAX_BYTES >> 20)));
@@ -178,6 +187,7 @@ pub fn read_board(text: &str) -> Result<Board, Error> {
     let mut zone_index = 0;
     let mut fill_budget = zones::FillBudget::default();
     let mut stack = Stackup::default();
+    let mut process_clearances = ProcessClearances::default();
     let mut saw_general = false;
     let mut saw_setup = false;
     let mut pad_count = 0;
@@ -223,6 +233,8 @@ pub fn read_board(text: &str) -> Result<Board, Error> {
                     return Err(Error::InvalidRecord("board has repeated setup records".into()));
                 }
                 stack.layers = stackup::read(&item, &mut notes)?.unwrap_or_default();
+                process_clearances = ProcessClearances::board_setup(&item)
+                    .map_err(|field| Error::InvalidRecord(format!("board setup has an invalid or repeated {field}")))?;
             }
             Some("segment" | "arc" | "via") => routes.push(&item, &mut notes)?,
             Some("net") => {
@@ -292,6 +304,7 @@ pub fn read_board(text: &str) -> Result<Board, Error> {
         routes: routes.items,
         edges,
         stackup: stack,
+        process_clearances,
         silk_polygons,
         silk_text,
         zones,
@@ -301,7 +314,8 @@ pub fn read_board(text: &str) -> Result<Board, Error> {
     })
 }
 
-/// Resolve the diagnostic reference separately from the geometry so a bad pad names its footprint.
+/// Read the placement and its local clearance overrides. Invalid footprint settings name the
+/// footprint, and invalid pad settings also include the pad number or record index.
 fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes) -> Result<Footprint, Error> {
     let reference_properties = node.all("property").filter(|p| p.text(0) == Some("Reference"));
     let mut references = reference_properties.peekable();
@@ -332,6 +346,7 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes) -> Result<Fo
     let uuid = source_id(node).map_err(bad)?;
     let schematic_path = optional_word(node, "path").map_err(bad)?.map(str::to_owned);
     let board_only = node.all("attr").any(|attributes| attributes.flag("board_only"));
+    let process_clearances = ProcessClearances::local(node, true).map_err(bad)?;
     let mut pads = Vec::new();
     for pad in node.all("pad") {
         if pads.len() == MAX_PADS_PER_FOOTPRINT {
@@ -372,7 +387,7 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes) -> Result<Fo
             }
         }
     }
-    Ok(Footprint { library_id, reference: reference.to_owned(), layer, at, uuid, schematic_path, board_only, pads, artwork })
+    Ok(Footprint { library_id, reference: reference.to_owned(), layer, at, uuid, schematic_path, board_only, pads, artwork, process_clearances })
 }
 
 /// Decode supported unfilled geometry, retaining unknown and filled shapes as reported omissions.
@@ -409,17 +424,14 @@ fn read_artwork(node: &Node<'_>) -> Option<Artwork> {
     Some(Artwork { layer, stroke_nm, shape })
 }
 
-/// Identify settings that require separate conversion at the footprint or pad level.
+/// Identify unsupported settings such as unused copper removal, thermal rules and machining.
+/// Mask margin, paste margin and paste ratio are read separately and produce no omission note here.
 fn has_manufacturing_settings(node: &Node<'_>) -> bool {
     node.args().iter().any(|item| {
         matches!(
             item.head(),
             Some(
-                "solder_mask_margin"
-                    | "solder_paste_margin"
-                    | "solder_paste_margin_ratio"
-                    | "solder_paste_ratio"
-                    | "remove_unused_layers"
+                "remove_unused_layers"
                     | "remove_unused_layer"
                     | "keep_end_layers"
                     | "zone_connect"
@@ -436,7 +448,8 @@ fn has_manufacturing_settings(node: &Node<'_>) -> bool {
     })
 }
 
-/// Read physical pad geometry, retaining source numbering and attachment as separate data.
+/// Read physical geometry, attachment and local mask and paste overrides. A malformed or
+/// repeated field, or a footprint-only paste ratio token, is returned to the caller for an addressed error.
 fn read_pad(node: &Node<'_>) -> Result<Pad, &'static str> {
     let number = node.text(0).ok_or("number")?.to_owned();
     let kind = match node.text(1) {
@@ -463,9 +476,10 @@ fn read_pad(node: &Node<'_>) -> Result<Pad, &'static str> {
     let net = read_net(node)?;
     let uuid = source_id(node)?;
     let padstack = unique(node, "padstack")?.map(read_padstack).transpose()?;
+    let process_clearances = ProcessClearances::local(node, false)?;
     let altered_shape = ["options", "primitives", "chamfer", "rect_delta"].iter().any(|key| node.child(key).is_some());
     let polygon = if shape == "custom" { read_pad_polygon(node) } else { None };
-    Ok(Pad { number, uuid, kind, shape, altered_shape, polygon, at, size_nm, layers, roundrect_ratio, drill, net, padstack })
+    Ok(Pad { number, uuid, kind, shape, altered_shape, polygon, at, size_nm, layers, roundrect_ratio, drill, net, padstack, process_clearances })
 }
 
 /// Recognize one filled polygon with its original stroke. Other custom primitives keep

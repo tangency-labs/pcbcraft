@@ -1109,6 +1109,49 @@ mod command {
             assert!((drop - expected).abs() < 1e-6, "drop was {drop}, expected {expected}");
         }
 
+        /// A straight chord crossing the same arc twice forms parallel copper
+        /// paths between the two junctions: the tree refuses instead of
+        /// estimating through a single junction, per the review round.
+        #[test]
+        fn a_straight_crossing_an_arc_twice_is_unsupported() {
+            let mut session = routed_fixture();
+            let board = view(&session).target.board;
+            let layer = copper_layers(&session)[0];
+            known_thickness(&mut session, board);
+            let (_, pads, target) = net_pads(&session);
+            let (source, load) = (pads[0].1.clone(), pads[2].1.clone());
+            let (a, b) = (pads[0].2, pads[2].2);
+            let center = crate::schematic::Point { x_nm: (a.x_nm + b.x_nm) / 2, y_nm: a.y_nm };
+            let arc = json!({
+                "id": uuid::Uuid::from_u128(0x72636170_0000_4000_8000_000000000006),
+                "layer": layer,
+                "width_nm": 200_000,
+                "center": center,
+                "start": a,
+                "end": b,
+                "direction": "clockwise"
+            });
+            // A via-assigned chord 4 mm above the arc's center crosses the
+            // semicircle at two distinct angles inside the sweep.
+            let radius = ((b.x_nm - a.x_nm) / 2) as f64;
+            let chord_y = center.y_nm - 4_000_000;
+            let half_chord = (radius * radius - 4_000_000_f64 * 4_000_000_f64).sqrt();
+            let chord_start = crate::schematic::Point { x_nm: center.x_nm - half_chord as i64 - 500_000, y_nm: chord_y };
+            let chord_end = crate::schematic::Point { x_nm: center.x_nm + half_chord as i64 + 500_000, y_nm: chord_y };
+            session.apply(crate::ADD_VIA, &json!({"board":board,"target":target,"at":chord_start,"via_diameter_nm":500_000,"via_drill_nm":300_000,"expected_revision":session.revision()})).unwrap();
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layer,"points":[chord_start,chord_end],"width_nm":200_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            session.apply(crate::board::arc::SET_ARCS, &json!({"board":board,"arcs":[arc],"expected_revision":session.revision()})).unwrap();
+            let reply = drop_query(&mut session, &target, &source, &[(load.clone(), "0.5")]).unwrap();
+            let report = &reply["voltage_drop"];
+            assert_eq!(report["status"], "unsupported", "reasons: {}", report["reasons"]);
+            assert!(report["reasons"][0].as_str().unwrap().contains("crosses the same arc twice"), "reasons: {}", report["reasons"]);
+        }
+
         /// A comb of one thousand teeth splits the spine at every contact and the
         /// shared listing budget reports the totals with the omitted remainder.
         #[test]

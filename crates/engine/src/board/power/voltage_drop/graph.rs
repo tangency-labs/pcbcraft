@@ -536,7 +536,7 @@ fn junction(
     right: &crate::board::clearance::Object,
     tracks: &BTreeMap<Uuid, &Track>,
     arcs: &BTreeMap<Uuid, &ArcTrack>,
-) -> ((Point, Point), f64) {
+) -> ((Point, Point), f64, bool) {
     let (left_arc, right_arc) = (left.contour.arc_geometry(), right.contour.arc_geometry());
     if left_arc.is_none() && right_arc.is_none() {
         let straight = |item: &crate::board::clearance::Object| -> Option<(Point, Point)> {
@@ -546,17 +546,17 @@ fn junction(
         if let (Some(a), Some(b)) = (straight(left), straight(right)) {
             let ((ax, ay), (bx, by), gap) = core_pair(a, b);
             let to_point = |(x, y): (f64, f64)| Point { x_nm: x.round() as i64, y_nm: y.round() as i64 };
-            return ((to_point((ax, ay)), to_point((bx, by))), gap);
+            return ((to_point((ax, ay)), to_point((bx, by))), gap, false);
         }
         // Lands and other contours fall back to the shared display point; pads
         // and vias join at their own nodes regardless of the contact position.
         let shared = left.contour.gap_midpoint(&right.contour);
-        return ((shared, shared), 0.);
+        return ((shared, shared), 0., false);
     }
     let Some(arc) = left_arc.or(right_arc) else {
         // Unreachable: the straight pair returned before this arm.
         let shared = left.contour.gap_midpoint(&right.contour);
-        return ((shared, shared), 0.);
+        return ((shared, shared), 0., false);
     };
     let other = if left_arc.is_some() { right } else { left };
     let (cx, cy) = arc.center();
@@ -566,22 +566,30 @@ fn junction(
             Some((Some(track), _)) => {
                 let mut points = vec![(track.start.x_nm as f64, track.start.y_nm as f64), (track.end.x_nm as f64, track.end.y_nm as f64)];
                 // A straight centerline crossing the arc meets it exactly at the
-                // line-circle intersection, which joins the endpoint witnesses.
+                // line-circle intersections. Two distinct hits inside the sweep form
+                // a loop with the arc between them — parallel copper the tree must
+                // refuse rather than estimate through one junction.
                 let (sx, sy) = (track.start.x_nm as f64 - cx, track.start.y_nm as f64 - cy);
                 let (dx, dy) = (track.end.x_nm as f64 - track.start.x_nm as f64, track.end.y_nm as f64 - track.start.y_nm as f64);
                 let (a, b, c) = (dx * dx + dy * dy, 2. * (sx * dx + sy * dy), sx * sx + sy * sy - arc.radius() * arc.radius());
                 let discriminant = b * b - 4. * a * c;
+                let mut crossings: Vec<(f64, f64)> = Vec::new();
                 if a > 0. && discriminant >= 0. {
                     for root in [(-b - discriminant.sqrt()) / (2. * a), (-b + discriminant.sqrt()) / (2. * a)] {
                         if (0. ..=1.).contains(&root) {
                             let (px, py) = (cx + sx + root * dx, cy + sy + root * dy);
                             let angle = (py - cy).atan2(px - cx);
                             if arc.contains_angle(angle) {
-                                points.push((px, py));
+                                crossings.push((px, py));
                             }
                         }
                     }
                 }
+                if crossings.len() == 2 && (crossings[0].0 - crossings[1].0).hypot(crossings[0].1 - crossings[1].1) > CENTERLINE_MEET_NM {
+                    let shared = left.contour.gap_midpoint(&right.contour);
+                    return ((shared, shared), 0., true);
+                }
+                points.extend(crossings);
                 points
             }
             Some((_, Some(arc_track))) => {
@@ -611,7 +619,7 @@ fn junction(
     let ((px, py), (wx, wy)) = (projected, point);
     let arc_point = Point { x_nm: px.round() as i64, y_nm: py.round() as i64 };
     let witness = Point { x_nm: wx.round() as i64, y_nm: wy.round() as i64 };
-    if left_arc.is_some() { ((arc_point, witness), gap) } else { ((witness, arc_point), gap) }
+    if left_arc.is_some() { ((arc_point, witness), gap, false) } else { ((witness, arc_point), gap, false) }
 }
 
 /// Clamp an angle into the arc's swept range, keeping the nearer end.
@@ -644,7 +652,11 @@ fn join_pair(
     arcs: &BTreeMap<Uuid, &ArcTrack>,
 ) -> Result<(), CommandError> {
     let (left, right) = (&geometry.items[a], &geometry.items[b]);
-    let ((left_point, right_point), witness_gap) = junction(left, right, tracks, arcs);
+    let ((left_point, right_point), witness_gap, parallel_pair) = junction(left, right, tracks, arcs);
+    if parallel_pair {
+        builder.refusal("a track crosses the same arc twice, forming parallel copper paths");
+        return Ok(());
+    }
     let contact_node = |builder: &mut Builder, item_index: usize| -> Result<Option<usize>, CommandError> {
         let item = &geometry.items[item_index];
         match item.kind {
