@@ -298,7 +298,6 @@ fn what_would_change_connections_refuses_the_whole_file() {
     let sheet = r#"(sheet (at 0 0) (size 10 10) (property "Sheetname" "A") (property "Sheetfile" "a.kicad_sch"))"#;
     assert!(refused(sheet).contains("sub-sheet"));
     assert!(refused("(bus (pts (xy 0 0) (xy 5 0)))").contains("buses"));
-    assert!(refused(r#"(hierarchical_label "X" (at 0 0 0))"#).contains("hierarchical labels"));
     assert!(refused(&wire(&[(0.0, 0.0), (2.54, 2.54)])).contains("diagonal"));
     assert!(refused(&place("T:Missing", "U1", 0.0, 0.0, 0, "")).contains("doesn't hold"));
     assert!(refused(&place("T:R", "R1", 0.0, 0.0, 45, "")).contains("quarter turn"));
@@ -1499,4 +1498,77 @@ fn imported_field_visibility_and_text_geometry_survive_native_reopen() {
     assert_eq!(rotated.field_layout["reference"].align, crate::schematic::TextAlign::Start);
     assert_eq!(project.net_labels()[0].text.as_ref().unwrap().height_nm, 750_000);
     assert_eq!(encode_documents(project).unwrap(), saved);
+}
+
+#[test]
+fn a_lone_sub_sheet_imports_its_hierarchical_labels_as_local_labels_with_the_nets_kicad_exports() {
+    // A child sheet given on its own: KiCad joins each hierarchical label to the same-named power
+    // symbol and local label on the sheet (GND, +12V_COIL, /DRIVE).
+    let (text, xml) = kicad10("relay-sheet-kicad10");
+    let imported = import(&text, "Relays").unwrap();
+    let reopened = decode_documents(&encode_documents(imported.project.clone()).unwrap()).unwrap();
+    let expected = kicad_partition(&xml);
+    assert!(expected.contains(&net(&["R1.2", "R2.2"])) && expected.contains(&net(&["R3.1", "R4.1"])), "{expected:?}");
+    for project in [&imported.project, &reopened] {
+        assert_eq!(partition(project), expected);
+        assert_eq!(named_nets(project), kicad_named_nets(&xml));
+    }
+    let report: Vec<_> = imported.report.notes().collect();
+    assert!(report.contains(&("hierarchical labels imported as local labels (the sheet has no parent sheet)", 3)), "{report:?}");
+}
+
+#[test]
+fn a_sub_sheet_under_its_root_joins_hierarchical_labels_to_same_named_power_symbols() {
+    let (root, xml) = kicad10("relay-root-kicad10");
+    let (child, _) = kicad10("relay-sheet-kicad10");
+    let occurrences = hierarchy::load("relay-root-kicad10.kicad_sch", |file, _| match file {
+        "relay-root-kicad10.kicad_sch" => Ok(root.clone()),
+        "relay-sheet-kicad10.kicad_sch" => Ok(child.clone()),
+        other => Err(format!("missing {other}")),
+    })
+    .unwrap();
+    let project = hierarchy::import(&occurrences, "Relays").unwrap().project;
+    let expected = kicad_partition(&xml);
+    assert!(expected.contains(&net(&["R1.1", "R2.1"])) && expected.contains(&net(&["R1.2", "R2.2"])), "{expected:?}");
+    // Every sheet's pins, power symbols left out as KiCad's netlist leaves them out.
+    let connectivity = project.electrical_connectivity();
+    let pin = |t: &Terminal| format!("{}.{}", project.reference(project.all_symbols().find(|s| s.ordinal == t.symbol).unwrap()), t.number());
+    let found: BTreeSet<BTreeSet<String>> = connectivity
+        .nets
+        .iter()
+        .map(Vec::as_slice)
+        .chain(connectivity.unconnected.iter().map(std::slice::from_ref))
+        .map(|net| net.iter().map(pin).filter(|p| !p.starts_with('#')).collect::<BTreeSet<_>>())
+        .filter(|net| !net.is_empty())
+        .collect();
+    assert_eq!(found, expected);
+}
+
+#[test]
+fn a_name_clash_names_the_hierarchical_label_as_such() {
+    // A global label and a hierarchical label of one name are still refused, by their own kinds.
+    let items =
+        [place("T:R", "R1", 0.0, 0.0, 0, ""), r#"(global_label "SIG" (at 0 -3.81 0)) (hierarchical_label "SIG" (at 0 3.81 0))"#.into()].concat();
+    let refused = import(&file(&items), "Clash");
+    assert!(
+        matches!(&refused, Err(CommandError::InvalidParams(m)) if m.contains("`SIG` is used by a global label and a hierarchical label")),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn a_local_or_hierarchical_label_joins_the_same_named_power_symbol_on_its_sheet() {
+    // KiCad merges strongly driven subgraphs on one sheet whose names match without the sheet
+    // path (connection_graph.cpp), so the label and the power symbol are one net.
+    for kind in ["label", "hierarchical_label"] {
+        let items = [
+            place("T:R", "R1", 0.0, 0.0, 0, ""),
+            place("T:R", "R2", 10.16, 0.0, 0, ""),
+            place("power:GND", "#PWR01", 10.16, 3.81, 0, ""),
+            format!(r#"({kind} "GND" (at 0 3.81 0))"#),
+        ]
+        .concat();
+        let imported = import(&file(&items), "Join").unwrap();
+        assert!(nets(&imported.project).contains(&net(&["#PWR01.1", "R1.2", "R2.2"])), "{kind}: {:?}", nets(&imported.project));
+    }
 }

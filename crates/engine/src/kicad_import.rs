@@ -7,8 +7,9 @@
 //! ever receives the finished project, as one undoable step, or nothing.
 //!
 //! The import is exact or refused. Whatever would change which pins connect refuses the whole
-//! file with a list of up to 20 reasons: sub-sheets, buses, hierarchical labels, diagonal wires, symbols
-//! the native format can't represent, and parts shown in another body style than the normal one.
+//! file with a list of up to 20 reasons: sub-sheets, buses, diagonal wires, symbols the native format
+//! can't represent, and parts shown in another body style than the normal one. A sheet given on its
+//! own may be a sub-sheet: with no parent sheet, its hierarchical labels are imported as local labels.
 //! The finished project
 //! is checked against KiCad's nets, worked out from the file alone. Text, drawings and other
 //! appearance the native model doesn't hold are left out and listed in the [`Report`].
@@ -71,6 +72,9 @@ struct ImportedComponent {
 const SOURCE: &str = "kicad-import";
 /// The report line for a paper the sheet can't take where the file puts it.
 const PAPER_REPLACED: &str = "paper sizes other than A4 to A1 replaced by the smallest that holds the drawing";
+/// The report line for the hierarchical labels of a sheet imported on its own. With no parent sheet
+/// KiCad joins them by name on the sheet only, as local labels.
+const PARENTLESS: &str = "hierarchical labels imported as local labels (the sheet has no parent sheet)";
 /// The report line for a drawing that reaches past the paper the import could give it.
 const PAPER_SHORT: &str = "drawings reaching past the replacement paper";
 
@@ -259,6 +263,9 @@ fn import_sheet(
         }
     }
     refuse_unsupported(&schematic, &mut refusals);
+    if !hierarchical {
+        report.add(PARENTLESS, schematic.labels.iter().filter(|l| l.kind == LabelKind::Hierarchical).count());
+    }
     report.add("sheet texts left out", schematic.texts.len());
     report.add("sheet drawings left out", schematic.graphics.len());
 
@@ -425,6 +432,8 @@ fn file_nets(
                     contacts.labels.push(("local", value.to_owned(), at));
                 } else {
                     contacts.power.push(((index, number.clone()), value.to_owned()));
+                    // KiCad joins it to labels of its name on its sheet too (see `refuse_name_clashes`).
+                    contacts.labels.push(("local", value.to_owned(), at));
                 }
             }
             cuts.insert(at);
@@ -542,14 +551,25 @@ fn is_power_flag(symbol: &pcbcraft_kicad::schematic::LibSymbol) -> bool {
     symbol.power && only.is_some_and(|p| p.electrical == pcbcraft_kicad::schematic::Electrical::PowerOut && symbols::valid_number(&p.number))
 }
 
-/// Refuse a net name used by more than one kind of named marker: local labels, global labels,
-/// power symbols and local power symbols (KiCad 10's `(power local)`). The hierarchy importer
-/// handles per-occurrence naming for local and global labels and local power symbols. Other
-/// mixes keep the existing conservative check.
+/// Refuse a net name used by more than one kind of named marker: local, hierarchical and global
+/// labels, power symbols and local power symbols (KiCad 10's `(power local)`).
+///
+/// A local or hierarchical label joins a power symbol of its name on its sheet. That is KiCad's
+/// rule for names on one sheet, from `CONNECTION_GRAPH::processSubGraphs` in
+/// `eeschema/connection_graph.cpp` (KiCad 10.0): strongly driven subgraphs on the same sheet merge
+/// when their names match without the sheet path (`SCH_CONNECTION::Name( true )`). Labels and power
+/// pins are strong drivers, and the power symbol's global name wins. KiCad 10.0.6's netlists of the
+/// `relay-*-kicad10` fixtures show it. The hierarchy importer handles per-occurrence naming for local and global
+/// labels and local power symbols. Other mixes keep the existing conservative check.
 fn refuse_name_clashes(schematic: &Schematic, converted: &BTreeMap<&str, symbols::Converted>, hierarchical: bool, refusals: &mut Refusals) {
     let mut kinds: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for label in &schematic.labels {
-        kinds.entry(label.name.as_str()).or_default().insert(if label.kind == LabelKind::Global { "global label" } else { "local label" });
+        let kind = match label.kind {
+            LabelKind::Global => "global label",
+            LabelKind::Hierarchical => "hierarchical label",
+            LabelKind::Local => "local label",
+        };
+        kinds.entry(label.name.as_str()).or_default().insert(kind);
     }
     for symbol in &schematic.symbols {
         if converted.get(symbol.lib_symbol.as_str()).is_some_and(|c| c.power_terminal.is_some())
@@ -559,7 +579,19 @@ fn refuse_name_clashes(schematic: &Schematic, converted: &BTreeMap<&str, symbols
             kinds.entry(value).or_default().insert(if local { "local power symbol" } else { "power symbol" });
         }
     }
-    for (name, kinds) in kinds.iter().filter(|(_, kinds)| kinds.len() > 1) {
+    for (name, kinds) in kinds.iter_mut().filter(|(_, kinds)| kinds.len() > 1) {
+        // Only a sheet imported on its own still has hierarchical labels here; they join local
+        // labels of their name on the sheet.
+        if kinds.contains("local label") {
+            kinds.remove("hierarchical label");
+        }
+        if kinds.contains("power symbol") || kinds.contains("local power symbol") {
+            kinds.remove("local label");
+            kinds.remove("hierarchical label");
+        }
+        if kinds.len() == 1 {
+            continue;
+        }
         if hierarchical && !kinds.contains("power symbol") {
             // Verified against KiCad's export: these markers join by name within one occurrence.
             continue;
@@ -661,7 +693,7 @@ fn joining_groups(list: &[Vec<String>]) -> Vec<String> {
 }
 
 /// Refuse what changes connectivity and has no native form in this slice: sub-sheets, buses,
-/// hierarchical labels, labels the native model can't name, and parts that join their own pins
+/// labels the native model can't name, and parts that join their own pins
 /// (KiCad 10 jumpers), named by reference and library symbol. Each list of jumper groups is
 /// read once, however many symbols share it through `extends` and however often they are
 /// placed; a placement then costs a few short strings.
@@ -671,9 +703,6 @@ fn refuse_unsupported(schematic: &Schematic, refusals: &mut Refusals) {
     }
     if !schematic.buses.is_empty() || !schematic.bus_entries.is_empty() {
         refusals.add("it uses buses, which PCBCraft doesn't have yet (#43)".into());
-    }
-    if schematic.labels.iter().any(|l| l.kind == LabelKind::Hierarchical) {
-        refusals.add("it has hierarchical labels, which belong to sub-sheets".into());
     }
     for label in &schematic.labels {
         if label.name.chars().count() > 200 || label.name.chars().any(char::is_control) {
@@ -1121,6 +1150,14 @@ impl Builder {
         }
 
         for label in &schematic.labels {
+            // Only a sheet imported on its own still has these here (see `PARENTLESS`).
+            let local;
+            let label = if label.kind == LabelKind::Hierarchical {
+                local = pcbcraft_kicad::schematic::Label { kind: LabelKind::Local, shape: None, ..label.clone() };
+                &local
+            } else {
+                label
+            };
             let rotation = match label.rotation_mdeg {
                 r if r % 90_000 == 0 => (r.rem_euclid(360_000) / 1000) as u16,
                 _ => {
@@ -1409,6 +1446,7 @@ fn check_nets(
                 && let Some(value) = symbol.property("Value")
             {
                 contacts.power.push(((part, number.clone()), value.to_owned()));
+                contacts.labels.push(("local", value.to_owned(), *at));
             }
         }
     }

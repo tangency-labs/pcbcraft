@@ -6,6 +6,11 @@ load the root `.kicad_sch` and its child sheets, including repeated
 occurrences of a source sheet. The headless engine command accepts one
 self-contained sheet. The desktop importer and CLI also open standalone routed boards.
 
+A child sheet can also be imported on its own, as the root of a new project.
+With no parent sheet, its hierarchical labels become local labels: KiCad joins
+them by name on that sheet only, as it does when the file is opened alone. The
+report counts them. To keep them as ports, import the root that uses the sheet.
+
 The import is exact or refused: a project it produces connects the same pins
 the file describes. Anything that would change a connection refuses the whole
 file, listing up to 20 reasons; appearance the native model doesn't hold is left
@@ -277,14 +282,17 @@ file, sheet occurrence, and contact coordinates.
   the part and the joined pins.
 - Buses and bus entries ([#43](https://github.com/tangency-labs/pcbcraft/issues/43)).
 - Missing sheet files, cycles, conflicting occurrence records, and parent pins
-  without a matching child label. Sub-sheets or hierarchical labels supplied
-  through the single-sheet headless command also fail.
+  without a matching child label. Sub-sheets supplied through the single-sheet
+  headless command also fail.
 - Diagonal wires, and symbols turned by other than a quarter turn.
-- One name used by more than one kind of named marker (local label, global label,
-  power symbol, local power symbol), such as a global label `+3V3` beside a
-  `+3V3` power symbol.
+- One name used by more than one kind of named marker (local, hierarchical or
+  global label, power symbol, local power symbol), such as a global label `+3V3`
+  beside a `+3V3` power symbol. The message names each kind.
   PCBcraft joins every marker of a name on a sheet; KiCad's rule across those
-  kinds isn't confirmed.
+  kinds isn't confirmed. Two mixes are confirmed and import: a local or
+  hierarchical label and a power symbol of its name on the same sheet, which
+  KiCad joins into the power symbol's net, and a hierarchical label and a local
+  label of one name on a sheet imported on its own.
 - In a file that doesn't say it comes from KiCad 8 or later (through its
   `generator_version`), a power symbol whose Value differs from its power pin's
   name: KiCad 6 and 7 name the net after the pin, KiCad 8 and later after the

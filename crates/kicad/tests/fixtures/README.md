@@ -29,6 +29,17 @@ tests compare the import with KiCad's nets.
 | `jumper-kicad10.kicad_sch`, `.xml` | A part whose library symbol has `(jumper_pin_groups ("1" "2"))`, with separate wire stubs on its two pins and the label `JUMPER_BUS` on pin 1 only. KiCad puts J1.1 and J1.2 on `/JUMPER_BUS` |
 | `jumper-control.kicad_sch`, `.xml` | The same without the jumper group: KiCad puts J1.2 on a net of its own |
 
+`relay-sheet-kicad10.kicad_sch` and `relay-root-kicad10.kicad_sch` were written
+for PCBcraft from the divider's `Device:R`, `power:GND` and `power:+3V3` library
+symbols (the last renamed `power:+12V_COIL`), with patterned UUIDs. KiCad 10.0.6
+resaved each with `kicad-cli sch upgrade --force` and exported its `.xml` netlist
+with `kicad-cli sch export netlist --format kicadxml`.
+
+| File | What it exercises |
+| --- | --- |
+| `relay-sheet-kicad10.kicad_sch`, `.xml` | A child sheet on its own: hierarchical labels `+12V_COIL` and `GND` on R1 beside power symbols of those names on R2, and a hierarchical label `DRIVE` on R3 beside a local label `DRIVE` on R4. KiCad's nets are `+12V_COIL`, `GND` and `/DRIVE` |
+| `relay-root-kicad10.kicad_sch`, `.xml` | A root holding that sheet as `Relays` with three unconnected sheet pins. KiCad's nets are `+12V_COIL`, `GND` and `/Relays/DRIVE` |
+
 `zone-keepout.kicad_pcb` was authored for PCBcraft using the original
 divider board fixture. KiCad CLI 10.0.8 saved its reference copper with
 `pcb drc --refill-zones --save-board`. The fixture exercises a copper-pour

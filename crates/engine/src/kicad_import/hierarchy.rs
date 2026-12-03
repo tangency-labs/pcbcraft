@@ -276,6 +276,8 @@ pub(super) fn source_nets(
                     contacts.labels.push(("local", name.to_owned(), *point));
                 } else {
                     contacts.pins.push((Contact::Power(name.to_owned()), *point));
+                    // KiCad joins it to labels and ports of its name on this sheet (see `refuse_name_clashes`).
+                    contacts.labels.push(("local", name.to_owned(), *point));
                 }
             }
             contacts.pins.push((key, *point));

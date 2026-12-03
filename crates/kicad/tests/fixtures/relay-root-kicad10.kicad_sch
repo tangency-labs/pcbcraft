@@ -1,0 +1,88 @@
+(kicad_sch
+	(version 20260306)
+	(generator "eeschema")
+	(generator_version "10.0")
+	(uuid "5e1a0000-0000-4000-8000-000000000100")
+	(paper "A4")
+	(lib_symbols)
+	(sheet
+		(at 50.8 38.1)
+		(size 25.4 20.32)
+		(exclude_from_sim no)
+		(in_bom yes)
+		(on_board yes)
+		(dnp no)
+		(stroke
+			(width 0.1524)
+			(type solid)
+		)
+		(fill
+			(color 0 0 0 0)
+		)
+		(uuid "5e1a0000-0000-4000-8000-000000000101")
+		(property "Sheetname" "Relays"
+			(at 50.8 37.3884 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left bottom)
+			)
+		)
+		(property "Sheetfile" "relay-sheet-kicad10.kicad_sch"
+			(at 50.8 59.0046 0)
+			(show_name no)
+			(do_not_autoplace no)
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left top)
+			)
+		)
+		(pin "+12V_COIL" input
+			(at 50.8 43.18 180)
+			(uuid "5e1a0000-0000-4000-8000-00000000021b")
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left)
+			)
+		)
+		(pin "GND" input
+			(at 50.8 48.26 180)
+			(uuid "5e1a0000-0000-4000-8000-00000000021c")
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left)
+			)
+		)
+		(pin "DRIVE" output
+			(at 50.8 53.34 180)
+			(uuid "5e1a0000-0000-4000-8000-00000000021d")
+			(effects
+				(font
+					(size 1.27 1.27)
+				)
+				(justify left)
+			)
+		)
+		(instances
+			(project ""
+				(path "/5e1a0000-0000-4000-8000-000000000100"
+					(page "2")
+				)
+			)
+		)
+	)
+	(sheet_instances
+		(path "/"
+			(page "1")
+		)
+	)
+)
