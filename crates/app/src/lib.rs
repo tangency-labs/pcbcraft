@@ -38,6 +38,8 @@ mod canvas_camera;
 mod clipboard;
 mod component_table;
 mod definition_graphics;
+#[cfg(not(target_arch = "wasm32"))]
+mod dialog_report;
 mod editor_layout;
 mod editor_view;
 mod editor_windows;

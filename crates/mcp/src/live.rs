@@ -242,6 +242,12 @@ pub trait Editor {
     /// Consulted before document and presentation commands. UI input uses the host's separate
     /// automation lifecycle so it can operate ordinary modal controls and focused fields.
     fn refusal(&self, command: &str) -> Option<String>;
+    /// The refusal as a failure, so an editor can add machine-readable `details` (what holds the
+    /// editor, say). Live dispatch consults this; the default wraps [`Editor::refusal`] as
+    /// `unavailable` with no details. An override must refuse exactly when `refusal` does.
+    fn refusal_failure(&self, command: &str) -> Option<Failure> {
+        self.refusal(command).map(|reason| Failure::new(ErrorCode::Unavailable, reason))
+    }
     /// The window commands this editor offers, described like engine commands.
     fn window_commands(&self) -> Vec<Value>;
     /// The editor's windows, views, panels and settings, without project data.
@@ -360,8 +366,8 @@ fn call_editor_with_commit_limit(
             if pcbcraft_engine::headless_only(id) {
                 return Err(headless_only_refusal(id));
             }
-            if let Some(reason) = editor.refusal(id) {
-                return Err(Failure::new(ErrorCode::Unavailable, reason));
+            if let Some(failure) = editor.refusal_failure(id) {
+                return Err(failure);
             }
             if matches!(id, pcbcraft_engine::UNFILL_ZONES | pcbcraft_engine::REFILL_ZONES) {
                 check_deferred_version(id, params)?;

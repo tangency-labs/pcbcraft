@@ -204,7 +204,21 @@ preview and other gated document/presentation commands still refuse that dialog.
 Inspection remains available; separate `ui.*` automation uses its own input lifecycle.
 `file.abandon` can release a stalled open or KiCad import without waiting for the file job.
 `inspect_editor` reports `text_editing`, `dialog_open` and `file_operation` so
-clients can identify the state holding input. Its `file` object gives
+clients can identify the state holding input. Its `dialog` field is null when no
+dialog is open, otherwise `{"kind", "title", "window", "dismiss"}`: a stable
+snake_case `kind` (such as `rename_project`, `preferences` or `save_as`), the
+dialog's `title` when it is fixed, the `window` ID (as in `windows[].id`) that
+draws it, and `dismiss`, a named UI target that cancels or closes the dialog
+without applying it. `title` and `dismiss` are omitted for dialogs that have none;
+`dismiss` exists only while the dialog is drawn. A command refused while the
+editor is held fails with `unavailable`, a message naming the blocker and
+`details.blocker`: `dialog` (with `details.dialog`, the same object as
+inspection), `file_operation` or `project_action` (a save decision or project
+close in progress). A refusal for another reason that comes first, such as an
+inline text edit in progress, has its own message and no `details.blocker`, even
+while a dialog is open. To recover from a dialog, `ui.click` its `dismiss` target, or
+find the dialog's controls with `ui.handles` for `window`, then retry the command.
+Its `file` object gives
 the open project's saved `location` (`path` and `format`), the
 running `operation` (`id`, `kind` and known `destination`) and the `last`
 result (`id`, `operation`, `status` `succeeded`/`failed`/`cancelled`/`abandoned`, `path`,
