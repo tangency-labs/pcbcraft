@@ -165,31 +165,30 @@ pub(super) fn inherit_zone_net(next: &mut Project, via: Uuid) -> Result<Option<N
 }
 
 /// One node's intrinsic intent: pad membership or an active authored via target, never a name.
-pub(super) fn node_membership(project: &Project, lands: &[Land], tracks: usize, vias: &[Via], memberships: &Memberships) -> Vec<Option<usize>> {
-    node_membership_counts(project, lands, tracks, vias, 0, memberships)
-}
-
-/// One node's intrinsic intent across pads, tracks, vias and circular arcs.
-pub(super) fn node_membership_with_arcs(project: &Project, items: super::track::CopperItems<'_>, memberships: &Memberships) -> Vec<Option<usize>> {
-    node_membership_counts(project, items.lands, items.tracks.len(), items.vias, items.arcs.len(), memberships)
-}
-
-/// Internal helper shared by linear and arc-aware membership resolution.
-fn node_membership_counts(
+pub(super) fn node_membership(
     project: &Project,
     lands: &[Land],
-    tracks: usize,
+    tracks: &[super::track::Track],
     vias: &[Via],
-    arcs: usize,
     memberships: &Memberships,
 ) -> Vec<Option<usize>> {
+    node_membership_with_arcs(project, super::track::CopperItems { lands, tracks, vias, arcs: &[] }, memberships)
+}
+
+/// Resolve intrinsic net intent from schematic or board-owned assignments independently of contacts.
+pub(super) fn node_membership_with_arcs(project: &Project, items: super::track::CopperItems<'_>, memberships: &Memberships) -> Vec<Option<usize>> {
     let accepted = project.board.baseline.as_ref().map(|b| b.terminal_net_index());
     let graph = accepted.is_none().then(|| project.electrical_connectivity());
     let jumpers = project.board_target().and_then(|target| project.board_view(target)).map(super::pad_groups::accepted_jumpers);
-    lands
+    let local = &project.board.local_nets;
+    items
+        .lands
         .iter()
         .map(|land| {
             let pad = super::Pad::parse(&land.key.0, &land.key.1)?;
+            if let Some((member, _)) = local.pad(pad) {
+                return Some(member);
+            }
             let assigned = project.board.component_pin_for(pad).and_then(|(component, terminal)| {
                 if let Some(accepted) = &accepted {
                     accepted.get(&(component, terminal)).copied()
@@ -199,12 +198,15 @@ fn node_membership_counts(
             });
             assigned.or_else(|| jumpers.as_ref()?.get(&pad.footprint)?.iter().find(|set| set.pads.contains(pad.number.as_str())).map(|set| set.net))
         })
-        .chain(std::iter::repeat_n(None, tracks))
-        .chain(vias.iter().map(|via| {
-            let address = via.net_assignment?;
-            (project.via_net_state(address) == "active").then(|| memberships.ids.get(&address.net).copied()).flatten()
+        .chain(items.tracks.iter().map(|track| local.copper(track.id)))
+        .chain(items.vias.iter().map(|via| {
+            if let Some(address) = via.net_assignment {
+                (project.via_net_state(address) == "active").then(|| memberships.ids.get(&address.net).copied()).flatten()
+            } else {
+                local.copper(via.id)
+            }
         }))
-        .chain(std::iter::repeat_n(None, arcs))
+        .chain(items.arcs.iter().map(|arc| local.copper(arc.id)))
         .collect()
 }
 

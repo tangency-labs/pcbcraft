@@ -1805,6 +1805,11 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
     let board = std::sync::Arc::make_mut(&mut next.board);
     board.tracks = tracks;
     board.vias = vias;
+    if let Some(origins) = &replacements
+        && let Some(nets) = board.local_nets.with_track_fragments(origins)
+    {
+        board.local_nets = std::sync::Arc::new(nets);
+    }
     if command == ADD_VIA
         && promoted.is_none()
         && let Some(&via) = added.first()

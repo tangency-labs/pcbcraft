@@ -126,7 +126,7 @@ pub(super) fn warn_before_leaving(unsaved: bool) {
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) enum KiCadInput {
     Picker,
-    Paths { schematic: std::path::PathBuf, board: Option<std::path::PathBuf> },
+    Paths { source: std::path::PathBuf, board: Option<std::path::PathBuf> },
 }
 
 #[derive(Debug, Default)]
@@ -250,7 +250,10 @@ enum Outcome {
     Cancelled,
     Opened(Saved),
     #[cfg(not(target_arch = "wasm32"))]
-    Imported(pcbcraft_engine::kicad_import::Imported),
+    Imported {
+        data: pcbcraft_engine::kicad_import::Imported,
+        standalone_board: bool,
+    },
     /// A completed desktop save and its captured snapshot. Even when the saved snapshot is
     /// unchanged, the capture lets the session adopt its saved metadata into older history.
     #[cfg(not(target_arch = "wasm32"))]
@@ -262,7 +265,10 @@ enum Outcome {
 pub(super) enum Update {
     Opened,
     #[cfg(not(target_arch = "wasm32"))]
-    Imported(pcbcraft_engine::kicad_import::Report),
+    Imported {
+        report: pcbcraft_engine::kicad_import::Report,
+        standalone_board: bool,
+    },
     Message(String),
     Error(String),
 }
@@ -471,7 +477,7 @@ impl ProjectFiles {
         let ctx = ctx.clone();
         let destination = match &input {
             KiCadInput::Picker => None,
-            KiCadInput::Paths { schematic, .. } => Some(schematic.display().to_string()),
+            KiCadInput::Paths { source, .. } => Some(source.display().to_string()),
         };
         #[cfg(test)]
         let picked = (self.kicad_import_source.take(), self.kicad_import_schematic.take());
@@ -481,7 +487,7 @@ impl ProjectFiles {
                 let result = (|| {
                     use pcbcraft_storage::kicad;
                     let (path, board, root) = match input {
-                        KiCadInput::Paths { schematic, board } => (schematic, board, None),
+                        KiCadInput::Paths { source, board } => (source, board, None),
                         KiCadInput::Picker => {
                             #[cfg(not(test))]
                             let pick = native::pick_kicad_source;
@@ -513,7 +519,7 @@ impl ProjectFiles {
                         return Ok(Outcome::Cancelled);
                     }
                     kicad::import_project_with_schematic(&path, board.as_deref(), root.as_deref())
-                        .map(Outcome::Imported)
+                        .map(|data| Outcome::Imported { data, standalone_board: kicad::is_board_file(&path) })
                         .map_err(|error| format!("Could not import {}: {error}", path.display()))
                 })();
                 let _ = send.send(result);
@@ -691,14 +697,14 @@ impl ProjectFiles {
                 Some(Update::Error("Project changed while opening the file. Open it again to replace the current project.".to_owned()))
             }
             #[cfg(not(target_arch = "wasm32"))]
-            Ok(Outcome::Imported(imported)) if session.revision() == revision => {
-                session.open_snapshot(imported.project);
+            Ok(Outcome::Imported { data, standalone_board }) if session.revision() == revision => {
+                session.open_snapshot(data.project);
                 self.release_project();
-                Some(Update::Imported(imported.report))
+                Some(Update::Imported { report: data.report, standalone_board })
             }
             #[cfg(not(target_arch = "wasm32"))]
-            Ok(Outcome::Imported(_)) => {
-                Some(Update::Error("The current project changed during import. Import the schematic again to open it.".to_owned()))
+            Ok(Outcome::Imported { .. }) => {
+                Some(Update::Error("The current project changed during import. Import the file again to open it.".to_owned()))
             }
             #[cfg(not(target_arch = "wasm32"))]
             Ok(Outcome::Saved(mut saved, original)) => {
