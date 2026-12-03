@@ -238,6 +238,63 @@ fn filled_signal_branch_does_not_expand_topology_scope() {
     assert_eq!(after["return_contact"], before["return_contact"]);
 }
 
+/// Names come from the exact report snapshot, not from accepted display text, nearby copper,
+/// or a prior check. Headless reports remain unchanged and the name payload is one-shot.
+#[test]
+fn transition_names_only_reported_nets_from_current_schematic_display() {
+    let mut fixture = fixture();
+    let board = view(&fixture.session).target.board;
+    let unrelated = edit(&mut fixture.session, crate::net_labels::ADD, json!({"style":"global","name":"UNRELATED","x_nm":-50_000_000,"y_nm":0}));
+    assert!(unrelated["project"]["net_registry"]["nets"].as_array().unwrap().iter().any(|net| net["name"] == "UNRELATED"));
+    let foreign = edit(&mut fixture.session, crate::net_labels::ADD, json!({"style":"global","name":"FOREIGN","x_nm":-50_000_000,"y_nm":5_000_000}));
+    let foreign = foreign["project"]["net_registry"]["nets"].as_array().unwrap().iter().find(|net| net["name"] == "FOREIGN").unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .parse::<Uuid>()
+        .unwrap();
+    edit(
+        &mut fixture.session,
+        "pcb.add_zone",
+        json!({"board":board,"layer":fixture.layers[1],"net":foreign,
+        "points":rectangle(8_000_000,9_000_000,9_000_000,11_000_000),"options":{
+            "connection":"solid","priority":10,"thermal_gap_nm":300_000,"spoke_width_nm":300_000,"min_island_area_nm2":0,"remove_unconnected_islands":false}}),
+    );
+    fixture.refill();
+    let mut pending = fixture.session.reference_transition_job(&fixture.request()).unwrap();
+    while !pending.step() {}
+    let before = fixture.run();
+    let (report, names) = pending.take_report_with_names().unwrap();
+    assert_eq!(serde_json::to_value(report).unwrap(), before);
+    let [sig, gnd] = fixture.nets;
+    assert_eq!(names, BTreeMap::from([(sig, "SIG".into()), (gnd, "GND".into()), (foreign, "FOREIGN".into())]));
+    assert!(pending.take_report_with_names().is_none());
+
+    let mut stale = fixture.session.reference_transition_job(&fixture.request()).unwrap();
+    while !stale.step() {}
+    let gnd_label = fixture.session.project().unwrap().net_labels().iter().find(|label| label.name == "GND").unwrap().clone();
+    edit(
+        &mut fixture.session,
+        crate::net_labels::SET,
+        json!({"id":gnd_label.object_id(),"style":gnd_label.style,"name":"RETURN",
+        "x_nm":gnd_label.at.x_nm,"y_nm":gnd_label.at.y_nm}),
+    );
+    fixture.refill();
+    assert!(!stale.source().is_current(&fixture.session));
+    let mut fresh = fixture.session.reference_transition_job(&fixture.request()).unwrap();
+    while !fresh.step() {}
+    let (report, names) = fresh.take_report_with_names().unwrap();
+    let after = serde_json::to_value(report).unwrap();
+    assert_eq!(after["topology"], before["topology"]);
+    assert_eq!(after["legs"], before["legs"]);
+    assert_eq!(after["return_contact"], before["return_contact"]);
+    assert_eq!(names, BTreeMap::from([(sig, "SIG".into()), (gnd, "RETURN".into()), (foreign, "FOREIGN".into())]));
+
+    let mut canceled = fixture.session.reference_transition_job(&fixture.request()).unwrap();
+    while !canceled.step() {}
+    canceled.cancellation().store(true, Ordering::Release);
+    assert!(canceled.take_report_with_names().is_none());
+}
+
 /// At the exact L3 stock-side boundary and 1 nm outside it, input geometry may touch or
 /// separate but must not prove positive-area contact through Boolean snap tolerance.
 #[test]

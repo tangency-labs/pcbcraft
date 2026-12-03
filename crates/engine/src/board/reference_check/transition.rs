@@ -4,7 +4,7 @@ use crate::board::{
     fill::coverage::finished::transition::{Failure, LocalMaterial},
     track::Via,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub use crate::board::fill::coverage::finished::transition::{Contact, PieceWitness};
 
@@ -303,6 +303,37 @@ impl Job {
     /// Take one completed, uncanceled report; the host also checks the session and authored revision.
     pub fn take_report(&mut self) -> Option<Report> {
         if self.stage == 4 && self.current() { self.report.take() } else { None }
+    }
+
+    /// Take a completed report and its display names on a snapshot worker. Look up only the
+    /// distinct IDs the report can display; never add names to the wire report or use them to
+    /// determine ownership. Unresolved IDs are left for the caller to display as UUIDs.
+    pub fn take_report_with_names(&mut self) -> Option<(Report, BTreeMap<Uuid, String>)> {
+        let report = self.take_report()?;
+        let view = self.view()?;
+        let mut ids = BTreeSet::new();
+        if let Topology::Identified { signal_net, .. } = report.topology {
+            ids.insert(signal_net);
+        }
+        for row in report.legs.iter().flat_map(|leg| &leg.references) {
+            ids.insert(row.reference.net);
+            if let Evidence::Evaluated { geometry } = &row.evidence {
+                ids.extend(geometry.findings.iter().filter_map(|finding| match finding.kind {
+                    coverage::FindingKind::WrongNet { net, .. } | coverage::FindingKind::WrongNetCopper { net, .. } => Some(net),
+                    _ => None,
+                }));
+            }
+        }
+        let mut names = BTreeMap::new();
+        for id in ids {
+            if !self.current() {
+                return None;
+            }
+            if let Some(name) = view.reference_net_name(id) {
+                names.insert(id, name.to_owned());
+            }
+        }
+        self.current().then_some((report, names))
     }
 
     /// Cancellation and explicit repour/unfill can revoke publication during worker operations.

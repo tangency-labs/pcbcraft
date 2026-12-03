@@ -1750,6 +1750,8 @@ fn named_reference_transition_uses_the_selected_vias_and_current_fill() {
     h.get_by_label("Two straight end contacts found in ordinary routed copper.");
     h.get_by_label("Filled-zone branches and full signal topology were not checked.");
     h.get_by_label("Net-assignment source: accepted board. Terminal continuity was not checked.");
+    assert!(h.query_by_label("Signal net (schematic name or UUID): SIG").is_some(), "cold transition must resolve the captured signal name");
+    assert_eq!(h.query_all_by_label("Expected net: GND").count(), 2, "both cold transition legs must use their captured reference name");
     let location = |h: &Harness<'_, PcbApp>| {
         let state = h.state();
         let view = &state.views.active;

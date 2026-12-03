@@ -740,6 +740,16 @@ fn branch_fingerprints(registry: &Registry) -> BTreeMap<Uuid, String> {
     digests.into_iter().filter_map(|(parent, digest)| digest.finish().map(|hash| (parent, hash))).collect()
 }
 
+/// Project one active registry record through the same shared schematic display graph.
+fn reference_record_name<'a>(project: &'a crate::Project, record: &Record) -> Option<&'a str> {
+    let electrical = project.borrowed_electrical_connectivity();
+    record
+        .anchors()
+        .filter_map(|anchor| project.anchor_endpoint(anchor))
+        .find_map(|endpoint| electrical.overview_net_index(endpoint))
+        .and_then(|index| electrical.borrowed_net_name(index))
+}
+
 impl<'a> BoardView<'a> {
     /// Capture the source of active names without walking a graph or retaining its snapshot.
     pub fn reference_net_basis(self) -> ReferenceNetBasis {
@@ -756,16 +766,21 @@ impl<'a> BoardView<'a> {
     /// even a missing display label cannot hide a registered net or make it ineligible.
     pub fn reference_net_names(self) -> impl Iterator<Item = ReferenceNetName<'a>> + 'a {
         let project = self.project();
-        project.net_registry.records.iter().filter(|record| matches!(record.state, State::Active {})).map(move |record| {
-            let electrical = project.borrowed_electrical_connectivity();
-            let name = record
-                .anchors()
-                .filter_map(|anchor| project.anchor_endpoint(anchor))
-                .find_map(|endpoint| electrical.overview_net_index(endpoint))
-                .and_then(|index| electrical.borrowed_net_name(index))
-                .unwrap_or("Unresolved net");
-            ReferenceNetName { id: record.id, name }
-        })
+        project
+            .net_registry
+            .records
+            .iter()
+            .filter(|record| matches!(record.state, State::Active {}))
+            .map(move |record| ReferenceNetName { id: record.id, name: reference_record_name(project, record).unwrap_or("Unresolved net") })
+    }
+
+    /// Resolve a reported UUID without walking the registry. The shared graph and its lookup
+    /// caches may initialize, so snapshot report workers use this rather than painted controls.
+    pub(super) fn reference_net_name(self, net: Uuid) -> Option<&'a str> {
+        let project = self.project();
+        let records = &project.net_registry.records;
+        let record = &records[records.binary_search_by_key(&net, |record| record.id).ok()?];
+        matches!(record.state, State::Active {}).then(|| reference_record_name(project, record)).flatten()
     }
 
     /// Borrow authored intent for this board, without inferring connections or promoting a net.

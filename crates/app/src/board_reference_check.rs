@@ -169,7 +169,10 @@ enum CardJob {
 enum CardReport {
     Track(reference_check::Report),
     #[cfg(not(target_arch = "wasm32"))]
-    Transition(Box<transition::Report>),
+    Transition {
+        report: Box<transition::Report>,
+        names: std::collections::BTreeMap<Uuid, String>,
+    },
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -204,7 +207,7 @@ impl Work for CardJob {
     fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
         Ok(match self {
             Self::Track(job) => job.take_report().map(CardReport::Track),
-            Self::Transition(job) => job.take_report().map(|report| CardReport::Transition(Box::new(report))),
+            Self::Transition(job) => job.take_report_with_names().map(|(report, names)| CardReport::Transition { report: Box::new(report), names }),
         })
     }
 
@@ -645,8 +648,9 @@ impl State {
                         });
                     }
                     #[cfg(not(target_arch = "wasm32"))]
-                    CardReport::Transition(report) => {
+                    CardReport::Transition { report, names } => {
                         ui.label(shell::dim("Local copper evidence only; not an electrical return-path or signal-integrity check."));
+                        let display_net = |net: Uuid| names.get(&net).cloned().unwrap_or_else(|| net.to_string());
                         findings_scroll(ui, |ui| show_transition(ui, board, report, &display_net, &mut focus));
                     }
                 }
