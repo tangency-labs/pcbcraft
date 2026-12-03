@@ -150,9 +150,12 @@ the selected symbol origins, net-label anchors and wire vertices, snapped so gri
 points stay on the grid; mirroring twice on the same axis restores the group. An
 empty selection, an unknown ID or an item on another sheet is refused unchanged.
 
-`schematic.set_symbol_fields` applies reference, value and optional `rotation`,
-`x_nm` and `y_nm` together as one revision-checked undo step, matching the schematic
-Properties inspector. Omitted placement fields retain their values. Coordinates
+`schematic.set_symbol_fields` applies `reference`, `value`, `rotation`, `x_nm`
+and `y_nm` together as one revision-checked undo step, matching the schematic
+Properties inspector. Each is optional and an omitted one retains its value, so
+`{symbol, value, expected_revision}` changes only the value. A request that names
+none of `reference`, `value`, `designator_locked`, `metadata`, `field_layout`,
+`rotation`, `x_nm` or `y_nm` is refused with `invalid_params`. Coordinates
 are integer nanometres; GUI unit suffixes are converted before the same command
 validation runs. Position changes retain attached wires and use the ordinary
 exact-contact rules, with optional `auto_heal`. A failed field or contact check
