@@ -273,7 +273,7 @@ fn render_and_manufacturing_panes_refuse_a_view_screenshot_at_once() {
         let views = crate::window_commands::inspect_editor(h.state())["views"].clone();
         let source = views.as_array().unwrap().iter().find(|entry| matches!(entry["workspace"].as_str(), Some("schematic" | "board"))).unwrap();
         let view = source["id"].as_u64().unwrap();
-        command(&mut h, "view.set_workspace", json!({"view": view, "workspace": workspace, "placement": "beside"})).unwrap();
+        command(&mut h, "app.set_workspace", json!({"view": view, "workspace": workspace, "placement": "beside"})).unwrap();
         h.run();
         let views = crate::window_commands::inspect_editor(h.state())["views"].clone();
         let pane =
