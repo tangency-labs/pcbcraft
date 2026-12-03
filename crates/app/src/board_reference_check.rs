@@ -35,6 +35,24 @@ pub(super) struct Location {
     pub marker: Marker,
 }
 
+impl Location {
+    /// Frame an implicated authored zone as well as its local finding so its edge can be picked.
+    /// Material witnesses still frame the local overlap, and a missing zone leaves only the range.
+    pub(super) fn frame_bounds_nm(self, board: BoardView<'_>) -> [f64; 4] {
+        let mut bounds = self.bounds_nm;
+        if self.marker == Marker::Finding
+            && let Some(id) = self.zone
+            && let Some(zone) = board.zones().iter().find(|zone| zone.id == id && zone.layer == self.layer)
+        {
+            for point in &zone.points {
+                let (x, y) = (point.x_nm as f64, point.y_nm as f64);
+                bounds = [bounds[0].min(x), bounds[1].min(y), bounds[2].max(x), bounds[3].max(y)];
+            }
+        }
+        bounds
+    }
+}
+
 /// Separate positive material witnesses from deficit or diagnostic markers on the same canvas.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Marker {

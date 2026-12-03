@@ -1994,6 +1994,17 @@ mod tests {
             let mut camera = Camera::board();
             camera.set_mirrored(mirrored);
             camera.set_uncovered(canvas, uncovered);
+            let frame = reference_range_rect(&camera, Rect::ZERO, location.frame_bounds_nm(board));
+            assert!(camera.frame_bounds(frame));
+            assert!(board.zones()[0].points.iter().all(|&point| uncovered.contains(camera.screen(point, canvas))));
+            assert!(uncovered.contains_rect(reference_range_rect(&camera, canvas, location.bounds_nm)));
+            for local in [
+                Location { marker: crate::board_reference_check::Marker::MaterialWitness, ..location },
+                Location { zone: None, ..location },
+                Location { layer: uuid::Uuid::nil(), ..location },
+            ] {
+                assert_eq!(local.frame_bounds_nm(board), location.bounds_nm);
+            }
             let focus = reference_range_rect(&camera, Rect::ZERO, location.bounds_nm);
             assert!(camera.frame_bounds(focus));
             let first = camera.screen(Point { x_nm: 2_000_000, y_nm: 500_000 }, canvas);

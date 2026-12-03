@@ -1678,7 +1678,7 @@ impl PcbApp {
                 if let Some(location) = self.views.active.board.reference_check.show(ui, drc_area, &self.session, board, selection) {
                     // Reveal just this layer without changing edit selection.
                     self.views.active.board.set_layer(&location.layer.to_string(), true, Some(true));
-                    reference_focus = Some((self.views.active.id(), location.bounds_nm));
+                    reference_focus = Some((self.views.active.id(), location.frame_bounds_nm(board)));
                     self.repaint_editors(ui.ctx());
                 }
                 covered.push(self.views.active.board.reference_check.rect);
