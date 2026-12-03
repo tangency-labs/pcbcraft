@@ -42,6 +42,11 @@ impl Clearances {
         self.paste_ratio != 0.
     }
 
+    /// Identify a resolved offset that changes the size of a mask aperture.
+    pub(super) fn has_mask_margin(self) -> bool {
+        self.mask_nm != 0
+    }
+
     /// Flag omitted clearances only where the source pad actually has a process layer.
     pub(super) fn affects(self, layers: &[String]) -> bool {
         (self.mask_nm != 0 && layers.iter().any(|layer| layer.ends_with(".Mask")))

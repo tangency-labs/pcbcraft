@@ -13,7 +13,11 @@ use crate::{
 };
 use pcbcraft_geometry::substrate::{BoardPoint, OutlinePath};
 use pcbcraft_kicad::board::Edge;
-use std::{collections::BTreeMap, f64::consts::TAU, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    f64::consts::TAU,
+    sync::Arc,
+};
 
 /// Place one closed drawing per validated exterior or cutout on the native outline layer.
 pub(super) fn import(project: &mut Project, edges: &[Edge], allow_open: bool, report: &mut Report) -> Result<(), CommandError> {
@@ -37,6 +41,60 @@ pub(super) fn import(project: &mut Project, edges: &[Edge], allow_open: bool, re
     }
     drawings.validate(project).map_err(|reason| invalid(&reason))?;
     Arc::make_mut(&mut project.board).drawings = Some(drawings);
+    Ok(())
+}
+
+/// Classify closed footprint contours in the complete stock profile. Preserve owned
+/// exteriors as two joined outline paths and leave enclosed cutouts under the placement validator.
+pub(super) fn classify_footprint_exteriors(project: &mut Project) -> Result<(), CommandError> {
+    let Some(view) = project.boards().next() else { return Ok(()) };
+    let owned: Vec<_> = view.footprint_outline().collect();
+    if !owned.iter().any(|path| path.closed) {
+        return Ok(());
+    }
+    // Board Outline is the only drawing layer populated at this stage of import.
+    let paths: Vec<_> = view
+        .drawings()
+        .into_iter()
+        .chain(owned)
+        .map(|drawing| OutlinePath { points: drawing.points.into_iter().map(|p| BoardPoint([p.x_nm, p.y_nm])).collect(), closed: drawing.closed })
+        .collect();
+    // An unresolved source outline keeps its paths and is reported by the profile check.
+    let Ok(exteriors) = pcbcraft_geometry::substrate::outline_exteriors(&paths) else { return Ok(()) };
+    let exteriors: BTreeSet<_> = exteriors.into_iter().collect();
+    let mut changes = Vec::new();
+    for footprint in project.board.footprints() {
+        let Some(definition) = project.board.definition_for(footprint) else { continue };
+        let indices: Vec<_> = definition
+            .outline_cutouts
+            .iter()
+            .enumerate()
+            .filter_map(|(index, ring)| {
+                let points: Vec<_> = ring
+                    .iter()
+                    .map(|&p| {
+                        let placed = footprint.point(p);
+                        BoardPoint([placed.x_nm, placed.y_nm])
+                    })
+                    .collect();
+                exteriors.contains(&points).then_some(index)
+            })
+            .collect();
+        if !indices.is_empty() {
+            changes.push((definition.key(), indices));
+        }
+    }
+    let board = Arc::make_mut(&mut project.board);
+    for (key, indices) in changes {
+        let definition = Arc::make_mut(board.definitions.get_mut(&key).ok_or_else(|| invalid("missing footprint outline owner"))?);
+        for index in indices.into_iter().rev() {
+            let ring = definition.outline_cutouts.remove(index);
+            let middle = ring.len() / 2;
+            definition.outline_segments.push(ring[..=middle].to_vec());
+            definition.outline_segments.push(ring[middle..].iter().copied().chain(std::iter::once(ring[0])).collect());
+        }
+        definition.validate().map_err(|error| invalid(&error))?;
+    }
     Ok(())
 }
 
