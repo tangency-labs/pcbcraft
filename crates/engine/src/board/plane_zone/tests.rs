@@ -125,7 +125,8 @@ fn reviewed_replay_uses_ordinary_fill_history_and_native_reopen() {
 }
 
 /// Expanding stock changes edge clipping, not the generated zone's authored envelope.
-/// The same outboard track is covered only after explicitly resizing that ordinary zone.
+/// Explicitly resizing the zone covers the outboard track; a same-bounds notch then clips
+/// that fill without changing the zone or making a reviewed generation necessary.
 #[test]
 fn expanding_stock_does_not_resize_generated_plane() {
     use crate::{ADD_TRACKS, CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_RESISTOR, SET_DRAWING, board::reference_check::CHECK};
@@ -211,7 +212,7 @@ fn expanding_stock_does_not_resize_generated_plane() {
     assert_eq!(gap["findings"][1]["bounds_nm"], gap["projected_bounds_nm"]);
 
     let before_resize = encode_documents(s.snapshot().unwrap()).unwrap();
-    let args = params(&s, layer, options);
+    let args = params(&s, layer, options.clone());
     let error = refuses(&mut s, PREVIEW_PLANE_ZONE, &args);
     assert!(matches!(&error, CommandError::InvalidParams(_)));
     let diagnostic = error.to_string();
@@ -236,6 +237,50 @@ fn expanding_stock_does_not_resize_generated_plane() {
     let (restored_generation, _) = pour(&mut s);
     assert_ne!(restored_generation, resized_generation);
     assert_eq!(check(&mut s, restored_generation, "uncovered"), gap);
+
+    s.apply("edit.redo", &Value::Null).unwrap();
+    let zone = view(&s).zones()[0].clone();
+    let stock_bounds = view(&s).outline_bounds().unwrap();
+    let (stock_generation, _) = pour(&mut s);
+    // The notch opens through the top edge and crosses only the middle of the track.
+    let notch = [
+        expanded[0],
+        Point { x_nm: 28_000_000, y_nm: expanded[0].y_nm },
+        Point { x_nm: 28_000_000, y_nm: 6_000_000 },
+        Point { x_nm: 29_000_000, y_nm: 6_000_000 },
+        Point { x_nm: 29_000_000, y_nm: expanded[0].y_nm },
+        expanded[1],
+        expanded[2],
+        expanded[3],
+    ];
+    s.apply(SET_DRAWING, &json!({"board":board,"expected_revision":s.revision(),"drawing":outline,"points":notch,"closed":true})).unwrap();
+    assert_eq!(view(&s).drawings()[0].points, notch);
+    assert_eq!(view(&s).outline_bounds(), Some(stock_bounds));
+    assert_eq!(view(&s).zones(), std::slice::from_ref(&zone));
+    assert!(view(&s).completed_zone_fill().is_none());
+    let (notch_generation, notch_fill) = pour(&mut s);
+    assert_ne!(notch_generation, stock_generation);
+    let notch_gap = check(&mut s, notch_generation, "uncovered");
+    assert_eq!(notch_gap["projected_bounds_nm"], covered["projected_bounds_nm"]);
+    assert_eq!(notch_gap["matching"][0]["zone"], json!(zone.id));
+    let void = &notch_gap["findings"][1];
+    assert_eq!(void["kind"], "no_zone_fill");
+    let [left, _, right, _]: [f64; 4] = serde_json::from_value(void["bounds_nm"].clone()).unwrap();
+    assert!(27_000_000.0 < left && left < 28_000_000.0 && 29_000_000.0 < right && right < 30_000_000.0, "{void:#}");
+
+    let (revision, scene, undo, redo) = (s.revision(), s.snapshot().unwrap(), s.undo.len(), s.redo.len());
+    let args = params(&s, layer, options);
+    let reviewed = preview(&mut s, &args);
+    assert_eq!(reviewed.plan.points, expanded);
+    assert_eq!(reviewed.plan.existing_zone, Some(zone.id));
+    assert_eq!(accept(&mut s, args, &reviewed), PlaneZoneChange { revision, zone: zone.id, created: false, fill_state: PlaneZoneFillState::Ready });
+    assert!(Arc::ptr_eq(&s.snapshot().unwrap(), &scene));
+    assert_eq!((s.undo.len(), s.redo.len()), (undo, redo));
+    assert_eq!(view(&s).zones(), std::slice::from_ref(&zone));
+    let (generation, fill) = view(&s).completed_zone_fill().unwrap();
+    assert_eq!(generation, notch_generation);
+    assert!(Arc::ptr_eq(&fill, &notch_fill));
+    assert_eq!(check(&mut s, generation, "uncovered"), notch_gap);
 }
 
 /// Two fresh sessions can share the exact saved board and numeric revision, but cannot
