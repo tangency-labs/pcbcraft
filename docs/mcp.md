@@ -98,6 +98,37 @@ isn't on your PATH, set its command to the full path of the binary in
 `target/debug`. Close the setup dialog before editing. The copied configuration
 grants access to this window until you disable the connection or close the app.
 
+### Start a local connection from the command line
+
+For a script that needs the desktop editor, reserve a new connection file path
+in a private local directory. With `MCP_CONNECTION` set to that path, launch the
+editor.
+
+```sh
+pcbcraft --live-mcp-connection-file "$MCP_CONNECTION" path/to/project.pc
+```
+
+Once the file appears, start the CLI bridge in a separate process with its
+standard input and output connected to your MCP client.
+
+```sh
+pcbcraft-cli mcp --connection-file "$MCP_CONNECTION"
+```
+
+The editor waits for the requested project to open before publishing the file.
+Omit the project path to connect to the Home window.
+If opening the project or creating the private file fails, the connection stays
+off. PCBcraft never replaces an existing connection file.
+
+The file contains the ephemeral loopback port and a credential that allows local
+clients to inspect and edit the project and control editor windows. The flag
+applies only to the current launch. **Help (?) → Connect AI assistants… →
+Disable connection** revokes the credential and removes the file. Closing the
+editor normally does the same. If a crash leaves a stale file, remove it before
+reusing the path.
+
+### Editing through live MCP
+
 For a quick check, open `crates/app/tests/fixtures/split/two-resistors/project.json`. Use
 `inspect_project` to get R1's symbol ID and the current revision. Call `execute`
 with `schematic.move_symbol` and pass the ID as `symbol`, coordinates as integer

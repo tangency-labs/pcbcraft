@@ -441,9 +441,11 @@ provenance per viewport, so coordinate clicks and keyboard activation follow the
 same consent rule as named clicks. Detached Assistant controls are not collected
 into an editor window's lookup.
 
-Enabling a local MCP connection and copying its credential-bearing configuration
-also require human input; automation can still disable a connection or close the
-dialog. Input admission refuses a held physical pointer button, including a
+In the editor dialog, enabling local MCP and copying its credential-bearing
+configuration require human input. Automation can disable a connection or close
+the dialog. Scripts launching their own editor can use the
+[explicit startup option](../mcp.md#start-a-local-connection-from-the-command-line).
+Input admission refuses a held physical pointer button, including a
 stationary press, and rechecks before injection. Idle cancellation leaves the
 person's editor gestures intact; cancellation clears previews only while
 automation owns the pointer gesture.
