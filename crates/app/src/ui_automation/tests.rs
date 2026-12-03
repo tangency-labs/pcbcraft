@@ -1519,6 +1519,131 @@ fn named_reference_transition_uses_the_selected_vias_and_current_fill() {
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
+/// Real native file replacement drops a located result even when the new file preserves all
+/// geometry and UUIDs. The renamed profile must be selected and checked against the fresh fill.
+#[test]
+fn named_reference_profile_rechecks_after_opening_renamed_native_copy() {
+    use pcbcraft_engine::{
+        REFILL_ZONES, SET_BOARD_SETUP,
+        board::reference_check::CHECK,
+        persistence::{decode_packed, encode_documents},
+    };
+
+    let mut h = crate::tests::harness();
+    h.set_size(egui::vec2(1600., 1050.));
+    h.state_mut().run("project.new", &json!({"name":"Reference opening control","create_board":true}));
+    let (board, profile, _, _) = transition_fixture(&mut h.state_mut().session);
+    let snapshot = h.state().session.snapshot().unwrap();
+    let target = snapshot.board_target().unwrap();
+    let view = snapshot.board_view(target).unwrap();
+    let front = view.setup().unwrap().copper_stack().next().unwrap().layer;
+    let track = view.tracks().iter().find(|track| track.layer == front).unwrap().id;
+    let reference = view.reference_intent().profile(profile).unwrap().signal(front).unwrap().below.unwrap();
+    let original = "Signal references";
+    let renamed = "Renamed signal references";
+    let setup = json!(view.setup().unwrap());
+    let mut renamed_intent = json!(view.reference_intent());
+    renamed_intent["profiles"][0]["name"] = json!(renamed);
+
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.run();
+    let dir = tempfile::tempdir().unwrap();
+    let base = pcbcraft_storage::plain_path_if_equivalent(dir.path().canonicalize().unwrap());
+    let a = base.join("reference-original.pc");
+    let b = base.join("reference-renamed.pc");
+    let file = |h: &mut Harness<'_, PcbApp>, cmd, path: &std::path::Path| {
+        let params = if cmd == "file.open" { json!({"path":path}) } else { json!({"path":path,"format":"archive"}) };
+        let started = command(h, cmd, params).unwrap();
+        let operation = &started["file"]["operation"];
+        assert!(operation["id"].is_u64(), "{started}");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while h.state().files.busy() {
+            assert!(Instant::now() < deadline, "file operation did not finish");
+            tick(h);
+            std::thread::yield_now();
+        }
+        h.run();
+        let status = h.state().files.inspect(&h.state().session);
+        assert_eq!(status["last"]["id"], operation["id"]);
+        assert_eq!(status["last"]["status"], "succeeded", "{status}");
+        assert_eq!(status["location"]["path"], json!(path));
+    };
+    file(&mut h, "file.save_as", &a);
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .session
+        .execute(SET_BOARD_SETUP, &json!({"board":board,"setup":setup,"reference_intent":renamed_intent,"expected_revision":revision}))
+        .unwrap();
+    file(&mut h, "file.save_as", &b);
+    let archive_a = std::fs::read(&a).unwrap();
+    let archive_b = std::fs::read(&b).unwrap();
+    let doc_a = decode_packed(&archive_a).unwrap().documents;
+    let doc_b = decode_packed(&archive_b).unwrap().documents;
+    let board_path = snapshot.board_document_path().unwrap();
+    let changed: Vec<_> = doc_a.keys().filter(|path| doc_a[*path] != doc_b[*path]).collect();
+    assert_eq!(changed, [&board_path]);
+    let normalized = std::str::from_utf8(&doc_b[&board_path]).unwrap().replace(renamed, original);
+    assert_eq!(normalized.as_bytes(), doc_a[&board_path]);
+
+    let locate = format!("reference_copper:locate:{}:0", reference.layer);
+    let selection = Some(crate::board_reference_check::Selection::Track { id: track, layer: front });
+    let location = |h: &Harness<'_, PcbApp>| h.state().views.active.board.reference_check.location(&h.state().session, target, selection);
+    let check = |h: &mut Harness<'_, PcbApp>, name| {
+        h.state_mut().session.execute(REFILL_ZONES, &json!({"board":board})).unwrap();
+        let revision = h.state().session.revision();
+        let report =
+            h.state_mut().session.execute(CHECK, &json!({"board":board,"track":track,"profile":profile,"expected_revision":revision})).unwrap();
+        let row = &report["reference_copper"]["references"][0];
+        assert_eq!(row["geometry"]["state"], "uncovered", "{report}");
+        assert_eq!(row["geometry"]["findings"][0]["kind"], "missing_expected");
+        let id = h.state().views.active.id().0;
+        command(h, "view.set_workspace", json!({"view":id,"workspace":"board"})).unwrap();
+        h.state_mut().browser.open = false;
+        h.run();
+        let id = h.state().views.active.id().0;
+        let at = project(h, id, 9_000_000, 10_000_000).unwrap();
+        assert_eq!(at["uncovered"], true, "{at}");
+        command(h, "ui.click", json!({"window":0,"layout":at["layout"],"target":{"x":at["x"],"y":at["y"]}})).unwrap();
+        assert_eq!(finish(h)["state"], "completed");
+        h.run();
+        assert_eq!(h.state().views.active.board.tracks.selected, [track].into());
+        click_handle(h, "tab:Analyze");
+        click_handle(h, "toolbar:Checks:Reference copper");
+        assert!(location(h).is_none() && command(h, "ui.at", json!({"window":0,"handle":locate})).is_err());
+        assert!(command(h, "ui.at", json!({"window":0,"handle":"reference_copper:check"})).unwrap_err().contains("disabled"));
+        let picker = "reference_copper:profile";
+        click_handle(h, picker);
+        h.get_by_label(name);
+        click_handle(h, &format!("{picker}:{profile}"));
+        click_handle(h, "reference_copper:check");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while command(h, "ui.at", json!({"window":0,"handle":locate})).is_err() {
+            assert!(Instant::now() < deadline, "fresh result did not expose the gap");
+            tick(h);
+            std::thread::yield_now();
+        }
+        click_handle(h, &locate);
+        assert_eq!(json!(location(h).unwrap().bounds_nm), row["geometry"]["findings"][0]["bounds_nm"]);
+        assert_eq!(h.state().session.revision(), revision);
+        row.clone()
+    };
+
+    file(&mut h, "file.open", &a);
+    let before = check(&mut h, original);
+    let opening = h.state().session.history_root_revision();
+    file(&mut h, "file.open", &b);
+    assert_ne!(h.state().session.history_root_revision(), opening);
+    assert!(h.state().views.active.board.tracks.selected.is_empty());
+    assert!(location(&h).is_none());
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":locate})).is_err());
+    assert_eq!(before, check(&mut h, renamed));
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), doc_b);
+    assert_eq!(std::fs::read(a).unwrap(), archive_a);
+    assert_eq!(std::fs::read(b).unwrap(), archive_b);
+}
+
 /// All prefix matches are actionable, and a real split invalidates even a still-active UUID.
 #[test]
 fn named_reference_net_picker_reaches_every_match_and_revalidates_lineage() {
