@@ -490,7 +490,8 @@ fn finished_foreign_arc_cannot_erase_proved_deficit() {
 }
 
 /// A deferred retained zone and independently seeded strip can jointly prove coverage even
-/// with overlapping circular copper. The same arc is unsupported if the proof needs its material.
+/// with overlapping circular copper. A bore remains a deficit after proving its surroundings,
+/// but it cannot resolve a separate gap that might depend on the arc.
 #[test]
 fn finished_mixed_coverage_distinguishes_redundant_and_required_arc() {
     let (mut s, layers, nets, _, _) = strip_fixture();
@@ -600,6 +601,43 @@ fn finished_mixed_coverage_distinguishes_redundant_and_required_arc() {
     assert_eq!(findings.len(), 1, "{remote_gap:#}");
     assert_eq!(findings[0]["kind"], "missing_expected", "{remote_gap:#}");
     assert!(findings[0]["bounds_nm"][0].as_f64().unwrap() > 8_350_000., "{remote_gap:#}");
+
+    // A same-net bore through the actual projection and circular stroke is a physical deficit
+    // even when supported copper still proves the entire surviving projection. Its land starts
+    // at x=6.16 mm, so it cannot cover the separate x<6.10 mm cap in the final control.
+    edit(&mut s, SET_ARCS, json!({"board":board,"arcs":[]}));
+    set_zone(&mut s, 5_600_000, 9_100_000);
+    let bore_x = 6_400_000;
+    edit(&mut s, "pcb.add_via", json!({"board":board,"at":point(bore_x,y),"via_diameter_nm":480_000,"via_drill_nm":180_000,"target":target}));
+    let via = view(&s).vias().iter().find(|via| via.at.x_nm == bore_x && via.at.y_nm == y).unwrap().id;
+    let (bore_only, _) = check(&mut s);
+    evaluated(&bore_only, "uncovered");
+    let findings = bore_only["geometry"]["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 2, "{bore_only:#}");
+    let bore = findings.iter().find(|finding| finding["kind"] == "drill_opening").unwrap();
+    let missing = findings.iter().find(|finding| finding["kind"] == "missing_expected").unwrap();
+    assert_eq!(bore["object"], json!(via));
+    assert_eq!(bore["bounds_nm"], json!([6_310_000., 15_910_000., 6_490_000., 16_090_000.]));
+    let exact_area = std::f64::consts::PI * 90_000_f64.powi(2);
+    assert!((bore["area_nm2"].as_f64().unwrap() - exact_area).abs() < 5_000., "{bore:#}");
+    assert_eq!(missing["bounds_nm"], bore["bounds_nm"]);
+    assert_eq!(missing["area_nm2"], bore["area_nm2"]);
+
+    add_arc(&mut s);
+    let (bore_with_arc, _) = check(&mut s);
+    assert_eq!(bore_with_arc, bore_only, "The arc cannot fill the physical bore or erase its proved finding.");
+    edit(&mut s, SET_ARCS, json!({"board":board,"arcs":[]}));
+    set_zone(&mut s, 6_100_000, 9_100_000);
+    let (bore_and_clear_cap, _) = check(&mut s);
+    evaluated(&bore_and_clear_cap, "uncovered");
+    let findings = bore_and_clear_cap["geometry"]["findings"].as_array().unwrap();
+    let mut expected = bore_only["geometry"]["findings"].as_array().unwrap().clone();
+    expected.push(left_gap["geometry"]["findings"][0].clone());
+    assert_eq!(findings, &expected, "The physical drill and the ordinary copper gap are independent.");
+
+    add_arc(&mut s);
+    let (bore_and_uncertain_cap, _) = check(&mut s);
+    assert_eq!(bore_and_uncertain_cap, required, "The physical bore does not resolve the separate unsupported gap.");
 }
 
 /// Adding only reachable ordinary copper outside the projected track must not exhaust the
