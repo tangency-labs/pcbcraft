@@ -200,6 +200,8 @@ fn a_filtered_footprint_zoom_does_not_frame_another_selection() {
     let source = h.state().views.active.id();
     h.state_mut().queue_view_action(&ctx, source, ViewAction::Browse(action));
     h.state_mut().finish_view_actions(&ctx);
+    // Paint, so an erroneous deferred frame request would be applied.
+    h.run();
     assert!(h.state().views.active.board.selection.is_empty());
     assert_eq!(h.state().views.active.board.tracks.selected, std::collections::BTreeSet::from([track]));
     assert_eq!(h.state().views.active.camera.zoom(), zoom);

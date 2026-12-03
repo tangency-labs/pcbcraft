@@ -544,13 +544,13 @@ impl Camera {
                 CenterRequest::GeometryChange(point) if !stable => point,
                 CenterRequest::GeometryChange(_) => return false,
                 CenterRequest::Frame(corners) => {
+                    // A canvas without usable area cannot frame yet; keep the request for the
+                    // first paint that has one, without requesting more frames.
                     let [min, max] = corners.map(|corner| self.screen(corner, Rect::ZERO));
-                    self.frame_bounds(Rect::from_two_pos(min, max));
-                    if !stable {
+                    if !self.frame_bounds(Rect::from_two_pos(min, max)) || !stable {
                         self.center_requested = Some(request);
-                        return true;
                     }
-                    return false;
+                    return !stable;
                 }
             };
             self.center_on(point);
@@ -1357,6 +1357,10 @@ mod tests {
         let mut camera = Camera::default();
         camera.set_uncovered(canvas, settled);
         assert!(camera.request_frame(projected(&camera, Rect::ZERO)));
+        let empty = Rect::from_center_size(settled.center(), Vec2::ZERO);
+        camera.set_uncovered(canvas, empty);
+        assert!(!camera.set_uncovered(canvas, empty));
+        assert!(camera.navigation_pending(), "a zero-area canvas keeps the request");
         camera.zoom_step(1);
         let (zoom, offset) = (camera.zoom, camera.offset);
         assert!(!camera.set_uncovered(canvas, settled));

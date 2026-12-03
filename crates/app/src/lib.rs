@@ -1571,8 +1571,8 @@ impl PcbApp {
     /// Apply a Browser intent after deferred view validation. Only the originating pane
     /// navigates; object picks then use the existing selection coordinator and camera methods.
     /// Invalid targets select nothing, and native render slots return to the main host. A zoomed
-    /// pick frames its selection like Zoom to selection; before the canvas has geometry it keeps
-    /// the deferred centering instead.
+    /// pick that was selected asks the view's camera to frame it once its canvas geometry settles;
+    /// navigation before then cancels that request.
     fn apply_browser_action(&mut self, ctx: &egui::Context, source: ViewId, action: project_browser::Action) {
         use project_browser::Action;
         if let Action::ManageSheet { command, sheet } = action {
