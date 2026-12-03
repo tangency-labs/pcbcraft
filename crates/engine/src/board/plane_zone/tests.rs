@@ -124,6 +124,120 @@ fn reviewed_replay_uses_ordinary_fill_history_and_native_reopen() {
     assert_eq!(view(&s).zones().len(), 1);
 }
 
+/// Expanding stock changes edge clipping, not the generated zone's authored envelope.
+/// The same outboard track is covered only after explicitly resizing that ordinary zone.
+#[test]
+fn expanding_stock_does_not_resize_generated_plane() {
+    use crate::{ADD_TRACKS, CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_RESISTOR, SET_DRAWING, board::reference_check::CHECK};
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    s.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":4,"expected_revision":s.revision()})).unwrap();
+    for x_nm in [0, 25_400_000] {
+        s.apply(PLACE_RESISTOR, &json!({"x_nm":x_nm,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    }
+    let pins: Vec<_> = s.project().unwrap().symbols().iter().map(|symbol| json!({"symbol":symbol.id(),"terminal":"1"})).collect();
+    s.apply(CONNECT_PINS, &json!({"from":pins[0],"to":pins[1],"expected_revision":s.revision()})).unwrap();
+    let net = s.project().unwrap().net_registry.records[0].id;
+    let (board, setup) = (view(&s).target.board, view(&s).setup().unwrap().clone());
+    let [_, layer, signal_layer, _]: [Uuid; 4] = setup.copper_stack().map(|copper| copper.layer).collect::<Vec<_>>().try_into().unwrap();
+    let profile = Uuid::from_u128(0x263);
+    let reference = json!({"layer":layer,"net":net});
+    s.apply(
+        SET_BOARD_SETUP,
+        &json!({"board":board,"expected_revision":s.revision(),"setup":setup,"reference_intent":{
+            "plane_defaults":[reference],"profiles":[{"id":profile,"name":"L3 over L2","signals":[{"signal_layer":signal_layer,"above":reference}]}]
+        }}),
+    )
+    .unwrap();
+
+    drawing(&mut s, &STOCK, true);
+    let outline = view(&s).drawings()[0].id;
+    let options = Options { connection: Connection::Solid, ..Options::default() };
+    let args = params(&s, layer, options.clone());
+    let review = preview(&mut s, &args);
+    let change = accept(&mut s, args, &review);
+    assert!(change.created);
+    let original = view(&s).zones()[0].clone();
+    assert_eq!((original.id, original.net, original.layer), (change.zone, net, layer));
+    assert_eq!(original.points, STOCK.map(|[x_nm, y_nm]| Point { x_nm, y_nm }));
+
+    let pour = |s: &mut Session| {
+        let reply = s.execute(REFILL_ZONES, &json!({"board":board})).unwrap();
+        assert_eq!(reply["zone_fill"]["result"]["state"], "ready", "{reply:#}");
+        assert_eq!(reply["revision"], s.revision());
+        view(s).completed_zone_fill().unwrap()
+    };
+    // This point is inside the original zone but within the original stock-edge clearance.
+    let old_edge_has_fill = |fill: &crate::board::fill::Fill| {
+        assert_eq!(fill.zones[0].id, original.id);
+        fill.zones[0].islands.iter().any(|island| island.region.contains([24_900_000, 4_000_000]).unwrap() == Some(true))
+    };
+    let (initial_generation, initial_fill) = pour(&mut s);
+    assert!(!old_edge_has_fill(&initial_fill));
+
+    let expanded = STOCK.map(|[x_nm, y_nm]| Point { x_nm: if x_nm == 25_000_000 { 35_000_000 } else { x_nm }, y_nm });
+    s.apply(SET_DRAWING, &json!({"board":board,"expected_revision":s.revision(),"drawing":outline,"points":expanded,"closed":true})).unwrap();
+    assert_eq!(view(&s).zones(), std::slice::from_ref(&original));
+    assert!(view(&s).completed_zone_fill().is_none());
+    s.apply(
+        ADD_TRACKS,
+        &json!({"board":board,"expected_revision":s.revision(),"layer":signal_layer,"width_nm":250_000,
+            "points":[{"x_nm":27_000_000,"y_nm":4_000_000},{"x_nm":30_000_000,"y_nm":4_000_000}]}),
+    )
+    .unwrap();
+    let track = view(&s).tracks()[0].id;
+    let check = |s: &mut Session, generation: u64, state: &str| {
+        let args = json!({"board":board,"track":track,"profile":profile,"expected_revision":s.revision()});
+        let reply = s.execute(CHECK, &args).unwrap();
+        let report = &reply["reference_copper"];
+        assert_eq!(reply["revision"], args["expected_revision"]);
+        assert_eq!(report["track"], args["track"]);
+        assert_eq!(report["profile"], args["profile"]);
+        assert_eq!(report["fill_generation"], generation);
+        let row = &report["references"][0];
+        assert_eq!(row["reference"], reference);
+        assert_eq!(row["status"], "evaluated", "{row:#}");
+        let geometry = &row["geometry"];
+        assert_eq!(geometry["method"], "projected_track_capsule_zone_fill");
+        assert_eq!(geometry["state"], state, "{geometry:#}");
+        geometry.clone()
+    };
+    let (expanded_generation, expanded_fill) = pour(&mut s);
+    assert_ne!(expanded_generation, initial_generation);
+    assert!(old_edge_has_fill(&expanded_fill));
+    let gap = check(&mut s, expanded_generation, "uncovered");
+    assert_eq!(gap["findings"][1]["kind"], "no_zone_fill");
+    assert_eq!(gap["findings"][1]["bounds_nm"], gap["projected_bounds_nm"]);
+
+    let before_resize = encode_documents(s.snapshot().unwrap()).unwrap();
+    let args = params(&s, layer, options);
+    let error = refuses(&mut s, PREVIEW_PLANE_ZONE, &args);
+    assert!(matches!(&error, CommandError::InvalidParams(_)));
+    let diagnostic = error.to_string();
+    assert!(diagnostic.contains(&original.id.to_string()) && diagnostic.contains("explicit boundaries or holes"), "{diagnostic}");
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before_resize);
+    let (generation, fill) = view(&s).completed_zone_fill().unwrap();
+    assert_eq!(generation, expanded_generation);
+    assert!(Arc::ptr_eq(&fill, &expanded_fill));
+
+    s.apply(zones::SET_ZONE, &json!({"board":board,"expected_revision":s.revision(),"zone":original.id,"points":expanded})).unwrap();
+    let resized = Zone { points: expanded.to_vec(), ..original };
+    assert_eq!(view(&s).zones(), &[resized]);
+    let (resized_generation, _) = pour(&mut s);
+    assert_ne!(resized_generation, expanded_generation);
+    let covered = check(&mut s, resized_generation, "covered");
+    assert_eq!(covered["matching"][0]["zone"], json!(change.zone));
+    assert_eq!(covered["projected_bounds_nm"], gap["projected_bounds_nm"]);
+
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before_resize);
+    assert_eq!(view(&s).drawings()[0].points, expanded);
+    let (restored_generation, _) = pour(&mut s);
+    assert_ne!(restored_generation, resized_generation);
+    assert_eq!(check(&mut s, restored_generation, "uncovered"), gap);
+}
+
 /// Two fresh sessions can share the exact saved board and numeric revision, but cannot
 /// submit each other's reviewed plans without reviewing them locally.
 #[test]
