@@ -256,7 +256,8 @@ impl Edit {
             ui.label("Apply the physical stackup before configuring reference planes.");
             return None;
         }
-        if let Some(board) = board.filter(|_| valid) {
+        let board = board.filter(|_| valid);
+        if let Some(board) = board {
             self.reference.choices.get_or_insert_with(|| BoardChoices::capture(board));
         }
         let draft = &mut self.reference;
@@ -290,6 +291,9 @@ impl Edit {
                 if let Some(layer) = draft.default_layer {
                     let binding = ReferenceBinding::PlaneDefault { layer };
                     let target = draft.defaults.get(&layer).copied().map(|net| ReferenceTarget { layer, net });
+                    if let (Some(board), Some(target)) = (board, target) {
+                        show_existing_zone_difference(ui, board, target);
+                    }
                     Draft::binding_review(
                         ui,
                         choices,
@@ -325,6 +329,21 @@ impl Edit {
             Tab::Generate => draft.generation.show(ui, choices, &draft.original, nets, self.unit, self.profile_ticket.is_none()),
         })
         .inner
+    }
+}
+
+/// Describe authored net differences for the selected draft. This advisory neither reads pour
+/// results nor predicts whether the shared plane-zone generator will accept the layer.
+fn show_existing_zone_difference(ui: &mut Ui, board: BoardView<'_>, target: ReferenceTarget) {
+    let count = board.zones().iter().filter(|zone| zone.layer == target.layer && zone.net != target.net).count();
+    if count != 0 {
+        let summary = if count == 1 {
+            "1 authored zone on this layer assigns a different net.".to_owned()
+        } else {
+            format!("{count} authored zones on this layer assign different nets from the default.")
+        };
+        controls::warning(ui, &format!("{HANDLE}:default:zone_difference"), &summary);
+        ui.label("Saving the default does not change existing zones.");
     }
 }
 

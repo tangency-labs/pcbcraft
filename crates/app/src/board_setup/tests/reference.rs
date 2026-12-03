@@ -277,7 +277,7 @@ fn named_plane_review_refuses_split_mixed_layer_and_confirms_exact_match_without
         &mut h,
         SET_BOARD_SETUP,
         json!({"board":f.board,"expected_revision":revision,"setup":setup,
-        "reference_intent":{"plane_defaults":[{"layer":layer,"net":f.ground}]}}),
+        "reference_intent":{"plane_defaults":[{"layer":layer,"net":f.ground},{"layer":f.layers[2],"net":f.ground}]}}),
     )
     .unwrap();
     let revision = h.state().session.revision();
@@ -305,11 +305,27 @@ fn named_plane_review_refuses_split_mixed_layer_and_confirms_exact_match_without
     let original = encode_documents(session.snapshot().unwrap()).unwrap();
     let zones = session.project().unwrap().boards().next().unwrap().zones().to_vec();
 
+    let warning = "1 authored zone on this layer assigns a different net.";
+    rpc(&mut h, pcbcraft_engine::UNFILL_ZONES, json!({"board":f.board})).unwrap();
+    let target = h.state().session.project().unwrap().board_target().unwrap();
+    let unfilled = h.state().session.zone_fill_status(target).unwrap();
+    assert_eq!(unfilled["zone_fill"]["result"]["state"], "unfilled");
     open(&mut h);
     select(&mut h, &format!("{REF}:default:layer"), layer);
-    select(&mut h, &format!("{REF}:default:{layer}:net"), f.supply);
+    h.get_by_label(warning);
+    h.get_by_label("Saving the default does not change existing zones.");
+    let picker = format!("{REF}:default:{layer}:net");
+    select(&mut h, &picker, "none");
+    assert!(h.query_by_label(warning).is_none());
+    select(&mut h, &picker, f.supply);
+    h.get_by_label(warning);
+    select(&mut h, &format!("{REF}:default:layer"), f.layers[2]);
+    assert!(h.query_by_label(warning).is_none());
+    select(&mut h, &format!("{REF}:default:layer"), layer);
+    h.get_by_label(warning);
     assert_eq!(h.state().session.revision(), revision);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), original);
+    assert_eq!(h.state().session.zone_fill_status(target).unwrap(), unfilled);
     named(&mut h, "button:Apply board setup");
     let session = &h.state().session;
     assert_eq!(session.revision(), revision + 1);
