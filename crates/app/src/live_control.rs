@@ -29,6 +29,10 @@ use serde_json::{Value, json};
 
 use crate::{Dialog, PcbApp, window_commands};
 
+mod connection_file;
+#[cfg(windows)]
+pub(crate) use connection_file::restrict_to_user;
+
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const EDITOR_TIMEOUT: Duration = Duration::from_secs(2);
 const ACCEPT_POLL: Duration = Duration::from_millis(20);
@@ -44,6 +48,8 @@ pub(super) struct LiveControl {
     /// it when it authenticates.
     generation: Arc<AtomicU64>,
     worker: Thread,
+    /// Keeps the startup descriptor alive until the listener is revoked.
+    _connection_file: Option<tempfile::TempPath>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -197,6 +203,14 @@ impl LiveControl {
         Self::start_with_wait(ctx, EDITOR_TIMEOUT)
     }
 
+    /// Start a desktop endpoint and publish its credential only after the file is private.
+    /// On publication failure the endpoint drops before the app can dispatch any request.
+    pub(super) fn start_with_file(ctx: &egui::Context, path: &std::path::Path) -> io::Result<Self> {
+        let mut endpoint = Self::start(ctx)?;
+        endpoint._connection_file = Some(connection_file::publish(path, endpoint.port(), endpoint.secret())?);
+        Ok(endpoint)
+    }
+
     /// Like [`Self::start`], but each request may wait up to `wait` for the editor: long enough
     /// for the in-app chat to hold one until the person allows or denies it. The peer gives up
     /// at the same time, so a late answer is dropped.
@@ -217,7 +231,7 @@ impl LiveControl {
             drop(send);
             ctx.request_repaint();
         })?;
-        Ok(Self { port, token, requests, stop, generation, worker: worker.thread().clone() })
+        Ok(Self { port, token, requests, stop, generation, worker: worker.thread().clone(), _connection_file: None })
     }
 
     /// Start a new request generation, revoking every request that arrived before: the chat
