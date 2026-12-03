@@ -355,6 +355,8 @@ impl ClearanceQuery {
                 tie_clearance: self.geometry.tie_clearance.clone(),
                 tie_probe_source: false,
                 index: OnceLock::new(),
+                mechanical_nodes: 0..0,
+                mechanical_index: OnceLock::new(),
             }),
         )?;
         query.authority.route_keepouts = self.authority.route_keepouts.clone();
@@ -626,6 +628,8 @@ pub(super) struct BoardGeometry {
     tie_clearance: Arc<TieClearance>,
     tie_probe_source: bool,
     index: OnceLock<Arc<index::Index>>,
+    mechanical_nodes: std::ops::Range<usize>,
+    mechanical_index: OnceLock<Arc<index::Index>>,
 }
 
 /// Accepted UUIDs and the original contact group of each inherited, as opposed to directly
@@ -800,6 +804,8 @@ mod tie_clearance_tests {
             }),
             tie_probe_source: true,
             index: OnceLock::new(),
+            mechanical_nodes: 0..0,
+            mechanical_index: OnceLock::new(),
         });
 
         let moved = circle(80_000, 110_000.);
@@ -984,6 +990,28 @@ impl BoardGeometry {
     /// Stable local candidates only; contacts and spacing rules are not evaluated here.
     pub(super) fn on_layer(&self, bounds: [f64; 4], layer: Uuid, reserve: f64) -> impl Iterator<Item = usize> + '_ {
         self.index().candidates(bounds, reserve, &[layer]).into_iter().filter(move |&node| self.items[node].layers.contains(&layer))
+    }
+
+    /// Deduplicated bound neighbors sharing at least one physical layer with a cut member.
+    pub(super) fn contact_candidates<'a>(&'a self, bounds: [f64; 4], layers: &'a [Uuid], reserve: f64) -> impl Iterator<Item = usize> + 'a {
+        self.index()
+            .candidates(bounds, reserve, layers)
+            .into_iter()
+            .filter(move |&node| self.items[node].layers.iter().any(|layer| layers.contains(layer)))
+    }
+
+    /// Find physical mechanical cuts on any requested layer, without scanning ordinary copper.
+    /// Concurrent first callers may build twice but do not wait for a builder.
+    pub(super) fn mechanical_candidates<'a>(&'a self, bounds: [f64; 4], layers: &'a [Uuid], reserve: f64) -> impl Iterator<Item = &'a Object> + 'a {
+        let index = self.mechanical_index.get().cloned().unwrap_or_else(|| {
+            let index = Arc::new(index::Index::from_objects(self.mechanical_nodes.clone().map(|node| (node, &self.items[node]))));
+            let _ = self.mechanical_index.set(index.clone());
+            self.mechanical_index.get().cloned().unwrap_or(index)
+        });
+        index.candidates(bounds, reserve, layers).into_iter().filter_map(move |node| {
+            let item = &self.items[node];
+            item.layers.iter().any(|layer| layers.contains(layer)).then_some(item)
+        })
     }
 
     /// Read accepted ordinary ownership, not fill, class membership or a post-drill contact proof.
@@ -1246,6 +1274,7 @@ impl BoardGeometry {
         }
         // Preserve copper-node indexing for the shorts and rules consumers. Only boards with
         // relevant definitions need a second walk over placements; this does not build views.
+        let mechanical_start = items.len();
         if project.board.definitions.values().any(|definition| !definition.non_plated_holes.is_empty() || !definition.mechanical_slots.is_empty()) {
             let machining = std::cell::OnceCell::new();
             for footprint in project.board.footprints() {
@@ -1292,6 +1321,7 @@ impl BoardGeometry {
                 }
             }
         }
+        let mechanical_nodes = mechanical_start..items.len();
         for (object, net) in items[lands.len()..].iter().zip(resolved_routes) {
             if let Some(net) = net {
                 tie_clearance.resolved_routes.insert(object.name.clone(), net);
@@ -1321,6 +1351,8 @@ impl BoardGeometry {
             tie_clearance: Arc::new(tie_clearance),
             tie_probe_source: true,
             index: OnceLock::new(),
+            mechanical_nodes,
+            mechanical_index: OnceLock::new(),
         }
     }
     /// Stream conservative shared-layer bound candidates independently of narrow-phase tests.

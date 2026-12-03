@@ -116,17 +116,18 @@ fn prove(
         return budget.sample();
     }
     let envelope = bounds(&inside)?;
-    let mut ordinary = Vec::new();
-    for node in geometry.on_layer(envelope, reference.layer, cuts::BOUND_RESERVE_NM) {
+    for item in geometry.mechanical_candidates(envelope, &[reference.layer], cuts::BOUND_RESERVE_NM) {
         budget.scan()?;
-        let item = &geometry.items[node];
-        if item.mechanical {
-            any_physical_deficit |= cut_opening(&mut inside, &item.contour, item.name.clone(), report, budget)?;
-            if inside.is_empty() {
-                report.state = State::Uncovered;
-                return budget.sample();
-            }
-        } else {
+        any_physical_deficit |= cut_opening(&mut inside, &item.contour, item.name.clone(), report, budget)?;
+        if inside.is_empty() {
+            report.state = State::Uncovered;
+            return budget.sample();
+        }
+    }
+    let mut ordinary = Vec::new();
+    for node in geometry.on_layer(bounds(&inside)?, reference.layer, cuts::BOUND_RESERVE_NM) {
+        if !geometry.items[node].mechanical {
+            budget.scan()?;
             ordinary.push(node);
         }
     }
@@ -221,23 +222,41 @@ fn attribute<'a>(
         budget.scan()?;
         let item = &ownership.geometry.items[node];
         if near(envelope, item.contour.bounds()) {
-            let overlap = budget.boolean(missing, &contour_region(&item.contour)?, Operation::Intersection)?;
-            if overlap.is_empty() {
-                continue;
+            match attribute_conductor(missing, ownership, node, reference.net, report, budget) {
+                Ok(()) => (),
+                Err(Stop::UnsupportedCircularContour) => report.evidence_truncated = true,
+                Err(error) => return Err(error),
             }
-            let net = ownership.net(node, None, budget)?;
-            if net == Some(reference.net) {
-                continue;
-            }
-            let object = item.name.clone();
-            let kind = net.map_or_else(
-                || FindingKind::UnresolvedCopper { object: object.clone() },
-                |net| FindingKind::WrongNetCopper { net, object: object.clone() },
-            );
-            append_findings(report, budget, kind, &overlap)?;
         }
     }
     Ok(())
+}
+
+/// Attribute one local conductor only after its overlap and ownership are both supported.
+/// A circular operand can be refused here or deeper in inherited ownership certification.
+fn attribute_conductor(
+    missing: &Regions,
+    ownership: &mut Ownership<'_>,
+    node: usize,
+    expected: Uuid,
+    report: &mut Coverage,
+    budget: &mut Budget<'_>,
+) -> Checked<()> {
+    let item = &ownership.geometry.items[node];
+    let overlap = budget.boolean(missing, &contour_region(&item.contour)?, Operation::Intersection)?;
+    if overlap.is_empty() {
+        return Ok(());
+    }
+    let net = ownership.net(node, None, budget)?;
+    if net == Some(expected) {
+        return Ok(());
+    }
+    let object = item.name.clone();
+    let kind = match net {
+        Some(net) => FindingKind::WrongNetCopper { net, object },
+        None => FindingKind::UnresolvedCopper { object },
+    };
+    append_findings(report, budget, kind, &overlap)
 }
 
 /// Accepted ordinary intent plus a conservative check on its original contact groups. This does
@@ -294,15 +313,12 @@ impl Ownership<'_> {
             let needs_stock = !self.stock.covers_box(envelope).map_err(|error| Stop::Unavailable(error.to_string()))?;
             let index = self.plated_index.get_or_init(|| Tree::new(self.plated.iter().map(Contour::bounds).collect()));
             let openings = index.candidates(envelope, cuts::BOUND_RESERVE_NM);
-            for &layer in &item.layers {
-                for i in self.geometry.on_layer(envelope, layer, cuts::BOUND_RESERVE_NM) {
-                    budget.scan()?;
-                    let candidate = &self.geometry.items[i];
-                    if candidate.mechanical && item.contour.touches(&candidate.contour) {
-                        // A mechanical cut makes membership potentially layer-dependent; do
-                        // not re-solve the contact graph for that group in this bounded method.
-                        return Ok(false);
-                    }
+            for opening in self.geometry.mechanical_candidates(envelope, &item.layers, cuts::BOUND_RESERVE_NM) {
+                budget.scan()?;
+                if item.contour.touches(&opening.contour) {
+                    // A mechanical cut makes membership potentially layer-dependent; do
+                    // not re-solve the contact graph for that group in this bounded method.
+                    return Ok(false);
                 }
             }
             if !needs_stock && openings.is_empty() {
@@ -343,13 +359,15 @@ impl Ownership<'_> {
             if remaining == original {
                 continue;
             }
-            for &other in members {
+            // Look for original local edges, not a second pass over the whole group for
+            // every cut member. Sorted membership comes from the existing contact graph.
+            for other in self.geometry.contact_candidates(envelope, &item.layers, cuts::BOUND_RESERVE_NM) {
                 budget.scan()?;
-                if node == other {
+                if node == other || members.binary_search(&other).is_err() {
                     continue;
                 }
                 let other = &self.geometry.items[other];
-                if !item.layers.iter().any(|layer| other.layers.contains(layer)) || !item.contour.touches(&other.contour) {
+                if !item.contour.touches(&other.contour) {
                     continue;
                 }
                 // Every plated opening reaches both members on every shared layer. If an
@@ -387,7 +405,7 @@ fn record_deficit(report: &mut Coverage, budget: &Budget<'_>, cause: FindingKind
 /// Share the board-coordinate contour adapter. No clearance reserve is applied to the material.
 fn contour_region(contour: &Contour) -> Checked<Regions> {
     if contour.arc_geometry().is_some() {
-        return Err(Stop::Unavailable("Finished-material coverage does not resolve circular routed copper in this projection.".into()));
+        return Err(Stop::UnsupportedCircularContour);
     }
     super::super::region(contour, 0).map_err(Stop::Unavailable)
 }

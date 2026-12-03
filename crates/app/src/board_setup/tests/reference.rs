@@ -262,14 +262,17 @@ fn named_plane_review_is_read_only_and_creation_matches_the_command() {
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
-/// The named preview offers no Create action when a zone would overlap existing intent. An
-/// exact match is still confirmable without mutating the occupied layer.
+/// A named default change must not retarget either region on an already split Mixed layer.
+/// GUI and direct live MCP refuse both authored blockers, but can confirm an exact existing zone.
 #[test]
-fn named_plane_review_refuses_occupied_layer_and_confirms_exact_match_without_editing() {
+fn named_plane_review_refuses_split_mixed_layer_and_confirms_exact_match_without_editing() {
     let (mut h, f) = fixture(1600.);
     let layer = f.layers[1];
     let revision = h.state().session.revision();
-    let setup = h.state().session.project().unwrap().board_setup().unwrap().clone();
+    let mut setup = json!(h.state().session.project().unwrap().board_setup().unwrap());
+    let layer_id = json!(layer);
+    let stratum = setup["stackup"]["strata"].as_array_mut().unwrap().iter_mut().find(|row| row["layer"] == layer_id).unwrap();
+    stratum["role"] = json!("mixed");
     rpc(
         &mut h,
         SET_BOARD_SETUP,
@@ -280,38 +283,69 @@ fn named_plane_review_refuses_occupied_layer_and_confirms_exact_match_without_ed
     let revision = h.state().session.revision();
     let params = json!({"board":f.board,"expected_revision":revision,"layer":layer});
     let initial = rpc(&mut h, PREVIEW_PLANE_ZONE, params).unwrap();
-    let local_points = [(1_000_000, 1_000_000), (3_000_000, 1_000_000), (3_000_000, 3_000_000), (1_000_000, 3_000_000)]
-        .map(|(x_nm, y_nm)| json!({"x_nm":x_nm,"y_nm":y_nm}));
-    let local_options = Options { priority: 10, connection: Connection::None, ..Options::default() };
-    rpc(
-        &mut h,
-        ADD_ZONE,
-        json!({"board":f.board,"expected_revision":revision,"layer":layer,"net":f.ground,"points":local_points,"options":local_options}),
-    )
-    .unwrap();
+    let polygon =
+        |left, right, top, bottom| [(left, top), (right, top), (right, bottom), (left, bottom)].map(|(x_nm, y_nm)| json!({"x_nm":x_nm,"y_nm":y_nm}));
+    let local = Options { priority: 10, connection: Connection::None, ..Options::default() };
+    let foreign = Options { priority: 5, connection: Connection::Solid, ..Options::default() };
+    for (net, points, holes, options) in [
+        (f.supply, polygon(1_000_000, 5_000_000, 1_000_000, 5_000_000), vec![polygon(2_000_000, 3_000_000, 2_000_000, 3_000_000)], local),
+        (f.ground, polygon(7_000_000, 9_000_000, 1_000_000, 3_000_000), vec![], foreign),
+    ] {
+        let revision = h.state().session.revision();
+        rpc(
+            &mut h,
+            ADD_ZONE,
+            json!({"board":f.board,"expected_revision":revision,"layer":layer,"net":net,"points":points,"holes":holes,"options":options}),
+        )
+        .unwrap();
+    }
     h.run();
     let session = &h.state().session;
     let revision = session.revision();
-    let blocker = session.project().unwrap().boards().next().unwrap().zones()[0].id;
+    let original = encode_documents(session.snapshot().unwrap()).unwrap();
+    let zones = session.project().unwrap().boards().next().unwrap().zones().to_vec();
+
+    open(&mut h);
+    select(&mut h, &format!("{REF}:default:layer"), layer);
+    select(&mut h, &format!("{REF}:default:{layer}:net"), f.supply);
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), original);
+    named(&mut h, "button:Apply board setup");
+    let session = &h.state().session;
+    assert_eq!(session.revision(), revision + 1);
+    let board = session.project().unwrap().boards().next().unwrap();
+    assert_eq!(board.reference_intent().plane_default(layer), Some(f.supply));
+    assert_eq!(board.zones(), zones);
+    let revision = session.revision();
     let before = encode_documents(session.snapshot().unwrap()).unwrap();
     let params = json!({"board":f.board,"expected_revision":revision,"layer":layer});
-    let error = rpc(&mut h, PREVIEW_PLANE_ZONE, params).unwrap_err();
-    assert!(error.contains(&blocker.to_string()) && error.contains("explicit boundaries or holes"));
+    let error = rpc(&mut h, PREVIEW_PLANE_ZONE, params.clone()).unwrap_err();
+    assert!(zones.iter().all(|zone| error.contains(&zone.id.to_string())) && error.contains("explicit boundaries or holes"));
+    let mut stale = params;
+    stale["acceptance"] = initial["acceptance"].clone();
+    assert_eq!(rpc(&mut h, APPLY_PLANE_ZONE, stale).unwrap_err(), error);
 
     let preview = format!("{REF}:generate:preview");
     let create = format!("{REF}:generate:create");
     open(&mut h);
     named(&mut h, &format!("{REF}:tab:generate"));
+    select(&mut h, &format!("{REF}:generate:layer"), layer);
     named(&mut h, &preview);
     assert!(handles(&mut h, &create).is_empty());
+    assert!(handles(&mut h, &format!("{REF}:generate:discard")).is_empty());
     assert!(matches!(&h.state().dialog, Dialog::BoardSetup(edit) if edit.error.as_deref().is_some_and(|msg| {
-        msg.contains(&blocker.to_string()) && msg.contains("explicit boundaries or holes")
+        zones.iter().all(|zone| msg.contains(&zone.id.to_string())) && msg.contains("explicit boundaries or holes")
     })));
     assert_eq!(h.state().session.revision(), revision);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
     named(&mut h, "button:Cancel");
+    rpc(&mut h, "edit.undo", json!({})).unwrap();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), original);
+    rpc(&mut h, "edit.redo", json!({})).unwrap();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 
-    rpc(&mut h, ADD_ZONE, json!({"board":f.board,"expected_revision":revision,"layer":layer,"net":f.ground,"points":initial["plan"]["points"]}))
+    let revision = h.state().session.revision();
+    rpc(&mut h, ADD_ZONE, json!({"board":f.board,"expected_revision":revision,"layer":layer,"net":f.supply,"points":initial["plan"]["points"]}))
         .unwrap();
     h.run();
     let session = &h.state().session;

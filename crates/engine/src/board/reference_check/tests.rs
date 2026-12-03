@@ -12,6 +12,8 @@ use crate::{
     persistence::encode_documents,
 };
 
+mod mechanical;
+
 const PROFILE: Uuid = Uuid::from_u128(0x2301);
 
 /// Build three independent active nets and a straight track on physical L2 through commands.
@@ -434,6 +436,80 @@ fn strip_geometry(s: &mut Session, signal: Uuid, layer: Uuid, net: Uuid) -> Valu
     assert_eq!(row["geometry"]["net_basis"], "accepted_board");
     assert_eq!(row["geometry"]["fill_basis"], "not_required_no_authored_zones");
     row["geometry"].clone()
+}
+
+/// Optional attribution may omit an unsupported arc and its inherited strip, but not the
+/// already proved deficit or the independently owned foreign pad.
+#[test]
+fn finished_foreign_arc_cannot_erase_proved_deficit() {
+    let (mut s, layers, nets, signal, strip) = strip_fixture();
+    let baseline = strip_geometry(&mut s, signal, layers[1], nets[1]);
+    assert_eq!(baseline["state"], "uncovered");
+    let board = view(&s).target.board;
+    let arc = Uuid::from_u128(0x2308);
+    let put_arc = |s: &mut Session, layer: Uuid, x: i64, radius: i64| {
+        let y = 4_000_000 + radius;
+        edit(
+            s,
+            SET_ARCS,
+            json!({"board":board,"arcs":[{"id":arc,"layer":layer,"width_nm":75_000,
+            "center":{"x_nm":x,"y_nm":y},"start":{"x_nm":x-radius,"y_nm":y},
+            "end":{"x_nm":x,"y_nm":4_000_000},"direction":"clockwise"}]}),
+        );
+    };
+    // Between the all-layer lands: this arc cannot inherit ownership across layers there.
+    put_arc(&mut s, layers[2], 4_250_000, 350_000);
+    assert_eq!(strip_geometry(&mut s, signal, layers[1], nets[1]), baseline);
+    put_arc(&mut s, layers[1], 4_250_000, 350_000);
+    let report = strip_geometry(&mut s, signal, layers[1], nets[1]);
+    assert_eq!(report["state"], "uncovered");
+    assert_eq!(report["projected_bounds_nm"], baseline["projected_bounds_nm"]);
+    assert_eq!(report["evidence_truncated"], true);
+    let baseline_findings = baseline["findings"].as_array().unwrap();
+    assert!(baseline_findings.iter().any(|f| f["kind"] == "wrong_net_copper" && f["object"] == json!(strip)));
+    // The cut pad's post-drill edge proof can reach the arc through the same group;
+    // retain all findings that do not need the inherited strip's certificate.
+    let retained: Vec<_> = baseline_findings.iter().filter(|f| f["object"] != json!(strip)).cloned().collect();
+    assert_eq!(report["findings"], json!(retained));
+
+    // Straight-track deletion requires a linear board. Remove the control arc first;
+    // then make an arc the required matching material instead of the ordinary strip.
+    edit(&mut s, SET_ARCS, json!({"board":board,"arcs":[]}));
+    edit(&mut s, crate::board::track::DELETE_TRACKS, json!({"board":board,"tracks":[strip]}));
+    edit(
+        &mut s,
+        SET_ARCS,
+        json!({"board":board,"arcs":[{"id":arc,"layer":layers[1],"width_nm":250_000,
+        "center":{"x_nm":3_200_000,"y_nm":5_000_000},"start":{"x_nm":3_200_000,"y_nm":4_000_000},
+        "end":{"x_nm":4_200_000,"y_nm":5_000_000},"direction":"clockwise"}]}),
+    );
+    let reply = s.execute(CHECK, &finished(&s, signal, json!({"below":{"layer":layers[1],"net":nets[0]}}))).unwrap();
+    let row = &reply["reference_copper"]["references"][0];
+    assert_eq!(row["status"], "unavailable", "{row}");
+    assert!(row["reason"].as_str().unwrap().contains("circular routed copper"));
+}
+
+/// Adding only reachable ordinary copper outside the projected track must not exhaust the
+/// mechanical-cut check of an unchanged local track when no mechanical opening was added.
+#[test]
+fn finished_long_strip_does_not_spend_budget_on_nonmechanical_neighbors() {
+    let (mut s, layers, nets, signal, _) = strip_fixture();
+    let baseline = strip_geometry(&mut s, signal, layers[1], nets[0]);
+    assert_eq!(baseline["state"], "covered");
+    let board = view(&s).target.board;
+    // Turn away from the neighboring unassigned through-hole land before extending. The
+    // extension preserves accepted intent and introduces no bore or mechanical object.
+    edit(
+        &mut s,
+        ADD_TRACKS,
+        json!({"board":board,"layer":layers[1],"width_nm":150_000,"points":[{"x_nm":4_500_000,"y_nm":4_000_000},{"x_nm":4_500_000,"y_nm":2_500_000}]}),
+    );
+    for start in (0..1_275).step_by(255) {
+        let points: Vec<_> = (start..=start + 255).map(|i| json!({"x_nm":4_500_000+i as i64*10_000,"y_nm":2_500_000+(i%2) as i64*1_000})).collect();
+        edit(&mut s, ADD_TRACKS, json!({"board":board,"layer":layers[1],"width_nm":150_000,"points":points}));
+    }
+    assert!(view(&s).tracks().len() > 1_270);
+    assert_eq!(strip_geometry(&mut s, signal, layers[1], nets[0]), baseline);
 }
 
 /// Cold material preparation must sample during contact work, not only before and after it.

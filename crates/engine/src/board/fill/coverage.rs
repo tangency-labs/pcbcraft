@@ -229,6 +229,7 @@ fn project(track: &Track, budget: &Budget<'_>, method: Method) -> Result<(Region
 
 enum Stop {
     WorkLimit,
+    UnsupportedCircularContour,
     Unavailable(String),
 }
 
@@ -239,6 +240,7 @@ impl Stop {
     fn message(self) -> String {
         match self {
             Self::Unavailable(message) => message,
+            Self::UnsupportedCircularContour => "Finished-material coverage does not resolve circular routed copper in this projection.".into(),
             Self::WorkLimit => "Reference copper coverage exceeded its work bound.".into(),
         }
     }
