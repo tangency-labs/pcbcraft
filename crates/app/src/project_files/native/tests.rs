@@ -358,7 +358,7 @@ fn windows_archive_save_lock_is_created_hidden() {
     const HIDDEN: u32 = 0x2;
     let dir = tempfile::tempdir().unwrap();
     let archive = dir.path().join("board.pc");
-    publish(&archive, None, &encode_packed(decode(TWO_RESISTORS).unwrap()).unwrap(), || Ok(())).unwrap();
+    in_place::create(decode(TWO_RESISTORS).unwrap(), None, archive.clone(), Encoding::Zip, false).unwrap();
     let attributes = fs::metadata(dir.path().join(".board.pc.pcbcraft-lock")).unwrap().file_attributes();
     assert_ne!(attributes & HIDDEN, 0, "lock attributes {attributes:#x}");
     assert!(load(&archive).is_ok());
@@ -478,7 +478,7 @@ fn convert_zip_round_trip_and_keep_the_existing_encoding() {
     let previous = (folder.snapshot, folder.target);
     save_new(snapshot, Some(&previous), SaveFormat::Archive, path.clone()).unwrap();
     let reopened = load(&path).unwrap();
-    assert_eq!(reopened.target.encoding, Encoding::Zip);
+    assert_eq!(reopened.target.encoding(), Encoding::Zip);
     assert_eq!(reopened.snapshot.terminal_for_pad(pad), Some(terminal));
     assert_connectivity(&inspect(reopened.snapshot.clone()));
     let before = reopened.snapshot.clone();
@@ -486,7 +486,7 @@ fn convert_zip_round_trip_and_keep_the_existing_encoding() {
     move_symbol(&mut fixture.session, "symbol-2", 0, STEP);
     save_target(fixture.session.snapshot().unwrap(), Some(&before), reopened.target, &mut |_| Ok(())).unwrap();
     let edited = load(&path).unwrap();
-    assert_eq!(edited.target.encoding, Encoding::Zip);
+    assert_eq!(edited.target.encoding(), Encoding::Zip);
     assert_eq!(positions(&edited.snapshot)[0], Point { x_nm: 0, y_nm: STEP });
     assert_connectivity(&inspect(edited.snapshot));
 }

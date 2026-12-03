@@ -1,7 +1,7 @@
 //! Incremental browser download preparation, testable without a browser or a download side effect.
 use pcbcraft_engine::{
     Project,
-    persistence::{Documents, DocumentsEncoder},
+    persistence::{Documents, DocumentsEncoder, has_current_write_formats, retain_unchanged_documents},
 };
 use std::sync::Arc;
 
@@ -17,7 +17,7 @@ impl Original {
     }
     /// Raw documents can bypass encoding only for the actual unmodified source snapshot.
     pub(super) fn unchanged(&self, snapshot: &Arc<Project>) -> Option<Arc<Documents>> {
-        (Arc::ptr_eq(&self.snapshot, snapshot) && super::has_current_write_formats(&self.documents, snapshot)).then(|| self.documents.clone())
+        (Arc::ptr_eq(&self.snapshot, snapshot) && has_current_write_formats(&self.documents, snapshot)).then(|| self.documents.clone())
     }
 }
 
@@ -66,7 +66,7 @@ impl Encoder {
         }
         let Some(mut documents) = self.current.step(records)? else { return Ok(None) };
         if let (Some(canonical), Some(original)) = (&self.canonical, &self.original) {
-            super::retain_unchanged_documents(&mut documents, canonical, original, self.old_board.as_deref(), self.new_board.as_deref())?;
+            retain_unchanged_documents(&mut documents, canonical, original, self.old_board.as_deref(), self.new_board.as_deref())?;
         }
         Ok(Some(documents))
     }
