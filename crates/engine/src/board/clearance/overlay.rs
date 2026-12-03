@@ -208,10 +208,16 @@ impl Overlay<'_> {
     /// Apply the shared exact predicates after candidate lookup, combining all contacted intent.
     /// An inherited object is replaced by the probe and excluded, including its old location.
     pub fn probe(&self, contour: &Contour, layers: &[Uuid], intended_from: Option<ObstacleId>) -> Result<OverlayResults, CommandError> {
-        let nets = match intended_from {
-            Some(id) => self.object(id).ok_or_else(|| CommandError::NotFound("unknown overlay intent object".into()))?.intended_nets.clone(),
-            None => Vec::new(),
-        };
+        let unchanged = |id| matches!(id, ObstacleId::Source(index) if !self.changed.contains_key(&index));
+        // A changed overlay can sever a source route's original path to its net even when
+        // the touching route itself is unchanged. Pad terminals have independent intent.
+        let trusted = |id, item: &Object| unchanged(id) && (item.kind == ObjectKind::Pad || (self.changed.is_empty() && self.added.is_empty()));
+        let incoming = intended_from
+            .map(|id| {
+                self.object(id).map(|item| (item, trusted(id, item))).ok_or_else(|| CommandError::NotFound("unknown overlay intent object".into()))
+            })
+            .transpose()?;
+        let nets = incoming.map_or(&[][..], |(item, _)| self.query.probe_contact_nets(item));
         let gaps: Vec<_> = self
             .candidates(contour, layers)?
             .into_iter()
@@ -219,11 +225,17 @@ impl Overlay<'_> {
             .filter_map(|id| self.object(id).map(|item| (id, item, contour.gap(&item.contour))))
             .collect();
         let connected: Vec<_> = nets
-            .into_iter()
-            .chain(gaps.iter().filter(|(_, _, gap)| *gap <= 0.).flat_map(|(_, item, _)| item.intended_nets.iter().copied()))
+            .iter()
+            .copied()
+            .chain(gaps.iter().filter(|(_, _, gap)| *gap <= 0.).flat_map(|(_, item, _)| self.query.probe_contact_nets(item).iter().copied()))
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
+        let bridge_net = self.query.bridge_probe_net(
+            &connected,
+            incoming,
+            gaps.iter().filter(|(_, _, gap)| *gap <= 0.).map(|(id, item, _)| (*item, trusted(*id, item))),
+        );
         let rules = self
             .query
             .net_rules
@@ -237,7 +249,8 @@ impl Overlay<'_> {
             .map(|(id, item, gap)| {
                 let required = self.query.obstacle_clearance(&connected, item);
                 let gap = contour.clearance_gap(&item.contour, gap, required as f64);
-                let d = decision(None, 0, gap, &connected, &item.intended_nets, false, required);
+                let mut d = decision(None, 0, gap, &connected, self.query.probe_contact_nets(item), false, required);
+                self.query.geometry.tie_clearance.apply_probe(&mut d, item, bridge_net, unchanged(id));
                 let d = if item.mechanical { d.mechanical_clearance() } else { d };
                 OverlayDecision {
                     obstacle: id,

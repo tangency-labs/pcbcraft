@@ -433,6 +433,13 @@ impl<'a> Walker<'a> {
         let mut blockers = Vec::new();
         for decision in &results.decisions {
             let object = &objects[decision.second];
+            if objects.is_tie_bridge(decision.second) {
+                if decision.clearance_violation || decision.conflicting_nets {
+                    legal = false;
+                    blockers.push((decision.second, decision.clearance_nm));
+                }
+                continue;
+            }
             // Only the starting contact's resolved net grants a clearance exemption. A probe combines
             // contacted nets for short/class checks; that union cannot assign this route a
             // foreign net merely by crossing it, including during previous-path confirmation.
@@ -488,15 +495,19 @@ impl<'a> Walker<'a> {
     /// The hull of source copper `index` for this route, grown by its pair requirement.
     fn hull(&self, index: usize, clearance_nm: i64) -> Option<Hull> {
         let object = self.query.get(index)?;
-        let mut hull = Hull::grown(object.contour.vertices(), object.contour.radius + self.half + clearance_nm as f64 + MARGIN_NM, self.posture)?;
+        let mut hull =
+            Hull::grown(&object.contour.routing_hull_vertices(), object.contour.radius + self.half + clearance_nm as f64 + MARGIN_NM, self.posture)?;
         if self.displacement_side.is_some()
             && let Some(group) = self.query.guide_group(index)
         {
             for sibling in group.filter(|i| *i != index) {
                 let other = &self.query[sibling];
                 if other.layers.iter().any(|l| self.layers.contains(l))
-                    && let Some(grown) =
-                        Hull::grown(other.contour.vertices(), other.contour.radius + self.half + clearance_nm as f64 + MARGIN_NM, self.posture)
+                    && let Some(grown) = Hull::grown(
+                        &other.contour.routing_hull_vertices(),
+                        other.contour.radius + self.half + clearance_nm as f64 + MARGIN_NM,
+                        self.posture,
+                    )
                 {
                     hull.merge(&grown);
                 }

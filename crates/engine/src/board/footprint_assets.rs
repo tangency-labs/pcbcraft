@@ -86,6 +86,8 @@ impl Axes {
 #[serde(deny_unknown_fields)]
 pub struct ReferenceImage {
     pub asset: String,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+    pub source_layer: Option<String>,
     pub center: Point,
     pub width_nm: i64,
     pub height_nm: i64,
@@ -130,6 +132,7 @@ pub(super) fn validate(assets: &[Asset], models: &[BodyModel], images: &[Referen
     }
     for image in images {
         if !kinds.get(image.asset.as_str()).is_some_and(|kind| !kind.model())
+            || image.source_layer.as_deref().is_some_and(|layer| layer.is_empty() || layer.len() > 64 || layer.chars().any(char::is_control))
             || !within(image.center.x_nm)
             || !within(image.center.y_nm)
             || ![image.width_nm, image.height_nm].iter().all(|value| (1..=MAX_OFFSET_NM).contains(value))

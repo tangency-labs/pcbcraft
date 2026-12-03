@@ -160,7 +160,11 @@ impl CheckJob {
                 if self.work < self.source.snapshot.board.footprints.len() {
                     return false;
                 }
-                let arcs = view.arc_tracks().iter().map(ArcGeometry::from_track).collect::<Result<Vec<_>, _>>();
+                let arcs = self
+                    .lands
+                    .iter()
+                    .try_for_each(Land::validate_material)
+                    .and_then(|()| view.arc_tracks().iter().map(ArcGeometry::from_track).collect::<Result<Vec<_>, _>>());
                 match arcs {
                     Ok(arcs) => self.arcs = arcs,
                     Err(message) => {
@@ -184,11 +188,13 @@ impl CheckJob {
                 if let Some(builder) = self.builder.take() {
                     let items = CopperItems { lands: &self.lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks() };
                     (self.copper, self.members) = builder.finish_with_arcs(items);
-                    self.builder = Some(if self.arcs.is_empty() {
+                    let builder = if self.arcs.is_empty() {
                         IslandBuilder::pad_contacts(items.lands, items.tracks, items.vias, &self.members)
                     } else {
                         IslandBuilder::with_arc_geometries(items, &self.arcs).resume_pad_contacts(&self.members)
-                    });
+                    };
+                    let ties = crate::board::pad_groups::DirectPadTies::capture(view);
+                    self.builder = Some(builder.with_direct_pad_ties(items.lands, &ties));
                 }
             }
             2 => {

@@ -56,6 +56,7 @@ fn crowded(tracks: usize) -> (Vec<Land>, Vec<Track>, Vec<Via>, [Uuid; 2]) {
                 asymmetric_drill: None,
                 center: at(x + 400_000, y + 400_000),
                 shape: if k % 4 == 0 { PadShape::Circle } else { PadShape::Rectangle },
+                analytic: None,
                 corner_radius_nm: 0,
                 size_nm: (800_000, 800_000),
             }
@@ -131,6 +132,7 @@ fn crossing(items: usize) -> (Vec<Land>, Vec<Track>, Vec<Via>) {
             asymmetric_drill: None,
             center: at(x + 400_000, y + 400_000),
             shape: PadShape::Rectangle,
+            analytic: None,
             corner_radius_nm: 0,
             size_nm: (800_000, 800_000),
         });

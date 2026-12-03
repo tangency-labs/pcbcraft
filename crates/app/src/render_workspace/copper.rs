@@ -124,6 +124,14 @@ pub(super) fn visit(
     }
 
     for footprint in footprints {
+        if visibility.tracks || visibility.smd || visibility.through_hole {
+            for graphic in footprint.user_graphics.iter().filter(|graphic| graphic.copper_owner.is_some()) {
+                let Some(face) = faces.get(&graphic.layer).copied() else { continue };
+                let mut copper = Regions::polygon(&graphic.points.iter().copied().map(board1_xy).collect::<Vec<_>>())?;
+                subtract_face_openings(&mut copper, face)?;
+                visit_face(&copper.display_mesh(CHORD_NM)?, face, &mut emit);
+            }
+        }
         for pad in footprint.pads.into_iter().filter(|pad| if pad.through_hole { visibility.through_hole } else { visibility.smd }) {
             let Some(base) = pad.default_copper_land() else { continue };
             let overrides = pad.copper_overrides();
@@ -141,7 +149,7 @@ pub(super) fn visit(
                 if faces.is_empty() {
                     return Ok(());
                 }
-                let mut copper = land.contour().planar_region(board1_xy, 0)?;
+                let mut copper = land.analytic_material().map_or_else(|| land.contour().planar_region(board1_xy, 0), Regions::reflect_y)?;
                 subtract_drills(&mut copper, &drills, max_drill)?;
                 subtract_slots(&mut copper, &slots)?;
                 if recesses.is_empty() {
@@ -383,6 +391,33 @@ mod tests {
         assert!(!covers(back, 20., 10.21));
         assert!(covers(back, 20., 10.38));
         assert!(covers(front, 24., 10.21), "disjoint same-size via still uses its full land");
+    }
+
+    #[test]
+    fn net_tie_bridge_renders_between_the_pads_on_its_copper_face() {
+        use pcbcraft_engine::kicad_import;
+        let schematic = "(kicad_sch (version 20231120) (lib_symbols))";
+        let source = r#"(kicad_pcb (version 20260206)
+            (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+            (footprint "Original:Bridge" (layer "B.Cu") (at 10 10) (attr board_only) (property "Reference" "NT1")
+              (net_tie_pad_groups "1,2")
+              (pad "1" smd rect (at -1 0) (size 1 1) (layers "B.Cu"))
+              (pad "2" smd rect (at 1 0) (size 1 1) (layers "B.Cu"))
+              (fp_rect (start -0.75 -0.2) (end 0.75 0.2) (stroke (width 0) (type default)) (fill yes) (layer "B.Cu"))))"#;
+        let project = kicad_import::board::import(kicad_import::import(schematic, "Bridge render").unwrap(), source).unwrap().project;
+        let board = project.boards().next().unwrap();
+        let stack = layers(board);
+        let back = stack.iter().find(|layer| layer.side == Some(Side::Back)).unwrap().id;
+        let mut found = false;
+        visit(board, 1_600_000, RASTER_OFFSET_MM, u128::MAX, Visibility::ALL, |layer, points| {
+            if points.iter().any(|p| p.x < 9.3) && points.iter().any(|p| p.x > 10.7) {
+                assert_eq!(layer, Some(back));
+                assert!(points.iter().all(|p| (p.z + 1.6 + RASTER_OFFSET_MM).abs() < 1e-9));
+                found = true;
+            }
+        })
+        .unwrap();
+        assert!(found);
     }
 
     #[test]

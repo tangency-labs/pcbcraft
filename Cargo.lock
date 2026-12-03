@@ -3032,11 +3032,13 @@ dependencies = [
 name = "pcbcraft-engine"
 version = "0.1.1"
 dependencies = [
+ "base64 0.22.1",
  "geo-index",
  "getrandom 0.3.4",
  "pcbcraft-geometry",
  "pcbcraft-kicad",
  "pcbcraft-units",
+ "png 0.18.1",
  "rstar",
  "serde",
  "serde_json",

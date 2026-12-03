@@ -131,6 +131,12 @@ struct Obstacle {
 /// Convert the existing physical core plus radius, without approximating pad shapes a second
 /// time or rounding odd copper widths. All generation and contact checks call this adapter.
 fn region(contour: &Contour, margin: i64) -> Result<Regions, String> {
+    if let Some(material) = contour.resolved_regions() {
+        if material.is_empty() {
+            return Err("Compound material could not be placed in the board coordinate range.".into());
+        }
+        return if margin == 0 { Ok(material.clone()) } else { material.offset_line_arc(margin).map_err(|e| e.to_string()) };
+    }
     contour.planar_region(|p| [p.x_nm, p.y_nm], margin).map_err(|e| e.to_string())
 }
 
@@ -140,6 +146,22 @@ pub(super) fn intersects_copper(island: &Regions, contour: &Contour, margin: i64
         return arcs::intersects(island, arc, margin);
     }
     Ok(!clip(island, &region(contour, margin)?, Operation::Intersection)?.is_empty())
+}
+
+fn island_contacts_copper(island: &Regions, object: &Object) -> Result<bool, String> {
+    let contour = &object.contour;
+    // A compact conductor's anchor is in copper. A resolved profile may have
+    // its anchor in a void, so test the actual intersection for those profiles.
+    if contour.arc_geometry().is_none()
+        && contour.resolved_regions().is_none()
+        && island.contains([object.at.x_nm, object.at.y_nm]).map_err(|e| e.to_string())? == Some(true)
+    {
+        return Ok(true);
+    }
+    if !island.may_intersect_box(contour.bounds()).map_err(|e| e.to_string())? {
+        return Ok(false);
+    }
+    intersects_copper(island, contour, 0).map_err(|err| format!("contact with {}: {err}", object.name))
 }
 
 /// Clip without translating a kernel refusal into empty material.
@@ -217,8 +239,8 @@ fn obstacles(view: BoardView<'_>, geometry: &BoardGeometry) -> Result<Vec<Obstac
                 _ => None,
             };
             let pad = object.kind == ObjectKind::Pad;
-            let clearance_nm =
-                class_rules.as_ref().map_or(default_clearance, |rules| rules.clearance(&object.intended_nets)).max(object.local_clearance_nm);
+            let spacing_nets = geometry.spacing_memberships(node);
+            let clearance_nm = class_rules.as_ref().map_or(default_clearance, |rules| rules.clearance(spacing_nets)).max(object.local_clearance_nm);
             let (process, through_hole) = process.get(&object.name).copied().unwrap_or_default();
             Obstacle { object, net, pad, process, through_hole, clearance_nm }
         })
@@ -353,13 +375,7 @@ fn zone_fill(
             o.net == Some(zone.net) && o.object.layers.contains(&zone.layer) && near(bounds, o.object.contour.bounds(), cuts::BOUND_RESERVE_NM)
         }) {
             check_cancel(canceled)?;
-            let center = [object.object.at.x_nm, object.object.at.y_nm];
-            // The resolved center is interior to each physical pad, via or track contour.
-            // For boundary/partial contacts keep the exact positive-area intersection test.
-            if (object.object.contour.arc_geometry().is_none() && island.contains(center).map_err(|e| e.to_string())? == Some(true))
-                || (island.may_intersect_box(object.object.contour.bounds()).map_err(|e| e.to_string())?
-                    && intersects_copper(&island, &object.object.contour, 0).map_err(|err| format!("contact with {}: {err}", object.object.name))?)
-            {
+            if island_contacts_copper(&island, &object.object)? {
                 contacts.push(index);
             }
         }
@@ -399,6 +415,7 @@ pub fn compute(view: BoardView<'_>) -> Result<Arc<Fill>, String> {
 /// operations. Aborted calculations return no partial physical connectivity or display mesh.
 fn compute_cancellable(view: BoardView<'_>, canceled: Option<&AtomicBool>, report: &mut dyn FnMut(usize)) -> Result<Arc<Fill>, String> {
     check_cancel(canceled)?;
+    view.require_pad_group_drc_support()?;
     view.require_no_teardrops()?;
     let (geometry, copper, members) = BoardGeometry::try_with_physical_islands(view)?;
     let root = |node: usize| geometry.items[node].island;
@@ -473,7 +490,11 @@ fn join_contacts(members: &[Vec<usize>], island_of: impl Fn(usize) -> usize, fil
     }
     for (index, (_, island)) in islands.iter().enumerate() {
         for object in &island.contacts {
-            join(&mut parent, base + index, island_of(*object));
+            let root = island_of(*object);
+            if root >= base {
+                return Err("zone island contact has no physical copper root".into());
+            }
+            join(&mut parent, base + index, root);
         }
     }
     for i in 0..islands.len() {

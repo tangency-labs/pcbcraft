@@ -65,11 +65,11 @@ impl Primitive {
             Self::Pad { pad } => Self::Pad {
                 pad: footprint::RectPad {
                     center: t.point(pad.center)?,
-                    rotation: t.angle(pad.rotation as i16),
+                    rotation: pad.shape.transformed_rotation(pad.rotation, t),
                     shape: pad.shape.reflected_local(t),
                     plated_slot: pad.plated_slot.map(|slot| slot.transformed(t)),
                     opposite_copper: pad.opposite_copper.clone().map(|mut land| {
-                        land.rotation = t.angle(land.rotation as i16);
+                        land.rotation = land.shape.transformed_rotation(land.rotation, t);
                         land.shape = land.shape.reflected_local(t);
                         land
                     }),

@@ -145,12 +145,86 @@ pub enum PadShape {
         points: Arc<[Point]>,
         stroke_nm: i64,
     },
+    Compound {
+        geometry: Arc<super::compound_pad::CompoundPad>,
+        #[serde(default, skip_serializing_if = "zero")]
+        offset_nm: i64,
+        /// Final height of the centered rectangle joined to an eroded stencil opening.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+        paste_anchor_height_nm: Option<i64>,
+    },
+    ChamferedRectangle {
+        rounding_ppm: u32,
+        chamfer_ppm: u32,
+        chamfered: [bool; 4],
+        #[serde(default, skip_serializing_if = "zero")]
+        offset_nm: i64,
+    },
+    Trapezoid {
+        delta_nm: [i64; 2],
+        #[serde(default, skip_serializing_if = "zero")]
+        offset_nm: i64,
+    },
 }
 
 impl PadShape {
     /// Whether this shape requires the polygon pad format.
     pub fn is_polygon(&self) -> bool {
         matches!(self, Self::Polygon { .. })
+    }
+
+    /// Whether this outline retains fractional line or circular geometry.
+    pub fn uses_analytic_material(&self) -> bool {
+        matches!(self, Self::Compound { .. } | Self::ChamferedRectangle { .. } | Self::Trapezoid { .. })
+    }
+
+    pub(crate) fn transformed_rotation(&self, rotation: u16, transform: crate::library_graphics::Transform) -> u16 {
+        if self.uses_analytic_material() {
+            // Pad rotation is counterclockwise in the editor's downward-Y frame.
+            (360 - transform.angle(-(rotation as i16))) % 360
+        } else {
+            transform.angle(rotation as i16)
+        }
+    }
+
+    pub(super) fn analytic_offset_mut(&mut self) -> Option<&mut i64> {
+        match self {
+            Self::Compound { offset_nm, .. } | Self::ChamferedRectangle { offset_nm, .. } | Self::Trapezoid { offset_nm, .. } => Some(offset_nm),
+            _ => None,
+        }
+    }
+
+    pub(super) fn has_paste_anchor_addback(&self) -> bool {
+        matches!(self, Self::Compound { paste_anchor_height_nm: Some(_), .. })
+    }
+
+    pub(crate) fn analytic_material(&self, size_nm: [i64; 2]) -> Result<pcbcraft_geometry::planar::Regions, String> {
+        use pcbcraft_geometry::planar::Regions;
+        let (material, offset) = match self {
+            Self::Compound { geometry, offset_nm, .. } => (geometry.material(size_nm)?, *offset_nm),
+            Self::ChamferedRectangle { rounding_ppm, chamfer_ppm, chamfered, offset_nm } => {
+                (Regions::chamfered_rectangle(size_nm, *rounding_ppm, *chamfer_ppm, *chamfered).map_err(|error| error.to_string())?, *offset_nm)
+            }
+            Self::Trapezoid { delta_nm, offset_nm } => (Regions::trapezoid(size_nm, *delta_nm).map_err(|error| error.to_string())?, *offset_nm),
+            _ => return Err("Analytic pad geometry required.".into()),
+        };
+        if !(-MAX_OFFSET_NM..=MAX_OFFSET_NM).contains(&offset) {
+            return Err("Pad offset exceeds native geometry limits.".into());
+        }
+        let material = if offset == 0 { material } else { material.offset_line_arc(offset).map_err(|error| error.to_string())? };
+        if let Self::Compound { geometry, paste_anchor_height_nm: Some(height), .. } = self {
+            let width = size_nm[0] + 2 * offset;
+            if geometry.anchor != super::compound_pad::Anchor::Rectangle
+                || offset >= 0
+                || ![width, *height].into_iter().all(|axis| (1..=MAX_OFFSET_NM).contains(&axis))
+                || *height <= size_nm[1] + 2 * offset
+            {
+                return Err("Invalid rectangular anchor addition to the eroded compound paste opening.".into());
+            }
+            let anchor = Regions::centered_rectangle([width, *height]).map_err(|e| e.to_string())?;
+            return Regions::union_all(&[material, anchor]).map_err(|e| e.to_string());
+        }
+        Ok(material)
     }
 
     /// Transform polygon vertices while leaving parameterized shapes unchanged.
@@ -164,7 +238,24 @@ impl PadShape {
     /// Reflect local polygon coordinates for an authored orientation change. The angle
     /// update already accounts for the transformed local X axis.
     pub(crate) fn reflected_local(&self, t: crate::library_graphics::Transform) -> Self {
-        if t.mirror_x != t.mirror_y { self.map_polygon(|p| Point { y_nm: -p.y_nm, ..p }) } else { self.clone() }
+        if t.mirror_x == t.mirror_y {
+            return self.clone();
+        }
+        match self {
+            Self::Compound { geometry, offset_nm, paste_anchor_height_nm } => Self::Compound {
+                geometry: Arc::new(geometry.reflected_local_y()),
+                offset_nm: *offset_nm,
+                paste_anchor_height_nm: *paste_anchor_height_nm,
+            },
+            Self::ChamferedRectangle { rounding_ppm, chamfer_ppm, chamfered: [tl, tr, br, bl], offset_nm } => Self::ChamferedRectangle {
+                rounding_ppm: *rounding_ppm,
+                chamfer_ppm: *chamfer_ppm,
+                chamfered: [*bl, *br, *tr, *tl],
+                offset_nm: *offset_nm,
+            },
+            Self::Trapezoid { delta_nm: [dx, dy], offset_nm } => Self::Trapezoid { delta_nm: [*dx, dy.saturating_neg()], offset_nm: *offset_nm },
+            _ => self.map_polygon(|p| Point { y_nm: -p.y_nm, ..p }),
+        }
     }
 
     /// Recognize an unexpanded simple outline outside the historical convex pad format.
@@ -288,6 +379,10 @@ pub struct FootprintDefinition {
     pub fields: Vec<super::user_artwork::Field>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
     pub process: Option<super::pad_process::Process>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub net_ties: Vec<super::pad_groups::Group>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jumper_groups: Vec<super::pad_groups::Group>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rule_areas: Vec<super::footprint_rule_area::RuleArea>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -448,6 +543,12 @@ impl RectPad {
             || self.pad_stack.as_ref().is_some_and(|stack| stack.has_concave_polygon())
     }
 
+    pub(crate) fn has_analytic_lands(&self) -> bool {
+        self.shape.uses_analytic_material()
+            || self.opposite_copper.as_ref().is_some_and(|land| land.shape.uses_analytic_material())
+            || self.pad_stack.as_ref().is_some_and(|stack| stack.has_analytic_lands())
+    }
+
     /// Get the reusable shape shared by simple pads and individual padstack lands.
     pub fn land(&self) -> super::padstack::LandGeometry {
         super::padstack::LandGeometry {
@@ -491,7 +592,11 @@ impl RectPad {
     /// Require an enclosed anchor for SMD polygons and exactly one enclosed opening on plated pads.
     pub(crate) fn valid(&self) -> bool {
         let land = self.land();
-        if self.process.is_some_and(|process| !process.valid()) || !super::post_machining::valid(&self.machining, self.drill_nm) {
+        if self.shape.has_paste_anchor_addback()
+            || self.opposite_copper.as_ref().is_some_and(|land| land.shape.has_paste_anchor_addback())
+            || self.process.is_some_and(|process| !process.valid())
+            || !super::post_machining::valid(&self.machining, self.drill_nm)
+        {
             return false;
         }
         if let Some(stack) = &self.pad_stack
@@ -506,6 +611,9 @@ impl RectPad {
                         PadShape::Polygon { points, stroke_nm } => {
                             super::geometry::Contour::polygon(points.clone(), *stroke_nm).boundary_margin_nm(Point { x_nm: 0, y_nm: 0 }) >= 0.
                         }
+                        shape if shape.uses_analytic_material() => {
+                            land.place(self.center, &|point| point).contour().boundary_margin_nm(self.center) >= 0.
+                        }
                         _ => true,
                     }
             }
@@ -514,7 +622,8 @@ impl RectPad {
                 land.valid(self.center)
                     && diameter > 0
                     && diameter < self.width_nm.min(self.height_nm)
-                    && (!self.shape.is_polygon() || land.place(self.center, &|p| p).contour().boundary_margin_nm(self.center) > diameter as f64 / 2.)
+                    && (!(self.shape.is_polygon() || self.shape.uses_analytic_material())
+                        || land.place(self.center, &|p| p).contour().boundary_margin_nm(self.center) > diameter as f64 / 2.)
             }
             (CopperBinding::AllCopper, Some(diameter), None, Some(opposite)) => {
                 opposite != land && super::padstack::PlatedPadStack::new(self.center, land, Some(opposite), diameter).is_ok()
@@ -527,7 +636,7 @@ impl RectPad {
     /// Copper must enclose the complete opening, not only its width. Positive but small
     /// rings are permitted here and reported by the board's annular-ring rule.
     fn encloses_slot(&self, slot: super::slot::PlatedSlot) -> bool {
-        if self.shape.needs_concave_format() {
+        if self.shape.needs_concave_format() || self.shape.uses_analytic_material() {
             return false;
         }
         let land = self.land().place(self.center, &|p| p).contour();
@@ -662,11 +771,16 @@ impl FootprintDefinition {
             || !self.layer_artwork.is_empty()
             || !self.fields.is_empty()
             || self.process.is_some()
+            || !self.net_ties.is_empty()
+            || !self.jumper_groups.is_empty()
             || !self.rule_areas.is_empty()
             || !self.assets.is_empty()
             || !self.imported_body_models.is_empty()
             || !self.reference_images.is_empty()
-            || self.pads.iter().any(|pad| pad.process.is_some() || pad.has_concave_polygon() || !pad.machining.is_empty())
+            || self
+                .pads
+                .iter()
+                .any(|pad| pad.process.is_some() || pad.has_concave_polygon() || pad.has_analytic_lands() || !pad.machining.is_empty())
             || self.non_plated_holes.iter().any(|hole| !hole.machining.is_empty())
             || !self.outline_cutouts.is_empty()
             || !self.outline_segments.is_empty()
@@ -733,6 +847,8 @@ impl FootprintDefinition {
             return Err("invalid footprint or pad process override".into());
         }
         super::user_artwork::validate(&self.user_layers, &self.layer_artwork, &self.fields)?;
+        super::pad_groups::validate(&self.pads, &self.net_ties, &self.jumper_groups)?;
+        super::pad_groups::validate_copper_owners(self)?;
         super::footprint_rule_area::validate(&self.rule_areas)?;
         super::footprint_assets::validate(&self.assets, &self.imported_body_models, &self.reference_images)?;
         super::cutouts::validate(&self.outline_cutouts, &self.outline_segments)?;
@@ -762,6 +878,7 @@ impl FootprintDefinition {
                 && self.outline_cutouts.is_empty()
                 && self.outline_segments.is_empty()
                 && self.rule_areas.is_empty()
+                && self.reference_images.is_empty()
                 && (self.layer_artwork.is_empty()
                     && !self.fields.iter().any(|field| field.visible && field.layer.is_some())
                     && (!matches!(self.format.as_str(), CURRENT_FORMAT | USER_ARTWORK_FORMAT)
@@ -784,6 +901,14 @@ impl FootprintDefinition {
             || self.graphics.iter().any(|g| !rectangle(g.center, g.width_nm, g.height_nm, g.rotation))
         {
             return Err("invalid footprint identity, metadata, pad identities or rectangle geometry".into());
+        }
+        let defaults = self.process.unwrap_or_default();
+        for pad in &self.pads {
+            pad.process
+                .unwrap_or_default()
+                .inherit(defaults)
+                .validate_apertures(pad)
+                .map_err(|why| format!("pad {} process opening: {why}", pad.number))?;
         }
         Ok(())
     }

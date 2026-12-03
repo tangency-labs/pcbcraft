@@ -82,6 +82,10 @@ impl OffsetLand {
     pub fn place(&self, pad: Point, transform: &impl Fn(Point) -> Point) -> Option<PadLand> {
         Some(self.geometry.place(self.center(pad)?, transform))
     }
+
+    pub(super) fn place_on(&self, pad: Point, footprint: &super::Footprint) -> Option<PadLand> {
+        Some(self.geometry.place_on(self.center(pad)?, footprint))
+    }
 }
 
 /// Explicit geometry or an explicitly absent feature. Omitted overrides inherit.
@@ -94,17 +98,17 @@ pub enum LayerFeature {
 
 impl LayerFeature {
     /// Project a feature that has geometry and keep a deliberate omission empty.
-    pub(super) fn place(&self, center: Point, transform: &impl Fn(Point) -> Point) -> Option<PadLand> {
+    pub(super) fn place_on(&self, center: Point, footprint: &super::Footprint) -> Option<PadLand> {
         match self {
-            Self::Shape { land } => land.place(center, transform),
+            Self::Shape { land } => land.place_on(center, footprint),
             Self::Omitted => None,
         }
     }
 
     /// Check geometry whenever the override defines a physical shape.
-    fn valid(&self, center: Point, drill_nm: Option<i64>) -> bool {
+    fn valid(&self, center: Point, drill_nm: Option<i64>, paste: bool) -> bool {
         match self {
-            Self::Shape { land } => land.valid(center, drill_nm),
+            Self::Shape { land } => (paste || !land.geometry.shape.has_paste_anchor_addback()) && land.valid(center, drill_nm),
             Self::Omitted => true,
         }
     }
@@ -135,6 +139,14 @@ pub struct PadStack {
 }
 
 impl PadStack {
+    pub(super) fn has_analytic_lands(&self) -> bool {
+        self.copper
+            .iter()
+            .map(|entry| &entry.feature)
+            .chain([&self.mounting_mask, &self.opposite_mask, &self.mounting_paste, &self.opposite_paste].into_iter().flatten())
+            .any(|feature| matches!(feature, LayerFeature::Shape { land } if land.geometry.shape.uses_analytic_material()))
+    }
+
     /// Whether any explicit copper or process feature needs polygon support.
     pub(super) fn has_polygon(&self) -> bool {
         self.copper
@@ -164,7 +176,7 @@ impl PadStack {
         ) {
             if let LayerFeature::Shape { land } = feature {
                 land.offset = vector.point(land.offset)?;
-                land.geometry.rotation = transform.angle(land.geometry.rotation as i16);
+                land.geometry.rotation = land.geometry.shape.transformed_rotation(land.geometry.rotation, transform);
                 land.geometry.shape = land.geometry.shape.reflected_local(transform);
             }
         }
@@ -188,12 +200,10 @@ impl PadStack {
                         && ![&self.mounting_mask, &self.opposite_mask, &self.mounting_paste, &self.opposite_paste]
                             .into_iter()
                             .any(|feature| matches!(feature, Some(LayerFeature::Shape { .. }))))
-                    && entry.feature.valid(center, drill)
+                    && entry.feature.valid(center, drill, false)
             })
-            && [&self.mounting_mask, &self.opposite_mask, &self.mounting_paste, &self.opposite_paste]
-                .into_iter()
-                .flatten()
-                .all(|feature| feature.valid(center, None))
+            && [&self.mounting_mask, &self.opposite_mask].into_iter().flatten().all(|feature| feature.valid(center, None, false))
+            && [&self.mounting_paste, &self.opposite_paste].into_iter().flatten().all(|feature| feature.valid(center, None, true))
     }
 }
 
@@ -227,6 +237,9 @@ impl LandGeometry {
                 PadShape::RoundedRectangle => (1..=self.width_nm.min(self.height_nm) / 2).contains(&self.corner_radius_nm),
                 PadShape::Circle => self.width_nm == self.height_nm && self.corner_radius_nm == 0,
                 PadShape::Polygon { points, stroke_nm } => self.corner_radius_nm == 0 && PadShape::valid_polygon(points, *stroke_nm),
+                PadShape::Compound { .. } | PadShape::ChamferedRectangle { .. } | PadShape::Trapezoid { .. } => {
+                    self.corner_radius_nm == 0 && self.shaped_material(center, 0, false).is_ok_and(|material| !material.is_empty())
+                }
             }
     }
 
@@ -242,17 +255,39 @@ impl LandGeometry {
 
     /// Materialize the exact same integer corner convention as ordinary footprint pads.
     pub(super) fn place(&self, center: Point, transform: &impl Fn(Point) -> Point) -> PadLand {
+        self.place_with_pose(center, transform, 0, false)
+    }
+
+    pub(super) fn place_on(&self, center: Point, footprint: &super::Footprint) -> PadLand {
+        self.place_with_pose(center, &|point| footprint.point(point), footprint.rotation, footprint.bottom)
+    }
+
+    fn place_with_pose(&self, center: Point, transform: &impl Fn(Point) -> Point, rotation: u16, bottom: bool) -> PadLand {
+        let center_on_board = transform(center);
         PadLand {
-            center: transform(center),
+            center: center_on_board,
             corners: self.local_corners(center).map(transform),
             size_nm: (self.width_nm, self.height_nm),
             shape: self.shape.map_polygon(|p| {
                 let (x_nm, y_nm) = super::rotate(p.x_nm, p.y_nm, self.rotation);
                 transform(Point { x_nm: center.x_nm + x_nm, y_nm: center.y_nm + y_nm })
             }),
+            analytic: self.analytic_at(center_on_board, rotation, bottom),
             corner_radius_nm: self.corner_radius_nm,
             cardinal: self.rotation.is_multiple_of(90),
         }
+    }
+
+    pub(super) fn analytic_at(&self, center: Point, rotation: u16, bottom: bool) -> Option<super::view::AnalyticLand> {
+        if !self.shape.uses_analytic_material() {
+            return None;
+        }
+        self.shaped_material(center, rotation, bottom).ok().map(|profile| super::view::AnalyticLand(std::sync::Arc::new(profile)))
+    }
+
+    fn shaped_material(&self, center: Point, rotation: u16, bottom: bool) -> Result<pcbcraft_geometry::planar::Regions, String> {
+        let material = self.shape.analytic_material([self.width_nm, self.height_nm])?;
+        super::compound_pad::place_material(material, center, self.rotation, rotation, bottom)
     }
 }
 
@@ -396,6 +431,11 @@ pub(crate) fn validate_footprint(
         }) {
             return Err(format!("Footprint {} has an invalid board override for pad {number}", footprint.id));
         }
+        let process = default
+            .and_then(|default| default.process)
+            .unwrap_or_default()
+            .inherit(definition.and_then(|definition| definition.process).unwrap_or_default());
+        process.validate_apertures(pad).map_err(|why| format!("Footprint {} pad {number} process opening: {why}", footprint.id))?;
     }
     if has_padstacks || footprint.pad_overrides.values().any(|pad| pad.pad_stack.as_ref().is_some_and(|stack| !stack.copper.is_empty())) {
         for default in definition.into_iter().flat_map(|definition| &definition.pads) {

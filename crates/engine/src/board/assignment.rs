@@ -349,6 +349,7 @@ impl Session {
             return Err(CommandError::InvalidParams("Footprint conflicts with the project's pinned content at the same identity/revision.".into()));
         }
         let mut next = project.clone();
+        self.libraries.pin_reference_images(&mut next, &definition).map_err(CommandError::InvalidParams)?;
         if project.board_target().is_some() {
             Arc::make_mut(&mut next.board).definitions.insert(key, definition);
         } else {
@@ -370,6 +371,10 @@ impl Session {
                     .iter()
                     .any(|f| f.component == component && f.key() == Some(assignment.key()) && f.mapping.as_ref() == Some(&assignment.mapping)))
         {
+            if !Arc::ptr_eq(&next.asset_payloads, &project.asset_payloads) {
+                crate::persistence::encode_documents(Arc::new(next.clone())).map_err(CommandError::InvalidParams)?;
+                self.change(next)?;
+            }
             return Ok(());
         }
         if next.board_target().is_some() {

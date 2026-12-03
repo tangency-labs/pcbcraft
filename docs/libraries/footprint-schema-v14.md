@@ -44,11 +44,16 @@ The `app.library_edit` action `set_footprint_outline` replaces these rings in
 one revision-checked edit. The optional `outline_segments` array carries
 open paths. Their placed endpoints join PCBcraft's Board Outline at exact
 coordinates. A profile with unjoined or crossing segments reports the
-problem and remains unavailable for fabrication, pours and substrate geometry. Copper artwork names its physical pad or a net-tie group and
-requires validation of the complete copper contact. Independent mask and paste
-artwork uses the mounting or opposite face. KiCad import retains its strokes
-and fills, and Gerber output uses those shapes on the selected physical face.
-Other technical surfaces are described by the extended candidate.
+problem and remains unavailable for fabrication, pours and substrate geometry.
+Filled straight-edged copper artwork can bind to an individual pad or a
+net-tie group on either outer copper face. Imported outlines appear in Layout
+and the 3D preview. Gerber output writes a continuous tie as an
+etched component region on its assigned copper face. Each pad keeps its
+own net attribute. A route touching the tie needs a resolved member net
+before export. Independent mask, paste and adhesive artwork follows its
+mounting or opposite face. Gerber uses the selected physical face, and adhesive
+plots use the positive `Glue,Top` or `Glue,Bot` file function.
+[Ucamco Gerber specification, section 5.6.3](https://www.ucamco.com/files/downloads/file_en/554/gerber-layer-format-specification-revision-2026-05_en.pdf)
 
 A text item can carry literal content, the current designator or value, or
 a named `fields` entry. Each field has a stable ID, name, value and visibility.
@@ -88,8 +93,31 @@ zero stroke is supported in format 14. Its cut-in corners remain open in
 layout, pours and fabrication. KiCad import can merge multiple filled,
 unstroked straight-edged primitives and a rectangular anchor into a single
 native outline when the result is continuous, has no holes and retains its
-corners at whole-nanometre precision. The report identifies this conversion.
+corners at whole-nanometre precision. The same conversion applies when a
+filled polygon entirely covers a custom pad's strokes, arcs or rings. A
+curved boundary or an enclosed opening still requires native compound-pad
+geometry. The report identifies the conversion.
+A single filled circular primitive imports as a circular land when it fully
+covers the anchor and has a whole-nanometre diameter. Copper and process
+openings carry the circle's offset while the electrical anchor retains its
+original position. Relative paste clearance uses the source anchor width.
 Existing convex polygon and ordinary shape records retain their meaning.
+
+A `compound` land preserves an anchor and up to 64 local line, arc, circle,
+and polygon primitives. Width and height describe the anchor. Arc records carry
+the start, midpoint, and end so the exact sweep survives a flip. The union must
+be connected and can contain holes. An optional signed `offset_nm` derives
+an expanded or contracted physical opening from the union. Native rendering,
+clearance, zone fill, and Gerber resolve the same analytic material. The
+`chamfered_rectangle` shape stores both corner ratios in parts per million
+and selects corners in top-left, top-right, bottom-right, bottom-left order.
+The `trapezoid` shape stores the two taper deltas in nanometres. Both keep
+fractional nanometre boundaries until fabrication output. KiCad import uses
+the width-based offset for trapezoid paste and resizes unequal chamfered
+paste openings along both axes. Compound paste offsets the merged outline
+by the anchor's width-based margin. When erosion would remove too much of
+the rectangular anchor along its other axis, the stencil opening retains
+that centered rectangle at its separately calculated height.
 
 `mechanical_slots` carries non-plated obround openings independent of the
 electrical pads. The centre, width, length and rotation of a finished slot are
@@ -107,8 +135,16 @@ Round plated pads and circular non-plated holes retain counterbore and countersi
 operation's face, diameter, and depth or angle. KiCad import preserves the
 original through drill and the machining operations independently. The 3D
 substrate and STEP export cut the secondary profiles on the corresponding
-board faces. Fabrication output and clearance checks still require boards
-without secondary machining. Backdrills still need runtime support.
+board faces. With a complete physical stackup, clearance and zone fill account
+for round non-plated secondary cuts on the copper layers those cuts can reach.
+Fabrication packages that include drilling retain the non-plated pilot in
+the XNC file and include a separate `NPTH-Machining.csv` for the fabricator.
+The schedule uses the pilot drill's output coordinates and identifies the
+actual board face, opening diameter and depth or included angle. A plated
+recess qualifies for `PTH-Post-Plating.csv` when the finished copper minimum
+proves the cut will leave the land connected to its barrel and the recess
+mouth remains within the owning land. Cuts that can reach through a plated
+land and backdrills need a layer-by-layer barrel connectivity model.
 
 ## Process overrides and connectivity
 
@@ -125,20 +161,44 @@ Footprint and pad clearance requests set the spacing to foreign copper. The
 pad request takes precedence over the footprint request. Board and net-class
 minima still apply. Routing, DRC and zone refill use the resolved clearance.
 
-The extended candidate also describes mask and paste margins,
-paste ratios and knockout geometry. The
-explicit per-face opening in a pad stack takes precedence over derived mask or
-paste geometry on that face. Pad fabrication properties retain intent such as
-castellation. Before using any of these records on a board, the engine and
-applicable outputs must consume the same resolved result.
+Footprint and pad process settings can also offset inherited mask and paste
+openings. The signed margins use nanometres and the paste ratio uses parts per
+million. Pad values override footprint values field by field, including an
+explicit zero. An explicit per-face pad-stack opening or omission takes priority
+on that face. Manufacture and the 3D solder-mask preview consume the resolved
+opening. Knockout geometry and pad fabrication properties such as castellation
+remain in the extended candidate.
+
+Pad-owned filled copper outlines join the owner's land on the resolved copper
+layer. The combined contour carries the pad's net and clearance into
+connectivity, routing, zone refill and its Gerber pad output. The original
+pad land continues to define inherited mask and paste apertures. If the
+owner has no land on that layer or the shapes form disconnected copper,
+physical checks and copper output report the unresolved artwork.
 
 Net ties name the terminals that may share a deliberate copper bridge while
 retaining distinct nets. Jumper groups describe a connection inside the
-component, with an optional setting for repeated pad numbers. Rule areas
-belong to the footprint and resolve their local polygons and copper selectors
-after placement. The standalone checker verifies references and group
-membership. The board engine must verify connectivity before applying the
-candidate net ties and jumper groups. Footprint rule areas with a pour
+component. Import translates KiCad groups to PCBcraft's individual physical
+pad addresses. KiCad's duplicate-number jumper setting expands into a group
+for each repeated number. The shared `set_footprint_pad_groups` editor action
+checks pad references and stores the groups. The placed tie check reports
+disconnected copper, contact with undeclared pads and routed contacts whose
+net cannot be resolved to a member. Design checks keep the original net
+memberships and report unauthorized bridge contacts. Zone refill clears the
+bridge on all nets while preserving each pad's own zone connections. The
+live router allows a bridge contact only when unchanged copper independently
+proves the candidate belongs to one of the tie's member nets. Commit checks
+repeat the ownership check on the completed edit.
+Internally connected pads share a net when their group has one accepted net
+assignment. That proof extends to unassigned pads, including pads reached
+through overlapping jumper groups. The ratsnest uses the internal connection
+while the physical copper islands retain their separate geometry. Geometry
+checks and fabrication use the same net proof. A group with conflicting
+assignments or no accepted net requires resolution before those checks and
+outputs can proceed.
+
+Rule areas belong to the footprint and resolve their local polygons and
+copper selectors after placement. Footprint rule areas with a pour
 exclusion now follow the component through a move or a flip. Their copper
 selectors resolve against the placed stackup, and refill clips around the
 area while allowing copper through its enclosed openings. The
@@ -161,9 +221,15 @@ The `set_footprint_assets` action edits the asset catalog, model placements
 and reference-image records together. Validation checks that every asset ID
 matches its reference type and that file locators are portable relative paths. Explicit component model selection remains on the
 [package variant](../design/3d-model-records.md#binding-to-a-package-variant).
-Reference-image records keep their placement and visibility. Rendering their
-bytes in the Footprint Editor and importing embedded KiCad images still need
-asset loading. Both reference a footprint asset catalog with relative
-paths and hashes. Copying or embedding an asset is a separate operation that
-requires its provenance and redistribution rights. Checking the footprint
-document performs no asset fetch and leaves the referenced files intact.
+Reference images retain their position, dimensions, rotation and visibility.
+KiCad footprint import keeps the original inline PNG bytes when their physical
+pixel density establishes the authored size. The project stores one copy of
+each payload by its SHA-256 digest, so the Footprint Editor can display it
+after an offline reopen. The renderer uses the saved placement and opacity.
+[PNG specification, physical pixel dimensions](https://www.w3.org/TR/png-3/#11pHYs)
+
+Native library folders may link PNG reference images with a library-relative
+path and SHA-256. PCBcraft resolves those files when loading the folder and
+reports missing files, links and digest mismatches. Assigning or adopting the
+footprint keeps the verified bytes by digest in the project archive, so the
+editor can reopen the image offline with the original pinned definition.

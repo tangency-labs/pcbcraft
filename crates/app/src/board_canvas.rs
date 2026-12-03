@@ -817,7 +817,7 @@ pub(super) fn show(
                 if pad.copper.is_some() && collisions.contains(&format!("{}:{}", footprint.id, pad.number)) {
                     let color = pcbcraft_chrome::Tokens::get().route_collision;
                     pad.color = Some(color);
-                    collision_pads.push(egui::Shape::closed_line(board::pad_contour(pad), egui::Stroke::new(1.5, color)));
+                    collision_pads.push(board::pad_outline(pad, egui::Stroke::new(1.5, color)));
                 }
             }
         }
@@ -1060,11 +1060,9 @@ fn place_group(
         let (mut openings, mut slots) = (Vec::new(), Vec::new());
         for mut footprint in board.footprints().filter(|f| ids.contains(&f.id)) {
             for pad in &mut footprint.pads {
-                pad.center = transform(pad.center);
-                pad.copper = pad.copper.map(|p| p.map(transform));
-                pad.shape = pad.shape.map_polygon(transform);
+                pad.transform_default_land(transform, placement.rotation, false);
                 if let Some(stack) = &mut pad.stack {
-                    stack.transform(transform, |layer| layer, false);
+                    stack.transform(transform, |layer| layer, placement.rotation, false);
                 }
                 pad.plated_slot = pad.plated_slot.map(|slot| slot.map_cap_centres(transform));
             }
@@ -1390,10 +1388,9 @@ fn preview(footprint: &mut FootprintView<'_>, draft: &Draft, setup: Option<&pcbc
     let flip = draft.bottom != bottom;
     let mounting = flip.then(|| CopperLayers::resolve(setup, CopperBinding::ComponentSide, draft.bottom));
     let transform = |point| preview_point(point, origin, rotation, bottom, draft);
+    let turn = if flip { (rotation + draft.rotation) % 360 } else { (360 + draft.rotation - rotation) % 360 };
     for pad in &mut footprint.pads {
-        pad.center = transform(pad.center);
-        pad.copper = pad.copper.map(|points| points.map(transform));
-        pad.shape = pad.shape.map_polygon(transform);
+        pad.transform_default_land(transform, turn, flip);
         if let Some(stack) = &mut pad.stack {
             let remap = |layer| {
                 if !flip {
@@ -1409,7 +1406,7 @@ fn preview(footprint: &mut FootprintView<'_>, draft: &Draft, setup: Option<&pcbc
                     _ => layer,
                 }
             };
-            stack.transform(transform, remap, flip);
+            stack.transform(transform, remap, turn, flip);
         }
         if let Some(mounting) = &mounting
             && matches!(pad.copper_layers, Some(CopperLayers::Resolved { binding: CopperBinding::ComponentSide, .. }))
@@ -1570,6 +1567,7 @@ pub(super) fn visible_pad_land(pad: &PadView, colors: &FootprintColors) -> Optio
 /// Map physical pad geometry to the shared board painter without changing its dimensions.
 pub(super) fn pad_ink(
     shape: &pcbcraft_engine::board::definition::PadShape,
+    material: Option<&pcbcraft_geometry::planar::Regions>,
     corner_radius_nm: i64,
     scale: f32,
     at: impl Fn(Point) -> egui::Pos2,
@@ -1580,6 +1578,13 @@ pub(super) fn pad_ink(
         PadShape::RoundedRectangle => board::PadContour::RoundedRectangle { radius: corner_radius_nm as f32 * scale },
         PadShape::Circle => board::PadContour::Circle,
         PadShape::Oval => board::PadContour::Oval,
+        PadShape::Compound { .. } | PadShape::ChamferedRectangle { .. } | PadShape::Trapezoid { .. } => {
+            let mesh = material.and_then(|material| material.display_mesh(500).ok()).unwrap_or_default();
+            board::PadContour::Mesh {
+                points: mesh.vertices_nm.iter().map(|&[x, y]| at(Point { x_nm: x.round() as i64, y_nm: y.round() as i64 })).collect(),
+                triangles: mesh.triangles,
+            }
+        }
         PadShape::Polygon { points, stroke_nm } => {
             use pcbcraft_geometry::substrate::{BoardPoint, polygon_triangles};
             let triangles = if shape.needs_concave_format() {
@@ -1624,6 +1629,7 @@ fn drawing(
                 color: resolved.as_ref().map(|(_, color)| *color),
                 contour: pad_ink(
                     shape,
+                    resolved.as_ref().and_then(|(land, _)| land.analytic_material()),
                     corner_radius,
                     (camera.screen(Point { x_nm: pad.center.x_nm + 1_000_000, y_nm: pad.center.y_nm }, rect) - camera.screen(pad.center, rect))
                         .length()
@@ -1853,6 +1859,42 @@ mod clipboard_geometry_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn compound_pad_ink_tessellates_copper_without_filling_the_hole() {
+        use pcbcraft_engine::board::{
+            compound_pad::{Anchor, CompoundPad, Primitive},
+            definition::PadShape,
+        };
+        use pcbcraft_engine::schematic::Point;
+        let geometry = std::sync::Arc::new(CompoundPad {
+            anchor: Anchor::Circle,
+            primitives: vec![Primitive::Circle {
+                center: Point { x_nm: 600_000, y_nm: 0 },
+                end: Point { x_nm: 1_200_000, y_nm: 0 },
+                stroke_nm: 160_000,
+                filled: false,
+            }],
+        });
+        let material = geometry.material([200_000; 2]).unwrap();
+        let mesh = super::pad_ink(&PadShape::Compound { geometry, offset_nm: 0, paste_anchor_height_nm: None }, Some(&material), 0, 0.001, |p| {
+            egui::pos2(p.x_nm as f32 * 0.001, p.y_nm as f32 * 0.001)
+        });
+        let pcbcraft_chrome::board::PadContour::Mesh { points, triangles } = mesh else { panic!("expected triangulated pad") };
+        assert!(!triangles.is_empty());
+        assert!(points.iter().any(|point| point.x > 1_200.));
+        let probe = egui::pos2(600., 0.);
+        assert!(triangles.iter().all(|indices| {
+            let [a, b, c] = indices.map(|index| points[index as usize]);
+            let cross = |from: egui::Pos2, to: egui::Pos2| {
+                let edge = to - from;
+                let ray = probe - from;
+                edge.x * ray.y - edge.y * ray.x
+            };
+            let sides = [cross(a, b), cross(b, c), cross(c, a)];
+            sides.iter().any(|&side| side > 0.) && sides.iter().any(|&side| side < 0.)
+        }));
+    }
+
     use super::*;
     use pcbcraft_engine::board::definition::CircularNpth;
 

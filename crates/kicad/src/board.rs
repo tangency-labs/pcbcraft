@@ -7,6 +7,7 @@ use crate::{
 use std::collections::BTreeMap;
 
 pub mod assets;
+pub mod custom;
 pub mod dimension;
 pub mod machining;
 mod outline;
@@ -65,9 +66,15 @@ pub struct Footprint {
     /// The source author explicitly excluded this placement from the schematic.
     pub board_only: bool,
     pub pads: Vec<Pad>,
+    /// Source pad-number groups allowed to share copper inside this footprint.
+    pub net_tie_pad_groups: Vec<Vec<String>>,
+    /// Source pad-number groups connected inside the mounted component.
+    pub jumper_pad_groups: Vec<Vec<String>>,
+    pub duplicate_pad_numbers_are_jumpers: bool,
     pub artwork: Vec<Artwork>,
     pub fields: Vec<Field>,
     pub models: Vec<assets::BodyModel>,
+    pub images: Vec<assets::ReferenceImage>,
     /// Aperture overrides shared by the footprint's pads.
     pub process_clearances: ProcessClearances,
     pub pad_process: PadProcess,
@@ -133,8 +140,8 @@ pub struct Pad {
     pub shape: String,
     /// Whether this land carries additional primitives or corner alterations.
     pub altered_shape: bool,
-    /// A supported custom land uses one filled polygon with its authored anchor.
-    pub polygon: Option<CustomPolygon>,
+    /// The complete written custom-pad geometry when the source primitives are recognized.
+    pub custom: Option<custom::Geometry>,
     pub straight_corners: Option<StraightCorners>,
     pub at: Pose,
     pub size_nm: [i64; 2],
@@ -150,27 +157,12 @@ pub struct Pad {
     pub pad_process: PadProcess,
 }
 
-/// Pad-local polygon geometry, including the authored closed boundary stroke.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CustomPolygon {
-    pub anchor: CustomPadAnchor,
-    pub points: Vec<Point>,
-    pub stroke_nm: i64,
-    pub additional: Vec<Vec<Point>>,
-}
-
-/// The base copper shape under the custom primitives.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CustomPadAnchor {
-    Circle,
-    Rectangle,
-}
-
-/// A land whose modified edges have a straight, convex outline.
+/// A land with explicitly modified sides or corner treatments.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum StraightCorners {
     Trapezoid { delta_nm: [i64; 2] },
     Chamfered { ratio: f64, corners: [bool; 4] },
+    ChamferedRounded { chamfer_ratio: f64, rounding_ratio: f64, corners: [bool; 4] },
 }
 
 /// Source-relative layer overrides on a KiCad pad. Layer names are retained as written.
@@ -417,7 +409,7 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes) -> Result<Fo
                 pad.text(0).filter(|text| !text.is_empty()).map_or_else(|| format!("at index {}", pads.len() + 1), |text| format!("{text:?}"));
             Error::InvalidRecord(format!("footprint {reference}, pad {label} has an invalid or missing {field}"))
         })?;
-        if parsed.altered_shape && parsed.polygon.is_none() && parsed.straight_corners.is_none() {
+        if parsed.altered_shape && parsed.custom.is_none() && parsed.straight_corners.is_none() {
             notes.add("custom or altered pad shape geometry left out");
         }
         if has_manufacturing_settings(pad) {
@@ -431,9 +423,9 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes) -> Result<Fo
     if has_manufacturing_settings(node) {
         notes.add("footprint manufacturing settings left out");
     }
-    for _ in node.all("net_tie_pad_groups") {
-        notes.add("footprint net-tie definitions left out");
-    }
+    let net_tie_pad_groups = read_pad_groups(node, reference, false, notes);
+    let jumper_pad_groups = read_pad_groups(node, reference, true, notes);
+    let duplicate_pad_numbers_are_jumpers = node.all("duplicate_pad_numbers_are_jumpers").any(|record| single_word(record) == Some("yes"));
     let mut pour_keepouts = Vec::new();
     for (index, item) in node.all("zone").enumerate() {
         if index >= 128 {
@@ -457,8 +449,16 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes) -> Result<Fo
             Err(why) => notes.add(&format!("footprint {reference:?}, model {}: {why}; reference left out", index + 1)),
         }
     }
-    for _ in node.all("image") {
-        notes.add("footprint reference image bytes left out");
+    let mut images = Vec::new();
+    for (index, image) in node.all("image").enumerate() {
+        if index >= 32 {
+            notes.add("footprint reference image exceeds the 32-image import limit");
+            continue;
+        }
+        match assets::reference_image(image) {
+            Ok(image) => images.push(image),
+            Err(why) => notes.add(&format!("footprint {reference:?}, image {}: {why}; image left out", index + 1)),
+        }
     }
     let mut artwork = Vec::new();
     let mut fields = Vec::new();
@@ -510,15 +510,52 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes) -> Result<Fo
         schematic_path,
         board_only,
         pads,
+        net_tie_pad_groups,
+        jumper_pad_groups,
+        duplicate_pad_numbers_are_jumpers,
         artwork,
         fields,
         models,
+        images,
         private_layers,
         pour_keepouts,
         edges,
         process_clearances,
         pad_process,
     })
+}
+
+/// Net-tie groups are separated strings, while jumper groups contain lists of pad numbers.
+fn read_pad_groups(node: &Node<'_>, reference: &str, jumper: bool, notes: &mut Notes) -> Vec<Vec<String>> {
+    let (key, name) = if jumper { ("jumper_pad_groups", "jumper") } else { ("net_tie_pad_groups", "net-tie") };
+    let mut groups = Vec::new();
+    let mut records = node.all(key).flat_map(Node::args);
+    let reference: String = reference.chars().take(64).collect();
+    for (index, group) in records.by_ref().take(128).enumerate() {
+        let members = if jumper {
+            group.head().into_iter().chain(group.args().iter().filter_map(Node::word)).take(129).collect::<Vec<_>>()
+        } else {
+            group
+                .word()
+                .unwrap_or_default()
+                .split(|ch: char| ch == ',' || ch.is_ascii_whitespace())
+                .filter(|member| !member.is_empty())
+                .take(129)
+                .collect::<Vec<_>>()
+        };
+        if !(2..=128).contains(&members.len())
+            || (jumper && group.args().len() + 1 != members.len())
+            || members.iter().any(|member| member.is_empty() || member.len() > 32)
+        {
+            notes.add(&format!("footprint {reference:?} {name} group {} is invalid or over the import limit; group left out", index + 1));
+            continue;
+        }
+        groups.push(members.into_iter().map(str::to_owned).collect());
+    }
+    if records.next().is_some() {
+        notes.add(&format!("footprint {reference:?} exceeds the 128-group {name} import limit"));
+    }
+    groups
 }
 
 /// Keep custom property metadata and positioned text on supported documentation layers.
@@ -554,9 +591,9 @@ pub fn is_user_artwork_layer(layer: &str) -> bool {
         || layer.strip_prefix("User.").and_then(|index| index.parse::<u8>().ok()).is_some_and(|index| (1..=45).contains(&index))
 }
 
-/// Whether independent footprint graphics can plot mask or paste openings.
+/// Whether independent footprint graphics can plot mask, paste or adhesive.
 pub fn is_process_artwork_layer(layer: &str) -> bool {
-    layer.split_once('.').is_some_and(|(face, kind)| matches!(face, "F" | "B") && matches!(kind, "Mask" | "Paste"))
+    layer.split_once('.').is_some_and(|(face, kind)| matches!(face, "F" | "B") && matches!(kind, "Mask" | "Paste" | "Adhes" | "Adhesive"))
 }
 
 /// Whether the source layer is a sided fabrication drawing.
@@ -581,7 +618,7 @@ fn read_artwork(node: &Node<'_>) -> Option<Artwork> {
     }
     let filled = match optional_word(node, "fill").ok()? {
         None | Some("none" | "no") => false,
-        Some("solid" | "yes") if is_annotation_layer(&layer) || is_process_artwork_layer(&layer) => true,
+        Some("solid" | "yes") if is_annotation_layer(&layer) || is_process_artwork_layer(&layer) || matches!(layer.as_str(), "F.Cu" | "B.Cu") => true,
         _ => return None,
     };
     let at = |key| node.child(key).and_then(point);
@@ -644,7 +681,7 @@ fn read_pad(node: &Node<'_>) -> Result<Pad, &'static str> {
     let pad_process = PadProcess::local(node)?;
     let machining = machining::PostMachining::read(node)?;
     let altered_shape = ["options", "primitives", "chamfer", "chamfer_ratio", "rect_delta"].iter().any(|key| node.child(key).is_some());
-    let polygon = if shape == "custom" { read_pad_polygon(node) } else { None };
+    let custom = (shape == "custom").then(|| custom::read(node)).flatten();
     let straight_corners = read_straight_corners(node, &shape, roundrect_ratio);
     Ok(Pad {
         number,
@@ -652,7 +689,7 @@ fn read_pad(node: &Node<'_>) -> Result<Pad, &'static str> {
         kind,
         shape,
         altered_shape,
-        polygon,
+        custom,
         straight_corners,
         at,
         size_nm,
@@ -681,7 +718,7 @@ fn read_straight_corners(node: &Node<'_>, shape: &str, roundrect_ratio: Option<f
             };
             Some(StraightCorners::Trapezoid { delta_nm })
         }
-        "roundrect" if node.child("rect_delta").is_none() && roundrect_ratio.unwrap_or_default() == 0.0 => {
+        "roundrect" if node.child("rect_delta").is_none() => {
             let ratio = required_word(node, "chamfer_ratio").ok()?.parse().ok()?;
             if !(0.0..=0.5).contains(&ratio) {
                 return None;
@@ -700,97 +737,15 @@ fn read_straight_corners(node: &Node<'_>, shape: &str, roundrect_ratio: Option<f
                     return None;
                 }
             }
-            corners.contains(&true).then_some(StraightCorners::Chamfered { ratio, corners })
+            let rounding_ratio = roundrect_ratio.unwrap_or_default();
+            corners.contains(&true).then_some(if rounding_ratio == 0.0 {
+                StraightCorners::Chamfered { ratio, corners }
+            } else {
+                StraightCorners::ChamferedRounded { chamfer_ratio: ratio, rounding_ratio, corners }
+            })
         }
         _ => None,
     }
-}
-
-/// Recognize filled straight-edged pieces in pad coordinates. A compound with a curved
-/// or stroked piece stays unsupported until every piece can be represented.
-fn read_pad_polygon(node: &Node<'_>) -> Option<CustomPolygon> {
-    let options = unique(node, "options").ok()??;
-    if ["chamfer", "chamfer_ratio", "rect_delta"].iter().any(|key| node.child(key).is_some()) {
-        return None;
-    }
-    let anchor = match required_word(options, "anchor").ok()? {
-        "circle" => CustomPadAnchor::Circle,
-        "rect" => CustomPadAnchor::Rectangle,
-        _ => return None,
-    };
-    let primitives = unique(node, "primitives").ok()??;
-    let (first, rest) = primitives.args().split_first()?;
-    if rest.len() >= 32 {
-        return None;
-    }
-    let (points, stroke_nm) = pad_polygon_piece(first)?;
-    let clearance = optional_word(options, "clearance").ok()?;
-    if !matches!(clearance, None | Some("outline" | "convexhull")) || (!rest.is_empty() && (stroke_nm != 0 || clearance == Some("convexhull"))) {
-        return None;
-    }
-    if clearance == Some("convexhull") && !convex_pad_outline(&points) {
-        return None;
-    }
-    let additional =
-        rest.iter().map(|piece| pad_polygon_piece(piece).and_then(|(points, stroke)| (stroke == 0).then_some(points))).collect::<Option<Vec<_>>>()?;
-    Some(CustomPolygon { anchor, points, stroke_nm, additional })
-}
-
-/// Convex-hull clearance can use the copper outline only when the two coincide.
-fn convex_pad_outline(points: &[Point]) -> bool {
-    let count = points.len();
-    let turns = (0..count).map(|i| {
-        let (a, b, c) = (points[i], points[(i + 1) % count], points[(i + 2) % count]);
-        let (x, y) = (i128::from(b.x_nm) - i128::from(a.x_nm), i128::from(b.y_nm) - i128::from(a.y_nm));
-        let (u, v) = (i128::from(c.x_nm) - i128::from(b.x_nm), i128::from(c.y_nm) - i128::from(b.y_nm));
-        (x * v - y * u).signum()
-    });
-    let mut nonzero = turns.filter(|turn| *turn != 0);
-    nonzero.next().is_some_and(|side| nonzero.all(|turn| turn == side))
-}
-
-fn pad_polygon_piece(piece: &Node<'_>) -> Option<(Vec<Point>, i64)> {
-    if required_word(piece, "fill").ok()? != "yes" {
-        return None;
-    }
-    let stroke_nm = nm(required_word(piece, "width").ok()?.parse().ok()?)?;
-    if stroke_nm < 0 {
-        return None;
-    }
-    let points = match piece.head()? {
-        "gr_poly" if piece.args().len() == 3 => {
-            let vertices = unique(piece, "pts").ok()??;
-            if !(3..=32).contains(&vertices.args().len()) {
-                return None;
-            }
-            vertices
-                .args()
-                .iter()
-                .map(|vertex| (vertex.head()? == "xy" && vertex.args().len() == 2).then(|| point(vertex)).flatten())
-                .collect::<Option<Vec<_>>>()?
-        }
-        "gr_rect" if piece.args().len() == 4 => {
-            let corner = |key| unique(piece, key).ok().flatten().filter(|at| at.args().len() == 2).and_then(point);
-            let start = corner("start")?;
-            let end = corner("end")?;
-            if start.x_nm == end.x_nm || start.y_nm == end.y_nm {
-                return None;
-            }
-            vec![start, Point { x_nm: end.x_nm, y_nm: start.y_nm }, end, Point { x_nm: start.x_nm, y_nm: end.y_nm }]
-        }
-        _ => return None,
-    };
-    let count = points.len();
-    // Remove only redundant vertices on a straight edge, preserving reversals for validation.
-    let points: Vec<_> = (0..count)
-        .filter_map(|i| {
-            let (a, b, c) = (points[(i + count - 1) % count], points[i], points[(i + 1) % count]);
-            let (x, y) = (i128::from(b.x_nm) - i128::from(a.x_nm), i128::from(b.y_nm) - i128::from(a.y_nm));
-            let (u, v) = (i128::from(c.x_nm) - i128::from(b.x_nm), i128::from(c.y_nm) - i128::from(b.y_nm));
-            (!(x * v == y * u && x * u + y * v > 0)).then_some(b)
-        })
-        .collect();
-    (points.len() >= 3).then_some((points, stroke_nm))
 }
 
 /// Decode legacy net codes and current inline names without conflating quoted digits with codes.

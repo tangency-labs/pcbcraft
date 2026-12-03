@@ -23,6 +23,7 @@ use std::{
 mod compound;
 mod outline;
 mod process;
+mod reference_images;
 mod routing;
 mod silkscreen;
 mod stackup;
@@ -63,7 +64,20 @@ pub fn import_with_model_files(
     {
         return Err(CommandError::InvalidParams("KiCad copper stack must have unique layers ordered from F.Cu to B.Cu".into()));
     }
-    let setup = stackup::import(&copper, &source.stackup, &mut imported.report)?;
+    let mut setup = stackup::import(&copper, &source.stackup, &mut imported.report)?;
+    if source
+        .footprints
+        .iter()
+        .flat_map(|footprint| &footprint.artwork)
+        .any(|artwork| matches!(artwork.layer.as_str(), "F.Adhes" | "B.Adhes" | "F.Adhesive" | "B.Adhesive"))
+    {
+        use board::setup::{LayerPurpose, Side};
+        for (name, side) in [("Top Adhesive", Side::Front), ("Bottom Adhesive", Side::Back)] {
+            if !setup.layers().iter().any(|layer| layer.purpose == LayerPurpose::Adhesive && layer.side == Some(side)) {
+                setup = setup.with_added_technical_layer(name.to_owned(), LayerPurpose::Adhesive, Some(side))?;
+            }
+        }
+    }
     let user_layer_names = imported_user_layer_names(&source.footprints, &source.user_layer_names, setup.layers(), &mut imported.report);
     if imported.project.board_target().is_some() {
         return Err(CommandError::InvalidParams("Import the board alongside its source schematic into a new project".into()));
@@ -91,6 +105,7 @@ pub fn import_with_model_files(
     let mut source_nets = BTreeMap::<SourceNet<'_>, BTreeSet<TerminalRef>>::new();
     let mut pad_nets = BTreeMap::new();
     let mut next = project.allocation_high_water();
+    let mut asset_payloads = (*project.asset_payloads).clone();
     let library = format!("kicad-{}", project.id().simple());
     for footprint in &source.footprints {
         let error = |why: String| CommandError::InvalidParams(format!("KiCad footprint {}: {why}", footprint.reference));
@@ -164,6 +179,8 @@ pub fn import_with_model_files(
             assets,
             imported_body_models,
             reference_images: Vec::new(),
+            net_ties: Vec::new(),
+            jumper_groups: Vec::new(),
             rule_areas: convert_footprint_keepouts(footprint, rotation, bottom, &copper, &mut imported.report),
             user_layers: Vec::new(),
             layer_artwork: Vec::new(),
@@ -188,6 +205,9 @@ pub fn import_with_model_files(
         let mut first = BTreeSet::new();
         let mut numbered_nets = BTreeMap::new();
         let mut fallback_numbers = (1..=2 * footprint.pads.len()).map(|index| format!("IMP{index}"));
+        let has_pad_groups =
+            !footprint.net_tie_pad_groups.is_empty() || !footprint.jumper_pad_groups.is_empty() || footprint.duplicate_pad_numbers_are_jumpers;
+        let mut physical_pad_numbers = BTreeMap::<&str, Vec<String>>::new();
         for (index, pad) in footprint.pads.iter().enumerate() {
             let address = || format!("pad {:?} (record {})", pad.number, index + 1);
             let pad_error = |why: &str| error(format!("{}: {why}", address()));
@@ -262,10 +282,16 @@ pub fn import_with_model_files(
             };
             let native =
                 convert_pad(pad, number.clone(), anchor, angle, bottom, &copper, (clearances, source.version)).map_err(|why| pad_error(&why))?;
+            if pad.custom.as_ref().and_then(source::custom::Geometry::circle_land).is_some() {
+                imported.report.note("filled custom pad circle converted to a native circular land");
+            }
+            if has_pad_groups && !pad.number.is_empty() {
+                physical_pad_numbers.entry(&pad.number).or_default().push(number.clone());
+            }
             if !native.machining.is_empty() {
                 imported.report.note("post-machined pad holes retained; clearance and fabrication require machining support");
             }
-            if pad.polygon.as_ref().is_some_and(|shape| !shape.additional.is_empty()) {
+            if pad.custom.as_ref().is_some_and(|shape| shape.primitives.len() > 1) {
                 imported.report.note("compound straight-edged pad pieces merged into a single copper outline");
             }
             if !pad.number.is_empty()
@@ -290,6 +316,20 @@ pub fn import_with_model_files(
             }
             definition.pads.push(native);
         }
+        if has_pad_groups {
+            let ties = footprint.net_tie_pad_groups.iter().map(|group| group.iter().map(String::as_str).collect());
+            definition.net_ties = convert_pad_groups(ties, &physical_pad_numbers, true, &footprint.reference, &mut imported.report);
+            let duplicate_groups = physical_pad_numbers
+                .iter()
+                .filter(|(_, pads)| footprint.duplicate_pad_numbers_are_jumpers && pads.len() >= 2)
+                .map(|(&number, _)| vec![number]);
+            let jumpers = footprint.jumper_pad_groups.iter().map(|group| group.iter().map(String::as_str).collect()).chain(duplicate_groups);
+            definition.jumper_groups = convert_pad_groups(jumpers, &physical_pad_numbers, false, &footprint.reference, &mut imported.report);
+            if !definition.net_ties.is_empty() || !definition.jumper_groups.is_empty() {
+                imported.report.note("footprint pad groups retained; routed contacts and internal jumper checks are unavailable");
+            }
+        }
+        reference_images::convert(footprint, &mut definition, bottom, &mut asset_payloads, &mut imported.report);
         let mut omitted_artwork = 0;
         for artwork in &footprint.artwork {
             if source::is_user_artwork_layer(&artwork.layer) {
@@ -308,6 +348,15 @@ pub fn import_with_model_files(
                     definition.layer_artwork.push(item);
                 } else {
                     omitted_artwork += 1;
+                }
+            } else if matches!(artwork.layer.as_str(), "F.Cu" | "B.Cu") {
+                if let Some(item) = convert_copper_artwork(artwork, &definition, bottom) {
+                    definition.layer_artwork.push(item);
+                    imported.report.note("footprint copper artwork retained; full electrical checks are unavailable");
+                } else {
+                    imported
+                        .report
+                        .note(&format!("footprint {:?}: copper artwork has unsupported geometry or ambiguous pad ownership", footprint.reference));
                 }
             } else if let Some(artwork) = convert_artwork(artwork, bottom) {
                 definition.artwork.push(artwork);
@@ -367,13 +416,19 @@ pub fn import_with_model_files(
         if !definition.layer_artwork.is_empty()
             || !definition.fields.is_empty()
             || definition.process.is_some()
-            || definition.pads.iter().any(|pad| pad.process.is_some() || pad.has_concave_polygon() || !pad.machining.is_empty())
+            || definition
+                .pads
+                .iter()
+                .any(|pad| pad.process.is_some() || pad.has_concave_polygon() || pad.has_analytic_lands() || !pad.machining.is_empty())
             || definition.non_plated_holes.iter().any(|hole| !hole.machining.is_empty())
             || !definition.outline_cutouts.is_empty()
             || !definition.outline_segments.is_empty()
             || !definition.mechanical_slots.is_empty()
             || !definition.rule_areas.is_empty()
+            || !definition.net_ties.is_empty()
+            || !definition.jumper_groups.is_empty()
             || !definition.imported_body_models.is_empty()
+            || !definition.reference_images.is_empty()
         {
             definition.format = definition::USER_ARTWORK_FORMAT.into();
         } else if definition.pads.iter().any(RectPad::has_polygon) {
@@ -391,6 +446,7 @@ pub fn import_with_model_files(
             && definition.outline_cutouts.is_empty()
             && definition.outline_segments.is_empty()
             && definition.rule_areas.is_empty()
+            && definition.reference_images.is_empty()
         {
             return Err(error("board-only footprint has no supported pads, holes, or artwork".into()));
         }
@@ -413,6 +469,7 @@ pub fn import_with_model_files(
     verify_nets(&project, &terminals, &source_nets)?;
     board::padstack::validate_board(&board).map_err(CommandError::InvalidParams)?;
     project.board = Arc::new(board);
+    project.asset_payloads = Arc::new(asset_payloads);
     project.numeric_id_high_water = Some(next);
     let allow_open = project.board.definitions.values().any(|definition| !definition.outline_segments.is_empty());
     outline::import(&mut project, &source.edges, allow_open, &mut imported.report)?;
@@ -667,8 +724,39 @@ fn convert_pad_process(source: source::PadProcess, bottom: bool, version: u32) -
         thermal_gap_nm: source.gap_nm,
         thermal_spoke_width_nm: source.spoke_width_nm,
         thermal_spoke_angle_mdeg: source.spoke_angle_mdeg.map(|angle| if bottom { (360_000 - angle) % 360_000 } else { angle }),
+        ..Process::default()
     };
     (process != Process::default()).then_some(process)
+}
+
+/// Attach independently drawn copper to the one pad or net-tie group that owns its contacts.
+fn convert_copper_artwork(source: &source::Artwork, definition: &FootprintDefinition, bottom: bool) -> Option<board::user_artwork::Artwork> {
+    use board::{
+        geometry::Contour,
+        user_artwork::{self, Artwork, CopperOwner, LayerRef, LocalSide},
+    };
+
+    let side = if (source.layer == "B.Cu") == bottom { LocalSide::Mounting } else { LocalSide::Opposite };
+    let shape = convert_artwork_shape(source, bottom)?;
+    let mut points = user_artwork::copper_outline(&shape)?;
+    if points.first() == points.last() {
+        points.pop();
+    }
+    // Validate a candidate before constructing the analytic contour from its ring.
+    let provisional = Artwork::Shape { layer: LayerRef::Copper { side, owner: CopperOwner::Pad { number: String::new() } }, shape };
+    provisional.validate().ok()?;
+    let outline = Contour::polygon(points.into(), 0);
+    let contacts = board::pad_groups::default_land_contacts(definition, side, &outline)?;
+    let [first, ..] = contacts.as_slice() else { return None };
+    let owner = if let Some(group) = definition.net_ties.iter().find(|group| contacts.iter().all(|pad| group.pads.iter().any(|id| id == pad))) {
+        CopperOwner::NetTie { id: group.id.clone() }
+    } else if contacts.len() == 1 {
+        CopperOwner::Pad { number: (*first).to_owned() }
+    } else {
+        return None;
+    };
+    let Artwork::Shape { shape, .. } = provisional else { return None };
+    Some(Artwork::Shape { layer: LayerRef::Copper { side, owner }, shape })
 }
 
 /// Decode sided technical artwork in the footprint's mounting frame.
@@ -687,6 +775,7 @@ fn convert_technical_artwork(
         "Mask" => TechnicalPurpose::Mask,
         "Paste" => TechnicalPurpose::Paste,
         "Fab" => TechnicalPurpose::Fabrication,
+        "Adhes" | "Adhesive" => TechnicalPurpose::Adhesive,
         _ => return None,
     };
     let side = if (face == "B") == bottom { LocalSide::Mounting } else { LocalSide::Opposite };
@@ -944,6 +1033,40 @@ fn degrees(angle: i32) -> Result<u16, &'static str> {
     Ok((angle.rem_euclid(360_000) / 1_000) as u16)
 }
 
+/// A circular primitive can become a native offset land when it includes the entire anchor.
+fn custom_circle_offset(circle: source::custom::CircleLand, [width, height]: [i64; 2], rotation: u16, bottom: bool) -> Result<Point, String> {
+    let diameter = i128::from(circle.diameter_nm);
+    let x = i128::from(circle.center.x_nm) * 2;
+    let y = i128::from(circle.center.y_nm) * 2;
+    let contained = match circle.anchor {
+        source::custom::Anchor::Circle => {
+            let available = diameter - i128::from(width);
+            width == height && available >= 0 && x * x + y * y <= available * available
+        }
+        source::custom::Anchor::Rectangle => {
+            let x = x.abs() + i128::from(width);
+            let y = y.abs() + i128::from(height);
+            x * x + y * y <= diameter * diameter
+        }
+    };
+    if !contained {
+        return Err("the custom pad anchor is not fully covered by its circle".into());
+    }
+    let y = if bottom { -circle.center.y_nm } else { circle.center.y_nm };
+    let (x_nm, y_nm) = board::rotate(circle.center.x_nm, y, rotation);
+    Ok(Point { x_nm, y_nm })
+}
+
+fn offset_opening(opening: Option<LayerFeature>, offset: Point) -> Option<LayerFeature> {
+    opening.map(|feature| match feature {
+        LayerFeature::Shape { mut land } => {
+            land.offset = offset;
+            LayerFeature::Shape { land }
+        }
+        omitted => omitted,
+    })
+}
+
 /// Convert the written copper, finished hole and resolved process clearances in the same pad frame.
 fn convert_pad(
     pad: &source::Pad,
@@ -954,11 +1077,44 @@ fn convert_pad(
     copper: &[String],
     (clearances, version): (process::Clearances, u32),
 ) -> Result<RectPad, String> {
-    if pad.altered_shape && pad.polygon.is_none() && pad.straight_corners.is_none() {
+    let rotation = degrees(if bottom { 180_000 - angle } else { angle })?;
+    let circle = pad
+        .custom
+        .as_ref()
+        .and_then(source::custom::Geometry::circle_land)
+        .filter(|circle| custom_circle_offset(*circle, pad.size_nm, rotation, bottom).is_ok());
+    let mut polygon = pad.custom.as_ref().and_then(source::custom::Geometry::polygon_land);
+    let mut analytic = None;
+    if let Some(custom) = pad.custom.as_ref().filter(|_| polygon.is_none() && circle.is_none()) {
+        if pad.kind != PadKind::Surface || pad.padstack.is_some() {
+            return Err("mixed custom pad geometry requires a surface anchor and one shared land".into());
+        }
+        match compound::mixed_outline(custom, pad.size_nm) {
+            Ok(outline) => polygon = Some(outline),
+            Err(_) => analytic = Some(compound::native_pad(custom)?),
+        }
+    }
+    if pad.altered_shape && polygon.is_none() && circle.is_none() && analytic.is_none() && pad.straight_corners.is_none() {
         return Err("custom primitives or altered pad corners are unsupported".into());
     }
-    let rotation = degrees(if bottom { 180_000 - angle } else { angle })?;
-    let base = if let Some(polygon) = &pad.polygon {
+    let mut offset = ZERO;
+    let base = if let Some(circle) = circle {
+        if pad.padstack.is_some() {
+            return Err("a custom circle cannot have explicit source pad-stack overrides".into());
+        }
+        offset = custom_circle_offset(circle, pad.size_nm, rotation, bottom)?;
+        land("circle", [circle.diameter_nm; 2], None, rotation)?
+    } else if let Some(geometry) = analytic {
+        let geometry = if bottom { geometry.reflected_local_y() } else { geometry };
+        geometry.material(pad.size_nm)?;
+        LandGeometry {
+            width_nm: pad.size_nm[0],
+            height_nm: pad.size_nm[1],
+            rotation,
+            shape: PadShape::Compound { geometry: std::sync::Arc::new(geometry), offset_nm: 0, paste_anchor_height_nm: None },
+            corner_radius_nm: 0,
+        }
+    } else if let Some(polygon) = &polygon {
         if pad.kind != PadKind::Surface || pad.padstack.is_some() {
             return Err("custom polygon requires a surface anchor and one shared land".into());
         }
@@ -974,8 +1130,8 @@ fn convert_pad(
         let contour = crate::board::geometry::Contour::polygon(points.clone(), polygon.stroke_nm);
         let [width, height] = pad.size_nm;
         let anchor_covered = match polygon.anchor {
-            source::CustomPadAnchor::Circle => width == height && contour.boundary_margin_nm(ZERO) >= width as f64 / 2.,
-            source::CustomPadAnchor::Rectangle => {
+            source::custom::Anchor::Circle => width == height && contour.boundary_margin_nm(ZERO) >= width as f64 / 2.,
+            source::custom::Anchor::Rectangle => {
                 // Test an enclosing integer rectangle when a half-width falls between nanometres.
                 let x = (width + 1) / 2;
                 let y = (height + 1) / 2;
@@ -992,7 +1148,7 @@ fn convert_pad(
         if pad.padstack.is_some() {
             return Err("altered outlines with explicit per-layer pad stacks are unsupported".into());
         }
-        straight_corner_land(corners, pad.size_nm, rotation, bottom)?
+        modified_corner_land(corners, pad.size_nm, rotation, bottom)?
     } else {
         land(&pad.shape, pad.size_nm, pad.roundrect_ratio, rotation)?
     };
@@ -1043,6 +1199,8 @@ fn convert_pad(
         };
         let feature = if !has_layer(layer, "*.Cu") {
             Some(LayerFeature::Omitted)
+        } else if offset != ZERO {
+            Some(LayerFeature::Shape { land: OffsetLand { geometry: base.clone(), offset } })
         } else {
             resolved_lands.get(layer).filter(|geometry| *geometry != &base).cloned().map(shape)
         };
@@ -1057,9 +1215,38 @@ fn convert_pad(
         let mask = clearances
             .mask(has_layer(&format!("{face}.Mask"), "*.Mask"), copper_present, geometry.clone())
             .map_err(|why| format!("{face}.Mask opening: {why}"))?;
-        let paste = clearances
-            .paste(has_layer(&format!("{face}.Paste"), "*.Paste"), copper_present && !plated, geometry)
-            .map_err(|why| format!("{face}.Paste opening: {why}"))?;
+        let has_paste = has_layer(&format!("{face}.Paste"), "*.Paste");
+        let inherits_paste = copper_present && !plated;
+        let source_anchor_paste = pad.custom.as_ref().filter(|custom| {
+            has_paste
+                && clearances.has_relative_paste()
+                && !matches!(&geometry.shape, PadShape::Compound { .. })
+                && (circle.is_none() || (pad.size_nm[0] != pad.size_nm[1] && custom.anchor == source::custom::Anchor::Rectangle))
+        });
+        let paste = if let Some(custom) = source_anchor_paste {
+            let compound = compound::native_pad(custom)?;
+            let compound = if bottom { compound.reflected_local_y() } else { compound };
+            clearances
+                .paste(
+                    true,
+                    false,
+                    LandGeometry {
+                        width_nm: pad.size_nm[0],
+                        height_nm: pad.size_nm[1],
+                        rotation,
+                        shape: PadShape::Compound { geometry: std::sync::Arc::new(compound), offset_nm: 0, paste_anchor_height_nm: None },
+                        corner_radius_nm: 0,
+                    },
+                )
+                .map(|opening| opening.or_else(|| inherits_paste.then_some(LayerFeature::Omitted)))
+        } else if circle.is_some() {
+            clearances.custom_circle_paste(has_paste, inherits_paste, geometry, pad.size_nm[0])
+        } else {
+            clearances.paste(has_paste, inherits_paste, geometry)
+        }
+        .map_err(|why| format!("{face}.Paste opening: {why}"))?;
+        let mask = offset_opening(mask, offset);
+        let paste = offset_opening(paste, if source_anchor_paste.is_some() { ZERO } else { offset });
         if is_mounting {
             stack.mounting_mask = mask;
             stack.mounting_paste = paste;
@@ -1093,6 +1280,42 @@ fn convert_pad(
     Ok(native)
 }
 
+/// Translate source numbers to the native pad addresses, including multiple lands
+/// that share one KiCad pad number.
+fn convert_pad_groups<'a>(
+    groups: impl Iterator<Item = Vec<&'a str>>,
+    physical: &BTreeMap<&str, Vec<String>>,
+    net_tie: bool,
+    reference: &str,
+    report: &mut super::Report,
+) -> Vec<board::pad_groups::Group> {
+    use board::pad_groups::Group;
+
+    let mut assigned = BTreeSet::new();
+    let mut output = Vec::new();
+    let label = if net_tie { "net-tie" } else { "jumper" };
+    let mut groups = groups.enumerate();
+    for (index, group) in groups.by_ref().take(128) {
+        let pads = group
+            .iter()
+            .map(|key| physical.get(key).map(|pads| pads.iter().map(String::as_str)))
+            .collect::<Option<Vec<_>>>()
+            .map(|pads| pads.into_iter().flatten().collect::<BTreeSet<_>>());
+        let Some(pads) = pads.filter(|pads| (2..=128).contains(&pads.len()) && (!net_tie || pads.is_disjoint(&assigned))) else {
+            report.note(&format!("footprint {reference:?} {label} group {} uses missing or conflicting physical pads; group left out", index + 1));
+            continue;
+        };
+        if net_tie {
+            assigned.extend(pads.iter().copied());
+        }
+        output.push(Group { id: format!("{label}-{}", index + 1), pads: pads.into_iter().map(str::to_owned).collect() });
+    }
+    if groups.next().is_some() {
+        report.note(&format!("footprint {reference:?}: additional {label} groups exceed the native limit"));
+    }
+    output
+}
+
 fn convert_machining(source: source::machining::PostMachining, bottom: bool) -> Vec<board::post_machining::Operation> {
     use board::{post_machining::Operation, user_artwork::LocalSide};
     use source::machining::Cut;
@@ -1120,52 +1343,38 @@ fn polygon_land(points: std::sync::Arc<[Point]>, stroke_nm: i64, rotation: u16) 
     }
 }
 
-/// Lower straight-sided pads to the same native contour used by routing and fabrication.
-fn straight_corner_land(corners: source::StraightCorners, [width, height]: [i64; 2], rotation: u16, bottom: bool) -> Result<LandGeometry, String> {
-    let point = |x_nm: i64, y_nm: i64| Point { x_nm, y_nm: if bottom { -y_nm } else { y_nm } };
-    let mut points = match corners {
-        source::StraightCorners::Trapezoid { delta_nm: [dx, dy] } => {
-            if dx != 0 && dy != 0 || dx.abs() >= height || dy.abs() >= width {
-                return Err("trapezoid delta would collapse or alter more than one axis of the land".into());
-            }
-            vec![
-                point((-width + dy) / 2, (-height - dx) / 2),
-                point((width - dy) / 2, (-height + dx) / 2),
-                point((width + dy) / 2, (height - dx) / 2),
-                point((-width - dy) / 2, (height + dx) / 2),
-            ]
+/// Preserve the pad's authored dimensions and corner parameters in its local frame.
+fn modified_corner_land(
+    corners: source::StraightCorners,
+    [width_nm, height_nm]: [i64; 2],
+    rotation: u16,
+    bottom: bool,
+) -> Result<LandGeometry, String> {
+    let ppm = |ratio: f64| {
+        let scaled = ratio * 1_000_000.;
+        let rounded = scaled.round();
+        if (scaled - rounded).abs() * width_nm.min(height_nm) as f64 > 500_000. {
+            return Err("corner ratio exceeds native nanometre precision");
         }
-        source::StraightCorners::Chamfered { ratio, corners } => {
-            let (x, y) = (width / 2, height / 2);
-            let cut = (ratio * width.min(height) as f64).round() as i64;
-            let mut points = Vec::new();
-            for (((x, y), (incoming, outgoing)), cut_here) in [
-                ((-x, -y), ((0, cut), (cut, 0))),
-                ((x, -y), ((-cut, 0), (0, cut))),
-                ((x, y), ((0, -cut), (-cut, 0))),
-                ((-x, y), ((cut, 0), (0, -cut))),
-            ]
-            .into_iter()
-            .zip(corners)
-            {
-                if cut_here && cut > 0 {
-                    points.push(point(x + incoming.0, y + incoming.1));
-                    points.push(point(x + outgoing.0, y + outgoing.1));
-                } else {
-                    points.push(point(x, y));
-                }
-            }
-            points
-        }
+        Ok(rounded as u32)
     };
-    points.dedup();
-    if points.first() == points.last() {
-        points.pop();
-    }
-    if !PadShape::valid_polygon(&points, 0) {
-        return Err("modified pad outline is outside the native limits".into());
-    }
-    Ok(polygon_land(points.into(), 0, rotation))
+    let chamfer = |chamfer_ratio, rounding_ratio: f64, [tl, tr, br, bl]: [bool; 4]| -> Result<_, String> {
+        Ok(PadShape::ChamferedRectangle {
+            rounding_ppm: ppm(rounding_ratio.min(0.5))?,
+            chamfer_ppm: ppm(chamfer_ratio)?,
+            chamfered: if bottom { [bl, br, tr, tl] } else { [tl, tr, br, bl] },
+            offset_nm: 0,
+        })
+    };
+    let shape = match corners {
+        source::StraightCorners::Trapezoid { delta_nm: [dx, dy] } => {
+            PadShape::Trapezoid { delta_nm: [dx, if bottom { -dy } else { dy }], offset_nm: 0 }
+        }
+        source::StraightCorners::Chamfered { ratio, corners } => chamfer(ratio, 0., corners)?,
+        source::StraightCorners::ChamferedRounded { chamfer_ratio, rounding_ratio, corners } => chamfer(chamfer_ratio, rounding_ratio, corners)?,
+    };
+    shape.analytic_material([width_nm, height_nm]).map_err(|why| format!("invalid modified pad outline: {why}"))?;
+    Ok(LandGeometry { width_nm, height_nm, rotation, shape, corner_radius_nm: 0 })
 }
 
 /// Make a centered override of the supplied shape.
@@ -1318,27 +1527,33 @@ mod tests {
         ];
         for (pad, expected) in footprint.pads.iter().zip(expected) {
             let contour = pad.copper_contour().unwrap();
-            let (points, radius) = contour.rounded_core().unwrap();
-            assert_eq!(radius, 0.);
+            let boundary = &contour.resolved_regions().unwrap().boundaries().unwrap()[0].outer;
             let reference: BTreeSet<_> = expected.iter().map(|&(x, y)| (pad.center.x_nm + x * 1_000, pad.center.y_nm + y * 1_000)).collect();
-            assert_eq!(points.iter().map(|p| (p.x_nm, p.y_nm)).collect::<BTreeSet<_>>(), reference);
+            let placed: BTreeSet<_> = boundary
+                .iter()
+                .map(|edge| {
+                    let pcbcraft_geometry::planar::Edge::Line { start_nm: [x, y] } = *edge else { panic!("expected straight contour") };
+                    (x.round() as i64, y.round() as i64)
+                })
+                .collect();
+            assert_eq!(placed, reference);
         }
         let outputs = board.fabrication_outputs().unwrap();
         for suffix in ["-Top.gbr", "-Mask_Top.gbr", "-Paste_Top.gbr"] {
             let gerber = &outputs.iter().find(|file| file.name.ends_with(suffix)).unwrap().contents;
-            assert_eq!(gerber.matches("%AMPolyPad").count(), 3, "{suffix}");
+            assert_eq!(gerber.matches("G36*").count(), 3, "{suffix}");
         }
         let no_delta = source.replace("(rect_delta 1 0)", "");
         let no_delta = import(super::super::import(MECHANICAL_SCHEMATIC, "Straight corners").unwrap(), &no_delta).unwrap();
         let board = no_delta.project.boards().next().unwrap();
         assert_eq!(board.footprints().next().unwrap().pads[0].shape, PadShape::Rectangle);
-        for (bad, expected) in [
-            (source.replace("(rect_delta 1 0)", "(rect_delta 2 0)"), "trapezoid delta"),
-            (source.replace("(roundrect_rratio 0)", "(roundrect_rratio 0.2)"), "altered pad corners"),
-        ] {
-            let error = import(super::super::import(MECHANICAL_SCHEMATIC, "Straight corners").unwrap(), &bad).unwrap_err();
-            assert!(error.to_string().contains(expected), "{error}");
-        }
+        let rounded = source.replace("(roundrect_rratio 0)", "(roundrect_rratio 0.2)");
+        let rounded = import(super::super::import(MECHANICAL_SCHEMATIC, "Rounded chamfer").unwrap(), &rounded).unwrap();
+        let matching = |shape: &PadShape| matches!(shape, PadShape::ChamferedRectangle { rounding_ppm: 200_000, chamfer_ppm: 250_000, .. });
+        assert!(rounded.project.board.definitions.values().any(|definition| definition.pads.iter().any(|pad| matching(&pad.shape))));
+        let bad = source.replace("(rect_delta 1 0)", "(rect_delta 2.001 0)");
+        let error = import(super::super::import(MECHANICAL_SCHEMATIC, "Straight corners").unwrap(), &bad).unwrap_err();
+        assert!(error.to_string().contains("trapezoid sides cross"), "{error}");
     }
 
     /// A front arc, through via and back track share the schematic net after offline reopen.
@@ -1859,6 +2074,7 @@ mod tests {
                 thermal_gap_nm: Some(650_000),
                 thermal_spoke_width_nm: Some(300_000),
                 thermal_spoke_angle_mdeg: None,
+                ..Process::default()
             }
         );
         let pad = |index: usize| definition.pads[index].process.unwrap().inherit(footprint);
@@ -2033,6 +2249,189 @@ mod tests {
         let flipped = session.project().unwrap().boards().next().unwrap().footprints().next().unwrap();
         assert!(flipped.user_graphics.iter().any(|path| path.layer == back && !path.triangles.is_empty()));
         assert!(flipped.user_graphics.iter().any(|path| path.layer == front && path.points == [p(9_000_000, 14_000_000), p(5_000_000, 14_000_000)]));
+    }
+
+    #[test]
+    fn covered_ring_line_and_arc_preserve_a_compound_pads_exact_outer_copper() {
+        let source = r#"(kicad_pcb (version 20260206)
+          (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+          (footprint "Original:CoveredPrimitives" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "H1")
+            (pad "1" smd custom (at 0 0) (size 0.500001 0.500001) (layers "F.Cu")
+              (options (clearance outline) (anchor rect))
+              (primitives
+                (gr_circle (center 1 0) (end 2 0) (width 0.15) (fill no))
+                (gr_line (start 0 0) (end 1 0) (width 0.2))
+                (gr_arc (start 2.000001 0) (mid 1 1) (end 0 0) (width 0.25))
+                (gr_poly (pts (xy -1.5 -1.5) (xy 3 -1.5) (xy 3 2) (xy -1.5 2)) (width 0) (fill yes))))))"#;
+        let fresh = || super::super::import(MECHANICAL_SCHEMATIC, "Mixed custom pad").unwrap();
+        let imported = import(fresh(), source).unwrap();
+        let bytes = crate::persistence::encode_packed(imported.project).unwrap();
+        let project = crate::persistence::decode_packed(&bytes).unwrap().project;
+        let definition = project.board.definitions.values().next().unwrap();
+        let PadShape::Polygon { points, stroke_nm: 0 } = &definition.pads[0].shape else { panic!("expected the exact outer polygon") };
+        assert_eq!(points.len(), 4);
+        for (x_nm, y_nm) in [(-1_500_000, -1_500_000), (-1_500_000, 2_000_000), (3_000_000, -1_500_000), (3_000_000, 2_000_000)] {
+            assert!(points.contains(&Point { x_nm, y_nm }));
+        }
+        assert_eq!(crate::persistence::encode_packed(project).unwrap(), bytes);
+
+        let exposed = source.replace("(center 1 0) (end 2 0)", "(center 1 0) (end 2.5 0)");
+        let imported = import(fresh(), &exposed).unwrap();
+        let archive = crate::persistence::encode_packed(imported.project).unwrap();
+        let project = crate::persistence::decode_packed(&archive).unwrap().project;
+        let definition = project.board.definitions.values().next().unwrap();
+        assert!(matches!(&definition.pads[0].shape, PadShape::Compound { .. }));
+        let board = project.board_view(project.board_target().unwrap()).unwrap();
+        let placed = board.footprints().next().unwrap();
+        let pad = placed.pads[0].default_copper_land().unwrap();
+        assert!(pad.contains_point(Point { x_nm: 11_000_000, y_nm: 8_460_000 }));
+        assert!(!pad.contains_point(Point { x_nm: 11_000_000, y_nm: 8_400_000 }));
+        let outputs = board.fabrication_outputs().unwrap();
+        let copper = outputs.iter().find(|output| output.name.ends_with("-Top.gbr")).unwrap();
+        assert!(copper.contents.contains("G36*") && (copper.contents.contains("G02*") || copper.contents.contains("G03*")));
+    }
+
+    #[test]
+    fn imported_compound_ring_preserves_hole_and_off_anchor_clearance() {
+        use crate::board::drc::{Kind, Rules};
+        let source = r#"(kicad_pcb (version 20260206)
+          (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+          (footprint "Original:Ring" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "H1")
+            (pad "1" smd custom (at 0 0) (size 0.20 0.20) (layers "F.Cu" "F.Mask" "F.Paste")
+              (solder_mask_margin 0.03) (solder_paste_margin -0.03)
+              (options (clearance outline) (anchor circle))
+              (primitives (gr_circle (center 0.6 0) (end 1.2 0) (width 0.16) (fill no)))))
+          (segment (start 10.5 10) (end 10.7 10) (width 0.15) (layer "F.Cu")
+            (uuid "aaaaaaaa-0000-4000-8000-000000000001"))
+          (segment (start 11.5 10) (end 11.8 10) (width 0.15) (layer "F.Cu")
+            (uuid "aaaaaaaa-0000-4000-8000-000000000002")))"#;
+        let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Compound ring").unwrap(), source).unwrap();
+        let bytes = crate::persistence::encode_packed(imported.project).unwrap();
+        let reopened = crate::persistence::decode_packed(&bytes).unwrap().project;
+        assert_eq!(crate::persistence::encode_packed(reopened.clone()).unwrap(), bytes);
+        let board = reopened.board_view(reopened.board_target().unwrap()).unwrap();
+        let footprint = board.footprints().next().unwrap();
+        let pad = &footprint.pads[0];
+        let inner = Point { x_nm: 10_600_000, y_nm: 10_000_000 };
+        let copper = pad.default_copper_land().unwrap();
+        assert!(!copper.contains_point(inner));
+        assert!(copper.contains_point(Point { x_nm: 11_220_000, y_nm: inner.y_nm }));
+        for paste in [false, true] {
+            let aperture = pad.aperture_override(board::setup::Side::Front, paste).flatten().unwrap();
+            assert!(!aperture.contains_point(inner));
+            assert_eq!(aperture.analytic_material().unwrap().boundaries().unwrap()[0].holes.len(), 1);
+        }
+        let check = board.check_design(Rules::default());
+        assert_eq!(check.counts.get(&Kind::UnsupportedGeometry), None, "{check:?}");
+        let violation = check.violations.iter().find(|item| item.kind == Kind::Clearance).unwrap();
+        assert!(violation.items.iter().any(|id| id.ends_with("000000000002")), "{check:?}");
+        assert!(
+            check.violations.iter().all(|item| item.kind != Kind::Clearance || item.items.iter().all(|id| !id.ends_with("000000000001"))),
+            "{check:?}"
+        );
+
+        for layer in ["-Top.gbr", "-Mask_Top.gbr", "-Paste_Top.gbr"] {
+            let files = board.fabrication_outputs().unwrap();
+            let file = &files.iter().find(|output| output.name.ends_with(layer)).unwrap().contents;
+            assert!(file.contains("G36*") && (file.contains("G02*") || file.contains("G03*")), "{layer}");
+        }
+    }
+
+    #[test]
+    fn a_filled_custom_circle_preserves_its_offset_through_export_and_flip() {
+        use crate::persistence::{decode_packed, encode_packed};
+        use board::setup::{LayerPurpose, Side};
+        let source = r#"(kicad_pcb (version 20260206)
+          (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+          (footprint "Original:OffsetCircle" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "H1")
+            (pad "1" smd custom (at 0 0) (size 0.4 0.4) (layers "F.Cu" "F.Mask" "F.Paste")
+              (solder_mask_margin 0.05) (solder_paste_margin_ratio -0.1)
+              (options (clearance outline) (anchor circle))
+              (primitives (gr_circle (center 0.4 0.3) (end 1.4 0.3) (width 0.1) (fill yes))))))"#;
+        let fresh = || super::super::import(MECHANICAL_SCHEMATIC, "Offset custom pad").unwrap();
+        let imported = import(fresh(), source).unwrap();
+        assert!(imported.report.notes().any(|(note, _)| note.contains("converted to a native circular land")));
+        let bytes = encode_packed(imported.project).unwrap();
+        let project = decode_packed(&bytes).unwrap().project;
+        assert_eq!(encode_packed(project.clone()).unwrap(), bytes);
+        let mut session = crate::Session::default();
+        session.open_snapshot(project);
+        let check = |view: board::view::BoardView<'_>, side, x_nm, coordinate: &str| {
+            let layer = view.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Copper && layer.side == Some(side)).unwrap().id;
+            let part = view.footprints().next().unwrap();
+            let pad = &part.pads[0];
+            let copper = pad.copper_land_on(layer).unwrap();
+            let mask = pad.aperture_override(side, false).flatten().unwrap();
+            let paste = pad.aperture_override(side, true).flatten().unwrap();
+            assert_eq!(pad.center, Point { x_nm: 10_000_000, y_nm: 10_000_000 });
+            assert_eq!(copper.center, Point { x_nm, y_nm: 10_300_000 });
+            assert_eq!(copper.size_nm, (2_100_000, 2_100_000));
+            assert_eq!(mask.center, copper.center);
+            assert_eq!(mask.size_nm, (2_200_000, 2_200_000));
+            assert_eq!(paste.center, copper.center);
+            assert_eq!(paste.size_nm, (2_020_000, 2_020_000));
+            assert!(view.fabrication_outputs().unwrap().iter().any(|file| file.contents.contains(if side == Side::Front {
+                "Copper,L1,Top"
+            } else {
+                "Copper,L2,Bot"
+            }) && file.contents.contains(coordinate)
+                && file.contents.contains("C,2.100000")));
+        };
+        let view = session.project().unwrap().boards().next().unwrap();
+        check(view, Side::Front, 10_400_000, "X10400000Y-10300000D03*");
+        let id = view.footprints().next().unwrap().id;
+        session.apply(
+            crate::SET_FOOTPRINT_TRANSFORM,
+            &json!({ "footprint": id, "x_nm": 10_000_000, "y_nm": 10_000_000, "rotation": 0, "side": "back", "expected_revision": session.revision() }),
+        ).unwrap();
+        check(session.project().unwrap().boards().next().unwrap(), Side::Back, 9_600_000, "X9600000Y-10300000D03*");
+
+        let uncovered = source.replace("(size 0.4 0.4)", "(size 1.6 1.6)");
+        let imported = import(fresh(), &uncovered).unwrap();
+        let definition = imported.project.board.definitions.values().next().unwrap();
+        assert!(matches!(definition.pads[0].shape, PadShape::Compound { .. }));
+    }
+
+    #[test]
+    fn footprint_adhesive_plots_as_glue_and_follows_placement_flips() {
+        use crate::board::fabrication::review::{LayerRole, Package};
+        use crate::board::user_artwork::{LayerRef, LocalSide, TechnicalPurpose};
+        use crate::persistence::{decode_packed, encode_packed};
+
+        let source = r#"(kicad_pcb (version 20260206)
+          (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+          (footprint "Original:Glue" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "G1")
+            (fp_rect (start -1 -0.5) (end 1 0.5) (stroke (width 0) (type default)) (fill yes) (layer "F.Adhes"))))"#;
+        let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Adhesive artwork").unwrap(), source).unwrap();
+        let bytes = encode_packed(imported.project).unwrap();
+        let project = decode_packed(&bytes).unwrap().project;
+        assert_eq!(encode_packed(project.clone()).unwrap(), bytes);
+        let definition = project.board.definitions.values().next().unwrap();
+        assert_eq!(definition.layer_artwork[0].layer(), &LayerRef::Technical { purpose: TechnicalPurpose::Adhesive, side: LocalSide::Mounting });
+
+        let mut session = crate::Session::default();
+        session.open_snapshot(project);
+        let check = |view: board::view::BoardView<'_>, role, function: &str| {
+            let output = view.fabrication().unwrap();
+            let glue: Vec<_> = output.files.iter().filter(|file| file.name.contains("-Adhesive_")).collect();
+            let [file] = glue.as_slice() else { panic!("expected one populated adhesive face") };
+            assert!(file.contents.contains(function));
+            assert!(file.contents.contains("%TF.FilePolarity,Positive*%"));
+            assert!(file.contents.contains("G36*"));
+            for coordinate in ["X9000000Y-9500000", "X11000000Y-10500000"] {
+                assert!(file.contents.contains(coordinate));
+            }
+            let package = Package::read(&crate::board::fabrication::zip(&output.files).unwrap()).unwrap();
+            assert!(package.layers.iter().any(|layer| layer.role == role));
+        };
+        let view = session.project().unwrap().boards().next().unwrap();
+        check(view, LayerRole::TopAdhesive, "%TF.FileFunction,Glue,Top*%");
+        let id = view.footprints().next().unwrap().id;
+        session.apply(
+            crate::SET_FOOTPRINT_TRANSFORM,
+            &json!({ "footprint": id, "x_nm": 10_000_000, "y_nm": 10_000_000, "rotation": 0, "side": "back", "expected_revision": session.revision() }),
+        ).unwrap();
+        check(session.project().unwrap().boards().next().unwrap(), LayerRole::BottomAdhesive, "%TF.FileFunction,Glue,Bot*%");
     }
 
     #[test]
@@ -2882,6 +3281,291 @@ mod tests {
     }
 
     #[test]
+    fn imported_pad_groups_resolve_repeated_source_numbers_to_physical_addresses() {
+        let source = r#"(kicad_pcb (version 20260206)
+          (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+          (footprint "Original:Connections" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "NT1")
+            (net_tie_pad_groups "1, 2" "1, 3" "2, missing")
+            (jumper_pad_groups ("2" "3"))
+            (duplicate_pad_numbers_are_jumpers yes)
+            (fp_rect (start -0.75 -0.2) (end 0.75 0.2) (stroke (width 0) (type default)) (fill yes) (layer "F.Cu"))
+            (fp_rect (start 1.3 -0.2) (end 1.8 0.2) (stroke (width 0) (type default)) (fill yes) (layer "F.Cu"))
+            (pad "1" smd rect (at -2 0) (size 1 1) (layers "F.Cu"))
+            (pad "1" smd rect (at -1 0) (size 1 1) (layers "F.Cu"))
+            (pad "2" smd rect (at 1 0) (size 1 1) (layers "F.Cu"))
+            (pad "3" smd rect (at 2.2 0) (size 1 1) (layers "F.Cu"))))"#;
+        let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Connections").unwrap(), source).unwrap();
+        assert_eq!(imported.report.notes().filter(|(note, _)| note.contains("conflicting physical pads")).count(), 2);
+        let packed = crate::persistence::encode_packed(imported.project).unwrap();
+        let project = crate::persistence::decode_packed(&packed).unwrap().project;
+        let definition = project.board.definitions.values().next().unwrap();
+        let duplicate = definition.pads[1].number.as_str();
+        assert!(duplicate.starts_with("IMP"));
+        assert_eq!(definition.net_ties[0].pads, ["1", "2", duplicate]);
+        assert_eq!(definition.jumper_groups[0].pads, ["2", "3"]);
+        assert_eq!(definition.jumper_groups[1].pads, ["1", duplicate]);
+        use board::user_artwork::{CopperOwner, LayerRef, LocalSide};
+        assert_eq!(
+            definition.layer_artwork.iter().map(|item| item.layer()).collect::<Vec<_>>(),
+            [&LayerRef::Copper { side: LocalSide::Mounting, owner: CopperOwner::NetTie { id: "net-tie-1".into() } }]
+        );
+        let board = project.boards().next().unwrap();
+        let footprint = board.footprints().next().unwrap();
+        assert_eq!(footprint.user_graphics.len(), 1);
+        assert_eq!(footprint.user_graphics[0].triangles.len(), 2);
+        assert_eq!(definition.format, definition::USER_ARTWORK_FORMAT);
+        assert!(board.fabrication_outputs().unwrap_err().contains("need one accepted net"));
+        assert!(board.copper_shorts().unwrap_err().contains("need one accepted net"));
+    }
+
+    #[test]
+    fn net_tie_checks_distinguish_disconnected_and_undeclared_copper_contacts() {
+        let source = r#"(kicad_pcb (version 20260206)
+          (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+          (footprint "Original:Tie" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "NT1")
+            (net_tie_pad_groups "1, 2")
+            (pad "1" smd rect (at -1 0) (size 1 1) (layers "F.Cu"))
+            (pad "2" smd rect (at 1 0) (size 1 1) (layers "F.Cu"))
+            EXTRA))"#;
+        let bridge = r#"(fp_rect (start -0.75 -0.2) (end 0.75 0.2) (stroke (width 0) (type default)) (fill yes) (layer "F.Cu"))"#;
+        let unrelated = r#"(pad "3" smd rect (at 1.8 0) (size 1 1) (layers "F.Cu"))"#;
+        for (extra, expected) in [
+            (String::new(), "has disconnected pads"),
+            (bridge.to_owned(), "cannot yet be evaluated"),
+            (format!("{bridge} {unrelated}"), "touches copper outside its declared pad group"),
+        ] {
+            let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Tie geometry").unwrap(), &source.replace("EXTRA", &extra)).unwrap();
+            let board = imported.project.boards().next().unwrap();
+            assert!(board.copper_shorts().unwrap_err().contains(expected));
+        }
+    }
+
+    #[test]
+    fn net_tie_check_reports_an_unresolved_arc_contact_before_the_feature_gate() {
+        let source = r#"(kicad_pcb (version 20260206)
+          (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+          (footprint "Original:Tie" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "NT1")
+            (net_tie_pad_groups "1, 2")
+            (pad "1" smd rect (at -1 0) (size 1 1) (layers "F.Cu"))
+            (pad "2" smd rect (at 1 0) (size 1 1) (layers "F.Cu"))
+            (fp_rect (start -0.75 -0.2) (end 0.75 0.2) (stroke (width 0) (type default)) (fill yes) (layer "F.Cu")))
+          (arc (start 7 Y) (mid 10 MID) (end 13 Y) (width 0.25) (layer "F.Cu") (net 0)))"#;
+        for (y, mid, expected, touches) in [("13", "10", "touches routed copper", true), ("14", "11", "cannot yet be evaluated", false)] {
+            let input = source.replace("MID", mid).replace("Y", y);
+            let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Tie route contact").unwrap(), &input).unwrap();
+            let board = imported.project.boards().next().unwrap();
+            assert_eq!(board.arc_tracks().len(), 1);
+            assert!(board.copper_shorts().unwrap_err().contains(expected));
+            let route = board.arc_tracks()[0].id.to_string();
+            let mut session = crate::Session::default();
+            session.open_snapshot(imported.project);
+            let request = json!({ "clearance_nm": 0 });
+            let design = session.check_design(&request).unwrap();
+            let findings = design["violations"].as_array().unwrap();
+            assert!(!findings.iter().any(|entry| entry["kind"] == "unsupported_geometry"), "{design}");
+            assert_eq!(
+                findings.iter().any(|entry| {
+                    entry["kind"] == "clearance"
+                        && entry["items"].as_array().is_some_and(|items| {
+                            items.iter().any(|item| item == &route)
+                                && items.iter().any(|item| item.as_str().is_some_and(|id| id.contains(":net-tie:")))
+                        })
+                }),
+                touches,
+                "{design}"
+            );
+            let mut job = session.design_check_job(&request).unwrap();
+            while !job.step(2) {}
+            assert_eq!(json!(job.take_report().unwrap()), design);
+        }
+    }
+
+    #[test]
+    fn a_member_plane_clears_a_net_tie_bridge_without_joining_its_other_net() {
+        let source = r#"(kicad_pcb (version 20260206)
+          (gr_rect (start 0 0) (end 30 30) (layer "Edge.Cuts"))
+          (footprint "Original:Tie" (layer "F.Cu") (at 10 10) (property "Reference" "R1")
+            (net_tie_pad_groups "1, 2")
+            (pad "1" smd rect (at -1 0) (size 1 1) (layers "F.Cu") (net "separate"))
+            (pad "2" smd rect (at 1 0) (size 1 1) (layers "F.Cu") (net "joined"))
+            (fp_rect (start -0.75 -0.2) (end 0.75 0.2) (stroke (width 0) (type default)) (fill yes) (layer "F.Cu")))
+          (footprint "Original:Load" (layer "F.Cu") (at 21 20) (property "Reference" "R2")
+            (pad "1" smd circle (at 0 0) (size 0.8 0.8) (layers "F.Cu") (net "joined"))
+            (pad "2" smd circle (at 0 4) (size 0.8 0.8) (layers "F.Cu")))
+          (zone (net "joined") (layer "F.Cu") (name "Tie member")
+            (connect_pads yes (clearance 0.2))
+            (fill yes (island_removal_mode 0))
+            (polygon (pts (xy 6 6) (xy 25 6) (xy 25 25) (xy 6 25)))))"#;
+        let project = import(super::super::import(SCHEMATIC, "Tie plane").unwrap(), source).unwrap().project;
+        let view = project.boards().next().unwrap();
+        let zone = &view.zones()[0];
+        let fill = board::fill::compute(view).unwrap();
+        let [plane] = fill.zones.as_slice() else { panic!("expected one member plane") };
+        assert!(!plane.islands.is_empty(), "the bridge must not prevent refill");
+        assert!(plane.islands.iter().all(|island| island.region.contains([10_000_000, 10_000_000]).unwrap() != Some(true)));
+        let tie = view.footprints().find(|footprint| footprint.reference == "R1").unwrap();
+        let load = view.footprints().find(|footprint| footprint.reference == "R2").unwrap();
+        let root = |id: &str, pad: &str| fill.copper.pads[&(id.into(), pad.into())];
+        assert_eq!(root(&tie.id, "2"), root(&load.id, "1"));
+        assert_ne!(root(&tie.id, "1"), root(&tie.id, "2"));
+
+        let cached = pcbcraft_geometry::planar::Regions::polygon(&[
+            [9_900_000, 9_900_000],
+            [10_100_000, 9_900_000],
+            [10_100_000, 10_100_000],
+            [9_900_000, 10_100_000],
+        ])
+        .unwrap();
+        let comparison = board::fill::reference::compare(view, BTreeMap::from([(zone.id, cached)])).unwrap();
+        assert_eq!(comparison.changed_zones, BTreeSet::from([zone.id]));
+        assert!(!comparison.copper_matches);
+    }
+
+    #[test]
+    fn gerber_plots_a_connected_net_tie_as_an_etched_component() {
+        let source = r#"(kicad_pcb (version 20260206)
+          (gr_rect (start 0 0) (end 30 30) (layer "Edge.Cuts"))
+          (footprint "Original:Tie" (layer "F.Cu") (at 10 10) (property "Reference" "R1")
+            (net_tie_pad_groups "1, 2")
+            (pad "1" smd rect (at -1 0) (size 1 1) (layers "F.Cu") (net "separate"))
+            (pad "2" smd rect (at 1 0) (size 1 1) (layers "F.Cu") (net "joined"))
+            (fp_rect (start -0.75 -0.2) (end 0.75 0.2) (stroke (width 0) (type default)) (fill yes) (layer "F.Cu")))
+          (footprint "Original:Load" (layer "F.Cu") (at 21 20) (property "Reference" "R2")
+            (pad "1" smd circle (at 0 0) (size 0.8 0.8) (layers "F.Cu") (net "joined"))
+            (pad "2" smd circle (at 0 4) (size 0.8 0.8) (layers "F.Cu")))
+          ROUTE)"#;
+        let fresh = || super::super::import(SCHEMATIC, "Tie fabrication").unwrap();
+        let imported = import(fresh(), &source.replace("ROUTE", "")).unwrap();
+        let board = imported.project.boards().next().unwrap();
+        let outputs = board.fabrication_outputs().unwrap();
+        let top = outputs.iter().find(|file| file.contents.contains("Copper,L1,Top")).unwrap();
+        let function = "%TA.AperFunction,EtchedComponent*%";
+        let (before, region) = top.contents.split_once(function).unwrap();
+        let (region, _) = region.split_once("G37*").unwrap();
+        let footprint = board.footprints().find(|footprint| footprint.reference == "R1").unwrap();
+        let [first, second] = footprint.pads.as_slice() else { panic!("expected two tie pads") };
+        let expected_nets = [first, second].map(|pad| pad.net.as_deref().unwrap());
+        assert_ne!(expected_nets[0], expected_nets[1]);
+        for net in expected_nets {
+            assert!(before.contains(&format!("%TO.N,{net}*%")), "missing net attribute for {net}: {before}");
+        }
+        assert!(before.ends_with("%TO.C,R1*%\n"));
+        assert!(region.contains("X9250000Y-9800000D02*"));
+        assert!(region.contains("X10750000Y-10200000D01*"));
+        assert!(!region.contains("%TO.N,"));
+        assert!(outputs.iter().all(|file| file.name == top.name || !file.contents.contains(function)));
+
+        for (start, endpoint, net, allowed) in [
+            ("10 10", "10 13", "0", false),
+            ("17 10", "17 13", "0", true),
+            ("9 10", "9 13", "\"separate\"", true),
+            ("21 20", "10 10", "\"joined\"", true),
+        ] {
+            let route = format!(r#"(segment (start {start}) (end {endpoint}) (width 0.25) (layer "F.Cu") (net {net}))"#);
+            let imported = import(fresh(), &source.replace("ROUTE", &route)).unwrap();
+            let output = imported.project.boards().next().unwrap().fabrication_outputs();
+            if allowed {
+                assert!(output.is_ok());
+            } else {
+                assert!(output.unwrap_err().contains("touches routed copper"));
+            }
+        }
+    }
+
+    #[test]
+    fn placed_pad_artwork_extends_copper_without_extending_its_aperture() {
+        use crate::library_graphics::{Fill, Geometry, Graphic};
+        use board::user_artwork::{Artwork, CopperOwner, LayerRef, LocalSide};
+        let source = r#"(kicad_pcb (version 20260206)
+          (gr_rect (start 0 0) (end 30 30) (layer "Edge.Cuts"))
+          (footprint "Original:Expanded" (layer "F.Cu") (at 10 10) (property "Reference" "R1")
+            (pad "2" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask" "F.Paste") (net "joined"))
+            (pad "1" smd rect (at 0 3) (size 1 1) (layers "F.Cu") (net "separate")))
+          (footprint "Original:Load" (layer "F.Cu") (at 16 10) (property "Reference" "R2")
+            (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net "joined"))
+            (pad "2" smd rect (at 0 3) (size 1 1) (layers "F.Cu")))
+          (segment (start 12 10) (end 16 10) (width 0.25) (layer "F.Cu") (net "joined")))"#;
+        let mut project = import(super::super::import(SCHEMATIC, "Owned copper").unwrap(), source).unwrap().project;
+        let point = |x_nm, y_nm| crate::schematic::Point { x_nm, y_nm };
+        let id = project.boards().next().unwrap().footprints().find(|fp| fp.reference == "R1").unwrap().id;
+        let ordinal = crate::schematic::wiring::parse_id(&id, "footprint-").unwrap();
+        let key = project.board.footprints().iter().find(|footprint| footprint.id == ordinal).unwrap().key().unwrap();
+        let artwork = |start, side| Artwork::Shape {
+            layer: LayerRef::Copper { side, owner: CopperOwner::Pad { number: "2".into() } },
+            shape: Graphic {
+                geometry: Geometry::Rectangle { min: point(start, -250_000), max: point(2_250_000, 250_000) },
+                fill: Fill::Solid,
+                stroke_nm: 0,
+            },
+        };
+        for (start, side, expected_error) in [
+            (250_000, LocalSide::Mounting, None),
+            (600_000, LocalSide::Mounting, Some("one connected copper region")),
+            (250_000, LocalSide::Opposite, Some("has no land on this copper layer")),
+        ] {
+            let board = std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut project).board);
+            let definition = std::sync::Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+            definition.format = board::definition::USER_ARTWORK_FORMAT.into();
+            definition.layer_artwork = vec![artwork(start, side)];
+            let view = project.boards().next().unwrap();
+            if let Some(error) = expected_error {
+                assert!(view.fabrication_outputs().unwrap_err().contains(error));
+                assert!(view.copper_shorts().unwrap_err().contains(error));
+                continue;
+            }
+            let layer = view.tracks()[0].layer;
+            let placed = view.footprint(&id).unwrap();
+            let pad = placed.pads.iter().find(|pad| pad.number == "2").unwrap();
+            assert!(pad.copper_land_on(layer).unwrap().contains_point(point(12_000_000, 10_000_000)));
+            assert!(!pad.aperture_copper_land_on(layer).unwrap().contains_point(point(12_000_000, 10_000_000)));
+            let copper = view.copper().unwrap();
+            assert_eq!(copper.pads[&(id.clone(), "2".into())], copper.tracks[&view.tracks()[0].id]);
+            assert!(view.copper_shorts().unwrap().violations.is_empty());
+            let outputs = view.fabrication_outputs().unwrap();
+            let top = outputs.iter().find(|file| file.contents.contains("Copper,L1,Top")).unwrap();
+            let (pad_plot, _) = top.contents.split_once("%TO.P,R1,2*%").unwrap().1.split_once("G37*").unwrap();
+            assert!(pad_plot.contains("X12250000"));
+            assert!(board::fill::compute(view).is_ok());
+        }
+    }
+
+    #[test]
+    fn internal_jumpers_join_only_their_proven_accepted_net_airwires() {
+        let schematic = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../kicad/tests/fixtures/jumper-control.kicad_sch"));
+        let source = r#"(kicad_pcb (version 20260206)
+          (gr_rect (start 0 0) (end 30 30) (layer "Edge.Cuts"))
+          (footprint "Original:Jumper" (layer "F.Cu") (at 10 10) (property "Reference" "J1")
+            GROUPS
+            (pad "1" smd rect (at -2 0) (size 1 1) (layers "F.Cu") (net "JUMPER_BUS"))
+            (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net "JUMPER_BUS"))
+            (pad "2" smd rect (at 2 0) (size 1 1) (layers "F.Cu"))))"#;
+        for (settings, expected, inferred) in
+            [("", 1, false), ("(duplicate_pad_numbers_are_jumpers yes)", 0, false), (r#"(jumper_pad_groups ("1" "2"))"#, 0, true)]
+        {
+            let imported = import(super::super::import(schematic, "Jumper airwires").unwrap(), &source.replace("GROUPS", settings)).unwrap();
+            let mut session = crate::Session::default();
+            session.open_snapshot(imported.project);
+            session.apply(crate::INITIALIZE_UPDATE_BASELINE, &serde_json::json!({"expected_revision": session.revision()})).unwrap();
+            let bytes = crate::persistence::encode_packed(session.snapshot().unwrap()).unwrap();
+            let saved = crate::persistence::decode_packed(&bytes).unwrap().project;
+            let view = saved.boards().next().unwrap();
+            let footprint = view.footprints().find(|placed| placed.reference == "J1").unwrap();
+            let physical_pads = &footprint.pads[..2];
+            assert_eq!(physical_pads[0].net_membership, physical_pads[1].net_membership);
+            assert_eq!(physical_pads[0].net_membership == footprint.pads[2].net_membership, inferred, "{settings}");
+            let ratsnest = view.ratsnest().unwrap();
+            let local_airwires =
+                ratsnest.lines.iter().filter(|wire| wire.from.footprint == footprint.id && wire.to.footprint == footprint.id).count();
+            assert_eq!(local_airwires, expected, "{settings}");
+            let copper = view.copper().unwrap();
+            let physical_islands = physical_pads.iter().map(|pad| copper.pads[&(footprint.id.clone(), pad.number.clone())]).collect::<BTreeSet<_>>();
+            assert_eq!(physical_islands.len(), 2);
+            assert!(view.copper_shorts().is_ok(), "{settings}");
+            assert!(view.fabrication_outputs().is_ok(), "{settings}");
+        }
+    }
+
+    #[test]
     fn post_machining_keeps_the_pilot_drill_and_both_faces() {
         use board::{post_machining::Operation, user_artwork::LocalSide};
         let source = r#"(kicad_pcb (version 20260206)
@@ -2923,8 +3607,42 @@ mod tests {
         assert_eq!(recesses.len(), 3);
         let mounting_hole_recess = recesses.iter().find(|recess| recess.operation == hole.machining[0]).unwrap();
         assert!(mounting_hole_recess.from_bottom);
-        assert!(board.fabrication_outputs().unwrap_err().contains("post-machined holes"));
+        assert!(board.fabrication_outputs().unwrap_err().contains("finished copper minimum"));
         assert_eq!(crate::persistence::encode_packed(project).unwrap(), bytes);
+    }
+
+    #[test]
+    fn inline_reference_png_survives_offline_reopen_at_its_authored_scale() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        const PNG: &str =
+            "iVBORw0KGgoAAAANSUhEUgAAAAIAAAAECAIAAAArjXluAAAACXBIWXMAAA9hAAAPYQGoP6dpAAAAEklEQVR4nGNQaahXMOhkwEYBAG3oB/HmjYP0AAAAAElFTkSuQmCC";
+        let source = format!(
+            r#"(kicad_pcb (version 20260206)
+          (footprint "Original:Reference" (layer "B.Cu") (at 10 10) (attr board_only) (property "Reference" "I1")
+            (image (at 1 2) (scale 1.5) (layer "B.Fab") (data "{PNG}"))
+            (image (at 3 4) (scale 1) (layer "B.Fab") (data "{PNG}"))))"#
+        );
+        let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Offline reference images").unwrap(), &source).unwrap();
+        assert!(crate::persistence::encode(imported.project.clone()).unwrap_err().contains("Binary project assets"));
+        let mut missing_payloads = (*imported.project).clone();
+        missing_payloads.asset_payloads = Arc::default();
+        assert!(
+            crate::persistence::encode_packed(Arc::new(missing_payloads)).unwrap_err().contains("missing or mismatched packaged footprint asset")
+        );
+        let packed = crate::persistence::encode_packed(imported.project).unwrap();
+        let reopened = crate::persistence::decode_packed(&packed).unwrap();
+        let definition = reopened.project.board.definitions.values().next().unwrap();
+        assert!(definition.pads.is_empty());
+        assert_eq!(definition.reference_images.len(), 2);
+        let image = &definition.reference_images[0];
+        assert_eq!(image.center, Point { x_nm: -1_000_000, y_nm: 2_000_000 });
+        assert_eq!(image.source_layer.as_deref(), Some("B.Fab"));
+        assert_eq!((image.width_nm, image.height_nm), (762_002, 1_524_003));
+        assert_eq!(definition.assets[0].path, definition.assets[1].path);
+        let bytes = STANDARD.decode(PNG).unwrap();
+        assert_eq!(reopened.project.asset_payload(&definition.assets[0].path), Some(bytes.as_slice()));
+        assert_eq!(reopened.documents.keys().filter(|key| key.starts_with("assets/")).count(), 1);
+        assert_eq!(crate::persistence::encode_packed(reopened.project).unwrap(), packed);
     }
 
     #[test]
@@ -2988,7 +3706,7 @@ mod tests {
         let converted = import(super::super::import(MECHANICAL_SCHEMATIC, "Mechanical").unwrap(), &source).unwrap();
         let notes: BTreeMap<_, _> = converted.report.notes().collect();
         assert_eq!(notes.get("footprint \"FID1\": artwork left out"), Some(&1));
-        assert_eq!(notes.get("footprint \"FID1\": artwork on an unsupported layer or outside native drawing limits left out"), Some(&1));
+        assert_eq!(notes.get("footprint \"FID1\": copper artwork has unsupported geometry or ambiguous pad ownership"), Some(&1));
         let board = converted.project.boards().next().unwrap();
         let fiducial = board.footprints().find(|footprint| footprint.reference == "FID1").unwrap();
         assert_eq!(fiducial.pads.len(), 1);

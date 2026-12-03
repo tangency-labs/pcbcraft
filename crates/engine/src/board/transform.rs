@@ -113,16 +113,26 @@ fn copper_bounds(footprint: &super::view::FootprintView<'_>, all_contours: bool)
     let relative = |p: Point| Point { x_nm: p.x_nm - origin.x_nm, y_nm: p.y_nm - origin.y_nm };
     let points = footprint.pads.iter().flat_map(|pad| {
         let extrema = pad.copper_lands().flat_map(|land| {
-            if !all_contours && !matches!(land.shape, super::definition::PadShape::Polygon { .. }) {
+            if !all_contours && !land.shape.is_polygon() && !land.shape.uses_analytic_material() {
                 return land.corners;
             }
-            let contour = super::geometry::Contour::pad(
-                relative(land.center),
-                land.corners.map(relative),
-                land.shape.map_polygon(relative),
-                land.corner_radius_nm,
-                land.size_nm,
-            );
+            let contour = if land.shape.uses_analytic_material() {
+                let [left, top, right, bottom] = land.contour().bounds();
+                return [
+                    Point { x_nm: left.floor() as i64, y_nm: top.floor() as i64 },
+                    Point { x_nm: right.ceil() as i64, y_nm: bottom.ceil() as i64 },
+                    land.center,
+                    land.center,
+                ];
+            } else {
+                super::geometry::Contour::pad(
+                    relative(land.center),
+                    land.corners.map(relative),
+                    land.shape.map_polygon(relative),
+                    land.corner_radius_nm,
+                    land.size_nm,
+                )
+            };
 
             let [left, top, right, bottom] = contour.bounds();
             let min = Point { x_nm: origin.x_nm + left.floor() as i64, y_nm: origin.y_nm + top.floor() as i64 };
@@ -137,7 +147,7 @@ fn copper_bounds(footprint: &super::view::FootprintView<'_>, all_contours: bool)
     bounds_with_pad_points(footprint, points)
 }
 
-/// Include courtyard and fabrication geometry and non-plated holes, but not silkscreen
+/// Include courtyard and fabrication geometry and non-plated openings, but not silkscreen
 /// (including reference text). Round a half-nanometer hole radius outward to contain the
 /// entire opening. Fall back to the placement origin when nothing contributes points.
 fn bounds_with_pad_points(footprint: &super::view::FootprintView<'_>, pad_points: impl Iterator<Item = Point>) -> [i64; 4] {
@@ -153,6 +163,7 @@ fn bounds_with_pad_points(footprint: &super::view::FootprintView<'_>, pad_points
         let Point { x_nm, y_nm } = hole.center;
         [Point { x_nm: x_nm - r, y_nm: y_nm - r }, Point { x_nm: x_nm + r, y_nm: y_nm + r }]
     }));
+    let points = points.chain(footprint.mechanical_slots.iter().flat_map(|slot| slot.extents()));
     let start = [footprint.position.x_nm, footprint.position.y_nm, footprint.position.x_nm, footprint.position.y_nm];
     let mut first = true;
     points.fold(start, |b, p| {

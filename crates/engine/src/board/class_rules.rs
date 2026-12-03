@@ -130,6 +130,9 @@ pub struct Context {
     pub objects: BTreeMap<String, usize>,
     #[serde(skip)]
     pub(crate) by_object: Vec<Option<usize>>,
+    /// Bridge spacing inherits member minima without treating the bridge as a net.
+    #[serde(skip)]
+    bridge_clearance: BTreeMap<usize, i64>,
 }
 
 impl Context {
@@ -149,12 +152,22 @@ impl Context {
     /// Broad-phase expansion covers every captured class requirement; narrow-phase decisions
     /// still use the independent requirements of their actual pair.
     pub(crate) fn max_clearance(&self, baseline: i64) -> i64 {
-        self.policies.iter().filter_map(|policy| policy.value(Property::ClearanceNm).ok()).fold(baseline, net_classes::pair_clearance)
+        self.policies
+            .iter()
+            .filter_map(|policy| policy.value(Property::ClearanceNm).ok())
+            .chain(self.bridge_clearance.values().copied())
+            .fold(baseline, net_classes::pair_clearance)
     }
 
     /// The same symmetric spacing rule as #300, without resolving unrelated route preferences.
     pub(crate) fn clearance(&self, left: Option<usize>, right: usize, baseline: i64) -> i64 {
-        let value = |index| self.object(index).and_then(|policy| policy.value(Property::ClearanceNm).ok()).unwrap_or(baseline);
+        let value = |index| {
+            self.bridge_clearance
+                .get(&index)
+                .copied()
+                .or_else(|| self.object(index).and_then(|policy| policy.value(Property::ClearanceNm).ok()))
+                .unwrap_or(baseline)
+        };
         net_classes::pair_clearance(left.map_or(baseline, value), value(right))
     }
 }
@@ -326,7 +339,11 @@ impl NetRules {
 
     /// Snapshot object indices refer to deduplicated policies in the result, not saved net IDs.
     pub(super) fn capture(&self, view: BoardView<'_>, geometry: &BoardGeometry) -> Result<Context, CommandError> {
-        self.capture_named(view.project(), geometry.items.iter().map(|item| (item.name.clone(), item)))
+        let mut context = self.capture_named(view.project(), geometry.items.iter().map(|item| (item.name.clone(), item)))?;
+        for index in (0..geometry.items.len()).filter(|&index| geometry.is_tie_bridge(index)) {
+            context.bridge_clearance.insert(index, self.clearance(geometry.spacing_memberships(index)));
+        }
+        Ok(context)
     }
 
     /// Overlay identities remain separate from source geometry while sharing the same canonical

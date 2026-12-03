@@ -1,6 +1,6 @@
 //! Board inspection primitives; physical geometry and selection ownership stay with callers.
 use crate::Tokens;
-use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, Vec2, vec2};
+use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, Vec2, vec2};
 
 const CONTEXT_OPACITY: f32 = 0.42;
 
@@ -266,6 +266,7 @@ pub enum PadContour {
     Circle,
     Oval,
     Polygon { points: Vec<Pos2>, radius: f32, triangles: Option<Vec<[u32; 3]>> },
+    Mesh { points: Vec<Pos2>, triangles: Vec<[u32; 3]> },
 }
 
 /// Tessellate a physical contour in its own rotated axes without inflating its copper bounds.
@@ -285,6 +286,7 @@ pub fn pad_contour(pad: &PadDrawing) -> Vec<Pos2> {
     match pad.contour {
         PadContour::Rectangle => corners.to_vec(),
         PadContour::Polygon { .. } => Vec::new(),
+        PadContour::Mesh { .. } => corners.to_vec(),
         PadContour::Circle => (0..64)
             .map(|i| {
                 let angle = i as f32 * std::f32::consts::TAU / 64.;
@@ -308,6 +310,21 @@ pub fn pad_contour(pad: &PadDrawing) -> Vec<Pos2> {
                 .collect()
         }
     }
+}
+
+/// Outline the same rendered material, including the boundary of any mesh hole.
+pub fn pad_outline(pad: &PadDrawing, stroke: Stroke) -> Shape {
+    let PadContour::Mesh { points, triangles } = &pad.contour else { return Shape::closed_line(pad_contour(pad), stroke) };
+    let mut boundary = std::collections::BTreeSet::new();
+    for &[a, b, c] in triangles {
+        for (from, to) in [(a, b), (b, c), (c, a)] {
+            let key = (from.min(to) as usize, from.max(to) as usize);
+            if !boundary.insert(key) {
+                boundary.remove(&key);
+            }
+        }
+    }
+    Shape::Vec(boundary.into_iter().map(|(from, to)| Shape::line_segment([points[from], points[to]], stroke)).collect())
 }
 
 /// Sample the outward round stroke at each vertex of a strictly convex screen polygon.
@@ -388,7 +405,7 @@ fn pad_label(p: &Painter, pad: &PadDrawing, corners: [Pos2; 4], copper: Color32)
             width *= scale;
             height *= scale;
         }
-        PadContour::Rectangle => {}
+        PadContour::Rectangle | PadContour::Mesh { .. } => {}
     }
     if width < 12. || height < 12. {
         return;
@@ -490,6 +507,11 @@ pub fn footprint_bounds(pads: &[PadDrawing], graphics: &[GraphicDrawing], center
     let mut bounds = Rect::from_pos(center);
     for pad in pads {
         bounds = bounds.union(Rect::from_pos(pad.center));
+        if let PadContour::Mesh { points, .. } = &pad.contour {
+            for &point in points {
+                bounds = bounds.union(Rect::from_pos(point));
+            }
+        }
         if let Some(points) = pad.copper {
             for point in points {
                 bounds = bounds.union(Rect::from_pos(point));
@@ -694,7 +716,7 @@ pub fn footprint_in_bounds(
 
 /// Use the supplied triangulation for a simple concave pad and the rounded convex path otherwise.
 pub fn paint_pad_copper(p: &egui::Painter, pad: &PadDrawing, color: Color32) {
-    if let PadContour::Polygon { points, triangles: Some(triangles), .. } = &pad.contour {
+    if let PadContour::Polygon { points, triangles: Some(triangles), .. } | PadContour::Mesh { points, triangles } = &pad.contour {
         let mut mesh = egui::Mesh::default();
         for &point in points {
             mesh.colored_vertex(point, color);

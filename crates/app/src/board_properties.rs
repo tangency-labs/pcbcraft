@@ -236,9 +236,10 @@ impl Preview {
     }
 
     /// Tessellate draft copper and apertures through the existing PCB pad renderer.
-    fn contour(&self, land: PadLand) -> Vec<Pos2> {
-        let contour = crate::board_canvas::pad_ink(&land.shape, land.corner_radius_nm, self.scale, |point| self.point(point));
-        board::pad_contour(&board::PadDrawing {
+    fn pad_drawing(&self, land: PadLand) -> board::PadDrawing {
+        let contour =
+            crate::board_canvas::pad_ink(&land.shape, land.analytic_material(), land.corner_radius_nm, self.scale, |point| self.point(point));
+        board::PadDrawing {
             number: String::new(),
             center: self.point(land.center),
             copper: Some(land.corners.map(|point| self.point(point))),
@@ -248,7 +249,7 @@ impl Preview {
             plated_slot: None,
             through_hole: false,
             net: None,
-        })
+        }
     }
 
     /// Draw the physical opening with the same scale as its surrounding copper.
@@ -283,11 +284,11 @@ fn pad_preview(ui: &mut Ui, pad: &RectPad, original: &RectPad, draft: pad_proper
     let aperture = draft.opening.and_then(|opening| opening.place(pad.center, &local));
     let slot = pad.plated_slot.and_then(|slot| slot.resolve(pad.center, 0, false));
     let radius = original.width_nm.max(original.height_nm).max(slot.map_or(0, |slot| slot.width_nm())).max(pad.drill_nm.unwrap_or(0)) / 2;
-    let points = land.iter().chain(aperture.iter()).flat_map(|land| land.corners).chain(slot.into_iter().flat_map(|slot| slot.cap_centres()));
+    let points = land.iter().chain(aperture.iter()).flat_map(PadLand::bounds_points).chain(slot.into_iter().flat_map(|slot| slot.cap_centres()));
     let preview = Preview::new(ui, pad.center, points, radius);
     let tokens = Tokens::get();
     if let Some(land) = land {
-        preview.painter.add(egui::Shape::convex_polygon(preview.contour(land), tokens.accent, Stroke::NONE));
+        board::paint_pad_copper(&preview.painter, &preview.pad_drawing(land), tokens.accent);
     }
     if let Some(diameter) = pad.drill_nm {
         preview.opening(pad.center, diameter);
@@ -296,7 +297,7 @@ fn pad_preview(ui: &mut Ui, pad: &RectPad, original: &RectPad, draft: pad_proper
         preview.slot(slot);
     }
     if let Some(aperture) = aperture {
-        preview.painter.add(egui::Shape::closed_line(preview.contour(aperture), Stroke::new(1.5, tokens.board_ink)));
+        preview.painter.add(board::pad_outline(&preview.pad_drawing(aperture), Stroke::new(1.5, tokens.board_ink)));
     }
 }
 
@@ -322,7 +323,7 @@ fn footprint_preview(
             let drill = hole_bounds(pad.center, pad.drill_nm.unwrap_or(0));
             let slot =
                 pad.plated_slot.into_iter().flat_map(|slot| slot.cap_centres().into_iter().flat_map(move |cap| hole_bounds(cap, slot.width_nm())));
-            pad.copper_lands().flat_map(|land| land.corners).chain(drill).chain(slot)
+            pad.copper_lands().flat_map(|land| land.bounds_points()).chain(drill).chain(slot)
         })
         .chain(footprint.non_plated_holes.iter().flat_map(|hole| hole_bounds(hole.center, hole.diameter_nm)))
         .chain(footprint.graphics.iter().flat_map(|graphic| graphic.points.iter().copied()));
@@ -342,7 +343,7 @@ fn footprint_preview(
             _ => pad.default_copper_land(),
         };
         if let Some(land) = land {
-            preview.painter.add(egui::Shape::convex_polygon(preview.contour(land), tokens.accent, Stroke::NONE));
+            board::paint_pad_copper(&preview.painter, &preview.pad_drawing(land), tokens.accent);
         }
         if let Some(diameter) = pad.drill_nm {
             preview.opening(pad.center, diameter);
@@ -353,5 +354,8 @@ fn footprint_preview(
     }
     for hole in &footprint.non_plated_holes {
         preview.opening(hole.center, hole.diameter_nm);
+    }
+    for &slot in &footprint.mechanical_slots {
+        preview.slot(slot);
     }
 }
