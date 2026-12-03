@@ -354,10 +354,7 @@ fn diagonal_wires_sharing_a_start_are_named_separately() {
     let lines: Vec<&str> = message.lines().filter(|line| line.contains("diagonal")).collect();
     assert_eq!(
         lines,
-        [
-            "- a wire from (0.00 mm, 0.00 mm) to (2.54 mm, 2.54 mm) is diagonal",
-            "- a wire from (0.00 mm, 0.00 mm) to (2.54 mm, -2.54 mm) is diagonal",
-        ],
+        ["- a wire from (0.00 mm, 0.00 mm) to (2.54 mm, 2.54 mm) is diagonal", "- a wire from (0.00 mm, 0.00 mm) to (2.54 mm, -2.54 mm) is diagonal",],
         "{message}"
     );
 }
