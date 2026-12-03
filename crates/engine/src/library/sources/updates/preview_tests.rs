@@ -390,10 +390,11 @@ fn inset_feature() -> LayerFeature {
 fn footprint_preview_reviews_paste_and_mask_only_overrides_on_surface_pads() {
     let (mut session, _, params) =
         fixture(|pad| pad.pad_stack = Some(Box::new(PadStack { mounting_paste: Some(inset_feature()), ..PadStack::default() })), false);
+    let front = layer(&session, Side::Front);
     edit(
         &mut session,
         ADD_TRACKS,
-        json!({"layer":layer(&session, Side::Front),"width_nm":100_000,
+        json!({"layer":front,"width_nm":100_000,
         "points":[{"x_nm":100_000,"y_nm":0},{"x_nm":500_000,"y_nm":0}]}),
     );
     let report = session.execute(PREVIEW_FOOTPRINT_REVISION, &params).unwrap();
