@@ -1398,6 +1398,8 @@ fn a_body_styles_setting_other_than_de_morgan_is_refused_by_name() {
     for (setting, named) in [
         (r#"(body_styles "Open" "Closed")"#, "library symbol setting `body_styles Open Closed` left out"),
         ("(body_styles mystery)", "library symbol setting `body_styles mystery` left out"),
+        // A quoted string is not the bare `demorgan` keyword.
+        (r#"(body_styles "demorgan")"#, "library symbol setting `body_styles demorgan` left out"),
     ] {
         let refused = import(&declared.replace("(body_styles demorgan)", setting), "Other");
         assert!(matches!(&refused, Err(CommandError::InvalidParams(m)) if m.contains(named)), "{setting}: {refused:?}");

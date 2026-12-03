@@ -1086,13 +1086,14 @@ fn file_name(name: &str) -> String {
     rest.to_owned()
 }
 
-/// At most the first 40 characters of a token, to name it in a note.
 /// Whether a `body_styles` setting declares exactly a De Morgan alternate body:
-/// `(body_styles demorgan)`, with nothing else in the list.
+/// `(body_styles demorgan)`, the bare keyword with nothing else in the list. A quoted
+/// `"demorgan"` is a string, not the keyword, and does not count.
 fn is_de_morgan(node: &Node) -> bool {
-    matches!(node.args(), [only] if only.word() == Some("demorgan"))
+    matches!(node.args(), [Node::Atom(only)] if only == "demorgan")
 }
 
+/// At most the first 40 characters of a token, to name it in a note.
 fn short(token: &str) -> String {
     token.chars().take(40).collect()
 }
