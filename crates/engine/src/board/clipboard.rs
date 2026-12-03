@@ -390,7 +390,18 @@ impl BoardFragment {
             project.board.footprints().iter().filter(|f| selection.footprints.contains(&format!("footprint-{}", f.id))).cloned().collect();
         let drawings: Vec<_> = view.drawings().into_iter().filter(|d| selection.drawings.contains(&d.id)).collect();
         let tracks: Vec<_> = view.tracks().iter().filter(|t| selection.tracks.contains(&t.id)).cloned().collect();
-        let vias: Vec<_> = view.vias().iter().filter(|v| selection.vias.contains(&v.id)).cloned().collect();
+        // No board clipboard format carries via protection yet: copies follow the destination's
+        // board default rather than writing a field older readers would refuse.
+        let vias: Vec<_> = view
+            .vias()
+            .iter()
+            .filter(|v| selection.vias.contains(&v.id))
+            .cloned()
+            .map(|mut via| {
+                via.protection = None;
+                via
+            })
+            .collect();
         if selection.is_empty()
             || footprints.len() != selection.footprints.len()
             || drawings.len() != selection.drawings.len()
@@ -600,6 +611,9 @@ impl BoardFragment {
         }
         for via in &envelope.vias {
             via.validate().map_err(invalid)?;
+            if via.protection.is_some() {
+                return Err(invalid("via protection is not supported by the board clipboard format"));
+            }
             if !uuids.insert(via.id) {
                 return Err(invalid("duplicate copied via"));
             }

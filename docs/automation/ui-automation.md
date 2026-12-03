@@ -230,9 +230,12 @@ Custom dimensions appear after choosing Custom. The pad modal also exposes
 Selected tracks and vias expose the editable fields under
 `copper_properties:VIEW_ID:SELECTION_KEY`. Discover the current selection
 key with `ui.handles` and keep it opaque. Fields include `width`,
-`via_pad`, `via_drill`, `via_net`, and `lock`. The lock choices use
-`lock:locked` and `lock:unlocked`. After changing the selection, discover
-its handles again.
+`via_pad`, `via_drill`, `via_net`, `via_protection` and `lock`. The lock
+choices use `lock:locked` and `lock:unlocked`. Open `via_protection` before
+clicking a choice: `via_protection:board_default` or
+`via_protection:VALUE` with a [via protection](../pcb/via-protection.md)
+value such as `via_protection:filled_capped`. After changing the selection,
+discover its handles again.
 
 The Parts Catalog uses `catalog:search` in both presentations. A result
 uses `catalog:item:KIND:[LIBRARY,ID,REVISION]`, where the address after

@@ -242,6 +242,8 @@ Both formats can carry the previously supported board content.
 Older readers do not support the newer envelopes. Via assignments are scoped to
 the source board; a foreign destination refuses the whole paste. See
 [via net assignments](../pcb/via-net-assignments.md).
+No board clipboard format carries [via protection](../pcb/via-protection.md):
+copies follow the destination's board default, and text that names one is refused.
 
 Placed-footprint flags are separate storage metadata. Copy, Cut and Duplicate
 refuse a selection containing an active footprint lock, and Paste refuses

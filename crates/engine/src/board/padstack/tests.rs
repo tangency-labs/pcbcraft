@@ -128,6 +128,7 @@ fn via_contact_prefilter_includes_wider_and_offset_padstack_lands() {
     let mut via = Via {
         id: uuid::Uuid::nil(),
         net_assignment: None,
+        protection: None,
         locked: false,
         at: Point { x_nm: pad.center.x_nm, y_nm: pad.center.y_nm + 1_350_000 },
         diameter_nm: 600_000,

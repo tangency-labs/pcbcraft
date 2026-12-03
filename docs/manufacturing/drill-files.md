@@ -20,3 +20,8 @@ plus `GenerationSoftware` and a deterministic `SameCoordinates` GUID derived
 from the resolved export frame (origin, axis convention and unit), matching the
 Gerber layers of that export. Readers that ignore attributes see ordinary
 comments. Tool and hole attributes, slots and rout paths are not written yet.
+
+Vias with a stated [via protection](../pcb/via-protection.md#fabrication-output)
+stay in `-PTH.drl` under their ordinary tool. The package lists them, with their
+IPC-4761 type, in `-Via-Protection.csv` at the same positions and drill sizes,
+and the Manufacturing review refuses a schedule row without a matching plated hit.

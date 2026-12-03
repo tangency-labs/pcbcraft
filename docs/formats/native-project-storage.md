@@ -361,6 +361,17 @@ same historical records.
 
 ### Current board records
 
+Boards with [via protection](../pcb/via-protection.md#storage) use
+`pcbcraft-board/67`. A via record may carry `protection`, and the board may
+carry a top-level `via_protection` default; each is one of `open`,
+`tented_top`, `tented_bottom`, `tented`, `plugged`, `filled` or
+`filled_capped`. Absence means the board default for a via and an unspecified
+default for the board; explicit null and unknown values are refused. Format 67
+requires at least one of these fields and accepts all format 66 records,
+including an optional local net table. Earlier formats refuse both fields.
+Boards without via protection retain their existing storage format, and
+clearing the last protection returns the board to it.
+
 Boards with board-owned copper net assignments use `pcbcraft-board/66`. The
 `local_nets` array declares a positive numeric net ID and its display name, then
 assigns nets to existing board-owned pads by placement and pad number or to
