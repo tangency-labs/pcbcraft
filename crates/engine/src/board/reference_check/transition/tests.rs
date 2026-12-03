@@ -315,6 +315,45 @@ fn tangent_and_one_nanometre_gap_do_not_prove_direct_return() {
     }
 }
 
+/// An arc can overlap the via's search envelope without touching its circular land. Ignore that
+/// arc, but never treat a tangent or intersecting arc as one of the two straight end legs.
+#[test]
+fn transition_ignores_an_arc_only_after_proving_nominal_land_separation() {
+    let mut fixture = fixture();
+    fixture.refill();
+    let baseline = fixture.run();
+    assert_eq!(baseline["return_contact"]["status"], "direct_both");
+    let board = view(&fixture.session).target.board;
+    let arc = Uuid::from_u128(0x2732);
+    let (x, y) = SIGNAL_AT;
+    let half_width = 125_000;
+    let via_radius = 300_000;
+    for radius in [1_000_000, via_radius + half_width + 1, via_radius + half_width, via_radius + half_width - 1_000] {
+        edit(
+            &mut fixture.session,
+            crate::board::arc::SET_ARCS,
+            json!({"board":board,"arcs":[{
+                "id":arc,"layer":fixture.layers[0],"width_nm":2*half_width,"center":point(SIGNAL_AT),
+                "start":point((x+radius,y)),"end":point((x,y-radius)),"direction":"counterclockwise"
+            }]}),
+        );
+        fixture.refill();
+        let report = fixture.run();
+        // For this concentric quarter circle the material gap to the full via disk is
+        // radius minus the trace half-width and the via radius, independent of the sweep.
+        if radius > via_radius + half_width {
+            assert_eq!(report["topology"], baseline["topology"], "radius {radius}: {report:#}");
+            assert_eq!(report["legs"], baseline["legs"]);
+            assert_eq!(report["return_contact"], baseline["return_contact"]);
+        } else {
+            assert_eq!(report["topology"]["status"], "unsupported", "radius {radius}: {report:#}");
+            assert!(report["topology"]["reason"].as_str().unwrap().contains("circular track"));
+            assert!(report["legs"].as_array().unwrap().is_empty());
+            assert_eq!(report["return_contact"]["status"], "unavailable");
+        }
+    }
+}
+
 /// Different-net and branched transitions never imply a stitch, while omitting a nominee
 /// still permits both legs to be checked. Manual keys cannot hide an additional branch.
 #[test]

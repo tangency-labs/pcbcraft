@@ -103,9 +103,15 @@ impl<'a> LocalMaterial<'a> {
                 if node == via_node || item.mechanical || !seen.insert(node) {
                     continue;
                 }
-                if item.contour.arc_geometry().is_some() {
-                    // The clearance arc can conservatively shortlist contacts, but it does not
-                    // provide a checked finished material operand here. Do not discard it as a branch.
+                if let Some(arc) = item.contour.arc_geometry() {
+                    // The finished annulus is contained in the nominal round land. Proving the
+                    // swept copper clear of that disk can exclude an AABB-only candidate without
+                    // requiring a finished arc operand or accepting an uncertain extra branch.
+                    let center = (via.at.x_nm as f64, via.at.y_nm as f64);
+                    let gap = arc.distance_to_point(center) - arc.half_width() - via.diameter_nm as f64 / 2.;
+                    if gap.is_finite() && gap > TOLERANCE_NM {
+                        continue;
+                    }
                     return Err(unsupported("A circular track may contact the signal via; this check requires two straight end legs."));
                 }
                 let material = contour_region(&item.contour)?;
