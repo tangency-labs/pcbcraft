@@ -506,13 +506,54 @@ fn different_zone_nets_are_refused_until_one_is_chosen() {
 
     let error = run(&mut s, crate::ADD_VIA, json!({"at":{"x_nm":-30_000_000,"y_nm":-30_000_000}})).unwrap_err().to_string();
     for net in [first, second] {
-        assert!(error.contains(&net_name(&s, net)), "{error}");
+        assert!(error.contains(&format!("{} (net {net})", net_name(&s, net))), "{error}");
     }
+    assert_target_hint(&s, &error);
     assert_eq!(s.revision(), revision);
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
 
     let chosen = via(&mut s, Some(&second_target), -30_000_000);
     assert_eq!(view(&s).vias().iter().find(|v| v.id == chosen).unwrap().net_assignment.map(|a| a.net), Some(second));
+}
+
+/// The refusal names the real `pcb.add_via` parameter, `target`, with its persistent shape filled
+/// in for this project and board scope, since `pcb.add_via` has no `net` parameter.
+fn assert_target_hint(s: &Session, error: &str) {
+    let project = s.project().unwrap();
+    let scope = serde_json::to_string(&project.net_scope()).unwrap();
+    assert!(error.contains("pass `target` to `pcb.add_via` as {\"kind\":\"persistent\""), "{error}");
+    assert!(error.contains(&format!("\"project\":\"{}\"", project.id)), "{error}");
+    assert!(error.contains(&format!("\"scope\":{scope}")), "{error}");
+    assert!(scope.contains("\"board\""), "a board placement names the board scope: {scope}");
+}
+
+/// A zone whose net was retired cannot lend it to a via: placement is refused without changes,
+/// identifying the retired net by UUID (the registry keeps no name for it) and showing `target`.
+#[test]
+fn a_retired_zone_net_refusal_names_the_net_and_the_target_parameter() {
+    let mut s = routed_fixture();
+    let layers = copper_layers(&s);
+    run(&mut s, crate::net_labels::ADD, json!({"name":"GND","style":"global","x_nm":-50_000_000,"y_nm":0})).unwrap();
+    let label = s.project().unwrap().net_labels().iter().find(|l| l.name == "GND").unwrap().id;
+    let target = s.project().unwrap().inspect_net_registry().unwrap()["nets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "GND")
+        .map(|r| json!({"kind":"derived","anchor":r["anchor"]}))
+        .unwrap();
+    let net = zone(&mut s, &target, layers[0], &square(-30_000_000, 5_000_000));
+    run(&mut s, crate::net_labels::DELETE, json!({"id":format!("net-label-{label}")})).unwrap();
+    assert_eq!(s.project().unwrap().zone_net_state(net), "retired");
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let revision = s.revision();
+
+    let error = run(&mut s, crate::ADD_VIA, json!({"at":{"x_nm":-30_000_000,"y_nm":-30_000_000}})).unwrap_err().to_string();
+    assert!(error.contains(&format!("belongs to net {net}, which is retired")), "{error}");
+    assert!(!error.contains("unnamed"), "{error}");
+    assert_target_hint(&s, &error);
+    assert_eq!(s.revision(), revision);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
 }
 
 /// Copper the via touches decides first: a via dropped on a pad inside a zone of another net
