@@ -1,5 +1,10 @@
 # Headless MCP
 
+Each headless process is its own session: the project `revision` its results
+report, and that `expected_revision` checks, counts that process's edits only and
+is not saved with the project, so it cannot be compared across sessions
+([command API](command-api.md#error-codes)).
+
 `nets.promote` and `nets.resolve_ambiguity` use the shared revision-checked
 transactions in headless and live sessions. Both take `expected_revision` and
 an `anchor`, using an existing terminal/label/port endpoint or a complete typed

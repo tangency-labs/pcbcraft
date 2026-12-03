@@ -5,7 +5,12 @@
 `pcb.export_fabrication` generates the addressed board's fabrication files without
 editing it; `execute` returns `fabrication.files`, each with a `name` and text `contents`,
 and `fabrication.origin`, the placement origin used for coordinates in the generated
-files. The default set contains Gerber X2 copper per layer, mask, paste and silkscreen for both sides, and the
+files. Without a saved placement origin, coordinates are measured from board zero
+with Y up; board coordinates grow downward, so a board drawn at positive y has
+negative Y in the output. To
+measure from the outline's lower-left corner for every export, set
+[`pcb.set_placement_origin`](../automation/board-commands.md#placement-origin) with
+`{"kind":"outline_lower_left"}`; no export configuration is needed. The default set contains Gerber X2 copper per layer, mask, paste and silkscreen for both sides, and the
 outline, plus one Excellon plated drill file. Boards with placed circular non-plated
 holes also get a separate non-plated drill file. Export requires a board setup, a
 resolvable placement origin, and at least one closed Board Outline loop. The Gerber
