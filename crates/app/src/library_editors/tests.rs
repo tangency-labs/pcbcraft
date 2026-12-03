@@ -573,6 +573,56 @@ fn definition_forks_and_project_focus_keep_document_authority_separate() {
     drop(send);
 }
 
+/// The existing board ribbon opens the placement's pin even without a schematic assignment.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn board_only_reference_image_opens_from_its_offline_pinned_footprint() {
+    use egui_kittest::kittest::NodeT as _;
+    use pcbcraft_engine::{
+        kicad_import,
+        persistence::{decode_packed, encode_packed},
+    };
+
+    let schematic = kicad_import::import(include_str!("../../../kicad/tests/fixtures/divider.kicad_sch"), "Reference image").unwrap();
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAAECAIAAAArjXluAAAACXBIWXMAAA9hAAAPYQGoP6dpAAAAEklEQVR4nGNQaahXMOhkwEYBAG3oB/HmjYP0AAAAAElFTkSuQmCC";
+    let source = format!(
+        r#"(kicad_pcb (version 20260206)
+         (footprint "Original:Reference" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "I1")
+           (image (at 1 2) (scale 1.5) (layer "F.Fab") (data "{png}"))))"#
+    );
+    let imported = kicad_import::board::import(schematic, &source).unwrap();
+    let saved = encode_packed(imported.project).unwrap();
+    let project = decode_packed(&saved).unwrap().project;
+    let board = project.boards().next().unwrap();
+    let placement = board.footprints().find(|placement| placement.reference == "I1").unwrap();
+    assert!(placement.component.is_empty());
+    let pinned = board.footprint_definition(&placement.id).unwrap();
+
+    let mut app = PcbApp::default();
+    app.session.open_snapshot(project.clone());
+    app.home = false;
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    let view = h.state().views.active.id();
+    let ctx = h.ctx.clone();
+    h.state_mut().run_window_command(&ctx, "view.set_workspace", &json!({"view":view.0,"workspace":"board"})).unwrap();
+    let view = h.state().views.active.id();
+    h.state_mut().run_window_command(&ctx, "view.select_footprints", &json!({"view":view.0,"footprints":[placement.id]})).unwrap();
+    h.run();
+    crate::tests::click(&mut h, "Libraries");
+    let edit_copy = "Edit the selected definition as an independent copy";
+    assert!(!h.get_by_label(edit_copy).accesskit_node().is_disabled());
+    crate::tests::click(&mut h, edit_copy);
+    h.run();
+    let editors = &h.state().library_editors;
+    let editor = &editors.documents[&editors.active.unwrap()];
+    let item = editor.session.snapshot();
+    assert_eq!(item.assets, pinned.assets);
+    assert_eq!(item.reference_images, pinned.reference_images);
+    assert_eq!(editor.reference_images.extents(&item).count(), 4);
+    assert!(Arc::ptr_eq(&h.state().session.snapshot().unwrap(), &project));
+}
+
 /// Live view actions share selection/navigation handlers while preserving definition bytes,
 /// revisions and history; incompatible camera requests fail before changing selection.
 #[cfg(not(target_arch = "wasm32"))]

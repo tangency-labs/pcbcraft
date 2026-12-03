@@ -15881,6 +15881,70 @@
                     "changes"
                   ]
                 }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "operation": {
+                      "const": "set_footprint_pad_groups"
+                    }
+                  },
+                  "required": [
+                    "operation"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "jumper_groups": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "pads": {
+                            "items": {
+                              "type": "string"
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "pads"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "net_ties": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "pads": {
+                            "items": {
+                              "type": "string"
+                            },
+                            "type": "array"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "pads"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "net_ties",
+                    "jumper_groups"
+                  ]
+                }
               }
             ],
             "if": {
@@ -15912,6 +15976,7 @@
                   "set_footprint_fields",
                   "set_footprint_process",
                   "set_footprint_assets",
+                  "set_footprint_pad_groups",
                   "set_footprint_rule_areas",
                   "set_mechanical_slots",
                   "generate_courtyard",

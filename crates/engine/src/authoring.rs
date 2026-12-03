@@ -279,6 +279,12 @@ pub struct Item {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mechanical_slots: Vec<crate::board::slot::MechanicalSlot>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Footprint-local physical pad groups. Omission defaults to no declared groups.
+    pub net_ties: Vec<crate::board::pad_groups::Group>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Footprint-local internal jumper groups. Omission defaults to no declared jumpers.
+    pub jumper_groups: Vec<crate::board::pad_groups::Group>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rule_areas: Vec<crate::board::footprint_rule_area::RuleArea>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assets: Vec<crate::board::footprint_assets::Asset>,
@@ -483,6 +489,11 @@ pub enum Action {
         imported_body_models: Vec<crate::board::footprint_assets::BodyModel>,
         reference_images: Vec<crate::board::footprint_assets::ReferenceImage>,
     },
+    /// Replace the named electrical pad groups in the footprint.
+    SetFootprintPadGroups {
+        net_ties: Vec<crate::board::pad_groups::Group>,
+        jumper_groups: Vec<crate::board::pad_groups::Group>,
+    },
     /// Replace the footprint-owned copper exclusion areas.
     SetFootprintRuleAreas {
         rule_areas: Vec<crate::board::footprint_rule_area::RuleArea>,
@@ -555,6 +566,8 @@ impl Item {
             outline_cutouts: Vec::new(),
             outline_segments: Vec::new(),
             mechanical_slots: Vec::new(),
+            net_ties: Vec::new(),
+            jumper_groups: Vec::new(),
             rule_areas: Vec::new(),
             assets: Vec::new(),
             imported_body_models: Vec::new(),
@@ -754,6 +767,8 @@ impl Item {
         item.outline_cutouts.clone_from(&definition.outline_cutouts);
         item.outline_segments.clone_from(&definition.outline_segments);
         item.mechanical_slots.clone_from(&definition.mechanical_slots);
+        item.net_ties.clone_from(&definition.net_ties);
+        item.jumper_groups.clone_from(&definition.jumper_groups);
         item.rule_areas.clone_from(&definition.rule_areas);
         item.assets.clone_from(&definition.assets);
         item.imported_body_models.clone_from(&definition.imported_body_models);
@@ -784,19 +799,22 @@ impl Item {
     }
 
     /// Select the lowest editor format preserving all hole and pad-stack primitives in the draft.
+    /// Choose the authoring format that can retain the complete definition, including analytic lands and pad groups.
     fn footprint_format(&self) -> &'static str {
         if !self.user_layers.is_empty()
             || !self.layer_artwork.is_empty()
             || !self.fields.is_empty()
             || self.process.is_some()
             || self.objects.values().any(|object| match object {
-                Primitive::Pad { pad } => pad.process.is_some() || pad.has_concave_polygon() || !pad.machining.is_empty(),
+                Primitive::Pad { pad } => pad.process.is_some() || pad.has_concave_polygon() || pad.has_analytic_lands() || !pad.machining.is_empty(),
                 Primitive::NonPlatedHole { hole } => !hole.machining.is_empty(),
                 _ => false,
             })
             || !self.outline_cutouts.is_empty()
             || !self.outline_segments.is_empty()
             || !self.mechanical_slots.is_empty()
+            || !self.net_ties.is_empty()
+            || !self.jumper_groups.is_empty()
             || !self.rule_areas.is_empty()
             || !self.assets.is_empty()
             || !self.imported_body_models.is_empty()
@@ -942,11 +960,13 @@ impl Item {
                 || !self.layer_artwork.is_empty()
                 || !self.fields.is_empty()
                 || self.process.is_some()
-                || pads.iter().any(|pad| pad.process.is_some() || pad.has_concave_polygon() || !pad.machining.is_empty())
+                || pads.iter().any(|pad| pad.process.is_some() || pad.has_concave_polygon() || pad.has_analytic_lands() || !pad.machining.is_empty())
                 || non_plated_holes.iter().any(|hole| !hole.machining.is_empty())
                 || !self.outline_cutouts.is_empty()
                 || !self.outline_segments.is_empty()
                 || !self.mechanical_slots.is_empty()
+                || !self.net_ties.is_empty()
+                || !self.jumper_groups.is_empty()
                 || !self.rule_areas.is_empty()
                 || !self.assets.is_empty()
                 || !self.imported_body_models.is_empty()
@@ -976,6 +996,8 @@ impl Item {
                 pads,
                 non_plated_holes,
                 mechanical_slots: self.mechanical_slots.clone(),
+                net_ties: self.net_ties.clone(),
+                jumper_groups: self.jumper_groups.clone(),
                 rule_areas: self.rule_areas.clone(),
                 assets: self.assets.clone(),
                 imported_body_models: self.imported_body_models.clone(),
@@ -1040,6 +1062,8 @@ impl Item {
                     || !self.outline_cutouts.is_empty()
                     || !self.outline_segments.is_empty()
                     || !self.mechanical_slots.is_empty()
+                    || !self.net_ties.is_empty()
+                    || !self.jumper_groups.is_empty()
                     || !self.rule_areas.is_empty()
                     || !self.assets.is_empty()
                     || !self.imported_body_models.is_empty()
@@ -1111,10 +1135,20 @@ impl Item {
         Ok(bytes)
     }
 
+    /// Refuse project-owned payload references at a boundary that writes only a definition.
+    fn require_standalone_assets(&self) -> Result<(), String> {
+        if self.assets.iter().any(|asset| asset.storage == crate::board::footprint_assets::Storage::Packaged) {
+            return Err("Standalone library definitions cannot carry packaged footprint assets. Keep them in the project archive.".into());
+        }
+        Ok(())
+    }
+
     /// Export a new standalone native definition. Editor identities, primitive IDs and
     /// symbol provenance remain in the editable item; export never confirms an editor save.
+    /// Packaged assets require a project archive with their payloads.
     pub fn export_native(&self) -> Result<Value, String> {
         self.encode()?;
+        self.require_standalone_assets()?;
         let mut value = self.native()?;
         if self.kind == Kind::Symbol {
             value.as_object_mut().ok_or("Invalid native symbol.")?.remove("library");
@@ -1428,6 +1462,13 @@ impl Session {
                         next.imported_body_models = imported_body_models;
                         next.reference_images = reference_images;
                     }
+                    Action::SetFootprintPadGroups { net_ties, jumper_groups } => {
+                        if next.kind != Kind::Footprint {
+                            return Err("Pad groups belong to a footprint.".into());
+                        }
+                        next.net_ties = net_ties;
+                        next.jumper_groups = jumper_groups;
+                    }
                     Action::SetFootprintRuleAreas { rule_areas } => {
                         if next.kind != Kind::Footprint {
                             return Err("Footprint rule areas require a footprint document.".into());
@@ -1595,6 +1636,7 @@ impl Item {
     }
 }
 
+/// Supply the stable operation identifier recorded in a change result.
 fn action_name(action: &Action) -> &'static str {
     match action {
         Action::SelectUnit { .. } => "select_unit",
@@ -1616,6 +1658,7 @@ fn action_name(action: &Action) -> &'static str {
         Action::SetFootprintFields { .. } => "set_footprint_fields",
         Action::SetFootprintProcess { .. } => "set_footprint_process",
         Action::SetFootprintAssets { .. } => "set_footprint_assets",
+        Action::SetFootprintPadGroups { .. } => "set_footprint_pad_groups",
         Action::SetFootprintRuleAreas { .. } => "set_footprint_rule_areas",
         Action::SetMechanicalSlots { .. } => "set_mechanical_slots",
         Action::GenerateCourtyard { .. } => "generate_courtyard",

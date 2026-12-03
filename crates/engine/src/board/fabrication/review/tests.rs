@@ -33,6 +33,7 @@ fn polygon_pad_flashes_round_trip_through_fabrication_review() {
                     corners,
                     size_nm: (1_200_000, 700_000),
                     shape: PadShape::Polygon { points: vertices.into(), stroke_nm },
+                    analytic: None,
                     corner_radius_nm: 0,
                     cardinal: true,
                 },
@@ -68,6 +69,7 @@ fn thin_polygon_pad_uses_stroke_only_or_refuses_export() {
         corners,
         size_nm: (1_000_000, 500),
         shape: PadShape::Polygon { points: corners.into(), stroke_nm },
+        analytic: None,
         corner_radius_nm: 0,
         cardinal: true,
     };

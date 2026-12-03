@@ -322,8 +322,18 @@ impl Validation {
                 } else {
                     same_net || same_island
                 };
-                if decision.conflicting_nets || (other.mechanical && (decision.clearance_violation || joint_contact)) || (!exempt && needs_clearance)
-                {
+                let violates = if self.final_geometry.is_tie_bridge(decision.second) {
+                    // The disposable query retains original intent for displacement checks.
+                    // Bridge contact instead needs the independently resolved final copper.
+                    let exact = self
+                        .final_geometry
+                        .evaluate(index, decision.second, decision.clearance_nm)
+                        .ok_or_else(|| CommandError::Unavailable("Missing copper pair in final net-tie validation.".into()))?;
+                    exact.clearance_violation || exact.conflicting_nets
+                } else {
+                    decision.conflicting_nets || (other.mechanical && (decision.clearance_violation || joint_contact)) || (!exempt && needs_clearance)
+                };
+                if violates {
                     let Some(collisions) = &mut self.collisions else {
                         return Err(CommandError::InvalidParams("The compound route violates copper clearance or intended net membership.".into()));
                     };
@@ -502,6 +512,9 @@ impl Validation {
 
 /// An unmodified fragment or subset preserves the clearance of the original pair.
 fn within_source(shape: &PadContour, original: &PadContour) -> bool {
+    if shape.resolved_regions().is_some() || original.resolved_regions().is_some() {
+        return shape == original;
+    }
     match (shape.track_centerline(), original.track_centerline()) {
         (Some(leg), Some([a, b])) => leg.into_iter().all(|point| super::chains::on_leg(point, a, b)),
         _ => shape.vertices() == original.vertices() && shape.radius == original.radius,
@@ -521,6 +534,11 @@ fn within_contact(shape: &PadContour, other: &PadContour, original: &PadContour,
 /// The clearance interval on a leg must fit inside the contact region, with
 /// room for the normal departure of a 45-degree turn.
 fn local_departure(shape: &PadContour, other: &PadContour, contact: &PadContour, clearance: f64) -> bool {
+    // A resolved region can have several contact intervals. The single-interval
+    // shortcut cannot establish that its clearance violation is local to contact.
+    if other.resolved_regions().is_some() || contact.resolved_regions().is_some() {
+        return false;
+    }
     let Some(leg) = shape.track_centerline() else { return false };
     let Some((start, end)) = other.track_proximity(leg, shape.radius + clearance) else { return true };
     let reach = (shape.radius + other.radius + clearance) * std::f64::consts::SQRT_2;
@@ -578,7 +596,11 @@ pub(crate) fn retained_joint(a: &Object, b: &Object, new_a: &PadContour, new_b: 
 /// A displaced via can keep contact only by moving its original centered endpoint with it.
 fn retained_land_contact(track: &Object, land: &Object, new_track: &PadContour, new_land: &PadContour) -> bool {
     let (Some(old), Some(moved)) = (track.contour.track_centerline(), new_track.track_centerline()) else { return false };
-    let stationary = land.contour.vertices() == new_land.vertices() && land.contour.radius == new_land.radius;
+    let stationary = if land.contour.resolved_regions().is_some() || new_land.resolved_regions().is_some() {
+        land.contour == *new_land
+    } else {
+        land.contour.vertices() == new_land.vertices() && land.contour.radius == new_land.radius
+    };
     (0..2).any(|i| {
         if stationary {
             old[i] == moved[i] && PadContour::capsule(old[i], old[i], track.contour.radius).touches(&land.contour)

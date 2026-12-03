@@ -83,6 +83,11 @@ impl<'a> RouteObstacles<'a> {
         (end > 1 && (base..base + end).contains(&index)).then_some(base..base + end)
     }
 
+    /// Route fragments have disposable addresses and cannot be footprint bridges.
+    pub(in crate::board) fn is_tie_bridge(&self, index: usize) -> bool {
+        self.base.is_tie_bridge(index)
+    }
+
     /// Use the captured revision and rules for both base and fragment probes.
     pub(in crate::board) fn authority(&self) -> &Authority {
         self.base.authority()

@@ -319,6 +319,7 @@ impl BoardView<'_> {
         let mut found = Findings::default();
         let geometry = match self
             .require_post_machining_support()
+            .and_then(|()| self.require_pad_group_drc_support())
             .and_then(|()| self.require_no_teardrops())
             .and_then(|()| BoardGeometry::try_with_arcs(self))
         {
@@ -446,6 +447,21 @@ impl BoardView<'_> {
 
     /// Report slot and layer-specific pad ring minima on the resolved copper geometry.
     fn check_plated_rings(self, lands: &[Land], rules: Rules, context: Option<&super::class_rules::Context>, found: &mut Findings) {
+        if let Ok(mouths) = self.plated_recess_mouths() {
+            for mouth in mouths {
+                let key = format!("{}:{}", mouth.id, mouth.pad);
+                let minimum = context.map_or(rules, |context| context.limits_for(&key, rules)).min_annular_ring_nm;
+                if mouth.ring_nm < minimum as f64 {
+                    found.push(Violation {
+                        kind: Kind::AnnularRing,
+                        message: format!("Plated recess annular ring is {}, below the {} minimum", mm(mouth.ring_nm), mm(minimum as f64)),
+                        at: mouth.center,
+                        items: vec![key],
+                        nets: Vec::new(),
+                    });
+                }
+            }
+        }
         for land in lands {
             let (kind, ring) = if let Some(slot) = land.plated_slot {
                 ("Plated slot", slot.annular_ring_nm(&land.contour()))
@@ -474,15 +490,23 @@ impl BoardView<'_> {
     /// capped at [`MAX_LISTED`] (1,000); `report.total > report.violations.len()` indicates
     /// truncation. Only `violations`, `counts` and `total` carry meaning on the returned
     /// [`Report`] (`rules` is default and `sources` is empty). Does not run clearance, dimension,
-    /// outline or courtyard DRC checks; refuses teardrop boards.
+    /// outline or courtyard DRC checks. Requires a complete unbroken conductor projection.
     pub fn copper_shorts(self) -> Result<Report, String> {
+        self.require_pad_group_support()?;
         self.require_no_teardrops()?;
+        if self.project().board.definitions.values().any(|definition| definition.non_plated_holes.iter().any(|hole| !hole.machining.is_empty()))
+            && self.machined_recesses_for(Some(false)).next().is_some()
+        {
+            return Err("Copper shorts cannot resolve non-plated post-machined holes.".into());
+        }
+        self.require_post_machining_support()?;
         let lands = super::track::lands(self);
+        lands.iter().try_for_each(Land::validate_material)?;
         let (tracks, vias, arcs) = (self.tracks(), self.vias(), self.arc_tracks());
         let arc_geoms = arcs.iter().map(super::arc::geometry::ArcGeometry::from_track).collect::<Result<Vec<_>, _>>()?;
         let items = super::track::CopperItems { lands: &lands, tracks, vias, arcs };
         let (copper, members) = super::track::islands_with_arc_geoms(items, &arc_geoms);
-        let members = super::track::with_pad_contacts(&lands, &copper, members);
+        let members = super::track::with_logical_pad_contacts(&lands, &copper, members, &super::pad_groups::DirectPadTies::capture(self));
         let mut found = Findings::default();
         self.collect_shorts(
             items,
@@ -1049,6 +1073,7 @@ impl Session {
         let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
         view.require_post_machining_support().map_err(CommandError::Unavailable)?;
+        view.require_pad_group_drc_support().map_err(CommandError::Unavailable)?;
         view.require_no_teardrops().map_err(CommandError::Unavailable)?;
         let mut overrides = params.clone();
         if overrides.is_null() {

@@ -21,7 +21,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Report polarized packages whose placement orientation cannot be checked. Edits nothing.
 pub const CHECK_ASSEMBLY: &str = "pcb.check_assembly";
@@ -112,18 +112,22 @@ fn rectangle_form(width: i64, height: i64, rotation: u32) -> (i64, i64, u32) {
 /// A plated opening's finished width, length and axis in millidegrees modulo a half turn.
 type OpeningForm = (i64, i64, u32);
 
-/// One land, including the shape and orientation of its copper and any plated opening.
-type PadForm = (Doubled, u8, u8, Option<OpeningForm>, i64, (i64, i64, u32), Vec<(i64, i64)>);
+/// The comparable shape and orientation of copper and any plated opening.
+type CopperForm = (u8, u8, Option<OpeningForm>, i64, (i64, i64, u32), Vec<(i64, i64)>);
+
+/// Analytic lands contribute their centers, with their copper form left unresolved.
+type PadForm = (Doubled, Option<CopperForm>);
 
 /// Return every land of the definition turned by `q` quarter turns about the frame's pivot,
 /// sorted by form, with its pad number. Circles and equal-dimension ovals share a contour
-/// and ignore rotation; other shapes add the turn.
+/// and ignore rotation. Analytic outlines only contribute the center to this comparison.
 fn pad_forms<'d>(definition: &'d FootprintDefinition, frame: &Frame, q: u8) -> Vec<(PadForm, &'d str)> {
     let mut forms: Vec<_> = definition
         .pads
         .iter()
         .map(|pad| {
             const CIRCULAR: u8 = 2;
+            let center = turn(frame.point(pad.center.x_nm, pad.center.y_nm), q);
             let shape = match pad.shape {
                 PadShape::Rectangle => 0,
                 PadShape::RoundedRectangle => 1,
@@ -131,6 +135,9 @@ fn pad_forms<'d>(definition: &'d FootprintDefinition, frame: &Frame, q: u8) -> V
                 PadShape::Oval if pad.width_nm == pad.height_nm => CIRCULAR,
                 PadShape::Oval => 3,
                 PadShape::Polygon { .. } => 4,
+                PadShape::Compound { .. } | PadShape::ChamferedRectangle { .. } | PadShape::Trapezoid { .. } => {
+                    return ((center, None), pad.number.as_str());
+                }
             };
             let copper = match pad.copper {
                 CopperBinding::ComponentSide => 0,
@@ -153,20 +160,24 @@ fn pad_forms<'d>(definition: &'d FootprintDefinition, frame: &Frame, q: u8) -> V
             } else {
                 Vec::new()
             };
-            let form = (
-                turn(frame.point(pad.center.x_nm, pad.center.y_nm), q),
-                shape,
-                copper,
-                opening,
-                pad.corner_radius_nm,
-                rectangle_form(pad.width_nm, pad.height_nm, rotation),
-                polygon,
-            );
-            (form, pad.number.as_str())
+            let form = (shape, copper, opening, pad.corner_radius_nm, rectangle_form(pad.width_nm, pad.height_nm, rotation), polygon);
+            ((center, Some(form)), pad.number.as_str())
         })
         .collect();
     forms.sort();
     forms
+}
+
+/// A change in pad centers or in known copper at a center can distinguish this turn.
+/// Where either pose has analytic copper, shape equality at that center is unknown.
+fn pads_distinguish_turn(base: &[(PadForm, &str)], turned: &[(PadForm, &str)]) -> bool {
+    let uncertain: BTreeSet<_> = base.iter().chain(turned).filter_map(|((center, copper), _)| copper.is_none().then_some(*center)).collect();
+    if uncertain.is_empty() {
+        return base == turned || base.iter().map(|(form, _)| form).ne(turned.iter().map(|(form, _)| form));
+    }
+    base.iter()
+        .map(|((center, copper), _)| (center, copper.as_ref().filter(|_| !uncertain.contains(center))))
+        .ne(turned.iter().map(|((center, copper), _)| (center, copper.as_ref().filter(|_| !uncertain.contains(center)))))
 }
 
 /// One piece of drawing, in a form that is equal exactly when two pieces are drawn alike: the
@@ -374,7 +385,8 @@ fn marks(definition: &FootprintDefinition, frame: &Frame, q: u8, style: Settings
 /// of the pad centres lands every pad on an identical pad and moves at least one pad onto a
 /// differently numbered one. For each such turn the silkscreen or the fabrication drawing must
 /// change under the same turn, as a cathode bar or a pin 1 dot does. Courtyards do not count.
-/// The test is exact: lengths stay integer nanometres.
+/// The test uses exact centers and ordinary pad forms. Where analytic lands make a shape
+/// comparison uncertain, it looks for another pad cue or a printed mark.
 ///
 /// Silkscreen counts as the board prints it with `silkscreen`, its effective settings: a
 /// stroke that pad clearance clips away does not mark the part.
@@ -389,10 +401,7 @@ pub fn orientation_marked(definition: &FootprintDefinition, silkscreen: Settings
     let printed = marks(definition, &frame, 0, silkscreen);
     (1..4).all(|q| {
         let turned = pad_forms(definition, &frame, q);
-        if turned.iter().map(|(form, _)| form).ne(base.iter().map(|(form, _)| form)) || turned == base {
-            return true;
-        }
-        marks(definition, &frame, q, silkscreen) != printed
+        pads_distinguish_turn(&base, &turned) || marks(definition, &frame, q, silkscreen) != printed
     })
 }
 
@@ -482,3 +491,49 @@ impl Session {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn mixed_analytic_pads_keep_independent_orientation_cues() {
+    use super::{
+        compound_pad::{Anchor, CompoundPad, Primitive},
+        definition::{SilkPath, USER_ARTWORK_FORMAT, basic_components},
+    };
+
+    let mut definition = basic_components("resistor-0402").unwrap().as_ref().clone();
+    definition.format = USER_ARTWORK_FORMAT.into();
+    definition.silkscreen.clear();
+    definition.graphics.clear();
+    definition.artwork.clear();
+    let point = |x_nm, y_nm| Point { x_nm, y_nm };
+    let ordinary =
+        RectPad { center: point(-2_000_000, 0), shape: PadShape::Circle, width_nm: 500_000, height_nm: 500_000, ..definition.pads[0].clone() };
+    let right = RectPad { number: "2".into(), center: point(2_000_000, 0), ..ordinary.clone() };
+    let analytic = RectPad {
+        number: "3".into(),
+        center: point(0, 0),
+        shape: PadShape::Compound {
+            geometry: std::sync::Arc::new(CompoundPad {
+                anchor: Anchor::Circle,
+                primitives: vec![Primitive::Circle { center: point(0, 0), end: point(250_000, 0), stroke_nm: 0, filled: true }],
+            }),
+            offset_nm: 0,
+            paste_anchor_height_nm: None,
+        },
+        ..ordinary.clone()
+    };
+    definition.pads = vec![ordinary.clone(), right, analytic.clone()];
+    let style = Settings::default();
+    assert!(!orientation_marked(&definition, style), "matched circles remain ambiguous");
+
+    definition.pads[1].shape = PadShape::Rectangle;
+    assert!(orientation_marked(&definition, style), "circle and rectangle distinguish a half turn");
+    definition.pads[1].shape = PadShape::Circle;
+    definition.pads[2].center.y_nm = 3_000_000;
+    assert!(orientation_marked(&definition, style), "asymmetric centers distinguish every turn");
+
+    definition.pads = vec![ordinary, RectPad { center: point(2_000_000, 0), ..analytic }];
+    assert!(!orientation_marked(&definition, style), "a compound land may match the ordinary circle");
+    definition.silkscreen.push(SilkPath { points: vec![point(-3_000_000, -1_000_000), point(-3_000_000, 1_000_000)], closed: false });
+    assert!(orientation_marked(&definition, style), "an asymmetric mark resolves the remaining ambiguity");
+}

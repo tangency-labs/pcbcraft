@@ -195,6 +195,7 @@ enum ApertureFunction {
     ThroughHolePad,
     ViaPad,
     Conductor,
+    EtchedComponent,
     Material,
     Profile,
     /// A flash marking the placed part's reference point, independent of its pads.
@@ -214,6 +215,7 @@ impl ApertureFunction {
             Self::ThroughHolePad => "ComponentPad",
             Self::ViaPad => "ViaPad",
             Self::Conductor => "Conductor",
+            Self::EtchedComponent => "EtchedComponent",
             Self::Material => "Material",
             Self::Profile => "Profile",
             Self::PartMain => "ComponentMain",
@@ -334,6 +336,9 @@ impl Gerber {
     /// its emitted radius is within 1 nm of the authored radius; otherwise keep the resolved region.
     fn pad(&mut self, pad: impl std::borrow::Borrow<PadLand>, cardinal: bool, function: ApertureFunction) -> Result<(), String> {
         let pad = pad.borrow();
+        if let Some(material) = pad.analytic_material() {
+            return pours::write_material(self, material, function);
+        }
         let corners = pad.corners;
         if pad.shape == PadShape::RoundedRectangle {
             let contour = pad.contour();
@@ -377,6 +382,9 @@ impl Gerber {
         let side = |a: Point, b: Point| (((b.x_nm - a.x_nm) as f64).hypot((b.y_nm - a.y_nm) as f64)).round() as i64;
         let (w, h) = (side(corners[0], corners[1]), side(corners[1], corners[2]));
         match &pad.shape {
+            PadShape::Compound { .. } | PadShape::ChamferedRectangle { .. } | PadShape::Trapezoid { .. } => {
+                return Err("Pad material could not be resolved for fabrication.".into());
+            }
             PadShape::Polygon { points, stroke_nm } => {
                 let relative: Vec<_> = points.iter().map(|p| Point { x_nm: p.x_nm - pad.center.x_nm, y_nm: pad.center.y_nm - p.y_nm }).collect();
                 if !PadShape::valid_polygon(&relative, *stroke_nm) {
@@ -766,7 +774,10 @@ fn unique_file_names(files: &mut [Output], copper_count: usize) {
 
 /// Whether a physical board layer is supported by the bare-board Gerber writer.
 pub fn supports_gerber_layer(layer: &Layer) -> bool {
-    matches!(layer.purpose, LayerPurpose::Copper | LayerPurpose::Mask | LayerPurpose::Paste | LayerPurpose::Silkscreen | LayerPurpose::Outline)
+    matches!(
+        layer.purpose,
+        LayerPurpose::Copper | LayerPurpose::Mask | LayerPurpose::Paste | LayerPurpose::Adhesive | LayerPurpose::Silkscreen | LayerPurpose::Outline
+    )
 }
 
 /// A validated request against one board, or the legacy set of fabrication outputs.
@@ -848,6 +859,7 @@ impl BoardView<'_> {
         if selection.0.is_none() || has_copper {
             self.require_linear_copper()?;
         }
+        let etched_copper = if has_copper { self.etched_footprint_copper()? } else { Vec::new() };
         let board = &self.project().board;
         let setup = self.setup().ok_or("Initialize the board setup before generating fabrication outputs.")?;
         let copper: Vec<_> = setup.layers().iter().filter(|layer| layer.purpose == LayerPurpose::Copper).collect();
@@ -906,12 +918,17 @@ impl BoardView<'_> {
                 })
             })
             .collect();
+        if let Some(message) = pads.iter().find_map(|(pad, ..)| pad.aperture_error()) {
+            return Err(format!("Cannot resolve pad process opening: {message}"));
+        }
         let process_graphics: Vec<_> = if board.definitions.values().any(|definition| {
             definition.layer_artwork.iter().any(|item| {
                 matches!(
                     item.layer(),
                     super::user_artwork::LayerRef::Technical {
-                        purpose: super::user_artwork::TechnicalPurpose::Mask | super::user_artwork::TechnicalPurpose::Paste,
+                        purpose: super::user_artwork::TechnicalPurpose::Mask
+                            | super::user_artwork::TechnicalPurpose::Paste
+                            | super::user_artwork::TechnicalPurpose::Adhesive,
                         ..
                     }
                 )
@@ -940,6 +957,11 @@ impl BoardView<'_> {
                 gerber.object(Object { net: Some(net), component: reference.as_ref().map(|reference| (reference.as_ref(), pin)) }, |gerber| {
                     gerber.pad(&land, *placed_cardinal && land.cardinal, function)
                 })?;
+            }
+            for (reference, path) in etched_copper.iter().filter(|(_, path)| path.layer == *layer_id) {
+                gerber.object(Object { net: None, component: Some((reference, None)) }, |gerber| {
+                    gerber.region(&path.points, ApertureFunction::EtchedComponent);
+                });
             }
             let mut tracks: Vec<_> = self.tracks().iter().filter(|track| track.layer == layer.id).collect();
             tracks.sort_by_key(|track| (track.width_nm, track.id));
@@ -973,7 +995,7 @@ impl BoardView<'_> {
             }
             let mut gerber = Gerber::new(frame);
             for (pad, placed_cardinal, ..) in &pads {
-                let inherited = || layer.and_then(|layer| pad.copper_land_on(layer));
+                let inherited = || layer.and_then(|layer| pad.aperture_copper_land_on(layer));
                 if let Some(land) = pad.aperture_override(surface, false).unwrap_or_else(inherited) {
                     gerber.pad(&land, *placed_cardinal && land.cardinal, ApertureFunction::Material)?;
                 }
@@ -1001,7 +1023,7 @@ impl BoardView<'_> {
             }
             let mut gerber = Gerber::new(frame);
             for (pad, placed_cardinal, ..) in &pads {
-                let inherited = || layer.filter(|_| !pad.through_hole).and_then(|layer| pad.copper_land_on(layer));
+                let inherited = || layer.filter(|_| !pad.through_hole).and_then(|layer| pad.aperture_copper_land_on(layer));
                 if let Some(land) = pad.aperture_override(surface, true).unwrap_or_else(inherited) {
                     gerber.pad(&land, *placed_cardinal && land.cardinal, ApertureFunction::Material)?;
                 }
@@ -1009,6 +1031,19 @@ impl BoardView<'_> {
             board_graphics(&mut gerber, self, LayerPurpose::Paste, Some(surface), selection);
             footprint_process_graphics(&mut gerber, &process_graphics, &layers, LayerPurpose::Paste, surface, selection);
             files.push(Output { name: format!("{base}-{label}.gbr"), contents: gerber.finish(&format!("Paste,{side}"), "Positive", &frame_id) });
+        }
+
+        // Ucamco Gerber 2026.05 §5.6.3 assigns glue spots to their own positive layer.
+        for (side, position, label) in [(Side::Front, "Top", "Adhesive_Top"), (Side::Back, "Bot", "Adhesive_Bottom")] {
+            if !selection.purpose(&layers, LayerPurpose::Adhesive, Some(side)) {
+                continue;
+            }
+            let mut glue = Gerber::new(frame);
+            board_graphics(&mut glue, self, LayerPurpose::Adhesive, Some(side), selection);
+            footprint_process_graphics(&mut glue, &process_graphics, &layers, LayerPurpose::Adhesive, side, selection);
+            if selection.0.is_some() || !glue.body.is_empty() {
+                files.push(Output { name: format!("{base}-{label}.gbr"), contents: glue.finish(&format!("Glue,{position}"), "Positive", &frame_id) });
+            }
         }
 
         for (side, position, label) in [(Side::Front, "Top", "Silkscreen_Top"), (Side::Back, "Bot", "Silkscreen_Bottom")] {
@@ -1048,6 +1083,13 @@ impl BoardView<'_> {
                     name: format!("{base}-NPTH.drl"),
                     contents: drill_file(frame, &frame_id, DrillPlating::NonPlated, span, non_plated)?,
                 });
+            }
+        }
+        if selection.drill() {
+            for (plated, suffix) in [(false, NPTH_MACHINING_SUFFIX), (true, PTH_MACHINING_SUFFIX)] {
+                if let Some(contents) = machining_schedule(frame, self.machined_recesses_for(Some(plated))) {
+                    files.push(Output { name: format!("{base}{suffix}"), contents });
+                }
             }
         }
         if selection.assembly_layers() {
@@ -1123,6 +1165,11 @@ fn add_routed_opening(holes: &mut DrillHits, slot: super::slot::ResolvedPlatedSl
 const DRILL_DECIMALS: usize = 3;
 const DRILL_UNIT_NM: i64 = 10_i64.pow(6 - DRILL_DECIMALS as u32);
 
+/// Match the through-drill tool diameter written to both Excellon and the machining schedule.
+pub(super) fn written_drill_nm(nm: i64) -> i64 {
+    (nm + DRILL_UNIT_NM / 2).div_euclid(DRILL_UNIT_NM) * DRILL_UNIT_NM
+}
+
 /// Which drill file a hole is written to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -1149,6 +1196,41 @@ fn same_coordinates_id(origin: Resolved) -> String {
     bytes[6] = (bytes[6] & 0x0f) | 0x80;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     uuid::Uuid::from_bytes(bytes).hyphenated().to_string()
+}
+
+const NPTH_MACHINING_SUFFIX: &str = "-NPTH-Machining.csv";
+const PTH_MACHINING_SUFFIX: &str = "-PTH-Post-Plating.csv";
+const MACHINING_HEADER: &str =
+    "pilot_x_mm,pilot_y_mm,board_face,operation,pilot_diameter_mm,opening_diameter_mm,depth_from_face_mm,included_angle_deg";
+
+/// Supplement through-drill output with stock-removal operations for the fabricator.
+fn machining_schedule(frame: Frame, recesses: impl Iterator<Item = super::post_machining::ResolvedRecess>) -> Option<String> {
+    use super::post_machining::Operation;
+    let mut recesses: Vec<_> = recesses.collect();
+    if recesses.is_empty() {
+        return None;
+    }
+    recesses.sort_by_key(|r| (r.center.x_nm, r.center.y_nm, r.from_bottom, r.pilot_nm));
+    let mut csv = format!("{MACHINING_HEADER}\n");
+    for r in recesses {
+        let at = frame.to_output(r.center);
+        let face = if r.from_bottom { "bottom" } else { "top" };
+        let (operation, diameter, depth, angle) = match r.operation {
+            Operation::Counterbore { diameter_nm, depth_nm, .. } => ("counterbore", diameter_nm, mm(depth_nm, 6), String::new()),
+            Operation::Countersink { diameter_nm, angle_mdeg, .. } => {
+                ("countersink", diameter_nm, String::new(), mm(i64::from(angle_mdeg) * 1000, 3))
+            }
+        };
+        let _ = writeln!(
+            csv,
+            "{},{},{face},{operation},{},{},{depth},{angle}",
+            mm(at.x_nm, DRILL_DECIMALS),
+            mm(at.y_nm, DRILL_DECIMALS),
+            mm(r.pilot_nm, DRILL_DECIMALS),
+            mm(diameter, 6)
+        );
+    }
+    Some(csv)
 }
 
 /// Write one Excellon file from resolved through hits using absolute metric coordinates.

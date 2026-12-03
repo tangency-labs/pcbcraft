@@ -3574,6 +3574,8 @@ pub struct Project {
     board: Arc<Board>,
     /// Project-wide name resolution shared by all immutable sheet projections.
     named_graph: Arc<OnceLock<Connectivity>>,
+    /// Exact binary payloads addressed by their project asset paths.
+    asset_payloads: Arc<persistence::assets::Payloads>,
     /// Disposable technical graphics, keyed to immutable board and component allocations.
     board_graphics: Arc<std::sync::Mutex<board::view::GraphicsCache>>,
     /// One disposable fill slot, keyed by immutable board/electrical/rule input allocations.
@@ -3609,6 +3611,11 @@ impl Project {
     pub fn id(&self) -> uuid::Uuid {
         self.id
     }
+    /// Resolve a packaged asset from this immutable project snapshot.
+    pub fn asset_payload(&self, path: &str) -> Option<&[u8]> {
+        self.asset_payloads.get(path).map(AsRef::as_ref)
+    }
+
     /// The exact lifecycle assertions and project policy adopted into this snapshot.
     pub fn lifecycle(&self) -> &library::sources::lifecycle::Assessments {
         &self.lifecycle
@@ -4964,6 +4971,7 @@ impl Session {
                     schematic_packages: Arc::default(),
                     board: Arc::new(Board::for_new_project(params["create_board"].as_bool().unwrap_or(false))?),
                     named_graph: Arc::default(),
+                    asset_payloads: Arc::default(),
                     board_graphics: Arc::default(),
                     board_fill: Arc::default(),
                     upgraded_from: None,

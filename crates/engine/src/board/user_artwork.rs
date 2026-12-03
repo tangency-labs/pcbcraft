@@ -37,6 +37,15 @@ pub enum Visibility {
 pub enum LayerRef {
     User { id: String },
     Technical { purpose: TechnicalPurpose, side: LocalSide },
+    Copper { side: LocalSide, owner: CopperOwner },
+}
+
+/// The physical pad or intentional tie group that owns this copper.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CopperOwner {
+    Pad { number: String },
+    NetTie { id: String },
 }
 
 /// A footprint surface with artwork independent from a pad or drill.
@@ -45,6 +54,7 @@ pub enum LayerRef {
 pub enum TechnicalPurpose {
     Mask,
     Paste,
+    Adhesive,
     Fabrication,
 }
 
@@ -54,6 +64,7 @@ impl TechnicalPurpose {
         match self {
             Self::Mask => LayerPurpose::Mask,
             Self::Paste => LayerPurpose::Paste,
+            Self::Adhesive => LayerPurpose::Adhesive,
             Self::Fabrication => LayerPurpose::Fabrication,
         }
     }
@@ -73,12 +84,16 @@ impl LayerRef {
         matches!(self, Self::User { .. } | Self::Technical { purpose: TechnicalPurpose::Fabrication, .. })
     }
 
-    /// Resolve sided technical artwork on the installed board stack.
-    pub(super) fn technical_layer(&self, layers: &[super::setup::Layer], bottom: bool) -> Option<Uuid> {
-        let Self::Technical { purpose, side } = self else { return None };
+    /// Resolve sided artwork on the installed board stack.
+    pub(super) fn sided_layer(&self, layers: &[super::setup::Layer], bottom: bool) -> Option<Uuid> {
+        let (purpose, side) = match self {
+            Self::Technical { purpose, side } => (purpose.board_purpose(), side),
+            Self::Copper { side, .. } => (LayerPurpose::Copper, side),
+            Self::User { .. } => return None,
+        };
         let physical_back = bottom ^ (*side == LocalSide::Opposite);
         let face = if physical_back { super::setup::Side::Back } else { super::setup::Side::Front };
-        layers.iter().find(|layer| layer.purpose == purpose.board_purpose() && layer.side == Some(face)).map(|layer| layer.id)
+        layers.iter().find(|layer| layer.purpose == purpose && layer.side == Some(face)).map(|layer| layer.id)
     }
 }
 
@@ -306,6 +321,9 @@ impl Artwork {
 
     /// Validate shape or text against the definition's field table.
     fn validate_with(&self, fields: &[Field]) -> Result<(), String> {
+        if matches!(self.layer(), LayerRef::Copper { .. }) && !matches!(self, Self::Shape { shape, .. } if copper_outline(shape).is_some()) {
+            return Err("footprint copper artwork requires a filled straight-edged outline without a stroke".into());
+        }
         match self {
             Self::Shape { shape, .. } if shape.fill != Fill::Background && !matches!(shape.geometry, Geometry::Text { .. }) => {
                 let minimum = if shape.fill == Fill::Solid { 0 } else { 1 };
@@ -319,6 +337,20 @@ impl Artwork {
             Self::Dimension(note) => note.paths().map(|_| ()),
             _ => Err("unsupported footprint user artwork; use a shape or literal text".into()),
         }
+    }
+}
+
+/// The exact corner coordinates for the supported copper-artwork shapes.
+pub(crate) fn copper_outline(shape: &Graphic) -> Option<Vec<Point>> {
+    if shape.fill != Fill::Solid || shape.stroke_nm != 0 {
+        return None;
+    }
+    match &shape.geometry {
+        Geometry::Rectangle { min, max } => {
+            Some(vec![*min, Point { x_nm: max.x_nm, y_nm: min.y_nm }, *max, Point { x_nm: min.x_nm, y_nm: max.y_nm }])
+        }
+        Geometry::Polyline { points, closed: true } => Some(points.clone()),
+        _ => None,
     }
 }
 
