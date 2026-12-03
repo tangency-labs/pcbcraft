@@ -207,10 +207,7 @@ fn an_open_dialog_is_named_by_inspection_and_the_live_refusal() {
     assert_eq!(crate::window_commands::inspect_editor(h.state())["dialog_open"], true);
     let refused = refusal(&mut h, "project.rename", json!({"name": "Renamed"}));
     assert_eq!(refused.code(), "unavailable");
-    assert_eq!(
-        refused.message(),
-        "The Rename Project dialog is open in window 0; close it or finish it before running `project.rename`"
-    );
+    assert_eq!(refused.message(), "The Rename Project dialog is open in window 0; close it or finish it before running `project.rename`");
     assert_eq!(refused.details()["blocker"], "dialog", "{refused:?}");
     assert_eq!(refused.details()["dialog"], dialog, "{refused:?}");
     click_handle(&mut h, "button:Cancel");
