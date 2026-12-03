@@ -145,13 +145,40 @@ pub(in crate::board) struct ZoneIsland<'a> {
     pub zone: Uuid,
     pub net: Uuid,
     pub component: Option<IslandComponent>,
-    pub region: &'a Regions,
+    pub material: IslandMaterial<'a>,
+}
+
+/// Worker transport can preserve a far island's logical position without its analytic profile.
+#[derive(Clone, Copy)]
+pub(in crate::board) enum IslandMaterial<'a> {
+    Profile(&'a Regions),
+    OutsideProjection([f64; 4]),
+}
+
+impl<'a> IslandMaterial<'a> {
+    /// Host preflight uses a conservative reference envelope. Proof passes still check their
+    /// actual analytic envelopes; if a lightweight record ever becomes relevant, refuse.
+    pub(in crate::board) fn near(a: [f64; 4], b: [f64; 4]) -> bool {
+        cuts::near(a, b, cuts::BOUND_RESERVE_NM)
+    }
+
+    /// Charge scan units at the caller before pruning either representation.
+    fn candidate(self, search: [f64; 4]) -> Checked<Option<(&'a Regions, [f64; 4])>> {
+        match self {
+            Self::Profile(region) => {
+                let envelope = bounds(region)?;
+                Ok(Self::near(envelope, search).then_some((region, envelope)))
+            }
+            Self::OutsideProjection(envelope) if !Self::near(envelope, search) => Ok(None),
+            Self::OutsideProjection(_) => Err(Stop::Unavailable("A reference island omitted in transit is within the checked envelope.".into())),
+        }
+    }
 }
 
 impl<'a> ZoneIsland<'a> {
     /// Preserve original whole-fill graph indices; nothing is renumbered by selected layer.
     pub fn from_fill(fill: &Fill, zone_index: usize, zone: &ZoneFill, index: usize, island: &'a Island) -> Self {
-        Self { zone: zone.id, net: zone.net, component: fill.island_component(zone_index, index), region: &island.region }
+        Self { zone: zone.id, net: zone.net, component: fill.island_component(zone_index, index), material: IslandMaterial::Profile(&island.region) }
     }
 
     /// A missing graph entry is inconsistent fill, not an unconnected island.
@@ -325,15 +352,12 @@ fn prove<'a>(
     let mut missing_bounds = projected_bounds;
     for island in islands.filter(|island| island.net == net) {
         budget.scan()?;
-        let envelope = bounds(island.region)?;
-        if !cuts::near(envelope, missing_bounds, cuts::BOUND_RESERVE_NM) {
-            continue;
-        }
+        let Some((region, envelope)) = island.material.candidate(missing_bounds)? else { continue };
         if !encloses(envelope, projected_bounds) {
-            deferred.push((island.region, envelope));
+            deferred.push((region, envelope));
             continue;
         }
-        let next = budget.zone_boolean(&missing, island.region, Operation::Difference)?;
+        let next = budget.zone_boolean(&missing, region, Operation::Difference)?;
         if next.is_empty() {
             let witness = if &missing == projected {
                 Some(MatchingComponent { zone: island.zone, component: island.required_component()?, bounds_nm: projected_bounds })
@@ -346,7 +370,7 @@ fn prove<'a>(
         missing_bounds = bounds(&missing)?;
     }
     for (region, envelope) in deferred {
-        if cuts::near(envelope, missing_bounds, cuts::BOUND_RESERVE_NM) {
+        if IslandMaterial::near(envelope, missing_bounds) {
             missing = budget.zone_boolean(&missing, region, Operation::Difference)?;
             if missing.is_empty() {
                 break;
@@ -371,14 +395,12 @@ fn matching_evidence<'a>(
     let mut budget = Budget::new(MAX_EVIDENCE_BOOLEANS, canceled);
     for island in islands.filter(|island| island.net == net) {
         budget.scan()?;
-        if !cuts::near(report.projected_bounds_nm, bounds(island.region)?, cuts::BOUND_RESERVE_NM) {
-            continue;
-        }
+        let Some((region, _)) = island.material.candidate(report.projected_bounds_nm)? else { continue };
         let component = island.required_component()?;
         if report.matching.iter().any(|group| group.component == component) {
             continue;
         }
-        let overlap = budget.zone_boolean(projected, island.region, Operation::Intersection)?;
+        let overlap = budget.zone_boolean(projected, region, Operation::Intersection)?;
         if !overlap.is_empty() {
             if report.matching.len() == MAX_COMPONENTS {
                 return Err(Stop::WorkLimit);
@@ -403,17 +425,15 @@ fn deficit_evidence<'a>(
     let mut voids = missing.clone();
     for island in islands.filter(|island| island.net != net) {
         budget.scan()?;
-        if !cuts::near(missing_bounds, bounds(island.region)?, cuts::BOUND_RESERVE_NM) {
-            continue;
-        }
+        let Some((region, _)) = island.material.candidate(missing_bounds)? else { continue };
         if report.findings.len() == MAX_FINDINGS {
             return Err(Stop::WorkLimit);
         }
-        let overlap = budget.zone_boolean(missing, island.region, Operation::Intersection)?;
+        let overlap = budget.zone_boolean(missing, region, Operation::Intersection)?;
         if !overlap.is_empty() {
             append_findings(report, &budget, FindingKind::WrongNet { zone: island.zone, net: island.net }, &overlap)?;
             if !voids.is_empty() {
-                voids = budget.zone_boolean(&voids, island.region, Operation::Difference)?;
+                voids = budget.zone_boolean(&voids, region, Operation::Difference)?;
             }
         }
     }

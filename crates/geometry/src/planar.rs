@@ -294,6 +294,13 @@ impl Regions {
         })
     }
 
+    /// Conservative envelope of a single region without visiting its holes. Return `None`
+    /// for any other shape or if the outer loop exceeds this caller's work bound.
+    pub fn bounded_outer_bounds_nm(&self, max_segments: usize) -> Option<[f64; 4]> {
+        let [region] = self.regions.as_slice() else { return None };
+        (!region.outer.segs.is_empty() && region.outer.segs.len() <= max_segments).then(|| envelope_nm(bounds::loop_bounds(&region.outer)))
+    }
+
     /// Read every region's exact boundary in board nanometres, in the stored region, loop and
     /// segment order, without rounding or approximating any curve. Each region's outer loop is
     /// counter-clockwise and its holes clockwise, as the kernel stores them. Returns

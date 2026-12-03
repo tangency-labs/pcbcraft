@@ -69,7 +69,7 @@ fn profile_round_trip_observations_and_real_fill() {
     let selected = view(&s).zones().iter().find(|zone| zone.layer == layers[3]).unwrap().id;
     let (host, _, chunks) = pack(s.reference_check_job(&params).unwrap(), &s);
     assert_eq!(chunks.len(), 1);
-    assert_eq!(decode_island(&chunks[0], host.nonce, 0).unwrap().zone, selected);
+    assert_eq!(decode_island(&chunks[0], host.nonce, 0, track_envelope(&host.job.track)).unwrap().zone, selected);
     let (host, manifest, chunks) = pack(s.reference_check_job(&params).unwrap(), &s);
     let mut result = evaluate_zone_worker(&manifest.unwrap(), &chunks, &AtomicBool::new(false)).unwrap();
     result.rows[1].result.as_mut().unwrap().matching[0].zone = Uuid::from_u128(1);
@@ -223,7 +223,12 @@ fn scan_order_and_provenance_survive_wire() {
     let zone = Uuid::from_u128(17);
     let near = Regions::polygon(&[[-1_000_000, -1_000_000], [5_000_000, -1_000_000], [5_000_000, 1_000_000], [-1_000_000, 1_000_000]]).unwrap();
     let far = Regions::circle([9_000_000, 0], 1_000_000).unwrap();
-    let make = |region| coverage::ZoneIsland { zone, net: nets[0], component: Some(IslandComponent::Floating(247)), region };
+    let make = |region| coverage::ZoneIsland {
+        zone,
+        net: nets[0],
+        component: Some(IslandComponent::Floating(247)),
+        material: coverage::IslandMaterial::Profile(region),
+    };
     let inspect = |islands: Vec<coverage::ZoneIsland<'_>>| {
         let manifest = Manifest {
             version: VERSION,
@@ -231,8 +236,20 @@ fn scan_order_and_provenance_survive_wire() {
             track: track.clone(),
             rows: vec![RowSpec::Retained { net: nets[0], islands: islands.len() }],
         };
-        let chunks: Vec<_> =
-            islands.iter().enumerate().map(|(i, island)| encode_island(*island, manifest.nonce, i, MAX_CHUNK_BYTES).unwrap()).collect();
+        let chunks: Vec<_> = islands
+            .iter()
+            .enumerate()
+            .map(|(i, island)| {
+                let mut record = *island;
+                if let coverage::IslandMaterial::Profile(region) = record.material
+                    && let Some(bounds) = region.bounded_outer_bounds_nm(OUTER_SCAN_LIMIT).filter(|b| wire_outside(*b, track_envelope(&track)))
+                {
+                    record.material = coverage::IslandMaterial::OutsideProjection(bounds);
+                    record.component = None;
+                }
+                encode_island(record, manifest.nonce, i, MAX_CHUNK_BYTES).unwrap()
+            })
+            .collect();
         let calculated = evaluate_zone_worker(&encode_bounded(&manifest, MAX_MANIFEST_BYTES).unwrap(), &chunks, &AtomicBool::new(false)).unwrap();
         let native = coverage::analyze_islands(islands.into_iter(), &track, nets[0], None).unwrap();
         assert_eq!(calculated.rows[0].result.as_ref().unwrap(), &native);
@@ -244,4 +261,41 @@ fn scan_order_and_provenance_survive_wire() {
     assert_eq!(covered.matching[0].component, IslandComponent::Floating(247));
     let incomplete = inspect(std::iter::repeat_n(make(&far), 4_096).chain(std::iter::once(make(&near))).collect());
     assert_eq!(incomplete.state, coverage::State::Incomplete);
+    let foreign = coverage::ZoneIsland { net: nets[1], ..make(&far) };
+    let no_fill = inspect(vec![foreign; 4_096]);
+    assert_eq!(no_fill.state, coverage::State::Uncovered);
+    assert!(!no_fill.evidence_truncated);
+    assert_eq!(no_fill.findings[1].kind, coverage::FindingKind::NoZoneFill);
+    let limited = inspect(vec![foreign; 4_097]);
+    assert_eq!(limited.state, coverage::State::Uncovered);
+    assert!(limited.evidence_truncated);
+    assert_eq!(limited.findings.len(), 1);
+}
+
+/// A compact record is ordered but cannot stand in for candidate geometry or witness provenance.
+#[test]
+fn compact_island_requires_checked_separation_and_exact_wire_shape() {
+    let (s, layers, nets) = fixture();
+    let track = view(&s).tracks()[0].clone();
+    let projected = track_envelope(&track);
+    let marker = |distance| coverage::ZoneIsland {
+        zone: layers[0],
+        net: nets[0],
+        component: None,
+        material: coverage::IslandMaterial::OutsideProjection([projected[2] + distance, 0., projected[2] + 100., 1.]),
+    };
+    let nonce = layers[1];
+    let encode = |record| encode_island(record, nonce, 0, MAX_CHUNK_BYTES).unwrap();
+    let valid = encode(marker(80.));
+    let decode = |bytes: &[u8]| decode_island(bytes, nonce, 0, projected);
+    assert_eq!(valid.len(), ISLAND_HEADER + 32);
+    assert!(decode(&valid).is_ok());
+    for bad in [encode(marker(50.)), encode(marker(f64::NAN)), valid[..valid.len() - 1].to_vec(), [valid.clone(), vec![0]].concat()] {
+        assert!(matches!(decode(&bad), Err(ZoneWorkerError::Invalid)));
+    }
+    assert!(matches!(decode_island(&valid, nonce, 1, projected), Err(ZoneWorkerError::Invalid)));
+    assert!(matches!(decode_island(&valid, layers[2], 0, projected), Err(ZoneWorkerError::Invalid)));
+    let manifest = Manifest { version: VERSION - 1, nonce, track, rows: vec![RowSpec::Retained { net: nets[0], islands: 1 }] };
+    let bytes = encode_bounded(&manifest, MAX_MANIFEST_BYTES).unwrap();
+    assert_eq!(evaluate_zone_worker(&bytes, &[valid], &AtomicBool::new(false)).unwrap_err(), ZoneWorkerError::Invalid);
 }

@@ -8,7 +8,11 @@ use std::{
     io::{self, Write},
 };
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
+// More complex outers retain the existing metered serialization path, never an unbounded scan.
+const OUTER_SCAN_LIMIT: usize = 256;
+// Extra margin for the independently built capsule on host vs worker.
+const PROJECTION_PAD_NM: f64 = 2.;
 /// Maximum manifest bytes accepted by the isolated reference transport.
 pub const MAX_MANIFEST_BYTES: usize = 2 * 1024;
 /// Maximum bytes of one transferable analytic island.
@@ -68,6 +72,7 @@ pub struct ZoneWorkerPreparation {
     host: ZoneWorkerHost,
     cursor: Cursor,
     budget: SizeBudget,
+    projection: [f64; 4],
     state: PreparationState,
 }
 
@@ -184,10 +189,12 @@ impl Job {
             })
             .collect();
         let nonce = crate::fresh_id().map_err(|_| ZoneWorkerError::Invalid)?;
+        let projection = track_envelope(&self.track);
         Ok(ZoneWorkerPreparation {
             host: ZoneWorkerHost { job: self, nonce, rows },
             cursor: Cursor::default(),
             budget: SizeBudget::default(),
+            projection,
             state: PreparationState::Open,
         })
     }
@@ -228,8 +235,8 @@ impl ZoneWorkerPreparation {
         Ok(self.host)
     }
 
-    /// Preserve fill result order; do not drop or sort off-envelope islands. Even they
-    /// spend scan units in the proof. Unselected layers are never encoded.
+    /// Preserve fill result order. A distant island still spends the same ordered scan units
+    /// but needs only its checked envelope; unselected layers are never encoded.
     fn advance_current(&mut self) -> Result<ZoneWorkerDispatch, ZoneWorkerError> {
         let Some((_, target, basis)) = self.host.job.pending.as_slice().get(self.cursor.row) else {
             let manifest = if self.host.rows.is_empty() {
@@ -257,15 +264,22 @@ impl ZoneWorkerPreparation {
                     if zone.layer == target.layer
                         && let Some(island) = zone.islands.get(self.cursor.island)
                     {
-                        let island = coverage::ZoneIsland::from_fill(fill, self.cursor.zone, zone, self.cursor.island, island);
-                        let bytes = encode_island(island, self.host.nonce, self.budget.count, self.budget.chunk_limit()?)?;
+                        let mut record = coverage::ZoneIsland::from_fill(fill, self.cursor.zone, zone, self.cursor.island, island);
+                        if let Some(envelope) = island.region.bounded_outer_bounds_nm(OUTER_SCAN_LIMIT).filter(|b| wire_outside(*b, self.projection))
+                        {
+                            record.material = coverage::IslandMaterial::OutsideProjection(envelope);
+                            record.component = None;
+                        }
+                        let bytes = encode_island(record, self.host.nonce, self.budget.count, self.budget.chunk_limit()?)?;
                         self.budget.charge(bytes.len())?;
                         self.cursor.island += 1;
                         let row = &mut self.host.rows[self.cursor.computed];
                         if let RowSpec::Retained { islands, .. } = &mut row.spec {
                             *islands += 1;
                         }
-                        row.provenance.insert((island.net, island.zone, island.component));
+                        if matches!(record.material, coverage::IslandMaterial::Profile(_)) {
+                            row.provenance.insert((record.net, record.zone, record.component));
+                        }
                         return Ok(ZoneWorkerDispatch::Island(bytes));
                     }
                     self.cursor.zone += 1;
@@ -370,6 +384,7 @@ pub fn evaluate_zone_worker(manifest: &[u8], chunks: &[Vec<u8>], canceled: &Atom
     {
         return Err(ZoneWorkerError::Invalid);
     }
+    let projection = track_envelope(&manifest.track);
     let mut chunks = chunks.iter().enumerate();
     let mut rows = Vec::with_capacity(manifest.rows.len());
     for (index, spec) in manifest.rows.into_iter().enumerate() {
@@ -385,7 +400,7 @@ pub fn evaluate_zone_worker(manifest: &[u8], chunks: &[Vec<u8>], canceled: &Atom
                     .take(islands)
                     .map(|(ordinal, bytes)| {
                         check_canceled(canceled)?;
-                        decode_island(bytes, manifest.nonce, ordinal)
+                        decode_island(bytes, manifest.nonce, ordinal, projection)
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 coverage::analyze_islands(islands.iter().map(DecodedIsland::view), &manifest.track, net, Some(canceled))
@@ -464,17 +479,36 @@ fn has_expected_island(row: &HostRow, net: Uuid) -> bool {
     row.provenance.range((net, Uuid::nil(), None)..).next().is_some_and(|(owner, _, _)| *owner == net)
 }
 
-/// A capsule's envelope is known from its two ends and radius; the kernel may round one
-/// more nanometre outwards when converting from millimetres. This does not do a second proof.
-fn matches_track_bounds(bounds: [f64; 4], track: &Track) -> bool {
+/// Outward-rounded analytic extrema of the full-width capsule, independent of kernel readback.
+fn track_envelope(track: &Track) -> [f64; 4] {
     let radius = track.width_nm as f64 / 2.;
-    let expected = [
+    [
         (track.start.x_nm.min(track.end.x_nm) as f64 - radius).floor(),
         (track.start.y_nm.min(track.end.y_nm) as f64 - radius).floor(),
         (track.start.x_nm.max(track.end.x_nm) as f64 + radius).ceil(),
         (track.start.y_nm.max(track.end.y_nm) as f64 + radius).ceil(),
-    ];
-    bounds.into_iter().zip(expected).all(|(actual, expected)| (actual - expected).abs() <= 1.)
+    ]
+}
+
+/// Accept lightweight records only beyond the common near threshold of the complete capsule.
+fn wire_outside(bounds: [f64; 4], track: [f64; 4]) -> bool {
+    valid_bounds(
+        bounds,
+        [
+            -(pcbcraft_units::MAX_LENGTH_NM as f64),
+            -(pcbcraft_units::MAX_LENGTH_NM as f64),
+            pcbcraft_units::MAX_LENGTH_NM as f64,
+            pcbcraft_units::MAX_LENGTH_NM as f64,
+        ],
+    ) && !coverage::IslandMaterial::near(
+        bounds,
+        [track[0] - PROJECTION_PAD_NM, track[1] - PROJECTION_PAD_NM, track[2] + PROJECTION_PAD_NM, track[3] + PROJECTION_PAD_NM],
+    )
+}
+
+/// Permit one nanometre of outward rounding on the independent kernel projection.
+fn matches_track_bounds(bounds: [f64; 4], track: &Track) -> bool {
+    bounds.into_iter().zip(track_envelope(track)).all(|(actual, expected)| (actual - expected).abs() <= 1.)
 }
 
 /// Permit one nanometre of outward rounding in an independently clipped analytic witness.
@@ -492,10 +526,12 @@ fn valid_bounds(b: [f64; 4], projected: [f64; 4]) -> bool {
 /// Exact geometry is opaque inside each binary chunk; framing avoids JSON byte-array inflation.
 fn encode_island(island: coverage::ZoneIsland<'_>, nonce: Uuid, ordinal: usize, limit: usize) -> Result<Vec<u8>, ZoneWorkerError> {
     let mut writer = BoundedWriter::new(limit);
-    let (tag, id) = match island.component {
-        None => (0, 0),
-        Some(IslandComponent::Copper(id)) => (1, id),
-        Some(IslandComponent::Floating(id)) => (2, id),
+    let (tag, id) = match (island.material, island.component) {
+        (coverage::IslandMaterial::OutsideProjection(_), None) => (3, 0),
+        (coverage::IslandMaterial::OutsideProjection(_), Some(_)) => return Err(ZoneWorkerError::Invalid),
+        (_, None) => (0, 0),
+        (_, Some(IslandComponent::Copper(id))) => (1, id),
+        (_, Some(IslandComponent::Floating(id))) => (2, id),
     };
     let ordinal = u16::try_from(ordinal).map_err(|_| ZoneWorkerError::Limit)?;
     let id = u32::try_from(id).map_err(|_| ZoneWorkerError::Limit)?;
@@ -506,8 +542,14 @@ fn encode_island(island: coverage::ZoneIsland<'_>, nonce: Uuid, ordinal: usize, 
         .and_then(|()| writer.write_all(island.net.as_bytes()))
         .and_then(|()| writer.write_all(&[tag]))
         .and_then(|()| writer.write_all(&id.to_le_bytes()));
-    if header.is_err() || island.region.write_exact_worker(&mut writer).is_err() {
-        return Err(writer.error());
+    header.map_err(|_| writer.error())?;
+    match island.material {
+        coverage::IslandMaterial::Profile(region) => region.write_exact_worker(&mut writer).map_err(|_| writer.error())?,
+        coverage::IslandMaterial::OutsideProjection(bounds) => {
+            for bound in bounds {
+                writer.write_all(&bound.to_le_bytes()).map_err(|_| writer.error())?;
+            }
+        }
     }
     Ok(writer.bytes)
 }
@@ -516,18 +558,27 @@ struct DecodedIsland {
     zone: Uuid,
     net: Uuid,
     component: Option<IslandComponent>,
-    region: Regions,
+    material: DecodedMaterial,
+}
+
+enum DecodedMaterial {
+    Profile(Regions),
+    OutsideProjection([f64; 4]),
 }
 
 impl DecodedIsland {
     /// Borrow the neutral analytic input consumed by the shared proof.
     fn view(&self) -> coverage::ZoneIsland<'_> {
-        coverage::ZoneIsland { zone: self.zone, net: self.net, component: self.component, region: &self.region }
+        let material = match &self.material {
+            DecodedMaterial::Profile(region) => coverage::IslandMaterial::Profile(region),
+            DecodedMaterial::OutsideProjection(bounds) => coverage::IslandMaterial::OutsideProjection(*bounds),
+        };
+        coverage::ZoneIsland { zone: self.zone, net: self.net, component: self.component, material }
     }
 }
 
 /// Reject foreign request chunks, missing/reordered records and malformed analytic payloads.
-fn decode_island(bytes: &[u8], nonce: Uuid, ordinal: usize) -> Result<DecodedIsland, ZoneWorkerError> {
+fn decode_island(bytes: &[u8], nonce: Uuid, ordinal: usize, projection: [f64; 4]) -> Result<DecodedIsland, ZoneWorkerError> {
     let Some((header, profile)) = bytes.split_first_chunk::<ISLAND_HEADER>() else { return Err(ZoneWorkerError::Invalid) };
     let mut fields = header.as_slice();
     if Uuid::from_bytes(read_field(&mut fields)?) != nonce {
@@ -542,16 +593,30 @@ fn decode_island(bytes: &[u8], nonce: Uuid, ordinal: usize) -> Result<DecodedIsl
         0 if id == 0 => None,
         1 => Some(IslandComponent::Copper(id)),
         2 => Some(IslandComponent::Floating(id)),
+        3 if id == 0 => None,
         _ => return Err(ZoneWorkerError::Invalid),
     };
     if usize::from(encoded_ordinal) != ordinal || zone.is_nil() || net.is_nil() {
         return Err(ZoneWorkerError::Invalid);
     }
-    let region = Regions::from_exact_worker_bytes(profile).map_err(|_| ZoneWorkerError::Invalid)?;
-    if region.region_count() != 1 {
-        return Err(ZoneWorkerError::Invalid);
-    }
-    Ok(DecodedIsland { zone, net, component, region })
+    let material = if tag == 3 {
+        let mut data = profile;
+        let mut bounds = [0.; 4];
+        for bound in &mut bounds {
+            *bound = f64::from_le_bytes(read_field(&mut data)?);
+        }
+        if !data.is_empty() || !wire_outside(bounds, projection) {
+            return Err(ZoneWorkerError::Invalid);
+        }
+        DecodedMaterial::OutsideProjection(bounds)
+    } else {
+        let region = Regions::from_exact_worker_bytes(profile).map_err(|_| ZoneWorkerError::Invalid)?;
+        if region.region_count() != 1 {
+            return Err(ZoneWorkerError::Invalid);
+        }
+        DecodedMaterial::Profile(region)
+    };
+    Ok(DecodedIsland { zone, net, component, material })
 }
 
 /// Consume one fixed-width field without unchecked slice indexing.
