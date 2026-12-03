@@ -4250,6 +4250,88 @@
         "type": "object"
       }
     },
+    "pcb.apply_plane_zone": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "acceptance": {
+            "description": "Exact acceptance digest from pcb.preview_plane_zone",
+            "type": "string"
+          },
+          "board": {
+            "description": "Board UUID from inspection; omission uses the single-board compatibility default",
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "description": "Revision returned by inspect_project",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "layer": {
+            "description": "Reviewed copper layer UUID",
+            "format": "uuid",
+            "type": "string"
+          },
+          "options": {
+            "additionalProperties": false,
+            "description": "Identical zone options to the reviewed preview",
+            "properties": {
+              "clearance_nm": {
+                "maximum": 10000000,
+                "minimum": 10000,
+                "type": "integer"
+              },
+              "connection": {
+                "enum": [
+                  "thermal",
+                  "solid",
+                  "none"
+                ]
+              },
+              "min_island_area_nm2": {
+                "maximum": 1000000000000000000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "priority": {
+                "maximum": 1000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "remove_unconnected_islands": {
+                "type": "boolean"
+              },
+              "spoke_width_nm": {
+                "maximum": 10000000,
+                "minimum": 10000,
+                "type": "integer"
+              },
+              "thermal_gap_nm": {
+                "maximum": 10000000,
+                "minimum": 10000,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "priority",
+              "thermal_gap_nm",
+              "spoke_width_nm",
+              "connection",
+              "min_island_area_nm2"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "board",
+          "expected_revision",
+          "layer",
+          "acceptance"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.apply_update": {
       "params": {
         "additionalProperties": false,
@@ -4436,6 +4518,40 @@
           }
         },
         "required": [],
+        "type": "object"
+      }
+    },
+    "pcb.check_reference_copper": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "description": "Board UUID from inspection; omission uses the single-board compatibility default",
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "description": "Revision returned by inspect_project",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "profile": {
+            "description": "Board-local reference profile UUID from board inspection",
+            "format": "uuid",
+            "type": "string"
+          },
+          "track": {
+            "description": "Straight track UUID on the addressed board",
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "board",
+          "track",
+          "profile",
+          "expected_revision"
+        ],
         "type": "object"
       }
     },
@@ -7780,18 +7896,165 @@
         "additionalProperties": false,
         "properties": {
           "board": {
+            "description": "Board UUID from inspection; omission uses the single-board compatibility default",
             "format": "uuid",
             "type": "string"
           },
           "expected_revision": {
+            "description": "Revision returned by inspect_project",
             "minimum": 0,
             "type": "integer"
           },
+          "reference_intent": {
+            "additionalProperties": false,
+            "description": "Board-local plane defaults and signal reference profiles. Omitted preserves intent; empty object clears it.",
+            "properties": {
+              "plane_defaults": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "layer": {
+                      "format": "uuid",
+                      "not": {
+                        "const": "00000000-0000-0000-0000-000000000000"
+                      },
+                      "type": "string"
+                    },
+                    "net": {
+                      "format": "uuid",
+                      "not": {
+                        "const": "00000000-0000-0000-0000-000000000000"
+                      },
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "layer",
+                    "net"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 64,
+                "type": "array"
+              },
+              "profiles": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "id": {
+                      "format": "uuid",
+                      "not": {
+                        "const": "00000000-0000-0000-0000-000000000000"
+                      },
+                      "type": "string"
+                    },
+                    "name": {
+                      "maxLength": 80,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "signals": {
+                      "items": {
+                        "additionalProperties": false,
+                        "anyOf": [
+                          {
+                            "required": [
+                              "above"
+                            ]
+                          },
+                          {
+                            "required": [
+                              "below"
+                            ]
+                          }
+                        ],
+                        "properties": {
+                          "above": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "layer": {
+                                "format": "uuid",
+                                "not": {
+                                  "const": "00000000-0000-0000-0000-000000000000"
+                                },
+                                "type": "string"
+                              },
+                              "net": {
+                                "format": "uuid",
+                                "not": {
+                                  "const": "00000000-0000-0000-0000-000000000000"
+                                },
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "layer",
+                              "net"
+                            ],
+                            "type": "object"
+                          },
+                          "below": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "layer": {
+                                "format": "uuid",
+                                "not": {
+                                  "const": "00000000-0000-0000-0000-000000000000"
+                                },
+                                "type": "string"
+                              },
+                              "net": {
+                                "format": "uuid",
+                                "not": {
+                                  "const": "00000000-0000-0000-0000-000000000000"
+                                },
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "layer",
+                              "net"
+                            ],
+                            "type": "object"
+                          },
+                          "signal_layer": {
+                            "format": "uuid",
+                            "not": {
+                              "const": "00000000-0000-0000-0000-000000000000"
+                            },
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "signal_layer"
+                        ],
+                        "type": "object"
+                      },
+                      "maxItems": 64,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "name",
+                    "signals"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 128,
+                "type": "array"
+              }
+            },
+            "type": "object"
+          },
           "resolve_existing_footprints": {
+            "description": "Explicitly consent to compatible front/all-copper span changes",
             "type": "boolean"
           },
           "setup": {
             "additionalProperties": false,
+            "description": "Complete candidate setup to review",
             "properties": {
               "layers": {
                 "items": {
@@ -7872,11 +8135,13 @@
                             ]
                           },
                           "cte_ppb_per_k": {
+                            "description": "Readers require parsed integer-kind JSON numbers; decimal/exponent spellings (including -0) are refused even when JSON Schema considers their values integral.",
                             "maximum": 10000000,
                             "minimum": -1000000,
                             "type": "integer"
                           },
                           "from_milli_c": {
+                            "description": "Readers require parsed integer-kind JSON numbers; decimal/exponent spellings (including -0) are refused even when JSON Schema considers their values integral.",
                             "maximum": 1000000,
                             "minimum": -273149,
                             "type": "integer"
@@ -7917,6 +8182,7 @@
                             "type": "object"
                           },
                           "to_milli_c": {
+                            "description": "Readers require parsed integer-kind JSON numbers; decimal/exponent spellings (including -0) are refused even when JSON Schema considers their values integral.",
                             "maximum": 1000000,
                             "minimum": -273149,
                             "type": "integer"
@@ -7957,6 +8223,7 @@
                             ]
                           },
                           "cti_v": {
+                            "description": "Readers require parsed integer-kind JSON numbers; decimal/exponent spellings (including -0) are refused even when JSON Schema considers their values integral.",
                             "maximum": 1000,
                             "minimum": 1,
                             "type": "integer"
@@ -8139,6 +8406,7 @@
                             ]
                           },
                           "breakdown_v": {
+                            "description": "Readers require parsed integer-kind JSON numbers; decimal/exponent spellings (including -0) are refused even when JSON Schema considers their values integral.",
                             "maximum": 10000000,
                             "minimum": 1,
                             "type": "integer"
@@ -8173,6 +8441,7 @@
                             "type": "object"
                           },
                           "specimen_thickness_nm": {
+                            "description": "Readers require parsed integer-kind JSON numbers; decimal/exponent spellings (including -0) are refused even when JSON Schema considers their values integral.",
                             "maximum": 100000000,
                             "minimum": 1,
                             "type": "integer"
@@ -8329,6 +8598,7 @@
                             ]
                           },
                           "conductivity_mw_per_m_k": {
+                            "description": "Readers require parsed integer-kind JSON numbers; decimal/exponent spellings (including -0) are refused even when JSON Schema considers their values integral.",
                             "maximum": 10000000,
                             "minimum": 1,
                             "type": "integer"
@@ -8363,6 +8633,7 @@
                             "type": "object"
                           },
                           "temperature_milli_c": {
+                            "description": "Readers require parsed integer-kind JSON numbers; decimal/exponent spellings (including -0) are refused even when JSON Schema considers their values integral.",
                             "maximum": 1000000,
                             "minimum": -273149,
                             "type": "integer"
@@ -8393,16 +8664,19 @@
                 "additionalProperties": false,
                 "properties": {
                   "declared_minimum_thickness_nm": {
+                    "description": "The native reader requires parsed integer-kind numbers; decimal/exponent spellings (including -0) are refused, although JSON Schema counts integral values such as 1.0 as integers.",
                     "maximum": 100000000,
                     "minimum": 1,
                     "type": "integer"
                   },
                   "finished_thickness_nm": {
+                    "description": "The native reader requires parsed integer-kind numbers; decimal/exponent spellings (including -0) are refused, although JSON Schema counts integral values such as 1.0 as integers.",
                     "maximum": 100000000,
                     "minimum": 1,
                     "type": "integer"
                   },
                   "finished_thickness_tolerance_nm": {
+                    "description": "The native reader requires parsed integer-kind numbers; decimal/exponent spellings (including -0) are refused, although JSON Schema counts integral values such as 1.0 as integers.",
                     "maximum": 100000000,
                     "minimum": 0,
                     "type": "integer"
@@ -8455,11 +8729,13 @@
                               "minProperties": 1,
                               "properties": {
                                 "thickness_nm": {
+                                  "description": "The native reader requires parsed integer-kind numbers; decimal/exponent spellings (including -0) are refused, although JSON Schema counts integral values such as 1.0 as integers.",
                                   "maximum": 100000000,
                                   "minimum": 1,
                                   "type": "integer"
                                 },
                                 "weight_milli_oz": {
+                                  "description": "The native reader requires parsed integer-kind numbers; decimal/exponent spellings (including -0) are refused, although JSON Schema counts integral values such as 1.0 as integers.",
                                   "maximum": 100000,
                                   "minimum": 1,
                                   "type": "integer"
@@ -8495,6 +8771,7 @@
                               "type": "integer"
                             },
                             "thickness_tolerance_nm": {
+                              "description": "The native reader requires parsed integer-kind numbers; decimal/exponent spellings (including -0) are refused, although JSON Schema counts integral values such as 1.0 as integers.",
                               "maximum": 100000000,
                               "minimum": 0,
                               "type": "integer"
@@ -8665,6 +8942,7 @@
           },
           "silkscreen": {
             "additionalProperties": false,
+            "description": "Board print settings reviewed with setup",
             "properties": {
               "pad_clearance_nm": {
                 "maximum": 10000000,
@@ -8693,6 +8971,83 @@
         "required": [
           "setup",
           "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
+    "pcb.preview_plane_zone": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "description": "Board UUID from inspection; omission uses the single-board compatibility default",
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "description": "Revision returned by inspect_project",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "layer": {
+            "description": "Copper layer UUID with a plane-net default",
+            "format": "uuid",
+            "type": "string"
+          },
+          "options": {
+            "additionalProperties": false,
+            "description": "Complete ordinary zone settings; omitted uses defaults",
+            "properties": {
+              "clearance_nm": {
+                "maximum": 10000000,
+                "minimum": 10000,
+                "type": "integer"
+              },
+              "connection": {
+                "enum": [
+                  "thermal",
+                  "solid",
+                  "none"
+                ]
+              },
+              "min_island_area_nm2": {
+                "maximum": 1000000000000000000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "priority": {
+                "maximum": 1000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "remove_unconnected_islands": {
+                "type": "boolean"
+              },
+              "spoke_width_nm": {
+                "maximum": 10000000,
+                "minimum": 10000,
+                "type": "integer"
+              },
+              "thermal_gap_nm": {
+                "maximum": 10000000,
+                "minimum": 10000,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "priority",
+              "thermal_gap_nm",
+              "spoke_width_nm",
+              "connection",
+              "min_island_area_nm2"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "board",
+          "expected_revision",
+          "layer"
         ],
         "type": "object"
       }
@@ -9170,21 +9525,169 @@
         "additionalProperties": false,
         "properties": {
           "board": {
+            "description": "Board UUID from inspection; omission uses the single-board compatibility default",
             "format": "uuid",
             "type": "string"
           },
           "expected_revision": {
+            "description": "Revision returned by inspect_project",
             "minimum": 0,
             "type": "integer"
           },
           "plan_token": {
+            "description": "Current session's setup preview token; candidate and consent must match",
             "type": "string"
           },
+          "reference_intent": {
+            "additionalProperties": false,
+            "description": "Board-local plane defaults and signal reference profiles. Omitted preserves intent; empty object clears it.",
+            "properties": {
+              "plane_defaults": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "layer": {
+                      "format": "uuid",
+                      "not": {
+                        "const": "00000000-0000-0000-0000-000000000000"
+                      },
+                      "type": "string"
+                    },
+                    "net": {
+                      "format": "uuid",
+                      "not": {
+                        "const": "00000000-0000-0000-0000-000000000000"
+                      },
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "layer",
+                    "net"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 64,
+                "type": "array"
+              },
+              "profiles": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "id": {
+                      "format": "uuid",
+                      "not": {
+                        "const": "00000000-0000-0000-0000-000000000000"
+                      },
+                      "type": "string"
+                    },
+                    "name": {
+                      "maxLength": 80,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "signals": {
+                      "items": {
+                        "additionalProperties": false,
+                        "anyOf": [
+                          {
+                            "required": [
+                              "above"
+                            ]
+                          },
+                          {
+                            "required": [
+                              "below"
+                            ]
+                          }
+                        ],
+                        "properties": {
+                          "above": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "layer": {
+                                "format": "uuid",
+                                "not": {
+                                  "const": "00000000-0000-0000-0000-000000000000"
+                                },
+                                "type": "string"
+                              },
+                              "net": {
+                                "format": "uuid",
+                                "not": {
+                                  "const": "00000000-0000-0000-0000-000000000000"
+                                },
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "layer",
+                              "net"
+                            ],
+                            "type": "object"
+                          },
+                          "below": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "layer": {
+                                "format": "uuid",
+                                "not": {
+                                  "const": "00000000-0000-0000-0000-000000000000"
+                                },
+                                "type": "string"
+                              },
+                              "net": {
+                                "format": "uuid",
+                                "not": {
+                                  "const": "00000000-0000-0000-0000-000000000000"
+                                },
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "layer",
+                              "net"
+                            ],
+                            "type": "object"
+                          },
+                          "signal_layer": {
+                            "format": "uuid",
+                            "not": {
+                              "const": "00000000-0000-0000-0000-000000000000"
+                            },
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "signal_layer"
+                        ],
+                        "type": "object"
+                      },
+                      "maxItems": 64,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "name",
+                    "signals"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 128,
+                "type": "array"
+              }
+            },
+            "type": "object"
+          },
           "resolve_existing_footprints": {
+            "description": "Explicitly adopt changed front/all-copper spans while retaining surviving layer roles and identities",
             "type": "boolean"
           },
           "setup": {
             "additionalProperties": false,
+            "description": "Complete setup from inspection; lengths are exact integer nanometers",
             "properties": {
               "layers": {
                 "items": {
@@ -9265,11 +9768,13 @@
                             ]
                           },
                           "cte_ppb_per_k": {
+                            "description": "Readers require parsed integer-kind JSON numbers; decimal/exponent spellings (including -0) are refused even when JSON Schema considers their values integral.",
                             "maximum": 10000000,
                             "minimum": -1000000,
                             "type": "integer"
                           },
                           "from_milli_c": {
+                            "description": "Readers require parsed integer-kind JSON numbers; decimal/exponent spellings (including -0) are refused even when JSON Schema considers their values integral.",
                             "maximum": 1000000,
                             "minimum": -273149,
                             "type": "integer"
@@ -9310,6 +9815,7 @@
                             "type": "object"
                           },
                           "to_milli_c": {
+                            "description": "Readers require parsed integer-kind JSON numbers; decimal/exponent spellings (including -0) are refused even when JSON Schema considers their values integral.",
                             "maximum": 1000000,
                             "minimum": -273149,
                             "type": "integer"
@@ -9350,6 +9856,7 @@
                             ]
                           },
                           "cti_v": {
+                            "description": "Readers require parsed integer-kind JSON numbers; decimal/exponent spellings (including -0) are refused even when JSON Schema considers their values integral.",
                             "maximum": 1000,
                             "minimum": 1,
                             "type": "integer"
@@ -9532,6 +10039,7 @@
                             ]
                           },
                           "breakdown_v": {
+                            "description": "Readers require parsed integer-kind JSON numbers; decimal/exponent spellings (including -0) are refused even when JSON Schema considers their values integral.",
                             "maximum": 10000000,
                             "minimum": 1,
                             "type": "integer"
@@ -9566,6 +10074,7 @@
                             "type": "object"
                           },
                           "specimen_thickness_nm": {
+                            "description": "Readers require parsed integer-kind JSON numbers; decimal/exponent spellings (including -0) are refused even when JSON Schema considers their values integral.",
                             "maximum": 100000000,
                             "minimum": 1,
                             "type": "integer"
@@ -9722,6 +10231,7 @@
                             ]
                           },
                           "conductivity_mw_per_m_k": {
+                            "description": "Readers require parsed integer-kind JSON numbers; decimal/exponent spellings (including -0) are refused even when JSON Schema considers their values integral.",
                             "maximum": 10000000,
                             "minimum": 1,
                             "type": "integer"
@@ -9756,6 +10266,7 @@
                             "type": "object"
                           },
                           "temperature_milli_c": {
+                            "description": "Readers require parsed integer-kind JSON numbers; decimal/exponent spellings (including -0) are refused even when JSON Schema considers their values integral.",
                             "maximum": 1000000,
                             "minimum": -273149,
                             "type": "integer"
@@ -9786,16 +10297,19 @@
                 "additionalProperties": false,
                 "properties": {
                   "declared_minimum_thickness_nm": {
+                    "description": "The native reader requires parsed integer-kind numbers; decimal/exponent spellings (including -0) are refused, although JSON Schema counts integral values such as 1.0 as integers.",
                     "maximum": 100000000,
                     "minimum": 1,
                     "type": "integer"
                   },
                   "finished_thickness_nm": {
+                    "description": "The native reader requires parsed integer-kind numbers; decimal/exponent spellings (including -0) are refused, although JSON Schema counts integral values such as 1.0 as integers.",
                     "maximum": 100000000,
                     "minimum": 1,
                     "type": "integer"
                   },
                   "finished_thickness_tolerance_nm": {
+                    "description": "The native reader requires parsed integer-kind numbers; decimal/exponent spellings (including -0) are refused, although JSON Schema counts integral values such as 1.0 as integers.",
                     "maximum": 100000000,
                     "minimum": 0,
                     "type": "integer"
@@ -9848,11 +10362,13 @@
                               "minProperties": 1,
                               "properties": {
                                 "thickness_nm": {
+                                  "description": "The native reader requires parsed integer-kind numbers; decimal/exponent spellings (including -0) are refused, although JSON Schema counts integral values such as 1.0 as integers.",
                                   "maximum": 100000000,
                                   "minimum": 1,
                                   "type": "integer"
                                 },
                                 "weight_milli_oz": {
+                                  "description": "The native reader requires parsed integer-kind numbers; decimal/exponent spellings (including -0) are refused, although JSON Schema counts integral values such as 1.0 as integers.",
                                   "maximum": 100000,
                                   "minimum": 1,
                                   "type": "integer"
@@ -9888,6 +10404,7 @@
                               "type": "integer"
                             },
                             "thickness_tolerance_nm": {
+                              "description": "The native reader requires parsed integer-kind numbers; decimal/exponent spellings (including -0) are refused, although JSON Schema counts integral values such as 1.0 as integers.",
                               "maximum": 100000000,
                               "minimum": 0,
                               "type": "integer"
@@ -10058,6 +10575,7 @@
           },
           "silkscreen": {
             "additionalProperties": false,
+            "description": "Board print settings to apply atomically with setup",
             "properties": {
               "pad_clearance_nm": {
                 "maximum": 10000000,

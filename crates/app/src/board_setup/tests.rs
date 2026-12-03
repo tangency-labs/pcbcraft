@@ -952,3 +952,6 @@ fn first_board_setup_rejects_invalid_fields_without_creating_ownership() {
     let target = h.state().session.project().unwrap().board_target().unwrap();
     assert_eq!(h.state().session.project().unwrap().board_view(target).unwrap().silkscreen().text_height_nm, 2_000_000);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+mod reference;

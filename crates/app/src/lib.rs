@@ -28,6 +28,8 @@ mod board_panels;
 mod board_presets;
 mod board_properties;
 mod board_reference;
+#[cfg(not(target_arch = "wasm32"))]
+mod board_reference_check;
 mod board_rules;
 mod board_setup;
 mod board_tracks;
@@ -2429,7 +2431,12 @@ impl PcbApp {
         // An idle Escape dismisses the shared probe before touching local edit selection.
         let idle = match self.views.active.workspace {
             Workspace::Schematic => self.views.active.schematic.tool.is_none(),
-            Workspace::Board => !board_clipboard::busy(&self.views.active.board) && !self.views.active.board.drc.pending(),
+            Workspace::Board => {
+                let idle = !board_clipboard::busy(&self.views.active.board) && !self.views.active.board.drc.pending();
+                #[cfg(not(target_arch = "wasm32"))]
+                let idle = idle && !self.views.active.board.reference_check.pending();
+                idle
+            }
         };
         if idle
             && !self.home
@@ -2461,6 +2468,11 @@ impl PcbApp {
             self.consume_inspection_edit_keys(ctx);
             if self.views.active.board.drc.pending() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
                 self.views.active.board.drc.cancel();
+                return;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.views.active.board.reference_check.pending() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                self.views.active.board.reference_check.cancel();
                 return;
             }
             // Ctrl temporarily bypasses the routing grid while these tool controls stay available.
@@ -2990,7 +3002,7 @@ impl PcbApp {
             }
             Some(Ok(Some(request))) => request,
         };
-        if self.defer_design_check(ctx, request.body()) {
+        if self.defer_read_check(request.body()) {
             self.start_remote_check(ctx, request, false);
             return;
         }
@@ -3135,6 +3147,10 @@ impl PcbApp {
         self.poll_copper_preparations(&ctx);
         self.poll_zone_fills(&ctx);
         for view in self.views.all_mut() {
+            #[cfg(not(target_arch = "wasm32"))]
+            if view.board.reference_check.poll(&self.session, view.board.target) {
+                ctx.request_repaint_after(std::time::Duration::from_millis(8));
+            }
             if view.board.drc.poll(&self.session, view.board.target) {
                 ctx.request_repaint_after(std::time::Duration::from_millis(8));
             }

@@ -1156,6 +1156,85 @@ fn named_board_actions_refill_zones() {
     }
 }
 
+/// A selected straight track can be checked and located through named controls. Removing
+/// derived pours at the same revision disables the old finding and yields unavailable evidence.
+#[test]
+fn named_reference_copper_check_locates_and_rejects_a_stale_fill() {
+    use pcbcraft_engine::{
+        ADD_TRACKS, REFILL_ZONES, SET_BOARD_SETUP, UNFILL_ZONES,
+        board::{reference_check::CHECK, zones::SET_ZONE},
+        persistence::encode_documents,
+    };
+    let mut h = crate::tests::fill_harness();
+    h.set_size(egui::vec2(1600., 850.));
+    let inspected = h.state().session.inspect();
+    let board = inspected["project"]["boards"][0]["id"].clone();
+    let front = inspected["project"]["boards"][0]["zones"][0]["layer"].clone();
+    let net = inspected["project"]["boards"][0]["zones"][0]["net"].clone();
+    let setup = inspected["project"]["board"]["setup"].clone();
+    let back = setup["stackup"]["strata"].as_array().unwrap().last().unwrap()["layer"].clone();
+    let profile = uuid::Uuid::from_u128(101);
+    let execute = |h: &mut Harness<'_, PcbApp>, id, mut params: Value| {
+        if !matches!(id, REFILL_ZONES | UNFILL_ZONES) {
+            params["expected_revision"] = json!(h.state().session.revision());
+        }
+        h.state_mut().session.execute(id, &params).unwrap()
+    };
+    execute(
+        &mut h,
+        SET_BOARD_SETUP,
+        json!({"board":board,"setup":setup,"reference_intent":{"profiles":[{
+            "id":profile,"name":"Front reference","signals":[{"signal_layer":back,"above":{"layer":front,"net":net}}]
+        }]}}),
+    );
+    // Shrink only the front zone; leave the back track clear of board edges and pads.
+    let zone = inspected["project"]["boards"][0]["zones"][0]["id"].clone();
+    let points = [[0, -4000000], [14000000, -4000000], [14000000, 6000000], [0, 6000000]].map(|[x_nm, y_nm]| json!({"x_nm":x_nm,"y_nm":y_nm}));
+    execute(&mut h, SET_ZONE, json!({"board":board,"zone":zone,"points":points}));
+    execute(
+        &mut h,
+        ADD_TRACKS,
+        json!({"board":board,"layer":back,"width_nm":250000,"points":[{"x_nm":-3000000,"y_nm":-2000000},{"x_nm":3000000,"y_nm":-2000000}]}),
+    );
+    execute(&mut h, REFILL_ZONES, json!({"board":board}));
+    let track: uuid::Uuid = serde_json::from_value(h.state().session.inspect()["project"]["boards"][0]["tracks"][0]["id"].clone()).unwrap();
+    let report = execute(&mut h, CHECK, json!({"board":board,"track":track,"profile":profile}));
+    let geometry = &report["reference_copper"]["references"][0]["geometry"];
+    assert_eq!(geometry["state"], "uncovered", "{report}");
+    let revision = h.state().session.revision();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    h.state_mut().views.active.board.tracks.selected = [track].into();
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.run();
+    click_handle(&mut h, "tab:Analyze");
+    click_handle(&mut h, "toolbar:Checks:Reference copper");
+    click_handle(&mut h, "reference_copper:profile");
+    click_handle(&mut h, &format!("reference_copper:profile:{profile}"));
+    click_handle(&mut h, "reference_copper:check");
+    let locate = format!("reference_copper:locate:{}:0", front.as_str().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while command(&mut h, "ui.at", json!({"window":0,"handle":locate})).is_err() {
+        assert!(Instant::now() < deadline, "Reference result did not expose gap location");
+        tick(&mut h);
+        std::thread::yield_now();
+    }
+    click_handle(&mut h, &locate);
+    let state = h.state();
+    let target = state.views.active.board.target.unwrap();
+    assert!(state.views.active.board.reference_check.marker(&state.session, target).is_some());
+    execute(&mut h, UNFILL_ZONES, json!({"board":board}));
+    let state = h.state();
+    assert!(state.views.active.board.reference_check.marker(&state.session, target).is_none());
+    h.run();
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":locate})).is_err());
+    let unfilled = execute(&mut h, CHECK, json!({"board":board,"track":track,"profile":profile}));
+    assert_eq!(unfilled["reference_copper"]["references"][0]["status"], "unavailable");
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
 /// The same page and draft actions work through the rail and compact Board Setup chooser.
 #[test]
 fn named_board_setup_pages_stage_and_apply_copper_layers() {

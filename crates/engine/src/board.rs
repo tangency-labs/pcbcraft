@@ -49,10 +49,13 @@ pub mod pad_groups;
 pub mod pad_process;
 pub mod padstack;
 mod pair_index;
+pub mod plane_zone;
 pub mod post_machining;
 pub mod power;
 pub mod ratsnest;
 pub mod reference;
+pub mod reference_check;
+pub mod reference_intent;
 pub mod route;
 pub mod rules;
 pub mod setup;
@@ -483,6 +486,8 @@ pub(crate) struct Board {
     pub(crate) outline: Option<outline::Outline>,
     pub(crate) drawings: Option<drawing::Drawings>,
     pub(crate) setup: Option<setup::BoardSetup>,
+    /// Board-specific defaults and profiles are not part of the portable physical stackup.
+    pub(crate) reference_intent: Arc<reference_intent::ReferenceIntent>,
     pub(crate) silkscreen: Option<silkscreen::Settings>,
     pub(crate) rules: Option<rules::Settings>,
     /// The named origin outputs are measured from; absent boards use board zero.

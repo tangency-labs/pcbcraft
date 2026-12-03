@@ -1,9 +1,11 @@
 //! Disposable review of a complete setup candidate through the ordinary setup validator.
 
-use super::{BoardSetup, Layer};
+use super::{BoardSetup, Layer, SetupRequest};
 use crate::{CommandError, Project, Session, board::view::CopperLayers};
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{self, Write},
@@ -29,6 +31,9 @@ pub struct SetupChanges {
     pub affected_groups: Vec<super::groups::UserLayerGroup>,
     /// Memberships discarded during normalization, keyed by proposed group UUID.
     pub pruned_group_memberships: Vec<super::groups::PrunedGroupMembership>,
+    /// Complete replacement when intent changes; `{}` means clear, omission means unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference_intent: Option<crate::board::reference_intent::ReferenceIntent>,
 }
 
 /// A surviving copper layer whose one-based physical position changes.
@@ -73,7 +78,7 @@ pub struct SetupPreview {
 pub(crate) struct CachedPreview {
     snapshot: Arc<Project>,
     opening: u64,
-    request: Value,
+    request: SetupRequest,
     report: SetupPreview,
 }
 
@@ -96,14 +101,13 @@ impl Session {
     /// capability. A refusal is review data; malformed candidates and stale revisions are errors.
     pub(crate) fn preview_board_setup(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
-        let (setup, pruned) = super::groups::candidate(self.open_project()?, &params["setup"])?;
-        let request = setup_request(&setup, params)?;
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
+        let (request, pruned) = SetupRequest::parse(&snapshot, params)?;
         let before = snapshot.board_setup().ok_or_else(|| CommandError::Unavailable("initialize board setup first".into()))?;
         let target = snapshot.resolve_board(params.get("board").and_then(Value::as_str))?;
-        let changes = changes(&snapshot, before, &setup, pruned)?;
+        let changes = changes(&snapshot, before, &request, pruned)?;
         let refusal = self
-            .board_setup_candidate(params)
+            .board_setup_candidate(&snapshot, &request)
             .and_then(|candidate| candidate.map(|project| self.prepare_change(project)).transpose())
             .err()
             .map(refusal);
@@ -112,7 +116,7 @@ impl Session {
             revision: self.revision(),
             project: target.project,
             board: target.board,
-            requires_populated_board_consent: !snapshot.board.footprints().is_empty() && !before.same_topology(&setup),
+            requires_populated_board_consent: !snapshot.board.footprints().is_empty() && !before.same_topology(&request.setup),
             can_apply: refusal.is_none(),
             refusal,
             changes,
@@ -123,9 +127,9 @@ impl Session {
         Ok(())
     }
 
-    /// Check optional review authority before any adoption. The token freezes the complete
-    /// canonical setup, consent and silkscreen request; it cannot authorize a different candidate.
-    pub(crate) fn validate_board_setup_token(&self, params: &Value) -> Result<(), CommandError> {
+    /// Check optional review authority before any adoption. The token freezes the canonical
+    /// setup and any explicit replacements; it cannot authorize a different candidate.
+    pub(super) fn validate_board_setup_token(&self, params: &Value, request: &SetupRequest) -> Result<(), CommandError> {
         if params.get("plan_token").is_none() {
             return Ok(());
         }
@@ -138,9 +142,10 @@ impl Session {
         if !preview.matches(self) {
             return Err(CommandError::Unavailable("board setup preview is stale; preview again".into()));
         }
-        let (setup, _) = super::groups::candidate(self.open_project()?, &params["setup"])?;
-        if preview.request != setup_request(&setup, params)? {
-            return Err(CommandError::InvalidParams("board setup preview does not match the candidate, consent or silkscreen settings".into()));
+        if &preview.request != request {
+            return Err(CommandError::InvalidParams(
+                "board setup preview does not match the candidate, consent, silkscreen settings or reference intent".into(),
+            ));
         }
         Ok(())
     }
@@ -154,17 +159,6 @@ impl Session {
         self.setup_preview = None;
         Ok(())
     }
-}
-
-/// Canonical candidate data excludes transport addressing, revisions and the capability itself.
-fn setup_request(setup: &BoardSetup, params: &Value) -> Result<Value, CommandError> {
-    let mut request = json!({"setup":setup,"resolve_existing_footprints":params["resolve_existing_footprints"].as_bool() == Some(true)});
-    if let Some(silk) = params.get("silkscreen") {
-        let silk: crate::board::silkscreen::Settings =
-            serde_json::from_value(silk.clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
-        request["silkscreen"] = json!(silk);
-    }
-    Ok(request)
 }
 
 /// Parse only non-nil UUID capabilities; arbitrary text and persistent IDs are not authority.
@@ -208,9 +202,10 @@ fn append(objects: &mut Vec<AffectedObject>, budget: &mut ReportSize, kind: &'st
 fn changes(
     project: &Project,
     before: &BoardSetup,
-    after: &BoardSetup,
+    request: &SetupRequest,
     pruned_group_memberships: Vec<super::groups::PrunedGroupMembership>,
 ) -> Result<SetupChanges, CommandError> {
+    let after = &request.setup;
     let positions = |setup: &BoardSetup| setup.copper_stack().enumerate().map(|(i, layer)| (layer.layer, i + 1)).collect::<BTreeMap<_, _>>();
     let (old, new) = (positions(before), positions(after));
     let changed: BTreeSet<_> = before
@@ -235,6 +230,7 @@ fn changes(
         affected_objects: Vec::new(),
         affected_groups: before.stackup.layer_groups.iter().filter(|group| !after.stackup.layer_groups.contains(group)).cloned().collect(),
         pruned_group_memberships,
+        reference_intent: request.reference_intent.as_ref().filter(|intent| *intent != project.board.reference_intent.as_ref()).cloned(),
     };
     let mut budget = ReportSize::new(MAX_CHANGES_BYTES);
     serde_json::to_writer(&mut budget, &report).map_err(report_budget)?;

@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 mod materials;
 pub(crate) mod profile_io;
 mod profiles;
+mod reference;
 use pcbcraft_chrome::{properties, units};
 use pcbcraft_engine::board::{
     setup::{BoardSetup, CopperRole, LayerPurpose, Side, Stratum, groups::UserLayerGroup},
@@ -196,6 +197,7 @@ pub(super) struct Edit {
     classes: Option<Box<crate::net_class_editor::Edit>>,
     silkscreen: [Length; 3],
     candidate: Candidate,
+    reference: reference::Draft,
     initializing: bool,
     page: Page,
     locked: BTreeSet<String>,
@@ -290,6 +292,7 @@ impl PcbApp {
             rules: None,
             classes: None,
             candidate: Candidate::new(setup, self.preferences.units),
+            reference: reference::Draft::new(board.map(|board| board.reference_intent().clone()).unwrap_or_default()),
             silkscreen: [silkscreen.text_height_nm, silkscreen.stroke_width_nm, silkscreen.pad_clearance_nm]
                 .map(|n| Length::new(Some(n), self.preferences.units)),
             initializing,
@@ -322,6 +325,7 @@ impl PcbApp {
             return false;
         };
         edit.source = source;
+        edit.reference.context_changed();
         if let Some(rules) = &mut edit.rules
             && rules.source() == previous
         {
@@ -350,6 +354,7 @@ impl PcbApp {
         }
         let valid = self.views.view(edit.source.view()).is_some_and(|v| v.accepts(edit.source, &self.session));
         if !valid {
+            edit.reference.invalidate_review();
             edit.error = Some("The project or view changed. Close Board setup and reopen it to edit the current board.".into());
         }
         self.poll_setup_profile(&mut edit, valid);
@@ -367,6 +372,7 @@ impl PcbApp {
             };
         let profile_busy = self.board_profile_files.busy();
         let mut profile_action = None;
+        let mut reference_action = None;
         let apply_label = match edit.page {
             Page::BoardDefaults => "Apply board defaults",
             Page::NetClasses => edit.classes.as_ref().map_or("Save class", |classes| classes.primary()),
@@ -387,6 +393,10 @@ impl PcbApp {
                     Page::Stackup => edit.stackup(ui),
                     Page::Materials => edit.materials(ui),
                     Page::Silkscreen => edit.silkscreen(ui),
+                    Page::ReferencePlanes => {
+                        let board = self.session.project().and_then(|project| edit.board.and_then(|target| project.board_view(target)));
+                        reference_action = edit.references(ui, board, valid);
+                    }
                     Page::Profiles => profile_action = edit.profiles(ui, profile_busy),
                     Page::BoardDefaults => {
                         if edit.rules.is_none() && valid {
@@ -462,6 +472,14 @@ impl PcbApp {
         if let Some(action) = profile_action {
             self.start_setup_profile(ctx, &mut edit, action);
         }
+        if let Some(action) = reference_action
+            && valid
+            && edit.profile_ticket.is_none()
+        {
+            self.reference_action(ctx, &mut edit, action);
+            self.dialog = Dialog::BoardSetup(edit);
+            return;
+        }
         let apply = action.primary && page == previous_page;
         if apply && valid && edit.profile_ticket.is_none() {
             if edit.material_edit.is_some() {
@@ -482,7 +500,13 @@ impl PcbApp {
                 if command == pcbcraft_engine::SET_BOARD_SETUP && setup.stackup().layer_groups.is_empty() {
                     value["stackup"]["layer_groups"] = json!([]);
                 }
-                Ok(json!({"setup":value,"silkscreen":silkscreen}))
+                let mut params = json!({"setup":value,"silkscreen":silkscreen});
+                if command == pcbcraft_engine::SET_BOARD_SETUP
+                    && let Some(reference) = edit.reference.replacement()?
+                {
+                    params["reference_intent"] = json!(reference);
+                }
+                Ok(params)
             });
             match result {
                 Ok(mut params) => {
@@ -517,6 +541,7 @@ impl PcbApp {
                                 && let Some(setup) = board.setup()
                             {
                                 edit.candidate = Candidate::new(setup.clone(), edit.unit);
+                                edit.reference = reference::Draft::new(board.reference_intent().clone());
                                 edit.original_copper = setup.stackup().strata.len().div_ceil(2) as u64;
                                 edit.silkscreen =
                                     [board.silkscreen().text_height_nm, board.silkscreen().stroke_width_nm, board.silkscreen().pad_clearance_nm]

@@ -1671,6 +1671,17 @@ impl PcbApp {
                 crate::board_drc::Action::None => {}
             }
             covered.push(self.views.active.board.drc.rect);
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(board) = self.views.active.board.target.and_then(|target| self.session.project()?.board_view(target)) {
+                let track = (self.views.active.board.tracks.selected.len() == 1 && self.views.active.board.selection.is_empty())
+                    .then(|| self.selected_track_ids().next())
+                    .flatten();
+                if let Some(at) = self.views.active.board.reference_check.show(ui, drc_area, &self.session, board, track) {
+                    self.views.active.camera.center_on(at);
+                    self.repaint_editors(ui.ctx());
+                }
+                covered.push(self.views.active.board.reference_check.rect);
+            }
         }
         let mut previous_render_cards = None;
         if let Some(host) = self.views.hosts.get_mut(&self.views.host) {

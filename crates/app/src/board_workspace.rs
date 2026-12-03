@@ -36,7 +36,7 @@ impl PcbApp {
 
     /// The focused view's selected track segments, without vias or stale ids, in board order.
     /// Lazy, so the ribbon's enable check can stop at the second match.
-    fn selected_track_ids(&self) -> impl Iterator<Item = uuid::Uuid> + '_ {
+    pub(super) fn selected_track_ids(&self) -> impl Iterator<Item = uuid::Uuid> + '_ {
         let board = self.views.active.board.target.and_then(|target| self.session.project()?.board_view(target));
         let tracks = board.map_or(&[][..], |board| board.tracks());
         self.views.active.board.tracks.selected.iter().filter(move |id| tracks.binary_search_by_key(*id, |t| t.id).is_ok()).copied()
@@ -532,9 +532,29 @@ impl PcbApp {
                 menu_check: None,
             },
         ];
+        #[cfg(not(target_arch = "wasm32"))]
+        let checks = [
+            checks[0],
+            checks[1],
+            RibbonTool {
+                icon: ToolIcon::Drc,
+                label: "Reference copper",
+                description: "Find gaps in the selected track's reference zone fill",
+                shortcut: "",
+                enabled,
+                active: self.views.active.board.reference_check.open,
+                menu_check: None,
+            },
+        ];
         match workspace::ribbon_group(ui, "Checks", &checks) {
             Some(0) => self.run_drc(),
             Some(1) => self.begin_rules(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Some(2) => {
+                self.views.active.board.drc.cancel();
+                self.views.active.board.drc.open = false;
+                self.views.active.board.reference_check.open = true;
+            }
             _ => {}
         }
         workspace::ribbon_separator(ui);
@@ -642,6 +662,8 @@ impl PcbApp {
     /// Run the design rules check for the focused board view with the default rules, opening its
     /// results card. The check reads the current board and never edits it.
     pub(super) fn run_drc(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.views.active.board.reference_check.close();
         if let Some(target) = self.views.active.board.target {
             self.message = self.views.active.board.drc.run(&self.session, target).err();
         }
@@ -737,6 +759,12 @@ impl PcbApp {
             return;
         };
         let markers = view.board.drc.markers(view.board.target);
+        #[cfg(not(target_arch = "wasm32"))]
+        let markers = {
+            let mut markers = markers;
+            markers.extend(view.board.reference_check.marker(&self.session, project.target).map(|point| (point, true)));
+            markers
+        };
         let pick = ui
             .push_id(view.widget_id(), |ui| {
                 shell::canvas(ui, |ui| {

@@ -54,6 +54,7 @@ fn headless_refill_and_status_are_revision_checked_derived_results() {
 #[test]
 fn browser_worker_uses_the_native_source_codec_and_rejects_foreign_results() {
     let s = fixture(Connection::Solid, 0);
+    let native = compute(view(&s)).unwrap();
     let mut job = s.prepare_zone_fill(view(&s).target, false).unwrap();
     let request = job.worker_request().unwrap();
     let mut completed = Vec::new();
@@ -61,6 +62,11 @@ fn browser_worker_uses_the_native_source_codec_and_rejects_foreign_results() {
     assert_eq!(completed, vec![1]);
     let filled = job.accept_worker_response(&response).unwrap().unwrap();
     assert!(view(&s).ratsnest_with_copper(&filled.copper).unwrap().lines.len() < 3);
+    assert_eq!(filled.island_components, native.island_components);
+    assert!(filled.island_components.iter().flatten().any(|component| matches!(component, IslandComponent::Copper(_))));
+    let mut invalid: serde_json::Value = serde_json::from_str(&response).unwrap();
+    invalid["result"]["Ok"]["zones"][0]["islands"][0]["component"] = json!({"copper": 1_000_000});
+    assert!(job.accept_worker_response(&invalid.to_string()).unwrap_err().contains("island component"));
     let mut wrong: serde_json::Value = serde_json::from_str(&response).unwrap();
     wrong["source"] = json!("another immutable source");
     let mut job = s.prepare_zone_fill(view(&s).target, true).unwrap();

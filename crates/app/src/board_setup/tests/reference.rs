@@ -1,0 +1,263 @@
+//! Named Board Setup acceptance on a command-authored four-copper-layer witness.
+use super::*;
+use pcbcraft_engine::{
+    ADD_DRAWING, CONNECT_PINS, PLACE_RESISTOR,
+    board::{
+        plane_zone::{APPLY_PLANE_ZONE, PREVIEW_PLANE_ZONE, PlaneZoneReview},
+        zones::SET_ZONE,
+    },
+    nets::PROMOTE,
+};
+use serde_json::Value;
+use uuid::Uuid;
+
+const REF: &str = "board_setup:reference";
+
+/// Keep IDs from the edited, addressed board. Use the original witness's 21 × 12 mm stock.
+struct Fixture {
+    board: Uuid,
+    layers: [Uuid; 4],
+    ground: Uuid,
+    supply: Uuid,
+}
+
+fn fixture(width: f32) -> (Harness<'static, PcbApp>, Fixture) {
+    let mut h = harness(width);
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    let board = app.session.project().unwrap().board_target().unwrap().board;
+    let edit = |app: &mut PcbApp, command, mut params: Value| {
+        params["expected_revision"] = json!(app.session.revision());
+        app.run(command, &params);
+        assert_eq!(app.message, None, "{command}");
+    };
+    edit(app, INITIALIZE_BOARD_SETUP, json!({"board":board,"copper_layers":4}));
+    let (layers, outline) = {
+        let setup = app.session.project().unwrap().board_setup().unwrap();
+        let layers = setup.copper_stack().map(|c| c.layer).collect::<Vec<_>>().try_into().unwrap();
+        let outline = setup.layers().iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+        (layers, outline)
+    };
+    let points = [(0, 0), (21_000_000, 0), (21_000_000, 12_000_000), (0, 12_000_000)];
+    let points = points.map(|(x_nm, y_nm)| json!({"x_nm":x_nm, "y_nm":y_nm}));
+    edit(app, ADD_DRAWING, json!({"board":board,"layer":outline,"points":points,"closed":true}));
+    let mut pins = Vec::new();
+    for (x, y) in [(0, 0), (25_400_000, 0), (0, 12_700_000), (25_400_000, 12_700_000)] {
+        edit(app, PLACE_RESISTOR, json!({"x_nm":x,"y_nm":y}));
+        pins.push(json!({"symbol":app.session.project().unwrap().symbols().last().unwrap().id(),"terminal":"1"}));
+    }
+    for (a, b, name) in [(0, 1, "GND"), (2, 3, "VCC")] {
+        edit(app, CONNECT_PINS, json!({"from":pins[a],"to":pins[b]}));
+        let symbol = app.session.project().unwrap().symbols().iter().find(|symbol| pins[a]["symbol"] == symbol.id()).unwrap();
+        let at = symbol.pins()[symbol.unit_definition().pin_index("1").unwrap()];
+        edit(app, pcbcraft_engine::net_labels::ADD, json!({"name":name,"style":"local","x_nm":at.x_nm,"y_nm":at.y_nm}));
+        edit(app, PROMOTE, json!({"board":board,"anchor":pins[a]}));
+    }
+    let registry = app.session.project().unwrap().inspect_net_registry().unwrap();
+    let nets = registry["nets"].as_array().unwrap();
+    let id = |name: &str| serde_json::from_value(nets.iter().find(|net| net["name"] == name).unwrap()["id"].clone()).unwrap();
+    let (ground, supply) = (id("GND"), id("VCC"));
+    app.live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    app.automation.observing = true;
+    h.run();
+    (h, Fixture { board, layers, ground, supply })
+}
+
+/// Use the production live dispatcher and the existing endpoint's authority, not a UI shortcut.
+fn rpc(h: &mut Harness<'_, PcbApp>, command: &str, params: Value) -> Result<Value, String> {
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    let result = pcbcraft_mcp::live::call_editor(
+        &mut crate::live_control::LiveEditor { app, ctx: &ctx },
+        &json!({"method":"engine.execute","params":{"command":command,"params":params}}),
+    );
+    let live = app.live_control.as_ref().unwrap();
+    app.automation.authorize(live.automation_owner(false, live.current()));
+    result.map_err(|error| error.to_string())
+}
+
+/// Feed input through eframe's ordinary raw-input hook and stop after the matching terminal state.
+fn input(h: &mut Harness<'_, PcbApp>, command: &str, params: Value) {
+    let ticket = rpc(h, command, params).unwrap()["ticket"].clone();
+    let ctx = h.ctx.clone();
+    for _ in 0..32 {
+        let mut raw = std::mem::take(h.input_mut());
+        h.state_mut().automation_input(&ctx, &mut raw);
+        *h.input_mut() = raw;
+        h.step();
+        let operation = rpc(h, "ui.inspect", json!({})).unwrap()["operation"].clone();
+        if operation["ticket"] == ticket && operation["state"] != "pending" {
+            assert_eq!(operation["state"], "completed", "{command}: {operation}");
+            h.run();
+            return;
+        }
+    }
+    panic!("{command} did not complete");
+}
+
+fn handles(h: &mut Harness<'_, PcbApp>, prefix: &str) -> Vec<Value> {
+    rpc(h, "ui.handles", json!({"window":0,"prefix":prefix})).unwrap()["handles"].as_array().unwrap().clone()
+}
+
+/// A named click must first be discoverable with one enabled match in the visible window.
+fn named(h: &mut Harness<'_, PcbApp>, name: &str) {
+    let rows = handles(h, name);
+    assert_eq!(rows.iter().filter(|row| row["name"] == name && row["enabled"] == true).count(), 1, "{name}: {rows:?}");
+    input(h, "ui.click", json!({"window":0,"target":{"handle":name}}));
+}
+
+fn select(h: &mut Harness<'_, PcbApp>, handle: &str, choice: impl std::fmt::Display) {
+    named(h, handle);
+    named(h, &format!("{handle}:{choice}"));
+}
+
+fn open(h: &mut Harness<'_, PcbApp>) {
+    let view = h.state().views.active.id().0;
+    named(h, &format!("board_layers:{view}:setup"));
+    if !handles(h, "board_setup:page").iter().any(|row| row["name"] == "board_setup:page:reference_planes") {
+        named(h, "board_setup:page");
+    }
+    named(h, "board_setup:page:reference_planes");
+}
+
+/// Plane defaults and mappings stage together with physical setup; browsing, Cancel and no-op
+/// apply preserve exact board bytes, and clearing the final records is explicit and undoable.
+#[test]
+fn named_reference_intent_is_atomic_and_browsing_is_read_only() {
+    let (mut h, f) = fixture(700.);
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let original_rev = h.state().session.revision();
+    open(&mut h);
+    select(&mut h, &format!("{REF}:default:layer"), f.layers[1]);
+    let default = format!("{REF}:default:{}:net", f.layers[1]);
+    named(&mut h, &default);
+    let choices = handles(&mut h, &format!("{default}:"));
+    assert_eq!(choices.len(), 3, "None and two exact registered UUIDs: {choices:?}");
+    assert!(choices.iter().any(|row| row["name"] == format!("{default}:{}", f.supply)));
+    named(&mut h, &format!("{default}:{}", f.ground));
+    named(&mut h, &format!("{REF}:tab:generate"));
+    let preview = format!("{REF}:generate:preview");
+    assert!(handles(&mut h, &preview).iter().any(|row| row["name"] == preview && row["enabled"] == false));
+    named(&mut h, &format!("{REF}:tab:profiles"));
+    named(&mut h, &format!("{REF}:profile:add"));
+    let handles_with_profile = handles(&mut h, &format!("{REF}:profile:"));
+    let name = handles_with_profile.iter().find_map(|row| row["name"].as_str().filter(|name| name.ends_with(":name"))).unwrap();
+    let profile = name.strip_suffix(":name").unwrap();
+    let profile_id: Uuid = profile.rsplit(':').next().unwrap().parse().unwrap();
+    named(&mut h, name);
+    input(&mut h, "ui.key", json!({"window":0,"key":"A","modifiers":{"command":true}}));
+    input(&mut h, "ui.text", json!({"window":0,"text":"Signal return"}));
+    select(&mut h, &format!("{profile}:signal"), f.layers[2]);
+    let signal = format!("{profile}:{}", f.layers[2]);
+    select(&mut h, &format!("{signal}:above:layer"), f.layers[1]);
+    named(&mut h, "button:Apply board setup");
+    assert_eq!(h.state().session.revision(), original_rev);
+    assert!(matches!(&h.state().dialog, Dialog::BoardSetup(edit) if edit.error.as_deref().is_some_and(|error| error.contains("Choose a net"))));
+    select(&mut h, &format!("{signal}:above:net"), f.ground);
+    select(&mut h, &format!("{signal}:below:layer"), f.layers[3]);
+    select(&mut h, &format!("{signal}:below:net"), f.ground);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    named(&mut h, "button:Apply board setup");
+    let session = &h.state().session;
+    assert_eq!(session.revision(), original_rev + 1);
+    let board = session.project().unwrap().boards().next().unwrap();
+    let intent = board.reference_intent();
+    assert!(board.zones().is_empty());
+    assert_eq!(intent.plane_default(f.layers[1]), Some(f.ground));
+    let profile_row = intent.profile(profile_id).unwrap();
+    assert_eq!(profile_row.name, "Signal return");
+    let mapping = profile_row.signal(f.layers[2]).unwrap();
+    assert_eq!((mapping.above.unwrap().layer, mapping.above.unwrap().net), (f.layers[1], f.ground));
+    assert_eq!((mapping.below.unwrap().layer, mapping.below.unwrap().net), (f.layers[3], f.ground));
+    let adopted = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(encode_documents(decode_documents(&adopted).unwrap()).unwrap(), adopted);
+    open(&mut h);
+    named(&mut h, "button:Cancel");
+    open(&mut h);
+    named(&mut h, "button:Apply board setup");
+    assert_eq!(h.state().session.revision(), original_rev + 1);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), adopted);
+    open(&mut h);
+    select(&mut h, &format!("{REF}:default:layer"), f.layers[1]);
+    select(&mut h, &default, "none");
+    named(&mut h, &format!("{REF}:tab:profiles"));
+    named(&mut h, &format!("{profile}:remove"));
+    named(&mut h, "button:Apply board setup");
+    assert!(h.state().session.project().unwrap().boards().next().unwrap().reference_intent().is_empty());
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    rpc(&mut h, "edit.undo", json!({})).unwrap();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), adopted);
+    rpc(&mut h, "edit.undo", json!({})).unwrap();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Preview/create uses the same ordinary zone plan and Undo as MCP, never an unapplied net
+/// and never a stale acceptance. The authored result accepts the ordinary zone edit command.
+#[test]
+fn named_plane_review_is_read_only_and_creation_matches_the_command() {
+    let (mut h, f) = fixture(1600.);
+    let revision = h.state().session.revision();
+    let setup = h.state().session.project().unwrap().board_setup().unwrap().clone();
+    rpc(
+        &mut h,
+        SET_BOARD_SETUP,
+        json!({"board":f.board,"expected_revision":revision,"setup":setup,
+        "reference_intent":{"plane_defaults":[{"layer":f.layers[1],"net":f.ground}]}}),
+    )
+    .unwrap();
+    h.run();
+    let revision = h.state().session.revision();
+    let snapshot = h.state().session.snapshot().unwrap();
+    let before = encode_documents(snapshot.clone()).unwrap();
+    let params = json!({"board":f.board,"layer":f.layers[1],"expected_revision":revision});
+    let expected: PlaneZoneReview = serde_json::from_value(rpc(&mut h, PREVIEW_PLANE_ZONE, params.clone()).unwrap()).unwrap();
+    let mut peer = pcbcraft_engine::Session::default();
+    peer.open_snapshot(snapshot.clone());
+    let peer_params = json!({"board":f.board,"layer":f.layers[1],"expected_revision":peer.revision()});
+    let peer_preview = peer.execute(PREVIEW_PLANE_ZONE, &peer_params).unwrap();
+    let mut peer_apply = peer_params.clone();
+    peer_apply["acceptance"] = peer_preview["acceptance"].clone();
+    peer.execute(APPLY_PLANE_ZONE, &peer_apply).unwrap();
+
+    open(&mut h);
+    select(&mut h, &format!("{REF}:default:layer"), f.layers[1]);
+    select(&mut h, &format!("{REF}:default:{}:net", f.layers[1]), "none");
+    named(&mut h, &format!("{REF}:tab:generate"));
+    let preview = format!("{REF}:generate:preview");
+    let create = format!("{REF}:generate:create");
+    assert!(handles(&mut h, &create).is_empty());
+    named(&mut h, &preview);
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    named(&mut h, &format!("{REF}:generate:discard"));
+    assert!(handles(&mut h, &create).is_empty());
+    named(&mut h, &preview);
+    named(&mut h, &create);
+    let session = &h.state().session;
+    assert_eq!(session.revision(), revision + 1);
+    let board = session.project().unwrap().boards().next().unwrap();
+    assert_eq!(board.reference_intent().plane_default(f.layers[1]), Some(f.ground));
+    let [zone] = board.zones() else { panic!("one ordinary authored zone expected") };
+    let peer_zone = &peer.project().unwrap().boards().next().unwrap().zones()[0];
+    assert_eq!((&zone.points, &zone.options, zone.layer, zone.net), (&peer_zone.points, &peer_zone.options, peer_zone.layer, peer_zone.net));
+    assert_eq!(zone.points.as_slice(), &expected.plan.points);
+    let zone = zone.id;
+    named(&mut h, &preview);
+    named(&mut h, &create);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    named(&mut h, &preview);
+    // A peer-driven revision may arrive out of band; the captured control cannot accept it.
+    h.state_mut().session.apply("project.rename", &json!({"name":"A changed revision"})).unwrap();
+    h.run();
+    assert!(handles(&mut h, &create).is_empty());
+    named(&mut h, "button:Cancel");
+    rpc(&mut h, "edit.undo", json!({})).unwrap();
+    let revision = h.state().session.revision();
+    let mut options = expected.plan.options;
+    options.priority = 7;
+    rpc(&mut h, SET_ZONE, json!({"board":f.board,"zone":zone,"expected_revision":revision,"options":options})).unwrap();
+    assert_eq!(h.state().session.project().unwrap().boards().next().unwrap().zones()[0].options.priority, 7);
+    rpc(&mut h, "edit.undo", json!({})).unwrap();
+    rpc(&mut h, "edit.undo", json!({})).unwrap();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}

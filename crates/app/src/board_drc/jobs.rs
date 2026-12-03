@@ -101,6 +101,29 @@ impl Work for CheckJob {
         Ok(self.take_report())
     }
 }
+// A reference step can contain a polygon Boolean operation. Do not schedule it on
+// the browser's foreground loop without an isolated browser worker adapter.
+#[cfg(not(target_arch = "wasm32"))]
+impl Work for pcbcraft_engine::board::reference_check::Job {
+    type Output = pcbcraft_engine::board::reference_check::Report;
+    fn source(&self) -> &CheckSource {
+        self.source()
+    }
+    fn progress(&self) -> CheckProgress {
+        self.progress()
+    }
+    /// The engine owns the per-reference work bound and cancellation checks.
+    fn step(&mut self, _budget: usize) -> bool {
+        self.step()
+    }
+    fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
+        Ok(self.take_report())
+    }
+    fn cancellation(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        Some(self.cancellation())
+    }
+}
+
 impl Work for pcbcraft_engine::board::track::preparation::CopperEditJob {
     type Output = Result<pcbcraft_engine::board::track::preparation::PreparedCopperEdit, pcbcraft_engine::CommandError>;
     fn source(&self) -> &CheckSource {

@@ -126,6 +126,8 @@ pub(crate) const BOARD_ONLY_FORMAT: &str = "pcbcraft-board/61";
 pub(crate) const FILLED_DRAWING_BOARD_FORMAT: &str = "pcbcraft-board/62";
 pub(crate) const ZONE_HOLES_BOARD_FORMAT: &str = "pcbcraft-board/63";
 pub(crate) const LOCAL_NETS_BOARD_FORMAT: &str = "pcbcraft-board/66";
+/// Whole-layer defaults or named reference profiles require an intent-aware reader.
+pub(crate) const REFERENCE_INTENT_BOARD_FORMAT: &str = "pcbcraft-board/67";
 pub(crate) const POUR_KEEPOUT_BOARD_FORMAT: &str = "pcbcraft-board/64";
 pub(crate) const BOARD_TEXT_FORMAT: &str = "pcbcraft-board/65";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
@@ -399,6 +401,8 @@ impl From<&crate::wire::GeneratedLeg> for GeneratedLegRecord<'static> {
 #[serde(deny_unknown_fields)]
 struct BoardDocument {
     format: String,
+    #[serde(default, deserialize_with = "present")]
+    reference_intent: Option<crate::board::reference_intent::ReferenceIntent>,
     #[serde(default, deserialize_with = "present")]
     local_nets: Option<Vec<crate::board::local_nets::Row>>,
     #[serde(default, deserialize_with = "present")]
@@ -1112,6 +1116,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     } else {
         BoardDocument {
             format: BOARD_FORMAT.into(),
+            reference_intent: None,
             local_nets: None,
             zones: None,
             pour_keepouts: None,
@@ -1135,9 +1140,16 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 
     // Current boards use one record vocabulary. The older headers still require or forbid
     // particular records, while all versions share the record and geometry validators.
-    let supports_local_nets = board.format == LOCAL_NETS_BOARD_FORMAT;
-    if supports_local_nets != board.local_nets.as_ref().is_some_and(|rows| !rows.is_empty()) || board.local_nets.as_ref().is_some_and(Vec::is_empty) {
-        return Err("board.json: board format 66 requires a nonempty local net table".into());
+    let has_reference_intent = board.format == REFERENCE_INTENT_BOARD_FORMAT;
+    if has_reference_intent != board.reference_intent.is_some() || board.reference_intent.as_ref().is_some_and(|intent| intent.is_empty()) {
+        return Err("board.json: reference_intent requires board format 67 and must be nonempty; format 67 requires it".into());
+    }
+    let supports_local_nets = has_reference_intent || board.format == LOCAL_NETS_BOARD_FORMAT;
+    if (!supports_local_nets && board.local_nets.is_some())
+        || (board.format == LOCAL_NETS_BOARD_FORMAT && board.local_nets.is_none())
+        || board.local_nets.as_ref().is_some_and(Vec::is_empty)
+    {
+        return Err("board.json: a nonempty local net table requires board format 66 or later; format 66 requires it".into());
     }
     let supports_text = supports_local_nets || board.format == BOARD_TEXT_FORMAT;
     if !supports_local_nets
@@ -1479,7 +1491,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let setup = match (board.format.as_str(), board.setup) {
         (
-            LOCAL_NETS_BOARD_FORMAT
+            REFERENCE_INTENT_BOARD_FORMAT
+            | LOCAL_NETS_BOARD_FORMAT
             | BOARD_TEXT_FORMAT
             | POUR_KEEPOUT_BOARD_FORMAT
             | ZONE_HOLES_BOARD_FORMAT
@@ -1493,7 +1506,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             Some(value),
         ) => Some(decode_setup(&value, false)?),
         (
-            LOCAL_NETS_BOARD_FORMAT
+            REFERENCE_INTENT_BOARD_FORMAT
+            | LOCAL_NETS_BOARD_FORMAT
             | BOARD_TEXT_FORMAT
             | POUR_KEEPOUT_BOARD_FORMAT
             | ZONE_HOLES_BOARD_FORMAT
@@ -1870,6 +1884,10 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     crate::board::padstack::validate_board(&project_data.board).map_err(|e| format!("board.json: {e}"))?;
     crate::board::footprint_rule_area::validate_board(&project_data.board).map_err(|e| format!("board.json: {e}"))?;
     crate::board::zones::validate(project_data).map_err(|e| format!("board.json: {e}"))?;
+    if let Some(intent) = board.reference_intent {
+        intent.validate(project_data.board.setup.as_ref(), &project_data.net_registry, None).map_err(|e| format!("board.json: {e}"))?;
+        Arc::make_mut(&mut project_data.board).reference_intent = Arc::new(intent);
+    }
     validate_watermark(&project)?;
     Ok(project)
 }
@@ -2006,7 +2024,7 @@ impl Versioned for SheetDocument {
 }
 
 impl Versioned for BoardDocument {
-    const NEWEST: &'static str = LOCAL_NETS_BOARD_FORMAT;
+    const NEWEST: &'static str = REFERENCE_INTENT_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3258,6 +3276,7 @@ impl BoardChecks {
             0 => {
                 self.zones.check_count(project)?;
                 crate::board::zones::validate_pour_keepouts(project)?;
+                board.reference_intent.validate(board.setup.as_ref(), &project.net_registry, None)?;
                 self.copper_order = board.setup.as_ref().map(crate::board::padstack::copper_order);
                 self.advance();
             }
@@ -3377,7 +3396,9 @@ impl BoardChecks {
 
     /// Select the board write format from the metered footprint pass without rescanning placements.
     fn board_format(&self, board: &crate::board::Board) -> &'static str {
-        if !board.local_nets.is_empty() {
+        if !board.reference_intent.is_empty() {
+            REFERENCE_INTENT_BOARD_FORMAT
+        } else if !board.local_nets.is_empty() {
             LOCAL_NETS_BOARD_FORMAT
         } else if board.drawings.as_ref().is_some_and(|graphics| graphics.items.iter().any(|drawing| drawing.text.is_some())) {
             BOARD_TEXT_FORMAT
@@ -3473,6 +3494,25 @@ impl BoardRows {
             10 => self.optional_rows(bytes, b"  \"pour_keepouts\": [\n", &board.pour_keepouts)?,
             11 => self.optional_rows(bytes, b"  \"local_nets\": [\n", board.local_nets.rows())?,
             12 => {
+                if board.reference_intent.is_empty() {
+                    self.phase = 16;
+                } else {
+                    bytes.write_all(b"  \"reference_intent\": {\n").map_err(|error| error.to_string())?;
+                    self.advance();
+                }
+            }
+            13 => self.optional_rows_with_end(
+                bytes,
+                b"    \"plane_defaults\": [\n",
+                if board.reference_intent.profiles().is_empty() { b"    ]\n" } else { b"    ],\n" },
+                board.reference_intent.plane_defaults(),
+            )?,
+            14 => self.optional_rows_with_end(bytes, b"    \"profiles\": [\n", b"    ]\n", board.reference_intent.profiles())?,
+            15 => {
+                bytes.write_all(b"  },\n").map_err(|error| error.to_string())?;
+                self.advance();
+            }
+            16 => {
                 let open: &[u8] = if board.assignments.is_empty() { b"  \"footprints\": [\n" } else { b"  \"assignments\": [\n" };
                 bytes.write_all(open).map_err(|error| error.to_string())?;
                 return Ok(true);
@@ -3503,6 +3543,11 @@ impl BoardRows {
 
     /// An optional list adds its native opening delimiter before doing any item work.
     fn optional_rows<T: Serialize>(&mut self, bytes: &mut impl Write, prefix: &[u8], values: &[T]) -> Result<(), String> {
+        self.optional_rows_with_end(bytes, prefix, b"  ],\n", values)
+    }
+
+    /// Support both top-level and nested lists with the same per-row framing and metering.
+    fn optional_rows_with_end<T: Serialize>(&mut self, bytes: &mut impl Write, prefix: &[u8], end: &[u8], values: &[T]) -> Result<(), String> {
         if values.is_empty() {
             self.advance();
         } else if self.index == 0 {
@@ -3512,7 +3557,7 @@ impl BoardRows {
             record(bytes, &mut (self.index == 1), row)?;
             self.index += 1;
         } else {
-            bytes.write_all(b"  ],\n").map_err(|error| error.to_string())?;
+            bytes.write_all(end).map_err(|error| error.to_string())?;
             self.advance();
         }
         Ok(())

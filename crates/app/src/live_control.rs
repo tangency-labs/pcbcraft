@@ -13,8 +13,10 @@ use std::{
 
 use craft_control::loopback::{AcceptedPeer, Listener, Token};
 use pcbcraft_engine::{
-    APPLY_FOOTPRINT_REVISION, CommandError, Session,
+    APPLY_FOOTPRINT_REVISION, CHECK_DESIGN, CommandError, Session,
     board::{
+        drc::CheckJob,
+        reference_check,
         track::preparation::{CopperEditJob, PreparedCopperEdit, can_prepare_copper_edit},
         work::{Progress, Source},
     },
@@ -295,12 +297,136 @@ impl LiveControl {
     }
 }
 
-/// One deferred read-only MCP check. The existing endpoint bounds additional peers;
-/// another check is refused while this slot is occupied, rather than growing a queue.
+/// One deferred read-only MCP check shared by DRC and reference copper. The endpoint
+/// refuses another check while this slot is occupied, rather than growing a queue.
 #[derive(Debug, Default)]
 pub(super) struct RemoteCheck {
-    queue: crate::board_drc::jobs::Queue,
-    request: Option<(Request, bool, u16)>,
+    queue: crate::board_drc::jobs::Queue<RemoteCheckJob>,
+    pending: Option<PendingRemoteCheck>,
+}
+
+#[derive(Debug)]
+struct PendingRemoteCheck {
+    kind: ReadCheck,
+    request: Request,
+    chat: bool,
+    port: u16,
+}
+
+impl PendingRemoteCheck {
+    /// A reply belongs only to its unexpired connection or current Assistant turn.
+    fn valid(&self, app: &PcbApp) -> bool {
+        !self.request.expired()
+            && if self.chat {
+                app.assistant.turn_open() && app.assistant.generation() == Some(self.request.generation())
+            } else {
+                app.live_control.as_ref().is_some_and(|live| live.port() == self.port && live.current() == self.request.generation())
+            }
+    }
+
+    /// Distinguish a stale source under a valid lease from an expired or revoked request.
+    fn invalidated(&self, valid: bool, revision: u64) -> Failure {
+        let message = match (self.kind, valid) {
+            (ReadCheck::Design, _) => "Design check canceled or request expired",
+            (ReadCheck::ReferenceCopper, true) => "Reference copper evidence or project changed; check again",
+            (ReadCheck::ReferenceCopper, false) => "Reference copper check canceled or request expired",
+        };
+        obsolete(valid, message, revision)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ReadCheck {
+    Design,
+    ReferenceCopper,
+}
+
+impl ReadCheck {
+    /// Recognize only normalized live execution requests; other requests dispatch normally.
+    fn from_body(body: &Value) -> Option<Self> {
+        if body["method"] != "engine.execute" {
+            return None;
+        }
+        match body["params"]["command"].as_str()? {
+            CHECK_DESIGN => Some(Self::Design),
+            reference_check::CHECK => Some(Self::ReferenceCopper),
+            _ => None,
+        }
+    }
+
+    /// Use the same command id for admission policy and version checks.
+    fn command(self) -> &'static str {
+        match self {
+            Self::Design => CHECK_DESIGN,
+            Self::ReferenceCopper => reference_check::CHECK,
+        }
+    }
+
+    /// Preserve the historic design-check diagnostics and name the new read-only check.
+    fn subject(self) -> &'static str {
+        match self {
+            Self::Design => "Design check",
+            Self::ReferenceCopper => "Reference copper check",
+        }
+    }
+
+    /// Capture through the engine's command path without running the checker on the editor.
+    fn capture(self, session: &mut Session, params: &Value) -> Result<RemoteCheckJob, CommandError> {
+        match self {
+            Self::Design => {
+                session.apply(CHECK_DESIGN, params)?;
+                session.design_check_job(params).map(|job| RemoteCheckJob::Design(Box::new(job)))
+            }
+            Self::ReferenceCopper => session.reference_check_job(params).map(|job| RemoteCheckJob::ReferenceCopper(Box::new(job))),
+        }
+    }
+}
+
+enum RemoteCheckJob {
+    Design(Box<CheckJob>),
+    ReferenceCopper(Box<reference_check::Job>),
+}
+
+impl crate::board_drc::jobs::Work for RemoteCheckJob {
+    type Output = Value;
+
+    fn source(&self) -> &Source {
+        match self {
+            Self::Design(job) => job.source(),
+            Self::ReferenceCopper(job) => job.source(),
+        }
+    }
+
+    fn progress(&self) -> Progress {
+        match self {
+            Self::Design(job) => job.progress(),
+            Self::ReferenceCopper(job) => job.progress(),
+        }
+    }
+
+    /// Advance the selected check through the same worker interface as its GUI counterpart.
+    fn step(&mut self, budget: usize) -> bool {
+        match self {
+            Self::Design(job) => crate::board_drc::jobs::Work::step(&mut **job, budget),
+            Self::ReferenceCopper(job) => crate::board_drc::jobs::Work::step(&mut **job, budget),
+        }
+    }
+
+    /// Shape completed reports on the worker; only the editor can authorize sending them.
+    fn take_output(&mut self) -> Result<Option<Value>, String> {
+        Ok(match self {
+            Self::Design(job) => job.take_report().map(|report| json!({"revision":job.source().revision(),"design_check":report})),
+            Self::ReferenceCopper(job) => job.take_report().map(|report| report.reply(job.source())),
+        })
+    }
+
+    /// Propagate host cancellation to the reference geometry kernel; DRC cancels between batches.
+    fn cancellation(&self) -> Option<Arc<AtomicBool>> {
+        match self {
+            Self::Design(_) => None,
+            Self::ReferenceCopper(job) => Some(job.cancellation()),
+        }
+    }
 }
 
 /// Live requests whose `ui.screenshot` was accepted, waiting for the picture: the request,
@@ -527,37 +653,42 @@ impl PcbApp {
         }
     }
 
-    /// Recognize the existing read-only command while preserving the live dispatcher's policy.
-    pub(super) fn defer_design_check(&mut self, _ctx: &egui::Context, body: &Value) -> bool {
-        body["method"] == "engine.execute" && body["params"]["command"] == pcbcraft_engine::CHECK_DESIGN
+    /// Use one deferred slot for both read-only board checks.
+    pub(super) fn defer_read_check(&self, body: &Value) -> bool {
+        ReadCheck::from_body(body).is_some()
     }
 
     /// Validate through the shared command path, then hand only the captured job to the queue.
     pub(super) fn start_remote_check(&mut self, ctx: &egui::Context, request: Request, chat: bool) {
-        use pcbcraft_mcp::live::Editor as _;
+        let Some(kind) = ReadCheck::from_body(request.body()) else {
+            request.answer(Err(Failure::new(ErrorCode::InvalidRequest, "Expected a deferred board check command")));
+            return;
+        };
         if request.expired() {
-            request.answer(Err(Failure::new(ErrorCode::Cancelled, "Design check request expired")));
+            request.answer(Err(Failure::new(ErrorCode::Cancelled, format!("{} request expired", kind.subject()))));
             return;
         }
         if self.remote_check.queue.busy() {
-            request.answer(Err(Failure::new(ErrorCode::Busy, "A design check is already running; retry after it completes")));
+            let busy = match self.remote_check.pending.as_ref().map_or(kind, |pending| pending.kind) {
+                ReadCheck::Design => "A design check is already running; retry after it completes",
+                ReadCheck::ReferenceCopper => "A reference copper check is already running; retry after it completes",
+            };
+            request.answer(Err(Failure::new(ErrorCode::Busy, busy)));
             return;
         }
-        if let Some(failure) = (LiveEditor { app: self, ctx }).refusal_failure(pcbcraft_engine::CHECK_DESIGN) {
+        if let Some(failure) = (LiveEditor { app: self, ctx }).refusal_failure(kind.command()) {
             request.answer(Err(failure));
             return;
         }
-        if let Err(failure) = check_deferred_version(pcbcraft_engine::CHECK_DESIGN, &request.body()["params"]) {
+        if let Err(failure) = check_deferred_version(kind.command(), &request.body()["params"]) {
             request.answer(Err(failure));
             return;
         }
-        let params = &request.body()["params"]["params"];
-        let job = self.session.apply(pcbcraft_engine::CHECK_DESIGN, params).and_then(|_| self.session.design_check_job(params));
-        match job {
+        match kind.capture(&mut self.session, &request.body()["params"]["params"]) {
             Ok(job) => {
                 let port = self.live_control.as_ref().map_or(0, LiveControl::port);
                 self.remote_check.queue.submit(crate::board_drc::jobs::Request { id: 0, job });
-                self.remote_check.request = Some((request, chat, port));
+                self.remote_check.pending = Some(PendingRemoteCheck { kind, request, chat, port });
                 ctx.request_repaint();
             }
             Err(error) => request.answer(Err(error.into())),
@@ -566,35 +697,35 @@ impl PcbApp {
 
     /// Retire expired/revoked/stale checks without blocking other MCP edits or window input.
     pub(super) fn poll_remote_check(&mut self, ctx: &egui::Context) {
-        let valid = self.remote_check.request.as_ref().is_some_and(|(request, chat, port)| {
-            !request.expired()
-                && if *chat {
-                    self.assistant.turn_open() && self.assistant.generation() == Some(request.generation())
-                } else {
-                    self.live_control.as_ref().is_some_and(|live| live.port() == *port && live.current() == request.generation())
+        // The captured source validates its own board and fill generation, independent of focus.
+        if let Some(pending) = &self.remote_check.pending {
+            let valid = pending.valid(self);
+            if !valid || !self.remote_check.queue.authority_current(&self.session) {
+                self.remote_check.queue.cancel();
+                if let Some(pending) = self.remote_check.pending.take() {
+                    let failure = pending.invalidated(valid, self.session.revision());
+                    pending.request.answer(Err(failure));
                 }
-        });
-        // The captured source validates its own board; no focused-view dependency is imposed on MCP.
-        if !valid || !self.remote_check.queue.authority_current(&self.session) {
-            self.remote_check.queue.cancel();
-            if let Some((request, _, _)) = self.remote_check.request.take() {
-                request.answer(Err(obsolete(valid, "Design check canceled or request expired", self.session.revision())));
             }
         }
         if let Some(completion) = self.remote_check.queue.poll()
-            && let Some((request, _, _)) = self.remote_check.request.take()
+            && let Some(pending) = self.remote_check.pending.take()
         {
-            let result = if !completion.source.is_current(&self.session) {
-                Err(Failure::new(ErrorCode::StaleRevision, "Project changed during design check; retry against the current revision")
-                    .with_details(serde_json::Map::from_iter([("current_revision".into(), self.session.revision().into())])))
+            let result = if !pending.valid(self) {
+                Err(pending.invalidated(false, self.session.revision()))
+            } else if !completion.source.is_current(&self.session) {
+                let message = match pending.kind {
+                    ReadCheck::Design => "Project changed during design check; retry against the current revision",
+                    ReadCheck::ReferenceCopper => "Reference copper evidence or project changed; check again",
+                };
+                Err(obsolete(true, message, self.session.revision()))
             } else {
-                completion.report.map_err(|message| snapshot_worker_failure(completion.schedule_failure, message)).and_then(|report| {
-                    report
-                        .map(|report| json!({"revision":completion.source.revision(),"design_check":report}))
-                        .ok_or_else(|| Failure::new(ErrorCode::Cancelled, "Design check canceled"))
-                })
+                completion
+                    .report
+                    .map_err(|message| snapshot_worker_failure(completion.schedule_failure, message))
+                    .and_then(|report| report.ok_or_else(|| Failure::new(ErrorCode::Cancelled, format!("{} canceled", pending.kind.subject()))))
             };
-            request.answer(result);
+            pending.request.answer(result);
         }
         if self.remote_check.queue.busy() {
             ctx.request_repaint_after(Duration::from_millis(8));
@@ -897,7 +1028,7 @@ impl PcbApp {
         if request.expired() {
             return;
         }
-        if self.defer_design_check(ctx, request.body()) {
+        if self.defer_read_check(request.body()) {
             self.start_remote_check(ctx, request, true);
             return;
         }
@@ -1307,6 +1438,142 @@ mod tests {
 #[cfg(test)]
 mod checker_tests {
     use super::*;
+
+    /// Author a track, a retained ordinary reference zone and a mapped profile through commands.
+    fn reference_fixture() -> (PcbApp, egui::Context, Value) {
+        use pcbcraft_engine::{self as engine, board::setup::LayerPurpose};
+        let mut app = PcbApp::default();
+        let session = &mut app.session;
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        let mut apply = |id, mut params: Value| {
+            params["expected_revision"] = session.revision().into();
+            session.apply(id, &params).unwrap();
+        };
+        apply(engine::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+        apply(engine::net_labels::ADD, json!({"name":"GND","style":"global","x_nm":0,"y_nm":0}));
+        let project = session.project().unwrap();
+        let board = project.board_target().unwrap();
+        let view = project.board_view(board).unwrap();
+        let setup = view.setup().unwrap().clone();
+        let layers: Vec<_> = setup.copper_stack().map(|facts| facts.layer).collect();
+        let outline = view.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+        let anchor = project.inspect_net_registry().unwrap()["nets"][0]["anchor"].clone();
+        let points = [[-1_000_000, -1_000_000], [5_000_000, -1_000_000], [5_000_000, 3_000_000], [-1_000_000, 3_000_000]]
+            .map(|[x_nm, y_nm]| json!({"x_nm":x_nm,"y_nm":y_nm}));
+        let mut apply = |id, mut params: Value| {
+            params["board"] = json!(board.board);
+            params["expected_revision"] = session.revision().into();
+            session.apply(id, &params).unwrap();
+        };
+        apply(engine::ADD_DRAWING, json!({"layer":outline,"points":points,"closed":true}));
+        apply(engine::board::zones::ADD_ZONE, json!({"layer":layers[1],"target":{"kind":"derived","anchor":anchor},"points":points}));
+        apply(engine::ADD_TRACKS, json!({"layer":layers[0],"width_nm":250_000,"points":[{"x_nm":0,"y_nm":0},{"x_nm":4_000_000,"y_nm":0}]}));
+        let view = session.project().unwrap().board_view(board).unwrap();
+        let track = view.tracks()[0].id;
+        let net = view.zones()[0].net;
+        let profile = uuid::Uuid::from_u128(1);
+        let intent = json!({"profiles":[{"id":profile,"name":"Signal over GND","signals":[{
+            "signal_layer":layers[0],"below":{"layer":layers[1],"net":net}
+        }]}]});
+        session
+            .apply(
+                engine::SET_BOARD_SETUP,
+                &json!({"board":board.board,"setup":setup,"reference_intent":intent,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let fill = session.execute(engine::REFILL_ZONES, &json!({"board":board.board})).unwrap();
+        assert_eq!(fill["zone_fill"]["result"]["state"], "ready", "{fill}");
+        let params = json!({"board":board.board,"track":track,"profile":profile,"expected_revision":session.revision()});
+        let ctx = egui::Context::default();
+        app.live_control = Some(LiveControl::start(&ctx).unwrap());
+        (app, ctx, params)
+    }
+
+    /// Run a complete native check or retire a canceled one; return maximum editor poll service time.
+    fn drain(app: &mut PcbApp, ctx: &egui::Context) -> Duration {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut service = Duration::ZERO;
+        while app.remote_check.queue.busy() {
+            let start = Instant::now();
+            app.poll_remote_check(ctx);
+            service = service.max(start.elapsed());
+            assert!(Instant::now() < deadline, "deferred reference check did not retire");
+            thread::yield_now();
+        }
+        service
+    }
+
+    /// Verify live route admission and reports, shared capacity, version and generation checks,
+    /// and that removing a completed pour invalidates a report without changing authored state.
+    #[test]
+    fn deferred_reference_check_matches_headless_and_rejects_revoked_fill() {
+        let (mut app, ctx, params) = reference_fixture();
+        // With the harness feature this exercises the production native queue, not the
+        // deterministic incremental runner used for ordinary app tests.
+        #[cfg(feature = "performance-harness")]
+        let _worker_lock = crate::board_drc::jobs::native_test_lock();
+        #[cfg(feature = "performance-harness")]
+        app.remote_check.queue.enable_native_worker();
+        let version = pcbcraft_engine::command_api::COMMAND_API_VERSION;
+        let before = app.session.snapshot().unwrap();
+        let expected = app.session.execute(reference_check::CHECK, &params).unwrap();
+        assert_eq!(expected["reference_copper"]["references"][0]["status"], "evaluated", "{expected}");
+        let catalog = pcbcraft_mcp::live::call_editor(&mut LiveEditor { app: &mut app, ctx: &ctx }, &json!({"method":"engine.commands"})).unwrap();
+        assert!(catalog.as_array().unwrap().iter().any(|command| command["id"] == reference_check::CHECK));
+        let body = json!({"method":"engine.execute","params":{"command":reference_check::CHECK,"version":version,"inspect":false,"params":params}});
+        let request =
+            |app: &PcbApp, body: Value| Request::local(body, Instant::now() + Duration::from_secs(10), app.live_control.as_ref().unwrap().current());
+
+        let mut wrong_version = body.clone();
+        wrong_version["params"]["version"] = json!(version + 1);
+        let (r, reply) = request(&app, wrong_version);
+        app.start_remote_check(&ctx, r, false);
+        assert_eq!(reply.try_recv().unwrap()["code"], "version_mismatch");
+        assert!(!app.remote_check.queue.busy());
+
+        let (r, reply) = request(&app, body.clone());
+        let (send, receive) = mpsc::sync_channel(1);
+        send.try_send(r).unwrap();
+        app.live_control.as_mut().unwrap().requests = receive;
+        let start = Instant::now();
+        app.poll_live_control(&ctx);
+        let admission = start.elapsed();
+        assert!(app.remote_check.queue.busy());
+        assert_eq!(reply.try_recv().unwrap_err(), mpsc::TryRecvError::Empty);
+        let (r, busy) = request(&app, json!({"method":"engine.execute","params":{"command":CHECK_DESIGN,"params":{}}}));
+        app.start_remote_check(&ctx, r, false);
+        assert_eq!(busy.try_recv().unwrap()["code"], "busy");
+        let poll = drain(&mut app, &ctx);
+        let elapsed = start.elapsed();
+        assert_eq!(reply.try_recv().unwrap()["result"], expected);
+
+        let (r, stale) = request(&app, body.clone());
+        app.start_remote_check(&ctx, r, false);
+        let revision = app.session.revision();
+        app.session.execute(pcbcraft_engine::UNFILL_ZONES, &json!({"board":params["board"]})).unwrap();
+        let cancel_start = Instant::now();
+        drain(&mut app, &ctx);
+        let retirement = cancel_start.elapsed();
+        let stale = stale.try_recv().unwrap();
+        assert_eq!(stale["code"], "stale_revision", "{stale}");
+        assert_eq!(stale["details"]["current_revision"], revision);
+
+        let (r, revoked) = request(&app, body.clone());
+        app.start_remote_check(&ctx, r, false);
+        app.live_control.as_ref().unwrap().next_generation();
+        drain(&mut app, &ctx);
+        assert_eq!(revoked.try_recv().unwrap()["code"], "cancelled");
+
+        let (r, fresh) = request(&app, body);
+        app.start_remote_check(&ctx, r, false);
+        drain(&mut app, &ctx);
+        let fresh = fresh.try_recv().unwrap();
+        assert_eq!(fresh["result"]["reference_copper"]["references"][0]["status"], "unavailable", "{fresh}");
+        assert_eq!(app.session.revision(), revision);
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+        eprintln!("reference check smoke: admission={admission:?} max_poll={poll:?} elapsed={elapsed:?} stale_retirement={retirement:?}");
+    }
+
     /// Deferred MCP reports preserve the existing response shape and never block a later edit.
     /// Revoked endpoints, deadlines and changed snapshots produce errors rather than stale passes.
     #[test]

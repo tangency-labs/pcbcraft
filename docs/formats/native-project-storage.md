@@ -361,6 +361,31 @@ same historical records.
 
 ### Current board records
 
+Boards with authored plane defaults or signal reference profiles use
+`pcbcraft-board/67`. The nonempty `reference_intent` object lives alongside
+`setup`, not inside it. The project board registry and instance document formats
+are unchanged. Without intent, the writer selects the previous format as before.
+
+- `plane_defaults` contains `{ "layer": UUID, "net": UUID }` rows sorted by
+  copper layer UUID, with at most one row per layer. A default does not create,
+  edit or connect any copper and is independent of copper roles.
+- `profiles` contains `{ "id": UUID, "name": text, "signals": [...] }` rows
+  sorted by profile UUID, with up to 128 board-local profiles. IDs are non-nil
+  and unique. Names contain 1–80 characters, without surrounding whitespace
+  or control characters, and are unique regardless of case.
+- `signals` has one or more rows keyed and sorted by `signal_layer` UUID.
+  Each row has `above`, `below`, or both, with `{ "layer": UUID, "net": UUID }`
+  for each selected side. Above means toward the front in the physical copper
+  order; below means toward the back. The layers must belong to the board's
+  copper stack. Adjacency and specific copper roles are not required.
+
+The writer omits empty arrays and absent sides. The reader rejects explicit
+nulls and unknown fields. References use exact UUIDs from the board's persistent
+net registry, not names or snapshot-local net numbers. Retired and ambiguous
+UUIDs remain readable without following successors; a new or changed binding
+requires an active net. Profiles are selected explicitly, and neither fill nor
+geometric coverage results are stored in this field.
+
 Boards with board-owned copper net assignments use `pcbcraft-board/66`. The
 `local_nets` array declares a positive numeric net ID and its display name, then
 assigns nets to existing board-owned pads by placement and pad number or to

@@ -110,6 +110,18 @@ draft uses `board_setup:materials:edit:MATERIAL_ID:REVISION`. Open
 `technical` and then `conditions` to discover their draft fields. Use
 `button:Save material to draft` before applying the board setup.
 
+For reference planes, open `board_setup:page:reference_planes`. The three
+`board_setup:reference:tab:KEY` choices are `defaults`, `profiles`, and
+`generate`. In Generate, the `board_setup:reference:generate:layer` chooser
+lists saved defaults; `preview`, `discard`, and `create` use that same
+prefix. In Layout, open `tab:Analyze` and `toolbar:Checks:Reference copper`.
+After selecting one straight track on the canvas, choose the
+`reference_copper:profile:PROFILE_ID` under `reference_copper:profile`, then
+`reference_copper:check`. Current result locations use
+`reference_copper:locate:LAYER_ID:ROW`, where `ROW` starts at zero in that
+layer's report. A stale fill removes result locations without editing copper.
+See [reference planes](../pcb/reference-planes.md) for the shared commands.
+
 Board Defaults fields use `board_rules:VIEW_ID:BOARD_ID:PROPERTY`, with
 the same property keys as the rule command, such as `clearance_nm`. The
 same prefix exposes `builtin` and `revert` when available. Built-in values
