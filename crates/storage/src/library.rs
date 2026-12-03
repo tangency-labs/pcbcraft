@@ -475,7 +475,9 @@ pub(crate) fn install(bytes: &[u8], destination: &Path, allowed: Destination) ->
             super::folder::sync_dir(&destination.join(directory))?;
         }
         super::folder::sync_dir(&destination)?;
-        super::folder::sync_dir(&parent)
+        // Only a folder this call made is a new entry in the parent. A chosen empty folder's
+        // parent is unchanged and may be writable without being readable.
+        if created { super::folder::sync_dir(&parent) } else { Ok(()) }
     };
     if let Err(error) = write() {
         let cleanup = if created {
