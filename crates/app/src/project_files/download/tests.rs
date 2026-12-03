@@ -3,10 +3,16 @@ use pcbcraft_engine::{
     MOVE_SYMBOL, Session,
     persistence::{
         CURRENT_BOARD_FORMAT, CURRENT_INSTANCES_FORMAT, CURRENT_PROJECT_FORMAT, CURRENT_SHEET_FORMAT, ENTRY_POINT, decode, decode_documents,
-        encode_documents, migrate_bundled_libraries,
+        encode_documents, has_current_write_formats, migrate_bundled_libraries,
     },
 };
 use serde_json::json;
+
+/// Construct a test download baseline with the same format decision as browser Open.
+fn original_for_project(snapshot: Arc<Project>, documents: Arc<Documents>, current: &Project) -> Option<Original> {
+    let current_formats = has_current_write_formats(&documents, &snapshot);
+    Original::for_project(snapshot, documents, current_formats, current)
+}
 
 /// Exercise the browser's actual incremental encoder without invoking its OS download endpoint.
 fn encode(current: Arc<Project>, original: Option<Original>) -> Documents {
@@ -30,11 +36,11 @@ fn unchanged_download_advances_the_project_header() {
     let entry = String::from_utf8(previous[ENTRY_POINT].clone()).unwrap().replacen(CURRENT_PROJECT_FORMAT, "pcbcraft-project/16", 1);
     previous.insert(ENTRY_POINT.into(), entry.into_bytes());
     let opened = decode_documents(&previous).unwrap();
-    let baseline = Original::for_project(opened.clone(), Arc::new(previous), &opened).unwrap();
+    let baseline = original_for_project(opened.clone(), Arc::new(previous), &opened).unwrap();
     assert!(baseline.unchanged(&opened).is_none());
     assert_eq!(encode(opened, Some(baseline)), current);
     let reopened = decode_documents(&current).unwrap();
-    let baseline = Original::for_project(reopened.clone(), Arc::new(current.clone()), &reopened).unwrap();
+    let baseline = original_for_project(reopened.clone(), Arc::new(current.clone()), &reopened).unwrap();
     assert_eq!(baseline.unchanged(&reopened).unwrap().as_ref(), &current);
 }
 
@@ -51,7 +57,7 @@ fn migrated_download_reuses_only_logically_unchanged_documents() {
         let saved = decode_documents(&original).unwrap();
         let current = migrate_bundled_libraries(saved.clone()).unwrap();
         assert!(!Arc::ptr_eq(&saved, &current));
-        let baseline = Original::for_project(saved.clone(), Arc::new(original.clone()), &current).unwrap();
+        let baseline = original_for_project(saved.clone(), Arc::new(original.clone()), &current).unwrap();
         assert!(baseline.unchanged(&current).is_none(), "migrated input cannot download the old document set");
         assert_eq!(baseline.unchanged(&saved).unwrap().as_ref(), &original);
         let downloaded = encode(current.clone(), Some(baseline));
@@ -69,7 +75,7 @@ fn migrated_download_reuses_only_logically_unchanged_documents() {
         }
         let mut other = Session::default();
         other.apply("project.new", &json!({})).unwrap();
-        assert!(Original::for_project(saved, Arc::new(original), other.project().unwrap()).is_none());
+        assert!(original_for_project(saved, Arc::new(original), other.project().unwrap()).is_none());
     }
 }
 
@@ -87,7 +93,7 @@ fn edited_download_keeps_unaffected_bytes_and_new_geometry() {
     session.open_snapshot(saved.clone());
     session.apply(MOVE_SYMBOL, &json!({"symbol":"symbol-2","x_nm":1270000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
     let current = session.snapshot().unwrap();
-    let baseline = Original::for_project(saved, Arc::new(original.clone()), &current).unwrap();
+    let baseline = original_for_project(saved, Arc::new(original.clone()), &current).unwrap();
     let downloaded = encode(current.clone(), Some(baseline));
     assert_eq!(downloaded["project.json"], original["project.json"]);
     let changed: Vec<_> = original.keys().filter(|path| original[*path] != downloaded[*path]).collect();
@@ -109,12 +115,12 @@ fn unchanged_download_advances_the_sheet_header() {
     let historical = String::from_utf8(current[&path].clone()).unwrap().replacen(CURRENT_SHEET_FORMAT, "pcbcraft-sheet/9", 1);
     previous.insert(path, historical.into_bytes());
     let opened = decode_documents(&previous).unwrap();
-    let baseline = Original::for_project(opened.clone(), Arc::new(previous), &opened).unwrap();
+    let baseline = original_for_project(opened.clone(), Arc::new(previous), &opened).unwrap();
     assert!(baseline.unchanged(&opened).is_none());
     let migrated = encode(opened, Some(baseline));
     assert_eq!(migrated, current);
     let reopened = decode_documents(&migrated).unwrap();
-    let baseline = Original::for_project(reopened.clone(), Arc::new(migrated), &reopened).unwrap();
+    let baseline = original_for_project(reopened.clone(), Arc::new(migrated), &reopened).unwrap();
     assert_eq!(baseline.unchanged(&reopened).as_deref(), Some(&current));
 }
 
@@ -130,12 +136,12 @@ fn unchanged_download_advances_the_instances_header() {
     let historical = String::from_utf8(current[&path].clone()).unwrap().replacen(CURRENT_INSTANCES_FORMAT, "pcbcraft-instances/1", 1);
     previous.insert(path, historical.into_bytes());
     let opened = decode_documents(&previous).unwrap();
-    let baseline = Original::for_project(opened.clone(), Arc::new(previous), &opened).unwrap();
+    let baseline = original_for_project(opened.clone(), Arc::new(previous), &opened).unwrap();
     assert!(baseline.unchanged(&opened).is_none());
     let migrated = encode(opened, Some(baseline));
     assert_eq!(migrated, current);
     let reopened = decode_documents(&migrated).unwrap();
-    let baseline = Original::for_project(reopened.clone(), Arc::new(migrated), &reopened).unwrap();
+    let baseline = original_for_project(reopened.clone(), Arc::new(migrated), &reopened).unwrap();
     assert_eq!(baseline.unchanged(&reopened).as_deref(), Some(&current));
 }
 
@@ -154,12 +160,12 @@ fn legacy_board_download_migrates_and_groups_keep_the_current_format() {
     let original = Arc::new(original);
     let mut session = Session::default();
     session.open_snapshot(saved.clone());
-    let baseline = Original::for_project(saved.clone(), original.clone(), &saved).unwrap();
+    let baseline = original_for_project(saved.clone(), original.clone(), &saved).unwrap();
     assert!(baseline.unchanged(&saved).is_none());
     assert_eq!(encode(saved.clone(), Some(baseline)), current);
     session.apply(MOVE_SYMBOL, &json!({"symbol":"symbol-2","x_nm":1270000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
     let edited = session.snapshot().unwrap();
-    let edited_baseline = Original::for_project(saved, original.clone(), &edited).unwrap();
+    let edited_baseline = original_for_project(saved, original.clone(), &edited).unwrap();
     let downloaded = encode(edited.clone(), Some(edited_baseline));
     assert_eq!(downloaded[&board_path], current[&board_path]);
     assert_eq!(encode_documents(decode_documents(&downloaded).unwrap()).unwrap(), encode_documents(edited).unwrap());

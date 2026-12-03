@@ -930,6 +930,71 @@ fn working_documents_preserves_lock_bytes_after_refused_delete() {
     assert_eq!(encode_documents(decode_documents(&rewritten).unwrap()).unwrap(), rewritten);
 }
 
+/// A board emitted by the current writer keeps its exact source bytes on open, no-op Save,
+/// and a schematic-only edit, whether or not the board uses the reference intent format.
+#[test]
+fn current_board_write_formats_retain_original_bytes() {
+    use pcbcraft_engine::{CONNECT_PINS, INITIALIZE_BOARD_SETUP, SET_BOARD_SETUP};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut authored = Session::default();
+    authored.apply("project.new", &json!({"name":"Board format retention","create_board":true})).unwrap();
+    apply(&mut authored, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    for x_nm in [0, 25_400_000] {
+        apply(&mut authored, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":x_nm,"y_nm":0}));
+    }
+    let ids: Vec<_> = authored.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
+    apply(&mut authored, CONNECT_PINS, json!({"from":{"symbol":ids[0],"terminal":"1"},"to":{"symbol":ids[1],"terminal":"1"}}));
+    let plain = authored.snapshot().unwrap();
+    let setup = plain.board_setup().unwrap();
+    let layer = setup.copper_stack().next().unwrap().layer;
+    let registry = plain.inspect_net_registry().unwrap();
+    let net = &registry["nets"][0]["id"];
+    apply(&mut authored, SET_BOARD_SETUP, json!({"setup":setup,"reference_intent":{"plane_defaults":[{"layer":layer,"net":net}]}}));
+
+    let mut failures = Vec::new();
+    for (snapshot, format) in [(plain, CURRENT_BOARD_FORMAT), (authored.snapshot().unwrap(), "pcbcraft-board/67")] {
+        let board = snapshot.board_document_path().unwrap();
+        let sheet = format!("sheets/{}.json", snapshot.sheet_target().id());
+        let canonical = encode_documents(snapshot).unwrap();
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&canonical[&board]).unwrap()["format"], format);
+        let mut fixture = canonical.clone();
+        fixture.get_mut(&board).unwrap().extend_from_slice(b"\n \t");
+        assert_eq!(encode_documents(decode_documents(&fixture).unwrap()).unwrap(), canonical);
+
+        for archive in [false, true] {
+            for edit in [false, true] {
+                let destination = dir.path().join(format!("{}-{archive}-{edit}{}", format.replace('/', "-"), if archive { ".pc" } else { "" }));
+                if archive {
+                    fs::write(&destination, encode_packed_documents(fixture.clone()).unwrap()).unwrap();
+                } else {
+                    folder::save(&destination, None, &fixture, &mut |_| Ok(())).unwrap();
+                }
+                let opened = load(&destination).unwrap();
+                assert!(opened.opened.is_none(), "fixture should not need any opening migration");
+                assert_eq!(opened.target.documents.as_deref(), Some(&fixture));
+                let label = format!("{format} archive={archive} edit={edit}");
+                if opened.target.needs_upgrade() {
+                    failures.push(format!("{label}: open incorrectly reports that Save will upgrade"));
+                }
+                let mut editor = Session::default();
+                editor.open_snapshot(opened.snapshot.clone());
+                if edit {
+                    apply(&mut editor, MOVE_SYMBOL, json!({"symbol":ids[0],"x_nm":0,"y_nm":2_540_000}));
+                }
+                save(editor.snapshot().unwrap(), Some((opened.snapshot, opened.target)), None).unwrap();
+                let reopened = load(&destination).unwrap();
+                let written = reopened.target.documents.as_ref().unwrap();
+                assert_eq!(written[&sheet] != fixture[&sheet], edit, "{label}: only the edit should change the sheet");
+                if written[&board] != fixture[&board] {
+                    failures.push(format!("{label}: Save rewrites the original board bytes"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// First Save and Save As migrate a historical board once. Named layer groups and their
 /// removal use the same current format in both folders and packed archives.
 #[test]

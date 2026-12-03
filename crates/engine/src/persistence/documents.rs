@@ -155,6 +155,44 @@ const STROKED_BOARD_FORMAT: &str = "pcbcraft-board/16";
 /// Relative portable paths and exact document bytes; folders carry no hash manifest.
 pub type Documents = BTreeMap<String, Vec<u8>>;
 
+/// Read a native JSON document's format tag without deserializing its authored data.
+pub fn document_format(bytes: &[u8]) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Header {
+        format: String,
+    }
+    serde_json::from_slice::<Header>(bytes).ok().map(|header| header.format)
+}
+
+/// Whether a decoded baseline already has the same managed headers the native writer would emit.
+/// Use during Open or on a file worker, not during rendering: this inspects the stored documents
+/// and the subset of authored records that choose the write format. Layout and package upgrades
+/// are the caller's responsibility.
+pub fn has_current_write_formats(documents: &Documents, snapshot: &Project) -> bool {
+    let has_format = |path: &str, expected: &str| documents.get(path).and_then(|bytes| document_format(bytes)).as_deref() == Some(expected);
+    has_format(ENTRY_POINT, CURRENT_PROJECT_FORMAT)
+        && snapshot.board_document_path().is_none_or(|path| {
+            let format = board_write_format(&snapshot.board, || {
+                let mut placements = BoardPlacementFormat::default();
+                for footprint in snapshot.board.footprints() {
+                    placements.observe(footprint);
+                }
+                placements
+            });
+            has_format(&path, format)
+        })
+        && snapshot.instances_document_path().is_none_or(|path| has_format(&path, CURRENT_INSTANCES_FORMAT))
+        && snapshot.sheets.iter().all(|sheet| {
+            let format = sheet_write_format(sheet.labels.iter().any(|label| label.parent_pin.is_some()));
+            has_format(&format!("sheets/{}.json", sheet.sheet_id), format)
+        })
+}
+
+/// Select the sheet writer generation from the presence of an authored parent-pin position.
+fn sheet_write_format(has_parent_pin: bool) -> &'static str {
+    if has_parent_pin { SHEET_PIN_FORMAT } else { CURRENT_SHEET_FORMAT }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct SheetReference {
@@ -2801,7 +2839,7 @@ impl DocumentsEncoder {
                 }
                 31 => {
                     if self.board_checks.step(&self.project)? {
-                        let format = self.board_checks.board_format(&self.project.board);
+                        let format = board_write_format(&self.project.board, || self.board_checks.placement_format);
                         board_metadata_header(&mut self.bytes, &self.project, format)?;
                         if self.project.board.baseline.is_some() {
                             self.bytes.write_all(b"  \"baseline\": ").map_err(|error| error.to_string())?;
@@ -3072,7 +3110,7 @@ impl DocumentsEncoder {
     /// Write the current sheet header and continue with its net labels.
     fn write_sheet_header(&mut self) -> Result<(), String> {
         self.cursor = 0;
-        let format = if self.sheet_has_parent_pin { SHEET_PIN_FORMAT } else { CURRENT_SHEET_FORMAT };
+        let format = sheet_write_format(self.sheet_has_parent_pin);
         sheet_header(&mut self.bytes, &self.project.sheets[self.sheet_cursor], format)?;
         self.phase = 12;
         Ok(())
@@ -3153,7 +3191,7 @@ pub(crate) fn check_board_document_size(project: &Project) -> Result<(), String>
     let mut bytes = BoardByteCounter::default();
     let mut checks = BoardChecks::default();
     while !checks.step(project)? {}
-    board_metadata_header(&mut bytes, project, checks.board_format(&project.board))?;
+    board_metadata_header(&mut bytes, project, board_write_format(&project.board, || checks.placement_format))?;
     if let Some(baseline) = &project.board.baseline {
         bytes.write_all(b"  \"baseline\": ").map_err(|error| error.to_string())?;
         let mut encoding = crate::board::update::BaselineEncoding::default();
@@ -3264,8 +3302,49 @@ struct BoardChecks {
     copper_order: Option<Vec<uuid::Uuid>>,
     definition_cursor: Option<crate::board::definition::Key>,
     padstack_definitions: BTreeSet<crate::board::definition::Key>,
+    placement_format: BoardPlacementFormat,
+}
+
+/// Board write features gathered one footprint at a time by the incremental validator.
+#[derive(Clone, Copy, Default)]
+struct BoardPlacementFormat {
     has_board_only: bool,
     has_pad_overrides: bool,
+}
+
+impl BoardPlacementFormat {
+    /// Record the placement fields that require a newer board header.
+    fn observe(&mut self, footprint: &Footprint) {
+        self.has_board_only |= footprint.board_reference.is_some();
+        self.has_pad_overrides |= !footprint.pad_overrides.is_empty();
+    }
+}
+
+/// Select the native writer's generation. Placement facts are needed only if no higher
+/// format is required; metered writers supply them from their existing footprint pass.
+fn board_write_format(board: &Board, placement_format: impl FnOnce() -> BoardPlacementFormat) -> &'static str {
+    if !board.reference_intent.is_empty() {
+        REFERENCE_INTENT_BOARD_FORMAT
+    } else if !board.local_nets.is_empty() {
+        LOCAL_NETS_BOARD_FORMAT
+    } else if board.drawings.as_ref().is_some_and(|graphics| graphics.items.iter().any(|drawing| drawing.text.is_some())) {
+        BOARD_TEXT_FORMAT
+    } else if !board.pour_keepouts.is_empty() {
+        POUR_KEEPOUT_BOARD_FORMAT
+    } else if board.zones.iter().any(|zone| !zone.holes.is_empty()) {
+        ZONE_HOLES_BOARD_FORMAT
+    } else if board.drawings.as_ref().is_some_and(|graphics| graphics.items.iter().any(|item| item.filled)) {
+        FILLED_DRAWING_BOARD_FORMAT
+    } else {
+        let placements = placement_format();
+        if placements.has_board_only {
+            BOARD_ONLY_FORMAT
+        } else if board.pad_override_format || placements.has_pad_overrides {
+            PAD_OVERRIDE_BOARD_FORMAT
+        } else {
+            CURRENT_BOARD_FORMAT
+        }
+    }
 }
 
 impl BoardChecks {
@@ -3375,8 +3454,7 @@ impl BoardChecks {
                         !self.padstack_definitions.is_empty() && footprint.key().is_some_and(|key| self.padstack_definitions.contains(&key));
                     crate::board::padstack::validate_footprint(board, footprint, self.copper_order.as_deref(), has_padstacks)?;
                     crate::board::footprint_rule_area::validate_placement(board, footprint, self.copper_order.as_deref().unwrap_or_default())?;
-                    self.has_board_only |= footprint.board_reference.is_some();
-                    self.has_pad_overrides |= !footprint.pad_overrides.is_empty();
+                    self.placement_format.observe(footprint);
                     self.index += 1;
                 } else if self.padstack_definitions.is_empty() {
                     return Ok(true);
@@ -3392,29 +3470,6 @@ impl BoardChecks {
             _ => return Err("Unexpected board check phase.".into()),
         }
         Ok(false)
-    }
-
-    /// Select the board write format from the metered footprint pass without rescanning placements.
-    fn board_format(&self, board: &crate::board::Board) -> &'static str {
-        if !board.reference_intent.is_empty() {
-            REFERENCE_INTENT_BOARD_FORMAT
-        } else if !board.local_nets.is_empty() {
-            LOCAL_NETS_BOARD_FORMAT
-        } else if board.drawings.as_ref().is_some_and(|graphics| graphics.items.iter().any(|drawing| drawing.text.is_some())) {
-            BOARD_TEXT_FORMAT
-        } else if !board.pour_keepouts.is_empty() {
-            POUR_KEEPOUT_BOARD_FORMAT
-        } else if board.zones.iter().any(|zone| !zone.holes.is_empty()) {
-            ZONE_HOLES_BOARD_FORMAT
-        } else if board.drawings.as_ref().is_some_and(|graphics| graphics.items.iter().any(|item| item.filled)) {
-            FILLED_DRAWING_BOARD_FORMAT
-        } else if self.has_board_only {
-            BOARD_ONLY_FORMAT
-        } else if board.pad_override_format || self.has_pad_overrides {
-            PAD_OVERRIDE_BOARD_FORMAT
-        } else {
-            CURRENT_BOARD_FORMAT
-        }
     }
 
     fn advance(&mut self) {
