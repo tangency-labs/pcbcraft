@@ -202,9 +202,7 @@ fn is_design_check(body: &Value) -> bool {
 fn is_copper_job(body: &Value) -> bool {
     let call = &body["params"];
     body["method"] == "engine.execute"
-        && call["command"]
-            .as_str()
-            .is_some_and(|command| command == APPLY_FOOTPRINT_REVISION || can_prepare_copper_edit(command, &call["params"]))
+        && call["command"].as_str().is_some_and(|command| command == APPLY_FOOTPRINT_REVISION || can_prepare_copper_edit(command, &call["params"]))
 }
 
 fn is_package_completion(body: &Value) -> bool {
@@ -1024,7 +1022,9 @@ fn expired_reply(command: Option<&str>, wait: Duration) -> Value {
     let seconds = wait.as_secs();
     let failure = Failure::new(
         ErrorCode::Cancelled,
-        format!("`{command}` did not finish within the editor's {seconds} s wait and was canceled; nothing changed. Retry when the editor is less busy."),
+        format!(
+            "`{command}` did not finish within the editor's {seconds} s wait and was canceled; nothing changed. Retry when the editor is less busy."
+        ),
     )
     .with_details(serde_json::Map::from_iter([("wait_s".into(), seconds.into())]));
     failed_reply(&failure)
