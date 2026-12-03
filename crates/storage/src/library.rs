@@ -446,7 +446,9 @@ pub(crate) fn install(bytes: &[u8], destination: &Path, allowed: Destination) ->
                 return Err("Choose a folder for the library; this path is a file or a link. Nothing was written.".into());
             }
             if fs::read_dir(&destination).map_err(|e| e.to_string())?.next().is_some() {
-                return Err("Choose an empty folder for the library, or make a new one; this folder already contains files. Nothing was written.".into());
+                return Err(
+                    "Choose an empty folder for the library, or make a new one; this folder already contains files. Nothing was written.".into()
+                );
             }
             false
         }
@@ -458,7 +460,8 @@ pub(crate) fn install(bytes: &[u8], destination: &Path, allowed: Destination) ->
             let path = destination.join(relative);
             if let Some(folder) = path.parent() {
                 // Record each subfolder this call makes, outermost first, for cleanup.
-                let mut missing: Vec<_> = folder.ancestors().take_while(|ancestor| *ancestor != destination && !ancestor.exists()).map(Path::to_path_buf).collect();
+                let mut missing: Vec<_> =
+                    folder.ancestors().take_while(|ancestor| *ancestor != destination && !ancestor.exists()).map(Path::to_path_buf).collect();
                 fs::create_dir_all(folder).map_err(|e| e.to_string())?;
                 missing.reverse();
                 written.extend(missing);

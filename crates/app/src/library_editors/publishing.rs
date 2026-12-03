@@ -579,12 +579,7 @@ impl PcbApp {
     /// Start one create worker after validating capacity. The worker asks for a folder: an empty
     /// one becomes the library, an occupied one is refused with nothing written, and cancelling
     /// the picker registers nothing.
-    pub(crate) fn create_native_library(
-        &mut self,
-        ctx: &Context,
-        manifest: String,
-        return_to: Option<Box<Draft>>,
-    ) -> Result<(), String> {
+    pub(crate) fn create_native_library(&mut self, ctx: &Context, manifest: String, return_to: Option<Box<Draft>>) -> Result<(), String> {
         #[cfg(target_arch = "wasm32")]
         {
             let _ = (ctx, manifest, return_to);
