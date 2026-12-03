@@ -38,6 +38,8 @@ mod canvas_camera;
 mod clipboard;
 mod component_table;
 mod definition_graphics;
+#[cfg(not(target_arch = "wasm32"))]
+mod dialog_report;
 mod editor_layout;
 mod editor_view;
 mod editor_windows;
@@ -375,11 +377,15 @@ pub struct PcbApp {
     #[cfg(not(target_arch = "wasm32"))]
     live_control: Option<live_control::LiveControl>,
     #[cfg(not(target_arch = "wasm32"))]
+    startup_live_mcp: Option<std::path::PathBuf>,
+    #[cfg(not(target_arch = "wasm32"))]
     remote_check: live_control::RemoteCheck,
     #[cfg(not(target_arch = "wasm32"))]
     remote_copper: live_control::RemoteCopper,
     #[cfg(not(target_arch = "wasm32"))]
     remote_package_completion: live_control::RemotePackageCompletion,
+    #[cfg(not(target_arch = "wasm32"))]
+    remote_screenshots: live_control::RemoteScreenshots,
     files: project_files::ProjectFiles,
     file_notice: Option<String>,
     preferences: Preferences,
@@ -596,6 +602,13 @@ impl PcbApp {
         self.startup_open = Some(path);
     }
 
+    /// Enable live MCP for this launch after the requested startup project has opened.
+    /// This option comes from the native launcher, outside the live command surface.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_startup_live_mcp(&mut self, path: std::path::PathBuf) {
+        self.startup_live_mcp = Some(path);
+    }
+
     pub fn session(&self) -> &Session {
         &self.session
     }
@@ -773,6 +786,7 @@ impl PcbApp {
         let path = Self::resolve_startup_path(path);
         self.file_notice = None;
         if let Some(error) = self.files.open_startup_path(path, self.session.revision(), ctx).err() {
+            self.startup_live_mcp = None;
             self.print_startup_failure(&error);
             self.message = Some(error);
         } else {
@@ -805,10 +819,34 @@ impl PcbApp {
     #[cfg(not(target_arch = "wasm32"))]
     fn report_startup_open(&mut self, update: Option<&project_files::Update>) {
         let Some(update) = update else { return };
-        if std::mem::take(&mut self.startup_open_pending)
-            && let project_files::Update::Error(error) = update
-        {
-            self.print_startup_failure(error);
+        if std::mem::take(&mut self.startup_open_pending) {
+            if !matches!(update, project_files::Update::Opened) {
+                self.startup_live_mcp = None;
+            }
+            if let project_files::Update::Error(error) = update {
+                self.print_startup_failure(error);
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn begin_startup_live_mcp(&mut self, ctx: &egui::Context) {
+        if self.startup_open_pending {
+            return;
+        }
+        let Some(path) = self.startup_live_mcp.take() else { return };
+        let result = if self.live_control.is_some() {
+            Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "a local MCP connection is already enabled"))
+        } else {
+            live_control::LiveControl::start_with_file(ctx, &path)
+        };
+        match result {
+            Ok(control) => self.live_control = Some(control),
+            Err(error) => {
+                let message = format!("Could not start the local MCP connection using {}: {error}", path.display());
+                self.print_startup_failure(&message);
+                self.message = Some(message);
+            }
         }
     }
 
@@ -2975,7 +3013,7 @@ impl PcbApp {
             self.message = None;
             self.file_notice = Some(format!("{title} through MCP"));
         }
-        request.answer(result);
+        self.answer_or_hold(request, result, false);
         self.repaint_editors(ctx);
     }
 
@@ -3021,7 +3059,7 @@ impl PcbApp {
                 }
                 project_files::Update::Message(text) => self.file_notice = Some(text),
                 #[cfg(not(target_arch = "wasm32"))]
-                project_files::Update::Imported(report) => self.finish_kicad_import(report),
+                project_files::Update::Imported { report, standalone_board } => self.finish_kicad_import(report, standalone_board),
                 project_files::Update::Error(error) => {
                     #[cfg(not(target_arch = "wasm32"))]
                     if matches!(self.dialog, Dialog::KiCadImport(kicad_import_ui::Status::Loading)) {
@@ -3032,14 +3070,18 @@ impl PcbApp {
             }
             self.repaint_editors(ctx);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.begin_startup_live_mcp(ctx);
         self.finish_waiting(ctx);
     }
 
-    /// Native timers must run even when the window has no paint pass.
+    /// Native timers must run even when the window has no paint pass. Held screenshots are
+    /// answered here too, so a window that stops painting still gets its timeout reply.
     #[cfg(not(target_arch = "wasm32"))]
     fn native_project_tick(&mut self, ctx: &egui::Context, now: std::time::Duration) {
         self.project_file_tick(ctx);
         self.autosave_tick(ctx, now);
+        self.poll_remote_screenshots(ctx);
     }
 
     /// Process explicit editor actions before timed Save on a painted pass. The framework
@@ -3077,6 +3119,7 @@ impl PcbApp {
             self.poll_remote_check(&ctx);
             self.poll_remote_copper(&ctx);
             self.poll_remote_package_completion(&ctx);
+            self.poll_remote_screenshots(&ctx);
             self.poll_live_control(&ctx);
         }
         self.poll_route_previews();

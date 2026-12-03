@@ -58,8 +58,12 @@ pub fn import_project_with_schematic(source: &Path, board: Option<&Path>, schema
         }
         return Ok(imported);
     }
-    if source.extension().is_some_and(|suffix| suffix.eq_ignore_ascii_case("kicad_pcb")) {
-        return Err("A standalone KiCad board cannot be imported yet. Select its .kicad_pro file to import the board and schematic together.".into());
+    if is_board_file(source) {
+        if board.is_some() || schematic.is_some() {
+            return Err("A standalone KiCad board does not take a companion path".into());
+        }
+        let name = source.file_stem().map(|stem| stem.to_string_lossy()).unwrap_or_else(|| "Imported".into());
+        return load_board(source, |text, resolve| pcbcraft_engine::kicad_import::board::import_standalone(&name, text, resolve));
     }
     import_paired(source, board, None)
 }
@@ -67,6 +71,11 @@ pub fn import_project_with_schematic(source: &Path, board: Option<&Path>, schema
 /// Check only the selected entry-point extension; file content is validated separately.
 pub fn is_project_file(path: &Path) -> bool {
     path.extension().is_some_and(|suffix| suffix.eq_ignore_ascii_case("kicad_pro"))
+}
+
+/// Identify the standalone board entry point for import and initial workspace selection.
+pub fn is_board_file(path: &Path) -> bool {
+    path.extension().is_some_and(|suffix| suffix.eq_ignore_ascii_case("kicad_pcb"))
 }
 
 /// Convert a schematic hierarchy and, when supplied, its matching routed board. Verify the
@@ -79,12 +88,23 @@ fn import_paired(schematic: &Path, board: Option<&Path>, settings: Option<&serde
         }
         return Ok(imported);
     };
-    use pcbcraft_engine::kicad_import::board::{MAX_TEXT_BYTES, import_with_model_files};
+    load_board(board, |text, resolve| pcbcraft_engine::kicad_import::board::import_with_model_files(imported, text, settings, resolve))
+}
+
+/// Read one bounded board source and resolve model paths relative to that source.
+fn load_board(
+    board: &Path,
+    convert: impl FnOnce(
+        &str,
+        &mut dyn FnMut(&str) -> Option<pcbcraft_engine::board::footprint_assets::Asset>,
+    ) -> Result<Imported, pcbcraft_engine::CommandError>,
+) -> Result<Imported, String> {
+    use pcbcraft_engine::kicad_import::board::MAX_TEXT_BYTES;
     let read = |error: std::io::Error| format!("{}: {error}", board.display());
     let mut text = String::new();
     File::open(board).map_err(read)?.take(MAX_TEXT_BYTES as u64 + 1).read_to_string(&mut text).map_err(read)?;
     let mut models = model_refs::ModelFiles::new(board);
-    import_with_model_files(imported, &text, settings, &mut |path| models.resolve(path)).map_err(|error| format!("{}: {error}", board.display()))
+    convert(&text, &mut |path| models.resolve(path)).map_err(|error| format!("{}: {error}", board.display()))
 }
 
 #[cfg(test)]

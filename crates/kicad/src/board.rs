@@ -467,8 +467,11 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes) -> Result<Fo
     let mut artwork_omission = None;
     for item in node.args() {
         let graphical_property = item.head() == Some("property") && ["at", "layer", "effects"].iter().any(|key| item.child(key).is_some());
-        if item.head() == Some("property")
-            && let Some(field) = read_field(item)
+        let legacy_reference = item.head() == Some("fp_text")
+            && item.text(0) == Some("reference")
+            && !node.all("property").any(|property| property.text(0) == Some("Reference"));
+        if (item.head() == Some("property") || legacy_reference)
+            && let Some(field) = read_field(item, legacy_reference)
         {
             if fields.len() == 64 {
                 notes.add("footprint field exceeds the 64-field import limit");
@@ -476,7 +479,7 @@ fn read_footprint(node: &Node<'_>, index: usize, notes: &mut Notes) -> Result<Fo
             }
             let retained_presentation = field.artwork.is_some();
             fields.push(field);
-            if retained_presentation || !graphical_property {
+            if retained_presentation || (!graphical_property && !legacy_reference) {
                 continue;
             }
         }
@@ -581,11 +584,17 @@ fn split_net_tie_members(group: &str) -> Vec<String> {
     members
 }
 
-/// Keep custom property metadata and positioned text on supported documentation layers.
-fn read_field(item: &Node<'_>) -> Option<Field> {
-    let name = item.text(0)?;
+/// Keep custom properties, documentation text and printed reference layout.
+fn read_field(item: &Node<'_>, legacy_reference: bool) -> Option<Field> {
+    let name = if legacy_reference { "Reference" } else { item.text(0)? };
     let value = item.text(1)?;
-    let annotation_layer = item.child("layer").and_then(|layer| layer.text(0)).filter(|layer| is_annotation_layer(layer));
+    let annotation_layer = item
+        .child("layer")
+        .and_then(|layer| layer.text(0))
+        .filter(|layer| is_annotation_layer(layer) || (name == "Reference" && matches!(*layer, "F.SilkS" | "B.SilkS")));
+    if legacy_reference && !annotation_layer.is_some_and(|layer| matches!(layer, "F.SilkS" | "B.SilkS")) {
+        return None;
+    }
     if name == "Reference" && annotation_layer.is_none() {
         return None;
     }

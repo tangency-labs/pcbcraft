@@ -7,8 +7,7 @@
 //! actual supported shapes. Rule values resolve saved board defaults and bounded request-local
 //! overrides through the shared resolver. Results are deterministic, so the same board and rules
 //! give the same report. Analytic zone fill shares connectivity and spacing checks.
-//! Manufacturing sign-off also needs native circular route, hole-to-hole spacing, silkscreen
-//! and solder mask checks.
+//! Silkscreen clearance uses the plotted same-side solder-mask openings.
 use super::{
     clearance::{BoardGeometry, Object as Item},
     footprint_rule_area::{CopperKeepouts, Restriction},
@@ -75,6 +74,10 @@ pub enum Kind {
     OutsideBoard,
     EdgeClearance,
     CourtyardOverlap,
+    /// Authored legend infringes a solder-mask opening on the same face.
+    SilkscreenClearance,
+    /// A mask opening could not be resolved or measured.
+    SilkscreenUnavailable,
     RuleArea,
 }
 
@@ -372,6 +375,12 @@ impl BoardView<'_> {
         }
         Self::check_outline(&self.outline_edges(), items, rules, class_rules.as_ref(), &mut found);
         self.check_courtyards(keepouts.as_ref().ok(), &mut found);
+        let mut silk = silkscreen::Capture::new(self);
+        for footprint in self.footprints() {
+            silk.footprint(self, &footprint);
+        }
+        let mut silk = silk.finish(self, &mut found);
+        while !silk.step(4096, &mut found) {}
 
         let mut report = found.finish(rules, effective.sources);
         report.class_rules = class_rules;
@@ -1094,6 +1103,7 @@ pub(crate) mod contour_tests;
 pub(crate) mod short_tests;
 
 mod courtyard;
+mod silkscreen;
 /// Crossings take precedence on the board; outside, attribute by distance, then drawing ID.
 fn edge_order(outside: bool, a: &(Uuid, f64, bool), b: &(Uuid, f64, bool)) -> std::cmp::Ordering {
     let crossing_priority = if outside { std::cmp::Ordering::Equal } else { b.2.cmp(&a.2) };

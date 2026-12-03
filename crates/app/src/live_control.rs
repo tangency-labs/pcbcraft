@@ -29,6 +29,10 @@ use serde_json::{Value, json};
 
 use crate::{Dialog, PcbApp, window_commands};
 
+mod connection_file;
+#[cfg(windows)]
+pub(crate) use connection_file::restrict_to_user;
+
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const EDITOR_TIMEOUT: Duration = Duration::from_secs(2);
 const ACCEPT_POLL: Duration = Duration::from_millis(20);
@@ -44,6 +48,8 @@ pub(super) struct LiveControl {
     /// it when it authenticates.
     generation: Arc<AtomicU64>,
     worker: Thread,
+    /// Keeps the startup descriptor alive until the listener is revoked.
+    _connection_file: Option<tempfile::TempPath>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -141,7 +147,12 @@ impl Request {
 
     /// Whether the peer has given up waiting, so an answer would be dropped.
     pub(super) fn expired(&self) -> bool {
-        Instant::now() >= self.deadline || self.authority.cancelled()
+        self.expired_at(Instant::now())
+    }
+
+    /// Whether the peer has given up waiting by `now`: its deadline passed or it disconnected.
+    pub(super) fn expired_at(&self, now: Instant) -> bool {
+        now >= self.deadline || self.authority.cancelled()
     }
 
     /// Dispatch on the editor thread. Effectful package completion and bulk component edits
@@ -166,6 +177,15 @@ impl Request {
     }
 }
 
+#[cfg(test)]
+impl Request {
+    /// A request as an authenticated peer sends it, with the receiver its answer goes to.
+    pub(super) fn local(body: Value, deadline: Instant, generation: u64) -> (Self, Receiver<Value>) {
+        let (reply, response) = mpsc::sync_channel(1);
+        (Request { body, deadline, reply, generation, authority: Arc::new(RequestAuthority::default()) }, response)
+    }
+}
+
 fn failed_reply(failure: &Failure) -> Value {
     json!({"error": failure.message(), "code": failure.code(), "details": failure.details()})
 }
@@ -181,6 +201,14 @@ impl LiveControl {
     /// Bind a fresh loopback endpoint and start the socket worker after explicit opt-in.
     pub(super) fn start(ctx: &egui::Context) -> io::Result<Self> {
         Self::start_with_wait(ctx, EDITOR_TIMEOUT)
+    }
+
+    /// Start a desktop endpoint and publish its credential only after the file is private.
+    /// On publication failure the endpoint drops before the app can dispatch any request.
+    pub(super) fn start_with_file(ctx: &egui::Context, path: &std::path::Path) -> io::Result<Self> {
+        let mut endpoint = Self::start(ctx)?;
+        endpoint._connection_file = Some(connection_file::publish(path, endpoint.port(), endpoint.secret())?);
+        Ok(endpoint)
     }
 
     /// Like [`Self::start`], but each request may wait up to `wait` for the editor: long enough
@@ -203,7 +231,7 @@ impl LiveControl {
             drop(send);
             ctx.request_repaint();
         })?;
-        Ok(Self { port, token, requests, stop, generation, worker: worker.thread().clone() })
+        Ok(Self { port, token, requests, stop, generation, worker: worker.thread().clone(), _connection_file: None })
     }
 
     /// Start a new request generation, revoking every request that arrived before: the chat
@@ -273,6 +301,25 @@ impl LiveControl {
 pub(super) struct RemoteCheck {
     queue: crate::board_drc::jobs::Queue,
     request: Option<(Request, bool, u16)>,
+}
+
+/// Live requests whose `ui.screenshot` was accepted, waiting for the picture: the request,
+/// whether it came from the Assistant's chat, the endpoint's port and the automation token.
+#[derive(Debug, Default)]
+pub(super) struct RemoteScreenshots(Vec<(Request, bool, u16, u64)>);
+
+/// A held screenshot still waiting this close to its connection's deadline is answered with
+/// why, since the endpoint closes an expired request's socket without a reply.
+const SCREENSHOT_ANSWER_MARGIN: Duration = Duration::from_millis(150);
+
+/// The automation token of an accepted `ui.screenshot`, whose request waits for the picture
+/// rather than taking this pending reply.
+fn screenshot_token(body: &Value, result: &Result<Value, Failure>) -> Option<u64> {
+    if body["method"] != "engine.execute" || body["params"]["command"] != "ui.screenshot" {
+        return None;
+    }
+    let result = result.as_ref().ok().filter(|result| result["state"] == "pending")?;
+    result["screenshot"].as_u64()
 }
 
 /// One deferred mutation shares the checker worker limit and retains an authenticated lease.
@@ -424,6 +471,62 @@ fn obsolete(valid: bool, message: &str, revision: u64) -> Failure {
 }
 
 impl PcbApp {
+    /// Answer a dispatched request, except an accepted `ui.screenshot`, which is held until its
+    /// picture is ready. `chat`: the request came from the Assistant's chat.
+    pub(super) fn answer_or_hold(&mut self, request: Request, result: Result<Value, Failure>, chat: bool) {
+        match screenshot_token(request.body(), &result) {
+            Some(token) => {
+                let port = self.live_control.as_ref().map_or(0, LiveControl::port);
+                self.remote_screenshots.0.push((request, chat, port, token));
+            }
+            None => request.answer(result),
+        }
+    }
+
+    /// Answer held screenshots whose picture is ready or failed. A request that expired, or
+    /// whose endpoint or chat turn ended, is answered as cancelled and its picture discarded;
+    /// one about to reach its connection's deadline is answered with why. Runs every frame, so
+    /// a frame or encoding that arrives after its request was dropped is released at once
+    /// rather than kept until the next screenshot.
+    pub(super) fn poll_remote_screenshots(&mut self, ctx: &egui::Context) {
+        self.poll_remote_screenshots_at(ctx, Instant::now());
+    }
+
+    /// [`Self::poll_remote_screenshots`] as of `now`, so expiry and the answer margin read one
+    /// clock. Finished pictures are collected first, so one that is ready is delivered even
+    /// inside the margin. A request that is still unfinished near its deadline is told the
+    /// stage it reached: no frame yet (the window may be hidden) or still encoding (a smaller
+    /// `max_side` encodes sooner).
+    pub(super) fn poll_remote_screenshots_at(&mut self, ctx: &egui::Context, now: Instant) {
+        let mut finished = self.automation_screenshots(ctx);
+        let held = std::mem::take(&mut self.remote_screenshots.0);
+        for (request, chat, port, token) in held {
+            let valid = !request.expired_at(now)
+                && if chat {
+                    self.assistant.turn_open() && self.assistant.generation() == Some(request.generation())
+                } else {
+                    self.live_control.as_ref().is_some_and(|live| live.port() == port && live.current() == request.generation())
+                };
+            if !valid {
+                self.automation_forget_screenshot(token);
+                request.answer(Err(Failure::new(ErrorCode::Cancelled, "Screenshot request expired or its connection closed")));
+            } else if let Some(index) = finished.iter().position(|(answered, _)| *answered == token) {
+                let (_, result) = finished.swap_remove(index);
+                request.answer(result.map_err(Failure::from));
+            } else if request.deadline.saturating_duration_since(now) <= SCREENSHOT_ANSWER_MARGIN {
+                let why = if self.automation_screenshot_awaits_frame(token) {
+                    "The window presented no frame within this connection's reply time; it may be hidden or covered"
+                } else {
+                    "The screenshot was not encoded within this connection's reply time; retry, or ask for a smaller max_side"
+                };
+                self.automation_forget_screenshot(token);
+                request.answer(Err(Failure::new(ErrorCode::Unavailable, why)));
+            } else {
+                self.remote_screenshots.0.push((request, chat, port, token));
+            }
+        }
+    }
+
     /// Recognize the existing read-only command while preserving the live dispatcher's policy.
     pub(super) fn defer_design_check(&mut self, _ctx: &egui::Context, body: &Value) -> bool {
         body["method"] == "engine.execute" && body["params"]["command"] == pcbcraft_engine::CHECK_DESIGN
@@ -440,8 +543,8 @@ impl PcbApp {
             request.answer(Err(Failure::new(ErrorCode::Busy, "A design check is already running; retry after it completes")));
             return;
         }
-        if let Some(reason) = (LiveEditor { app: self, ctx }).refusal(pcbcraft_engine::CHECK_DESIGN) {
-            request.answer(Err(Failure::new(ErrorCode::Unavailable, reason)));
+        if let Some(failure) = (LiveEditor { app: self, ctx }).refusal_failure(pcbcraft_engine::CHECK_DESIGN) {
+            request.answer(Err(failure));
             return;
         }
         if let Err(failure) = check_deferred_version(pcbcraft_engine::CHECK_DESIGN, &request.body()["params"]) {
@@ -520,8 +623,8 @@ impl PcbApp {
             request.answer(Err(Failure::new(ErrorCode::Busy, format!("{subject} is already preparing; retry after it completes"))));
             return;
         }
-        if let Some(reason) = (LiveEditor { app: self, ctx }).refusal(&command) {
-            request.answer(Err(Failure::new(ErrorCode::Unavailable, reason)));
+        if let Some(failure) = (LiveEditor { app: self, ctx }).refusal_failure(&command) {
+            request.answer(Err(failure));
             return;
         }
         if let Err(failure) = check_deferred_version(&command, &request.body()["params"]) {
@@ -574,7 +677,7 @@ impl PcbApp {
         {
             let revision = self.session.revision();
             let command = request.body()["params"]["command"].as_str().unwrap_or_default();
-            let refusal = (LiveEditor { app: self, ctx }).refusal(command);
+            let refusal = (LiveEditor { app: self, ctx }).refusal_failure(command);
             let subject = edit_subject(command);
             let obsolete_message = || format!("{subject} canceled or project changed");
             let result = if request.expired() {
@@ -582,8 +685,8 @@ impl PcbApp {
             } else if !completion.source.is_current(&self.session) {
                 Err(Failure::new(ErrorCode::StaleRevision, obsolete_message())
                     .with_details(serde_json::Map::from_iter([("current_revision".into(), revision.into())])))
-            } else if let Some(reason) = refusal {
-                Err(Failure::new(ErrorCode::Unavailable, reason))
+            } else if let Some(failure) = refusal {
+                Err(failure)
             } else {
                 completion.report.map_err(|message| snapshot_worker_failure(completion.schedule_failure, message)).and_then(|edit| {
                     let edit = edit.ok_or_else(|| Failure::new(ErrorCode::Cancelled, format!("{subject} canceled")))??;
@@ -634,8 +737,8 @@ impl PcbApp {
             request.answer(Err(Failure::new(ErrorCode::Busy, "Package completion is already preparing; retry after it completes")));
             return;
         }
-        if let Some(reason) = (LiveEditor { app: self, ctx }).refusal(pcbcraft_engine::COMPLETE_PACKAGES) {
-            request.answer(Err(Failure::new(ErrorCode::Unavailable, reason)));
+        if let Some(failure) = (LiveEditor { app: self, ctx }).refusal_failure(pcbcraft_engine::COMPLETE_PACKAGES) {
+            request.answer(Err(failure));
             return;
         }
         if let Err(failure) = check_deferred_version(pcbcraft_engine::COMPLETE_PACKAGES, &request.body()["params"]) {
@@ -705,15 +808,15 @@ impl PcbApp {
             return;
         };
         let revision = self.session.revision();
-        let refusal = (LiveEditor { app: self, ctx }).refusal(pcbcraft_engine::COMPLETE_PACKAGES);
+        let refusal = (LiveEditor { app: self, ctx }).refusal_failure(pcbcraft_engine::COMPLETE_PACKAGES);
         let reply_limit = self.remote_package_completion.reply_limit();
         let result = if request.expired() {
             Err(Failure::new(ErrorCode::Cancelled, "Package completion canceled, disconnected or stale"))
         } else if !source.is_current(&self.session) {
             Err(Failure::new(ErrorCode::StaleRevision, "Package completion canceled, disconnected or stale")
                 .with_details(serde_json::Map::from_iter([("current_revision".into(), revision.into())])))
-        } else if let Some(reason) = refusal {
-            Err(Failure::new(ErrorCode::Unavailable, reason))
+        } else if let Some(failure) = refusal {
+            Err(failure)
         } else {
             outcome.and_then(|worker_result| {
                 let prepared =
@@ -818,7 +921,7 @@ impl PcbApp {
             self.file_notice = Some(format!("{title} by the Assistant"));
             self.assistant.note(format!("Edited: {title}. Undo reverts it."));
         }
-        request.answer(result);
+        self.answer_or_hold(request, result, true);
         self.repaint_editors(ctx);
     }
 }
@@ -827,6 +930,55 @@ impl PcbApp {
 pub(super) struct LiveEditor<'a> {
     pub(super) app: &'a mut PcbApp,
     pub(super) ctx: &'a egui::Context,
+}
+
+impl LiveEditor<'_> {
+    /// The dialog, file job or project action that holds `command`, as the GUI disables its
+    /// controls. `file.abandon` is how a client releases a stalled file job, so nothing holds it;
+    /// the library item deletion and pin remap reviews let their own command act on their dialog.
+    fn modal_blocker(&self, command: &str) -> Option<crate::dialog_report::Blocker> {
+        if command == "file.abandon" {
+            return None;
+        }
+        let app = &*self.app;
+        let item_delete_review = command == "app.library_delete_part" && matches!(app.dialog, Dialog::DeleteLibraryItem(_));
+        let pin_remap_review = command == "app.library_pin_remap" && matches!(app.dialog, Dialog::LibraryPinRemap(_));
+        app.editor_blocker(item_delete_review || pin_remap_review)
+    }
+
+    /// Why the editor cannot run `command` now, in the order the GUI would stop it, with the
+    /// dialog, file job or project action when that is what holds it. `None` lets it run.
+    fn refuse(&self, command: &str) -> Option<(String, Option<crate::dialog_report::Blocker>)> {
+        let app = &*self.app;
+        if app.automation.busy() {
+            return Some(("Wait for the queued UI input to complete, or cancel it, before running another command".into(), None));
+        }
+        if let Some(reason) = app.library_sources.command_refusal(command) {
+            return Some((reason.into(), None));
+        }
+        // Footprint apply is a PCB command, not a member of the `library.*` family.
+        if command == APPLY_FOOTPRINT_REVISION && (app.library_sources.mutating() || app.library_sources.installing()) {
+            return Some(("Finish the current library folder operation before changing its sources or editors".into(), None));
+        }
+        if app.library_editors.publisher.busy()
+            && matches!(command, pcbcraft_engine::library::sources::LOAD | pcbcraft_engine::library::sources::REMOVE | "app.library_source")
+        {
+            return Some(("Finish the current publication before changing library sources".into(), None));
+        }
+        if app.views.editing_text() {
+            return Some((format!("Finish the current text edit before running `{command}`"), None));
+        }
+        if let Some(blocker) = self.modal_blocker(command) {
+            return Some((blocker.message(command), Some(blocker)));
+        }
+        if app.parts.is_modal() && !matches!(command, "window.set_catalog_mode" | "window.set_panel") {
+            return Some((format!("Close the Parts Catalog or switch it to compact mode before running `{command}`"), None));
+        }
+        if pcbcraft_engine::replaces_project(command) && app.files.dirty(&app.session) {
+            return Some(("The open project has unsaved changes. Save or discard them in the editor before replacing the project.".to_owned(), None));
+        }
+        None
+    }
 }
 
 impl Editor for LiveEditor<'_> {
@@ -860,43 +1012,18 @@ impl Editor for LiveEditor<'_> {
     /// New Project waits for unsaved changes to be saved or
     /// discarded in the editor, which is where the GUI asks.
     fn refusal(&self, command: &str) -> Option<String> {
-        let app = &*self.app;
-        if app.automation.busy() {
-            return Some("Wait for the queued UI input to complete, or cancel it, before running another command".into());
-        }
-        if let Some(reason) = app.library_sources.command_refusal(command) {
-            return Some(reason.into());
-        }
-        // Footprint apply is a PCB command, not a member of the `library.*` family.
-        if command == APPLY_FOOTPRINT_REVISION && (app.library_sources.mutating() || app.library_sources.installing()) {
-            return Some("Finish the current library folder operation before changing its sources or editors".into());
-        }
-        if app.library_editors.publisher.busy()
-            && matches!(command, pcbcraft_engine::library::sources::LOAD | pcbcraft_engine::library::sources::REMOVE | "app.library_source")
-        {
-            return Some("Finish the current publication before changing library sources".into());
-        }
-        if app.views.editing_text() {
-            return Some(format!("Finish the current text edit before running `{command}`"));
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        let item_delete_review = command == "app.library_delete_part" && matches!(app.dialog, Dialog::DeleteLibraryItem(_));
-        #[cfg(target_arch = "wasm32")]
-        let item_delete_review = false;
-        let pin_remap_review = command == "app.library_pin_remap" && matches!(app.dialog, Dialog::LibraryPinRemap(_));
-        // file.abandon is how a client releases the editor from a stalled file job.
-        if command != "file.abandon"
-            && ((!matches!(app.dialog, Dialog::None) && !item_delete_review && !pin_remap_review) || app.files.busy() || app.project_action_pending())
-        {
-            return Some(format!("Finish the current dialog or file operation in the editor before running `{command}`"));
-        }
-        if app.parts.is_modal() && !matches!(command, "window.set_catalog_mode" | "window.set_panel") {
-            return Some(format!("Close the Parts Catalog or switch it to compact mode before running `{command}`"));
-        }
-        if pcbcraft_engine::replaces_project(command) && app.files.dirty(&app.session) {
-            return Some("The open project has unsaved changes. Save or discard them in the editor before replacing the project.".to_owned());
-        }
-        None
+        self.refuse(command).map(|(reason, _)| reason)
+    }
+
+    /// Carry the dialog, file job or project action that refused `command` in `details`
+    /// (`blocker`, plus `dialog` for a dialog). Earlier refusals keep empty details.
+    fn refusal_failure(&self, command: &str) -> Option<Failure> {
+        let (reason, blocker) = self.refuse(command)?;
+        let failure = Failure::new(ErrorCode::Unavailable, reason);
+        Some(match blocker {
+            Some(blocker) => failure.with_details(blocker.details()),
+            None => failure,
+        })
     }
 
     fn window_commands(&self) -> Vec<Value> {
@@ -1438,7 +1565,11 @@ mod copper_tests {
                 app.session.apply("edit.undo", &Value::Null).unwrap();
             } else {
                 let reason = if mode == 5 {
-                    format!("Finish the current dialog or file operation in the editor before running `{}`", pcbcraft_engine::ADD_TRACKS)
+                    format!(
+                        "The About PCBCraft dialog is open in window {}; close it or finish it before running `{}`",
+                        app.views.main.0,
+                        pcbcraft_engine::ADD_TRACKS
+                    )
                 } else {
                     "Copper preparation canceled, disconnected or stale".to_owned()
                 };
@@ -1449,6 +1580,11 @@ mod copper_tests {
                     _ => "cancelled",
                 };
                 assert_eq!(result["code"], code, "{mode}: {result}");
+                if mode == 5 {
+                    // The deferred path keeps what holds the editor, as direct dispatch does.
+                    assert_eq!(result["details"]["blocker"], "dialog", "{result}");
+                    assert_eq!(result["details"]["dialog"]["kind"], "about", "{result}");
+                }
             }
             assert!(app.session.project().unwrap().boards().next().unwrap().tracks().is_empty());
             assert!(!app.remote_copper.queue.busy());

@@ -109,7 +109,7 @@ also accept `null` for some optional Rust fields as a compatibility input.
 | `non_plated_holes` | 1…128 entries when present. Required in format 4, optional in formats 5, 6 and 7, forbidden in format 1 | Circular mechanical holes with a local `center` and positive finished `diameter_nm` |
 | `graphics` | 0…64 rectangles | Fabrication, silkscreen or courtyard geometry |
 | `artwork` | Optional 1…256 parameterized objects | Lines, rectangles, circles, arcs, polylines or stroke text |
-| `silkscreen` | Optional 1…64 centerline paths | Physical paths clipped against pad clearance |
+| `silkscreen` | Optional 1…64 centerline paths | Physical paths checked against solder-mask openings on the board |
 | `reference` | Optional `pcbcraft-stroke-1` or `pcbcraft-technical-1` | Enable generated reference text using this font |
 | `reference_offset` | Optional nonzero local point | Displace the generated reference from its automatic anchor |
 | `orientation` | Optional in format 7 and forbidden in the earlier formats | Polarity, pin 1 pad and stated zero orientation for assembly |
@@ -198,8 +198,9 @@ Format 1 estimates the upper pad extent as the minimum of
 minimum silkscreen point Y minus half the stroke width. The lower edge of the
 lettering ink sits one requested clearance above the smaller of those extents.
 The renderer then adds the library displacement and the placement displacement.
-It clips the resulting strokes against pad clearance before transforming them
-into board coordinates. Font fallback, physical text height, stroke width and
+It transforms the full strokes into board coordinates for display and plotting.
+Board DRC checks their clearance to the solder-mask openings. Font fallback,
+physical text height, stroke width and
 clearance use the existing
 [silkscreen contract](footprint-library.md#silkscreen-settings).
 
@@ -229,8 +230,8 @@ when it currently matches that default. Reset removes the override.
 Height and stroke form one size override so an inherited stroke cannot become
 invalid when a local height or global style changes. Pad clearance continues to
 come from the board's silkscreen settings. Alignment and local rotation apply to
-the lettering at its bottom-ink anchor, before the library and placement offsets,
-pad clipping and footprint transform.
+the lettering at its bottom-ink anchor, before the library and placement offsets
+and footprint transform.
 
 A local text literal is used for rendered and exported ink. The schematic,
 component reference, BOM identity and terminal mappings continue to use the

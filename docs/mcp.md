@@ -98,6 +98,37 @@ isn't on your PATH, set its command to the full path of the binary in
 `target/debug`. Close the setup dialog before editing. The copied configuration
 grants access to this window until you disable the connection or close the app.
 
+### Start a local connection from the command line
+
+For a script that needs the desktop editor, reserve a new connection file path
+in a private local directory. With `MCP_CONNECTION` set to that path, launch the
+editor.
+
+```sh
+pcbcraft --live-mcp-connection-file "$MCP_CONNECTION" path/to/project.pc
+```
+
+Once the file appears, start the CLI bridge in a separate process with its
+standard input and output connected to your MCP client.
+
+```sh
+pcbcraft-cli mcp --connection-file "$MCP_CONNECTION"
+```
+
+The editor waits for the requested project to open before publishing the file.
+Omit the project path to connect to the Home window.
+If opening the project or creating the private file fails, the connection stays
+off. PCBcraft never replaces an existing connection file.
+
+The file contains the ephemeral loopback port and a credential that allows local
+clients to inspect and edit the project and control editor windows. The flag
+applies only to the current launch. **Help (?) → Connect AI assistants… →
+Disable connection** revokes the credential and removes the file. Closing the
+editor normally does the same. If a crash leaves a stale file, remove it before
+reusing the path.
+
+### Editing through live MCP
+
 For a quick check, open `crates/app/tests/fixtures/split/two-resistors/project.json`. Use
 `inspect_project` to get R1's symbol ID and the current revision. Call `execute`
 with `schematic.move_symbol` and pass the ID as `symbol`, coordinates as integer
@@ -173,7 +204,21 @@ preview and other gated document/presentation commands still refuse that dialog.
 Inspection remains available; separate `ui.*` automation uses its own input lifecycle.
 `file.abandon` can release a stalled open or KiCad import without waiting for the file job.
 `inspect_editor` reports `text_editing`, `dialog_open` and `file_operation` so
-clients can identify the state holding input. Its `file` object gives
+clients can identify the state holding input. Its `dialog` field is null when no
+dialog is open, otherwise `{"kind", "title", "window", "dismiss"}`: a stable
+snake_case `kind` (such as `rename_project`, `preferences` or `save_as`), the
+dialog's `title` when it is fixed, the `window` ID (as in `windows[].id`) that
+draws it, and `dismiss`, a named UI target that cancels or closes the dialog
+without applying it. `title` and `dismiss` are omitted for dialogs that have none;
+`dismiss` exists only while the dialog is drawn. A command refused while the
+editor is held fails with `unavailable`, a message naming the blocker and
+`details.blocker`: `dialog` (with `details.dialog`, the same object as
+inspection), `file_operation` or `project_action` (a save decision or project
+close in progress). A refusal for another reason that comes first, such as an
+inline text edit in progress, has its own message and no `details.blocker`, even
+while a dialog is open. To recover from a dialog, `ui.click` its `dismiss` target, or
+find the dialog's controls with `ui.handles` for `window`, then retry the command.
+Its `file` object gives
 the open project's saved `location` (`path` and `format`), the
 running `operation` (`id`, `kind` and known `destination`) and the `last`
 result (`id`, `operation`, `status` `succeeded`/`failed`/`cancelled`/`abandoned`, `path`,
@@ -219,6 +264,12 @@ inspection is too large, use visible Cancel or send an addressed Cancel with kno
 routing fields and `inspect:false`. Disconnect does not roll back a captured review
 or an applied edit, and cannot guarantee delivery of a returned error.
 
+`library.read_symbol` reads one symbol definition's pins, drawings and default
+field placement, either from a loaded library record or from a placed symbol's
+definition pinned in the open project. It keeps its reply with `inspect:false`
+and changes nothing; see
+[reading a symbol definition](libraries/native-library-sources.md#reading-a-symbol-definition).
+
 It also lists presentation commands, marked `"scope": "window"`, which run through
 the same handlers as the editor's own controls without editing the project, its
 revision or undo history. `file.save` and `file.save_as` change the unsaved
@@ -234,12 +285,15 @@ view and arrangement IDs they take, with each view's workspace, selection, zoom,
 | Commands | Matching control |
 |---|---|
 | `view.focus`, `view.split`, `view.open_beside`, `view.close`, `view.open_window`, `view.detach`, `view.dock` | Project and definition pane headers and **View → Split / Detach / New window**. `view.open_beside` takes optional `beside` and `side` to open source `view` inside a destination pane. `view.open_window` opens a new window laid out like the one holding `view`, with the same panes, split and cameras as independent views, focused on `view`'s pane or on the window's focused pane when `view` is a cached document; a pane header's **Open in new window** opens that pane alone. `view.dock` accepts source `view`, destination `beside` and optional `side` (`top`, `bottom`, `left`, `right`) for an explicit move within or across windows; `scope: "window"` splits the entire destination window. |
-| `view.fit`, `view.center`, `view.zoom` | **Fit**, Browser centering and wheel zoom |
+| `view.fit`, `view.center`, `view.zoom` | **Fit** works in 3D Render and keeps the current orientation. Centering and percentage zoom apply to 2D canvases. |
 | `view.zoom_to_selection` | **View → Zoom to selection**: frames the view's selected schematic or board objects; fails when the view has nothing selected |
 | `view.open_sheet` | A sheet row in the Browser; takes the view ID and sheet UUID |
 | `app.set_workspace` | Choose a workspace in an addressed pane, here, beside it or in a native window. Use `render` for the desktop board preview. |
-| `app.set_render_board` | **Browse…** in 3D render. Takes the view ID and a board UUID from the open project. |
-| `app.board_image` | In a 3D render pane, enable GPU ray tracing (`render`) or return to the raster preview (`preview` or `cancel`). `inspect_editor` reports the pane's `ray_tracing` status. |
+| `app.set_render_board` | **Browse…** in 3D Render. Takes the view ID and a board UUID from the open project. |
+| `view.set_render_orientation` | Set the compass to `isometric`, `top`, `bottom`, `front`, `back`, `left` or `right`. Call `view.fit` afterwards to reframe the board. |
+| `view.set_render_card` | Collapse or expand the `browser`, `layers` or `visibility_filters` card in the addressed render pane. |
+| `view.set_layer`, `view.set_render_visibility` | Show or hide a board layer by UUID, or set the render pane's substrate, geometry filters and layout copper color option. In 3D Render, `view.set_layer` takes `visible` and refuses drawing-layer activation. |
+| `app.board_image` | Enable GPU ray tracing (`render`) or return to the raster preview (`preview` or `cancel`). `inspect_editor` reports the pane's `ray_tracing` status and current `ray_tracing_progress` message. Wait for `ready` before capturing a ray-traced frame. |
 | `view.set_workspace` | Project view placement: schematic or PCB layout, here, beside or in a new window |
 | `app.library_new`, `app.library_fork_selected`, `app.library_edit`, `app.library_focus`, `app.library_view`, `app.library_open`, `app.library_save`, `app.library_close` | Definition creation/forking, revision-checked edits, document focus, per-pane authoring ribbon/panels/navigation and open/save/export/close |
 | `app.library_pin_remap` | Library **Remap pins…**: preview explicit numbers/current pinned evidence, then apply/cancel the captured review; definition-only, no placed adoption |
@@ -275,9 +329,10 @@ Closing the last window stays in the editor, which asks about unsaved changes.
 Headless sessions refuse window commands with a reason.
 
 The native live connection also exposes `ui.handles`, `ui.at`, `ui.project`,
-`ui.window`, `ui.resize` and queued pointer, keyboard, text and wheel input
-through `execute`. See [UI automation](automation/ui-automation.md) for named targets,
-window-local coordinates, window sizes, completion tickets and cancellation.
+`ui.window`, `ui.resize`, `ui.screenshot` and queued pointer, keyboard, text and
+wheel input through `execute`. `ui.screenshot` returns a PNG of the main window or one
+of its views as MCP image content. See [UI automation](automation/ui-automation.md) for named targets,
+window-local coordinates, window sizes, screenshots, completion tickets and cancellation.
 These calls interact with ordinary controls, including dialogs, and may author
 edits or reach file controls. Headless sessions cannot run them.
 

@@ -6,6 +6,7 @@ use egui_kittest::{Harness, kittest::Queryable};
 mod native;
 #[cfg(target_os = "linux")]
 mod native_detached;
+mod screenshot;
 mod window_size;
 
 /// Use the ordinary resistor fixture and an explicitly enabled local endpoint.
@@ -175,6 +176,59 @@ fn named_file_menu_opens_rename_and_edits_the_project() {
             assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"file:close_project"})).unwrap_err().contains("disabled"));
         }
     }
+}
+
+/// The production dispatcher's refusal, keeping its code and details.
+fn refusal(h: &mut Harness<'_, PcbApp>, id: &str, params: Value) -> pcbcraft_mcp::Failure {
+    let ctx = h.ctx.clone();
+    pcbcraft_mcp::live::call_editor(
+        &mut crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx },
+        &json!({"method":"engine.execute","params":{"command":id,"params":params}}),
+    )
+    .unwrap_err()
+}
+
+/// `inspect_editor`'s report of the open dialog, null when none is open.
+fn inspected_dialog(h: &Harness<'_, PcbApp>) -> Value {
+    crate::window_commands::inspect_editor(h.state())["dialog"].clone()
+}
+
+/// A dialog opened through named input is named by inspection and by the refusal of a held
+/// command (#797); dismissing it changes nothing, and the refused command then runs.
+#[test]
+fn an_open_dialog_is_named_by_inspection_and_the_live_refusal() {
+    let mut h = ready();
+    let revision = h.state().session.revision();
+    assert!(inspected_dialog(&h).is_null());
+    click_handle(&mut h, "menu:File");
+    click_handle(&mut h, "file:project.rename");
+    let dialog = inspected_dialog(&h);
+    assert_eq!(dialog, json!({"kind": "rename_project", "title": "Rename Project", "window": 0}));
+    assert_eq!(crate::window_commands::inspect_editor(h.state())["dialog_open"], true);
+    let refused = refusal(&mut h, "project.rename", json!({"name": "Renamed"}));
+    assert_eq!(refused.code(), "unavailable");
+    assert_eq!(refused.message(), "The Rename Project dialog is open in window 0; close it or finish it before running `project.rename`");
+    assert_eq!(refused.details()["blocker"], "dialog", "{refused:?}");
+    assert_eq!(refused.details()["dialog"], dialog, "{refused:?}");
+    click_handle(&mut h, "button:Cancel");
+    assert!(inspected_dialog(&h).is_null());
+    assert_eq!(h.state().session.revision(), revision);
+
+    // Save As publishes a scoped cancel target, so both reports carry it as `dismiss`.
+    click_handle(&mut h, "menu:File");
+    click_handle(&mut h, "file:save_as");
+    let dialog = inspected_dialog(&h);
+    assert_eq!(dialog["kind"], "save_as");
+    assert_eq!(dialog["window"], 0);
+    assert_eq!(dialog["dismiss"], "file:save_as:cancel");
+    let refused = refusal(&mut h, "project.rename", json!({"name": "Renamed"}));
+    assert!(refused.message().contains("close it (`file:save_as:cancel`)"), "{refused}");
+    assert_eq!(refused.details()["dialog"], dialog, "{refused:?}");
+    click_handle(&mut h, dialog["dismiss"].as_str().unwrap());
+    assert!(inspected_dialog(&h).is_null());
+    assert_eq!(h.state().session.revision(), revision);
+    command(&mut h, "project.rename", json!({"name": "Renamed"})).unwrap();
+    assert_eq!(h.state().session.revision(), revision + 1);
 }
 
 #[test]
