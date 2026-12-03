@@ -80,9 +80,9 @@ pub struct Boundary {
 
 /// A set of planar regions with holes. No kernel type crosses this boundary.
 ///
-/// Cloning copies profile data and shares a lazily prepared operand. Operations copy that
-/// operand under a short lock into their own kernel; they never edit the cached body.
-/// The cache follows this derived value's lifetime and is excluded from worker transport.
+/// Cloning copies profile data and shares the preparation cache. Kernel operations copy the
+/// selected body under a short lock; they never edit it. Analytic profiles and their enclosure
+/// mode travel to the worker, but the preparation cache does not.
 #[derive(Clone, Default)]
 pub struct Regions {
     regions: Vec<Region2>,
@@ -600,9 +600,9 @@ impl Regions {
         })
     }
 
-    /// Clip using only the analytic profiles that a same-build worker can receive. The
-    /// fast arrangement is unchanged; on kernel fallback, ignore retained Boolean bodies
-    /// whose vertex tolerance can differ from a prior analytic readback.
+    /// Clip using only the analytic profiles and enclosure mode a same-build worker can
+    /// receive. The fast arrangement prepares no operand; kernel fallback reuses only
+    /// a body prepared from the same checked data, never an original readback body.
     pub fn boolean_from_profiles(&self, other: &Self, operation: Operation) -> Result<Self> {
         guard("planar profile Boolean", || overlay::profile_boolean(self, other, operation))
     }

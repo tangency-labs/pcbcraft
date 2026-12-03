@@ -381,12 +381,29 @@ fn zone_profile_fallback_ignores_readback_cache_history() {
     let oblique = Regions::rounded_core(&[[81_450_000, 99_550_000], [81_730_000, 99_650_000]], 80_000.5).unwrap();
     let horizontal = Regions::rounded_core(&[[81_450_000, 99_495_002], [81_730_000, 99_495_002]], 80_000.5).unwrap();
     for op in [Operation::Difference, Operation::Intersection] {
-        // Direct kernel control proves the historical difference and the new common fallback.
+        // Direct kernel control proves the historical difference and the common profile fallback.
         assert_ne!(bytes(&kernel::boolean(&oblique, &warm, op).unwrap()), bytes(&kernel::boolean(&oblique, &cold, op).unwrap()));
         assert_eq!(bytes(&kernel::profile_boolean(&oblique, &warm, op).unwrap()), bytes(&kernel::profile_boolean(&oblique, &cold, op).unwrap()));
-        // The horizontal probe reaches the same fallback through the public overlay.
-        assert_eq!(bytes(&horizontal.boolean_from_profiles(&warm, op).unwrap()), bytes(&horizontal.boolean_from_profiles(&cold, op).unwrap()));
+        // Compare both first use of a newly decoded input and reuse of its profile cache.
+        let fresh = Regions::from_exact_worker_bytes(&bytes(&warm)).unwrap();
+        let expected = horizontal.boolean_from_profiles(&fresh, op).unwrap();
+        assert!(fresh.prepared.get().is_some(), "the public overlay must exercise the fallback");
+        assert!(expected.prepared.get().is_none(), "a profile-basis result must not retain raw kernel output");
+        for operand in [&warm, &cold, &fresh] {
+            assert_eq!(bytes(&horizontal.boolean_from_profiles(operand, op).unwrap()), bytes(&expected));
+        }
     }
+}
+
+/// Simple public profile clipping stays entirely on the analytic arrangement.
+#[test]
+fn zone_profile_overlay_leaves_operands_unprepared() {
+    let stock = rectangle(0, 0, 3 * MM, 3 * MM);
+    let cut = rectangle(2 * MM, 0, 2 * MM, MM);
+    let result = stock.boolean_from_profiles(&cut, Operation::Difference).unwrap();
+    area_is(&result, 8.);
+    assert!(stock.prepared.get().is_none());
+    assert!(cut.prepared.get().is_none());
 }
 
 /// Individually proven curved holes use one oriented face and retain the same material,
