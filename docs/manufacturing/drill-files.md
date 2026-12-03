@@ -19,4 +19,11 @@ XNC standard comments (`; #@! TF.…`): `FileFunction,Plated,1,N,PTH` or
 plus `GenerationSoftware` and a deterministic `SameCoordinates` GUID derived
 from the resolved export frame (origin, axis convention and unit), matching the
 Gerber layers of that export. Readers that ignore attributes see ordinary
-comments. Tool and hole attributes, slots and rout paths are not written yet.
+comments. Tool and hole attributes are not written yet.
+
+Straight plated and non-plated slots are written in their drill file as routed
+slots (Ucamco XNC 2021.11 §§3.6–3.12): the tool for the slot's finished width,
+then `G00` to one end, `M15`, `G01` to the other end, `M16` and `G05` to return
+to drill mode. Plated slots use the width after plating, like plated holes. A slot
+whose two ends round to the same 0.001 mm output point is refused. Curved or
+general rout paths are not written.
