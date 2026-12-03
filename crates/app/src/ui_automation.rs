@@ -426,7 +426,8 @@ impl PcbApp {
 
     /// Snapshot each native host separately after its accepted UI pass, including definition views.
     /// Logical coordinates belong to this window; another window can publish identical names.
-    /// Retire injected button ownership only after its release frame has been accepted.
+    /// Retire injected button ownership only after its release frame has been accepted. Queued
+    /// screenshots of this window that have settled ask it for this pass's frame.
     pub(super) fn automation_painted(&mut self, ctx: &egui::Context) {
         if !self.automation.observing || ctx.will_discard() {
             return;
@@ -517,6 +518,8 @@ impl PcbApp {
 
     /// Dispatch live-only UI commands. Querying opts into target collection on subsequent paints.
     /// Input acknowledges queue acceptance; ui.inspect reports actual accepted-frame completion.
+    /// `ui.screenshot` answers `pending` with a `screenshot` token: the live host holds the
+    /// request and answers it with the picture, or why there is none, from `automation_screenshots`.
     pub(super) fn automation_command(&mut self, ctx: &egui::Context, id: &str, params: &Value) -> Result<Value, String> {
         self.automation.observing = true;
         if matches!(id, "ui.inspect" | "ui.cancel") {
@@ -954,7 +957,7 @@ pub(super) fn catalog() -> Vec<Value> {
         ("at","Locate one unique enabled control",json!({"window":{"type":"integer"},"handle":{"type":"string"}}),vec!["window","handle"]),
         ("window","Measure one native window",json!({"window":{"type":"integer"}}),vec!["window"]),
         ("resize","Request a native window's client size",json!({"window":{"type":"integer"},"width":{"type":"number"},"height":{"type":"number"}}),vec!["window","width","height"]),
-        ("screenshot","Capture a window or one visible view as a PNG",json!({"window":{"type":"integer"},"view":{"type":"integer"},
+        ("screenshot","Capture the main window or one of its views as a PNG",json!({"window":{"type":"integer"},"view":{"type":"integer"},
             "max_side":{"type":"integer","minimum":SCREENSHOT_SIDES.0,"maximum":SCREENSHOT_SIDES.1,"default":SCREENSHOT_DEFAULT_SIDE}}),vec!["window"]),
         ("project","Project a model point in a view to window coordinates",json!({"view":{"type":"integer"},"at":{"type":"object","properties":{"x_nm":coordinate,"y_nm":coordinate},"required":["x_nm","y_nm"],"additionalProperties":false}}),vec!["view","at"]),
         ("move","Move the pointer through ordinary UI input",json!({"target":point}),vec!["target"]),
@@ -966,7 +969,7 @@ pub(super) fn catalog() -> Vec<Value> {
     ].into_iter().map(|(name,title,mut properties,mut required)| {
         if matches!(name,"move"|"click"|"drag"|"key"|"text"|"scroll") { properties["window"]=json!({"type":"integer"});properties["layout"]=json!({"type":"integer"});required.push("window"); }
         let summary = if name == "screenshot" {
-            format!("{title}. Native live editor only; read-only. Answers once the window has painted, with the PNG (longest side at most max_side pixels) and what it shows: the window rectangle in logical points, the display scale and, for a view, where model (0, 0) lies in the picture and its nm per pixel. MCP execute returns it as image content.")
+            format!("{title}. Native live editor only; read-only. Window 0 only: detached editor windows are refused. Answers once the window has painted, with the PNG (longest side at most max_side pixels) and what it shows: the window rectangle in logical points, the display scale and, for a view, where model (0, 0) lies in the picture and its nm per pixel. MCP execute returns it as image content.")
         } else {
             format!("{title}. Native live editor only. Input returns a ticket; poll ui.inspect until completed before sending more input. Coordinates are window-local logical points.")
         };

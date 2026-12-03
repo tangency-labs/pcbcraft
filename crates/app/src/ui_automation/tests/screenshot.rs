@@ -91,8 +91,9 @@ fn a_view_screenshot_is_cropped_to_its_canvas_with_its_mapping() {
     }
 }
 
-/// Requests the window cannot answer are refused at once with why; more than four in flight
-/// are refused; and requests whose window presents no frame are answered after the deadline.
+/// Requests the window cannot answer, including a detached window, are refused at once with
+/// why; more than four in flight are refused; and requests whose window presents no frame are
+/// answered after the deadline.
 #[test]
 fn screenshot_requests_are_refused_or_time_out_with_reasons() {
     let mut h = ready();
@@ -120,6 +121,12 @@ fn screenshot_requests_are_refused_or_time_out_with_reasons() {
         assert!(result.unwrap_err().contains("no frame in time"), "{token}");
     }
     request(&mut h, json!({"window":0}));
+    // eframe never runs a Screenshot command for a detached editor's immediate viewport.
+    let root = h.state().views.hosts[&HostId::ROOT].focused;
+    let detached = h.state_mut().views.open_window(root).unwrap();
+    h.step();
+    let error = command(&mut h, "ui.screenshot", json!({"window":detached.0})).unwrap_err();
+    assert!(error.contains("Detached editor windows cannot be captured yet"), "{error}");
     if !cfg!(target_os = "macos") {
         h.input_mut().viewports.get_mut(&egui::ViewportId::ROOT).unwrap().minimized = Some(true);
         h.step();
@@ -127,9 +134,9 @@ fn screenshot_requests_are_refused_or_time_out_with_reasons() {
     }
 }
 
-/// The live host holds an accepted request instead of sending its pending token, answers it
-/// with the picture, answers one about to reach its connection's deadline with why, and
-/// answers a request whose caller is gone as cancelled, dropping its frame.
+/// The live host holds an accepted request instead of sending its pending token and answers it
+/// with the picture. One about to reach its connection's deadline is told why, one whose caller
+/// is gone is answered as cancelled with its frame dropped, also on a pass without a paint.
 #[test]
 fn the_live_host_holds_a_screenshot_until_its_picture_or_its_caller_is_gone() {
     let mut h = ready();
@@ -156,21 +163,30 @@ fn the_live_host_holds_a_screenshot_until_its_picture_or_its_caller_is_gone() {
         .expect("the held request was answered");
     assert_eq!((&reply["result"]["width"], &reply["result"]["height"]), (&json!(64), &json!(40)), "{reply}");
 
-    // The endpoint closes an expired request's socket without a reply, so the reason is sent
-    // just before the deadline.
-    let deadline = Instant::now() + Duration::from_secs(1);
+    // The endpoint closes an expired request's socket without a reply, so a request inside the
+    // answer margin, not yet expired, is told the stage it reached. One clock decides both.
+    let deadline = Instant::now() + Duration::from_secs(60);
     let response = send(&mut h, deadline);
-    std::thread::sleep(deadline.saturating_duration_since(Instant::now()).saturating_sub(Duration::from_millis(100)));
-    h.step();
+    let token = h.state().automation.shots.last_token();
+    h.state_mut().poll_remote_screenshots_at(&ctx, deadline - Duration::from_millis(100));
     let reply = response.try_recv().unwrap();
     assert_eq!(reply["code"], "unavailable", "{reply}");
-    assert!(reply["error"].as_str().unwrap().contains("reply time"), "{reply}");
+    assert!(reply["error"].as_str().unwrap().contains("presented no frame within this connection's reply time"), "{reply}");
+    assert!(!h.state().automation_screenshot_awaits_frame(token), "forgotten");
 
-    let response = send(&mut h, Instant::now());
+    // At the deadline the request has expired: cancelled, and its frame is never taken.
+    let response = send(&mut h, deadline);
     let token = h.state().automation.shots.last_token();
-    h.step();
+    h.state_mut().poll_remote_screenshots_at(&ctx, deadline);
     let reply = response.try_recv().unwrap();
     assert_eq!(reply["code"], "cancelled", "{reply}");
+    assert!(!h.state().automation_screenshot_awaits_frame(token));
+    h.step();
     assert!(!h.state().automation.shots.taken().contains(&token));
+
+    // A logic-only pass, without a paint, answers held requests too.
+    let response = send(&mut h, Instant::now());
+    h.state_mut().native_project_tick(&ctx, Duration::ZERO);
+    assert_eq!(response.try_recv().unwrap()["code"], "cancelled");
     assert!(h.state_mut().automation_screenshots(&ctx).is_empty(), "nothing left to answer");
 }

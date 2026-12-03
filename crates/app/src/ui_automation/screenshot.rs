@@ -1,4 +1,4 @@
-//! `ui.screenshot`: a PNG of one native editor window as presented, or of one visible view
+//! `ui.screenshot`: a PNG of the main editor window as presented, or of one visible view
 //! cropped from it, for agents that need to look at the editor (#638).
 //!
 //! The request is queued and taken from a later accepted paint of the addressed window, once
@@ -27,7 +27,8 @@ const SETTLE_PAINTS: u32 = 3;
 /// A view that is still navigating is taken as it is this long after [`SETTLE`].
 const MOVING: Duration = Duration::from_millis(500);
 /// A request whose window presents no frame in this time is answered with why. A connection
-/// whose own reply time is shorter is answered before that instead, by the live host.
+/// whose own reply time is shorter, such as the copied local connection's two seconds, is told
+/// the same just before that time instead, by the live host.
 const DEADLINE: Duration = Duration::from_secs(4);
 /// Pictures in flight at once; more are refused rather than queued.
 const MAX_IN_FLIGHT: usize = 4;
@@ -164,8 +165,10 @@ impl PcbApp {
         if !self.views.hosts.contains_key(&host) {
             return Err("Unknown editor window".into());
         }
-        if host != HostId::ROOT && ctx.embed_viewports() {
-            return Err("Detached editors are embedded in the main window on this platform; capture window 0".into());
+        // eframe paints detached editors as immediate viewports, which never run a Screenshot
+        // command; where they are embedded, window 0 already shows them.
+        if host != HostId::ROOT {
+            return Err("Detached editor windows cannot be captured yet; capture window 0, or move the view into it".into());
         }
         let snapshot = self.automation.snapshots.get(&host).ok_or("UI geometry is not ready; wait for a paint and retry")?;
         if snapshot.window.minimized() {
@@ -301,6 +304,12 @@ impl PcbApp {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
         answered
+    }
+
+    /// Whether `token` still waits for its window's frame, rather than being encoded or answered.
+    pub(crate) fn automation_screenshot_awaits_frame(&self, token: u64) -> bool {
+        let shots = &self.automation.shots;
+        shots.queued.iter().any(|queued| queued.token == token) || shots.taken.iter().any(|(taken, ..)| *taken == token)
     }
 
     /// Drop a request whose caller is gone, at any stage; a late frame or encoding is discarded.

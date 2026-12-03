@@ -141,7 +141,12 @@ impl Request {
 
     /// Whether the peer has given up waiting, so an answer would be dropped.
     pub(super) fn expired(&self) -> bool {
-        Instant::now() >= self.deadline || self.authority.cancelled()
+        self.expired_at(Instant::now())
+    }
+
+    /// Whether the peer has given up waiting by `now`: its deadline passed or it disconnected.
+    pub(super) fn expired_at(&self, now: Instant) -> bool {
+        now >= self.deadline || self.authority.cancelled()
     }
 
     /// Dispatch on the editor thread. Effectful package completion and bulk component edits
@@ -470,18 +475,26 @@ impl PcbApp {
     /// a frame or encoding that arrives after its request was dropped is released at once
     /// rather than kept until the next screenshot.
     pub(super) fn poll_remote_screenshots(&mut self, ctx: &egui::Context) {
+        self.poll_remote_screenshots_at(ctx, Instant::now());
+    }
+
+    /// [`Self::poll_remote_screenshots`] as of `now`, so expiry and the answer margin read one
+    /// clock. A request near its deadline is told the stage it reached: no frame yet (the
+    /// window may be hidden) or still encoding (a smaller `max_side` encodes sooner).
+    pub(super) fn poll_remote_screenshots_at(&mut self, ctx: &egui::Context, now: Instant) {
         let held = std::mem::take(&mut self.remote_screenshots.0);
-        let now = Instant::now();
         for (request, chat, port, token) in held {
-            if !request.expired() && request.deadline.saturating_duration_since(now) <= SCREENSHOT_ANSWER_MARGIN {
+            if !request.expired_at(now) && request.deadline.saturating_duration_since(now) <= SCREENSHOT_ANSWER_MARGIN {
+                let why = if self.automation_screenshot_awaits_frame(token) {
+                    "The window presented no frame within this connection's reply time; it may be hidden or covered"
+                } else {
+                    "The screenshot was not encoded within this connection's reply time; retry, or ask for a smaller max_side"
+                };
                 self.automation_forget_screenshot(token);
-                request.answer(Err(Failure::new(
-                    ErrorCode::Unavailable,
-                    "The window did not finish its screenshot within this connection's reply time; retry, or ask for a smaller max_side",
-                )));
+                request.answer(Err(Failure::new(ErrorCode::Unavailable, why)));
                 continue;
             }
-            let valid = !request.expired()
+            let valid = !request.expired_at(now)
                 && if chat {
                     self.assistant.turn_open() && self.assistant.generation() == Some(request.generation())
                 } else {
