@@ -153,6 +153,25 @@ fn native_part_selection_is_atomic_offline_and_shared_by_its_package() {
     }
 }
 
+/// A complete map for another footprint on a placed native part is refused with the reason, the
+/// part's selected package, instead of a mapping error (#840). The project stays unchanged.
+#[test]
+fn placed_native_part_package_change_names_its_selected_package() {
+    let mut session = fixture(true);
+    let params = placement(&session, true);
+    apply(&mut session, PLACE_PART, params);
+    let component = session.project().unwrap().components().next().unwrap().id();
+    apply(&mut session, crate::PLACE_ASSIGNED_FOOTPRINT, json!({"component":component,"x_nm":0,"y_nm":0}));
+    apply(&mut session, crate::INITIALIZE_UPDATE_BASELINE, json!({}));
+    let before = session.snapshot().unwrap();
+    let change = json!({"component":component, "library":"basic-components", "definition":"resistor-0402",
+        "definition_revision":4, "mapping":{"1":"1","2":"2"}, "expected_revision":session.revision()});
+    let error = session.apply(crate::ASSIGN_FOOTPRINT, &change).unwrap_err().to_string();
+    assert!(error.contains("selected package `0603`"), "{error}");
+    assert!(error.contains("part.set_selection"), "{error}");
+    assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+}
+
 /// Requirement edits retain the chosen MPN and expose incompatibility; choosing an unsuitable MPN is refused.
 #[test]
 fn manufacturer_specifications_are_distinct_from_instance_requirements() {

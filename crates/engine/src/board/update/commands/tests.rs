@@ -85,7 +85,7 @@ fn an_imported_pinless_component_can_complete_the_first_board_update() {
         "expected_revision":session.revision()
     });
     let error = session.apply(ASSIGN_FOOTPRINT, &assignment).unwrap_err();
-    assert!(error.to_string().contains("Map every terminal and pad exactly once"));
+    assert!(error.to_string().contains("missing pads 1, 2"), "{error}");
     assignment["unconnected_pads"] = json!(["1", "2"]);
     edit(&mut session, ASSIGN_FOOTPRINT, assignment);
     let reviewed = plan(&mut session);
