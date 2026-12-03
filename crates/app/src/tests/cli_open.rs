@@ -362,7 +362,8 @@ fn symlinked_folder_and_archive_startup_targets_open() {
 }
 
 /// The editor can name the location of the open copy, so two folders of the same project are
-/// distinguishable. Untitled projects have no location; another document does not claim one.
+/// distinguishable. Untitled projects and another document have no location; unsaved edits keep
+/// the path because the document identity does not change.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn an_open_project_reports_its_location_for_display() {
@@ -378,6 +379,14 @@ fn an_open_project_reports_its_location_for_display() {
         assert_eq!(state.files.location(&state.session).as_deref(), Some(expected.to_str().unwrap()));
         assert!(state.files.has_location(&state.session));
         assert!(state.files.arrangement_location(&state.session).is_some());
+    }
+
+    // An unsaved edit keeps document identity, so the path stays visible for the copy.
+    h.state_mut().session.apply("project.rename", &serde_json::json!({"name":"Renamed copy"})).unwrap();
+    {
+        let state = h.state();
+        assert!(state.files.dirty(&state.session), "the rename is unsaved");
+        assert_eq!(state.files.location(&state.session).as_deref(), Some(expected.to_str().unwrap()));
     }
 
     // A new, unsaved project has no file location even though a project is open.
