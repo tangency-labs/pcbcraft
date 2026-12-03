@@ -128,8 +128,8 @@ fn screenshot_requests_are_refused_or_time_out_with_reasons() {
 }
 
 /// The live host holds an accepted request instead of sending its pending token, answers it
-/// with the picture, and answers a request whose caller is gone as cancelled, dropping its
-/// frame.
+/// with the picture, answers one about to reach its connection's deadline with why, and
+/// answers a request whose caller is gone as cancelled, dropping its frame.
 #[test]
 fn the_live_host_holds_a_screenshot_until_its_picture_or_its_caller_is_gone() {
     let mut h = ready();
@@ -155,6 +155,16 @@ fn the_live_host_holds_a_screenshot_until_its_picture_or_its_caller_is_gone() {
         })
         .expect("the held request was answered");
     assert_eq!((&reply["result"]["width"], &reply["result"]["height"]), (&json!(64), &json!(40)), "{reply}");
+
+    // The endpoint closes an expired request's socket without a reply, so the reason is sent
+    // just before the deadline.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let response = send(&mut h, deadline);
+    std::thread::sleep(deadline.saturating_duration_since(Instant::now()).saturating_sub(Duration::from_millis(100)));
+    h.step();
+    let reply = response.try_recv().unwrap();
+    assert_eq!(reply["code"], "unavailable", "{reply}");
+    assert!(reply["error"].as_str().unwrap().contains("reply time"), "{reply}");
 
     let response = send(&mut h, Instant::now());
     let token = h.state().automation.shots.last_token();

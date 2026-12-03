@@ -289,6 +289,10 @@ pub(super) struct RemoteCheck {
 #[derive(Debug, Default)]
 pub(super) struct RemoteScreenshots(Vec<(Request, bool, u16, u64)>);
 
+/// A held screenshot still waiting this close to its connection's deadline is answered with
+/// why, since the endpoint closes an expired request's socket without a reply.
+const SCREENSHOT_ANSWER_MARGIN: Duration = Duration::from_millis(150);
+
 /// The automation token of an accepted `ui.screenshot`, whose request waits for the picture
 /// rather than taking this pending reply.
 fn screenshot_token(body: &Value, result: &Result<Value, Failure>) -> Option<u64> {
@@ -461,12 +465,22 @@ impl PcbApp {
     }
 
     /// Answer held screenshots whose picture is ready or failed. A request that expired, or
-    /// whose endpoint or chat turn ended, is answered as cancelled and its picture discarded.
-    /// Runs every frame, so a frame or encoding that arrives after its request was dropped is
-    /// released at once rather than kept until the next screenshot.
+    /// whose endpoint or chat turn ended, is answered as cancelled and its picture discarded;
+    /// one about to reach its connection's deadline is answered with why. Runs every frame, so
+    /// a frame or encoding that arrives after its request was dropped is released at once
+    /// rather than kept until the next screenshot.
     pub(super) fn poll_remote_screenshots(&mut self, ctx: &egui::Context) {
         let held = std::mem::take(&mut self.remote_screenshots.0);
+        let now = Instant::now();
         for (request, chat, port, token) in held {
+            if !request.expired() && request.deadline.saturating_duration_since(now) <= SCREENSHOT_ANSWER_MARGIN {
+                self.automation_forget_screenshot(token);
+                request.answer(Err(Failure::new(
+                    ErrorCode::Unavailable,
+                    "The window did not finish its screenshot within this connection's reply time; retry, or ask for a smaller max_side",
+                )));
+                continue;
+            }
             let valid = !request.expired()
                 && if chat {
                     self.assistant.turn_open() && self.assistant.generation() == Some(request.generation())

@@ -361,8 +361,10 @@ detached editor on platforms that embed it in the main window, a view that is
 not visible in the window or has no model canvas (Parts Library browsing), and a
 `max_side` out of range. Up to four screenshots can be in progress at once. A
 window that presents no frame within four seconds, for example because it is
-hidden, is answered with why. Headless MCP sessions have no window and refuse
-the command; rendering a sheet, symbol or board without the editor remains open
+hidden, is answered with why. The copied local connection gives each request
+about two seconds, so there a screenshot that is not ready in time is answered
+`unavailable` shortly before that limit rather than losing the reply. Headless
+MCP sessions have no window and refuse the command; rendering a sheet, symbol or board without the editor remains open
 on [#638](https://github.com/tangency-labs/pcbcraft/issues/638).
 
 ## Perform input

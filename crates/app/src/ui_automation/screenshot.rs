@@ -26,8 +26,8 @@ const SETTLE: Duration = Duration::from_millis(150);
 const SETTLE_PAINTS: u32 = 3;
 /// A view that is still navigating is taken as it is this long after [`SETTLE`].
 const MOVING: Duration = Duration::from_millis(500);
-/// A request whose window presents no frame in this time is answered with why: sooner than a
-/// live client's default five-second wait, so the reason reaches it rather than a lost reply.
+/// A request whose window presents no frame in this time is answered with why. A connection
+/// whose own reply time is shorter is answered before that instead, by the live host.
 const DEADLINE: Duration = Duration::from_secs(4);
 /// Pictures in flight at once; more are refused rather than queued.
 const MAX_IN_FLIGHT: usize = 4;
