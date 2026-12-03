@@ -135,7 +135,11 @@ supports ordering and close protection. Selecting a draft returns compact hosts
 to Items; Browse and source-tree navigation retain the open session document.
 The part form keeps its primary Publish action in a fixed footer outside the
 scrolling fields. A single footprint needs no package selector; package naming
-and the reserved model slot are in Package details.
+and the package's 3D model are in Package details. **Browse…** on the 3D model
+row chooses an exact [model record](../design/3d-model-records.md), **No body**
+marks a package that has no body on purpose, and **Clear** leaves it unbound.
+A bound model shows its alignment: offsets in millimetres and rotations in
+degrees, which stay pending until **Apply alignment**, like supply ranges.
 
 The docked Preview width is limited by the available workspace rather than a
 fixed 640-point cap. Its sash leaves at least 360 logical points for Items and
