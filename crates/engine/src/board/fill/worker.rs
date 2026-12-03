@@ -5,8 +5,8 @@ use crate::persistence::{Documents, decode_documents, encode_documents};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-// Version 2 requires the graph component for every island on the worker wire.
-const VERSION: u32 = 2;
+// Version 3 keeps each checked analytic profile's preparation mode as well as its graph component.
+const VERSION: u32 = 3;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -154,7 +154,7 @@ fn same_material(a: &Fill, b: &Fill) -> bool {
             (x.id, x.net, x.layer, x.dropped, x.clearance_nm) == (y.id, y.net, y.layer, y.dropped, y.clearance_nm)
                 && x.removed == y.removed
                 && x.islands.len() == y.islands.len()
-                && x.islands.iter().zip(&y.islands).all(|(m, n)| m.region == n.region && m.contacts == n.contacts)
+                && x.islands.iter().zip(&y.islands).all(|(m, n)| m.region.has_same_worker_profile(&n.region) && m.contacts == n.contacts)
         })
 }
 
@@ -203,8 +203,10 @@ fn encode_fill(fill: &Fill) -> Result<WireFill, String> {
                 .iter()
                 .enumerate()
                 .map(|(island_index, island)| {
+                    let mut region = Vec::new();
+                    island.region.write_exact_worker(&mut region).map_err(|e| e.to_string())?;
                     Ok(WireIsland {
-                        region: island.region.worker_bytes().map_err(|e| e.to_string())?,
+                        region,
                         mesh: island.mesh.clone(),
                         contacts: island.contacts.clone(),
                         component: fill.island_component(zone_index, island_index).ok_or("Fill island has no completed graph component.")?,
@@ -280,7 +282,7 @@ fn decode_fill(wire: WireFill, view: BoardView<'_>) -> Result<Fill, String> {
                 return Err("Invalid fill worker display mesh.".into());
             }
             islands.push(Island {
-                region: Regions::from_worker_bytes(&island.region).map_err(|e| e.to_string())?,
+                region: Regions::from_exact_worker_bytes(&island.region).map_err(|e| e.to_string())?,
                 mesh: island.mesh,
                 contacts: island.contacts,
             });

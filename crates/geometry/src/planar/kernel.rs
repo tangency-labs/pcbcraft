@@ -58,7 +58,11 @@ fn copy_operand(kernel: &mut Kernel, regions: &Regions) -> crate::Result<Option<
         })
         .as_ref()
         .map_err(Clone::clone)?;
-    let Some(prepared) = prepared else { return Ok(None) };
+    prepared.as_ref().map_or(Ok(None), |operand| copy_prepared(kernel, operand))
+}
+
+/// Copy identically whether preparation was retained or rebuilt just for this operation.
+fn copy_prepared(kernel: &mut Kernel, prepared: &Prepared) -> crate::Result<Option<Brep>> {
     let body = prepared.body.lock().map_err(|_| interrupted_copy())?;
     solidcore::topology::brep::p3::brep_copy(kernel, &body).map(Some).map_err(super::kernel_error)
 }
@@ -79,6 +83,25 @@ pub(super) fn context() -> Kernel {
 
 /// Clip material using a fresh kernel and propagate every error before returning any result.
 pub(super) fn boolean(a: &Regions, b: &Regions, operation: Operation) -> crate::Result<Regions> {
+    boolean_with(a, b, operation, copy_operand)
+}
+
+/// The checked record and its enclosed-loop mode determine the operand across realms.
+pub(super) fn profile_boolean(a: &Regions, b: &Regions, operation: Operation) -> crate::Result<Regions> {
+    boolean_with(a, b, operation, |kernel, input| {
+        let prepared =
+            if input.assembled { prepare_enclosed(&input.regions).map(Some).map_err(super::kernel_error) } else { prepare(&input.regions) }?;
+        prepared.map_or(Ok(None), |operand| copy_prepared(kernel, &operand))
+    })
+}
+
+/// Copy or build both immutable sources before evaluating the same operation.
+fn boolean_with(
+    a: &Regions,
+    b: &Regions,
+    operation: Operation,
+    operand: fn(&mut Kernel, &Regions) -> crate::Result<Option<Brep>>,
+) -> crate::Result<Regions> {
     if a.is_empty() || b.is_empty() {
         return super::checked(match operation {
             Operation::Union => a.regions.iter().chain(&b.regions).cloned().collect(),
@@ -87,10 +110,10 @@ pub(super) fn boolean(a: &Regions, b: &Regions, operation: Operation) -> crate::
         });
     }
     let mut kernel = context();
-    let Some(a) = copy_operand(&mut kernel, a)? else {
+    let Some(a) = operand(&mut kernel, a)? else {
         return Err(super::kernel_error(refused("nonempty operand has no material")));
     };
-    let Some(b) = copy_operand(&mut kernel, b)? else {
+    let Some(b) = operand(&mut kernel, b)? else {
         return Err(super::kernel_error(refused("nonempty operand has no material")));
     };
     let operation = match operation {

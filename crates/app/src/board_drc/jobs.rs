@@ -471,7 +471,7 @@ mod incremental {
 }
 
 #[cfg(target_arch = "wasm32")]
-mod browser_worker;
+pub(crate) mod browser_worker;
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
     use super::*;

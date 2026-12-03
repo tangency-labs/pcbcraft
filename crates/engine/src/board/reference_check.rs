@@ -27,7 +27,10 @@ mod zone_worker;
 pub mod transition;
 
 pub use super::reference_intent::ReferenceSide as Side;
-pub use zone_worker::{ZoneWorkerDispatch, ZoneWorkerError, ZoneWorkerHost, ZoneWorkerPreparation, ZoneWorkerReport, evaluate_zone_worker};
+pub use zone_worker::{
+    MAX_CHUNK_BYTES, MAX_ISLAND_BYTES, MAX_ISLANDS, MAX_MANIFEST_BYTES, MAX_REPORT_BYTES, ZoneWorkerDispatch, ZoneWorkerError, ZoneWorkerHost,
+    ZoneWorkerPreparation, ZoneWorkerReport, evaluate_zone_worker,
+};
 
 /// Check geometric evidence for a straight track against a saved profile or explicit references.
 pub const CHECK: &str = "pcb.check_reference_copper";

@@ -169,13 +169,11 @@ impl FootprintCache {
 #[derive(Default)]
 pub(super) struct Overlays<'a> {
     pub(super) drc: &'a [(Point, bool)],
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) reference: Option<crate::board_reference_check::Location>,
 }
 
 /// Project the engine's outward-rounded AABB through the shared camera. Sorting the projected
 /// corners preserves the same bounds when the board is viewed from below.
-#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn reference_range_rect(camera: &Camera, canvas: Rect, bounds_nm: [f64; 4]) -> Rect {
     let [left, top, right, bottom] = bounds_nm;
     let a = camera.screen(Point { x_nm: left as i64, y_nm: top as i64 }, canvas);
@@ -185,7 +183,6 @@ pub(super) fn reference_range_rect(camera: &Camera, canvas: Rect, bounds_nm: [f6
 
 /// The referenced authored zone is a separate outline, never a selection or the geometry of the
 /// gap. Trace its outer ring and holes without adding edit handles or changing hit-testing.
-#[cfg(not(target_arch = "wasm32"))]
 fn paint_reference_location(
     painter: &egui::Painter,
     camera: &Camera,
@@ -919,7 +916,6 @@ pub(super) fn show(
             board::drc_marker(&p, at, *focused);
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
     if let Some(location) = overlays.reference {
         paint_reference_location(&p, camera, rect, project, location);
     }

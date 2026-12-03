@@ -271,11 +271,23 @@ impl<'a> Budget<'a> {
         Ok(())
     }
 
+    /// Run the same profile-basis zone Boolean on native and in the Web worker.
+    fn zone_boolean(&mut self, a: &Regions, b: &Regions, op: Operation) -> Checked<Regions> {
+        self.spend_boolean()?;
+        a.boolean_from_profiles(b, op).map_err(|error| Stop::Unavailable(format!("Reference copper coverage {op:?}: {error}")))
+    }
+
     /// Run a checked analytic Boolean; neither empty geometry nor resource exhaustion swallows a kernel refusal.
     fn boolean(&mut self, a: &Regions, b: &Regions, op: Operation) -> Checked<Regions> {
+        self.spend_boolean()?;
+        clip(a, b, op).map_err(|error| Stop::Unavailable(format!("Reference copper coverage {op:?}: {error}")))
+    }
+
+    /// Charge one operation independent of the material source, without inventing an empty result.
+    fn spend_boolean(&mut self) -> Checked<()> {
         self.sample()?;
         self.remaining_booleans = self.remaining_booleans.checked_sub(1).ok_or(Stop::WorkLimit)?;
-        clip(a, b, op).map_err(|error| Stop::Unavailable(format!("Reference copper coverage {op:?}: {error}")))
+        Ok(())
     }
 }
 
@@ -319,7 +331,7 @@ fn prove<'a>(
             deferred.push((island.region, envelope));
             continue;
         }
-        let next = budget.boolean(&missing, island.region, Operation::Difference)?;
+        let next = budget.zone_boolean(&missing, island.region, Operation::Difference)?;
         if next.is_empty() {
             let witness = if &missing == projected {
                 Some(MatchingComponent { zone: island.zone, component: island.required_component()?, bounds_nm: projected_bounds })
@@ -333,7 +345,7 @@ fn prove<'a>(
     }
     for (region, envelope) in deferred {
         if cuts::near(envelope, missing_bounds, cuts::BOUND_RESERVE_NM) {
-            missing = budget.boolean(&missing, region, Operation::Difference)?;
+            missing = budget.zone_boolean(&missing, region, Operation::Difference)?;
             if missing.is_empty() {
                 break;
             }
@@ -364,7 +376,7 @@ fn matching_evidence<'a>(
         if report.matching.iter().any(|group| group.component == component) {
             continue;
         }
-        let overlap = budget.boolean(projected, island.region, Operation::Intersection)?;
+        let overlap = budget.zone_boolean(projected, island.region, Operation::Intersection)?;
         if !overlap.is_empty() {
             if report.matching.len() == MAX_COMPONENTS {
                 return Err(Stop::WorkLimit);
@@ -395,11 +407,11 @@ fn deficit_evidence<'a>(
         if report.findings.len() == MAX_FINDINGS {
             return Err(Stop::WorkLimit);
         }
-        let overlap = budget.boolean(missing, island.region, Operation::Intersection)?;
+        let overlap = budget.zone_boolean(missing, island.region, Operation::Intersection)?;
         if !overlap.is_empty() {
             append_findings(report, &budget, FindingKind::WrongNet { zone: island.zone, net: island.net }, &overlap)?;
             if !voids.is_empty() {
-                voids = budget.boolean(&voids, island.region, Operation::Difference)?;
+                voids = budget.zone_boolean(&voids, island.region, Operation::Difference)?;
             }
         }
     }

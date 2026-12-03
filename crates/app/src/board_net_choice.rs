@@ -198,11 +198,9 @@ impl Browse {
 }
 
 /// Exact choices for a reference comparison. Opening, searching and accepting stay view-local.
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Default)]
 pub(super) struct ReferencePicker(Option<Browse>);
 
-#[cfg(not(target_arch = "wasm32"))]
 impl ReferencePicker {
     /// Close a captured page before the owning card or catalog is replaced.
     pub(super) fn reset(&mut self) {

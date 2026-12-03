@@ -1,10 +1,13 @@
-//! View-local reference-copper checks. The native bounded queue owns calculation; cards never pour copper.
-use crate::{
-    board_drc::jobs::{Queue, Request, Work},
-    board_net_choice::ReferencePicker,
-};
+//! View-local reference-copper checks. Native and Web use the same evidence and never pour copper.
+#[cfg(not(target_arch = "wasm32"))]
+use crate::board_drc::jobs::{Queue, Request, Work};
+use crate::board_net_choice::ReferencePicker;
+#[cfg(target_arch = "wasm32")]
+mod web;
 use egui::{Rect, Ui};
 use pcbcraft_chrome::{automation, controls, properties, shell, workspace};
+#[cfg(not(target_arch = "wasm32"))]
+use pcbcraft_engine::board::{reference_check::transition, reference_intent::ReferenceTarget, work::Progress};
 use pcbcraft_engine::{
     Session,
     board::{
@@ -12,13 +15,14 @@ use pcbcraft_engine::{
             IslandComponent,
             coverage::{FillBasis, FindingKind, Method as GeometryMethod, NetBasis, State as CoverageState},
         },
-        reference_check::{self, Evidence, Method, ResultRow, Side, transition},
-        reference_intent::{ManualReferenceNet, ReferenceNetBasis, ReferenceProfile, ReferenceTarget},
+        reference_check::{self, Evidence, Method, ResultRow, Side},
+        reference_intent::{ManualReferenceNet, ReferenceNetBasis, ReferenceProfile},
         view::{BoardTarget, BoardView},
-        work::{Progress, Source},
+        work::Source,
     },
 };
 use serde_json::{Value, json};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, atomic::AtomicBool};
 use uuid::Uuid;
 
@@ -73,12 +77,22 @@ impl Choice {
 /// The exact input that owns a completion and its location, including all disposable controls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Submission {
-    Track { track: Uuid, choice: Choice, method: Method },
-    Transition { signal_via: Uuid, profile: Uuid, return_via: Option<Uuid> },
+    Track {
+        track: Uuid,
+        choice: Choice,
+        method: Method,
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    Transition {
+        signal_via: Uuid,
+        profile: Uuid,
+        return_via: Option<Uuid>,
+    },
 }
 
 impl Submission {
     /// Use the same revision-checked engine capture as native MCP. Neither check starts a pour.
+    #[cfg(not(target_arch = "wasm32"))]
     fn job(self, session: &Session, board: BoardTarget) -> Result<CardJob, pcbcraft_engine::CommandError> {
         match self {
             Self::Track { track, choice, method } => {
@@ -94,6 +108,13 @@ impl Submission {
         }
     }
 
+    /// Browser exposures are limited to zone-only track checks. No fallback computes on the UI thread.
+    #[cfg(target_arch = "wasm32")]
+    fn job(self, session: &Session, board: BoardTarget) -> Result<reference_check::Job, pcbcraft_engine::CommandError> {
+        let Self::Track { track, choice, method } = self;
+        session.reference_check_job(&choice.request(session, board, track, method))
+    }
+
     /// Match both the canvas selection and every relevant card control before reusing evidence.
     fn matches(self, state: &State, selection: Option<Selection>) -> bool {
         match self {
@@ -102,6 +123,7 @@ impl Submission {
                     && method == state.method
                     && choice.matches(state.profile, state.manual_layer, state.manual_net.as_ref().map(ManualReferenceNet::id))
             }
+            #[cfg(not(target_arch = "wasm32"))]
             Self::Transition { signal_via, profile, return_via } => {
                 selection == Some(Selection::Via(signal_via)) && state.transition_profile == Some(profile) && state.return_via == return_via
             }
@@ -110,6 +132,7 @@ impl Submission {
 }
 
 /// Both typed engine jobs occupy the same bounded per-view worker slot.
+#[cfg(not(target_arch = "wasm32"))]
 enum CardJob {
     Track(Box<reference_check::Job>),
     Transition(Box<transition::Job>),
@@ -119,9 +142,11 @@ enum CardJob {
 #[derive(Debug)]
 enum CardReport {
     Track(reference_check::Report),
+    #[cfg(not(target_arch = "wasm32"))]
     Transition(Box<transition::Report>),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Work for CardJob {
     type Output = CardReport;
 
@@ -173,14 +198,16 @@ struct NetLabels {
     labels: Vec<(Uuid, String)>,
 }
 
-/// Native Layout card: choice, running job and the authority of its last completed result.
+/// Layout card: choice, running job and the authority of its last completed result.
 #[derive(Debug)]
 pub(super) struct State {
     pub open: bool,
     pub rect: Rect,
     collapsed: bool,
     profile: Option<Uuid>,
+    #[cfg(not(target_arch = "wasm32"))]
     transition_profile: Option<Uuid>,
+    #[cfg(not(target_arch = "wasm32"))]
     return_via: Option<Uuid>,
     manual_layer: Option<Uuid>,
     manual_net: Option<ManualReferenceNet>,
@@ -190,8 +217,12 @@ pub(super) struct State {
     method: Method,
     submitted: Option<Submission>,
     net_picker: ReferencePicker,
+    #[cfg(not(target_arch = "wasm32"))]
     queue: Queue<CardJob>,
+    #[cfg(not(target_arch = "wasm32"))]
     generation: u64,
+    #[cfg(target_arch = "wasm32")]
+    task: Option<Box<web::Task>>,
     waiting: bool,
     result: Option<(Source, CardReport)>,
     notice: Option<String>,
@@ -206,7 +237,9 @@ impl Default for State {
             rect: Rect::NOTHING,
             collapsed: false,
             profile: None,
+            #[cfg(not(target_arch = "wasm32"))]
             transition_profile: None,
+            #[cfg(not(target_arch = "wasm32"))]
             return_via: None,
             manual_layer: None,
             manual_net: None,
@@ -215,8 +248,12 @@ impl Default for State {
             method: Method::ZoneFill,
             submitted: None,
             net_picker: ReferencePicker::default(),
+            #[cfg(not(target_arch = "wasm32"))]
             queue: Queue::default(),
+            #[cfg(not(target_arch = "wasm32"))]
             generation: 0,
+            #[cfg(target_arch = "wasm32")]
+            task: None,
             waiting: false,
             result: None,
             notice: None,
@@ -234,14 +271,22 @@ impl State {
     /// Drop publication for a canceled request before notifying the worker.
     pub(super) fn cancel(&mut self) {
         if self.waiting {
-            self.generation = self.generation.wrapping_add(1);
             self.waiting = false;
             self.notice = Some("Reference check canceled.".into());
-            self.queue.cancel();
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.generation = self.generation.wrapping_add(1);
+                self.queue.cancel();
+            }
+            #[cfg(target_arch = "wasm32")]
+            if let Some(mut task) = self.task.take() {
+                task.cancel();
+            }
         }
     }
 
     /// Poll one bounded queue. Same-revision fill replacement also discards its completion.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn poll(&mut self, session: &Session, board: Option<BoardTarget>) -> bool {
         if self.waiting && !self.queue.current(session, board) {
             self.cancel();
@@ -264,12 +309,39 @@ impl State {
         changed || self.queue.busy()
     }
 
+    /// Browser ownership is one non-replaceable reservation per card, enrolled only on click.
+    /// There is no foreground fallback or automatically queued retry at page capacity.
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn poll(&mut self, session: &Session, board: Option<BoardTarget>) -> bool {
+        let Some(mut task) = self.task.take() else { return false };
+        if Some(task.source().target()) != board || !task.source().is_current(session) {
+            task.cancel();
+            self.waiting = false;
+            self.notice = Some("Board or copper fill changed; check again.".into());
+            return true;
+        }
+        match task.poll(session) {
+            web::Poll::Pending(task) => self.task = Some(task),
+            web::Poll::Ready(ready) => {
+                let (source, report) = *ready;
+                self.waiting = false;
+                self.result = Some((source, CardReport::Track(report)));
+            }
+            web::Poll::Failed(error) => {
+                self.waiting = false;
+                self.notice = Some(error);
+            }
+        }
+        true
+    }
+
     /// Capture one request from the current board/view instead of retaining a mutable draft.
     fn run(&mut self, session: &Session, board: BoardTarget, submitted: Submission) {
         self.focused = None;
         self.result = None;
         self.notice = None;
         self.submitted = Some(submitted);
+        #[cfg(not(target_arch = "wasm32"))]
         match submitted.job(session, board) {
             Ok(job) => {
                 self.generation = self.generation.wrapping_add(1);
@@ -277,6 +349,14 @@ impl State {
                 self.waiting = true;
             }
             Err(error) => self.notice = Some(error.to_string()),
+        }
+        #[cfg(target_arch = "wasm32")]
+        match submitted.job(session, board).map_err(|e| e.to_string()).and_then(web::Task::start) {
+            Ok(task) => {
+                self.task = Some(task);
+                self.waiting = true;
+            }
+            Err(error) => self.notice = Some(error),
         }
     }
 
@@ -295,6 +375,18 @@ impl State {
         (self.open && source.target() == board && source.is_current(session) && self.matches_submission(selection)).then_some(self.focused).flatten()
     }
 
+    /// Revoke a still-running Web reservation before polling, even if the canvas changed
+    /// selection after drawing the card on this pass.
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn cancel_changed_selection(&mut self, selection: Option<Selection>) -> bool {
+        if self.waiting && !self.matches_submission(selection) {
+            self.cancel();
+            self.notice = Some("Selection or reference choice changed; check again.".into());
+            return true;
+        }
+        false
+    }
+
     /// Share input validity between result visibility and the canvas location.
     fn matches_submission(&self, selection: Option<Selection>) -> bool {
         self.submitted.is_some_and(|submitted| submitted.matches(self, selection))
@@ -306,8 +398,11 @@ impl State {
         if self.owner != Some(owner) {
             self.owner = Some(owner);
             self.profile = None;
-            self.transition_profile = None;
-            self.return_via = None;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.transition_profile = None;
+                self.return_via = None;
+            }
             self.method = Method::ZoneFill;
             self.manual_layer = None;
             self.manual_net = None;
@@ -379,12 +474,16 @@ impl State {
             let (index, layer) = layers.iter().enumerate().find(|(index, layer)| *index != signal && Some(layer.id) == self.manual_layer)?;
             Choice::Manual { layer: layer.id, net: self.manual_net.as_ref()?.id(), above: index < signal }
         };
+        #[cfg(not(target_arch = "wasm32"))]
         choose_method(ui, &mut self.method);
+        #[cfg(target_arch = "wasm32")]
+        ui.label(shell::dim("Zone fill only in the browser. Use the desktop app for finished copper or via transitions."));
         Some(Submission::Track { track, choice, method: self.method })
     }
 
     /// The current Layout selection is the only nomination source. Checking never searches for a
     /// nearby via or infers a profile from routing; eligibility and physical proof belong to the job.
+    #[cfg(not(target_arch = "wasm32"))]
     fn transition_controls(&mut self, ui: &mut Ui, board: BoardView<'_>, signal_via: Uuid) -> Option<Submission> {
         ui.label("Via transition");
         let profiles = board.reference_intent().profiles();
@@ -443,9 +542,19 @@ impl State {
                 properties::inspector_body(ui);
                 let (ready, check_label) = match selection {
                     Some(Selection::Track { id, layer }) => (self.track_controls(ui, board, id, layer), "Check reference copper"),
+                    #[cfg(not(target_arch = "wasm32"))]
                     Some(Selection::Via(via)) => (self.transition_controls(ui, board, via), "Check via transition"),
+                    #[cfg(target_arch = "wasm32")]
+                    Some(Selection::Via(_)) => {
+                        ui.label(shell::dim("Via transitions require the desktop app. Select a straight track to check zone fill."));
+                        (None, "Check reference copper")
+                    }
                     None => {
-                        ui.label(shell::dim("Select one straight track or via in Layout."));
+                        ui.label(shell::dim(if cfg!(target_arch = "wasm32") {
+                            "Select one straight track in Layout."
+                        } else {
+                            "Select one straight track or via in Layout."
+                        }));
                         (None, "Check reference copper")
                     }
                 };
@@ -497,6 +606,7 @@ impl State {
                             }
                         });
                     }
+                    #[cfg(not(target_arch = "wasm32"))]
                     CardReport::Transition(report) => {
                         ui.label(shell::dim("Local copper evidence only; not an electrical return-path or signal-integrity check."));
                         findings_scroll(ui, |ui| show_transition(ui, board, report, &display_net, &mut focus));
@@ -507,6 +617,8 @@ impl State {
         if cancel {
             self.cancel();
         }
+        #[cfg(target_arch = "wasm32")]
+        self.cancel_changed_selection(selection);
         if collapse {
             self.net_picker.reset();
             self.collapsed = !self.collapsed;
@@ -618,6 +730,7 @@ fn show_reference(
 }
 
 /// Present topology, local contact and each leg separately: none proves a complete return path.
+#[cfg(not(target_arch = "wasm32"))]
 fn show_transition(
     ui: &mut Ui,
     board: BoardView<'_>,
@@ -677,6 +790,7 @@ fn show_transition(
 
 /// The positive-area marker uses the actual contact bounds. Without contact, locate only the
 /// selected piece's local projection witness, not a hypothesized gap, point or current path.
+#[cfg(not(target_arch = "wasm32"))]
 fn show_contact(ui: &mut Ui, board: BoardView<'_>, side: &transition::ContactSide, focus: &mut Option<Location>) {
     let ReferenceTarget { layer, .. } = side.reference;
     let (status, label, bounds_nm) = match &side.contact {
@@ -720,6 +834,7 @@ fn choose_profile<'a>(
 }
 
 /// One explicit method choice changes only the next check, never the board or profile.
+#[cfg(not(target_arch = "wasm32"))]
 fn choose_method(ui: &mut Ui, current: &mut Method) {
     let options = [(Method::ZoneFill, "Zone fill only", "zone_fill"), (Method::FinishedMaterial, "Modeled finished copper", "finished_material")];
     let selected = options.iter().find(|(kind, _, _)| *kind == *current).map_or("Zone fill only", |(_, label, _)| *label);

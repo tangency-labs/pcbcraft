@@ -220,8 +220,7 @@ pub(super) struct BoardState {
     pub(super) router_settings_collapsed: bool,
     /// The last design rules check run from this view, with its card and focused finding.
     pub(super) drc: crate::board_drc::Drc,
-    /// View-scoped native reference geometry report and job.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// View-scoped reference geometry report and job.
     pub(super) reference_check: crate::board_reference_check::State,
     /// The view-only ruler and whether its tool is armed.
     pub(super) measure: crate::board_measure::Measure,

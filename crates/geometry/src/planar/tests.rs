@@ -359,6 +359,36 @@ fn intersection_within_kernel_zone_tolerance_of_an_arc_end_reads_back_closed() {
     assert_eq!(again.region_count(), 2);
 }
 
+/// The profile-basis Boolean must not depend on the native kernel body retained when
+/// a 2 nm arc-end crossing was snapped during readback. The worker reconstructs that operand.
+#[test]
+fn zone_profile_fallback_ignores_readback_cache_history() {
+    let land =
+        Regions::rounded_core(&[[81_150_000, 98_525_000], [81_550_000, 98_525_000], [81_550_000, 99_075_000], [81_150_000, 99_075_000]], 500_002.)
+            .unwrap();
+    let track = Regions::rounded_core(&[[81_000_000, 99_150_000], [81_000_000, 111_720_000]], 550_002.).unwrap();
+    let mask = kernel::boolean(&land, &track, Operation::Union).unwrap();
+    let stock = rectangle(70 * MM, 90 * MM, 20 * MM, 30 * MM);
+    let warm = kernel::boolean(&stock, &mask, Operation::Difference).unwrap();
+    let bytes = |regions: &Regions| {
+        let mut data = Vec::new();
+        regions.write_exact_worker(&mut data).unwrap();
+        data
+    };
+    let cold = Regions::from_exact_worker_bytes(&bytes(&warm)).unwrap();
+    assert!(warm.prepared.get().is_some());
+    assert!(cold.prepared.get().is_none());
+    let oblique = Regions::rounded_core(&[[81_450_000, 99_550_000], [81_730_000, 99_650_000]], 80_000.5).unwrap();
+    let horizontal = Regions::rounded_core(&[[81_450_000, 99_495_002], [81_730_000, 99_495_002]], 80_000.5).unwrap();
+    for op in [Operation::Difference, Operation::Intersection] {
+        // Direct kernel control proves the historical difference and the new common fallback.
+        assert_ne!(bytes(&kernel::boolean(&oblique, &warm, op).unwrap()), bytes(&kernel::boolean(&oblique, &cold, op).unwrap()));
+        assert_eq!(bytes(&kernel::profile_boolean(&oblique, &warm, op).unwrap()), bytes(&kernel::profile_boolean(&oblique, &cold, op).unwrap()));
+        // The horizontal probe reaches the same fallback through the public overlay.
+        assert_eq!(bytes(&horizontal.boolean_from_profiles(&warm, op).unwrap()), bytes(&horizontal.boolean_from_profiles(&cold, op).unwrap()));
+    }
+}
+
 /// Individually proven curved holes use one oriented face and retain the same material,
 /// winding, and visible voids as the general Boolean operation.
 #[test]

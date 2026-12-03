@@ -1652,7 +1652,6 @@ impl PcbApp {
         } else {
             Rect::NOTHING
         };
-        #[cfg(not(target_arch = "wasm32"))]
         let mut reference_focus = None;
         if board && let Some((panels, _)) = board_panel {
             use crate::workspace_panels::{FILTERS, ROUTER, follow, on_side};
@@ -1674,7 +1673,6 @@ impl PcbApp {
                 crate::board_drc::Action::None => {}
             }
             covered.push(self.views.active.board.drc.rect);
-            #[cfg(not(target_arch = "wasm32"))]
             if let Some(board) = self.views.active.board.target.and_then(|target| self.session.project()?.board_view(target)) {
                 let selection = Self::reference_check_selection(&self.views.active.board, board);
                 if let Some(location) = self.views.active.board.reference_check.show(ui, drc_area, &self.session, board, selection) {
@@ -1793,7 +1791,6 @@ impl PcbApp {
                     if matches!(self.dialog, Dialog::None) {
                         self.views.reveal_for(id, &self.session, self.preferences.selection_follow, &self.board_appearance);
                     }
-                    #[cfg(not(target_arch = "wasm32"))]
                     if let Some((owner, bounds_nm)) = reference_focus
                         && owner == id
                         && let Some(view) = self.views.view_mut(id)

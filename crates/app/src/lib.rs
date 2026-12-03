@@ -28,7 +28,6 @@ mod board_panels;
 mod board_presets;
 mod board_properties;
 mod board_reference;
-#[cfg(not(target_arch = "wasm32"))]
 mod board_reference_check;
 mod board_rules;
 mod board_setup;
@@ -2432,10 +2431,9 @@ impl PcbApp {
         let idle = match self.views.active.workspace {
             Workspace::Schematic => self.views.active.schematic.tool.is_none(),
             Workspace::Board => {
-                let idle = !board_clipboard::busy(&self.views.active.board) && !self.views.active.board.drc.pending();
-                #[cfg(not(target_arch = "wasm32"))]
-                let idle = idle && !self.views.active.board.reference_check.pending();
-                idle
+                !board_clipboard::busy(&self.views.active.board)
+                    && !self.views.active.board.drc.pending()
+                    && !self.views.active.board.reference_check.pending()
             }
         };
         if idle
@@ -2470,7 +2468,6 @@ impl PcbApp {
                 self.views.active.board.drc.cancel();
                 return;
             }
-            #[cfg(not(target_arch = "wasm32"))]
             if self.views.active.board.reference_check.pending() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
                 self.views.active.board.reference_check.cancel();
                 return;
@@ -3146,8 +3143,21 @@ impl PcbApp {
         self.finish_view_actions(&ctx);
         self.poll_copper_preparations(&ctx);
         self.poll_zone_fills(&ctx);
+        // The Web's scarce isolated reservations must not be held by a hidden tab or Home.
+        #[cfg(target_arch = "wasm32")]
+        let visible = self.views.hosts.get(&editor_layout::HostId::ROOT).filter(|_| !self.home).map(|host| host.layout.visible_views());
         for view in self.views.all_mut() {
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(target_arch = "wasm32")]
+            if view.board.reference_check.pending() {
+                if view.workspace != Workspace::Board || !visible.as_ref().is_some_and(|ids| ids.contains(&view.id())) {
+                    view.board.reference_check.cancel();
+                } else if let Some(board) = view.board.target.and_then(|target| self.session.project()?.board_view(target)) {
+                    let selection = Self::reference_check_selection(&view.board, board);
+                    if view.board.reference_check.cancel_changed_selection(selection) {
+                        ctx.request_repaint();
+                    }
+                }
+            }
             if view.board.reference_check.poll(&self.session, view.board.target) {
                 ctx.request_repaint_after(std::time::Duration::from_millis(8));
             }

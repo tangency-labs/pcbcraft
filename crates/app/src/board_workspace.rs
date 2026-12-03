@@ -44,7 +44,6 @@ impl PcbApp {
 
     /// Use the existing single-copper selection for the card and its canvas evidence. A gesture
     /// or mixed/stale selection cannot submit a check or keep a finding live.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn reference_check_selection(
         state: &crate::editor_view::BoardState,
         board: pcbcraft_engine::board::view::BoardView<'_>,
@@ -557,15 +556,10 @@ impl PcbApp {
                 active: false,
                 menu_check: None,
             },
-        ];
-        #[cfg(not(target_arch = "wasm32"))]
-        let checks = [
-            checks[0],
-            checks[1],
             RibbonTool {
                 icon: ToolIcon::Drc,
                 label: "Reference copper",
-                description: "Check the selected track's reference copper or a selected via transition",
+                description: "Check the selected track's reference copper",
                 shortcut: "",
                 enabled,
                 active: self.views.active.board.reference_check.open,
@@ -575,7 +569,6 @@ impl PcbApp {
         match workspace::ribbon_group(ui, "Checks", &checks) {
             Some(0) => self.run_drc(),
             Some(1) => self.begin_rules(),
-            #[cfg(not(target_arch = "wasm32"))]
             Some(2) => {
                 self.views.active.board.drc.cancel();
                 self.views.active.board.drc.open = false;
@@ -688,7 +681,6 @@ impl PcbApp {
     /// Run the design rules check for the focused board view with the default rules, opening its
     /// results card. The check reads the current board and never edits it.
     pub(super) fn run_drc(&mut self) {
-        #[cfg(not(target_arch = "wasm32"))]
         self.views.active.board.reference_check.close();
         if let Some(target) = self.views.active.board.target {
             self.message = self.views.active.board.drc.run(&self.session, target).err();
@@ -788,7 +780,6 @@ impl PcbApp {
         let markers = view.board.drc.markers(view.board.target);
         let overlays = crate::board_canvas::Overlays {
             drc: &markers,
-            #[cfg(not(target_arch = "wasm32"))]
             reference: view
                 .board
                 .reference_check

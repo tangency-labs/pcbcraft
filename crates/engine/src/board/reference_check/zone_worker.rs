@@ -9,12 +9,17 @@ use std::{
 };
 
 const VERSION: u32 = 1;
-const MAX_MANIFEST_BYTES: usize = 2 * 1024;
-const MAX_CHUNK_BYTES: usize = 256 * 1024;
-const MAX_ISLAND_BYTES: usize = 16 * 1024 * 1024;
-const MAX_ISLANDS: usize = 16_384;
-const MAX_REPORT_BYTES: usize = 128 * 1024;
-// Ordinal (u16), zone UUID, net UUID, graph component tag and ID (u32).
+/// Maximum manifest bytes accepted by the isolated reference transport.
+pub const MAX_MANIFEST_BYTES: usize = 2 * 1024;
+/// Maximum bytes of one transferable analytic island.
+pub const MAX_CHUNK_BYTES: usize = 256 * 1024;
+/// Maximum combined bytes of all analytic island chunks in a request.
+pub const MAX_ISLAND_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum number of ordered island chunks in a request.
+pub const MAX_ISLANDS: usize = 16_384;
+/// Maximum bytes of a typed worker result before decoding.
+pub const MAX_REPORT_BYTES: usize = 128 * 1024;
+// Request nonce, ordinal (u16), zone UUID, net UUID, and graph component tag and ID (u32).
 const ISLAND_HEADER: usize = 16 + 39;
 
 /// Transport/admission failures are not geometric results or incomplete proofs.

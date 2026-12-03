@@ -153,6 +153,12 @@ impl Regions {
         serde_json::to_writer(writer, &(2_u32, WORKER_KERNEL_PIN, self.assembled, &self.regions)).map_err(|e| invalid(&e.to_string()))
     }
 
+    /// Equivalence for same-source ephemeral worker receipts includes the exact analytic
+    /// preparation mode. Prepared kernel topology is disposable in either receipt.
+    pub fn has_same_worker_profile(&self, other: &Self) -> bool {
+        self.assembled == other.assembled && self.regions == other.regions
+    }
+
     /// Recover the exact worker profile and its preparation mode after pin, resource, and
     /// coordinate checks. Cached topology is disposable and is not part of the payload.
     pub fn from_exact_worker_bytes(bytes: &[u8]) -> Result<Self> {
@@ -592,6 +598,13 @@ impl Regions {
             kernel::check_operand_health(other)?;
             overlay::boolean(self, other, operation)
         })
+    }
+
+    /// Clip using only the analytic profiles that a same-build worker can receive. The
+    /// fast arrangement is unchanged; on kernel fallback, ignore retained Boolean bodies
+    /// whose vertex tolerance can differ from a prior analytic readback.
+    pub fn boolean_from_profiles(&self, other: &Self, operation: Operation) -> Result<Self> {
+        guard("planar profile Boolean", || overlay::profile_boolean(self, other, operation))
     }
 
     /// Subtract the union of cutters using one analytic boundary arrangement when its
