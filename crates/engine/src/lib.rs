@@ -4332,6 +4332,8 @@ impl Session {
     /// use, or null when an outline-attached origin has no outline to attach to.
     /// Project inspection includes its UUID for qualified queries and pinned profiles;
     /// each board lists its exact adopted revisions. Authored recipes appear only when present.
+    /// The board's `footprint_outline` contains footprint-owned paths projected into board
+    /// coordinates. Editable board drawings and the assembled fabrication profile are separate.
     pub fn inspect(&self) -> Value {
         let project = self.project.as_ref().map(|p| {
             let mut inspected = json!({

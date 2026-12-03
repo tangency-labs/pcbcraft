@@ -198,11 +198,15 @@ pub fn import_with_model_files(
                 return Err(pad_error("board-only pad has an explicit net; importing board-only net connections is unsupported"));
             }
             let has_copper = pad.layers.iter().any(|layer| layer == "*.Cu" || copper.contains(layer));
-            let mut clearances = if has_copper {
+            let non_plated_slot = pad.kind == PadKind::NonPlated && pad.drill.is_some_and(|drill| drill.oval);
+            let mut clearances = if has_copper || non_plated_slot {
                 process::Clearances::resolve(source.version, source.process_clearances, footprint.process_clearances, pad.process_clearances)
             } else {
                 process::Clearances::default()
             };
+            if non_plated_slot && clearances.has_mask_margin() && pad.layers.iter().any(|layer| layer.ends_with(".Mask")) {
+                return Err(pad_error("a solder-mask margin on a non-plated slot cannot be preserved"));
+            }
             if pad.kind == PadKind::NonPlated || pad.padstack.is_some() {
                 if clearances.affects(&pad.layers) {
                     let reference: String = footprint.reference.chars().take(64).collect();
@@ -416,6 +420,7 @@ pub fn import_with_model_files(
     project.numeric_id_high_water = Some(next);
     let allow_open = project.board.definitions.values().any(|definition| !definition.outline_segments.is_empty());
     outline::import(&mut project, &source.edges, allow_open, &mut imported.report)?;
+    outline::classify_footprint_exteriors(&mut project)?;
     if source.footprints.iter().any(|footprint| !footprint.edges.is_empty())
         && let Some(view) = project.boards().next()
         && let Err(error) = view.profile_drawings()
@@ -607,12 +612,19 @@ fn convert_footprint_keepouts(
     let mut points = 0;
     for (index, source) in footprint.pour_keepouts.iter().enumerate() {
         let reject = |report: &mut super::Report, why| report.note(&format!("{}: {why}; copper pour keepout left out", source.label));
-        let layers = if source.layers.as_slice() == ["*.Cu"] {
-            Some((0..copper.len()).map(select).collect())
-        } else {
-            source.layers.iter().map(|name| copper.iter().position(|layer| layer == name).map(select)).collect()
-        };
-        let Some(layers) = layers else {
+        let mut layers = BTreeSet::new();
+        let known_layers = source.layers.iter().all(|name| {
+            match name.as_str() {
+                "*.Cu" => layers.extend((0..copper.len()).map(select)),
+                "F&B.Cu" => layers.extend([select(0), select(last)]),
+                name => {
+                    let Some(index) = copper.iter().position(|layer| layer == name) else { return false };
+                    layers.insert(select(index));
+                }
+            }
+            true
+        });
+        if !known_layers {
             reject(report, "unknown or non-copper layer");
             continue;
         };
@@ -621,7 +633,7 @@ fn convert_footprint_keepouts(
             name: source.name.clone(),
             boundary: source.points.iter().copied().map(at).collect(),
             holes: source.holes.iter().map(|ring| ring.iter().copied().map(at).collect()).collect(),
-            layers,
+            layers: layers.into_iter().collect(),
             disallow: [
                 source.pours.then_some(Restriction::Pours),
                 source.tracks.then_some(Restriction::Tracks),
@@ -693,6 +705,7 @@ fn convert_technical_artwork(
     convert_layer_artwork(source, LayerRef::Technical { purpose, side }, origin, rotation, bottom)
 }
 
+/// Give legacy and current names of the same KiCad user layer one stable identity.
 fn canonical_user_layer_name(name: &str) -> &str {
     match name {
         "Dwgs.User" | "User.Drawings" => "User Drawings",
@@ -2159,6 +2172,21 @@ mod tests {
     }
 
     #[test]
+    fn non_plated_slot_with_resolved_mask_margin_refuses_an_inexact_aperture() {
+        let source = r#"(kicad_pcb (version 20260206)
+          (gr_rect (start 0 0) (end 30 30) (layer "Edge.Cuts"))
+          (footprint "Original:Slot" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "H1")
+            (solder_mask_margin 0.1)
+            (pad "" np_thru_hole oval (at 0 0) (size 2 1.5) (drill oval 2 1.5) (layers "*.Cu" "F.Mask"))))"#;
+        let convert = |text| import(super::super::import(MECHANICAL_SCHEMATIC, "Slot mask margin").unwrap(), text);
+        let error = convert(source).unwrap_err().to_string();
+        assert!(error.contains("H1") && error.contains("solder-mask margin on a non-plated slot"), "{error}");
+        let zero_override = source.replace("(layers \"*.Cu\" \"F.Mask\")", "(layers \"*.Cu\" \"F.Mask\") (solder_mask_margin 0)");
+        assert!(convert(&zero_override).is_ok());
+        assert!(convert(&source.replace(" \"F.Mask\"", "")).is_ok());
+    }
+
+    #[test]
     fn non_plated_slot_reopens_and_exports_as_a_routed_opening() {
         use crate::{
             board::fabrication::{
@@ -2233,6 +2261,26 @@ mod tests {
         let material = planar_outline(&paths).unwrap();
         assert_eq!(material.contains([10_000_000, 10_000_000]).unwrap(), Some(true));
         assert_eq!(material.contains([20_000_000, 5_000_000]).unwrap(), Some(false));
+    }
+
+    #[test]
+    fn closed_footprint_exterior_supplies_stock_and_retains_its_enclosed_cutout() {
+        let source = r#"(kicad_pcb (version 20260206)
+          (footprint "Original:Housing" (layer "B.Cu") (at 18 16 90) (attr board_only) (property "Reference" "H1")
+            (fp_rect (start -5 -4) (end 6 7) (layer "Edge.Cuts"))
+            (fp_rect (start 2 2) (end 4 4) (layer "Edge.Cuts"))
+            (pad "1" smd rect (at 0 0) (size 1 1) (layers "B.Cu"))))"#;
+        let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Footprint exterior").unwrap(), source).unwrap();
+        assert!(!imported.report.notes().any(|(note, _)| note.contains("Invalid footprint cutout placement")));
+        let packed = crate::persistence::encode_packed(imported.project).unwrap();
+        let project = crate::persistence::decode_packed(&packed).unwrap().project;
+        let definition = project.board.definitions.values().next().unwrap();
+        assert_eq!(definition.outline_segments.len(), 2);
+        assert_eq!(definition.outline_cutouts.len(), 1);
+        let board = project.boards().next().unwrap();
+        assert!(board.drawings().is_empty());
+        assert_eq!(board.profile_drawings().unwrap().len(), 2);
+        assert!(board.fabrication_outputs().is_ok());
     }
 
     #[test]
@@ -2535,6 +2583,28 @@ mod tests {
         assert!(!imported.report.notes().any(|(note, _)| note.contains("keepout restrictions left out")));
         let definition = imported.project.board.definitions.values().find(|definition| !definition.rule_areas.is_empty()).unwrap();
         assert_eq!(definition.rule_areas[0].disallow, [Restriction::Tracks, Restriction::Vias]);
+        for (layers, expected) in [
+            (r#"(layers "F&B.Cu" "F.Cu")"#, vec![CopperSelector::Mounting, CopperSelector::Opposite]),
+            (r#"(layers "F&B.Cu" "Unknown.Cu")"#, Vec::new()),
+        ] {
+            let keepout = source
+                .replace(
+                    r#"(property "Reference" "H1")"#,
+                    r#"(property "Reference" "H1")
+                    (pad "1" smd circle (at -4 0) (size 0.4 0.4) (layers "F.Cu"))"#,
+                )
+                .replace(r#"(layer "F.Cu") (name "Track and via exclusion")"#, &format!(r#"{layers} (name "Track and via exclusion")"#));
+            let imported = import(super::super::import(SCHEMATIC, "Outer copper keepout").unwrap(), &keepout).unwrap();
+            let actual = imported
+                .project
+                .board
+                .definitions
+                .values()
+                .flat_map(|d| &d.rule_areas)
+                .flat_map(|area| area.layers.iter().copied())
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected);
+        }
         let mut session = crate::Session::default();
         session.open_snapshot(imported.project);
         let view = session.project().unwrap().boards().next().unwrap();

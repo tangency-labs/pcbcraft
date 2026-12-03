@@ -166,6 +166,11 @@ pub fn outline_contours(paths: &[OutlinePath]) -> Result<Vec<Vec<BoardPoint>>> {
     Ok(regions.into_iter().flat_map(|region| std::iter::once(region.outer).chain(region.holes)).collect())
 }
 
+/// Assemble the validated material exteriors without returning holes.
+pub fn outline_exteriors(paths: &[OutlinePath]) -> Result<Vec<Vec<BoardPoint>>> {
+    Ok(outline_regions(closed_loops(paths)?)?.into_iter().map(|region| region.outer).collect())
+}
+
 /// Check that every added cutout is a distinct void and leaves the existing exteriors intact.
 pub fn validate_outline_cutouts(outline: &[OutlinePath], cutouts: &[OutlinePath]) -> Result<()> {
     if cutouts.is_empty() {

@@ -100,8 +100,9 @@ creates corresponding user layers in PCB Layout, while private artwork stays
 in the Footprint Editor. Footprint arcs use the native whole-degree arc
 representation.
 
-Closed cutouts written on a footprint's KiCad `Edge.Cuts` layer follow the
-footprint onto **Board Outline**. Line segments and converted curves use the
+Closed contours written on a footprint's KiCad `Edge.Cuts` layer follow the
+footprint onto **Board Outline**. The combined board profile determines which
+contours supply the exterior and which are enclosed cutouts. Line segments and converted curves use the
 same contour assembly as board-level outline geometry. A cutout's complete
 contour must stay inside the board profile for copper pours, 3D, and
 fabrication to use it. Open footprint paths can complete the board profile
@@ -113,8 +114,9 @@ angle as mechanical slots. Fabrication writes the slots to the non-plated
 drill file as linear routes, using [Ucamco XNC 2021.11 §§3.6–3.12](https://www.ucamco.com/files/downloads/file_en/452/xnc-format-specification-revision-2021-11_en.pdf#page=15).
 Footprint and board previews show the finished capsule, and the 3D substrate
 subtracts the same opening. A requested mask opening that matches the slot
-is retained for its original face. The import report identifies different
-mask geometry that still needs conversion.
+is retained for its original face. Import refuses a nonzero solder-mask margin
+for a masked non-plated slot because the native slot aperture uses the finished
+drill size. The import report identifies other mismatched mask geometry.
 
 Single-axis trapezoids and pads with straight chamfers retain their copper
 contours as native polygons. Those contours also carry through to inherited
