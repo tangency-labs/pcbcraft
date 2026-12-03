@@ -403,6 +403,10 @@ impl PcbApp {
         if pane.unavailable() {
             return Err("The addressed view's document is unavailable, so it has no model canvas".into());
         }
+        // These panes never paint a 2D canvas, so waiting for one would never succeed (#815).
+        if pane.render.is_some() || pane.manufacturing.is_some() {
+            return Err("The addressed view is a 3D render or Manufacturing pane, which has no model canvas".into());
+        }
         let (&host, _) =
             self.views.hosts.iter().find(|(_, host)| host.layout.visible_views().contains(&view)).ok_or("The addressed view is not visible")?;
         if self.home && host == self.views.main {

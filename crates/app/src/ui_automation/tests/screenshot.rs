@@ -281,6 +281,9 @@ fn render_and_manufacturing_panes_refuse_a_view_screenshot_at_once() {
         let error = command(&mut h, "ui.screenshot", json!({"window": 0, "view": pane["id"]})).unwrap_err();
         assert!(error.contains("no model canvas; capture the whole window instead"), "{workspace}: {error}");
         assert!(h.state().automation.shots.taken().is_empty(), "{workspace}");
+        // Projecting a model point into the pane is refused for the same reason, not deferred.
+        let projected = command(&mut h, "ui.project", json!({"view": pane["id"], "at": {"x_nm": 0, "y_nm": 0}})).unwrap_err();
+        assert!(projected.contains("no model canvas"), "{workspace}: {projected}");
     }
     request(&mut h, json!({"window": 0}));
 }
