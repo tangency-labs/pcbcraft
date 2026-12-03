@@ -138,6 +138,7 @@ fn describe(dialog: &Dialog) -> Option<(&'static str, Option<&'static str>, Opti
         Dialog::BoardProperties(_) => ("board_properties", None, None),
         Dialog::BoardRules(_) => ("board_rules", Some("Board Rules"), None),
         Dialog::Rules(_) => ("rules", Some("Rules"), None),
+        Dialog::Pairs(_) => ("differential_pairs", Some("Differential pairs"), None),
         Dialog::EditFields(_) => ("symbol_properties", None, Some("edit_fields:cancel")),
         Dialog::LibraryClose(id) => ("library_close", Some(if id.is_some() { "Close library item?" } else { "Unsaved library items" }), None),
         Dialog::LibraryProperties(..) => ("library_properties", Some("Library Properties"), None),
