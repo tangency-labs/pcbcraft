@@ -1017,6 +1017,7 @@ fn native_source_search_and_placement_share_the_mcp_session() {
         "library.preview_footprint_revision",
         "library.preview_pin_remap",
         "library.preview_pin_table",
+        "library.read_symbol",
         "library.remove_source",
         "library.resolve_part",
         "library.search",
@@ -2356,6 +2357,31 @@ fn a_token_file_is_read_trimmed_and_bounded() -> Result<(), Box<dyn std::error::
     assert!(crate::live::Remote::from_token_file(41234, &dir.join("missing.token")).is_err());
     std::fs::remove_dir_all(&dir)?;
     Ok(())
+}
+
+#[test]
+fn a_connection_file_requires_a_valid_port_and_keeps_contents_out_of_errors() {
+    let dir = std::env::temp_dir().join(format!("pcbcraft-mcp-connection-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("editor.json");
+    let read = || crate::live::Remote::from_connection_file(&file);
+    let token = "0123456789abcdef0123456789abcdef";
+    std::fs::write(&file, json!({"port": 41234, "token": token}).to_string()).unwrap();
+    assert!(read().is_ok());
+    for bad in [
+        json!({"port": 0, "token": token}),
+        json!({"port": 65536, "token": token}),
+        json!({"token": token}),
+        json!({"port": 41234, "token": "invalid-sensitive-value"}),
+    ] {
+        std::fs::write(&file, bad.to_string()).unwrap();
+        let error = read().err().unwrap();
+        assert!(error.contains("invalid editor connection file"), "{error}");
+        assert!(!error.contains(token) && !error.contains("invalid-sensitive-value"));
+    }
+    std::fs::write(&file, "a".repeat(4097)).unwrap();
+    assert!(read().err().unwrap().contains("too large"));
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// Headless clients discover exact package metadata, assign without copper and place later

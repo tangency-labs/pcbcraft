@@ -30,6 +30,10 @@ use serde_json::{Value, json};
 
 use crate::{Dialog, PcbApp, board_drc::jobs, ui_automation::Owner, window_commands};
 
+mod connection_file;
+#[cfg(windows)]
+pub(crate) use connection_file::restrict_to_user;
+
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const EDITOR_TIMEOUT: Duration = Duration::from_secs(2);
 const ACCEPT_POLL: Duration = Duration::from_millis(20);
@@ -45,6 +49,8 @@ pub(super) struct LiveControl {
     /// it when it authenticates.
     generation: Arc<AtomicU64>,
     worker: Thread,
+    /// Keeps the startup descriptor alive until the listener is revoked.
+    _connection_file: Option<tempfile::TempPath>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -198,6 +204,14 @@ impl LiveControl {
         Self::start_with_wait(ctx, EDITOR_TIMEOUT)
     }
 
+    /// Start a desktop endpoint and publish its credential only after the file is private.
+    /// On publication failure the endpoint drops before the app can dispatch any request.
+    pub(super) fn start_with_file(ctx: &egui::Context, path: &std::path::Path) -> io::Result<Self> {
+        let mut endpoint = Self::start(ctx)?;
+        endpoint._connection_file = Some(connection_file::publish(path, endpoint.port(), endpoint.secret())?);
+        Ok(endpoint)
+    }
+
     /// Like [`Self::start`], but each request may wait up to `wait` for the editor: long enough
     /// for the in-app chat to hold one until the person allows or denies it. The peer gives up
     /// at the same time, so a late answer is dropped.
@@ -218,7 +232,7 @@ impl LiveControl {
             drop(send);
             ctx.request_repaint();
         })?;
-        Ok(Self { port, token, requests, stop, generation, worker: worker.thread().clone() })
+        Ok(Self { port, token, requests, stop, generation, worker: worker.thread().clone(), _connection_file: None })
     }
 
     /// Start a new request generation, revoking every request that arrived before: the chat
@@ -538,8 +552,8 @@ impl PcbApp {
             request.answer(Err(Failure::new(ErrorCode::Busy, "A design check is already running; retry after it completes")));
             return;
         }
-        if let Some(reason) = (LiveEditor { app: self, ctx }).refusal(pcbcraft_engine::CHECK_DESIGN) {
-            request.answer(Err(Failure::new(ErrorCode::Unavailable, reason)));
+        if let Some(failure) = (LiveEditor { app: self, ctx }).refusal_failure(pcbcraft_engine::CHECK_DESIGN) {
+            request.answer(Err(failure));
             return;
         }
         if let Err(failure) = check_deferred_version(pcbcraft_engine::CHECK_DESIGN, &request.body()["params"]) {
@@ -618,8 +632,8 @@ impl PcbApp {
             request.answer(Err(Failure::new(ErrorCode::Busy, format!("{subject} is already preparing; retry after it completes"))));
             return;
         }
-        if let Some(reason) = (LiveEditor { app: self, ctx }).refusal(&command) {
-            request.answer(Err(Failure::new(ErrorCode::Unavailable, reason)));
+        if let Some(failure) = (LiveEditor { app: self, ctx }).refusal_failure(&command) {
+            request.answer(Err(failure));
             return;
         }
         if let Err(failure) = check_deferred_version(&command, &request.body()["params"]) {
@@ -672,7 +686,7 @@ impl PcbApp {
         {
             let revision = self.session.revision();
             let command = request.body()["params"]["command"].as_str().unwrap_or_default();
-            let refusal = (LiveEditor { app: self, ctx }).refusal(command);
+            let refusal = (LiveEditor { app: self, ctx }).refusal_failure(command);
             let subject = edit_subject(command);
             let obsolete_message = || format!("{subject} canceled or project changed");
             let result = if request.expired() {
@@ -680,8 +694,8 @@ impl PcbApp {
             } else if !completion.source.is_current(&self.session) {
                 Err(Failure::new(ErrorCode::StaleRevision, obsolete_message())
                     .with_details(serde_json::Map::from_iter([("current_revision".into(), revision.into())])))
-            } else if let Some(reason) = refusal {
-                Err(Failure::new(ErrorCode::Unavailable, reason))
+            } else if let Some(failure) = refusal {
+                Err(failure)
             } else {
                 completion.report.map_err(|message| snapshot_worker_failure(completion.schedule_failure, message)).and_then(|edit| {
                     let edit = edit.ok_or_else(|| Failure::new(ErrorCode::Cancelled, format!("{subject} canceled")))??;
@@ -841,8 +855,8 @@ impl PcbApp {
             request.answer(Err(Failure::new(ErrorCode::Busy, "Package completion is already preparing; retry after it completes")));
             return;
         }
-        if let Some(reason) = (LiveEditor { app: self, ctx }).refusal(pcbcraft_engine::COMPLETE_PACKAGES) {
-            request.answer(Err(Failure::new(ErrorCode::Unavailable, reason)));
+        if let Some(failure) = (LiveEditor { app: self, ctx }).refusal_failure(pcbcraft_engine::COMPLETE_PACKAGES) {
+            request.answer(Err(failure));
             return;
         }
         if let Err(failure) = check_deferred_version(pcbcraft_engine::COMPLETE_PACKAGES, &request.body()["params"]) {
@@ -912,15 +926,15 @@ impl PcbApp {
             return;
         };
         let revision = self.session.revision();
-        let refusal = (LiveEditor { app: self, ctx }).refusal(pcbcraft_engine::COMPLETE_PACKAGES);
+        let refusal = (LiveEditor { app: self, ctx }).refusal_failure(pcbcraft_engine::COMPLETE_PACKAGES);
         let reply_limit = self.remote_package_completion.reply_limit();
         let result = if request.expired() {
             Err(Failure::new(ErrorCode::Cancelled, "Package completion canceled, disconnected or stale"))
         } else if !source.is_current(&self.session) {
             Err(Failure::new(ErrorCode::StaleRevision, "Package completion canceled, disconnected or stale")
                 .with_details(serde_json::Map::from_iter([("current_revision".into(), revision.into())])))
-        } else if let Some(reason) = refusal {
-            Err(Failure::new(ErrorCode::Unavailable, reason))
+        } else if let Some(failure) = refusal {
+            Err(failure)
         } else {
             outcome.and_then(|worker_result| {
                 let prepared =
@@ -1040,6 +1054,55 @@ pub(super) struct LiveEditor<'a> {
     pub(super) ctx: &'a egui::Context,
 }
 
+impl LiveEditor<'_> {
+    /// The dialog, file job or project action that holds `command`, as the GUI disables its
+    /// controls. `file.abandon` is how a client releases a stalled file job, so nothing holds it;
+    /// the library item deletion and pin remap reviews let their own command act on their dialog.
+    fn modal_blocker(&self, command: &str) -> Option<crate::dialog_report::Blocker> {
+        if command == "file.abandon" {
+            return None;
+        }
+        let app = &*self.app;
+        let item_delete_review = command == "app.library_delete_part" && matches!(app.dialog, Dialog::DeleteLibraryItem(_));
+        let pin_remap_review = command == "app.library_pin_remap" && matches!(app.dialog, Dialog::LibraryPinRemap(_));
+        app.editor_blocker(item_delete_review || pin_remap_review)
+    }
+
+    /// Why the editor cannot run `command` now, in the order the GUI would stop it, with the
+    /// dialog, file job or project action when that is what holds it. `None` lets it run.
+    fn refuse(&self, command: &str) -> Option<(String, Option<crate::dialog_report::Blocker>)> {
+        let app = &*self.app;
+        if app.automation.busy() {
+            return Some(("Wait for the queued UI input to complete, or cancel it, before running another command".into(), None));
+        }
+        if let Some(reason) = app.library_sources.command_refusal(command) {
+            return Some((reason.into(), None));
+        }
+        // Footprint apply is a PCB command, not a member of the `library.*` family.
+        if command == APPLY_FOOTPRINT_REVISION && (app.library_sources.mutating() || app.library_sources.installing()) {
+            return Some(("Finish the current library folder operation before changing its sources or editors".into(), None));
+        }
+        if app.library_editors.publisher.busy()
+            && matches!(command, pcbcraft_engine::library::sources::LOAD | pcbcraft_engine::library::sources::REMOVE | "app.library_source")
+        {
+            return Some(("Finish the current publication before changing library sources".into(), None));
+        }
+        if app.views.editing_text() {
+            return Some((format!("Finish the current text edit before running `{command}`"), None));
+        }
+        if let Some(blocker) = self.modal_blocker(command) {
+            return Some((blocker.message(command), Some(blocker)));
+        }
+        if app.parts.is_modal() && !matches!(command, "window.set_catalog_mode" | "window.set_panel") {
+            return Some((format!("Close the Parts Catalog or switch it to compact mode before running `{command}`"), None));
+        }
+        if pcbcraft_engine::replaces_project(command) && app.files.dirty(&app.session) {
+            return Some(("The open project has unsaved changes. Save or discard them in the editor before replacing the project.".to_owned(), None));
+        }
+        None
+    }
+}
+
 impl Editor for LiveEditor<'_> {
     /// Removal revokes every addressed board-view worker through the shared command path.
     fn zone_unfill(&mut self, params: &Value) -> Option<Result<Value, pcbcraft_engine::CommandError>> {
@@ -1071,43 +1134,18 @@ impl Editor for LiveEditor<'_> {
     /// New Project waits for unsaved changes to be saved or
     /// discarded in the editor, which is where the GUI asks.
     fn refusal(&self, command: &str) -> Option<String> {
-        let app = &*self.app;
-        if app.automation.busy() {
-            return Some("Wait for the queued UI input to complete, or cancel it, before running another command".into());
-        }
-        if let Some(reason) = app.library_sources.command_refusal(command) {
-            return Some(reason.into());
-        }
-        // Footprint apply is a PCB command, not a member of the `library.*` family.
-        if command == APPLY_FOOTPRINT_REVISION && (app.library_sources.mutating() || app.library_sources.installing()) {
-            return Some("Finish the current library folder operation before changing its sources or editors".into());
-        }
-        if app.library_editors.publisher.busy()
-            && matches!(command, pcbcraft_engine::library::sources::LOAD | pcbcraft_engine::library::sources::REMOVE | "app.library_source")
-        {
-            return Some("Finish the current publication before changing library sources".into());
-        }
-        if app.views.editing_text() {
-            return Some(format!("Finish the current text edit before running `{command}`"));
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        let item_delete_review = command == "app.library_delete_part" && matches!(app.dialog, Dialog::DeleteLibraryItem(_));
-        #[cfg(target_arch = "wasm32")]
-        let item_delete_review = false;
-        let pin_remap_review = command == "app.library_pin_remap" && matches!(app.dialog, Dialog::LibraryPinRemap(_));
-        // file.abandon is how a client releases the editor from a stalled file job.
-        if command != "file.abandon"
-            && ((!matches!(app.dialog, Dialog::None) && !item_delete_review && !pin_remap_review) || app.files.busy() || app.project_action_pending())
-        {
-            return Some(format!("Finish the current dialog or file operation in the editor before running `{command}`"));
-        }
-        if app.parts.is_modal() && !matches!(command, "window.set_catalog_mode" | "window.set_panel") {
-            return Some(format!("Close the Parts Catalog or switch it to compact mode before running `{command}`"));
-        }
-        if pcbcraft_engine::replaces_project(command) && app.files.dirty(&app.session) {
-            return Some("The open project has unsaved changes. Save or discard them in the editor before replacing the project.".to_owned());
-        }
-        None
+        self.refuse(command).map(|(reason, _)| reason)
+    }
+
+    /// Carry the dialog, file job or project action that refused `command` in `details`
+    /// (`blocker`, plus `dialog` for a dialog). Earlier refusals keep empty details.
+    fn refusal_failure(&self, command: &str) -> Option<Failure> {
+        let (reason, blocker) = self.refuse(command)?;
+        let failure = Failure::new(ErrorCode::Unavailable, reason);
+        Some(match blocker {
+            Some(blocker) => failure.with_details(blocker.details()),
+            None => failure,
+        })
     }
 
     fn window_commands(&self) -> Vec<Value> {
@@ -1664,7 +1702,11 @@ mod copper_tests {
                 app.session.apply("edit.undo", &Value::Null).unwrap();
             } else {
                 let reason = if mode == 5 {
-                    format!("Finish the current dialog or file operation in the editor before running `{}`", pcbcraft_engine::ADD_TRACKS)
+                    format!(
+                        "The About PCBCraft dialog is open in window {}; close it or finish it before running `{}`",
+                        app.views.main.0,
+                        pcbcraft_engine::ADD_TRACKS
+                    )
                 } else {
                     "Copper preparation canceled, disconnected or stale".to_owned()
                 };
@@ -1675,6 +1717,11 @@ mod copper_tests {
                     _ => "cancelled",
                 };
                 assert_eq!(result["code"], code, "{mode}: {result}");
+                if mode == 5 {
+                    // The deferred path keeps what holds the editor, as direct dispatch does.
+                    assert_eq!(result["details"]["blocker"], "dialog", "{result}");
+                    assert_eq!(result["details"]["dialog"]["kind"], "about", "{result}");
+                }
             }
             assert!(app.session.project().unwrap().boards().next().unwrap().tracks().is_empty());
             assert!(!app.remote_copper.queue.busy());

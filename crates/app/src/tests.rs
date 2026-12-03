@@ -2384,9 +2384,10 @@ mod live_mcp {
         harness.state_mut().open_preferences();
         harness.run();
         let blocked = tool(&mut harness, connection, "execute", json!({"command": "view.fit", "params": {"view": 0}}));
-        assert!(blocked["content"][0]["text"].as_str().unwrap().contains("Finish the current dialog"), "{blocked}");
+        let text = blocked["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("The Preferences dialog is open") && text.contains("`preferences:cancel`"), "{blocked}");
         let blocked = tool(&mut harness, connection, "execute", json!({"command": pcbcraft_engine::DELETE_ITEMS, "params": {}}));
-        assert!(blocked["content"][0]["text"].as_str().unwrap().contains("Finish the current dialog"), "{blocked}");
+        assert!(blocked["content"][0]["text"].as_str().unwrap().contains("The Preferences dialog is open"), "{blocked}");
         harness.state_mut().dialog = Dialog::None;
         harness.run();
         let mut after = payload(tool(&mut harness, connection, "inspect_editor", json!({})));

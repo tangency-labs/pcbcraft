@@ -2497,6 +2497,7 @@ const CATALOG: &[Command] = &[
     library::sources::COMMANDS[13],
     library::sources::COMMANDS[14],
     library::sources::COMMANDS[15],
+    library::sources::COMMANDS[16],
     library::sources::lifecycle::COMMANDS[0],
     library::sources::lifecycle::COMMANDS[1],
     library::sources::lifecycle::COMMANDS[2],
@@ -4206,6 +4207,7 @@ impl Session {
             | library::sources::LIST
             | library::sources::SEARCH
             | library::sources::RESOLVE_PART
+            | library::sources::READ_SYMBOL
             | library::sources::PARSE_QUANTITY
             | library::sources::PREPARE_PART_PUBLICATION
             | library::sources::PREPARE_PUBLICATION
@@ -5841,6 +5843,11 @@ impl Session {
             project.prune_part_group_memberships();
         }
         if let Some(previous) = previous.filter(|previous| previous.id == project.id) {
+            if !Arc::ptr_eq(&previous.board, &project.board)
+                && let Some(nets) = project.board.local_nets.without_deleted_objects(&project.board)
+            {
+                Arc::make_mut(&mut project.board).local_nets = Arc::new(nets);
+            }
             board::track::protect_locked(previous, &project)?;
             if !previous.board.arcs.is_empty() && previous.board.arcs == project.board.arcs && previous.board != project.board {
                 return Err(CommandError::Unavailable(board::arc::UNSUPPORTED.into()));
