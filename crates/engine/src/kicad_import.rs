@@ -186,6 +186,17 @@ fn pose(symbol: &PlacedSymbol) -> Option<(u8, bool)> {
     })
 }
 
+/// A nanometre coordinate in millimetres with at least two decimals and as many more as it needs
+/// to be exact (at most six), so two points that differ anywhere are never written alike:
+/// `2.54`, `2.541`, `0.00`, `-1.000001`.
+fn exact_mm(nm: i64) -> String {
+    let mut text = format!("{:.6}", nm as f64 / 1e6);
+    while text.ends_with('0') && text.len() - text.find('.').unwrap_or(text.len()) > 3 {
+        text.pop();
+    }
+    text
+}
+
 /// Where a pin of a placed symbol connects on the sheet, by KiCad's own rules: the library
 /// point (y upward) turned counterclockwise, mirrored about the symbol's axis, then set on the
 /// y-down sheet at the symbol's origin.
@@ -352,7 +363,7 @@ fn import_sheet(
         Err(diagonal) => {
             // Every diagonal piece in file order, so one attempt names them all.
             // Both ends, so pieces that share a start stay distinct reasons.
-            let mm = |p: Point| format!("({:.2} mm, {:.2} mm)", p.x_nm as f64 / 1e6, p.y_nm as f64 / 1e6);
+            let mm = |p: Point| format!("({} mm, {} mm)", exact_mm(p.x_nm), exact_mm(p.y_nm));
             for (a, b) in diagonal {
                 refusals.add(format!("a wire from {} to {} is diagonal", mm(a), mm(b)));
             }

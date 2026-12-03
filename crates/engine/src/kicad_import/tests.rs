@@ -359,6 +359,22 @@ fn diagonal_wires_sharing_a_start_are_named_separately() {
     );
 }
 
+/// Pieces whose ends differ only past the second decimal are still named apart, and every one of
+/// them past the refusal cap is counted (#834).
+#[test]
+fn diagonal_wires_differing_past_two_decimals_are_named_and_counted_apart() {
+    let items: String = (1..=22).map(|i| wire(&[(0.0, 0.0), (2.54 + 0.001 * f64::from(i), 2.54)])).collect();
+    let message = match import(&file(&items), "x") {
+        Err(CommandError::InvalidParams(message)) => message,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+    let named: Vec<&str> = message.lines().filter(|line| line.contains("diagonal")).collect();
+    assert_eq!(named.len(), 20, "{message}");
+    assert_eq!(named[0], "- a wire from (0.00 mm, 0.00 mm) to (2.541 mm, 2.54 mm) is diagonal");
+    assert_eq!(named[1], "- a wire from (0.00 mm, 0.00 mm) to (2.542 mm, 2.54 mm) is diagonal");
+    assert_eq!(message.lines().last(), Some("- and 2 more"), "{message}");
+}
+
 /// A diagonal wire is refused together with the file's other reasons, such as a bus (#834).
 #[test]
 fn diagonal_wires_are_refused_with_other_reasons() {
