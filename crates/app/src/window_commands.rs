@@ -1066,8 +1066,47 @@ mod live {
         WindowCommand {
             id: "view.fit",
             title: "Fit",
-            summary: "Fit the view to the whole schematic, clear of the visible panels, on its next paint.",
+            summary: "Fit all content on the view's next paint. In 3D Render, keep the orbit camera's orientation and fit the board.",
             params: &[VIEW],
+        },
+        WindowCommand {
+            id: "view.set_render_orientation",
+            title: "Orient 3D Render",
+            summary: "Set the addressed 3D Render pane's compass orientation. The project and other panes stay unchanged.",
+            params: &[
+                VIEW,
+                Param {
+                    name: "orientation",
+                    summary: "Compass orientation",
+                    required: true,
+                    kind: Kind::Choice(&["isometric", "top", "bottom", "front", "back", "left", "right"]),
+                },
+            ],
+        },
+        WindowCommand {
+            id: "view.set_render_card",
+            title: "Set 3D Render Card",
+            summary: "Collapse or expand a card in the addressed 3D Render pane.",
+            params: &[
+                VIEW,
+                Param { name: "card", summary: "Render pane card", required: true, kind: Kind::Choice(&["browser", "layers", "visibility_filters"]) },
+                Param { name: "collapsed", summary: "Whether the card is collapsed", required: true, kind: Kind::Bool },
+            ],
+        },
+        WindowCommand {
+            id: "view.set_render_visibility",
+            title: "Set 3D Render Visibility Filter",
+            summary: "Apply a visibility filter or the layout copper color option in the addressed 3D Render pane.",
+            params: &[
+                VIEW,
+                Param {
+                    name: "filter",
+                    summary: "Render pane visibility filter",
+                    required: true,
+                    kind: Kind::Choice(&["substrate", "tracks", "pours", "smd", "through_hole", "vias", "plating", "layout_copper_colors"]),
+                },
+                Param { name: "visible", summary: "Whether to show the category or use layout colors", required: true, kind: Kind::Bool },
+            ],
         },
         WindowCommand {
             id: "view.zoom_to_selection",
@@ -1078,13 +1117,13 @@ mod live {
         WindowCommand {
             id: "view.center",
             title: "Center View",
-            summary: "Pan so a schematic point is at the middle of the view's uncovered canvas, keeping the zoom.",
+            summary: "Pan a 2D canvas so a document point is at the middle of the uncovered canvas, keeping the zoom.",
             params: &[VIEW, Param { name: "at", summary: "The point to center on", required: true, kind: Kind::Point }],
         },
         WindowCommand {
             id: "view.zoom",
             title: "Zoom",
-            summary: "Zoom about the view center within the shared editor range.",
+            summary: "Zoom a 2D canvas about its view center within the shared editor range.",
             params: &[
                 VIEW,
                 Param {
@@ -1132,7 +1171,7 @@ mod live {
         WindowCommand {
             id: "view.set_layer",
             title: "Layer",
-            summary: "Activate or show/hide an addressed PCB layer through the Layers controls. Changes only the addressed view and cancels unfinished drawing when necessary.",
+            summary: "Activate or show/hide a PCB Layout layer, or show/hide a board layer in 3D Render. Changes only the addressed view.",
             params: &[
                 VIEW,
                 Param { name: "layer", summary: "Layer UUID on this view's board", required: true, kind: Kind::Object },
@@ -1741,7 +1780,7 @@ mod live {
                     "definition":view.definition,
                     "library_view":app.inspect_library_view(id),
                     "manufacturing":view.manufacturing.as_ref().map(|state| state.inspect(&app.manufacturing_files, id)),
-                    "render":view.render.as_ref().map(crate::render_workspace::State::inspect),
+                    "render":view.render.as_ref().map(|state| app.inspect_render_state(state)),
                     "library_workspace":view.library.as_ref().map(|state|app.inspect_library_workspace(state)),
                     "sheet": view.sheet_path(&app.session),
                     "sheet_id": match view.target() {Some(crate::editor_view::DocumentTarget::Sheet(sheet))=>Some(sheet.id()),_=>None},
@@ -1901,6 +1940,7 @@ mod live {
             }
             if id == "app.board_image" {
                 let view = ViewId(params["view"].as_u64().ok_or("Choose a 3D render pane.")?);
+                self.view_window(view)?;
                 return self.board_image_action(ctx, view, params["action"].as_str().ok_or("Choose a board render action.")?);
             }
             if id == "app.set_render_board" {
@@ -1969,10 +2009,18 @@ mod live {
                 None => None,
             };
             if let Some((view, _)) = view {
-                if !self.views.view(view).is_some_and(|v| v.auxiliary()) && self.session.project().is_none() {
+                let state = self.views.view(view).ok_or("The addressed view closed")?;
+                if !state.auxiliary() && self.session.project().is_none() {
                     return Err("No project is open.".into());
                 }
-                if self.views.view(view).is_some_and(|v| v.auxiliary())
+                let render = state.render.is_some();
+                if render && matches!(id, "view.center" | "view.zoom" | "view.zoom_to_selection") {
+                    return Err("This command requires a 2D canvas. For 3D Render, use view.fit or view.set_render_orientation.".into());
+                }
+                let render_command =
+                    render && matches!(id, "view.set_render_orientation" | "view.set_render_card" | "view.set_render_visibility" | "view.set_layer");
+                if state.auxiliary()
+                    && !render_command
                     && !matches!(
                         id,
                         "view.focus"
@@ -2071,6 +2119,9 @@ mod live {
                         self.fit_view(view);
                     }
                 }
+                ("view.set_render_orientation" | "view.set_render_card" | "view.set_render_visibility", Some((view, _)), _) => {
+                    return self.set_render_presentation(ctx, view, id, params);
+                }
                 ("view.zoom_to_selection", Some((view, _)), _) => self.zoom_to_selection(ctx, view)?,
                 ("view.center", Some((view, _)), _) => {
                     let at = point(&params["at"]).ok_or("`at` must be a point")?;
@@ -2139,6 +2190,13 @@ mod live {
                     self.views.view_mut(view).ok_or("The addressed view closed")?.board.set_layer_visibility(layers, active_only);
                 }
                 ("view.set_layer", Some((view, _)), _) => {
+                    if self.views.view(view).is_some_and(|view| view.render.is_some()) {
+                        if params["active"].as_bool() == Some(true) {
+                            return Err("3D Render has no active drawing layer.".into());
+                        }
+                        let visible = params["visible"].as_bool().ok_or("Choose whether to show the 3D layer.")?;
+                        return self.set_render_layer(ctx, view, params["layer"].as_str().unwrap_or_default(), visible);
+                    }
                     let target = self
                         .views
                         .view(view)
