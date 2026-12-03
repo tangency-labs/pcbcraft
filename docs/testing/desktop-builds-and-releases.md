@@ -34,9 +34,10 @@ from the app bundle.
 
 ## Nightlies
 
-On full CI runs for `main`, desktop packages build from the same commit
-alongside the platform checks. Main pushes, the scheduled CI run and manual
-full runs on `main` can all produce these nightlies. Download the
+The daily CI run scheduled for 06:23 UTC builds Nightly desktop packages on
+Blacksmith runners for Linux, Windows and macOS. The packages build from `main`
+alongside the platform checks for the same commit. To build a Nightly on demand,
+choose **Actions → CI → Run workflow** and select `main`. Download the
 `pcbcraft-nightly-<commit>-<platform>` artifacts from the CI run within 14 days.
 The app bar shows the version and Git's abbreviated commit hash, for example
 `v0.1.1 nightly (a1b2c3d)`. Manual preview artifacts are also available for
@@ -53,6 +54,9 @@ Nightly RPMs and DEBs use a package revision tied to the CI run. The final
 release of the same workspace version has a higher package revision.
 
 ## Prepare a release
+
+Stable desktop release packages use the same Blacksmith runners as Nightly.
+Standalone desktop previews use GitHub-hosted runners.
 
 See [Releasing PCBcraft](../releasing.md) for workspace versioning, release
 branch qualification, and GitHub draft publication.
