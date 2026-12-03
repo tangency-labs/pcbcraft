@@ -263,7 +263,8 @@ edits elsewhere. The session does not hold the project's save lock while it runs
 it takes the lock only while opening and while each save checks the files and
 publishes them, and fails at once rather than waiting when another writer holds
 it. A session started without `--project` has no saved location, so `file.save`
-returns `unavailable`; use `file.save_as`.
+returns `unavailable`. `file.save_as` also returns `unavailable` until the session
+has a project, for example after `project.new`.
 
 #### Save a headless copy
 
@@ -282,10 +283,11 @@ current snapshot is written through the same storage path as
 nothing. The reply gives the written `path`, its `format` and the session
 `revision` that was written; the session, its revision and Undo history are
 unchanged. An existing file or folder, a destination inside the project folder
-the session opened, or a missing or relative path returns `invalid_params` and
-writes nothing. Other write failures, such as a missing parent folder, return
-`unavailable`. The opened project is never written, and `file.save` keeps
-writing to the opened project, not to the copy.
+the session opened (including one under folders that don't exist yet), or a
+missing or relative path returns `invalid_params` and writes nothing. Other write
+failures, such as a missing parent folder elsewhere, return `unavailable`. The
+opened project is never written, and `file.save` keeps writing to the opened
+project, not to the copy.
 
 Every other `file.` command still returns `needs_live_editor`. `list_commands`
 and `describe_command` list `file.save` and `file.save_as` with the session's

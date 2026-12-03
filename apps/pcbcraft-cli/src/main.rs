@@ -210,9 +210,17 @@ fn project_folder(source: &Path) -> Option<PathBuf> {
     std::fs::canonicalize(folder).ok()
 }
 
+/// The closest ancestor of `path` that exists, resolved through symlinks, so a destination under
+/// folders that don't exist yet is judged by where it would be created. `None` when no ancestor
+/// exists or can be resolved.
+fn nearest_existing_ancestor(path: &Path) -> Option<PathBuf> {
+    path.ancestors().skip(1).find(|ancestor| std::fs::symlink_metadata(ancestor).is_ok()).and_then(|ancestor| std::fs::canonicalize(ancestor).ok())
+}
+
 /// Write a headless session's snapshot as a new project for `file.save_as`, through the storage
 /// creation path `import-kicad` uses. An existing destination, or one inside the opened project
-/// folder `source_folder`, is refused with `invalid_params` and nothing is written. Any other
+/// folder `source_folder` (even under folders that don't exist yet), is refused with
+/// `invalid_params` and nothing is written. Any other
 /// failure, such as a missing parent folder or a destination created meanwhile, is `unavailable`;
 /// storage never replaces an existing file or folder.
 fn save_copy(project: Arc<Project>, destination: &Path, encoding: Encoding, source_folder: Option<&Path>) -> Result<(), Failure> {
@@ -226,7 +234,7 @@ fn save_copy(project: Arc<Project>, destination: &Path, encoding: Encoding, sour
         Err(error) => return Err(Failure::new(ErrorCode::Unavailable, format!("could not check {shown}: {error}"))),
     }
     if let Some(folder) = source_folder
-        && destination.parent().and_then(|parent| std::fs::canonicalize(parent).ok()).is_some_and(|parent| parent.starts_with(folder))
+        && nearest_existing_ancestor(destination).is_some_and(|ancestor| ancestor.starts_with(folder))
     {
         return Err(invalid(format!("{shown} is inside the opened project folder; choose a destination outside it.")));
     }
@@ -397,6 +405,7 @@ mod tests {
         assert_eq!(error_code(&save_as(&mut session, &taken, "folder")), "invalid_params");
         assert_eq!(error_code(&save_as(&mut session, &root.join("taken-archive"), "archive")), "invalid_params");
         assert_eq!(error_code(&save_as(&mut session, &root.join("source").join("nested"), "folder")), "invalid_params");
+        assert_eq!(error_code(&save_as(&mut session, &root.join("source").join("missing").join("nested"), "folder")), "invalid_params");
         assert_eq!(error_code(&save_as(&mut session, Path::new("relative-copy"), "folder")), "invalid_params");
         assert_eq!(error_code(&save_as(&mut session, &root.join("copy"), "zip")), "invalid_params");
         assert_eq!(files(&root), before, "refused saves write nothing");
