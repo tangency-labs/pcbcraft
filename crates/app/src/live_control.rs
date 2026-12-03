@@ -918,6 +918,21 @@ pub(super) struct LiveEditor<'a> {
     pub(super) ctx: &'a egui::Context,
 }
 
+impl LiveEditor<'_> {
+    /// The dialog, file job or project action that holds `command`, as the GUI disables its
+    /// controls. `file.abandon` is how a client releases a stalled file job, so nothing holds it;
+    /// the library item deletion and pin remap reviews let their own command act on their dialog.
+    fn modal_blocker(&self, command: &str) -> Option<crate::dialog_report::Blocker> {
+        if command == "file.abandon" {
+            return None;
+        }
+        let app = &*self.app;
+        let item_delete_review = command == "app.library_delete_part" && matches!(app.dialog, Dialog::DeleteLibraryItem(_));
+        let pin_remap_review = command == "app.library_pin_remap" && matches!(app.dialog, Dialog::LibraryPinRemap(_));
+        app.editor_blocker(item_delete_review || pin_remap_review)
+    }
+}
+
 impl Editor for LiveEditor<'_> {
     /// Removal revokes every addressed board-view worker through the shared command path.
     fn zone_unfill(&mut self, params: &Value) -> Option<Result<Value, pcbcraft_engine::CommandError>> {
@@ -968,16 +983,8 @@ impl Editor for LiveEditor<'_> {
         if app.views.editing_text() {
             return Some(format!("Finish the current text edit before running `{command}`"));
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        let item_delete_review = command == "app.library_delete_part" && matches!(app.dialog, Dialog::DeleteLibraryItem(_));
-        #[cfg(target_arch = "wasm32")]
-        let item_delete_review = false;
-        let pin_remap_review = command == "app.library_pin_remap" && matches!(app.dialog, Dialog::LibraryPinRemap(_));
-        // file.abandon is how a client releases the editor from a stalled file job.
-        if command != "file.abandon"
-            && ((!matches!(app.dialog, Dialog::None) && !item_delete_review && !pin_remap_review) || app.files.busy() || app.project_action_pending())
-        {
-            return Some(format!("Finish the current dialog or file operation in the editor before running `{command}`"));
+        if let Some(blocker) = self.modal_blocker(command) {
+            return Some(blocker.message(command));
         }
         if app.parts.is_modal() && !matches!(command, "window.set_catalog_mode" | "window.set_panel") {
             return Some(format!("Close the Parts Catalog or switch it to compact mode before running `{command}`"));
@@ -986,6 +993,18 @@ impl Editor for LiveEditor<'_> {
             return Some("The open project has unsaved changes. Save or discard them in the editor before replacing the project.".to_owned());
         }
         None
+    }
+
+    /// Carry the dialog, file job or project action that refused `command` in `details`
+    /// (`blocker`, plus `dialog` for a dialog). Earlier refusals keep empty details.
+    fn refusal_failure(&self, command: &str) -> Option<Failure> {
+        let reason = self.refusal(command)?;
+        let blocker = self.modal_blocker(command).filter(|blocker| blocker.message(command) == reason);
+        let failure = Failure::new(ErrorCode::Unavailable, reason);
+        Some(match blocker {
+            Some(blocker) => failure.with_details(blocker.details()),
+            None => failure,
+        })
     }
 
     fn window_commands(&self) -> Vec<Value> {
@@ -1527,7 +1546,11 @@ mod copper_tests {
                 app.session.apply("edit.undo", &Value::Null).unwrap();
             } else {
                 let reason = if mode == 5 {
-                    format!("Finish the current dialog or file operation in the editor before running `{}`", pcbcraft_engine::ADD_TRACKS)
+                    format!(
+                        "The About PCBCraft dialog is open in window {}; close it or finish it before running `{}`",
+                        app.views.main.0,
+                        pcbcraft_engine::ADD_TRACKS
+                    )
                 } else {
                     "Copper preparation canceled, disconnected or stale".to_owned()
                 };

@@ -1700,6 +1700,8 @@ mod live {
 
     /// Use the normal reply emitter with a proposed capture/dialog state, or current capture
     /// when none is supplied. Preview preserves the other inspected fields; Apply can edit them.
+    /// `dialog` names the open dialog (kind, title, window, dismiss target) and is null when
+    /// `dialog_open` is false or no dialog is open yet.
     pub(crate) fn inspect_editor_with_remap(app: &PcbApp, pin_remap: Option<Value>, dialog_open: bool) -> Value {
         let windows: Vec<Value> = app
             .views
@@ -1787,7 +1789,7 @@ mod live {
                 Some(entry)
             })
             .collect();
-        json!({
+        let mut inspection = json!({
             "revision": app.session.revision(),
             "unsaved": app.files.dirty(&app.session),
             "file_operation": app.files.busy(),
@@ -1810,7 +1812,11 @@ mod live {
             },
             "preferences": inspect_preferences(&app.preferences),
             "library_preferences": app.library_preferences,
-        })
+        });
+        // Added outside the literal above, which is near serde_json's macro recursion limit.
+        // A proposed open dialog with no dialog in the app (pin remap preview) reports null.
+        inspection["dialog"] = if dialog_open { app.dialog_report().map_or(Value::Null, |report| report.to_json()) } else { Value::Null };
+        inspection
     }
 
     impl PcbApp {
@@ -2750,7 +2756,9 @@ mod live {
                 let blocked =
                     pcbcraft_mcp::live::call_editor(&mut crate::live_control::LiveEditor { app: &mut app, ctx: &ctx }, &request).unwrap_err();
                 assert_eq!(blocked.code(), "unavailable");
-                assert!(blocked.message().contains("Finish the current dialog or file operation"), "{blocked}");
+                assert!(blocked.message().starts_with("The About PCBCraft dialog is open in window 0;"), "{blocked}");
+                assert_eq!(blocked.details()["blocker"], "dialog", "{blocked:?}");
+                assert_eq!(blocked.details()["dialog"]["kind"], "about", "{blocked:?}");
                 let ui = json!({"method":"engine.execute","params":{"command":"ui.inspect","params":null}});
                 pcbcraft_mcp::live::call_editor(&mut crate::live_control::LiveEditor { app: &mut app, ctx: &ctx }, &ui).unwrap();
                 app.dialog = crate::Dialog::None;
