@@ -247,7 +247,8 @@ pcbcraft-cli mcp --read-only --project path/to/project.pc
 The host sets this scope at startup; no MCP request can widen it. `inspect_project`
 reports `scope: "read_only"`. `describe_command` and `list_commands` report it
 in `structuredContent` and the second text part. The first text part keeps the
-unchanged command descriptor or catalog list.
+unchanged command descriptor or catalog list, which `structuredContent` also
+carries as `command` or `commands`.
 Queries, data exports and transient previews remain available; project edits,
 Undo/Redo, Cut and library-source changes return `out_of_scope` without changing
 the snapshot or the file. Startup does not recover an interrupted folder save;

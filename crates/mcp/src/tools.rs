@@ -119,15 +119,20 @@ fn text(value: &Value) -> Value {
 }
 
 /// The command list as clients have always read it, followed by the command API version, the
-/// revision of the whole unfiltered catalog `all` and the optional features this build offers,
-/// which are also the structured result.
-fn listing(commands: &Value, all: &[Value], mut about: Value, scope: Option<SessionScope>) -> Value {
+/// revision of the whole unfiltered catalog `all`, the optional features this build offers and
+/// the session scope when the backend has one. The structured result carries the same metadata
+/// with the listed commands under `commands`, so a client that reads only `structuredContent`
+/// still sees the catalog (#860).
+fn listing(commands: Value, all: &[Value], mut about: Value, scope: Option<SessionScope>) -> Value {
     about["catalog_revision"] = Value::String(catalog_revision(all));
     if let Some(scope) = scope {
         about["scope"] = json!(scope.as_str());
     }
+    let text = about.to_string();
+    let first = commands.to_string();
+    about["commands"] = commands;
     json!({
-        "content": [{"type": "text", "text": commands.to_string()}, {"type": "text", "text": about.to_string()}],
+        "content": [{"type": "text", "text": first}, {"type": "text", "text": text}],
         "structuredContent": about,
     })
 }
@@ -162,8 +167,11 @@ pub(crate) fn failure(failure: &Failure) -> Value {
 }
 
 /// Describe a command from the backend's own discovery, so a live editor's window commands are
-/// described too. Keep the descriptor identical to the catalog and append session metadata
-/// separately. A window command a headless session lacks says what it needs.
+/// described too. The first text part is the descriptor exactly as the catalog lists it. A
+/// session with a scope appends `{"scope": ...}` as a second text part, and its structured
+/// result carries the descriptor under `command` beside `scope` (#860); a backend without a
+/// scope returns the descriptor as text only. A window command a headless session lacks says
+/// what it needs; any other unknown id fails with `unknown_command`.
 fn describe_command(backend: &mut dyn Backend, id: &str) -> Result<Value, Failure> {
     let commands = backend.call("engine.commands", json!({}))?;
     match commands.as_array().into_iter().flatten().find(|command| command["id"] == id) {
@@ -172,7 +180,7 @@ fn describe_command(backend: &mut dyn Backend, id: &str) -> Result<Value, Failur
                 let about = json!({"scope":scope.as_str()});
                 json!({
                     "content": [{"type":"text","text":command.to_string()}, {"type":"text","text":about.to_string()}],
-                    "structuredContent": about,
+                    "structuredContent": {"command": command, "scope": scope.as_str()},
                 })
             }
             None => text(command),
@@ -197,7 +205,11 @@ fn screenshot(mut result: Value, warnings: Vec<Value>) -> Value {
     json!({"content": [{"type": "image", "data": data, "mimeType": mime}, {"type": "text", "text": result.to_string()}], "structuredContent": result})
 }
 
-/// Preserve the first text part and append warning metadata only on warned success.
+/// Run `execute` on the backend. A screenshot becomes image content. Otherwise the first text
+/// part is the command's result. A warned success appends `{"warnings": [...]}` as a second
+/// text part and returns `{"result": ..., "warnings": [...]}` as the structured result, so a
+/// client that reads only `structuredContent` still sees the result (#860); a success without
+/// warnings is text only. A failure is a coded tool error.
 fn execute(backend: &mut dyn Backend, args: &Value) -> Value {
     let mut request = json!({"command": args["command"], "params": args["params"], "inspect": args["inspect"]});
     if let Some(version) = args.get("version") {
@@ -209,7 +221,8 @@ fn execute(backend: &mut dyn Backend, args: &Value) -> Value {
         Ok((result, warnings)) if warnings.is_empty() => text(&result),
         Ok((result, warnings)) => {
             let metadata = json!({"warnings": warnings});
-            json!({"content": [{"type": "text", "text": result.to_string()}, {"type": "text", "text": metadata.to_string()}], "structuredContent": metadata})
+            let structured = json!({"result": result, "warnings": metadata["warnings"]});
+            json!({"content": [{"type": "text", "text": result.to_string()}, {"type": "text", "text": metadata.to_string()}], "structuredContent": structured})
         }
         Err(error) => failure(&error),
     }
@@ -229,7 +242,7 @@ pub fn call_tool(backend: &mut dyn Backend, name: &str, args: &Value) -> Value {
                     };
                     let detail = args["detail"].as_bool().unwrap_or(true);
                     let listed = all.iter().filter(keeps).map(|command| if detail { command.clone() } else { brief(command) }).collect();
-                    listing(&Value::Array(listed), &all, metadata, backend.scope())
+                    listing(Value::Array(listed), &all, metadata, backend.scope())
                 }
                 Err(message) => failure(&message),
             };
