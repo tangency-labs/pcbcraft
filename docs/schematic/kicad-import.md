@@ -249,6 +249,7 @@ file, sheet occurrence, and contact coordinates.
 | Child sheet symbols, parent pins and hierarchical labels | Native sheet occurrences, exact parent pin positions and separate child-side anchors. Repeated labels on a child port become local anchors for that port |
 | Wires, junction dots, local and global labels | Native wire routes, junctions and net labels with their source text size |
 | No-connect marks on pins or wire ends | No-connect intent on that terminal or wire end |
+| Sheet text and text boxes | [Text notes](../formats/native-project-storage.md#sheet-text-records), one per line, with the source position, quarter-turn rotation, letter height and horizontal alignment. Lines are 1.61 letter heights apart, KiCad's stroke-font pitch, and top, centre or bottom justification places the whole block. A text box's text is anchored inside its margins and wrapped at spaces to its width; its border is left out. Lines longer than 128 characters wrap at spaces. Hidden or slanted text, heights outside 0.1–10 mm (resized), lines outside the schematic area and lines past a sheet's 256 notes are reported |
 | The paper (`paper`), A4 to A1, landscape or portrait | The sheet's paper and orientation, its top-left corner at the origin the file measures from, so the drawing sits on the paper as in KiCad |
 
 ## What refuses a file
@@ -331,7 +332,8 @@ also what a misplaced pin would leave behind.
 
 ## What is left out, and reported
 
-Sheet text and drawings, images, text boxes and tables; custom-field text positions,
+Sheet drawings (lines, rectangles, circles, arcs and curves), which native sheets don't hold yet; images
+and tables; text markup and variables, kept as written; custom-field text positions,
 which use the native defaults; global label shapes; alternate (De Morgan) body
 styles that place, name, type and hide their pins like the normal one, and any further
 styles; power flags; no-connect marks that are not
