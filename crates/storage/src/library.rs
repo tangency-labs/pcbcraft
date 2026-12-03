@@ -426,10 +426,15 @@ pub(crate) enum Destination {
     NewOrEmptyFolder,
 }
 
-/// Validate a bundle, reserve its destination and write its documents with `create_new`, so no
-/// existing file is replaced. Symlinks are never followed as the destination. On a write failure
-/// a folder this call created is removed; in a chosen empty folder only the files and
-/// subfolders this call created are removed and the folder itself stays.
+/// Validate a bundle, reserve its destination and write its documents. The destination folder
+/// is captured once as a directory handle, a folder this call creates or an existing empty real
+/// folder the person chose, and every later write, sync and rollback goes through that handle
+/// or handles of the subfolders under it, so a folder moved or swapped for a link meanwhile is
+/// never written through (#728 review). Documents are created only as new files, so nothing
+/// existing is replaced. Before success the destination path must still name the captured
+/// folder, since the host registers that path. On failure only the files and subfolders this
+/// call created are removed, and a folder this call created goes too. A chosen folder's parent
+/// is not opened: it gains no entry.
 pub(crate) fn install(bytes: &[u8], destination: &Path, allowed: Destination) -> Result<NativeSource, String> {
     use std::io::Write;
     let documents = NativeSource::bundle_documents(bytes)?;
@@ -440,52 +445,71 @@ pub(crate) fn install(bytes: &[u8], destination: &Path, allowed: Destination) ->
     let destination = parent.join(name);
     let created = match fs::create_dir(&destination) {
         Ok(()) => true,
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && allowed == Destination::NewOrEmptyFolder => {
-            let metadata = fs::symlink_metadata(&destination).map_err(|e| e.to_string())?;
-            if !metadata.is_dir() {
-                return Err("Choose a folder for the library; this path is a file or a link. Nothing was written.".into());
-            }
-            if fs::read_dir(&destination).map_err(|e| e.to_string())?.next().is_some() {
-                return Err(
-                    "Choose an empty folder for the library, or make a new one; this folder already contains files. Nothing was written.".into()
-                );
-            }
-            false
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && allowed == Destination::NewOrEmptyFolder => false,
         Err(error) => return Err(format!("Choose an unused destination; no existing folder is overwritten: {error}")),
     };
-    let mut written: Vec<std::path::PathBuf> = Vec::new();
+    let not_a_folder = || "Choose a folder for the library; this path is a file or a link. Nothing was written.".to_owned();
+    let root = super::bound::Directory::open(&destination)
+        .map_err(|error| if created { format!("Could not open the new library folder: {error}") } else { not_a_folder() })?;
+    if !created {
+        // List the path, then confirm the listing came from the captured folder itself.
+        let empty = fs::read_dir(&destination).map_err(|e| e.to_string())?.next().is_none();
+        if !root.matches_path(&destination).map_err(|e| e.to_string())? {
+            return Err(not_a_folder());
+        }
+        if !empty {
+            return Err("Choose an empty folder for the library, or make a new one; this folder already contains files. Nothing was written.".into());
+        }
+    }
+    // Entries this call created, as (parent handle, name, is a folder), oldest first.
+    let mut written: Vec<(super::bound::Directory, String, bool)> = Vec::new();
     let mut write = || -> Result<(), String> {
+        let mut folders = std::collections::BTreeMap::<String, super::bound::Directory>::new();
         for (relative, text) in &documents {
-            let path = destination.join(relative);
-            if let Some(folder) = path.parent() {
-                // Record each subfolder this call makes, outermost first, for cleanup.
-                let mut missing: Vec<_> =
-                    folder.ancestors().take_while(|ancestor| *ancestor != destination && !ancestor.exists()).map(Path::to_path_buf).collect();
-                fs::create_dir_all(folder).map_err(|e| e.to_string())?;
-                missing.reverse();
-                written.extend(missing);
+            let mut parts: Vec<&str> = relative.split('/').collect();
+            let leaf = parts.pop().ok_or("A library document has no name")?;
+            let mut folder = root.clone();
+            let mut walked = String::new();
+            for part in parts {
+                walked = if walked.is_empty() { part.to_owned() } else { format!("{walked}/{part}") };
+                folder = match folders.get(&walked) {
+                    Some(known) => known.clone(),
+                    None => {
+                        let existed = folder.child(part, false).map_err(|e| e.to_string())?.is_some();
+                        let child = folder.child(part, true).map_err(|e| e.to_string())?.ok_or("Could not create a library subfolder")?;
+                        if !existed {
+                            written.push((folder.clone(), part.to_owned(), true));
+                        }
+                        folders.insert(walked.clone(), child.clone());
+                        child
+                    }
+                };
             }
-            let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e| e.to_string())?;
-            written.push(path);
+            let mut file = folder.create_document(leaf).map_err(|e| e.to_string())?;
+            written.push((folder.clone(), leaf.to_owned(), false));
             file.write_all(text.as_bytes()).and_then(|()| file.sync_all()).map_err(|e| e.to_string())?;
         }
-        let directories: std::collections::BTreeSet<_> = documents.keys().filter_map(|path| std::path::Path::new(path).parent()).collect();
-        for directory in directories {
-            super::folder::sync_dir(&destination.join(directory))?;
+        for folder in folders.values() {
+            folder.sync().map_err(|e| e.to_string())?;
         }
-        super::folder::sync_dir(&destination)?;
+        root.sync().map_err(|e| e.to_string())?;
+        if !root.matches_path(&destination).map_err(|e| e.to_string())? {
+            return Err(format!("{} moved or was replaced while the library was being created", destination.display()));
+        }
         // Only a folder this call made is a new entry in the parent. A chosen empty folder's
         // parent is unchanged and may be writable without being readable.
         if created { super::folder::sync_dir(&parent) } else { Ok(()) }
     };
     if let Err(error) = write() {
-        let cleanup = if created {
-            fs::remove_dir_all(&destination)
-        } else {
-            // Newest first, so files go before the subfolders that held them.
-            written.iter().rev().try_for_each(|path| if path.is_dir() { fs::remove_dir(path) } else { fs::remove_file(path) })
-        };
+        // Newest first, so files go before the subfolders that held them.
+        let mut cleanup = written.iter().rev().try_for_each(
+            |(folder, name, is_folder)| {
+                if *is_folder { folder.remove_dir(name) } else { folder.remove_file(name) }
+            },
+        );
+        if created && cleanup.is_ok() {
+            cleanup = super::bound::Directory::open(&parent).and_then(|parent| parent.remove_dir(&name.to_string_lossy()));
+        }
         return match cleanup {
             Ok(()) => Err(error),
             Err(cleanup) => Err(format!("{error}; incomplete installation remains at {}: {cleanup}", destination.display())),
