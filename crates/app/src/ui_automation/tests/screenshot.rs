@@ -112,6 +112,25 @@ fn a_view_still_settling_keeps_its_screenshot_waiting() {
     assert_eq!(answer(&mut h, token).unwrap()["view"]["id"], view.0);
 }
 
+/// A view that Home covers after its request was admitted is answered as no longer visible
+/// when the request is due, rather than cropped from a canvas rectangle that now shows Home.
+#[test]
+fn a_view_covered_after_admission_is_not_captured() {
+    let mut h = ready();
+    let ctx = h.ctx.clone();
+    let view = h.state().views.hosts[&HostId::ROOT].focused;
+    let token = request(&mut h, json!({"window":0,"view":view.0}));
+    h.state_mut().automation.shots.settle();
+    h.state_mut().home = true;
+    for _ in 0..3 {
+        h.state_mut().automation_issue_screenshots(&ctx, HostId::ROOT);
+    }
+    assert!(!h.state().automation.shots.taken().contains(&token), "no frame is asked for a covered view");
+    let answered = h.state_mut().automation_screenshots(&ctx);
+    let (_, result) = answered.into_iter().find(|(answered, _)| *answered == token).expect("answered at once");
+    assert_eq!(result.unwrap_err(), "The addressed view is no longer visible in this window");
+}
+
 /// An encoder whose request was forgotten keeps its admission slot until it finishes, so
 /// disconnecting callers cannot run more than four encoders at once; its picture is dropped.
 #[test]

@@ -365,7 +365,8 @@ Requests are refused at once for an unknown or detached window, a minimized
 window, a view that is not visible in the window or has no model canvas (Parts
 Library browsing), and a `max_side` out of range. Up to four screenshots can be
 in progress at once, counting pictures still being encoded for callers that have
-gone.
+gone. A view that stops being shown before its picture is taken, for example
+because Home opens, is answered that it is no longer visible.
 
 A window that presents no frame within four seconds, for example because it is
 hidden, is answered with why. The copied local connection gives each request

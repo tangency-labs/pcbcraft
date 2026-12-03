@@ -259,8 +259,9 @@ impl PcbApp {
     /// After this window's accepted paint: ask it for the frame of requests that have settled,
     /// with the geometry this pass recorded. A requested view that is still visible but left out
     /// of this paint's canvases, because it is still navigating or has not painted, keeps its
-    /// request waiting until it is back or the deadline passes. A view that is no longer visible
-    /// is answered with why.
+    /// request waiting until it is back or the deadline passes. A view that is no longer shown
+    /// when its request is due, including one Home now covers, is answered with why rather
+    /// than cropped.
     pub(super) fn automation_issue_screenshots(&mut self, ctx: &egui::Context, host: HostId) {
         if self.automation.shots.queued.iter().all(|queued| queued.host != host) {
             return;
@@ -294,6 +295,9 @@ impl PcbApp {
         for (token, view, max_side) in due {
             let rect = match view {
                 None => Ok((snapshot.rect, None)),
+                // Home or a layout change can cover the view after admission; its canvas
+                // rectangle would then crop whatever covers it.
+                Some(view) if !self.automation_view_shown(host, view) => Err("The addressed view is no longer visible in this window".to_string()),
                 Some(view) => snapshot.canvases.iter().find(|canvas| canvas.view == view).map_or_else(
                     || Err("The addressed view is no longer visible in this window".to_string()),
                     |canvas| {
