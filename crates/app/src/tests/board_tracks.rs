@@ -2846,6 +2846,51 @@ fn modify_menu_aligns_selected_footprints() {
     assert_eq!(ys[0], ys[1], "identical footprints aligned by their tops share a Y");
 }
 
+/// Modify › Tidy Reference Text moves a selected footprint's reference off a neighbour's pads
+/// through the shared `pcb.tidy_footprint_references` command; one Undo restores the board.
+#[test]
+fn modify_menu_tidies_reference_text_in_one_undo_step() {
+    let mut h = routable();
+    let reference_box = |h: &Harness<'_, PcbApp>, id: &str| {
+        let project = h.state().session.project().unwrap();
+        let footprint = project.boards().next().unwrap().footprints().find(|f| f.id == id).unwrap();
+        let points: Vec<_> = footprint.graphics.iter().filter(|graphic| graphic.reference).flat_map(|graphic| graphic.points.clone()).collect();
+        let ys = points.iter().map(|p| p.y_nm);
+        let xs = points.iter().map(|p| p.x_nm);
+        [xs.clone().min().unwrap(), ys.clone().min().unwrap(), xs.max().unwrap(), ys.max().unwrap()]
+    };
+    let ids: Vec<String> = h.state().session.project().unwrap().boards().next().unwrap().footprints().map(|f| f.id.clone()).collect();
+    let (first, second) = (ids[0].clone(), ids[1].clone());
+    let at = h.state().session.project().unwrap().boards().next().unwrap().footprints().find(|f| f.id == first).unwrap().position;
+    let text = reference_box(&h, &first);
+    // Stand the neighbour's pads across the first footprint's default reference.
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::SET_FOOTPRINT_TRANSFORM,
+        &json!({"footprint":second,"x_nm":(text[0] + text[2]) / 2,"y_nm":(text[1] + text[3]) / 2,"rotation":90,"expected_revision":revision}),
+    );
+    h.run();
+    assert_eq!(h.state().message, None);
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    click(&mut h, "Modify menu");
+    assert!(h.get_by_label("Tidy Reference Text").accesskit_node().is_disabled(), "tidying needs a selected footprint");
+    h.key_press(Key::Escape);
+    h.run();
+    h.state_mut().views.active.board.selection = BTreeSet::from([first.clone()]);
+    h.run();
+    let revision = h.state().session.revision();
+    click(&mut h, "Modify menu");
+    click(&mut h, "Tidy Reference Text");
+    h.run();
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), revision + 1, "one edit");
+    assert!(reference_box(&h, &first)[1] > at.y_nm, "the reference moved below the footprint");
+
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
 /// Modify › Merge Tracks joins a selected straight run into one segment through the shared
 /// `pcb.merge_tracks` command and copper preparation; one Undo restores the original segments.
 #[test]
