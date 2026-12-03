@@ -1057,9 +1057,11 @@ fn a_net_locality_direct_net_tie_contact_is_not_an_affected_short() {
     };
     for (tied, prepared) in [(true, true), (true, false), (false, true), (false, false)] {
         let mut s = routed_fixture();
+        // The second resistor has both pads on distinct intended nets.
+        let index = fp(&s, 1);
         let mut project = s.snapshot().unwrap();
         let board = Arc::make_mut(&mut Arc::make_mut(&mut project).board);
-        let key = board.footprints()[0].key().unwrap();
+        let key = board.footprints()[index].key().unwrap();
         let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
         // Both cases use the footprint format that can declare net ties.
         definition.format = USER_ARTWORK_FORMAT.to_owned();
@@ -1078,11 +1080,16 @@ fn a_net_locality_direct_net_tie_contact_is_not_an_affected_short() {
         touching.center.x_nm += step;
         definition.pads[second] = touching;
         s.open_snapshot(project);
+        // Only contact matters here, so clearance between the touching pads is not checked.
+        let mut rules = view(&s).effective_rules().values;
+        rules.clearance_nm = 0;
+        let board = view(&s).target.board;
+        run(&mut s, crate::SET_RULES, json!({"board":board,"rules":rules})).unwrap();
 
-        let reference = pick(&mut s, 0, "pad.center", Some("1"));
+        let reference = pick(&mut s, index, "pad.center", Some("1"));
         add(&mut s, "horizontal", origin(), reference);
-        let ((_, p1), (_, p2)) = (pad(&s, 0, "1"), pad(&s, 0, "2"));
-        let nets: Vec<_> = view(&s).footprints().next().unwrap().pads.iter().map(|pad| pad.net_membership).collect();
+        let ((_, p1), (_, p2)) = (pad(&s, index, "1"), pad(&s, index, "2"));
+        let nets: Vec<_> = view(&s).footprints().nth(index).unwrap().pads.iter().map(|pad| pad.net_membership).collect();
         assert!(nets.iter().all(Option::is_some) && nets[0] != nets[1], "the tie joins two intended nets: {nets:?}");
         // Route away from the second pad, so the track touches the first pad only.
         let end = Point { x_nm: p1.x_nm + 2 * (p1.x_nm - p2.x_nm), y_nm: p1.y_nm + 2 * (p1.y_nm - p2.y_nm) };
