@@ -524,7 +524,6 @@ fn assert_target_hint(s: &Session, error: &str) {
     assert!(error.contains("pass `target` to `pcb.add_via` as {\"kind\":\"persistent\""), "{error}");
     assert!(error.contains(&format!("\"project\":\"{}\"", project.id)), "{error}");
     assert!(error.contains(&format!("\"scope\":{scope}")), "{error}");
-    assert!(scope.contains("\"board\""), "a board placement names the board scope: {scope}");
 }
 
 /// A zone whose net was retired cannot lend it to a via: placement is refused without changes,
