@@ -730,6 +730,14 @@ choices; `type` is 0 All, 1 Symbol, 2 Footprint, 3 Generic part, 4 Orderable par
 `relocate`, `remove`, `delete`, `export`, and desktop `new` (a metadata form and folder picker). Add/relocate/export open host pickers, and Delete retains
 the ordinary confirmation. Source folder I/O never runs on the editor thread.
 
+On the desktop, `new`, `add` and `relocate` accept an absolute `path` instead of
+the picker, so an agent can finish the step without a person. `new` with `path`
+also takes optional `name` (default: the folder name), `library_id` (default:
+derived from the name, as the form does) and `license` (default:
+`MIT OR Apache-2.0`). It applies the form's ID rules and writes through the same
+create path, so an existing folder is refused unchanged. The library is
+registered when `inspect_editor` shows it as a source.
+
 `app.library_catalog_edit` addresses a Parts Library `view` and opens its selected
 exact symbol/footprint; `copy: true` creates a new identity. `app.library_browse`
 accepts `definition_revision` with `item` to select an older revision explicitly.

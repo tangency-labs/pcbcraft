@@ -158,9 +158,16 @@ impl Sources {
         Ok(())
     }
 
-    /// Open a desktop picker inside the worker. Cancel preserves registration, catalog and prior status.
+    /// Open a desktop picker inside the worker, or read `folder` without one when a live client
+    /// names it. Cancel preserves registration, catalog and prior status.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn pick_folder(&mut self, source: String, ctx: &egui::Context, generation: u64) -> Result<(), String> {
+    pub(super) fn pick_folder(
+        &mut self,
+        source: String,
+        ctx: &egui::Context,
+        generation: u64,
+        folder: Option<std::path::PathBuf>,
+    ) -> Result<(), String> {
         if self.job.is_some() || self.mutation.is_some() {
             return Err("A library read is already running".into());
         }
@@ -171,9 +178,8 @@ impl Sources {
         std::thread::Builder::new()
             .name("pcbcraft-library-picker".into())
             .spawn(move || {
-                let result = rfd::FileDialog::new()
-                    .set_title("Native PCBcraft library folder")
-                    .pick_folder()
+                let result = folder
+                    .or_else(|| rfd::FileDialog::new().set_title("Native PCBcraft library folder").pick_folder())
                     .map(|path| {
                         if let Some(name) = path.file_name().map(|name| name.to_string_lossy().into_owned()) {
                             let _ = picked_name.set(name);
@@ -251,8 +257,18 @@ impl Sources {
     }
 
     /// A request slot spans browser selection and reads; removing it invalidates completion.
+    /// The browser cannot name a folder path, so `folder` is refused.
     #[cfg(target_arch = "wasm32")]
-    pub(super) fn pick_folder(&mut self, source: String, ctx: &egui::Context, generation: u64) -> Result<(), String> {
+    pub(super) fn pick_folder(
+        &mut self,
+        source: String,
+        ctx: &egui::Context,
+        generation: u64,
+        folder: Option<std::path::PathBuf>,
+    ) -> Result<(), String> {
+        if folder.is_some() {
+            return Err("A library folder path needs the desktop app".into());
+        }
         if self.job.is_some() || self.mutation.is_some() {
             return Err("A library read is already running".into());
         }

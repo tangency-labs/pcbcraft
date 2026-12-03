@@ -454,7 +454,7 @@ impl PcbApp {
         );
         if action.primary {
             let result = engine::new_library(&draft.id, &draft.name, &draft.license)
-                .and_then(|manifest| self.create_native_library(ctx, manifest, &draft.id, draft.return_to.clone()));
+                .and_then(|manifest| self.create_native_library(ctx, manifest, &draft.id, draft.return_to.clone(), None));
             if let Err(error) = result {
                 draft.error = Some(error);
                 self.dialog = Dialog::NewLibrary(draft);
@@ -576,17 +576,35 @@ impl PcbApp {
         }
     }
 
+    /// Create a library in the absolute folder `path` without a picker, as the New library form
+    /// does after Choose folder. `name` defaults to the folder name, `library_id` follows the
+    /// name as the form does, and `license` defaults to the form's license. The form's ID,
+    /// name and license rules apply, and the folder is written only through the same create path.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn create_native_library_at(&mut self, ctx: &Context, path: std::path::PathBuf, params: &Value) -> Result<(), String> {
+        let name = match params["name"].as_str() {
+            Some(name) => name.to_owned(),
+            None => path.file_name().and_then(|name| name.to_str()).ok_or("Name the library or choose a folder with a UTF-8 name.")?.to_owned(),
+        };
+        let id = params["library_id"].as_str().map_or_else(|| collection_id(&name), str::to_owned);
+        let license = params["license"].as_str().map_or_else(|| NewLibrary::default().license, str::to_owned);
+        let manifest = engine::new_library(&id, &name, &license)?;
+        self.create_native_library(ctx, manifest, &id, None, Some(path))
+    }
+
     /// Start one create worker after validating capacity; cancellation registers nothing.
+    /// `path` names the new folder instead of opening the save picker.
     pub(crate) fn create_native_library(
         &mut self,
         ctx: &Context,
         manifest: String,
         folder_name: &str,
         return_to: Option<Box<Draft>>,
+        path: Option<std::path::PathBuf>,
     ) -> Result<(), String> {
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = (ctx, manifest, folder_name, return_to);
+            let _ = (ctx, manifest, folder_name, return_to, path);
             Err("Native library creation is desktop-only.".into())
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -602,7 +620,8 @@ impl PcbApp {
             let generation = self.session.libraries().generation();
             let name = folder_name.to_owned();
             let result = self.library_editors.publisher.start(ctx, move |_| {
-                let Some(path) = rfd::FileDialog::new().set_title("Create library in a new folder").set_file_name(name).save_file() else {
+                let Some(path) = path.or_else(|| rfd::FileDialog::new().set_title("Create library in a new folder").set_file_name(name).save_file())
+                else {
                     return Ok(Completion::Cancelled(return_to));
                 };
                 let locator = path.to_str().filter(|s| s.len() <= 4096).ok_or("Choose a UTF-8 folder path of at most 4096 bytes.")?.to_owned();

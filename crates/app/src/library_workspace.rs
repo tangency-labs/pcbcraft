@@ -414,14 +414,14 @@ impl PcbApp {
             self.library_editors.notice = None;
         }
         if let Some(folder) = acquisition {
-            self.message = self.acquire_library(ui.ctx(), None, folder).err();
+            self.message = self.acquire_library(ui.ctx(), None, folder, None).err();
         }
         if authoring_action == Some(8) {
             action = Some(Action::Export);
         }
         if let Some(action) = authoring_action {
             match action {
-                0 => self.message = self.library_source_action(ui.ctx(), Action::NewLibrary, None).err(),
+                0 => self.message = self.library_source_action(ui.ctx(), Action::NewLibrary, None, None).err(),
                 1 | 2 => self.new_library_item(if action == 1 {
                     pcbcraft_engine::authoring::Kind::Symbol
                 } else {
@@ -449,7 +449,7 @@ impl PcbApp {
         }
         if let Some(action) = action {
             let source = self.views.active.library.as_ref().and_then(|s| s.source.clone());
-            self.message = self.library_source_action(ui.ctx(), action, source).err();
+            self.message = self.library_source_action(ui.ctx(), action, source, None).err();
         }
     }
     /// Why a Sources tool cannot act on the selected source, or `None` when it can. The ribbon
@@ -553,7 +553,14 @@ impl PcbApp {
     }
 
     /// Execute a source action after the presentation pass, with availability checked again.
-    fn library_source_action(&mut self, ctx: &egui::Context, action: Action, source: Option<String>) -> Result<(), String> {
+    /// `path` names the folder for Add and Relocate instead of opening the picker.
+    fn library_source_action(
+        &mut self,
+        ctx: &egui::Context,
+        action: Action,
+        source: Option<String>,
+        path: Option<std::path::PathBuf>,
+    ) -> Result<(), String> {
         use crate::editor_windows::ViewAction;
         if matches!(action, Action::Add | Action::Refresh | Action::Relocate | Action::Remove | Action::Delete) {
             if self.library_mutation_busy() || self.library_sources.installing() {
@@ -585,6 +592,7 @@ impl PcbApp {
                 self.dialog = Dialog::NewLibrary(Default::default());
                 Ok(())
             }
+            Action::Add if path.is_some() => self.acquire_library(ctx, None, true, path),
             Action::Add => {
                 self.dialog = Dialog::AddLibrary(None);
                 Ok(())
@@ -627,7 +635,7 @@ impl PcbApp {
                     }
                     #[cfg(target_arch = "wasm32")]
                     let _ = registration;
-                    self.library_sources.pick_folder(source, ctx, self.session.libraries().generation())
+                    self.library_sources.pick_folder(source, ctx, self.session.libraries().generation(), path)
                 } else {
                     Ok(())
                 }
@@ -704,9 +712,21 @@ impl PcbApp {
                 .as_str()
                 .map(str::to_owned)
                 .or_else(|| self.views.view(view).and_then(|v| v.library.as_ref()).and_then(|s| s.source.clone()));
+            let path = params["path"].as_str().map(std::path::PathBuf::from);
+            if path.is_some() && !matches!(action, Action::NewLibrary | Action::Add | Action::Relocate) {
+                return Err("path applies only to new, add and relocate".into());
+            }
+            if ["name", "library_id", "license"].iter().any(|field| params.get(*field).is_some())
+                && !(path.is_some() && matches!(action, Action::NewLibrary))
+            {
+                return Err("name, library_id and license apply only to new with a path".into());
+            }
             self.bind_editor_host(host);
             self.activate_editor(ctx, view);
-            let result = self.library_source_action(ctx, action, source);
+            let result = match path {
+                Some(path) if matches!(action, Action::NewLibrary) => self.create_native_library_at(ctx, path, params),
+                path => self.library_source_action(ctx, action, source, path),
+            };
             self.bind_editor_host(self.views.main);
             return result;
         }
