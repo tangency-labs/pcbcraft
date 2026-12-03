@@ -12,7 +12,7 @@ use uuid::Uuid;
 pub(crate) fn retarget(board: &mut Arc<Board>, successors: &BTreeMap<Uuid, Uuid>, local: impl Fn(&NetAddress) -> bool) {
     let follows = |address: &NetAddress| local(address) && successors.contains_key(&address.net);
     if !board.zones.iter().any(|zone| successors.contains_key(&zone.net))
-        && !board.vias.iter().any(|via| via.net_assignment.as_ref().is_some_and(&follows))
+        && !board.vias.iter().any(|via| via.net_assignment.as_ref().is_some_and(follows))
     {
         return;
     }
