@@ -172,8 +172,10 @@ such as a tiny clearance circle that would become a square, or whose edges come
 within about 2.4 µm of each other without meeting, such as a copper strip that
 narrow between two clearances or a notch whose sides are joined by a short floor,
 is refused. A boundary that touches itself after rounding is also refused. The
-refusal names the zone's UUID, net and layer, the rule that failed and the board
-location of the offending feature in millimetres (board coordinates, Y down).
+refusal names the zone's UUID, net and layer, the rule that failed and a board
+location in millimetres (board coordinates, Y down): the offending feature when
+the check finds one, otherwise the middle of the island's bounds, which need not
+lie on the problem.
 DRC runs the same conversion on every retained island in the placement origin's
 frame and reports each island export would refuse as a `zone_fabrication`
 finding at that location, so a fill DRC passes can be exported. Moving the
