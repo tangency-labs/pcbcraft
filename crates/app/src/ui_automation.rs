@@ -326,9 +326,14 @@ impl PcbApp {
 
     /// The camera that paints `view`: its own for schematic and PCB panes, or its definition
     /// presentation's. Library browsing panes and unavailable-document placeholders, which keep
-    /// their last camera, have no model canvas.
+    /// their last camera, have no model canvas. Neither do 3D render and manufacturing panes:
+    /// they draw with cameras of their own and never paint the 2D one, so a screenshot or model
+    /// point addressed to them is refused at once instead of waiting for a paint (#815).
     fn automation_camera(&self, view: ViewId) -> Option<&crate::canvas_camera::Camera> {
-        let pane = self.views.view(view).filter(|pane| pane.library.is_none() && !pane.unavailable())?;
+        let pane = self
+            .views
+            .view(view)
+            .filter(|pane| pane.library.is_none() && pane.render.is_none() && pane.manufacturing.is_none() && !pane.unavailable())?;
         match pane.definition {
             Some(definition) => self.library_editors.view_camera(definition, view),
             None => Some(&pane.camera),

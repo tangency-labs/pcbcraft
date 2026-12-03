@@ -262,3 +262,25 @@ fn the_live_host_holds_a_screenshot_until_its_picture_or_its_caller_is_gone() {
     assert_eq!(response.try_recv().unwrap()["code"], "cancelled");
     assert!(h.state_mut().automation_screenshots(&ctx).is_empty(), "nothing left to answer");
 }
+
+/// A 3D render or manufacturing pane draws with a camera of its own and never paints the 2D
+/// one, so a screenshot addressed to it is refused at once with a reason, not left waiting for
+/// a paint that never comes (#815). A whole-window screenshot is still accepted.
+#[test]
+fn render_and_manufacturing_panes_refuse_a_view_screenshot_at_once() {
+    let mut h = ready();
+    for workspace in ["render", "manufacturing"] {
+        let views = crate::window_commands::inspect_editor(h.state())["views"].clone();
+        let source = views.as_array().unwrap().iter().find(|entry| matches!(entry["workspace"].as_str(), Some("schematic" | "board"))).unwrap();
+        let view = source["id"].as_u64().unwrap();
+        command(&mut h, "view.set_workspace", json!({"view": view, "workspace": workspace, "placement": "beside"})).unwrap();
+        h.run();
+        let views = crate::window_commands::inspect_editor(h.state())["views"].clone();
+        let pane =
+            views.as_array().unwrap().iter().find(|entry| entry["workspace"] == workspace).unwrap_or_else(|| panic!("no {workspace} pane: {views}"));
+        let error = command(&mut h, "ui.screenshot", json!({"window": 0, "view": pane["id"]})).unwrap_err();
+        assert!(error.contains("no model canvas; capture the whole window instead"), "{workspace}: {error}");
+        assert!(h.state().automation.shots.taken().is_empty(), "{workspace}");
+    }
+    request(&mut h, json!({"window": 0}));
+}
