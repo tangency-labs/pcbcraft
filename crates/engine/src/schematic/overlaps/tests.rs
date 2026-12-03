@@ -136,3 +136,35 @@ fn check_command_reports_through_both_session_scopes() {
     assert_eq!(reader.execute(CHECK, &json!({})).unwrap(), control.execute(CHECK, &json!({})).unwrap());
     assert!(reader.execute(CHECK, &json!({"extra":true})).is_err());
 }
+
+/// Bodies joined only through a later pair still form one group: every overlapping pair is
+/// joined, not only each body's first witness.
+#[test]
+fn groups_join_every_overlapping_pair() {
+    let strip = |left: i64, right: i64| Extent { min: Point { x_nm: left, y_nm: 0 }, max: Point { x_nm: right, y_nm: 100_000 } };
+    let index = Index::new(vec![strip(0, 100_000), strip(180_000, 280_000), strip(50_000, 150_000), strip(130_000, 230_000)]);
+    assert_eq!(index.groups(), &[vec![0, 1, 2, 3]]);
+    assert_eq!(index.overlapping(), &[0, 1, 2, 3]);
+}
+
+/// Lettering drawn as a graphic counts by its anchor only, like plain drawing text.
+#[test]
+fn graphic_text_counts_by_its_anchor() {
+    let s = fuses(&[(0, 0, 0)]);
+    let project = s.snapshot().unwrap();
+    let unit = project.symbols()[0].unit_definition().clone();
+    let before = drawing_extent(&unit, 0, false).unwrap();
+    let mut lettered = unit;
+    lettered.drawing.push(Shape::Graphic(crate::library_graphics::Graphic {
+        geometry: crate::library_graphics::Geometry::Text {
+            at: Point { x_nm: 0, y_nm: 0 },
+            text: "A very long label that would reach far beyond the body".into(),
+            height_nm: 2_540_000,
+            rotation: 0,
+            align: crate::schematic::TextAlign::Start,
+        },
+        stroke_nm: 0,
+        fill: Default::default(),
+    }));
+    assert_eq!(drawing_extent(&lettered, 0, false), Some(before));
+}

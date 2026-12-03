@@ -80,7 +80,11 @@ pub fn drawing_extent(unit: &SymbolUnit, turns: u8, mirrored: bool) -> Option<Ex
     };
     for shape in &unit.drawing {
         match shape {
-            Shape::Graphic(graphic) => graphic.paths().into_iter().flatten().for_each(|point| add(point, 0)),
+            // Lettering counts by its anchor, like `Shape::Text`; its glyph strokes do not.
+            Shape::Graphic(graphic) => match &graphic.geometry {
+                crate::library_graphics::Geometry::Text { at, .. } => add(*at, 0),
+                _ => graphic.paths().into_iter().flatten().for_each(|point| add(point, 0)),
+            },
             Shape::Line(from, to) | Shape::Rect(from, to) => {
                 add(*from, 0);
                 add(*to, 0);
@@ -119,9 +123,9 @@ fn cells(extent: Extent) -> Option<(i64, i64, i64, i64)> {
     (right - left + 1).checked_mul(bottom - top + 1).is_some_and(|count| count <= MAX_CELLS).then_some((left, top, right, bottom))
 }
 
-/// Overlap groups over a set of bodies, indexed once. Each body links to the first other body
-/// it overlaps (its witness), and linked bodies form a group, so a dense stack costs one witness
-/// search per body rather than every pair. The canvas badge and [`CHECK`] share this grouping.
+/// Overlap groups over a set of bodies, indexed once. Every overlapping pair found through the
+/// cell index is joined, so bodies connected through any chain of overlaps form one group.
+/// The canvas badge and [`CHECK`] share this grouping.
 #[derive(Clone, Debug, Default)]
 pub struct Index {
     extents: Vec<Extent>,
@@ -148,12 +152,17 @@ impl Index {
             }
         }
         let mut parents: Vec<_> = (0..index.extents.len()).collect();
-        for (i, extent) in index.extents.iter().enumerate() {
-            if let Some(other) = index.neighbor(*extent, Some(i)) {
+        for i in 0..index.extents.len() {
+            let others = index.neighbors(index.extents[i], i);
+            if !others.is_empty() {
+                index.overlapping.push(i);
+            }
+            for other in others {
                 let a = root(&mut parents, i);
                 let b = root(&mut parents, other);
-                parents[a] = b;
-                index.overlapping.push(i);
+                if a != b {
+                    parents[a] = b;
+                }
             }
         }
         let mut groups = BTreeMap::<usize, Vec<usize>>::new();
@@ -183,6 +192,25 @@ impl Index {
     /// Whether `extent` overlaps any indexed body, for warning about a placement before it exists.
     pub fn overlaps_any(&self, extent: Extent) -> bool {
         self.neighbor(extent, None).is_some()
+    }
+
+    /// Every indexed body other than `except` that overlaps `extent`, in ascending order without
+    /// repeats: oversized bodies and cell candidates, or every body for an oversized query.
+    fn neighbors(&self, extent: Extent, except: usize) -> Vec<usize> {
+        let overlaps = |i: &usize| *i != except && self.extents[*i].overlaps(&extent);
+        let mut found: Vec<usize> = match cells(extent) {
+            None => (0..self.extents.len()).filter(overlaps).collect(),
+            Some((left, top, right, bottom)) => self
+                .large
+                .iter()
+                .copied()
+                .chain((left..=right).flat_map(|x| (top..=bottom).flat_map(move |y| self.cells.get(&(x, y)).into_iter().flatten().copied())))
+                .filter(overlaps)
+                .collect(),
+        };
+        found.sort_unstable();
+        found.dedup();
+        found
     }
 
     /// The first indexed body other than `except` that overlaps `extent`: oversized bodies
