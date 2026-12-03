@@ -380,6 +380,8 @@ pub struct PcbApp {
     remote_copper: live_control::RemoteCopper,
     #[cfg(not(target_arch = "wasm32"))]
     remote_package_completion: live_control::RemotePackageCompletion,
+    #[cfg(not(target_arch = "wasm32"))]
+    remote_screenshots: live_control::RemoteScreenshots,
     files: project_files::ProjectFiles,
     file_notice: Option<String>,
     preferences: Preferences,
@@ -2975,7 +2977,7 @@ impl PcbApp {
             self.message = None;
             self.file_notice = Some(format!("{title} through MCP"));
         }
-        request.answer(result);
+        self.answer_or_hold(request, result, false);
         self.repaint_editors(ctx);
     }
 
@@ -3077,6 +3079,7 @@ impl PcbApp {
             self.poll_remote_check(&ctx);
             self.poll_remote_copper(&ctx);
             self.poll_remote_package_completion(&ctx);
+            self.poll_remote_screenshots(&ctx);
             self.poll_live_control(&ctx);
         }
         self.poll_route_previews();

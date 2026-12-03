@@ -343,6 +343,17 @@ at `ffc84dbe2e35af7d2eae302d42953271ef7a72b7`, copyright (c) 2026 SolidCraft
 contributors, MIT OR Apache-2.0. The crate reuses PCBCraft's stdio framing
 and leaves token distribution, discovery, and command dispatch to its callers.
 
+The `ui.screenshot` queue in `crates/app/src/ui_automation/screenshot.rs` follows
+the timing of `Shots` in SolidCraft's
+[`crates/control-egui/src/screenshot.rs`](https://github.com/tangency-labs/solidcraft/blob/ec363a78f39eb341e27e6a25d32a25fc31c239c9/crates/control-egui/src/screenshot.rs)
+at `ec363a78f39eb341e27e6a25d32a25fc31c239c9`, copyright (c) 2026 SolidCraft
+contributors, MIT OR Apache-2.0: a frame is asked of the window no sooner than
+150 ms and three paints after the request, a view still moving is taken half a
+second later, and a request with no frame by its deadline is answered with why
+(eight seconds there, four here, within a live client's default wait). PCBCraft queues requests per editor window, fixes the crop and model mapping
+from the same paint's geometry, crops, scales and encodes off the editor thread,
+and returns the PNG inline instead of saving it to a path.
+
 The desktop live MCP setup follows the explicit per-window connection and
 copyable configuration in PCBcraft Next's `docs/mcp.md` at the revision below.
 PCBCraft's adapter dispatches directly through the shared editor session and

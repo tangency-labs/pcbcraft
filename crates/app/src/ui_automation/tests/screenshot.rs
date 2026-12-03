@@ -1,0 +1,166 @@
+//! `ui.screenshot` pictures: taken from a settled paint, cropped to a view with its mapping,
+//! refused with reasons, and held by the live host until the picture or the caller is gone.
+use super::*;
+
+/// The ready window's size in logical points, which is also its frame in pixels at scale 1.
+const SIZE: [usize; 2] = [1600, 1000];
+
+/// A frame of the ready window, as its paint would hand it back.
+fn frame() -> egui::ColorImage {
+    egui::ColorImage::new(SIZE, vec![egui::Color32::from_rgb(20, 30, 40); SIZE[0] * SIZE[1]])
+}
+
+/// Let the request settle and paint until its frame is asked of the window.
+fn take(h: &mut Harness<'_, PcbApp>, token: u64) {
+    h.state_mut().automation.shots.settle();
+    for _ in 0..5 {
+        h.step();
+        if h.state().automation.shots.taken().contains(&token) {
+            return;
+        }
+    }
+    panic!("screenshot {token} was not taken");
+}
+
+/// Collect and paint until `token` is answered, as the live host does each frame.
+fn answer(h: &mut Harness<'_, PcbApp>, token: u64) -> Result<Value, String> {
+    let ctx = h.ctx.clone();
+    for _ in 0..400 {
+        if let Some((_, result)) = h.state_mut().automation_screenshots(&ctx).into_iter().find(|(answered, _)| *answered == token) {
+            return result;
+        }
+        h.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("screenshot {token} was not answered");
+}
+
+/// The token of an accepted request.
+fn request(h: &mut Harness<'_, PcbApp>, params: Value) -> u64 {
+    let pending = command(h, "ui.screenshot", params).unwrap();
+    assert_eq!(pending["state"], "pending", "{pending}");
+    pending["screenshot"].as_u64().unwrap()
+}
+
+/// A window picture comes from a paint after the request has settled, names the layout it
+/// shows, and leaves the project, its history and the views as they were.
+#[test]
+fn a_window_screenshot_comes_from_a_settled_paint_and_changes_nothing() {
+    let mut h = ready();
+    let before = (h.state().session.inspect(), h.state().session.revision(), h.state().session.history_root_revision());
+    let views = h.state().views.hosts[&HostId::ROOT].layout.visible_views();
+    let token = request(&mut h, json!({"window":0}));
+    h.step();
+    assert!(h.state().automation.shots.taken().is_empty(), "taken before the views settled");
+    take(&mut h, token);
+    let window = command(&mut h, "ui.window", json!({"window":0})).unwrap();
+    h.state().automation.shots.deliver(token, frame());
+    let shot = answer(&mut h, token).unwrap();
+    assert_eq!((&shot["width"], &shot["height"], &shot["window"]), (&json!(1600), &json!(1000), &json!(0)), "{shot}");
+    assert_eq!((&shot["layout"], &shot["scale"]), (&window["layout"], &json!(1.0)));
+    assert_eq!(shot["rect"], json!([0.0, 0.0, 1600.0, 1000.0]));
+    assert!(shot["view"].is_null());
+    assert_eq!(shot["mime_type"], "image/png");
+    assert!(shot["png_base64"].as_str().unwrap().starts_with("iVBORw0KGgo"), "a base64 PNG");
+    assert_eq!((h.state().session.inspect(), h.state().session.revision(), h.state().session.history_root_revision()), before);
+    assert_eq!(h.state().views.hosts[&HostId::ROOT].layout.visible_views(), views);
+}
+
+/// A view picture is cropped to that view's canvas, and its mapping places model points where
+/// `ui.project` puts them, measured from the picture's corner.
+#[test]
+fn a_view_screenshot_is_cropped_to_its_canvas_with_its_mapping() {
+    let mut h = ready();
+    let view = h.state().views.hosts[&HostId::ROOT].focused;
+    let token = request(&mut h, json!({"window":0,"view":view.0,"max_side":4096}));
+    take(&mut h, token);
+    h.state().automation.shots.deliver(token, frame());
+    let shot = answer(&mut h, token).unwrap();
+    let rect: Vec<f64> = shot["rect"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+    assert!(rect[2] < 1600.0 && rect[3] < 1000.0, "the canvas, not the window: {shot}");
+    assert_eq!((shot["width"].as_f64(), shot["height"].as_f64()), (Some(rect[2].round()), Some(rect[3].round())));
+    assert_eq!(shot["view"]["id"], view.0);
+    for (x_nm, y_nm) in [(0, 0), (5_080_000, -2_540_000)] {
+        let at = command(&mut h, "ui.project", json!({"view":view.0,"at":{"x_nm":x_nm,"y_nm":y_nm}})).unwrap();
+        let mapping = &shot["view"];
+        let sign = if mapping["mirrored"] == true { -1.0 } else { 1.0 };
+        let x = mapping["origin"]["x"].as_f64().unwrap() + sign * x_nm as f64 / mapping["nm_per_pixel"]["x"].as_f64().unwrap();
+        let y = mapping["origin"]["y"].as_f64().unwrap() + y_nm as f64 / mapping["nm_per_pixel"]["y"].as_f64().unwrap();
+        let (want_x, want_y) = (at["x"].as_f64().unwrap() - rect[0], at["y"].as_f64().unwrap() - rect[1]);
+        assert!((x - want_x).abs() <= 1.0 && (y - want_y).abs() <= 1.0, "({x}, {y}) for ({want_x}, {want_y}): {shot}");
+    }
+}
+
+/// Requests the window cannot answer are refused at once with why; more than four in flight
+/// are refused; and requests whose window presents no frame are answered after the deadline.
+#[test]
+fn screenshot_requests_are_refused_or_time_out_with_reasons() {
+    let mut h = ready();
+    for (params, reason) in [
+        (json!({"window":9}), "Unknown editor window"),
+        (json!({"window":0,"max_side":10}), "max_side must be from 64 to 4096"),
+        (json!({"window":0,"max_side":5000}), "max_side must be from 64 to 4096"),
+        (json!({"window":0,"view":999}), "no model canvas"),
+        (json!({"window":0,"path":"/tmp/shot.png"}), "no parameter `path`"),
+        (json!({}), "needs `window`"),
+    ] {
+        let error = command(&mut h, "ui.screenshot", params.clone()).unwrap_err();
+        assert!(error.contains(reason), "{params}: {error}");
+    }
+    let tokens: Vec<u64> = (0..4).map(|_| request(&mut h, json!({"window":0}))).collect();
+    assert!(command(&mut h, "ui.screenshot", json!({"window":0})).unwrap_err().contains("already in progress"));
+    take(&mut h, tokens[0]);
+    h.state_mut().automation.shots.expire();
+    // Taken and still queued requests alike are answered by the next collection.
+    let ctx = h.ctx.clone();
+    let mut answered = h.state_mut().automation_screenshots(&ctx);
+    answered.sort_by_key(|(token, _)| *token);
+    assert_eq!(answered.iter().map(|(token, _)| *token).collect::<Vec<_>>(), tokens);
+    for (token, result) in answered {
+        assert!(result.unwrap_err().contains("no frame in time"), "{token}");
+    }
+    request(&mut h, json!({"window":0}));
+    if !cfg!(target_os = "macos") {
+        h.input_mut().viewports.get_mut(&egui::ViewportId::ROOT).unwrap().minimized = Some(true);
+        h.step();
+        assert!(command(&mut h, "ui.screenshot", json!({"window":0})).unwrap_err().contains("minimized"));
+    }
+}
+
+/// The live host holds an accepted request instead of sending its pending token, answers it
+/// with the picture, and answers a request whose caller is gone as cancelled, dropping its
+/// frame.
+#[test]
+fn the_live_host_holds_a_screenshot_until_its_picture_or_its_caller_is_gone() {
+    let mut h = ready();
+    let ctx = h.ctx.clone();
+    let generation = h.state().live_control.as_ref().unwrap().current();
+    let body = json!({"method":"engine.execute","params":{"command":"ui.screenshot","params":{"window":0,"max_side":64}}});
+    let send = |h: &mut Harness<'_, PcbApp>, deadline: Instant| {
+        let (request, response) = crate::live_control::Request::local(body.clone(), deadline, generation);
+        let result = request.dispatch(h.state_mut(), &ctx);
+        h.state_mut().answer_or_hold(request, result, false);
+        assert!(response.try_recv().is_err(), "the pending token is not the answer");
+        response
+    };
+    let response = send(&mut h, Instant::now() + Duration::from_secs(60));
+    let token = h.state().automation.shots.last_token();
+    take(&mut h, token);
+    h.state().automation.shots.deliver(token, frame());
+    let reply = (0..400)
+        .find_map(|_| {
+            h.step();
+            std::thread::sleep(Duration::from_millis(5));
+            response.try_recv().ok()
+        })
+        .expect("the held request was answered");
+    assert_eq!((&reply["result"]["width"], &reply["result"]["height"]), (&json!(64), &json!(40)), "{reply}");
+
+    let response = send(&mut h, Instant::now());
+    let token = h.state().automation.shots.last_token();
+    h.step();
+    let reply = response.try_recv().unwrap();
+    assert_eq!(reply["code"], "cancelled", "{reply}");
+    assert!(!h.state().automation.shots.taken().contains(&token));
+    assert!(h.state_mut().automation_screenshots(&ctx).is_empty(), "nothing left to answer");
+}

@@ -166,6 +166,15 @@ impl Request {
     }
 }
 
+#[cfg(test)]
+impl Request {
+    /// A request as an authenticated peer sends it, with the receiver its answer goes to.
+    pub(super) fn local(body: Value, deadline: Instant, generation: u64) -> (Self, Receiver<Value>) {
+        let (reply, response) = mpsc::sync_channel(1);
+        (Request { body, deadline, reply, generation, authority: Arc::new(RequestAuthority::default()) }, response)
+    }
+}
+
 fn failed_reply(failure: &Failure) -> Value {
     json!({"error": failure.message(), "code": failure.code(), "details": failure.details()})
 }
@@ -273,6 +282,21 @@ impl LiveControl {
 pub(super) struct RemoteCheck {
     queue: crate::board_drc::jobs::Queue,
     request: Option<(Request, bool, u16)>,
+}
+
+/// Live requests whose `ui.screenshot` was accepted, waiting for the picture: the request,
+/// whether it came from the Assistant's chat, the endpoint's port and the automation token.
+#[derive(Debug, Default)]
+pub(super) struct RemoteScreenshots(Vec<(Request, bool, u16, u64)>);
+
+/// The automation token of an accepted `ui.screenshot`, whose request waits for the picture
+/// rather than taking this pending reply.
+fn screenshot_token(body: &Value, result: &Result<Value, Failure>) -> Option<u64> {
+    if body["method"] != "engine.execute" || body["params"]["command"] != "ui.screenshot" {
+        return None;
+    }
+    let result = result.as_ref().ok().filter(|result| result["state"] == "pending")?;
+    result["screenshot"].as_u64()
 }
 
 /// One deferred mutation shares the checker worker limit and retains an authenticated lease.
@@ -424,6 +448,46 @@ fn obsolete(valid: bool, message: &str, revision: u64) -> Failure {
 }
 
 impl PcbApp {
+    /// Answer a dispatched request, except an accepted `ui.screenshot`, which is held until its
+    /// picture is ready. `chat`: the request came from the Assistant's chat.
+    pub(super) fn answer_or_hold(&mut self, request: Request, result: Result<Value, Failure>, chat: bool) {
+        match screenshot_token(request.body(), &result) {
+            Some(token) => {
+                let port = self.live_control.as_ref().map_or(0, LiveControl::port);
+                self.remote_screenshots.0.push((request, chat, port, token));
+            }
+            None => request.answer(result),
+        }
+    }
+
+    /// Answer held screenshots whose picture is ready or failed. A request that expired, or
+    /// whose endpoint or chat turn ended, is answered as cancelled and its picture discarded.
+    /// Runs every frame, so a frame or encoding that arrives after its request was dropped is
+    /// released at once rather than kept until the next screenshot.
+    pub(super) fn poll_remote_screenshots(&mut self, ctx: &egui::Context) {
+        let held = std::mem::take(&mut self.remote_screenshots.0);
+        for (request, chat, port, token) in held {
+            let valid = !request.expired()
+                && if chat {
+                    self.assistant.turn_open() && self.assistant.generation() == Some(request.generation())
+                } else {
+                    self.live_control.as_ref().is_some_and(|live| live.port() == port && live.current() == request.generation())
+                };
+            if valid {
+                self.remote_screenshots.0.push((request, chat, port, token));
+            } else {
+                self.automation_forget_screenshot(token);
+                request.answer(Err(Failure::new(ErrorCode::Cancelled, "Screenshot request expired or its connection closed")));
+            }
+        }
+        for (token, result) in self.automation_screenshots(ctx) {
+            if let Some(index) = self.remote_screenshots.0.iter().position(|(.., held)| *held == token) {
+                let (request, ..) = self.remote_screenshots.0.remove(index);
+                request.answer(result.map_err(Failure::from));
+            }
+        }
+    }
+
     /// Recognize the existing read-only command while preserving the live dispatcher's policy.
     pub(super) fn defer_design_check(&mut self, _ctx: &egui::Context, body: &Value) -> bool {
         body["method"] == "engine.execute" && body["params"]["command"] == pcbcraft_engine::CHECK_DESIGN
@@ -818,7 +882,7 @@ impl PcbApp {
             self.file_notice = Some(format!("{title} by the Assistant"));
             self.assistant.note(format!("Edited: {title}. Undo reverts it."));
         }
-        request.answer(result);
+        self.answer_or_hold(request, result, true);
         self.repaint_editors(ctx);
     }
 }

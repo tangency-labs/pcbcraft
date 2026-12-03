@@ -13,6 +13,8 @@ use crate::{PcbApp, ViewId, editor_layout::HostId, editor_windows::viewport};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod detached;
+#[cfg(not(target_arch = "wasm32"))]
+mod screenshot;
 #[cfg(test)]
 mod tests;
 mod window;
@@ -121,6 +123,9 @@ pub(super) struct Automation {
     /// a gesture before the same pass can recreate it from its pending button press.
     cancel_after_paint: Option<&'static str>,
     resizes: BTreeMap<HostId, window::Resize>,
+    /// `ui.screenshot` requests waiting for, or holding, their window's frame.
+    #[cfg(not(target_arch = "wasm32"))]
+    shots: screenshot::Shots,
 }
 
 #[derive(Deserialize)]
@@ -479,6 +484,8 @@ impl PcbApp {
                 window,
             },
         );
+        #[cfg(not(target_arch = "wasm32"))]
+        self.automation_issue_screenshots(ctx, host);
         if let Some(job) = &mut self.automation.job
             && job.host == host
             && job.issued
@@ -529,6 +536,12 @@ impl PcbApp {
         }
         if matches!(id, "ui.window" | "ui.resize") {
             return self.automation_window(ctx, id, params);
+        }
+        if id == "ui.screenshot" {
+            #[cfg(not(target_arch = "wasm32"))]
+            return self.automation_screenshot(ctx, params);
+            #[cfg(target_arch = "wasm32")]
+            return Err("ui.screenshot needs the desktop editor".into());
         }
         if matches!(id, "ui.handles" | "ui.at") {
             let allowed: &[&str] = if id == "ui.at" { &["window", "handle"] } else { &["window", "prefix"] };
@@ -921,6 +934,11 @@ pub(super) fn check_command(id: &str, params: &Value) -> Result<(), pcbcraft_mcp
     Ok(())
 }
 
+/// The smallest and largest `max_side` a `ui.screenshot` request may give, in pixels.
+const SCREENSHOT_SIDES: (u32, u32) = (64, 4096);
+/// The longest side of a `ui.screenshot` picture when the request gives none, in pixels.
+const SCREENSHOT_DEFAULT_SIDE: u32 = 2048;
+
 /// Discover the live automation contract beside the existing project/window command catalog.
 pub(super) fn catalog() -> Vec<Value> {
     let point = json!({"oneOf":[{"type":"object","properties":{"handle":{"type":"string"}},"required":["handle"],"additionalProperties":false},
@@ -936,6 +954,8 @@ pub(super) fn catalog() -> Vec<Value> {
         ("at","Locate one unique enabled control",json!({"window":{"type":"integer"},"handle":{"type":"string"}}),vec!["window","handle"]),
         ("window","Measure one native window",json!({"window":{"type":"integer"}}),vec!["window"]),
         ("resize","Request a native window's client size",json!({"window":{"type":"integer"},"width":{"type":"number"},"height":{"type":"number"}}),vec!["window","width","height"]),
+        ("screenshot","Capture a window or one visible view as a PNG",json!({"window":{"type":"integer"},"view":{"type":"integer"},
+            "max_side":{"type":"integer","minimum":SCREENSHOT_SIDES.0,"maximum":SCREENSHOT_SIDES.1,"default":SCREENSHOT_DEFAULT_SIDE}}),vec!["window"]),
         ("project","Project a model point in a view to window coordinates",json!({"view":{"type":"integer"},"at":{"type":"object","properties":{"x_nm":coordinate,"y_nm":coordinate},"required":["x_nm","y_nm"],"additionalProperties":false}}),vec!["view","at"]),
         ("move","Move the pointer through ordinary UI input",json!({"target":point}),vec!["target"]),
         ("click","Click through ordinary UI input",json!({"target":point,"button":button,"modifiers":keys}),vec!["target"]),
@@ -945,7 +965,12 @@ pub(super) fn catalog() -> Vec<Value> {
         ("scroll","Scroll at a named target or logical point",json!({"target":point,"delta_x":{"type":"number"},"delta_y":{"type":"number"},"modifiers":keys}),vec!["target","delta_x","delta_y"]),
     ].into_iter().map(|(name,title,mut properties,mut required)| {
         if matches!(name,"move"|"click"|"drag"|"key"|"text"|"scroll") { properties["window"]=json!({"type":"integer"});properties["layout"]=json!({"type":"integer"});required.push("window"); }
-        json!({"id":format!("ui.{name}"),"title":title,"summary":format!("{title}. Native live editor only. Input returns a ticket; poll ui.inspect until completed before sending more input. Coordinates are window-local logical points."),
+        let summary = if name == "screenshot" {
+            format!("{title}. Native live editor only; read-only. Answers once the window has painted, with the PNG (longest side at most max_side pixels) and what it shows: the window rectangle in logical points, the display scale and, for a view, where model (0, 0) lies in the picture and its nm per pixel. MCP execute returns it as image content.")
+        } else {
+            format!("{title}. Native live editor only. Input returns a ticket; poll ui.inspect until completed before sending more input. Coordinates are window-local logical points.")
+        };
+        json!({"id":format!("ui.{name}"),"title":title,"summary":summary,
             "scope":"window","params":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})
     }).collect()
 }
