@@ -351,8 +351,10 @@ fn import_sheet(
         Ok(segments) => segments,
         Err(diagonal) => {
             // Every diagonal piece in file order, so one attempt names them all.
-            for p in diagonal {
-                refusals.add(format!("a wire at ({:.2} mm, {:.2} mm) is diagonal", p.x_nm as f64 / 1e6, p.y_nm as f64 / 1e6));
+            // Both ends, so pieces that share a start stay distinct reasons.
+            let mm = |p: Point| format!("({:.2} mm, {:.2} mm)", p.x_nm as f64 / 1e6, p.y_nm as f64 / 1e6);
+            for (a, b) in diagonal {
+                refusals.add(format!("a wire from {} to {} is diagonal", mm(a), mm(b)));
             }
             Vec::new()
         }

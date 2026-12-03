@@ -319,7 +319,11 @@ fn every_diagonal_wire_is_named_in_file_order() {
     let lines: Vec<&str> = message.lines().filter(|line| line.contains("diagonal")).collect();
     assert_eq!(
         lines,
-        ["- a wire at (20.32 mm, 5.08 mm) is diagonal", "- a wire at (2.54 mm, 10.16 mm) is diagonal", "- a wire at (10.16 mm, 0.00 mm) is diagonal",],
+        [
+            "- a wire from (20.32 mm, 5.08 mm) to (22.86 mm, 7.62 mm) is diagonal",
+            "- a wire from (2.54 mm, 10.16 mm) to (5.08 mm, 12.70 mm) is diagonal",
+            "- a wire from (10.16 mm, 0.00 mm) to (7.62 mm, 2.54 mm) is diagonal",
+        ],
         "{message}"
     );
 }
@@ -334,9 +338,28 @@ fn diagonal_wires_past_the_refusal_cap_are_counted() {
     };
     let named: Vec<&str> = message.lines().filter(|line| line.contains("diagonal")).collect();
     assert_eq!(named.len(), 20, "{message}");
-    assert_eq!(named[0], "- a wire at (0.00 mm, 0.00 mm) is diagonal");
-    assert_eq!(named[19], "- a wire at (48.26 mm, 0.00 mm) is diagonal");
+    assert_eq!(named[0], "- a wire from (0.00 mm, 0.00 mm) to (2.54 mm, 2.54 mm) is diagonal");
+    assert_eq!(named[19], "- a wire from (48.26 mm, 0.00 mm) to (50.80 mm, 2.54 mm) is diagonal");
     assert_eq!(message.lines().last(), Some("- and 5 more"), "{message}");
+}
+
+/// Two diagonal pieces from the same point are two reasons, told apart by their far ends (#834).
+#[test]
+fn diagonal_wires_sharing_a_start_are_named_separately() {
+    let items = [wire(&[(0.0, 0.0), (2.54, 2.54)]), wire(&[(0.0, 0.0), (2.54, -2.54)])].concat();
+    let message = match import(&file(&items), "x") {
+        Err(CommandError::InvalidParams(message)) => message,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+    let lines: Vec<&str> = message.lines().filter(|line| line.contains("diagonal")).collect();
+    assert_eq!(
+        lines,
+        [
+            "- a wire from (0.00 mm, 0.00 mm) to (2.54 mm, 2.54 mm) is diagonal",
+            "- a wire from (0.00 mm, 0.00 mm) to (2.54 mm, -2.54 mm) is diagonal",
+        ],
+        "{message}"
+    );
 }
 
 /// A diagonal wire is refused together with the file's other reasons, such as a bus (#834).
@@ -348,7 +371,7 @@ fn diagonal_wires_are_refused_with_other_reasons() {
         other => panic!("expected a refusal, got {other:?}"),
     };
     assert!(message.contains("buses"), "{message}");
-    assert!(message.contains("- a wire at (0.00 mm, 0.00 mm) is diagonal"), "{message}");
+    assert!(message.contains("- a wire from (0.00 mm, 0.00 mm) to (2.54 mm, 2.54 mm) is diagonal"), "{message}");
     assert!(!message.contains("more"), "{message}");
 }
 
