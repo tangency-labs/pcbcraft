@@ -97,8 +97,8 @@ impl PcbApp {
         }
     }
 
-    /// The Start section: project actions, the bundled examples, then desktop history from
-    /// successful file jobs.
+    /// The Start section: project actions, desktop history from successful file jobs, then the
+    /// bundled examples, so a returning user's recent work stays at the top.
     fn home_start(&self, ui: &mut Ui, action: &mut Option<Action>) {
         home::heading(ui, "Start", "Create a schematic or PCB, or open a saved project.");
         let open_caption = if IN_BROWSER {
@@ -136,7 +136,6 @@ impl PcbApp {
                 }
             });
         });
-        self.home_examples(ui, action);
         #[cfg(not(target_arch = "wasm32"))]
         home::section(ui, "Recent projects", |ui| {
             let entries = self.files.recent.entries();
@@ -170,6 +169,7 @@ impl PcbApp {
                 *action = Some(Action::ClearRecent);
             }
         });
+        self.home_examples(ui, action);
     }
 
     /// Example project cards with their schematic previews. Each card is the live target
