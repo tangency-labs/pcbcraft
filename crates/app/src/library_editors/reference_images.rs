@@ -13,7 +13,19 @@ use std::{collections::BTreeMap, io::Cursor};
 const PIXEL_BUDGET: usize = 32 * 1024 * 1024;
 
 #[derive(Default)]
-pub(super) struct Textures(BTreeMap<String, Option<egui::TextureHandle>>);
+pub(super) struct Textures(BTreeMap<String, Texture>);
+
+enum Texture {
+    Ready(egui::TextureHandle),
+    NeedsPixels(usize),
+    Invalid,
+}
+
+#[derive(Debug)]
+enum DecodeFailure {
+    NeedsPixels(usize),
+    Invalid,
+}
 
 impl std::fmt::Debug for Textures {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -25,6 +37,9 @@ impl Textures {
     /// Load visible image textures within the current renderer's dimension and pixel budgets.
     pub(super) fn sync(&mut self, ctx: &egui::Context, item: &Item, project: Option<&Project>, sources: &Catalog) {
         let max_texture_side = ctx.input(|input| input.max_texture_side);
+        if max_texture_side == 0 {
+            return;
+        }
         let bytes = |asset: &Asset| {
             project.and_then(|p| p.reference_image_payload(asset)).or_else(|| {
                 (asset.storage == Storage::LibraryRelative).then_some(())?;
@@ -32,25 +47,42 @@ impl Textures {
             })
         };
         self.0.retain(|digest, _| visible_images(item).any(|(_, asset)| digest == &asset.sha256 && bytes(asset).is_some()));
-        let mut remaining = PIXEL_BUDGET - self.0.values().flatten().map(|handle| handle.size().into_iter().product::<usize>()).sum::<usize>();
+        let used: usize = self
+            .0
+            .values()
+            .filter_map(|texture| match texture {
+                Texture::Ready(handle) => Some(handle.size().into_iter().product::<usize>()),
+                _ => None,
+            })
+            .sum();
+        let mut remaining = PIXEL_BUDGET - used;
         for (_, asset) in visible_images(item) {
             if let Some(bytes) = bytes(asset) {
-                self.0.entry(asset.sha256.clone()).or_insert_with(|| {
-                    let image = decode(bytes, remaining, max_texture_side)?;
-                    remaining -= image.size.into_iter().product::<usize>();
-                    Some(ctx.load_texture(&asset.sha256, image, egui::TextureOptions::LINEAR))
-                });
+                match self.0.get(&asset.sha256) {
+                    Some(Texture::Ready(_) | Texture::Invalid) => continue,
+                    Some(Texture::NeedsPixels(pixels)) if *pixels > remaining => continue,
+                    _ => {}
+                }
+                let texture = match decode(bytes, remaining, max_texture_side) {
+                    Ok(image) => {
+                        remaining -= image.size.into_iter().product::<usize>();
+                        Texture::Ready(ctx.load_texture(&asset.sha256, image, egui::TextureOptions::LINEAR))
+                    }
+                    Err(DecodeFailure::NeedsPixels(pixels)) => Texture::NeedsPixels(pixels),
+                    Err(DecodeFailure::Invalid) => Texture::Invalid,
+                };
+                self.0.insert(asset.sha256.clone(), texture);
             }
         }
     }
 
     pub(super) fn extents<'a>(&'a self, item: &'a Item) -> impl Iterator<Item = Point> + 'a {
-        visible_images(item).filter(|(_, asset)| self.0.get(&asset.sha256).is_some_and(Option::is_some)).flat_map(|(image, _)| corners(image))
+        visible_images(item).filter(|(_, asset)| matches!(self.0.get(&asset.sha256), Some(Texture::Ready(_)))).flat_map(|(image, _)| corners(image))
     }
 
     pub(super) fn paint(&self, item: &Item, painter: &egui::Painter, camera: &Camera, area: egui::Rect) {
         for (image, asset) in visible_images(item) {
-            let Some(Some(texture)) = self.0.get(&asset.sha256) else { continue };
+            let Some(Texture::Ready(texture)) = self.0.get(&asset.sha256) else { continue };
             let mut mesh = egui::Mesh::with_texture(texture.id());
             let color = egui::Color32::from_white_alpha((image.opacity_ppm.unwrap_or(1_000_000) * 255 / 1_000_000) as u8);
             mesh.indices.extend([0, 1, 2, 0, 2, 3]);
@@ -73,18 +105,19 @@ fn visible_images(item: &Item) -> impl Iterator<Item = (&ReferenceImage, &Asset)
 }
 
 /// Decode bounded PNGs and fit the upload to the renderer without changing its drawing bounds.
-fn decode(bytes: &[u8], pixel_budget: usize, max_texture_side: usize) -> Option<egui::ColorImage> {
+fn decode(bytes: &[u8], pixel_budget: usize, max_texture_side: usize) -> Result<egui::ColorImage, DecodeFailure> {
     let reader = || image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::Png);
-    let (width, height) = reader().into_dimensions().ok()?;
+    let (width, height) = reader().into_dimensions().map_err(|_| DecodeFailure::Invalid)?;
     if width > 8192 || height > 8192 || u64::from(width) * u64::from(height) > 16 * 1024 * 1024 || max_texture_side == 0 {
-        return None;
+        return Err(DecodeFailure::Invalid);
     }
     let longest_side = width.max(height);
     let texture_side = (max_texture_side.min(longest_side as usize)) as u32;
     let fit = |side: u32| ((side * texture_side + longest_side / 2) / longest_side).max(1);
     let (texture_width, texture_height) = (fit(width), fit(height));
-    if u64::from(texture_width) * u64::from(texture_height) > pixel_budget as u64 {
-        return None;
+    let pixels = texture_width as usize * texture_height as usize;
+    if pixels > pixel_budget {
+        return Err(DecodeFailure::NeedsPixels(pixels));
     }
     let mut reader = reader();
     let mut limits = image::Limits::default();
@@ -92,13 +125,13 @@ fn decode(bytes: &[u8], pixel_budget: usize, max_texture_side: usize) -> Option<
     limits.max_image_height = Some(8192);
     limits.max_alloc = Some(128 * 1024 * 1024);
     reader.limits(limits);
-    let decoded = reader.decode().ok()?;
+    let decoded = reader.decode().map_err(|_| DecodeFailure::Invalid)?;
     let pixels = if (texture_width, texture_height) == (width, height) {
         decoded.into_rgba8()
     } else {
         decoded.resize_exact(texture_width, texture_height, image::imageops::FilterType::Triangle).into_rgba8()
     };
-    Some(egui::ColorImage::from_rgba_unmultiplied([texture_width as usize, texture_height as usize], pixels.as_raw()))
+    Ok(egui::ColorImage::from_rgba_unmultiplied([texture_width as usize, texture_height as usize], pixels.as_raw()))
 }
 
 fn corners(image: &ReferenceImage) -> [Point; 4] {
@@ -118,9 +151,9 @@ mod tests {
     fn image_decode_respects_the_texture_budget() {
         let mut png = Cursor::new(Vec::new());
         image::DynamicImage::new_rgba8(2, 4).write_to(&mut png, image::ImageFormat::Png).unwrap();
-        assert!(decode(png.get_ref(), 7, 8192).is_none());
+        assert!(decode(png.get_ref(), 7, 8192).is_err());
         assert_eq!(decode(png.get_ref(), 8, 8192).unwrap().size, [2, 4]);
-        assert!(decode(b"broken PNG", PIXEL_BUDGET, 8192).is_none());
+        assert!(decode(b"broken PNG", PIXEL_BUDGET, 8192).is_err());
     }
 
     #[test]
@@ -128,8 +161,8 @@ mod tests {
         let mut png = Cursor::new(Vec::new());
         image::DynamicImage::new_rgba8(6, 12).write_to(&mut png, image::ImageFormat::Png).unwrap();
         assert_eq!(decode(png.get_ref(), 18, 6).unwrap().size, [3, 6]);
-        assert!(decode(png.get_ref(), 17, 6).is_none());
-        assert!(decode(png.get_ref(), PIXEL_BUDGET, 0).is_none());
+        assert!(decode(png.get_ref(), 17, 6).is_err());
+        assert!(decode(png.get_ref(), PIXEL_BUDGET, 0).is_err());
     }
 
     #[test]

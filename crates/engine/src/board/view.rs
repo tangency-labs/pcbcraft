@@ -127,18 +127,32 @@ pub struct PadLand {
     pub(crate) cardinal: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct AnalyticLand(pub(super) std::sync::Arc<pcbcraft_geometry::planar::Regions>);
+#[derive(Clone, Debug)]
+pub(crate) struct AnalyticLand {
+    pub(super) regions: std::sync::Arc<pcbcraft_geometry::planar::Regions>,
+    layout_mesh: std::sync::Arc<std::sync::OnceLock<Option<pcbcraft_geometry::planar::DisplayMesh>>>,
+}
+
+impl PartialEq for AnalyticLand {
+    fn eq(&self, other: &Self) -> bool {
+        self.regions == other.regions
+    }
+}
 
 // Every stored profile has been checked for finite coordinates and curve parameters.
 impl Eq for AnalyticLand {}
 
 impl AnalyticLand {
+    pub(super) fn new(regions: pcbcraft_geometry::planar::Regions) -> Self {
+        Self { regions: std::sync::Arc::new(regions), layout_mesh: Default::default() }
+    }
+
+    /// Transform the cached profile about its old anchor. Failure to place or transform it invalidates the preview land.
     fn preview_at(&self, from: Point, to: Point, turn: u16, flip: bool) -> Option<Self> {
-        let local = self.0.place_profile([-from.x_nm, -from.y_nm])?;
+        let local = self.regions.place_profile([-from.x_nm, -from.y_nm])?;
         let rotation = if flip { 180 - i32::from(turn) } else { -i32::from(turn) };
         let placed = local.transform_profile([to.x_nm, to.y_nm], rotation * 1_000, flip).ok()?;
-        Some(Self(std::sync::Arc::new(placed)))
+        Some(Self::new(placed))
     }
 }
 
@@ -187,7 +201,7 @@ impl ResolvedPadStack {
 impl PadLand {
     /// Resolve the effective land's physical boundary without including its drill.
     pub fn contour(&self) -> super::geometry::Contour {
-        if let Some(AnalyticLand(regions)) = &self.analytic {
+        if let Some(AnalyticLand { regions, .. }) = &self.analytic {
             return super::geometry::Contour::from_regions(regions.clone(), self.center);
         }
         if let super::definition::PadShape::Polygon { points, stroke_nm } = &self.shape {
@@ -198,7 +212,13 @@ impl PadLand {
 
     /// Placed analytic material, with all openings and curves retained.
     pub fn analytic_material(&self) -> Option<&pcbcraft_geometry::planar::Regions> {
-        self.analytic.as_ref().map(|AnalyticLand(material)| material.as_ref())
+        self.analytic.as_ref().map(|land| land.regions.as_ref())
+    }
+
+    /// Lazily tessellate placed analytic copper once for the layout's 500 nm tolerance.
+    pub fn analytic_layout_mesh(&self) -> Option<&pcbcraft_geometry::planar::DisplayMesh> {
+        let land = self.analytic.as_ref()?;
+        land.layout_mesh.get_or_init(|| land.regions.display_mesh(500).ok()).as_ref()
     }
 
     /// Outward-rounded physical extent for UI culling, zoom and broad-phase picking.
@@ -538,6 +558,7 @@ impl<'a> BoardView<'a> {
     /// Resolve only placements with a physical pad whose default or layer-specific copper bounds meet `reach`
     /// (`[min_x, min_y, max_x, max_y]` in nm), so a local contact test projects nearby
     /// footprints alone and builds no accepted-net index when none is near.
+    /// Include pad-owned artwork in the conservative footprint reach test.
     pub(super) fn footprints_meeting(self, reach: [f64; 4]) -> impl Iterator<Item = FootprintView<'a>> {
         let bounds_meet = move |bounds: [f64; 4]| bounds[0] <= reach[2] && bounds[2] >= reach[0] && bounds[1] <= reach[3] && bounds[3] >= reach[1];
         let meets = move |footprint: &&'a super::Footprint| {
@@ -583,6 +604,7 @@ impl<'a> BoardView<'a> {
 
     /// Resolve only supplied placements against one immutable accepted-net index. Empty or
     /// entirely unknown selections do no index work; missing logical/history records are omitted.
+    /// Share one accepted terminal index across all projected placements.
     fn resolve_footprints<'s>(self, placements: impl Iterator<Item = &'a super::Footprint> + 's) -> impl Iterator<Item = FootprintView<'a>> + 's
     where
         'a: 's,
@@ -868,7 +890,7 @@ fn attach_pad_copper(placed: &mut FootprintView<'_>) -> Result<(), String> {
             return Err(error("the artwork and pad land must form one connected copper region."));
         }
         let mut copper = base.clone();
-        copper.analytic = Some(AnalyticLand(std::sync::Arc::new(united)));
+        copper.analytic = Some(AnalyticLand::new(united));
         resolved.push((index, layer, base, copper));
     }
     for (index, layer, base, copper) in resolved {
@@ -884,6 +906,7 @@ fn attach_pad_copper(placed: &mut FootprintView<'_>) -> Result<(), String> {
 }
 
 /// Project documentation paths using the same footprint transform as all other local artwork.
+/// Project owned paths to physical layers and retain their source ownership.
 fn user_graphics(
     project: &Project,
     footprint: &super::Footprint,
@@ -1063,6 +1086,7 @@ fn reference_graphics(project: &Project, footprint: &super::Footprint, reference
 }
 
 /// Resolve both legacy and general stacks into the same physical-layer representation.
+/// Resolve explicit per-layer lands and aperture overrides in the installed board stack.
 pub(super) fn resolve_pad_stack(
     footprint: &super::Footprint,
     pad: &super::definition::RectPad,
@@ -1088,6 +1112,7 @@ pub(super) fn resolve_pad_stack(
     Some(ResolvedPadStack { copper: vec![(layer, Some(land))], ..ResolvedPadStack::default() })
 }
 
+/// Derive apertures from inherited clearances while keeping explicit shapes and omissions.
 fn with_derived_apertures(
     stack: Option<ResolvedPadStack>,
     footprint: &super::Footprint,

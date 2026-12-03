@@ -108,6 +108,7 @@ fn contour_bounds(footprint: &super::view::FootprintView<'_>) -> [i64; 4] {
 }
 
 /// Measure the resolved polygon lands and, for reference alignment, the other copper contours.
+/// Use the physical contour bounds for analytic and polygon lands. Ordinary lands use their corners unless all contours are requested.
 fn copper_bounds(footprint: &super::view::FootprintView<'_>, all_contours: bool) -> [i64; 4] {
     let origin = footprint.position;
     let relative = |p: Point| Point { x_nm: p.x_nm - origin.x_nm, y_nm: p.y_nm - origin.y_nm };

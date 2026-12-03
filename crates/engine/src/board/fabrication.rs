@@ -1165,6 +1165,11 @@ fn add_routed_opening(holes: &mut DrillHits, slot: super::slot::ResolvedPlatedSl
 const DRILL_DECIMALS: usize = 3;
 const DRILL_UNIT_NM: i64 = 10_i64.pow(6 - DRILL_DECIMALS as u32);
 
+/// Match the through-drill tool diameter written to both Excellon and the machining schedule.
+pub(super) fn written_drill_nm(nm: i64) -> i64 {
+    (nm + DRILL_UNIT_NM / 2).div_euclid(DRILL_UNIT_NM) * DRILL_UNIT_NM
+}
+
 /// Which drill file a hole is written to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]

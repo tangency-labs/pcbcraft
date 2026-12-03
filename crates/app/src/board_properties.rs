@@ -326,6 +326,7 @@ fn footprint_preview(
             pad.copper_lands().flat_map(|land| land.bounds_points()).chain(drill).chain(slot)
         })
         .chain(footprint.non_plated_holes.iter().flat_map(|hole| hole_bounds(hole.center, hole.diameter_nm)))
+        .chain(footprint.mechanical_slots.iter().flat_map(|slot| slot.extents()))
         .chain(footprint.graphics.iter().flat_map(|graphic| graphic.points.iter().copied()));
     let preview = Preview::new(ui, pose.position, points, 1);
     let tokens = Tokens::get();

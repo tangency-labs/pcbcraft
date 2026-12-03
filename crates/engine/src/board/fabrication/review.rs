@@ -256,6 +256,7 @@ impl Package {
 /// Read the supplemental schedule without interpreting it as a through cut.
 type MachiningHits = BTreeSet<((i64, i64, i64), bool)>;
 
+/// Validate secondary machining rows and collect the pilot positions and diameters for the drill-file comparison.
 fn read_machining(text: &str, budget: &mut usize) -> Result<MachiningHits, String> {
     let mut lines = text.lines();
     if lines.next() != Some(MACHINING_HEADER) {
@@ -282,7 +283,7 @@ fn read_machining(text: &str, budget: &mut usize) -> Result<MachiningHits, Strin
             "countersink" => depth.is_empty() && (1..180_000_000).contains(&decimal(angle)?),
             _ => false,
         };
-        if diameter <= 0 || opening <= 0 || !valid_operation || !hits.insert(((decimal(x)?, decimal(y)?, diameter), bottom)) {
+        if diameter <= 0 || opening <= diameter || !valid_operation || !hits.insert(((decimal(x)?, decimal(y)?, diameter), bottom)) {
             return Err("Invalid or duplicate secondary machining operation.".into());
         }
     }

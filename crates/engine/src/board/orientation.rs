@@ -382,10 +382,13 @@ fn marks(definition: &FootprintDefinition, frame: &Frame, q: u8, style: Settings
 ///
 /// A definition without pads shows nothing and is not marked.
 pub fn orientation_marked(definition: &FootprintDefinition, silkscreen: Settings) -> bool {
-    if definition.pads.is_empty() || definition.pads.iter().any(|pad| pad.shape.uses_analytic_material()) {
+    if definition.pads.is_empty() {
         return false;
     }
     let Some(frame) = Frame::new(definition) else { return true };
+    if definition.pads.iter().any(|pad| pad.shape.uses_analytic_material()) {
+        return false;
+    }
     let base = pad_forms(definition, &frame, 0);
     let printed = marks(definition, &frame, 0, silkscreen);
     (1..4).all(|q| {

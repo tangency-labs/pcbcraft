@@ -211,7 +211,20 @@ impl Overlay<'_> {
         let unchanged = |id| matches!(id, ObstacleId::Source(index) if !self.changed.contains_key(&index));
         // A changed overlay can sever a source route's original path to its net even when
         // the touching route itself is unchanged. Pad terminals have independent intent.
-        let trusted = |id, item: &Object| unchanged(id) && (item.kind == ObjectKind::Pad || (self.changed.is_empty() && self.added.is_empty()));
+        let mut affected_islands = BTreeSet::new();
+        if self.changed.is_empty() {
+            for added in self.added.values() {
+                for index in self.query.candidates(&added.contour, &added.layers)? {
+                    let source = &self.query.objects()[index];
+                    if added.contour.touches(&source.contour) {
+                        affected_islands.insert(source.island);
+                    }
+                }
+            }
+        }
+        let trusted = |id, item: &Object| {
+            unchanged(id) && (item.kind == ObjectKind::Pad || (self.changed.is_empty() && !affected_islands.contains(&item.island)))
+        };
         let incoming = intended_from
             .map(|id| {
                 self.object(id).map(|item| (item, trusted(id, item))).ok_or_else(|| CommandError::NotFound("unknown overlay intent object".into()))

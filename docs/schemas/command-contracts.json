@@ -15881,6 +15881,32 @@
                     "changes"
                   ]
                 }
+              },
+              {
+                "if": {
+                  "properties": {
+                    "operation": {
+                      "const": "set_footprint_pad_groups"
+                    }
+                  },
+                  "required": [
+                    "operation"
+                  ]
+                },
+                "then": {
+                  "properties": {
+                    "jumper_groups": {
+                      "type": "array"
+                    },
+                    "net_ties": {
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "net_ties",
+                    "jumper_groups"
+                  ]
+                }
               }
             ],
             "if": {

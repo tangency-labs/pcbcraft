@@ -167,6 +167,38 @@ pub(super) struct PlatedMouth {
     pub(super) ring_nm: f64,
 }
 
+/// Detect joined opposing cuts from distinct pilots. Cross-sections vary linearly
+/// over the overlap interval, so it is enough to check its two limiting depths.
+fn check_opposite_recess_overlap(cuts: &[ResolvedRecess], thickness_nm: i64) -> Result<(), String> {
+    let widest = |cut: &ResolvedRecess| cut.operation.widest_at(0, cut.pilot_nm);
+    let contour = |cut: &ResolvedRecess| Contour::capsule(cut.center, cut.center, widest(cut) as f64 / 2.);
+    let index = Tree::new(cuts.iter().map(|cut| contour(cut).bounds()).collect());
+    for front in cuts.iter().filter(|cut| !cut.from_bottom) {
+        let max_z = front.operation.depth(front.pilot_nm).ceil() as i64;
+        for i in index.candidates(contour(front).bounds(), 0.) {
+            let back = &cuts[i];
+            if !back.from_bottom {
+                continue;
+            }
+            let min_z = thickness_nm - back.operation.depth(back.pilot_nm).ceil() as i64;
+            if min_z > max_z {
+                continue;
+            }
+            let dx = (front.center.x_nm - back.center.x_nm) as f64;
+            let dy = (front.center.y_nm - back.center.y_nm) as f64;
+            let distance = dx.hypot(dy);
+            if [min_z, max_z].into_iter().any(|z| {
+                let front_width = front.operation.widest_at(z.max(0), front.pilot_nm);
+                let back_width = back.operation.widest_at((thickness_nm - z).max(0), back.pilot_nm);
+                distance <= (front_width + back_width) as f64 / 2.
+            }) {
+                return Err("Non-plated recesses on opposite faces may join between separate pilots.".into());
+            }
+        }
+    }
+    Ok(())
+}
+
 impl<'a> BoardView<'a> {
     /// Plated cuts with verified remaining copper can use the unbroken barrel's 2D projection.
     /// Retain the mouth diameter for the separate outer-layer annular ring check.
@@ -191,6 +223,7 @@ impl<'a> BoardView<'a> {
             for pad in candidates {
                 let context = |message| format!("Plated post-machined pad {id}:{}: {message}", pad.number);
                 let pilot = pad.drill_nm.ok_or_else(|| context("a round plated pilot hole is required."))?;
+                let written_pilot = super::fabrication::written_drill_nm(pilot);
                 let setup = self.setup().ok_or_else(|| context("explicit finished copper thickness is required."))?;
                 let view = pads.get(pad.number.as_str()).ok_or_else(|| context("the pad geometry is unavailable."))?;
                 for &operation in &pad.machining {
@@ -212,7 +245,10 @@ impl<'a> BoardView<'a> {
                             }
                         })
                         .ok_or_else(|| context("a finished copper minimum or a thickness with tolerance is required."))?;
-                    if operation.depth(pilot).ceil() >= minimum as f64 {
+                    if written_pilot <= 0 || !operation.valid_for(written_pilot) {
+                        return Err(context("the recess does not widen the written drill diameter."));
+                    }
+                    if operation.depth(pilot.min(written_pilot)).ceil() >= minimum as f64 {
                         return Err(context("the recess may cut through the copper layer and disconnect it from the plated barrel."));
                     }
                     let diameter = operation.widest_at(0, pilot);
@@ -292,14 +328,17 @@ impl<'a> BoardView<'a> {
                 return Err(format!("Round recess {name} may intersect a plated barrel."));
             }
         }
-        Ok(())
+        let cuts: Vec<_> = self.machined_recesses_for(Some(false)).collect();
+        check_opposite_recess_overlap(&cuts, stack.minimum_nm)
     }
 
     /// Project secondary pad drills into board coordinates and resolve their physical face.
+    /// Include both plated pad pilots and non-plated footprint holes.
     pub fn machined_recesses(self) -> impl Iterator<Item = ResolvedRecess> + 'a {
         self.machined_recesses_for(None)
     }
 
+    /// Select plated, non-plated or both types of pilot for the caller's drill file.
     pub(super) fn machined_recesses_for(self, plated: Option<bool>) -> impl Iterator<Item = ResolvedRecess> + 'a {
         let board = &self.project().board;
         board.footprints().iter().flat_map(move |footprint| {
@@ -333,6 +372,20 @@ mod tests {
         track::{Track, tests::routed_fixture},
     };
     use std::sync::Arc;
+
+    /// Two individually shallow cuts can jointly remove the complete laminate.
+    #[test]
+    fn opposite_counterbores_must_leave_stock_between_separate_pilots() {
+        let cut = |x_nm, from_bottom| ResolvedRecess {
+            center: Point { x_nm, y_nm: 0 },
+            pilot_nm: 400_000,
+            from_bottom,
+            operation: Operation::Counterbore { side: LocalSide::Mounting, diameter_nm: 1_200_000, depth_nm: 600_000 },
+        };
+        assert!(check_opposite_recess_overlap(&[cut(0, false), cut(800_000, true)], 1_000_000).is_err());
+        assert!(check_opposite_recess_overlap(&[cut(0, false), cut(800_000, true)], 1_300_000).is_ok());
+        assert!(check_opposite_recess_overlap(&[cut(0, false), cut(1_300_000, true)], 1_000_000).is_ok());
+    }
 
     #[test]
     fn recess_diameters_follow_the_layer_depth_and_flip_with_placement() {

@@ -273,7 +273,7 @@
           "required": ["kind", "layer", "shape"],
           "allOf": [
             {
-              "if": {"properties": {"layer": {"properties": {"kind": {"const": "copper"}}, "required": ["layer"]}}},
+              "if": {"required": ["layer"], "properties": {"layer": {"properties": {"kind": {"const": "copper"}}, "required": ["kind"]}}},
               "then": {"oneOf": [{"required": ["pad"]}, {"required": ["net_tie"]}]},
               "else": {"not": {"anyOf": [{"required": ["pad"]}, {"required": ["net_tie"]}]}}
             }
@@ -292,7 +292,7 @@
           "required": ["kind", "layer", "text"],
           "allOf": [
             {
-              "if": {"properties": {"layer": {"properties": {"kind": {"const": "copper"}}, "required": ["layer"]}}},
+              "if": {"required": ["layer"], "properties": {"layer": {"properties": {"kind": {"const": "copper"}}, "required": ["kind"]}}},
               "then": {"oneOf": [{"required": ["pad"]}, {"required": ["net_tie"]}]},
               "else": {"not": {"anyOf": [{"required": ["pad"]}, {"required": ["net_tie"]}]}}
             }

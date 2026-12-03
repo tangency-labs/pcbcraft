@@ -279,8 +279,10 @@ pub struct Item {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mechanical_slots: Vec<crate::board::slot::MechanicalSlot>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Footprint-local physical pad groups. Omission defaults to no declared groups.
     pub net_ties: Vec<crate::board::pad_groups::Group>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Footprint-local internal jumper groups. Omission defaults to no declared jumpers.
     pub jumper_groups: Vec<crate::board::pad_groups::Group>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rule_areas: Vec<crate::board::footprint_rule_area::RuleArea>,
@@ -797,6 +799,7 @@ impl Item {
     }
 
     /// Select the lowest editor format preserving all hole and pad-stack primitives in the draft.
+    /// Choose the authoring format that can retain the complete definition, including analytic lands and pad groups.
     fn footprint_format(&self) -> &'static str {
         if !self.user_layers.is_empty()
             || !self.layer_artwork.is_empty()
@@ -1142,6 +1145,7 @@ impl Item {
 
     /// Export a new standalone native definition. Editor identities, primitive IDs and
     /// symbol provenance remain in the editable item; export never confirms an editor save.
+    /// Packaged assets require a project archive with their payloads.
     pub fn export_native(&self) -> Result<Value, String> {
         self.encode()?;
         self.require_standalone_assets()?;
@@ -1632,6 +1636,7 @@ impl Item {
     }
 }
 
+/// Supply the stable operation identifier recorded in a change result.
 fn action_name(action: &Action) -> &'static str {
     match action {
         Action::SelectUnit { .. } => "select_unit",

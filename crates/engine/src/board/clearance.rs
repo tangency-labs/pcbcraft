@@ -245,8 +245,6 @@ impl Session {
     ) -> Result<ClearanceQuery, CommandError> {
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
         let view = snapshot.board_view(target).ok_or_else(|| CommandError::NotFound("unknown board target".into()))?;
-        view.require_pad_group_drc_support().map_err(CommandError::Unavailable)?;
-        view.require_post_machining_support().map_err(CommandError::Unavailable)?;
         if teardrop_projection {
             view.require_no_arcs().map_err(CommandError::Unavailable)?;
         } else {
@@ -259,6 +257,8 @@ impl Session {
         let geometry = if let Some(geometry) = geometry {
             geometry
         } else {
+            view.require_pad_group_drc_support().map_err(CommandError::Unavailable)?;
+            view.require_post_machining_support().map_err(CommandError::Unavailable)?;
             let geometry = Arc::new(BoardGeometry::try_with_arcs(view).map_err(CommandError::Unavailable)?);
             if let Ok(mut cache) = self.clearance_cache.try_lock() {
                 *cache = Some(Cached { snapshot: Arc::downgrade(&snapshot), target, geometry: geometry.clone() });

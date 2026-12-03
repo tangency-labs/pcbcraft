@@ -41,6 +41,7 @@ fn exhaustive(mut builder: IslandBuilder, end: usize) -> IslandBuilder {
 /// Square pads, front-only and through, tracks of mixed widths on both layers and vias, packed
 /// closely enough that many touch. Rows one millimetre apart carry 1 mm tracks, so those rows
 /// meet exactly at their edges.
+/// Generate dense mixed-layer contacts for the island traversal.
 fn crowded(tracks: usize) -> (Vec<Land>, Vec<Track>, Vec<Via>, [Uuid; 2]) {
     let layers = [Uuid::from_u128(1), Uuid::from_u128(2)];
     let lands = (0..tracks / 10)
@@ -117,6 +118,7 @@ fn indexed_islands_match_exhaustive_pairs() {
 
 /// Exactly `items` pads, tracks and vias from the crowded pattern, with a via on a track end
 /// and two overlapping pads isolated from the other copper, to distinguish the contact phases.
+/// Place isolated overlapping pad pairs to exercise independent contact islands.
 fn crossing(items: usize) -> (Vec<Land>, Vec<Track>, Vec<Via>) {
     let (mut lands, mut tracks, mut vias, layers) = crowded(2 * items);
     lands.truncate(items / 10);

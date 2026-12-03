@@ -123,16 +123,22 @@ pub(super) fn visit(
         visit_face(&copper.display_mesh(CHORD_NM)?, face, &mut emit);
     }
 
+    let shows_pad = |pad: &pcbcraft_engine::board::view::PadView| if pad.through_hole { visibility.through_hole } else { visibility.smd };
     for footprint in footprints {
         if visibility.tracks || visibility.smd || visibility.through_hole {
-            for graphic in footprint.user_graphics.iter().filter(|graphic| graphic.copper_owner.is_some()) {
+            use pcbcraft_engine::board::user_artwork::CopperOwner;
+            let shows_artwork = |owner: &CopperOwner| match owner {
+                CopperOwner::Pad { number } => footprint.pads.iter().any(|pad| pad.number == *number && shows_pad(pad)),
+                CopperOwner::NetTie { .. } => true,
+            };
+            for graphic in footprint.user_graphics.iter().filter(|graphic| graphic.copper_owner.as_ref().is_some_and(shows_artwork)) {
                 let Some(face) = faces.get(&graphic.layer).copied() else { continue };
                 let mut copper = Regions::polygon(&graphic.points.iter().copied().map(board1_xy).collect::<Vec<_>>())?;
                 subtract_face_openings(&mut copper, face)?;
                 visit_face(&copper.display_mesh(CHORD_NM)?, face, &mut emit);
             }
         }
-        for pad in footprint.pads.into_iter().filter(|pad| if pad.through_hole { visibility.through_hole } else { visibility.smd }) {
+        for pad in footprint.pads.into_iter().filter(shows_pad) {
             let Some(base) = pad.default_copper_land() else { continue };
             let overrides = pad.copper_overrides();
             let sides: Vec<_> = match &pad.copper_layers {

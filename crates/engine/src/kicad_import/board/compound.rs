@@ -47,6 +47,7 @@ pub(super) fn mixed_outline(custom: &source::custom::Geometry, size_nm: [i64; 2]
     Ok(source::custom::PolygonLand { anchor: custom.anchor, points, stroke_nm: 0, additional: Vec::new() })
 }
 
+/// Preserve the source primitives with outline clearance. The caller validates the resulting placed material.
 pub(super) fn native_pad(custom: &source::custom::Geometry) -> Result<CompoundPad, String> {
     use source::custom::Clearance;
     if custom.clearance != Clearance::Outline {
@@ -63,6 +64,7 @@ fn point(source: pcbcraft_kicad::Point) -> Point {
     Point { x_nm: source.x_nm, y_nm: source.y_nm }
 }
 
+/// Translate filled and stroked source outlines to the matching native primitive.
 fn native_primitive(primitive: &source::custom::Primitive) -> Primitive {
     use source::custom::Shape;
     let stroke_nm = primitive.stroke_nm;
@@ -75,6 +77,7 @@ fn native_primitive(primitive: &source::custom::Primitive) -> Primitive {
     }
 }
 
+/// Lower a connected line-only union when it has no enclosed openings and keeps its boundary at native precision.
 fn line_outline(union: &Regions, inputs: &[Vec<Point>], rectangular_anchor: Option<[i64; 2]>) -> Result<Vec<Point>, String> {
     let boundaries = union.boundaries().map_err(|e| e.to_string())?;
     let [boundary] = boundaries.as_slice() else {

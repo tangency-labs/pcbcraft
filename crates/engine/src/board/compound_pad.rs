@@ -91,6 +91,7 @@ impl CompoundPad {
     }
 }
 
+/// Apply the footprint pose at the caller's projected copper anchor in board nanometres.
 pub(super) fn place_material(
     material: Regions,
     center: Point,
@@ -105,6 +106,7 @@ pub(super) fn place_material(
 }
 
 impl Primitive {
+    /// Resolve bounded local line and arc geometry. Invalid dimensions and degenerate shapes fail.
     fn material(&self) -> Result<Regions, String> {
         let point = |p: Point| [p.x_nm, p.y_nm];
         let list_is_bounded =

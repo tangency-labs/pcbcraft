@@ -355,6 +355,12 @@ mod live {
                                 },
                                 "required": ["changes"]
                             }
+                        }, {
+                            "if": {"properties": {"operation": {"const": "set_footprint_pad_groups"}}, "required": ["operation"]},
+                            "then": {
+                                "properties": {"net_ties": {"type": "array"}, "jumper_groups": {"type": "array"}},
+                                "required": ["net_ties", "jumper_groups"]
+                            }
                         }],
                         "description": "A typed authoring Action: insert primitive; replace object/primitive; replace_many primitives map keyed by ID; edit_pins changes [{change:\"replace\",unit,object,primitive} | {change:\"insert\",unit,primitive} | {change:\"delete\",unit,object}] for symbol pins in any unit as one step, keeping terminal numbers (renumber with app.library_pin_remap); delete objects; transform objects with transform {pivot,offset,quarter_turns,mirror_x,mirror_y}; set_origin at; duplicate objects/offset; paste primitives array/offset; array objects/columns/rows/column_step/row_step and optional numbering {mode:\"ball_grid\",skip_jedec}; metadata name/license/source/reference_prefix/default_value; set_user_artwork user_layers/layer_artwork; set_footprint_outline outline_cutouts/optional outline_segments; set_footprint_fields fields; set_footprint_process optional process; set_footprint_assets assets/imported_body_models/reference_images; set_footprint_pad_groups net_ties/jumper_groups; set_footprint_rule_areas rule_areas; set_mechanical_slots mechanical_slots; generate_courtyard clearance_nm (required) and optional source/stroke_nm/replace_existing; undo/redo. Points are {x_nm,y_nm}; inspect_editor includes typed primitives."
                     })
@@ -2625,6 +2631,13 @@ mod live {
                     "{source}: generate_courtyard with optional fields must be accepted"
                 );
                 assert!(!schema_accepts(schema, &json!({"clearance_nm": 250_000})), "{source}: missing operation must be rejected");
+                let groups = json!({"operation": "set_footprint_pad_groups", "net_ties": [], "jumper_groups": []});
+                assert!(schema_accepts(schema, &groups), "{source}: empty group arrays clear both lists");
+                for missing in ["net_ties", "jumper_groups"] {
+                    let mut incomplete = groups.clone();
+                    incomplete.as_object_mut().unwrap().remove(missing);
+                    assert!(!schema_accepts(schema, &incomplete), "{source}: {missing} is required");
+                }
                 let edit_pins = json!({"operation": "edit_pins", "changes": [{"change": "delete", "unit": "A", "object": 1}]});
                 assert!(schema_accepts(schema, &edit_pins), "{source}: edit_pins with changes must not require clearance_nm");
                 assert!(!schema_accepts(schema, &json!({"operation": "edit_pins"})), "{source}: edit_pins without changes must be rejected");

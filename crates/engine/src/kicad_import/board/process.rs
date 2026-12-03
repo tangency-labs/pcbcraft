@@ -42,6 +42,11 @@ impl Clearances {
         self.paste_ratio != 0.
     }
 
+    /// A negative mask margin cannot erode beyond half the written custom anchor.
+    pub(super) fn clamp_custom_mask(&mut self, [width, height]: [i64; 2]) {
+        self.mask_nm = self.mask_nm.max(-width.min(height) / 2);
+    }
+
     /// Identify a resolved offset that changes the size of a mask aperture.
     pub(super) fn has_mask_margin(self) -> bool {
         self.mask_nm != 0
@@ -76,14 +81,14 @@ impl Clearances {
 
     /// Convert the stencil outline using the source shape's dimensional or radial convention.
     pub(super) fn paste(self, present: bool, inherited: bool, mut geometry: LandGeometry) -> Result<Option<LayerFeature>, &'static str> {
-        if !present || self.paste_ratio == 0. || geometry.width_nm == geometry.height_nm {
+        if !present {
             return aperture(present, inherited, geometry, self.paste_nm, self.paste_ratio);
         }
         match &geometry.shape {
             PadShape::ChamferedRectangle { .. } => {
                 let dx = edge_delta(geometry.width_nm, self.paste_nm, self.paste_ratio)?;
                 let dy = edge_delta(geometry.height_nm, self.paste_nm, self.paste_ratio)?;
-                if dx == dy {
+                if dx == dy && dx >= 0 {
                     return aperture(true, inherited, geometry, dx, 0.);
                 }
                 // Asymmetric margins resize the source shape before its corner ratios
@@ -98,7 +103,11 @@ impl Clearances {
                 }
                 Ok(Some(shape(geometry)))
             }
-            PadShape::Compound { geometry: compound, .. } if compound.anchor == crate::board::compound_pad::Anchor::Rectangle => {
+            PadShape::Compound { geometry: compound, .. }
+                if self.paste_ratio != 0.
+                    && geometry.width_nm != geometry.height_nm
+                    && compound.anchor == crate::board::compound_pad::Anchor::Rectangle =>
+            {
                 let dx = edge_delta(geometry.width_nm, self.paste_nm, self.paste_ratio)?;
                 let dy = edge_delta(geometry.height_nm, self.paste_nm, self.paste_ratio)?;
                 let height = geometry.height_nm + 2 * dy;
@@ -115,7 +124,15 @@ impl Clearances {
                 }
                 aperture(true, inherited, geometry, dx, 0.)
             }
-            // Trapezoids use the X delta for both axes, as the shared analytic offset does.
+            PadShape::Trapezoid { .. } => {
+                let dx = edge_delta(geometry.width_nm, self.paste_nm, self.paste_ratio)?;
+                let dy = edge_delta(geometry.height_nm, self.paste_nm, self.paste_ratio)?;
+                if geometry.width_nm + 2 * dx <= 0 || geometry.height_nm + 2 * dy <= 0 {
+                    return Ok(inherited.then_some(LayerFeature::Omitted));
+                }
+                // The native trapezoid follows the X delta once both dimensions are open.
+                aperture(true, inherited, geometry, dx, 0.)
+            }
             _ => aperture(true, inherited, geometry, self.paste_nm, self.paste_ratio),
         }
     }
@@ -169,6 +186,38 @@ mod tests {
     /// Export through the ordinary board view.
     fn files(project: &crate::Project) -> Vec<Output> {
         project.board_view(project.board_target().unwrap()).unwrap().fabrication_outputs().unwrap()
+    }
+
+    /// Compare the aperture conventions seen in a KiCad 10.0.8 Gerber export.
+    #[test]
+    fn mask_uses_the_custom_anchor_and_paste_resizes_or_closes() {
+        let mut margin = Clearances { mask_nm: -400_000, ..Clearances::default() };
+        margin.clamp_custom_mask([400_000, 400_000]);
+        let circle = LandGeometry { width_nm: 2_100_000, height_nm: 2_100_000, rotation: 0, shape: PadShape::Circle, corner_radius_nm: 0 };
+        let Some(LayerFeature::Shape { land }) = margin.mask(true, true, circle).unwrap() else { panic!("missing custom mask") };
+        assert_eq!((land.geometry.width_nm, land.geometry.height_nm), (1_700_000, 1_700_000));
+
+        let chamfer = LandGeometry {
+            width_nm: 4_000_000,
+            height_nm: 4_000_000,
+            rotation: 0,
+            corner_radius_nm: 0,
+            shape: PadShape::ChamferedRectangle { rounding_ppm: 0, chamfer_ppm: 250_000, chamfered: [true, false, true, false], offset_nm: 0 },
+        };
+        let margin = Clearances { paste_nm: -500_000, ..Clearances::default() };
+        let Some(LayerFeature::Shape { land }) = margin.paste(true, true, chamfer).unwrap() else { panic!("missing resized paste") };
+        assert_eq!((land.geometry.width_nm, land.geometry.height_nm), (3_000_000, 3_000_000));
+        assert!(matches!(land.geometry.shape, PadShape::ChamferedRectangle { offset_nm: 0, .. }));
+
+        let trapezoid = LandGeometry {
+            width_nm: 8_000_000,
+            height_nm: 2_000_000,
+            rotation: 0,
+            corner_radius_nm: 0,
+            shape: PadShape::Trapezoid { delta_nm: [1_000_000, 0], offset_nm: 0 },
+        };
+        let margin = Clearances { paste_nm: -2_000_000, paste_ratio: 0.25, ..Clearances::default() };
+        assert_eq!(margin.paste(true, true, trapezoid).unwrap(), Some(LayerFeature::Omitted));
     }
 
     #[test]

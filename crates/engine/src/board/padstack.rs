@@ -201,6 +201,10 @@ impl PadStack {
                             .into_iter()
                             .any(|feature| matches!(feature, Some(LayerFeature::Shape { .. }))))
                     && entry.feature.valid(center, drill, false)
+                    && match &entry.feature {
+                        LayerFeature::Shape { land } => land.geometry.continuous_copper(),
+                        LayerFeature::Omitted => true,
+                    }
             })
             && [&self.mounting_mask, &self.opposite_mask].into_iter().flatten().all(|feature| feature.valid(center, None, false))
             && [&self.mounting_paste, &self.opposite_paste].into_iter().flatten().all(|feature| feature.valid(center, None, true))
@@ -243,6 +247,12 @@ impl LandGeometry {
             }
     }
 
+    /// Check the topology after erosion for copper only. Process apertures may split.
+    pub(super) fn continuous_copper(&self) -> bool {
+        !matches!(self.shape, PadShape::Compound { offset_nm, .. } if offset_nm != 0)
+            || self.shape.analytic_material([self.width_nm, self.height_nm]).is_ok_and(|material| material.region_count() == 1)
+    }
+
     /// Project a local land without changing the center or diameter of its physical hole.
     pub(super) fn local_corners(&self, center: Point) -> [Point; 4] {
         let (left, top) = (-self.width_nm / 2, -self.height_nm / 2);
@@ -282,7 +292,7 @@ impl LandGeometry {
         if !self.shape.uses_analytic_material() {
             return None;
         }
-        self.shaped_material(center, rotation, bottom).ok().map(|profile| super::view::AnalyticLand(std::sync::Arc::new(profile)))
+        self.shaped_material(center, rotation, bottom).ok().map(super::view::AnalyticLand::new)
     }
 
     fn shaped_material(&self, center: Point, rotation: u16, bottom: bool) -> Result<pcbcraft_geometry::planar::Regions, String> {
@@ -307,6 +317,7 @@ impl PlatedPadStack {
         let valid = |land: &LandGeometry| {
             // Integer rotation can round the projected land in either direction.
             land.valid(center)
+                && land.continuous_copper()
                 && drill_nm > 0
                 && drill_nm < land.width_nm.min(land.height_nm)
                 && land.place(center, &|point| point).contour().boundary_margin_nm(center) > drill_nm as f64 / 2.

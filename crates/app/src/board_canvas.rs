@@ -1572,6 +1572,17 @@ pub(super) fn pad_ink(
     scale: f32,
     at: impl Fn(Point) -> egui::Pos2,
 ) -> board::PadContour {
+    let mesh = material.and_then(|material| material.display_mesh(500).ok());
+    pad_ink_with_mesh(shape, mesh.as_ref(), corner_radius_nm, scale, at)
+}
+
+fn pad_ink_with_mesh(
+    shape: &pcbcraft_engine::board::definition::PadShape,
+    mesh: Option<&pcbcraft_geometry::planar::DisplayMesh>,
+    corner_radius_nm: i64,
+    scale: f32,
+    at: impl Fn(Point) -> egui::Pos2,
+) -> board::PadContour {
     use pcbcraft_engine::board::definition::PadShape;
     match shape {
         PadShape::Rectangle => board::PadContour::Rectangle,
@@ -1579,10 +1590,11 @@ pub(super) fn pad_ink(
         PadShape::Circle => board::PadContour::Circle,
         PadShape::Oval => board::PadContour::Oval,
         PadShape::Compound { .. } | PadShape::ChamferedRectangle { .. } | PadShape::Trapezoid { .. } => {
-            let mesh = material.and_then(|material| material.display_mesh(500).ok()).unwrap_or_default();
+            let empty = pcbcraft_geometry::planar::DisplayMesh::default();
+            let mesh = mesh.unwrap_or(&empty);
             board::PadContour::Mesh {
                 points: mesh.vertices_nm.iter().map(|&[x, y]| at(Point { x_nm: x.round() as i64, y_nm: y.round() as i64 })).collect(),
-                triangles: mesh.triangles,
+                triangles: mesh.triangles.clone(),
             }
         }
         PadShape::Polygon { points, stroke_nm } => {
@@ -1627,9 +1639,9 @@ fn drawing(
                 center: camera.screen(pad.center, rect),
                 copper: resolved.as_ref().map(|(land, _)| land.corners.map(|point| camera.screen(point, rect))),
                 color: resolved.as_ref().map(|(_, color)| *color),
-                contour: pad_ink(
+                contour: pad_ink_with_mesh(
                     shape,
-                    resolved.as_ref().and_then(|(land, _)| land.analytic_material()),
+                    resolved.as_ref().and_then(|(land, _)| land.analytic_layout_mesh()),
                     corner_radius,
                     (camera.screen(Point { x_nm: pad.center.x_nm + 1_000_000, y_nm: pad.center.y_nm }, rect) - camera.screen(pad.center, rect))
                         .length()

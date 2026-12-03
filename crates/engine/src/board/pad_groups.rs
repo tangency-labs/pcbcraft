@@ -28,6 +28,7 @@ pub(super) fn validate(pads: &[RectPad], ties: &[Group], jumpers: &[Group]) -> R
     validate_groups(jumpers, &addresses, "internal jumper", false)
 }
 
+/// Require distinct physical pads per tie while permitting named jumper groups to overlap.
 fn validate_groups(groups: &[Group], addresses: &BTreeSet<&str>, name: &str, disjoint: bool) -> Result<(), String> {
     let mut ids = BTreeSet::new();
     let mut assigned = BTreeSet::new();
@@ -49,29 +50,42 @@ fn validate_groups(groups: &[Group], addresses: &BTreeSet<&str>, name: &str, dis
     Ok(())
 }
 
-/// Find contacts for unstacked landing geometry. Non-default copper on individual
-/// layers needs a resolved stack before ownership can be inferred.
-pub(crate) fn default_land_contacts<'a>(
+/// Resolve contacts only against lands present on the artwork's physical face.
+pub(crate) fn face_land_contacts<'a>(
     definition: &'a super::definition::FootprintDefinition,
     side: super::user_artwork::LocalSide,
     copper: &super::geometry::Contour,
-) -> Option<Vec<&'a str>> {
-    use super::{definition::CopperBinding, user_artwork::LocalSide};
-
-    if definition.pads.iter().any(|pad| pad.opposite_copper.is_some() || pad.pad_stack.as_ref().is_some_and(|stack| !stack.copper.is_empty())) {
-        return None;
-    }
-    Some(
-        definition
-            .pads
-            .iter()
-            .filter(|pad| side == LocalSide::Mounting || pad.copper == CopperBinding::AllCopper)
-            .filter(|pad| copper.touches(&pad.land().place(pad.center, &|point| point).contour()))
-            .map(|pad| pad.number.as_str())
-            .collect(),
-    )
+) -> impl Iterator<Item = &'a str> + use<'a> {
+    use super::{
+        definition::CopperBinding,
+        padstack::{CopperSelector, LayerFeature},
+        user_artwork::LocalSide,
+    };
+    let selector = if side == LocalSide::Mounting { CopperSelector::Mounting } else { CopperSelector::Opposite };
+    let contacts: Vec<_> = definition
+        .pads
+        .iter()
+        .filter_map(|pad| {
+            if side == LocalSide::Opposite && pad.copper != CopperBinding::AllCopper {
+                return None;
+            }
+            let land = match pad.pad_stack.as_ref().and_then(|stack| stack.copper.iter().find(|entry| entry.layer == selector)) {
+                Some(entry) => match &entry.feature {
+                    LayerFeature::Omitted => return None,
+                    LayerFeature::Shape { land } => land.place(pad.center, &|p| p)?,
+                },
+                None => {
+                    let legacy = (side == LocalSide::Opposite).then_some(pad.opposite_copper.as_ref()).flatten();
+                    legacy.cloned().unwrap_or_else(|| pad.land()).place(pad.center, &|p| p)
+                }
+            };
+            copper.touches(&land.contour()).then_some(pad.number.as_str())
+        })
+        .collect();
+    contacts.into_iter()
 }
 
+/// Check the stored owner references. Installed contact is checked against the resolved copper face.
 pub(super) fn validate_copper_owners(definition: &super::definition::FootprintDefinition) -> Result<(), String> {
     use super::user_artwork::{CopperOwner, LayerRef};
     for artwork in &definition.layer_artwork {
@@ -132,23 +146,33 @@ pub(super) fn jumper_sets<'a>(groups: &'a [Group], net_of: impl Fn(&str) -> Opti
 }
 
 /// Project only jumper-bearing footprints on the board addressed by the accepted baseline.
-pub(super) fn accepted_jumpers(view: BoardView<'_>) -> BTreeMap<u64, Vec<JumperSet<'_>>> {
+pub(super) fn accepted_jumpers<'a>(view: BoardView<'a>, selected: Option<&[usize]>) -> BTreeMap<u64, Vec<JumperSet<'a>>> {
     let board = &view.project().board;
     if !board.definitions.values().any(|definition| !definition.jumper_groups.is_empty()) || !view.has_accepted_connectivity() {
         return BTreeMap::new();
     }
     let Some(baseline) = &board.baseline else { return BTreeMap::new() };
+    let components = selected.map(|selection| {
+        selection
+            .iter()
+            .filter_map(|&index| baseline.nets.get(index))
+            .flat_map(|net| net.terminals.iter().map(|terminal| terminal.component))
+            .collect::<BTreeSet<_>>()
+    });
     let nets = baseline.terminal_net_index();
     board
         .footprints()
         .iter()
         .filter_map(|footprint| {
             let groups = &board.definition_for(footprint)?.jumper_groups;
-            if groups.is_empty() {
+            if groups.is_empty() || components.as_ref().is_some_and(|ids| !ids.contains(&footprint.component)) {
                 return None;
             }
             let terminals = footprint.terminals_by_pad();
-            let sets = jumper_sets(groups, |pad| nets.get(&(footprint.component, *terminals.get(pad)?)).copied());
+            let sets = jumper_sets(groups, |pad| nets.get(&(footprint.component, *terminals.get(pad)?)).copied())
+                .into_iter()
+                .filter(|set| selected.is_none_or(|nets| nets.binary_search(&set.net).is_ok()))
+                .collect();
             Some((footprint.id, sets))
         })
         .collect()
@@ -339,12 +363,15 @@ impl BoardView<'_> {
         let layers: Vec<_> = self.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Copper).map(|layer| layer.id).collect();
         let placements: Vec<_> = self.footprints().collect();
         let mut artwork = Vec::new();
-        let verified_jumpers = accepted_jumpers(self);
+        let verified_jumpers = accepted_jumpers(self, None);
         let mut copper = None;
         for footprint in board.footprints() {
             let Some(definition) = board.definition_for(footprint).filter(|definition| has_connections(definition)) else { continue };
             let id = format!("footprint-{}", footprint.id);
             let placed = placements.iter().find(|placed| placed.id == id).ok_or("The copper footprint is unavailable.")?;
+            if !definition.jumper_groups.is_empty() && !self.has_accepted_connectivity() {
+                return Err(format!("Accept the PCB connectivity baseline before exporting internal jumper pads on footprint {}.", footprint.id));
+            }
             check_jumpers(footprint.id, &definition.jumper_groups, &verified_jumpers)?;
             if let Some(error) = &placed.pad_copper_error {
                 return Err(error.clone());
@@ -371,62 +398,36 @@ impl BoardView<'_> {
         if !board.definitions.values().any(|definition| has_connections(definition)) {
             return Ok(());
         }
-        let verified_jumpers = accepted_jumpers(self);
+        let verified_jumpers = accepted_jumpers(self, None);
         let layers: Vec<_> = self.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Copper).map(|layer| layer.id).collect();
+        let ids: BTreeSet<_> = board
+            .footprints()
+            .iter()
+            .filter(|footprint| {
+                board.definition_for(footprint).is_some_and(|definition| !definition.net_ties.is_empty() || has_pad_copper(definition))
+            })
+            .map(|footprint| format!("footprint-{}", footprint.id))
+            .collect();
+        let placed: BTreeMap<_, _> = self.footprints_for_ids(&ids).map(|view| (view.id.clone(), view)).collect();
         for footprint in board.footprints() {
             let Some(definition) = board.definition_for(footprint).filter(|definition| has_connections(definition)) else { continue };
             check_jumpers(footprint.id, &definition.jumper_groups, &verified_jumpers)?;
             if !definition.net_ties.is_empty() || has_pad_copper(definition) {
-                let placed = self.footprint(&format!("footprint-{}", footprint.id)).ok_or("The copper footprint is unavailable.")?;
+                let placed = placed.get(&format!("footprint-{}", footprint.id)).ok_or("The copper footprint is unavailable.")?;
                 if let Some(error) = placed.pad_copper_error.as_ref() {
                     return Err(error.clone());
                 }
                 for group in &definition.net_ties {
-                    connectivity::check_tie(&placed, group, &layers)?;
+                    connectivity::check_tie(placed, group, &layers)?;
                 }
             }
         }
         Ok(())
     }
 
-    /// While group contact projection is incomplete, electrical checks must not certify
-    /// a placement whose copper or internal connections they cannot include.
+    /// Require complete geometry and prove every placed tie's electrical contacts.
     pub(super) fn require_pad_group_support(self) -> Result<(), String> {
-        let board = &self.project().board;
-        if !board.definitions.values().any(|definition| has_connections(definition)) {
-            return Ok(());
-        }
-        let verified_jumpers = accepted_jumpers(self);
-        for footprint in board.footprints() {
-            let Some(definition) = board.definition_for(footprint).filter(|definition| has_connections(definition)) else { continue };
-            check_jumpers(footprint.id, &definition.jumper_groups, &verified_jumpers)?;
-            if definition.net_ties.is_empty() {
-                if has_pad_copper(definition) {
-                    let placed = self.footprint(&format!("footprint-{}", footprint.id)).ok_or("The copper footprint is unavailable.")?;
-                    if let Some(error) = placed.pad_copper_error {
-                        return Err(error);
-                    }
-                }
-                continue;
-            }
-            let placements: Vec<_> = self.footprints().collect();
-            let id = format!("footprint-{}", footprint.id);
-            let placed = placements.iter().find(|placed| placed.id == id).ok_or("The net-tie footprint is unavailable.")?;
-            if let Some(error) = &placed.pad_copper_error {
-                return Err(error.clone());
-            }
-            let layers: Vec<_> =
-                self.layers().into_iter().filter(|layer| layer.purpose == super::setup::LayerPurpose::Copper).map(|layer| layer.id).collect();
-            let mut copper = None;
-            for group in &definition.net_ties {
-                check_placed_tie(self, placed, group, &layers, &placements, &mut copper)?;
-            }
-            return Err(format!(
-                "Footprint {} has copper artwork or pad connection groups whose electrical contacts cannot yet be evaluated.",
-                footprint.id
-            ));
-        }
-        Ok(())
+        self.etched_footprint_copper().map(|_| ())
     }
 }
 

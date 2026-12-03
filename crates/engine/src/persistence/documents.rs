@@ -1692,6 +1692,14 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     for definition in project_data.board.definitions.values().chain(project_data.schematic_packages.definitions.values()) {
         super::assets::check_references(definition, &payloads)?;
     }
+    let mut checked_parts = BTreeSet::new();
+    for selection in selections.values() {
+        if checked_parts.insert(selection.resolved.definition.reference()) {
+            for definition in selection.resolved.footprints.values() {
+                super::assets::check_references(definition, &payloads)?;
+            }
+        }
+    }
     project_data.asset_payloads = Arc::new(payloads);
     project_data.lifecycle = Arc::new(lifecycle);
     project_data.layout = storage_layout;

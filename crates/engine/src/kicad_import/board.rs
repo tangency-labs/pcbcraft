@@ -286,7 +286,7 @@ pub fn import_with_model_files(
             };
             let native =
                 convert_pad(pad, number.clone(), anchor, angle, bottom, &copper, (clearances, source.version)).map_err(|why| pad_error(&why))?;
-            if pad.custom.as_ref().and_then(source::custom::Geometry::circle_land).is_some() {
+            if native.shape == PadShape::Circle && pad.custom.as_ref().and_then(source::custom::Geometry::circle_land).is_some() {
                 imported.report.note("filled custom pad circle converted to a native circular land");
             }
             if has_pad_groups && !pad.number.is_empty() {
@@ -295,7 +295,7 @@ pub fn import_with_model_files(
             if !native.machining.is_empty() {
                 imported.report.note("post-machined pad holes retained; clearance and fabrication require machining support");
             }
-            if pad.custom.as_ref().is_some_and(|shape| shape.primitives.len() > 1) {
+            if native.shape.is_polygon() && pad.custom.as_ref().is_some_and(|shape| shape.primitives.len() > 1) {
                 imported.report.note("compound straight-edged pad pieces merged into a single copper outline");
             }
             if !pad.number.is_empty()
@@ -329,12 +329,10 @@ pub fn import_with_model_files(
                 .map(|(&number, _)| vec![number]);
             let jumpers = footprint.jumper_pad_groups.iter().map(|group| group.iter().map(String::as_str).collect()).chain(duplicate_groups);
             definition.jumper_groups = convert_pad_groups(jumpers, &physical_pad_numbers, false, &footprint.reference, &mut imported.report);
-            if !definition.net_ties.is_empty() || !definition.jumper_groups.is_empty() {
-                imported.report.note("footprint pad groups retained; routed contacts and internal jumper checks are unavailable");
-            }
         }
         reference_images::convert(footprint, &mut definition, bottom, &mut asset_payloads, &mut imported.report);
         let mut omitted_artwork = 0;
+        let mut copper_artwork = Vec::new();
         for artwork in &footprint.artwork {
             if source::is_user_artwork_layer(&artwork.layer) {
                 if let Some((layer, item)) = convert_user_artwork(
@@ -354,14 +352,7 @@ pub fn import_with_model_files(
                     omitted_artwork += 1;
                 }
             } else if matches!(artwork.layer.as_str(), "F.Cu" | "B.Cu") {
-                if let Some(item) = convert_copper_artwork(artwork, &definition, bottom) {
-                    definition.layer_artwork.push(item);
-                    imported.report.note("footprint copper artwork retained; full electrical checks are unavailable");
-                } else {
-                    imported
-                        .report
-                        .note(&format!("footprint {:?}: copper artwork has unsupported geometry or ambiguous pad ownership", footprint.reference));
-                }
+                copper_artwork.push(artwork);
             } else if let Some(artwork) = convert_artwork(artwork, bottom) {
                 definition.artwork.push(artwork);
             } else if let Some(item) = convert_technical_artwork(artwork, footprint.at.position, rotation, bottom) {
@@ -372,6 +363,14 @@ pub fn import_with_model_files(
             } else {
                 omitted_artwork += 1;
             }
+        }
+        let (copper_artwork, omitted_copper) = convert_copper_artwork(copper_artwork, &definition, bottom);
+        definition.layer_artwork.extend(copper_artwork);
+        if omitted_copper != 0 {
+            imported.report.add(
+                &format!("footprint {:?}: copper artwork has unsupported geometry or ambiguous pad ownership", footprint.reference),
+                omitted_copper,
+            );
         }
         for (index, source) in footprint.fields.iter().enumerate() {
             use board::user_artwork::{Artwork, Field, FieldRole};
@@ -741,34 +740,69 @@ fn convert_pad_process(source: source::PadProcess, bottom: bool, version: u32) -
     (process != Process::default()).then_some(process)
 }
 
-/// Attach independently drawn copper to the one pad or net-tie group that owns its contacts.
-fn convert_copper_artwork(source: &source::Artwork, definition: &FootprintDefinition, bottom: bool) -> Option<board::user_artwork::Artwork> {
+/// Resolve same-face artwork islands before assigning their geometry to a pad or tie.
+fn convert_copper_artwork(
+    sources: Vec<&source::Artwork>,
+    definition: &FootprintDefinition,
+    bottom: bool,
+) -> (Vec<board::user_artwork::Artwork>, usize) {
     use board::{
         geometry::Contour,
         user_artwork::{self, Artwork, CopperOwner, LayerRef, LocalSide},
     };
 
-    let side = if (source.layer == "B.Cu") == bottom { LocalSide::Mounting } else { LocalSide::Opposite };
-    let shape = convert_artwork_shape(source, bottom)?;
-    let mut points = user_artwork::copper_outline(&shape)?;
-    if points.first() == points.last() {
-        points.pop();
+    let count = sources.len();
+    let mut shapes: Vec<_> = sources
+        .into_iter()
+        .filter_map(|source| {
+            let side = if (source.layer == "B.Cu") == bottom { LocalSide::Mounting } else { LocalSide::Opposite };
+            let shape = convert_artwork_shape(source, bottom)?;
+            let mut points = user_artwork::copper_outline(&shape)?;
+            if points.first() == points.last() {
+                points.pop();
+            }
+            let item = Artwork::Shape { layer: LayerRef::Copper { side, owner: CopperOwner::Pad { number: String::new() } }, shape };
+            item.validate().ok()?;
+            Some(Some((side, Contour::polygon(points.into(), 0), item)))
+        })
+        .collect();
+
+    let mut retained = Vec::new();
+    for first in 0..shapes.len() {
+        let Some((side, contour, item)) = shapes[first].take() else { continue };
+        let mut group = vec![(contour, item)];
+        let mut current = 0;
+        let mut contacts = BTreeSet::new();
+        while current < group.len() {
+            let contour = &group[current].0;
+            contacts.extend(board::pad_groups::face_land_contacts(definition, side, contour));
+            let linked: Vec<_> = shapes
+                .iter_mut()
+                .filter_map(|shape| {
+                    let (other_side, other, _) = shape.as_ref()?;
+                    (*other_side == side && contour.touches(other)).then(|| shape.take()).flatten().map(|(_, outline, item)| (outline, item))
+                })
+                .collect();
+            group.extend(linked);
+            current += 1;
+        }
+        if contacts.is_empty() {
+            continue;
+        }
+        let owner = if let Some(tie) = definition.net_ties.iter().find(|tie| contacts.iter().all(|pad| tie.pads.iter().any(|id| id == pad))) {
+            CopperOwner::NetTie { id: tie.id.clone() }
+        } else if contacts.len() == 1 {
+            CopperOwner::Pad { number: contacts.into_iter().next().unwrap_or_default().to_owned() }
+        } else {
+            continue;
+        };
+        retained.extend(group.into_iter().filter_map(|(_, item)| {
+            let Artwork::Shape { shape, .. } = item else { return None };
+            Some(Artwork::Shape { layer: LayerRef::Copper { side, owner: owner.clone() }, shape })
+        }));
     }
-    // Validate a candidate before constructing the analytic contour from its ring.
-    let provisional = Artwork::Shape { layer: LayerRef::Copper { side, owner: CopperOwner::Pad { number: String::new() } }, shape };
-    provisional.validate().ok()?;
-    let outline = Contour::polygon(points.into(), 0);
-    let contacts = board::pad_groups::default_land_contacts(definition, side, &outline)?;
-    let [first, ..] = contacts.as_slice() else { return None };
-    let owner = if let Some(group) = definition.net_ties.iter().find(|group| contacts.iter().all(|pad| group.pads.iter().any(|id| id == pad))) {
-        CopperOwner::NetTie { id: group.id.clone() }
-    } else if contacts.len() == 1 {
-        CopperOwner::Pad { number: (*first).to_owned() }
-    } else {
-        return None;
-    };
-    let Artwork::Shape { shape, .. } = provisional else { return None };
-    Some(Artwork::Shape { layer: LayerRef::Copper { side, owner }, shape })
+    let omitted = count - retained.len();
+    (retained, omitted)
 }
 
 /// Decode sided technical artwork in the footprint's mounting frame.
@@ -1070,6 +1104,7 @@ fn custom_circle_offset(circle: source::custom::CircleLand, [width, height]: [i6
     Ok(Point { x_nm, y_nm })
 }
 
+/// Apply an offset to an explicit shape. Omission and inherited geometry remain unchanged.
 fn offset_opening(opening: Option<LayerFeature>, offset: Point) -> Option<LayerFeature> {
     opening.map(|feature| match feature {
         LayerFeature::Shape { mut land } => {
@@ -1088,7 +1123,7 @@ fn convert_pad(
     angle: i32,
     bottom: bool,
     copper: &[String],
-    (clearances, version): (process::Clearances, u32),
+    (mut clearances, version): (process::Clearances, u32),
 ) -> Result<RectPad, String> {
     let rotation = degrees(if bottom { 180_000 - angle } else { angle })?;
     let circle = pad
@@ -1097,8 +1132,13 @@ fn convert_pad(
         .and_then(source::custom::Geometry::circle_land)
         .filter(|circle| custom_circle_offset(*circle, pad.size_nm, rotation, bottom).is_ok());
     let mut polygon = pad.custom.as_ref().and_then(source::custom::Geometry::polygon_land);
+    let straight_outline = polygon.as_ref().filter(|land| !land.additional.is_empty()).map(|land| compound::straight_outline(land, pad.size_nm));
     let mut analytic = None;
-    if let Some(custom) = pad.custom.as_ref().filter(|_| polygon.is_none() && circle.is_none()) {
+    if straight_outline.as_ref().is_some_and(Result::is_err) {
+        analytic = Some(compound::native_pad(pad.custom.as_ref().ok_or("missing compound source")?)?);
+        polygon = None;
+    }
+    if let Some(custom) = pad.custom.as_ref().filter(|_| polygon.is_none() && circle.is_none() && analytic.is_none()) {
         if pad.kind != PadKind::Surface || pad.padstack.is_some() {
             return Err("mixed custom pad geometry requires a surface anchor and one shared land".into());
         }
@@ -1109,6 +1149,9 @@ fn convert_pad(
     }
     if pad.altered_shape && polygon.is_none() && circle.is_none() && analytic.is_none() && pad.straight_corners.is_none() {
         return Err("custom primitives or altered pad corners are unsupported".into());
+    }
+    if pad.custom.is_some() {
+        clearances.clamp_custom_mask(pad.size_nm);
     }
     let mut offset = ZERO;
     let base = if let Some(circle) = circle {
@@ -1134,7 +1177,7 @@ fn convert_pad(
         let points = if polygon.additional.is_empty() {
             polygon.points.iter().map(|p| Point { x_nm: p.x_nm, y_nm: p.y_nm }).collect()
         } else {
-            compound::straight_outline(polygon, pad.size_nm)?
+            straight_outline.ok_or("missing compound contour")??
         };
         let points: std::sync::Arc<[_]> = points.into_iter().map(|p| Point { x_nm: p.x_nm, y_nm: if bottom { -p.y_nm } else { p.y_nm } }).collect();
         if !PadShape::valid_polygon(&points, polygon.stroke_nm) {
@@ -1161,7 +1204,16 @@ fn convert_pad(
         if pad.padstack.is_some() {
             return Err("altered outlines with explicit per-layer pad stacks are unsupported".into());
         }
-        modified_corner_land(corners, pad.size_nm, rotation, bottom)?
+        if pad.drill.is_some_and(|drill| drill.oval) && !matches!(corners, source::StraightCorners::ChamferedRounded { .. }) {
+            straight_corner_land(corners, pad.size_nm, rotation, bottom)?
+        } else {
+            match modified_corner_land(corners, pad.size_nm, rotation, bottom) {
+                Err(_) if matches!(corners, source::StraightCorners::Chamfered { .. }) => {
+                    straight_corner_land(corners, pad.size_nm, rotation, bottom)?
+                }
+                other => other?,
+            }
+        }
     } else {
         land(&pad.shape, pad.size_nm, pad.roundrect_ratio, rotation)?
     };
@@ -1388,6 +1440,55 @@ fn modified_corner_land(
     };
     shape.analytic_material([width_nm, height_nm]).map_err(|why| format!("invalid modified pad outline: {why}"))?;
     Ok(LandGeometry { width_nm, height_nm, rotation, shape, corner_radius_nm: 0 })
+}
+
+/// Keep the previous integer-polygon representation for a straight-sided land.
+fn straight_corner_land(corners: source::StraightCorners, [width, height]: [i64; 2], rotation: u16, bottom: bool) -> Result<LandGeometry, String> {
+    let point = |x_nm: i64, y_nm: i64| Point { x_nm, y_nm: if bottom { -y_nm } else { y_nm } };
+    let mut points = match corners {
+        source::StraightCorners::Trapezoid { delta_nm: [dx, dy] } => {
+            if dx != 0 && dy != 0 || dx.abs() >= height || dy.abs() >= width {
+                return Err("trapezoid delta would collapse or alter more than one axis of the land".into());
+            }
+            vec![
+                point((-width + dy) / 2, (-height - dx) / 2),
+                point((width - dy) / 2, (-height + dx) / 2),
+                point((width + dy) / 2, (height - dx) / 2),
+                point((-width - dy) / 2, (height + dx) / 2),
+            ]
+        }
+        source::StraightCorners::Chamfered { ratio, corners } => {
+            let (x, y) = (width / 2, height / 2);
+            let cut = (ratio * width.min(height) as f64).round() as i64;
+            let mut points = Vec::new();
+            for (((x, y), (incoming, outgoing)), cut_here) in [
+                ((-x, -y), ((0, cut), (cut, 0))),
+                ((x, -y), ((-cut, 0), (0, cut))),
+                ((x, y), ((0, -cut), (-cut, 0))),
+                ((-x, y), ((cut, 0), (0, -cut))),
+            ]
+            .into_iter()
+            .zip(corners)
+            {
+                if cut_here && cut > 0 {
+                    points.push(point(x + incoming.0, y + incoming.1));
+                    points.push(point(x + outgoing.0, y + outgoing.1));
+                } else {
+                    points.push(point(x, y));
+                }
+            }
+            points
+        }
+        source::StraightCorners::ChamferedRounded { .. } => return Err("rounded chamfers need analytic copper".into()),
+    };
+    points.dedup();
+    if points.first() == points.last() {
+        points.pop();
+    }
+    if !PadShape::valid_polygon(&points, 0) {
+        return Err("modified pad outline is outside the native limits".into());
+    }
+    Ok(polygon_land(points.into(), 0, rotation))
 }
 
 /// Make a centered override of the supplied shape.
@@ -3384,8 +3485,27 @@ mod tests {
         assert_eq!(footprint.user_graphics.len(), 1);
         assert_eq!(footprint.user_graphics[0].triangles.len(), 2);
         assert_eq!(definition.format, definition::USER_ARTWORK_FORMAT);
-        assert!(board.fabrication_outputs().unwrap_err().contains("need one accepted net"));
-        assert!(board.copper_shorts().unwrap_err().contains("need one accepted net"));
+        assert!(board.fabrication_outputs().unwrap_err().contains("Accept the PCB connectivity baseline"));
+        assert!(board.copper_shorts().unwrap_err().contains("Accept the PCB connectivity baseline"));
+    }
+
+    /// A paste-only pad has no copper land, and the second outline reaches the owner through the first.
+    #[test]
+    fn connected_copper_artwork_uses_the_actual_face_land() {
+        let source = r#"(kicad_pcb (version 20260206)
+          (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+          (footprint "Original:Extension" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "C1")
+            (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu"))
+            (pad "2" smd rect (at 2.3 0) (size 0.8 0.8) (layers "F.Paste"))
+            (fp_rect (start 0.3 -0.2) (end 1.2 0.2) (stroke (width 0) (type default)) (fill yes) (layer "F.Cu"))
+            (fp_rect (start 1.1 -0.2) (end 2.2 0.2) (stroke (width 0) (type default)) (fill yes) (layer "F.Cu"))))"#;
+        let project = import(super::super::import(MECHANICAL_SCHEMATIC, "Chained copper arts").unwrap(), source).unwrap().project;
+        let definition = project.board.definitions.values().next().unwrap();
+        assert_eq!(definition.layer_artwork.len(), 2);
+        let board = project.boards().next().unwrap();
+        let placement = board.footprints().next().unwrap();
+        assert_eq!(placement.user_graphics.len(), 2);
+        assert!(board.fabrication_outputs().is_ok());
     }
 
     #[test]
@@ -3401,12 +3521,16 @@ mod tests {
         let unrelated = r#"(pad "3" smd rect (at 1.8 0) (size 1 1) (layers "F.Cu"))"#;
         for (extra, expected) in [
             (String::new(), "has disconnected pads"),
-            (bridge.to_owned(), "cannot yet be evaluated"),
+            (bridge.to_owned(), ""),
             (format!("{bridge} {unrelated}"), "touches copper outside its declared pad group"),
         ] {
             let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Tie geometry").unwrap(), &source.replace("EXTRA", &extra)).unwrap();
             let board = imported.project.boards().next().unwrap();
-            assert!(board.copper_shorts().unwrap_err().contains(expected));
+            if expected.is_empty() {
+                assert!(board.copper_shorts().is_ok());
+            } else {
+                assert!(board.copper_shorts().unwrap_err().contains(expected));
+            }
         }
     }
 
@@ -3420,12 +3544,16 @@ mod tests {
             (pad "2" smd rect (at 1 0) (size 1 1) (layers "F.Cu"))
             (fp_rect (start -0.75 -0.2) (end 0.75 0.2) (stroke (width 0) (type default)) (fill yes) (layer "F.Cu")))
           (arc (start 7 Y) (mid 10 MID) (end 13 Y) (width 0.25) (layer "F.Cu") (net 0)))"#;
-        for (y, mid, expected, touches) in [("13", "10", "touches routed copper", true), ("14", "11", "cannot yet be evaluated", false)] {
+        for (y, mid, expected, touches) in [("13", "10", "touches routed copper", true), ("14", "11", "", false)] {
             let input = source.replace("MID", mid).replace("Y", y);
             let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Tie route contact").unwrap(), &input).unwrap();
             let board = imported.project.boards().next().unwrap();
             assert_eq!(board.arc_tracks().len(), 1);
-            assert!(board.copper_shorts().unwrap_err().contains(expected));
+            if expected.is_empty() {
+                assert!(board.copper_shorts().is_ok());
+            } else {
+                assert!(board.copper_shorts().unwrap_err().contains(expected));
+            }
             let route = board.arc_tracks()[0].id.to_string();
             let mut session = crate::Session::default();
             session.open_snapshot(imported.project);

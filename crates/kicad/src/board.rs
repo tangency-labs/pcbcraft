@@ -70,10 +70,12 @@ pub struct Footprint {
     pub net_tie_pad_groups: Vec<Vec<String>>,
     /// Source pad-number groups connected inside the mounted component.
     pub jumper_pad_groups: Vec<Vec<String>>,
+    /// Whether the source explicitly treats repeated physical pad numbers as a jumper.
     pub duplicate_pad_numbers_are_jumpers: bool,
     pub artwork: Vec<Artwork>,
     pub fields: Vec<Field>,
     pub models: Vec<assets::BodyModel>,
+    /// Successfully decoded inline reference-image records.
     pub images: Vec<assets::ReferenceImage>,
     /// Aperture overrides shared by the footprint's pads.
     pub process_clearances: ProcessClearances,

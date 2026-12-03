@@ -313,7 +313,7 @@ impl Land {
     /// Derive the outer copper contour, which also bounds a pad's contained plated hole.
     /// Routing clearance treats the entire land as occupied, including the enclosed opening.
     pub(super) fn contour(&self) -> PadContour {
-        if let Some(super::view::AnalyticLand(regions)) = &self.analytic {
+        if let Some(super::view::AnalyticLand { regions, .. }) = &self.analytic {
             return PadContour::from_regions(regions.clone(), self.center);
         }
         PadContour::pad(self.center, self.corners, &self.shape, self.corner_radius_nm, self.size_nm)

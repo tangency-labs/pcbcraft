@@ -55,6 +55,7 @@ pub struct CircleLand {
 }
 
 impl Geometry {
+    /// Collect straight filled primitives for lowering. The resulting contour and anchor still need validation.
     pub fn polygon_land(&self) -> Option<PolygonLand> {
         let (first, rest) = self.primitives.split_first()?;
         let points = |piece: &Primitive| match &piece.shape {
@@ -72,6 +73,7 @@ impl Geometry {
         Some(PolygonLand { anchor: self.anchor, points, stroke_nm: first.stroke_nm, additional })
     }
 
+    /// Recognize a single round primitive when its diameter is exact. The caller checks anchor coverage.
     pub fn circle_land(&self) -> Option<CircleLand> {
         let [Primitive { shape: Shape::Circle { center, end }, stroke_nm, filled: true }] = self.primitives.as_slice() else { return None };
         let dx = i128::from(end.x_nm) - i128::from(center.x_nm);
@@ -85,6 +87,7 @@ impl Geometry {
     }
 }
 
+/// Decode the complete record. An unsupported option or primitive prevents partial conversion.
 pub(super) fn read(node: &Node<'_>) -> Option<Geometry> {
     if ["chamfer", "chamfer_ratio", "rect_delta"].iter().any(|key| node.child(key).is_some()) {
         return None;
@@ -135,6 +138,7 @@ fn straight_vertices(points: &[Point]) -> Option<Vec<Point>> {
     (points.len() >= 3).then_some(points)
 }
 
+/// Accept supported filled and stroked shapes with each required coordinate present.
 fn primitive(node: &Node<'_>) -> Option<Primitive> {
     let at = |key| unique(node, key).ok().flatten().filter(|row| row.args().len() == 2).and_then(point);
     let stroke_nm = nm(required_word(node, "width").ok()?.parse().ok()?)?;

@@ -592,7 +592,8 @@ impl RectPad {
     /// Require an enclosed anchor for SMD polygons and exactly one enclosed opening on plated pads.
     pub(crate) fn valid(&self) -> bool {
         let land = self.land();
-        if self.shape.has_paste_anchor_addback()
+        if !land.continuous_copper()
+            || self.shape.has_paste_anchor_addback()
             || self.opposite_copper.as_ref().is_some_and(|land| land.shape.has_paste_anchor_addback())
             || self.process.is_some_and(|process| !process.valid())
             || !super::post_machining::valid(&self.machining, self.drill_nm)

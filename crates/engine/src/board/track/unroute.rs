@@ -110,6 +110,13 @@ async fn prepare(project: &Project, target: BoardTarget, params: &Value) -> Prep
     report.insert("removed".into(), Value::Object(removed));
     report.insert("requested".into(), json!({"from":params["from"],"to":params["to"]}));
     report.insert("unrouted".into(), Value::Array(unrouted));
+    if let Some(candidate) = &candidate
+        && super::has_placed_net_ties(candidate)
+    {
+        let view = candidate.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+        let geometry = crate::board::clearance::BoardGeometry::try_with_arcs(view).map_err(CommandError::InvalidParams)?;
+        super::validate_tie_contacts(project, target, &geometry, &BTreeSet::new(), &BTreeSet::new())?;
+    }
     Ok((candidate.filter(|_| !dry_run), Value::Object(report)))
 }
 
@@ -260,6 +267,7 @@ struct Cut {
 /// Find a removable arm on a stable shortest contact path, reserving the paths back to `to`
 /// from every other pad. Refuse alternate routes or collateral breaks instead of cutting more
 /// than the selected arm. Validate before the deletion code sees any IDs.
+/// Find candidate deletions on the captured board and refuse cuts that would break another connection.
 async fn plan(view: BoardView<'_>, from: &Value, to: &Value) -> Result<Cut, CommandError> {
     let mut lands = Vec::new();
     let addresses = [from, to].map(|value| (value["footprint"].as_str(), value["pad"].as_str()));

@@ -111,7 +111,8 @@ impl Contour {
 
     /// Normalize numerical equality for comparisons involving a circular sweep.
     pub(super) fn clearance_gap(&self, other: &Self, gap: f64, required: f64) -> f64 {
-        if (self.arc.is_some() || other.arc.is_some() || self.regions.is_some() || other.regions.is_some())
+        if gap != f64::MIN_POSITIVE
+            && (self.arc.is_some() || other.arc.is_some() || self.regions.is_some() || other.regions.is_some())
             && (gap - required).abs() <= CONTACT_TOLERANCE_NM
         {
             required
@@ -212,10 +213,11 @@ impl Contour {
 
     /// Copper separation in nanometers. Zero or negative means contact; containment may return
     /// zero. Arc pairs normalize numerical tangency using the documented arc contact tolerance.
+    /// If a resolved query fails, return a positive sentinel that fails clearance without proving contact.
     pub fn gap(&self, other: &Self) -> f64 {
         if let Some((regions, candidate)) = self.region_pair(other) {
-            // An indeterminate distance must not grant a clearance exemption.
-            return self.clearance_gap(other, candidate.gap_to_region(regions).unwrap_or(0.0), 0.0);
+            // A failed measurement neither proves contact nor clears any positive spacing.
+            return candidate.gap_to_region(regions).map_or(f64::MIN_POSITIVE, |gap| self.clearance_gap(other, gap, 0.0));
         }
         let arc_gap = match (self.arc_geometry(), other.arc_geometry()) {
             (Some(a), Some(b)) => Some(a.arc_gap(b)),
@@ -243,10 +245,12 @@ impl Contour {
         self.gap(other) <= 0.
     }
 
+    /// Prefer the resolved operand where one is available and return the other as the candidate.
     fn region_pair<'a>(&'a self, other: &'a Self) -> Option<(&'a Regions, &'a Self)> {
         self.resolved_regions().map(|regions| (regions, other)).or_else(|| other.resolved_regions().map(|regions| (regions, self)))
     }
 
+    /// Compare physical material in nanometres. Missing material or an unsupported query returns an error.
     fn gap_to_region(&self, regions: &Regions) -> pcbcraft_geometry::Result<f64> {
         let gap = if let Some(other) = self.resolved_regions() {
             regions.material_gap_nm(other)?
