@@ -1042,3 +1042,62 @@ fn a_net_locality_polygon_pad_same_anchor_refuses_affected_short() {
         assert!(marked, "{ops:?}");
     }
 }
+
+/// A verified net tie may join its two intended nets by direct pad contact. Relation island
+/// checks on the budgeted copper job and on the synchronous command omit that tie edge, as the
+/// copper short checks do, so routing onto a tie pad is not an affected short. Without the tie
+/// declaration the same touching pads still refuse atomically on both paths.
+#[test]
+fn a_net_locality_direct_net_tie_contact_is_not_an_affected_short() {
+    use crate::board::{definition::PadShape, pad_groups::Group};
+    for (tied, prepared) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut s = routed_fixture();
+        let mut project = s.snapshot().unwrap();
+        let board = Arc::make_mut(&mut Arc::make_mut(&mut project).board);
+        let key = board.footprints()[0].key().unwrap();
+        let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+        if tied {
+            definition.net_ties = vec![Group { id: "bridge".into(), pads: vec!["1".into(), "2".into()] }];
+        }
+        let first = definition.pads.iter().position(|pad| pad.number == "1").unwrap();
+        let second = definition.pads.iter().position(|pad| pad.number == "2").unwrap();
+        let lead = &mut definition.pads[first];
+        (lead.rotation, lead.shape, lead.corner_radius_nm) = (0, PadShape::Rectangle, 0);
+        assert!(lead.width_nm > 120_000, "the route must stay clear of the second pad");
+        // Overlap the second pad by 10 um toward the footprint origin.
+        let step = if lead.center.x_nm > 0 { 10_000 - lead.width_nm } else { lead.width_nm - 10_000 };
+        let mut touching = lead.clone();
+        touching.number = definition.pads[second].number.clone();
+        touching.center.x_nm += step;
+        definition.pads[second] = touching;
+        s.open_snapshot(project);
+
+        let reference = pick(&mut s, 0, "pad.center", Some("1"));
+        add(&mut s, "horizontal", origin(), reference);
+        let ((_, p1), (_, p2)) = (pad(&s, 0, "1"), pad(&s, 0, "2"));
+        let nets: Vec<_> = view(&s).footprints().next().unwrap().pads.iter().map(|pad| pad.net_membership).collect();
+        assert!(nets.iter().all(Option::is_some) && nets[0] != nets[1], "the tie joins two intended nets: {nets:?}");
+        // Route away from the second pad, so the track touches the first pad only.
+        let end = Point { x_nm: p1.x_nm + 2 * (p1.x_nm - p2.x_nm), y_nm: p1.y_nm + 2 * (p1.y_nm - p2.y_nm) };
+        let params = json!({"layer":copper_layers(&s)[0],"width_nm":100_000,"points":[p1,end],"expected_revision":s.revision()});
+        let (revision, tracks) = (s.revision(), view(&s).tracks().len());
+        let attempt = |s: &mut Session| -> Result<Value, crate::CommandError> {
+            if prepared {
+                let mut job = s.prepare_copper_edit(crate::ADD_TRACKS, &params)?;
+                while !job.step(64) {}
+                let edit = job.take_result()?.expect("a finished job holds its result");
+                s.commit_copper_edit(edit).map(Value::from)
+            } else {
+                s.execute(crate::ADD_TRACKS, &params)
+            }
+        };
+        if tied {
+            attempt(&mut s).unwrap();
+            assert_eq!(s.revision(), revision + 1);
+            assert_eq!(view(&s).tracks().len(), tracks + 1);
+        } else {
+            let error = unchanged(&mut s, attempt);
+            assert_eq!(error.details()["reason"], "affected_short", "{error:?}");
+        }
+    }
+}

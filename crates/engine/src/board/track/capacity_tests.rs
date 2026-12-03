@@ -159,8 +159,8 @@ fn pairwise_and_indexed_islands_agree_around_the_switch_size() {
         let copper_items = CopperItems { lands: &lands, tracks: &tracks, vias: &vias, arcs: &[] };
         assert_eq!(build_islands(copper_items, None), Ok(expected.clone()));
         assert_eq!(build_islands(copper_items, Some(&DirectPadTies::default())), Ok(pads.clone()));
-        assert_eq!(IslandBuilder::complete(&lands, &tracks, &vias, false).finish(&lands, &tracks, &vias), expected);
-        assert_eq!(IslandBuilder::complete(&lands, &tracks, &vias, true).finish(&lands, &tracks, &vias), pads);
+        assert_eq!(IslandBuilder::complete(&lands, &tracks, &vias, None).finish(&lands, &tracks, &vias), expected);
+        assert_eq!(IslandBuilder::complete(&lands, &tracks, &vias, Some(&DirectPadTies::default())).finish(&lands, &tracks, &vias), pads);
         for pairwise in [true, false] {
             for budget in [1, 7, usize::MAX] {
                 let mut builder = IslandBuilder::new(&lands, &tracks, &vias).on_path(pairwise);

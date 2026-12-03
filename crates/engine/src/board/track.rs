@@ -872,12 +872,15 @@ impl IslandBuilder {
 
     /// Finish native contact enumeration, reusing the same contour bounds, index and roots
     /// for the optional direct pad pass instead of enumerating all pairs with X overlap.
-    /// The caller still decides which groups to check before publishing any edit.
-    pub(super) fn complete(lands: &[Land], tracks: &[Track], vias: &[Via], join_pad_pairs: bool) -> Self {
+    /// With `pad_contacts`, direct pad pairs are joined except intentional edges of verified
+    /// placed net ties, as in the copper short checks. The caller still decides which groups
+    /// to check before publishing any edit.
+    pub(super) fn complete(lands: &[Land], tracks: &[Track], vias: &[Via], pad_contacts: Option<&DirectPadTies>) -> Self {
         let mut builder = Self::new(lands, tracks, vias);
         while !builder.step(usize::MAX) {}
-        if join_pad_pairs {
+        if let Some(ties) = pad_contacts {
             builder.begin_pad_contacts();
+            builder.install_direct_pad_ties(lands, ties);
             while !builder.step_pads(lands.len(), usize::MAX) {}
         }
         builder

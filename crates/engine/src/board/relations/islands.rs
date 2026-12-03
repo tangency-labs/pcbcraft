@@ -388,7 +388,11 @@ pub(super) fn check_with(
     let groups: &[Vec<usize>] = if let Some(contacts) = precomputed {
         contacts.groups
     } else {
-        let contacts = track::IslandBuilder::complete(&after.lands, after.tracks, after.vias, true);
+        let ties = candidate
+            .board_target()
+            .and_then(|target| candidate.board_view(target))
+            .map_or_else(Default::default, board::pad_groups::DirectPadTies::capture);
+        let contacts = track::IslandBuilder::complete(&after.lands, after.tracks, after.vias, Some(&ties));
         #[cfg(test)]
         super::probes::hit(super::probes::Op::FinalPadWork {
             pads: after.lands.len(),
