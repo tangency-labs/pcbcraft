@@ -1284,6 +1284,29 @@ fn named_reference_copper_check_locates_and_rejects_a_stale_fill() {
         std::thread::yield_now();
     }
     assert!(command(&mut h, "ui.at", json!({"window":0,"handle":locate})).is_err());
+    let group = &result["reference_copper"]["references"][0]["geometry"]["matching"][0];
+    let kind = if group["component"].get("copper").is_some() { "copper" } else { "zone-only" };
+    let wire_kind = if kind == "copper" { "copper" } else { "floating" };
+    let section = format!("reference_copper:matching:{}", front.as_str().unwrap());
+    let witness = format!("{section}:{kind}:{}", group["component"][wire_kind].as_u64().unwrap());
+    click_handle(&mut h, &section);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while command(&mut h, "ui.at", json!({"window":0,"handle":witness})).is_err() {
+        assert!(Instant::now() < deadline, "Matching witness did not appear");
+        tick(&mut h);
+    }
+    click_handle(&mut h, &witness);
+    let state = h.state();
+    let marker = state.views.active.board.reference_check.location(&state.session, target, selection).unwrap();
+    assert_eq!(marker.marker, crate::board_reference_check::Marker::MaterialWitness);
+    assert_eq!(json!(marker.bounds_nm), group["bounds_nm"]);
+    assert_eq!(json!(marker.zone), group["zone"]);
+    assert_eq!(state.views.active.board.tracks.selected, [track].into());
+    let before_unfill = encode_documents(state.session.snapshot().unwrap()).unwrap();
+    execute(&mut h, UNFILL_ZONES, json!({"board":board}));
+    let state = h.state();
+    assert!(state.views.active.board.reference_check.location(&state.session, target, selection).is_none());
+    assert_eq!(encode_documents(state.session.snapshot().unwrap()).unwrap(), before_unfill);
 }
 
 /// Build the four-layer transition through authored commands, including an accepted signal-net

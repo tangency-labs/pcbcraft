@@ -202,8 +202,12 @@ fn paint_reference_location(
     // Outline the box without filling it or marking a point: matching copper can lie inside it.
     let bounds = reference_range_rect(camera, canvas, location.bounds_nm);
     if canvas.intersects(bounds) {
+        let color = match location.marker {
+            crate::board_reference_check::Marker::Finding => tokens.error,
+            crate::board_reference_check::Marker::MaterialWitness => tokens.accent,
+        };
         painter.rect_stroke(bounds, 0., egui::Stroke::new(3.5, tokens.board_canvas), egui::StrokeKind::Middle);
-        painter.rect_stroke(bounds, 0., egui::Stroke::new(1.5, tokens.error), egui::StrokeKind::Middle);
+        painter.rect_stroke(bounds, 0., egui::Stroke::new(1.5, color), egui::StrokeKind::Middle);
     }
 }
 
@@ -1978,7 +1982,12 @@ mod tests {
             )
             .unwrap();
         let board = session.project().unwrap().board_view(target).unwrap();
-        let location = Location { bounds_nm: [2_000_000., 500_000., 5_000_000., 2_500_000.], layer, zone: Some(zone) };
+        let location = Location {
+            bounds_nm: [2_000_000., 500_000., 5_000_000., 2_500_000.],
+            layer,
+            zone: Some(zone),
+            marker: crate::board_reference_check::Marker::Finding,
+        };
         let canvas = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 700.));
         let uncovered = Rect::from_min_max(egui::pos2(200., 0.), egui::pos2(700., 640.));
         for mirrored in [false, true] {

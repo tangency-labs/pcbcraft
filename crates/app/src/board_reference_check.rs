@@ -13,7 +13,7 @@ use pcbcraft_engine::{
     board::{
         fill::{
             IslandComponent,
-            coverage::{FillBasis, FindingKind, Method as GeometryMethod, NetBasis, State as CoverageState},
+            coverage::{Coverage, FillBasis, FindingKind, Method as GeometryMethod, NetBasis, State as CoverageState},
         },
         reference_check::{self, Evidence, Method, ResultRow, Side},
         reference_intent::{ManualReferenceNet, ReferenceNetBasis, ReferenceProfile},
@@ -32,6 +32,14 @@ pub(super) struct Location {
     pub bounds_nm: [f64; 4],
     pub layer: Uuid,
     pub zone: Option<Uuid>,
+    pub marker: Marker,
+}
+
+/// Separate positive material witnesses from deficit or diagnostic markers on the same canvas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Marker {
+    Finding,
+    MaterialWitness,
 }
 
 /// Existing Layout copper selection, not a separate picker or saved signal assignment.
@@ -600,6 +608,13 @@ impl State {
                             Method::ZoneFill => "Zone-fill coverage only; not an electrical return-path check.",
                             Method::FinishedMaterial => "Modeled finished copper only; not an electrical return-path check.",
                         }));
+                        if let Some(shared) = shared_zone_component(&report.references) {
+                            ui.label(shell::dim(if shared {
+                                "Both sides are covered by the same modeled fill group."
+                            } else {
+                                "The sides are covered by different modeled fill groups."
+                            }));
+                        }
                         findings_scroll(ui, |ui| {
                             for row in &report.references {
                                 show_reference(ui, board, row, "reference_copper", &display_net, &mut focus);
@@ -648,6 +663,22 @@ fn findings_scroll(ui: &mut Ui, rows: impl FnOnce(&mut Ui)) {
 /// Resolve only the addressed reference layer, never an inferred neighbor.
 fn layer_name(board: BoardView<'_>, id: Uuid) -> &str {
     board.setup().and_then(|setup| setup.layers().iter().find(|layer| layer.id == id)).map_or("Reference layer", |layer| layer.name.as_str())
+}
+
+/// Compare only complete, single-group zone coverage on both sides of this one track.
+/// Group IDs are meaningful only within this report's shared retained fill, and never name anchors.
+fn shared_zone_component(rows: &[ResultRow]) -> Option<bool> {
+    let [first, second] = rows else { return None };
+    if first.side == second.side || first.reference.layer == second.reference.layer || first.reference.net != second.reference.net {
+        return None;
+    }
+    let component = |row: &ResultRow| {
+        let Evidence::Evaluated { geometry } = &row.evidence else { return None };
+        let [group] = geometry.matching.as_slice() else { return None };
+        (geometry.method == GeometryMethod::ProjectedTrackCapsuleZoneFill && geometry.state == CoverageState::Covered && !geometry.evidence_truncated)
+            .then_some(group.component)
+    };
+    Some(component(first)? == component(second)?)
 }
 
 /// Render one projected track comparison and its exact engine findings, independent of whether
@@ -699,13 +730,6 @@ fn show_reference(
                     FillBasis::Ready => "Uses current retained zone fill",
                 }));
             }
-            if !geometry.matching.is_empty() {
-                let floating = geometry.matching.iter().filter(|group| matches!(group.component, IslandComponent::Floating(_))).count();
-                ui.label(shell::dim(format!(
-                    "Matching groups shown: {} touching modeled pad/track/via/arc copper, {floating} zone-only. No return anchor is proven.",
-                    geometry.matching.len() - floating
-                )));
-            }
             for (index, finding) in geometry.findings.iter().enumerate() {
                 let (label, zone) = match &finding.kind {
                     FindingKind::MissingExpected if finished => ("Show missing-copper range".into(), None),
@@ -719,14 +743,36 @@ fn show_reference(
                 };
                 let handle = format!("{prefix}:locate:{}:{index}", row.reference.layer);
                 if controls::named_button(ui, true, label, handle).clicked() {
-                    *focus = Some(Location { bounds_nm: finding.bounds_nm, layer: row.reference.layer, zone });
+                    *focus = Some(Location { bounds_nm: finding.bounds_nm, layer: row.reference.layer, zone, marker: Marker::Finding });
                 }
             }
+            show_matching_groups(ui, row.reference.layer, prefix, geometry, focus);
             if geometry.evidence_truncated {
                 ui.label(shell::dim("Some findings or matching groups were omitted."));
             }
         }
     }
+}
+
+/// Reveal each reported matching overlap and its representative zone, without selecting or editing it.
+fn show_matching_groups(ui: &mut Ui, layer: Uuid, prefix: &str, geometry: &Coverage, focus: &mut Option<Location>) {
+    if geometry.matching.is_empty() {
+        return;
+    }
+    let handle = format!("{prefix}:matching:{layer}");
+    let title = format!("Matching fill groups ({})", geometry.matching.len());
+    controls::named_collapsing(ui, &handle, &title, false, None, handle.clone(), |ui| {
+        for group in &geometry.matching {
+            let (kind, id, detail) = match group.component {
+                IslandComponent::Copper(id) => ("copper", id, "touches modeled pad, track, via or arc copper"),
+                IslandComponent::Floating(id) => ("zone-only", id, "no modeled pad, track, via or arc copper"),
+            };
+            let button = format!("Show {kind} group {id}");
+            if controls::named_button(ui, true, button, format!("{handle}:{kind}:{id}")).on_hover_text(detail).clicked() {
+                *focus = Some(Location { bounds_nm: group.bounds_nm, layer, zone: Some(group.zone), marker: Marker::MaterialWitness });
+            }
+        }
+    });
 }
 
 /// Present topology, local contact and each leg separately: none proves a complete return path.
@@ -801,7 +847,7 @@ fn show_contact(ui: &mut Ui, board: BoardView<'_>, side: &transition::ContactSid
     ui.label(shell::dim(format!("{} · {status}", layer_name(board, layer))));
     let handle = format!("reference_copper:transition:return:locate:{}:{}:{layer}", side.track, side.side.as_str());
     if controls::named_button(ui, true, label, handle).clicked() {
-        *focus = Some(Location { bounds_nm, layer, zone: Some(side.piece.zone) });
+        *focus = Some(Location { bounds_nm, layer, zone: Some(side.piece.zone), marker: Marker::MaterialWitness });
     }
 }
 
@@ -869,4 +915,46 @@ fn pick<'a>(ui: &mut Ui, handle: &str, label: &str, options: impl IntoIterator<I
 /// Resolve the current label without searching or coercing any other identity.
 fn net_name(nets: &[(Uuid, String)], net: Uuid) -> Option<&str> {
     nets.binary_search_by_key(&net, |(id, _)| *id).ok().map(|index| nets[index].1.as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pcbcraft_engine::board::{fill::coverage::MatchingComponent, reference_intent::ReferenceTarget};
+
+    /// Equal counts (or equal numeric IDs from different namespaces) cannot stand in for a group.
+    #[test]
+    fn reference_component_summary_requires_complete_comparable_witnesses() {
+        let row = |side, layer, component| ResultRow {
+            side,
+            reference: ReferenceTarget { layer: Uuid::from_u128(layer), net: Uuid::from_u128(3) },
+            evidence: Evidence::Evaluated {
+                geometry: Coverage {
+                    method: GeometryMethod::ProjectedTrackCapsuleZoneFill,
+                    state: CoverageState::Covered,
+                    projected_bounds_nm: [0., 0., 1., 1.],
+                    findings: vec![],
+                    matching: vec![MatchingComponent { zone: Uuid::from_u128(layer + 3), component, bounds_nm: [0., 0., 1., 1.] }],
+                    evidence_truncated: false,
+                    fill_basis: None,
+                    net_basis: None,
+                },
+            },
+        };
+        let above = |component| row(Side::Above, 1, component);
+        let below = |component| row(Side::Below, 2, component);
+        assert_eq!(shared_zone_component(&[above(IslandComponent::Copper(1)), below(IslandComponent::Copper(2))]), Some(false));
+        assert_eq!(shared_zone_component(&[above(IslandComponent::Copper(1)), below(IslandComponent::Copper(1))]), Some(true));
+        assert_eq!(shared_zone_component(&[above(IslandComponent::Copper(1)), below(IslandComponent::Floating(1))]), Some(false));
+        let mut rows = [above(IslandComponent::Copper(1)), below(IslandComponent::Copper(1))];
+        let Evidence::Evaluated { geometry } = &mut rows[1].evidence else { unreachable!() };
+        geometry.evidence_truncated = true;
+        assert_eq!(shared_zone_component(&rows), None);
+        rows[1] = below(IslandComponent::Copper(1));
+        rows[1].reference.net = Uuid::nil();
+        assert_eq!(shared_zone_component(&rows), None);
+        rows[1] = below(IslandComponent::Copper(1));
+        rows[1].evidence = Evidence::Pending { reason: "fill pending".into() };
+        assert_eq!(shared_zone_component(&rows), None);
+    }
 }
