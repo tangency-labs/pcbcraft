@@ -1084,11 +1084,9 @@ mod tests {
         prepared
     }
 
-    /// A bridge-only tangency at zero clearance cannot enter history via either entry point.
-    /// A connected member may land on the bridge, but removing its independent pad contact
-    /// while leaving its bridge contact behind is rejected by candidate validation.
-    #[test]
-    fn route_preparation_checks_tie_contacts_against_final_independent_intent() {
+    /// The routed fixture with its first footprint's two pads joined by an authored net-tie
+    /// bridge, and the clearance rule set to zero.
+    fn tie_bridge_fixture() -> Session {
         use crate::board::{
             definition::USER_ARTWORK_FORMAT,
             pad_groups::Group,
@@ -1119,7 +1117,16 @@ mod tests {
         let mut rules = view(&s).effective_rules().values;
         rules.clearance_nm = 0;
         s.apply(SET_RULES, &json!({"board":view(&s).target.board,"rules":rules,"expected_revision":s.revision()})).unwrap();
+        s
+    }
 
+    /// A bridge-only tangency at zero clearance cannot enter history via either entry point.
+    /// A connected member may land on the bridge, but removing its independent pad contact
+    /// while leaving its bridge contact behind is rejected by candidate validation.
+    #[test]
+    fn route_preparation_checks_tie_contacts_against_final_independent_intent() {
+        let mut s = tie_bridge_fixture();
+        let point = |x_nm, y_nm| Point { x_nm, y_nm };
         let board = view(&s);
         let footprint = board.footprints().next().unwrap();
         let at = footprint.position;
@@ -1175,6 +1182,7 @@ mod tests {
 
         let mut malformed = s.snapshot().unwrap();
         let board = Arc::make_mut(&mut Arc::make_mut(&mut malformed).board);
+        let key = board.footprints()[0].key().unwrap();
         Arc::make_mut(board.definitions.get_mut(&key).unwrap()).layer_artwork.clear();
         s.open_snapshot(malformed);
         let context = s.copper_preparation(view(&s).target).unwrap();
@@ -1182,6 +1190,86 @@ mod tests {
         assert!(projection.step(1).err().unwrap().to_string().contains("disconnected pads"));
         assert!(projection.cached().err().unwrap().to_string().contains("disconnected pads"));
         assert!(s.apply(ADD_TRACKS, &params(&s)).unwrap_err().to_string().contains("disconnected pads"));
+    }
+
+    /// An active teardrop sends copper edits through the regeneration branch, which applies the
+    /// same tie-contact policy: a route onto the bridge and the deletion of a bridge member's
+    /// feeder are refused by the stepped job and by apply without touching the snapshot,
+    /// revision or history, while moving an unrelated teardropped via still publishes and
+    /// Undo restores both the via and its teardrop.
+    #[test]
+    fn teardrop_boards_check_tie_contacts_before_regeneration() {
+        use crate::board::{
+            setup::LayerPurpose,
+            teardrop::{EDIT_TEARDROPS, Length, Parameters, Record},
+        };
+
+        let mut s = tie_bridge_fixture();
+        let point = |x_nm, y_nm| Point { x_nm, y_nm };
+        let layer = copper_layers(&s)[0];
+        let board = view(&s).target.board;
+        let outline = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+        let corners = [point(-5_000_000, -5_000_000), point(25_000_000, -5_000_000), point(25_000_000, 45_000_000), point(-5_000_000, 45_000_000)];
+        s.apply(crate::ADD_DRAWING, &json!({"board":board,"layer":outline,"points":corners,"closed":true,"expected_revision":s.revision()})).unwrap();
+        let center = point(0, 20_000_000);
+        s.apply(ADD_VIA, &json!({"at":center,"via_diameter_nm":500_000,"via_drill_nm":300_000,"expected_revision":s.revision()})).unwrap();
+        let stub = [center, point(600_000, center.y_nm)];
+        s.apply(ADD_TRACKS, &json!({"layer":layer,"width_nm":100_000,"points":stub,"expected_revision":s.revision()})).unwrap();
+        let (via, track) = (view(&s).vias()[0].id, view(&s).tracks()[0].id);
+        let parameters = Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None };
+        let record = Record { id: Uuid::from_u128(0x7ea4), via, track, parameters };
+        let edits = json!({"add":[record],"remove":[]});
+        s.execute(EDIT_TEARDROPS, &json!({"board":board,"edits":edits,"expected_revision":s.revision()})).unwrap();
+        assert_eq!(view(&s).teardrops(), &[record]);
+
+        let (at, lead) = {
+            let board = view(&s);
+            let footprint = board.footprints().next().unwrap();
+            (footprint.position, footprint.pads.iter().find(|pad| pad.net_membership.is_some()).unwrap().center)
+        };
+        let tangent = point(at.x_nm, at.y_nm + 225_000);
+        let input = |s: &Session, points: &[Point]| json!({"layer":layer,"width_nm":250_000,"points":points,"expected_revision":s.revision()});
+        let state = |s: &Session| (s.snapshot().unwrap(), s.revision(), s.undo.len(), s.redo.len());
+        let unchanged = |s: &Session, (snapshot, revision, undo, redo): &(Arc<_>, u64, usize, usize)| {
+            assert!(Arc::ptr_eq(snapshot, &s.snapshot().unwrap()));
+            assert_eq!((s.revision(), s.undo.len(), s.redo.len()), (*revision, *undo, *redo));
+        };
+        let refused = |error: CommandError| assert!(error.to_string().contains("unauthorized contact with net tie"), "{error}");
+
+        let crossing = input(&s, &[point(at.x_nm, at.y_nm + 1_000_000), tangent]);
+        let before = state(&s);
+        let mut job = s.prepare_interactive_route_with(&s.copper_preparation(view(&s).target).unwrap(), &crossing).unwrap();
+        while !job.step(1) {}
+        refused(job.take_result().err().unwrap());
+        refused(s.apply(ADD_TRACKS, &crossing).unwrap_err());
+        unchanged(&s, &before);
+
+        let high = at.y_nm + 1_000_000;
+        s.apply(ADD_TRACKS, &input(&s, &[lead, point(lead.x_nm, high), point(at.x_nm, high), tangent])).unwrap();
+        assert_eq!(view(&s).teardrops(), &[record]);
+        let feeder = view(&s).tracks().iter().find(|track| track.start == lead || track.end == lead).unwrap().id;
+        let delete = json!({"tracks":[feeder],"expected_revision":s.revision()});
+        let before = state(&s);
+        let mut job = s.prepare_copper_edit(DELETE_TRACKS, &delete).unwrap();
+        while !job.step(1) {}
+        refused(job.take_result().err().unwrap());
+        refused(s.apply(DELETE_TRACKS, &delete).unwrap_err());
+        unchanged(&s, &before);
+
+        let target = view(&s).target;
+        let original = record.on(target).derive(view(&s)).unwrap();
+        let bytes = encode_documents(s.snapshot().unwrap()).unwrap();
+        let revision = s.revision();
+        let (dx, dy) = (400_000, 200_000);
+        s.apply(MOVE_TRACKS, &json!({"tracks":[track],"vias":[via],"dx_nm":dx,"dy_nm":dy,"expected_revision":revision})).unwrap();
+        assert_eq!(s.revision(), revision + 1);
+        assert_eq!(view(&s).vias()[0].at, point(center.x_nm + dx, center.y_nm + dy));
+        assert_eq!(view(&s).teardrops(), &[record]);
+        let moved = record.on(target).derive(view(&s)).unwrap();
+        assert_eq!(moved.vertices, original.vertices.map(|p| point(p.x_nm + dx, p.y_nm + dy)));
+        s.apply("edit.undo", &Value::Null).unwrap();
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
+        assert_eq!(record.on(target).derive(view(&s)), Ok(original));
     }
     /// Preparation and abandoned work preserve the exact snapshot, bytes and history; publication
     /// adopts the validated candidate once and ordinary Undo restores the original document.
