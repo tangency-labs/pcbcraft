@@ -472,7 +472,7 @@ mod tests {
         let entry = source_project(&root);
         let before = files(&root.join("source"));
         let opened = load_project(&entry, SessionScope::Edit).unwrap();
-        let read = pcbcraft_storage::open(&entry).unwrap();
+        let (read, _) = pcbcraft_storage::in_place::open(&entry).unwrap();
         assert!(!Arc::ptr_eq(&prepare_opened(Arc::clone(&read)).unwrap(), &read), "the fixture should need an opening upgrade");
         let mut session = headless(SessionScope::Edit, Some(entry.as_path()), Some(opened));
         let written = save(&mut session);
