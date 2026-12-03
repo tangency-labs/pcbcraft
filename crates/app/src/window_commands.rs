@@ -1815,7 +1815,15 @@ mod live {
         });
         // Added outside the literal above, which is near serde_json's macro recursion limit.
         // A proposed open dialog with no dialog in the app (pin remap preview) reports null.
-        inspection["dialog"] = if dialog_open { app.dialog_report().map_or(Value::Null, |report| report.to_json()) } else { Value::Null };
+        // The dialog report is desktop-only, like live control; the browser build reports null.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            inspection["dialog"] = if dialog_open { app.dialog_report().map_or(Value::Null, |report| report.to_json()) } else { Value::Null };
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            inspection["dialog"] = Value::Null;
+        }
         inspection
     }
 

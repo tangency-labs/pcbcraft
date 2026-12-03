@@ -931,6 +931,40 @@ impl LiveEditor<'_> {
         let pin_remap_review = command == "app.library_pin_remap" && matches!(app.dialog, Dialog::LibraryPinRemap(_));
         app.editor_blocker(item_delete_review || pin_remap_review)
     }
+
+    /// Why the editor cannot run `command` now, in the order the GUI would stop it, with the
+    /// dialog, file job or project action when that is what holds it. `None` lets it run.
+    fn refuse(&self, command: &str) -> Option<(String, Option<crate::dialog_report::Blocker>)> {
+        let app = &*self.app;
+        if app.automation.busy() {
+            return Some(("Wait for the queued UI input to complete, or cancel it, before running another command".into(), None));
+        }
+        if let Some(reason) = app.library_sources.command_refusal(command) {
+            return Some((reason.into(), None));
+        }
+        // Footprint apply is a PCB command, not a member of the `library.*` family.
+        if command == APPLY_FOOTPRINT_REVISION && (app.library_sources.mutating() || app.library_sources.installing()) {
+            return Some(("Finish the current library folder operation before changing its sources or editors".into(), None));
+        }
+        if app.library_editors.publisher.busy()
+            && matches!(command, pcbcraft_engine::library::sources::LOAD | pcbcraft_engine::library::sources::REMOVE | "app.library_source")
+        {
+            return Some(("Finish the current publication before changing library sources".into(), None));
+        }
+        if app.views.editing_text() {
+            return Some((format!("Finish the current text edit before running `{command}`"), None));
+        }
+        if let Some(blocker) = self.modal_blocker(command) {
+            return Some((blocker.message(command), Some(blocker)));
+        }
+        if app.parts.is_modal() && !matches!(command, "window.set_catalog_mode" | "window.set_panel") {
+            return Some((format!("Close the Parts Catalog or switch it to compact mode before running `{command}`"), None));
+        }
+        if pcbcraft_engine::replaces_project(command) && app.files.dirty(&app.session) {
+            return Some(("The open project has unsaved changes. Save or discard them in the editor before replacing the project.".to_owned(), None));
+        }
+        None
+    }
 }
 
 impl Editor for LiveEditor<'_> {
@@ -964,42 +998,13 @@ impl Editor for LiveEditor<'_> {
     /// New Project waits for unsaved changes to be saved or
     /// discarded in the editor, which is where the GUI asks.
     fn refusal(&self, command: &str) -> Option<String> {
-        let app = &*self.app;
-        if app.automation.busy() {
-            return Some("Wait for the queued UI input to complete, or cancel it, before running another command".into());
-        }
-        if let Some(reason) = app.library_sources.command_refusal(command) {
-            return Some(reason.into());
-        }
-        // Footprint apply is a PCB command, not a member of the `library.*` family.
-        if command == APPLY_FOOTPRINT_REVISION && (app.library_sources.mutating() || app.library_sources.installing()) {
-            return Some("Finish the current library folder operation before changing its sources or editors".into());
-        }
-        if app.library_editors.publisher.busy()
-            && matches!(command, pcbcraft_engine::library::sources::LOAD | pcbcraft_engine::library::sources::REMOVE | "app.library_source")
-        {
-            return Some("Finish the current publication before changing library sources".into());
-        }
-        if app.views.editing_text() {
-            return Some(format!("Finish the current text edit before running `{command}`"));
-        }
-        if let Some(blocker) = self.modal_blocker(command) {
-            return Some(blocker.message(command));
-        }
-        if app.parts.is_modal() && !matches!(command, "window.set_catalog_mode" | "window.set_panel") {
-            return Some(format!("Close the Parts Catalog or switch it to compact mode before running `{command}`"));
-        }
-        if pcbcraft_engine::replaces_project(command) && app.files.dirty(&app.session) {
-            return Some("The open project has unsaved changes. Save or discard them in the editor before replacing the project.".to_owned());
-        }
-        None
+        self.refuse(command).map(|(reason, _)| reason)
     }
 
     /// Carry the dialog, file job or project action that refused `command` in `details`
     /// (`blocker`, plus `dialog` for a dialog). Earlier refusals keep empty details.
     fn refusal_failure(&self, command: &str) -> Option<Failure> {
-        let reason = self.refusal(command)?;
-        let blocker = self.modal_blocker(command).filter(|blocker| blocker.message(command) == reason);
+        let (reason, blocker) = self.refuse(command)?;
         let failure = Failure::new(ErrorCode::Unavailable, reason);
         Some(match blocker {
             Some(blocker) => failure.with_details(blocker.details()),
