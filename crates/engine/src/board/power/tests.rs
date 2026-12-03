@@ -439,4 +439,802 @@ mod command {
         assert_eq!(report["segments_omitted"], 2);
         assert_eq!(report["findings_omitted"], 2);
     }
+
+    /// Commands and fixtures for the voltage-drop analysis. All copper enters
+    /// through the shared commands; thicknesses come from the setup command.
+    mod drop_command {
+        use crate::{
+            ADD_TRACKS, REFILL_ZONES, SET_BOARD_SETUP,
+            board::{
+                power::resolve_net_membership,
+                track::tests::{copper_layers, routed_fixture, view},
+            },
+            nets::{ClassTarget, State},
+        };
+        use serde_json::{Value, json};
+
+        /// Both copper strata at 35 µm and the dielectric at 1.55 mm, so tracks and
+        /// barrel distances are all known.
+        fn known_thickness(session: &mut crate::Session, board: uuid::Uuid) {
+            let project = session.project().unwrap();
+            let mut setup = serde_json::to_value(project.board.setup.as_ref().unwrap()).unwrap();
+            for stratum in setup["stackup"]["strata"].as_array_mut().unwrap() {
+                if stratum["kind"] == "copper" {
+                    stratum["thickness_nm"] = json!(35_000);
+                    stratum["thickness_basis"] = json!("nominal");
+                } else {
+                    stratum["thickness_nm"] = json!(1_550_000);
+                }
+            }
+            if setup["stackup"].get("layer_groups").is_none() {
+                setup["stackup"]["layer_groups"] = json!([]);
+            }
+            session.apply(SET_BOARD_SETUP, &json!({"board":board,"setup":setup,"expected_revision":session.revision()})).unwrap();
+        }
+
+        /// The pads of the fixture's three-pad nets, sorted along x, with their
+        /// membership, their persistent target and their centers.
+        fn net_pads(session: &crate::Session) -> (usize, Vec<(i64, Value, crate::schematic::Point)>, Value) {
+            let mut by_net: std::collections::BTreeMap<usize, Vec<(i64, Value, crate::schematic::Point)>> = std::collections::BTreeMap::new();
+            for footprint in view(session).footprints() {
+                for pad in footprint.pads {
+                    if let Some(membership) = pad.net_membership {
+                        by_net.entry(membership).or_default().push((pad.center.x_nm, json!({"footprint":footprint.id,"pad":pad.number}), pad.center));
+                    }
+                }
+            }
+            let (membership, mut pads) = by_net.into_iter().find(|(_, pads)| pads.len() >= 3).expect("the fixture places a three-pad net");
+            pads.sort_by_key(|(x, _, _)| *x);
+            let project = session.project().unwrap();
+            let board_view = view(session);
+            let record = project
+                .net_registry
+                .records
+                .iter()
+                .filter(|record| matches!(record.state, State::Active {}))
+                .find(|record| {
+                    let target = json!({"kind":"persistent","project":project.id,"scope":project.net_scope(),"net":record.id});
+                    let parsed = ClassTarget::parse(&target).unwrap();
+                    matches!(resolve_net_membership(project, board_view, &parsed), Ok((resolved, _)) if resolved == membership)
+                })
+                .expect("the pads belong to an active net");
+            let target = json!({"kind":"persistent","project":project.id,"scope":project.net_scope(),"net":record.id});
+            (membership, pads, target)
+        }
+
+        /// Route a U-shaped 0.2 mm path between the outer pads of the chosen net.
+        fn routed_path() -> (crate::Session, Value, Value, Value, Value) {
+            let mut session = routed_fixture();
+            let board = view(&session).target.board;
+            let layer = copper_layers(&session)[0];
+            known_thickness(&mut session, board);
+            let (membership, pads, target) = net_pads(&session);
+            let (source, load, spare) = (pads[0].1.clone(), pads[2].1.clone(), pads[1].1.clone());
+            let (a, b) = (pads[0].2, pads[2].2);
+            let low = a.y_nm - 3_000_000;
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layer,"points":[
+                        {"x_nm":a.x_nm,"y_nm":a.y_nm},{"x_nm":a.x_nm,"y_nm":low},
+                        {"x_nm":b.x_nm,"y_nm":low},{"x_nm":b.x_nm,"y_nm":b.y_nm}],
+                        "width_nm":200_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            let _ = membership;
+            (session, source, load, target, spare)
+        }
+
+        fn drop_query(session: &mut crate::Session, target: &Value, source: &Value, loads: &[(Value, &str)]) -> Result<Value, crate::CommandError> {
+            let load_values: Vec<Value> = loads.iter().map(|(pad, current)| json!({"target":pad,"current":{"value":current,"unit":"A"}})).collect();
+            session.execute(
+                crate::board::power::VOLTAGE_DROP,
+                &json!({"target":target,"source":source,"loads":load_values,
+                    "temperature_rise":{"value":"10","unit":"K"},"max_drop":{"value":"0.01","unit":"V"}}),
+            )
+        }
+
+        /// The outer pad centers of the chosen net, for building routes.
+        fn outer_centers(session: &crate::Session) -> (usize, crate::schematic::Point, crate::schematic::Point) {
+            let (membership, pads, _) = net_pads(session);
+            (membership, pads[0].2, pads[2].2)
+        }
+
+        /// The drop of the U path matches the analytic series resistance, and the
+        /// report carries version, provenance, method sources and edge currents.
+        #[test]
+        fn reports_the_drop_of_a_routed_path() {
+            let (mut session, source, load, target, _) = routed_path();
+            let reply = drop_query(&mut session, &target, &source, &[(load.clone(), "0.5")]).unwrap();
+            let report = &reply["voltage_drop"];
+            assert_eq!(report["version"], 1);
+            assert_eq!(report["status"], "calculated");
+            assert_eq!(report["loads"][0]["current"]["provenance"], "request");
+            assert_eq!(report["temperature_rise"]["provenance"], "request");
+            assert!(report["method"]["resistivity"]["sources"].as_array().unwrap().len() >= 2);
+            assert_eq!(report["method"]["via"]["plating_range_nm"], json!([20_000, 35_000]));
+            let (_, a, b) = outer_centers(&session);
+            let total = 6_000_000 + (b.x_nm - a.x_nm);
+            let expected = 0.5 * 1.724e-8 * 1.0393 * (total as f64) * 1e-9 / (0.0002 * 0.000035);
+            let drop: f64 = report["loads"][0]["drop_v"]["optimistic"]["value"].as_str().unwrap().parse().unwrap();
+            assert!((drop - expected).abs() < 1e-9, "drop was {drop}, expected {expected}");
+            let high: f64 = report["loads"][0]["drop_v"]["pessimistic"]["value"].as_str().unwrap().parse().unwrap();
+            assert!((high - expected).abs() < 1e-9);
+            let edges = report["edges"].as_array().unwrap();
+            assert_eq!(edges.len(), 3);
+            let mut contributed = 0.;
+            for edge in edges {
+                assert_eq!(edge["kind"], "track");
+                assert_eq!(edge["current_a"]["optimistic"]["value"], "0.5");
+                // Each edge's own drop contribution sums to the load's drop.
+                contributed += edge["drop_v"]["optimistic"]["value"].as_str().unwrap().parse::<f64>().unwrap();
+            }
+            assert!((contributed - drop).abs() < 1e-9, "edges contributed {contributed}, load drop was {drop}");
+            assert_eq!(report["edge_total"], 3);
+            assert_eq!(report["edges_omitted"], 0);
+        }
+
+        /// The optimistic bound exceeding the limit is a finding with both bounds
+        /// and the limit in its detail.
+        #[test]
+        fn finds_limit_exceedances() {
+            let (mut session, source, load, target, _) = routed_path();
+            let reply = drop_query(&mut session, &target, &source, &[(load.clone(), "0.5")]).unwrap();
+            let report = &reply["voltage_drop"];
+            assert_eq!(report["finding_total"], 1);
+            let finding = &report["findings"][0];
+            assert_eq!(finding["kind"], "voltage_drop");
+            let name = format!("{}:{}", load["footprint"].as_str().unwrap(), load["pad"].as_str().unwrap());
+            assert_eq!(finding["items"], json!([name]));
+            assert_eq!(finding["detail"]["limit_v"], 0.01);
+        }
+
+        /// A via path reports both plating bounds around the track resistance.
+        #[test]
+        fn bounds_a_via_path() {
+            let mut session = routed_fixture();
+            let board = view(&session).target.board;
+            let layers = copper_layers(&session);
+            known_thickness(&mut session, board);
+            let (_, pads, target) = net_pads(&session);
+            let (source, load) = (pads[0].1.clone(), pads[2].1.clone());
+            let (a, b) = (pads[0].2, pads[2].2);
+            let mid_a = crate::schematic::Point { x_nm: a.x_nm, y_nm: 0 };
+            let mid_b = crate::schematic::Point { x_nm: b.x_nm, y_nm: 0 };
+            for at in [mid_a, mid_b] {
+                session
+                    .apply(
+                        crate::ADD_VIA,
+                        &json!({"board":board,"at":at,"via_diameter_nm":500_000,"via_drill_nm":300_000,"expected_revision":session.revision()}),
+                    )
+                    .unwrap();
+            }
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layers[0],"points":[a,mid_a],"width_nm":200_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layers[1],"points":[mid_a,mid_b],"width_nm":200_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layers[0],"points":[mid_b,b],"width_nm":200_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            let reply = drop_query(&mut session, &target, &source, &[(load.clone(), "0.5")]).unwrap();
+            let report = &reply["voltage_drop"];
+            assert_eq!(report["status"], "calculated", "reasons: {}", report["reasons"]);
+            let rho = 1.724e-8 * 1.0393;
+            let tracks = rho * ((2. * (a.y_nm as f64) + (b.x_nm - a.x_nm) as f64) * 1e-9) / (0.0002 * 0.000035);
+            let barrel = |plating: f64| rho * 1.55e-3 / (std::f64::consts::PI * plating * (300e-6 - plating));
+            let expected_low = 0.5 * (tracks + 2. * barrel(35e-6));
+            let expected_high = 0.5 * (tracks + 2. * barrel(20e-6));
+            let low: f64 = report["loads"][0]["drop_v"]["optimistic"]["value"].as_str().unwrap().parse().unwrap();
+            let high: f64 = report["loads"][0]["drop_v"]["pessimistic"]["value"].as_str().unwrap().parse().unwrap();
+            assert!((low - expected_low).abs() < 1e-12, "low was {low}, expected {expected_low}");
+            assert!((high - expected_high).abs() < 1e-12, "high was {high}, expected {expected_high}");
+            assert!(high > low);
+            let kinds: Vec<&str> = report["edges"].as_array().unwrap().iter().map(|edge| edge["kind"].as_str().unwrap()).collect();
+            assert!(kinds.contains(&"via_barrel"));
+        }
+
+        /// A load with no copper path from the source is unsupported, not zero.
+        #[test]
+        fn unreachable_load_is_unsupported() {
+            let (mut session, source, _, target, spare) = routed_path();
+            let reply = drop_query(&mut session, &target, &source, &[(spare.clone(), "0.5")]).unwrap();
+            let report = &reply["voltage_drop"];
+            assert_eq!(report["status"], "unsupported");
+            assert!(report["reasons"][0].as_str().unwrap().contains("not reachable"));
+        }
+
+        /// A second parallel route between the same pads refuses to split current.
+        #[test]
+        fn parallel_paths_are_refused() {
+            let (mut session, source, load, target, _) = routed_path();
+            let board = view(&session).target.board;
+            let layer = copper_layers(&session)[0];
+            let (_, a, b) = outer_centers(&session);
+            // The second route jogs sideways before dropping, so none of its
+            // segments overlaps the first route's copper: the refusal comes from
+            // the genuine alternative path, not from a duplicated edge.
+            let low = a.y_nm - 4_000_000;
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layer,"points":[
+                        {"x_nm":a.x_nm,"y_nm":a.y_nm},{"x_nm":a.x_nm + 1_000_000,"y_nm":a.y_nm},
+                        {"x_nm":a.x_nm + 1_000_000,"y_nm":low},{"x_nm":b.x_nm + 1_000_000,"y_nm":low},
+                        {"x_nm":b.x_nm + 1_000_000,"y_nm":b.y_nm},{"x_nm":b.x_nm,"y_nm":b.y_nm}],
+                        "width_nm":200_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            let reply = drop_query(&mut session, &target, &source, &[(load.clone(), "0.5")]).unwrap();
+            let report = &reply["voltage_drop"];
+            assert_eq!(report["status"], "unsupported");
+            assert!(report["reasons"][0].as_str().unwrap().contains("parallel"));
+        }
+
+        /// A track crossing a zone without an endpoint inside it refuses the
+        /// analysis: the zone parallels only part of the track, so joining both
+        /// ends would short resistance that is still there.
+        #[test]
+        fn zone_crossing_is_unsupported() {
+            let mut session = routed_fixture();
+            let board = view(&session).target.board;
+            let layer = copper_layers(&session)[0];
+            let (_, pads, target) = net_pads(&session);
+            let (source, load) = (pads[0].1.clone(), pads[2].1.clone());
+            let net = target["net"].as_str().unwrap();
+            let net_uuid: uuid::Uuid = net.parse().unwrap();
+            let edge = view(&session).layers().into_iter().find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Outline).unwrap().id;
+            session
+                .apply(
+                    crate::ADD_DRAWING,
+                    &json!({"board":board,"layer":edge,"points":[
+                        {"x_nm":-20_000_000,"y_nm":-20_000_000},{"x_nm":20_000_000,"y_nm":-20_000_000},
+                        {"x_nm":20_000_000,"y_nm":20_000_000},{"x_nm":-20_000_000,"y_nm":20_000_000}],
+                        "closed":true,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            session
+                .apply(
+                    crate::board::zones::ADD_ZONE,
+                    &json!({"board":board,"layer":layer,"points":[
+                        {"x_nm":200_000,"y_nm":1_000_000},{"x_nm":17_000_000,"y_nm":1_000_000},
+                        {"x_nm":17_000_000,"y_nm":3_000_000},{"x_nm":200_000,"y_nm":3_000_000}],
+                        "net":net_uuid,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            // A via-assigned track crossing the zone with both endpoints outside it.
+            let crossing_start = crate::schematic::Point { x_nm: 5_000_000, y_nm: 0 };
+            let crossing_end = crate::schematic::Point { x_nm: 5_000_000, y_nm: 4_000_000 };
+            session.apply(crate::ADD_VIA, &json!({"board":board,"target":target,"at":crossing_start,"via_diameter_nm":500_000,"via_drill_nm":300_000,"expected_revision":session.revision()})).unwrap();
+            session.apply(ADD_TRACKS, &json!({"board":board,"layer":layer,"points":[crossing_start,crossing_end],"width_nm":200_000,"expected_revision":session.revision()})).unwrap();
+            session.apply(crate::REFILL_ZONES, &json!({"board":board})).unwrap();
+            let reply = drop_query(&mut session, &target, &source, &[(load.clone(), "0.5")]).unwrap();
+            let report = &reply["voltage_drop"];
+            assert_eq!(report["status"], "unsupported", "reasons: {}", report["reasons"]);
+            assert!(report["reasons"][0].as_str().unwrap().contains("crosses a filled zone"));
+        }
+
+        /// A zone-fed net with its board outline, poured zone and pads resolved.
+        fn zone_fed_net() -> (crate::Session, Value, Value, Value) {
+            let mut session = routed_fixture();
+            let board = view(&session).target.board;
+            let layer = copper_layers(&session)[0];
+            let (_, pads, target) = net_pads(&session);
+            let (source, load) = (pads[0].1.clone(), pads[2].1.clone());
+            let net = target["net"].as_str().unwrap();
+            let net_uuid: uuid::Uuid = net.parse().unwrap();
+            let edge = view(&session).layers().into_iter().find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Outline).unwrap().id;
+            session
+                .apply(
+                    crate::ADD_DRAWING,
+                    &json!({"board":board,"layer":edge,"points":[
+                        {"x_nm":-20_000_000,"y_nm":-20_000_000},{"x_nm":20_000_000,"y_nm":-20_000_000},
+                        {"x_nm":20_000_000,"y_nm":20_000_000},{"x_nm":-20_000_000,"y_nm":20_000_000}],
+                        "closed":true,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            session
+                .apply(
+                    crate::board::zones::ADD_ZONE,
+                    &json!({"board":board,"layer":layer,"points":[
+                        {"x_nm":200_000,"y_nm":1_000_000},{"x_nm":17_000_000,"y_nm":1_000_000},
+                        {"x_nm":17_000_000,"y_nm":3_000_000},{"x_nm":200_000,"y_nm":3_000_000}],
+                        "net":net_uuid,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            session.apply(REFILL_ZONES, &json!({"board":board})).unwrap();
+            (session, source, load, target)
+        }
+
+        /// A zone-fed path is one equipotential node: the drop is exactly zero and
+        /// the fill's contacts carry the connectivity.
+        #[test]
+        fn zone_path_reports_zero_drop() {
+            let (mut session, source, load, target) = zone_fed_net();
+            let reply = drop_query(&mut session, &target, &source, &[(load.clone(), "0.5")]).unwrap();
+            let report = &reply["voltage_drop"];
+            assert_eq!(report["status"], "calculated", "reasons: {}", report["reasons"]);
+            let drop: f64 = report["loads"][0]["drop_v"]["optimistic"]["value"].as_str().unwrap().parse().unwrap();
+            assert_eq!(drop, 0.);
+        }
+
+        /// Both address forms of one registered net analyze the same copper: a
+        /// derived anchor resolves to the registry identity, so the zone-fed path
+        /// reports the same zero drop as the persistent address.
+        #[test]
+        fn derived_target_matches_persistent_analysis() {
+            let (mut session, source, load, target) = zone_fed_net();
+            let derived = {
+                let project = session.project().unwrap();
+                let registry = project.inspect_net_registry().unwrap();
+                let net = registry["nets"].as_array().unwrap().iter().find(|net| net["id"] == target["net"]).unwrap();
+                json!({"kind":"derived","anchor":net["anchor"]})
+            };
+            let reply = drop_query(&mut session, &derived, &source, &[(load.clone(), "0.5")]).unwrap();
+            let report = &reply["voltage_drop"];
+            assert_eq!(report["status"], "calculated", "reasons: {}", report["reasons"]);
+            let drop: f64 = report["loads"][0]["drop_v"]["optimistic"]["value"].as_str().unwrap().parse().unwrap();
+            assert_eq!(drop, 0.);
+        }
+
+        /// Two branches meeting a wide trunk from opposite sides at the same
+        /// position stay connected: the trunk's own copper joins the two contacts
+        /// across their zero-length interval.
+        #[test]
+        fn opposite_side_taps_across_a_wide_trunk_stay_connected() {
+            let mut session = routed_fixture();
+            let board = view(&session).target.board;
+            let layer = copper_layers(&session)[0];
+            known_thickness(&mut session, board);
+            let (_, pads, target) = net_pads(&session);
+            let (source, load) = (pads[0].1.clone(), pads[1].1.clone());
+            let (a, middle, b) = (pads[0].2, pads[1].2, pads[2].2);
+            // A 0.5 mm trunk from the left pad to the right pad through y = 0.
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layer,"points":[
+                        {"x_nm":a.x_nm,"y_nm":a.y_nm},{"x_nm":a.x_nm,"y_nm":0},
+                        {"x_nm":b.x_nm,"y_nm":0},{"x_nm":b.x_nm,"y_nm":b.y_nm}],
+                        "width_nm":500_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            // The middle pad's branch ends inside the trunk from above; a
+            // via-assigned branch ends inside it from below at the same position.
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layer,"points":[
+                    {"x_nm":middle.x_nm,"y_nm":middle.y_nm},{"x_nm":middle.x_nm,"y_nm":100_000}],
+                    "width_nm":200_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            let below = crate::schematic::Point { x_nm: middle.x_nm, y_nm: -1_500_000 };
+            session.apply(crate::ADD_VIA, &json!({"board":board,"target":target,"at":below,"via_diameter_nm":500_000,"via_drill_nm":300_000,"expected_revision":session.revision()})).unwrap();
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layer,"points":[
+                    below,{"x_nm":middle.x_nm,"y_nm":-100_000}],
+                    "width_nm":200_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            let reply = drop_query(&mut session, &target, &source, &[(load.clone(), "0.5")]).unwrap();
+            let report = &reply["voltage_drop"];
+            assert_eq!(report["status"], "calculated", "reasons: {}", report["reasons"]);
+            let rho = 1.724e-8 * 1.0393;
+            let ohms = |nm: i64, width: i64| rho * (nm as f64) * 1e-9 / (width as f64 * 1e-9 * 0.000035);
+            let expected = 0.5 * (ohms(a.y_nm, 500_000) + ohms(middle.x_nm - a.x_nm, 500_000) + ohms(middle.y_nm - 100_000, 200_000));
+            let drop: f64 = report["loads"][0]["drop_v"]["optimistic"]["value"].as_str().unwrap().parse().unwrap();
+            assert!((drop - expected).abs() < 1e-9, "drop was {drop}, expected {expected}");
+        }
+
+        /// The default preset leaves thickness unspecified, and the report says so
+        /// instead of guessing a drop.
+        #[test]
+        fn unknown_thickness_reports_unknown() {
+            let mut session = routed_fixture();
+            let board = view(&session).target.board;
+            let layer = copper_layers(&session)[0];
+            let (_, pads, target) = net_pads(&session);
+            let (source, load) = (pads[0].1.clone(), pads[2].1.clone());
+            let (a, b) = (pads[0].2, pads[2].2);
+            let low = a.y_nm - 3_000_000;
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layer,"points":[
+                        {"x_nm":a.x_nm,"y_nm":a.y_nm},{"x_nm":a.x_nm,"y_nm":low},
+                        {"x_nm":b.x_nm,"y_nm":low},{"x_nm":b.x_nm,"y_nm":b.y_nm}],
+                        "width_nm":200_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            let reply = drop_query(&mut session, &target, &source, &[(load.clone(), "0.5")]).unwrap();
+            let report = &reply["voltage_drop"];
+            assert_eq!(report["status"], "unknown");
+            assert!(report["reasons"][0].as_str().unwrap().contains("thickness"));
+        }
+
+        /// A mid-span T-tap splits the trunk at the contact point: the shared
+        /// trunk carries both loads' currents and each drop matches the analytic
+        /// split, pinning the centroid approximation's arithmetic.
+        #[test]
+        fn t_tap_splits_the_trunk_and_resolves_branch_currents() {
+            let mut session = routed_fixture();
+            let board = view(&session).target.board;
+            let layer = copper_layers(&session)[0];
+            known_thickness(&mut session, board);
+            let (_, pads, target) = net_pads(&session);
+            let (source, middle, load) = (pads[0].1.clone(), pads[1].1.clone(), pads[2].1.clone());
+            let (a, b) = (pads[0].2, pads[2].2);
+            let low = a.y_nm - 3_000_000;
+            let tap_root = crate::schematic::Point { x_nm: pads[1].2.x_nm, y_nm: low };
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layer,"points":[
+                        {"x_nm":a.x_nm,"y_nm":a.y_nm},{"x_nm":a.x_nm,"y_nm":low},
+                        {"x_nm":b.x_nm,"y_nm":low},{"x_nm":b.x_nm,"y_nm":b.y_nm}],
+                        "width_nm":200_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layer,"points":[tap_root,pads[1].2],"width_nm":200_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            let reply = drop_query(&mut session, &target, &source, &[(middle.clone(), "0.5"), (load.clone(), "0.5")]).unwrap();
+            let report = &reply["voltage_drop"];
+            assert_eq!(report["status"], "calculated", "reasons: {}", report["reasons"]);
+            let rho = 1.724e-8 * 1.0393;
+            let ohms = |nm: i64| rho * (nm as f64) * 1e-9 / (0.0002 * 0.000035);
+            let trunk_to_tap = a.y_nm - low + (tap_root.x_nm - a.x_nm);
+            let tap = pads[1].2.y_nm - low;
+            let trunk_after_tap = (b.x_nm - tap_root.x_nm) + (b.y_nm - low);
+            let expected_middle = 1.0 * ohms(trunk_to_tap) + 0.5 * ohms(tap);
+            let expected_load = 1.0 * ohms(trunk_to_tap) + 0.5 * ohms(trunk_after_tap);
+            let drop_middle: f64 = report["loads"][0]["drop_v"]["optimistic"]["value"].as_str().unwrap().parse().unwrap();
+            let drop_load: f64 = report["loads"][1]["drop_v"]["optimistic"]["value"].as_str().unwrap().parse().unwrap();
+            assert!((drop_middle - expected_middle).abs() < 1e-9, "middle was {drop_middle}, expected {expected_middle}");
+            assert!((drop_load - expected_load).abs() < 1e-9, "load was {drop_load}, expected {expected_load}");
+            // The shared trunk front carries both loads; the branches carry one each.
+            let edges: Vec<(f64, f64)> = report["edges"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|edge| {
+                    (
+                        edge["current_a"]["optimistic"]["value"].as_str().unwrap().parse().unwrap(),
+                        edge["current_a"]["pessimistic"]["value"].as_str().unwrap().parse().unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(edges.iter().filter(|(low, _)| (*low - 1.0).abs() < 1e-12).count(), 2, "trunk edges: {edges:?}");
+            assert_eq!(edges.iter().filter(|(low, _)| (*low - 0.5).abs() < 1e-12).count(), 3, "branch edges: {edges:?}");
+        }
+
+        /// An arc path between two pads reports its true swept length: the arc
+        /// joins each pad at its endpoint, and the drop matches the analytic
+        /// semicircle. Before the junction fix, any arc contact refused the net.
+        #[test]
+        fn arc_path_reports_true_swept_drop() {
+            let mut session = routed_fixture();
+            let board = view(&session).target.board;
+            let layer = copper_layers(&session)[0];
+            known_thickness(&mut session, board);
+            let (_, pads, target) = net_pads(&session);
+            let (source, load) = (pads[0].1.clone(), pads[2].1.clone());
+            let (a, b) = (pads[0].2, pads[2].2);
+            let center = crate::schematic::Point { x_nm: (a.x_nm + b.x_nm) / 2, y_nm: a.y_nm };
+            let arc = json!({
+                "id": uuid::Uuid::from_u128(0x72636170_0000_4000_8000_000000000002),
+                "layer": layer,
+                "width_nm": 200_000,
+                "center": center,
+                "start": a,
+                "end": b,
+                "direction": "clockwise"
+            });
+            session.apply(crate::board::arc::SET_ARCS, &json!({"board":board,"arcs":[arc],"expected_revision":session.revision()})).unwrap();
+            let reply = drop_query(&mut session, &target, &source, &[(load.clone(), "0.5")]).unwrap();
+            let report = &reply["voltage_drop"];
+            assert_eq!(report["status"], "calculated", "reasons: {}", report["reasons"]);
+            let radius = ((b.x_nm - a.x_nm) / 2) as f64;
+            let swept = std::f64::consts::PI * radius;
+            let expected = 0.5 * 1.724e-8 * 1.0393 * swept * 1e-9 / (0.0002 * 0.000035);
+            let drop: f64 = report["loads"][0]["drop_v"]["optimistic"]["value"].as_str().unwrap().parse().unwrap();
+            assert!((drop - expected).abs() < 1e-9, "drop was {drop}, expected {expected}");
+            assert_eq!(report["edge_total"], 1);
+            assert_eq!(report["edges"][0]["kind"], "arc");
+        }
+
+        /// A tap landing on an arc's centerline near its end splits the arc at that
+        /// junction: the sub-arc lengths and the tap's own drop both match the
+        /// analytic split, so a split placed at the wrong location fails.
+        #[test]
+        fn tap_near_the_end_of_an_arc_splits_at_the_junction() {
+            let mut session = routed_fixture();
+            let board = view(&session).target.board;
+            let layer = copper_layers(&session)[0];
+            known_thickness(&mut session, board);
+            let (_, pads, target) = net_pads(&session);
+            let (source, load) = (pads[0].1.clone(), pads[1].1.clone());
+            let (a, b) = (pads[0].2, pads[2].2);
+            let center = crate::schematic::Point { x_nm: (a.x_nm + b.x_nm) / 2, y_nm: a.y_nm };
+            let arc = json!({
+                "id": uuid::Uuid::from_u128(0x72636170_0000_4000_8000_000000000003),
+                "layer": layer,
+                "width_nm": 200_000,
+                "center": center,
+                "start": a,
+                "end": b,
+                "direction": "clockwise"
+            });
+            // A tap from the middle pad — the arc's center — landing on the arc's
+            // centerline 0.3 rad before its end. The tap is routed before the arcs,
+            // because board edits refuse arc boards.
+            let angle = -0.3_f64;
+            let radius = ((b.x_nm - a.x_nm) / 2) as f64;
+            let landing = crate::schematic::Point {
+                x_nm: (center.x_nm as f64 + radius * angle.cos()).round() as i64,
+                y_nm: (center.y_nm as f64 + radius * angle.sin()).round() as i64,
+            };
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layer,"points":[pads[1].2,landing],"width_nm":200_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            session.apply(crate::board::arc::SET_ARCS, &json!({"board":board,"arcs":[arc],"expected_revision":session.revision()})).unwrap();
+            let reply = drop_query(&mut session, &target, &source, &[(load.clone(), "0.5")]).unwrap();
+            let report = &reply["voltage_drop"];
+            assert_eq!(report["status"], "calculated", "reasons: {}", report["reasons"]);
+            let rho = 1.724e-8 * 1.0393;
+            let ohms = |nm: f64| rho * nm * 1e-9 / (0.0002 * 0.000035);
+            // The tap runs from the arc's center to the circle, so its length is
+            // the radius; the arc carries only the swept span before the junction.
+            let offset = std::f64::consts::TAU - 0.3 - std::f64::consts::PI;
+            let expected = 0.5 * (ohms(radius * offset) + ohms(radius));
+            let drop: f64 = report["loads"][0]["drop_v"]["optimistic"]["value"].as_str().unwrap().parse().unwrap();
+            // Sub-nanometre coordinate rounding moves the split by a similar scale.
+            assert!((drop - expected).abs() < 1e-7, "drop was {drop}, expected {expected}");
+        }
+
+        /// A straight centerline crossing an arc meets it exactly at the crossing:
+        /// both split there, the stub beyond carries no current, and the drop
+        /// matches the sub-arc plus the live half of the straight. Without the
+        /// line-circle witness this fixture refuses as a width-only overlap.
+        #[test]
+        fn crossing_an_arc_midspan_splits_both_at_the_junction() {
+            let mut session = routed_fixture();
+            let board = view(&session).target.board;
+            let layer = copper_layers(&session)[0];
+            known_thickness(&mut session, board);
+            let (_, pads, target) = net_pads(&session);
+            let (source, load) = (pads[0].1.clone(), pads[1].1.clone());
+            let (a, b) = (pads[0].2, pads[2].2);
+            let center = crate::schematic::Point { x_nm: (a.x_nm + b.x_nm) / 2, y_nm: a.y_nm };
+            let arc = json!({
+                "id": uuid::Uuid::from_u128(0x72636170_0000_4000_8000_000000000004),
+                "layer": layer,
+                "width_nm": 200_000,
+                "center": center,
+                "start": a,
+                "end": b,
+                "direction": "clockwise"
+            });
+            // A straight from the middle pad — the arc's center — through the arc
+            // and beyond it, crossing the centerline 0.3 rad before the arc's end.
+            let angle = -0.3_f64;
+            let radius = ((b.x_nm - a.x_nm) / 2) as f64;
+            let beyond = crate::schematic::Point {
+                x_nm: (center.x_nm as f64 + 1.3 * radius * angle.cos()).round() as i64,
+                y_nm: (center.y_nm as f64 + 1.3 * radius * angle.sin()).round() as i64,
+            };
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layer,"points":[pads[1].2,beyond],"width_nm":200_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            session.apply(crate::board::arc::SET_ARCS, &json!({"board":board,"arcs":[arc],"expected_revision":session.revision()})).unwrap();
+            let reply = drop_query(&mut session, &target, &source, &[(load.clone(), "0.5")]).unwrap();
+            let report = &reply["voltage_drop"];
+            assert_eq!(report["status"], "calculated", "reasons: {}", report["reasons"]);
+            let rho = 1.724e-8 * 1.0393;
+            let ohms = |nm: f64| rho * nm * 1e-9 / (0.0002 * 0.000035);
+            let offset = std::f64::consts::TAU - 0.3 - std::f64::consts::PI;
+            let expected = 0.5 * (ohms(radius * offset) + ohms(radius));
+            let drop: f64 = report["loads"][0]["drop_v"]["optimistic"]["value"].as_str().unwrap().parse().unwrap();
+            assert!((drop - expected).abs() < 1e-7, "drop was {drop}, expected {expected}");
+        }
+
+        /// A tap landing within half a width of an arc's end still splits at the
+        /// junction: the sub-arc beyond it carries no current. Endpoint absorption
+        /// within the width would inflate the drop by the leftover sliver.
+        #[test]
+        fn a_tap_within_half_a_width_of_an_arcs_end_still_splits() {
+            let mut session = routed_fixture();
+            let board = view(&session).target.board;
+            let layer = copper_layers(&session)[0];
+            known_thickness(&mut session, board);
+            let (_, pads, target) = net_pads(&session);
+            let (source, load) = (pads[0].1.clone(), pads[1].1.clone());
+            let (a, b) = (pads[0].2, pads[2].2);
+            let center = crate::schematic::Point { x_nm: (a.x_nm + b.x_nm) / 2, y_nm: a.y_nm };
+            let arc = json!({
+                "id": uuid::Uuid::from_u128(0x72636170_0000_4000_8000_000000000005),
+                "layer": layer,
+                "width_nm": 200_000,
+                "center": center,
+                "start": a,
+                "end": b,
+                "direction": "clockwise"
+            });
+            // The tap lands 50 µm of arc before the end: within the half-width
+            // endpoint absorption of the old rule, but a real split.
+            let radius = ((b.x_nm - a.x_nm) / 2) as f64;
+            let sliver = 50_000_f64;
+            let angle = -(sliver / radius);
+            let landing = crate::schematic::Point {
+                x_nm: (center.x_nm as f64 + radius * angle.cos()).round() as i64,
+                y_nm: (center.y_nm as f64 + radius * angle.sin()).round() as i64,
+            };
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layer,"points":[pads[1].2,landing],"width_nm":200_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            session.apply(crate::board::arc::SET_ARCS, &json!({"board":board,"arcs":[arc],"expected_revision":session.revision()})).unwrap();
+            let reply = drop_query(&mut session, &target, &source, &[(load.clone(), "0.5")]).unwrap();
+            let report = &reply["voltage_drop"];
+            assert_eq!(report["status"], "calculated", "reasons: {}", report["reasons"]);
+            let rho = 1.724e-8 * 1.0393;
+            let ohms = |nm: f64| rho * nm * 1e-9 / (0.0002 * 0.000035);
+            let swept_before_split = std::f64::consts::PI * radius - sliver;
+            let expected = 0.5 * (ohms(swept_before_split) + ohms(radius));
+            let drop: f64 = report["loads"][0]["drop_v"]["optimistic"]["value"].as_str().unwrap().parse().unwrap();
+            assert!((drop - expected).abs() < 1e-6, "drop was {drop}, expected {expected}");
+        }
+
+        /// A straight chord crossing the same arc twice forms parallel copper
+        /// paths between the two junctions: the tree refuses instead of
+        /// estimating through a single junction, per the review round.
+        #[test]
+        fn a_straight_crossing_an_arc_twice_is_unsupported() {
+            let mut session = routed_fixture();
+            let board = view(&session).target.board;
+            let layer = copper_layers(&session)[0];
+            known_thickness(&mut session, board);
+            let (_, pads, target) = net_pads(&session);
+            let (source, load) = (pads[0].1.clone(), pads[2].1.clone());
+            let (a, b) = (pads[0].2, pads[2].2);
+            let center = crate::schematic::Point { x_nm: (a.x_nm + b.x_nm) / 2, y_nm: a.y_nm };
+            let arc = json!({
+                "id": uuid::Uuid::from_u128(0x72636170_0000_4000_8000_000000000006),
+                "layer": layer,
+                "width_nm": 200_000,
+                "center": center,
+                "start": a,
+                "end": b,
+                "direction": "clockwise"
+            });
+            // A via-assigned chord 4 mm above the arc's center crosses the
+            // semicircle at two distinct angles inside the sweep.
+            let radius = ((b.x_nm - a.x_nm) / 2) as f64;
+            let chord_y = center.y_nm - 4_000_000;
+            let half_chord = (radius * radius - 4_000_000_f64 * 4_000_000_f64).sqrt();
+            let chord_start = crate::schematic::Point { x_nm: center.x_nm - half_chord as i64 - 500_000, y_nm: chord_y };
+            let chord_end = crate::schematic::Point { x_nm: center.x_nm + half_chord as i64 + 500_000, y_nm: chord_y };
+            session.apply(crate::ADD_VIA, &json!({"board":board,"target":target,"at":chord_start,"via_diameter_nm":500_000,"via_drill_nm":300_000,"expected_revision":session.revision()})).unwrap();
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layer,"points":[chord_start,chord_end],"width_nm":200_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            session.apply(crate::board::arc::SET_ARCS, &json!({"board":board,"arcs":[arc],"expected_revision":session.revision()})).unwrap();
+            let reply = drop_query(&mut session, &target, &source, &[(load.clone(), "0.5")]).unwrap();
+            let report = &reply["voltage_drop"];
+            assert_eq!(report["status"], "unsupported", "reasons: {}", report["reasons"]);
+            assert!(report["reasons"][0].as_str().unwrap().contains("parallel copper paths"), "reasons: {}", report["reasons"]);
+        }
+
+        /// Two same-net arcs sharing an endpoint and crossing again inside both
+        /// sweeps form parallel copper between the junctions, using the review's
+        /// geometry: 5 mm radii, centers (0, 0) and (6, 0), both starting at
+        /// (3, 4) and sweeping through (3, -4).
+        #[test]
+        fn two_arcs_crossing_twice_are_unsupported() {
+            let mut session = routed_fixture();
+            let board = view(&session).target.board;
+            let layer = copper_layers(&session)[0];
+            known_thickness(&mut session, board);
+            let (_, pads, target) = net_pads(&session);
+            let (source, load) = (pads[0].1.clone(), pads[2].1.clone());
+            let shared_start = crate::schematic::Point { x_nm: 3_000_000, y_nm: 4_000_000 };
+            session.apply(crate::ADD_VIA, &json!({"board":board,"target":target,"at":shared_start,"via_diameter_nm":500_000,"via_drill_nm":300_000,"expected_revision":session.revision()})).unwrap();
+            let first = json!({
+                "id": uuid::Uuid::from_u128(0x72636170_0000_4000_8000_000000000007),
+                "layer": layer,
+                "width_nm": 200_000,
+                "center": {"x_nm": 0, "y_nm": 0},
+                "start": shared_start,
+                "end": {"x_nm": 0, "y_nm": -5_000_000},
+                "direction": "counterclockwise"
+            });
+            let second = json!({
+                "id": uuid::Uuid::from_u128(0x72636170_0000_4000_8000_000000000008),
+                "layer": layer,
+                "width_nm": 200_000,
+                "center": {"x_nm": 6_000_000, "y_nm": 0},
+                "start": shared_start,
+                "end": {"x_nm": 6_000_000, "y_nm": -5_000_000},
+                "direction": "clockwise"
+            });
+            session.apply(crate::board::arc::SET_ARCS, &json!({"board":board,"arcs":[first,second],"expected_revision":session.revision()})).unwrap();
+            let reply = drop_query(&mut session, &target, &source, &[(load.clone(), "0.5")]).unwrap();
+            let report = &reply["voltage_drop"];
+            assert_eq!(report["status"], "unsupported", "reasons: {}", report["reasons"]);
+            assert!(report["reasons"][0].as_str().unwrap().contains("parallel copper paths"), "reasons: {}", report["reasons"]);
+        }
+
+        /// A comb of one thousand teeth splits the spine at every contact and the
+        /// shared listing budget reports the totals with the omitted remainder.
+        #[test]
+        fn edge_truncation_reports_totals() {
+            let mut session = routed_fixture();
+            let board = view(&session).target.board;
+            let layer = copper_layers(&session)[0];
+            known_thickness(&mut session, board);
+            let (_, pads, target) = net_pads(&session);
+            let (source, pad) = (pads[0].1.clone(), pads[0].2);
+            let spine_y = pad.y_nm - 7_000_000;
+            let start = crate::schematic::Point { x_nm: pad.x_nm, y_nm: pad.y_nm };
+            let turn = crate::schematic::Point { x_nm: pad.x_nm, y_nm: spine_y };
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layer,"points":[start,turn],"width_nm":60_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            let spine_end = crate::schematic::Point { x_nm: pad.x_nm + 250_500_000, y_nm: spine_y };
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":board,"layer":layer,"points":[turn,spine_end],"width_nm":60_000,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            for index in 0..1000 {
+                let x = pad.x_nm + 250_000 + index * 250_000;
+                let root = crate::schematic::Point { x_nm: x, y_nm: spine_y };
+                let tip = crate::schematic::Point { x_nm: x, y_nm: spine_y + 1_000_000 };
+                session
+                    .apply(
+                        ADD_TRACKS,
+                        &json!({"board":board,"layer":layer,"points":[root,tip],"width_nm":60_000,"expected_revision":session.revision()}),
+                    )
+                    .unwrap();
+            }
+            // A load at the source itself keeps the tree valid while the comb lists.
+            let reply = drop_query(&mut session, &target, &source, &[(source.clone(), "0.5")]).unwrap();
+            let report = &reply["voltage_drop"];
+            assert_eq!(report["status"], "calculated", "reasons: {}", report["reasons"]);
+            assert_eq!(report["edge_total"], 2002);
+            assert_eq!(report["edges"].as_array().unwrap().len(), 1000);
+            assert_eq!(report["edges_omitted"], 1002);
+        }
+    }
 }
