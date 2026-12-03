@@ -42,12 +42,15 @@ async function harness(context) {
             this.url = url;
             this.terminated = false;
             this.requests = [];
+            this.transferCounts = [];
             workers.push(this);
             now += bootElapsed;
         }
         postMessage(value, transfer = []) {
             if (postFails) throw new DOMException('cannot transfer', 'DataCloneError');
+            this.transferCounts.push(transfer.length);
             this.requests.push(structuredClone(value, {transfer}));
+            assert.ok(transfer.every(buffer => buffer.detached), 'structuredClone must detach every sent buffer');
         }
         terminate() {
             assert.equal(this.terminated, false, 'worker must only be terminated once');
@@ -67,6 +70,18 @@ async function harness(context) {
 }
 
 const bytes = (...data) => Uint8Array.of(...data);
+
+// Run the generated worker handler, replacing only its packaged Wasm import. The stub
+// observes the exact views that would reach pcbcraft_reference_worker; the test does
+// not duplicate unpacking logic.
+async function executeReference(blob, data, run) {
+    const script = (await blob.text()).replace(/^import[^\n]+\n/, '');
+    let reply;
+    const self = {postMessage(value, transfer = []) { reply = structuredClone(value, {transfer}); }};
+    new Function('self', 'init', 'run', script)(self, async () => {}, run);
+    await self.onmessage({data});
+    return reply;
+}
 
 test('legacy string/progress behavior and shared two-slot capacity', async t => {
     const {api, reserve, workers, revoked, timers, opened} = await harness(t);
@@ -119,10 +134,23 @@ test('owned chunk count/total/per-buffer limits and one ordered transfer', async
     api.reference_worker_start(id, manifest);
     assert.match(await opened[0].text(), /import init, \{pcbcraft_reference_worker as run\}/);
     assert.match(await opened[0].text(), /self\.postMessage\(\{ok:true, value\}, \[value\.buffer\]\)/);
-    assert.equal(first.byteLength, 0);
-    assert.equal(second.byteLength, 0);
     assert.equal(manifest.byteLength, 0);
-    assert.deepEqual(workers[0].requests[0], {manifest: Uint8Array.from(manifestBytes), chunks: [bytes(1, 2, 3, 4), bytes(5, 6)]});
+    // Push copied immediately; neither source array is retained or transferred.
+    first.fill(0);
+    second.fill(0);
+    const request = workers[0].requests[0];
+    assert.deepEqual(workers[0].transferCounts, [4]);
+    assert.deepEqual(request.lengths, Uint32Array.of(4, 2));
+    let ran = false;
+    const result = await executeReference(opened[0], request, (manifest, chunks) => {
+        ran = true;
+        assert.deepEqual(manifest, Uint8Array.from(manifestBytes));
+        assert.deepEqual(chunks, [bytes(1, 2, 3, 4), bytes(5, 6)]);
+        assert.equal(chunks[1].buffer, request.pages[1].buffer, 'unpacking must not copy');
+        return bytes(9);
+    });
+    assert.ok(ran);
+    assert.deepEqual(result, {ok:true, value:bytes(9)});
     assert.throws(() => api.reference_worker_start(id, bytes(2)), /already started/);
     assert.throws(() => api.reference_worker_push(id, bytes(1)), /already started/);
     assert.equal(workers[0].requests.length, 1);
@@ -131,6 +159,81 @@ test('owned chunk count/total/per-buffer limits and one ordered transfer', async
     workers[0].reply({ok: true, value: bytes(9)});
     assert.equal(api.reference_worker_poll(id), reply);
     assert.equal(api.reference_worker_poll(id), 'Reference worker was retired');
+});
+
+test('full count and fragmentation cases bound native transfers and preserve every byte', async t => {
+    const {api, reserve, workers, opened} = await harness(t);
+    const pageBytes = 256 * 1024;
+    const maxBytes = 16 * 1024 * 1024;
+    const maxCount = 16_384;
+    const samples = [
+        {sizes: Array(maxCount).fill(1024), transfers: 66},
+        {sizes: Array.from({length: 127}, (_, index) => index % 2 === 0 ? 1 : pageBytes), transfers: 129},
+    ];
+    for (const {sizes, transfers} of samples) {
+        const id = reserve(2048, pageBytes, maxBytes, maxCount);
+        for (const [index, size] of sizes.entries()) {
+            const chunk = new Uint8Array(size).fill(index & 255);
+            if (size > 1) chunk[1] = index >>> 8;
+            api.reference_worker_push(id, chunk);
+        }
+        api.reference_worker_start(id, bytes(42));
+        const worker = workers.at(-1);
+        const request = worker.requests[0];
+        assert.deepEqual(worker.transferCounts, [transfers]);
+        assert.equal(request.pages.length, transfers - 2);
+        assert.deepEqual(Array.from(request.lengths), sizes);
+        const buffers = new Set(request.pages.map(page => page.buffer));
+        const result = await executeReference(opened.at(-1), request, (manifest, chunks) => {
+            assert.deepEqual(manifest, bytes(42));
+            assert.equal(chunks.length, sizes.length);
+            for (const [index, chunk] of chunks.entries()) {
+                assert.equal(chunk.byteLength, sizes[index]);
+                assert.ok(buffers.has(chunk.buffer), 'worker must use views over transferred buffers');
+                for (let offset = 0; offset < chunk.length; offset++) {
+                    const expected = offset === 1 ? index >>> 8 : index & 255;
+                    if (chunk[offset] !== expected) assert.fail(`chunk ${index} byte ${offset} does not match`);
+                }
+            }
+            return bytes(23);
+        });
+        assert.deepEqual(result, {ok:true, value:bytes(23)});
+        api.zone_worker_cancel(id);
+    }
+});
+
+test('generated worker rejects malformed framing before calling Wasm', async t => {
+    const {api, reserve, workers, opened} = await harness(t);
+    const id = reserve();
+    api.reference_worker_start(id, bytes(1));
+    const {manifest,pages,lengths} = workers[0].requests[0];
+    assert.deepEqual(pages, []);
+    assert.deepEqual(lengths, new Uint32Array());
+    const result = await executeReference(opened[0], {manifest,pages,lengths}, (_, chunks) => {
+        assert.deepEqual(chunks, []);
+        return bytes(9);
+    });
+    assert.deepEqual(result, {ok:true, value:bytes(9)});
+    const a = new Uint8Array(4), b = new Uint8Array(4);
+    const malformed = [
+        [[a], Uint32Array.of(0)],                       // empty chunk
+        [[a,b], Uint32Array.of(4, 3)],                  // aggregate above cap
+        [[a], Uint32Array.of(5)],                       // overlong chunk
+        [[a], Uint32Array.of(4, 1)],                    // missing page
+        [[a,b], Uint32Array.of(2, 2)],                  // unused page
+        [[a,a], Uint32Array.of(4, 2)],                  // aliased pages
+        [[a.subarray(0, 3)], Uint32Array.of(3)],         // invalid fixed page size
+        [[a], Uint32Array.of(1, 1, 1, 1)],              // count above cap
+        [[a], new Uint32Array(4).subarray(0, 1)],        // oversized length backing buffer
+        [[a], [1]],                                    // wrong table type
+    ];
+    for (const [pages, lengths] of malformed) {
+        const reply = await executeReference(opened[0], {manifest,pages,lengths}, () => {
+            assert.fail('invalid framing reached Wasm');
+        });
+        assert.deepEqual(reply, {ok:false, value:'Invalid packed reference chunks'});
+    }
+    api.zone_worker_cancel(id);
 });
 
 test('typed reply cap, malformed responses, error cap and message loss', async t => {

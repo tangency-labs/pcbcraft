@@ -121,7 +121,7 @@ export function reference_worker_reserve(maxManifest, maxChunk, maxBytes, maxCou
     const id = nextId();
     const state = {
         kind:'reference', deadline:now + timeoutMs, timer:null, worker:null, url:null, result:null,
-        staged:{chunks:[], bytes:0}, maxManifest, maxChunk, maxBytes, maxCount, maxReply,
+        staged:{pages:[], used:maxChunk, lengths:null, count:0, bytes:0}, maxManifest, maxChunk, maxBytes, maxCount, maxReply,
     };
     state.timer = setTimeout(() => release(id,state), timeoutMs);
     workers.set(id,state);
@@ -152,14 +152,55 @@ function ownedBytes(value, limit) {
         && value.buffer instanceof ArrayBuffer && value.byteOffset === 0 && value.byteLength === value.buffer.byteLength;
 }
 
+// Greedy whole-chunk packing keeps each push bounded and avoids copying a chunk on the
+// worker. Any two consecutive pages together use more than one page's capacity, so a
+// 16 MiB payload can occupy at most 127 of these 256 KiB pages, not 16,384 buffers.
 export function reference_worker_push(id, bytes) {
     const state = staging(id);
     const staged = state.staged;
-    if (!ownedBytes(bytes,state.maxChunk) || staged.chunks.length >= state.maxCount || bytes.byteLength > state.maxBytes - staged.bytes) {
+    if (!ownedBytes(bytes,state.maxChunk) || staged.count >= state.maxCount || bytes.byteLength > state.maxBytes - staged.bytes) {
         throw 'Reference worker chunk exceeds its transport bound';
     }
-    staged.chunks.push(bytes);
+    staged.lengths ??= new Uint32Array(state.maxCount);
+    if (bytes.byteLength > state.maxChunk - staged.used) {
+        staged.pages.push(new Uint8Array(state.maxChunk));
+        staged.used = 0;
+    }
+    staged.pages[staged.pages.length - 1].set(bytes,staged.used);
+    staged.lengths[staged.count++] = bytes.byteLength;
+    staged.used += bytes.byteLength;
     staged.bytes += bytes.byteLength;
+}
+
+// Self-contained: inserted into the disposable worker, not run on the foreground thread.
+// Recreate the same greedy page boundaries using bounded views and require exact framing.
+function unpackReferencePages(pages, lengths, pageBytes, maxBytes, maxCount) {
+    const fail = () => { throw 'Invalid packed reference chunks'; };
+    const pageBound = 2 * Math.floor((maxBytes - 1) / pageBytes) + 1;
+    if (!Array.isArray(pages) || pages.length > pageBound || !(lengths instanceof Uint32Array)
+        || !(lengths.buffer instanceof ArrayBuffer) || lengths.byteOffset !== 0 || lengths.buffer.byteLength > maxCount * 4
+        || lengths.length > maxCount || pages.length > lengths.length) fail();
+    const buffers = new Set();
+    for (const page of pages) {
+        if (!(page instanceof Uint8Array) || !(page.buffer instanceof ArrayBuffer) || page.byteOffset !== 0
+            || page.byteLength !== pageBytes || page.buffer.byteLength !== pageBytes || buffers.has(page.buffer)) fail();
+        buffers.add(page.buffer);
+    }
+    const chunks = new Array(lengths.length);
+    let page = -1;
+    let used = pageBytes;
+    let total = 0;
+    for (let index = 0; index < lengths.length; index++) {
+        const len = lengths[index];
+        if (len === 0 || len > pageBytes || len > maxBytes - total) fail();
+        if (len > pageBytes - used) { page++; used = 0; }
+        if (page >= pages.length) fail();
+        chunks[index] = pages[page].subarray(used,used + len);
+        used += len;
+        total += len;
+    }
+    if (page + 1 !== pages.length) fail();
+    return chunks;
 }
 
 export function reference_worker_start(id, manifest) {
@@ -167,7 +208,9 @@ export function reference_worker_start(id, manifest) {
     if (!ownedBytes(manifest,state.maxManifest)) throw 'Reference worker manifest exceeds its transport bound';
     try {
         const {worker,url} = launch('pcbcraft_reference_worker', `
-            const value = run(data.manifest, data.chunks);
+            const unpack = ${unpackReferencePages.toString()};
+            const chunks = unpack(data.pages, data.lengths, ${state.maxChunk}, ${state.maxBytes}, ${state.maxCount});
+            const value = run(data.manifest, chunks);
             self.postMessage({ok:true, value}, [value.buffer]);`);
         state.worker = worker;
         state.url = url;
@@ -183,13 +226,15 @@ export function reference_worker_start(id, manifest) {
         };
         worker.onerror = event => { event.preventDefault(); finish('Reference worker failed to load or execute'); };
         worker.onmessageerror = () => finish('Reference worker response could not be received');
-        const chunks = state.staged.chunks;
-        const transfer = [manifest.buffer];
-        for (const chunk of chunks) transfer.push(chunk.buffer);
+        const {pages,lengths:table,count} = state.staged;
+        // Keep the fixed page buffers and only expose the initialized entries of the length table.
+        // Do not iterate over the individual chunks or copy their payloads at dispatch.
+        const lengths = table ? table.subarray(0,count) : new Uint32Array(0);
+        const transfer = [manifest.buffer, lengths.buffer, ...pages.map(page => page.buffer)];
         // Transfer once, with no re-send on failure. Recheck after construction and boot.
         if (!liveReference(id,state)) throw 'Reference worker was retired';
         state.staged = null;
-        worker.postMessage({manifest,chunks}, transfer);
+        worker.postMessage({manifest,pages,lengths}, transfer);
     } catch (error) {
         release(id,state);
         throw typeof error === 'string' ? error.slice(0,1024) : 'Reference worker could not start';

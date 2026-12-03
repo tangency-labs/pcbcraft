@@ -1046,6 +1046,14 @@ fn complex_clearance_does_not_send_all_the_planes_holes_through_the_boolean_budg
 
     let material = Cuts::new(cuts).subtract(stock, None).unwrap();
     assert_eq!(material.region_count(), 2);
+    // The independently assembled large face must preserve its preparation mode through
+    // the same worker codec the browser Fill and DRC consume.
+    for original in material.islands() {
+        let mut wire = Vec::new();
+        original.write_exact_worker(&mut wire).unwrap();
+        let decoded = Regions::from_exact_worker_bytes(&wire).unwrap();
+        assert!(original.has_same_worker_profile(&decoded));
+    }
     for point in [[550_000, 550_000], [16_150_000, 8_000_000], [16_800_000, 7_800_000], [15_600_000, 5_000_000]] {
         assert_eq!(material.contains(point).unwrap(), Some(false));
     }
