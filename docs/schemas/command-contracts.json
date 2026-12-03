@@ -831,6 +831,34 @@
         "type": "object"
       }
     },
+    "library.read_symbol": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "definition": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "definition_revision": {
+            "maximum": 4294967295,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "library": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "symbol": {
+            "pattern": "^symbol-[1-9][0-9]*$",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
     "library.remove_source": {
       "params": {
         "additionalProperties": false,

@@ -609,6 +609,7 @@ engine to read a path.
 | `library.list_sources` | No parameters. Returns source identities, trusted `builtin` status, licenses, counts and file/conflict diagnostics. |
 | `library.search` | Optional `query` and `kind` (`symbol`, `footprint`, `category` or `part`). Returns current unambiguous items, their exact keys, formats, provenance and content digests. |
 | `library.remove_source` | `source`. Removes an external catalog source without changing pinned definitions; bundled sources are read-only. Use `app.library_source` in the live editor to also forget a personal registration. |
+| `library.read_symbol` | Either `library`, `definition` and `definition_revision`, or a placed `symbol` ID. Returns one symbol definition's pins, drawings and default fields; see [reading a symbol definition](#reading-a-symbol-definition). |
 
 Part search also matches authored description and keyword text, but not link
 labels or URLs; see [descriptive metadata](part-schema.md#descriptive-metadata-and-search)
@@ -638,6 +639,52 @@ in [part-schema.md](part-schema.md). Native part selection pins its complete dep
 instances. Reviewed project updates, additional library authoring tools, Git/providers and
 external-format imports remain separate work. The native source, assignment and
 offline handoff behavior is the bounded library MVP in #92.
+
+### Reading a symbol definition
+
+`library.read_symbol` returns one symbol definition, so an agent can compare
+pin lengths, spacing, line widths, body size and field positions without
+reading the whole project. Give exactly one address:
+
+- `library`, `definition` and `definition_revision` read an exact loaded
+  catalog record. This needs no open project. The reply adds the record's
+  `license`.
+- `symbol`, a placed symbol ID from project inspection on any sheet, reads the
+  definition pinned in the open project. This also works for imported symbols
+  and for definitions whose library is no longer loaded. The reply adds
+  `instance` with the `symbol`, `part_instance`, placed `unit` and the
+  instance's own `field_layout`.
+
+Every reply has the unchanged project `revision`, `source` (`library` or
+`project`) and `definition`. The definition uses the native symbol fields
+(`library`, `id`, `revision`, `format`, `name`, `reference_prefix`,
+`default_value`, and `provenance`, `behavior`, `defaults` and `category` when
+present). Each entry in `units` keeps its native `id` and `drawing` and lists
+its `pins` as rows:
+
+| Field | Meaning |
+| --- | --- |
+| `number` | Terminal number, such as `"1"` or `"A3"`. |
+| `name` | Terminal name, or null. |
+| `electrical_type` | Such as `passive`, `input` or `power_in`. |
+| `x_nm`, `y_nm` | Wire attachment point from the symbol center. |
+| `orientation` | `right`, `down`, `left` or `up`: the direction from the attachment point toward the body. |
+| `length_nm` | Drawn lead length. |
+| `appearance` | The complete native pin appearance, including style and text heights. |
+| `alternates` | Declared alternate functions. |
+
+All lengths and positions are integer nanometres in symbol axes, with positive
+Y pointing down. Older pins without a native appearance have null
+`orientation`, `length_nm` and `appearance`; their leads are ordinary strokes
+in `drawing`. Default field placement is `definition.defaults.field_layout`;
+a field with no layout entry, or with a null `offset`, uses automatic
+placement.
+
+The command changes no project, revision, history or catalog. It is available
+in read-only sessions and through live MCP, and keeps its reply with
+`inspect: false`. A reply over 4 MiB is refused with `cap_exceeded`. An unknown
+placed symbol or unavailable record gives `not_found`; a record with
+conflicting loaded copies gives `unavailable`.
 
 ## Part definitions and categories
 

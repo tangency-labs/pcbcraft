@@ -542,6 +542,26 @@ mod reply_size_tests {
         assert_eq!(editor.0.inspect(), before);
     }
 
+    /// The live editor offers the symbol definition read and answers it with the definition,
+    /// even with inspection suppressed, without touching the project or its history.
+    #[test]
+    fn live_editor_reads_a_symbol_definition_without_editing() {
+        let mut editor = TestEditor(Session::default());
+        editor.0.apply("project.new", &json!({})).unwrap();
+        let snapshot = editor.0.snapshot().unwrap();
+        let revision = editor.0.revision();
+        let command = pcbcraft_engine::library::sources::READ_SYMBOL;
+        let list = call_editor(&mut editor, &json!({"method":"engine.commands"})).unwrap();
+        assert!(list.as_array().unwrap().iter().any(|entry| entry["id"] == command));
+        let params = json!({"library":"basic-components","definition":"inductor","definition_revision":2});
+        let request = json!({"method":"engine.execute","params":{"command":command,"inspect":false,"params":params}});
+        let reply = call_editor(&mut editor, &request).unwrap();
+        assert_eq!(reply["source"], "library");
+        assert_eq!(reply["definition"]["units"][0]["pins"][0]["orientation"], "down");
+        assert!(Arc::ptr_eq(&snapshot, &editor.0.snapshot().unwrap()));
+        assert_eq!(editor.0.revision(), revision);
+    }
+
     /// Match the actual frame reader's success-wrapper budget, accepting the last JSON byte
     /// and refusing the next. UTF-8 characters and JSON escapes count as their encoded bytes.
     #[test]
