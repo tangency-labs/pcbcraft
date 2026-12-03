@@ -15,7 +15,7 @@ use crate::{
 const PROFILE: Uuid = Uuid::from_u128(0x2301);
 
 /// Build three independent active nets and a straight track on physical L2 through commands.
-fn fixture() -> (Session, [Uuid; 4], [Uuid; 3]) {
+pub(super) fn fixture() -> (Session, [Uuid; 4], [Uuid; 3]) {
     let mut s = Session::default();
     s.apply("project.new", &json!({"create_board":true})).unwrap();
     edit(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":4}));
@@ -42,7 +42,7 @@ fn pins(s: &Session) -> Vec<Value> {
 }
 
 /// Use the same revision guard for each setup edit as GUI and MCP.
-fn edit(s: &mut Session, command: &str, mut params: Value) {
+pub(super) fn edit(s: &mut Session, command: &str, mut params: Value) {
     params["expected_revision"] = json!(s.revision());
     s.execute(command, &params).unwrap();
 }
@@ -54,13 +54,13 @@ fn rectangle() -> [Value; 4] {
 }
 
 /// Add ordinary stock without starting derived work.
-fn add_stock(s: &mut Session) {
+pub(super) fn add_stock(s: &mut Session) {
     let layer = view(s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
     edit(s, ADD_DRAWING, json!({"layer":layer,"points":rectangle(),"closed":true}));
 }
 
 /// Add an ordinary solid zone with a current registered net, never a synthetic fill result.
-fn add_zone(s: &mut Session, layer: Uuid, net: Uuid) {
+pub(super) fn add_zone(s: &mut Session, layer: Uuid, net: Uuid) {
     let project = s.project().unwrap();
     let target = json!({"kind":"persistent","project":project.id,"scope":project.net_scope(),"net":net});
     let options = Options { connection: Connection::Solid, ..Options::default() };
@@ -68,13 +68,13 @@ fn add_zone(s: &mut Session, layer: Uuid, net: Uuid) {
 }
 
 /// Base is always an explicit board, straight track, and current authored revision.
-fn request(s: &Session) -> Value {
+pub(super) fn request(s: &Session) -> Value {
     let board = view(s);
     json!({"board":board.target.board,"track":board.tracks()[0].id,"expected_revision":s.revision()})
 }
 
 /// Request transient targets without reading or changing Board Setup.
-fn manual(s: &Session, references: Value) -> Value {
+pub(super) fn manual(s: &Session, references: Value) -> Value {
     let mut params = request(s);
     params["references"] = references;
     params

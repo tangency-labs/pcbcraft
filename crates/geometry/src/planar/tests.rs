@@ -567,3 +567,24 @@ fn worker_rejects_a_stale_kernel_pin() {
     assert!(Regions::from_worker_bytes(&stale).is_err());
     assert_eq!(Regions::from_worker_bytes(&bytes).unwrap(), stock);
 }
+
+/// The isolated zone checker transports the exact enclosed topology and non-integer curve
+/// parameters, rather than falling back to the normal Boolean topology reconstruction path.
+#[test]
+fn exact_worker_preserves_assembled_profiles() {
+    let stock = rectangle(0, 0, 30 * MM, 30 * MM);
+    let cut = Regions::circular_stroke([12 * MM, 12 * MM], 1.002_345_678_901_234 * MM as f64, 0.27, 0.89, MM as f64).unwrap();
+    let material = stock.subtract_enclosed(&[cut]).unwrap().unwrap();
+    assert!(material.assembled);
+    let mut bytes = Vec::new();
+    material.write_exact_worker(&mut bytes).unwrap();
+    let decoded = Regions::from_exact_worker_bytes(&bytes).unwrap();
+    assert!(decoded.assembled);
+    assert_eq!(material, decoded);
+    let mut again = Vec::new();
+    decoded.write_exact_worker(&mut again).unwrap();
+    assert_eq!(bytes, again);
+    assert!(Regions::from_worker_bytes(&bytes).is_err());
+    let probe = rectangle(11 * MM, 11 * MM, 3 * MM, 3 * MM);
+    assert_eq!(decoded.boolean(&probe, Operation::Intersection).unwrap(), material.boolean(&probe, Operation::Intersection).unwrap());
+}

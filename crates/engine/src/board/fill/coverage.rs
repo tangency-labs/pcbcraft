@@ -1,7 +1,7 @@
 //! Geometric support under one straight trace, with distinct zone-only and finished-material inputs.
 //! Neither method predicts electrical return quality.
 
-use super::{Fill, IslandComponent, ZoneFill, clip, cuts};
+use super::{Fill, Island, IslandComponent, ZoneFill, clip, cuts};
 use crate::board::{geometry::Contour, track::Track};
 use pcbcraft_geometry::planar::{Operation, Regions};
 use serde::{Deserialize, Serialize};
@@ -14,8 +14,8 @@ pub(in crate::board) mod finished;
 const MAX_SCANNED_ISLANDS: usize = 4_096;
 const MAX_PROOF_BOOLEANS: usize = 96;
 const MAX_EVIDENCE_BOOLEANS: usize = 32;
-const MAX_FINDINGS: usize = 64;
-const MAX_COMPONENTS: usize = 32;
+pub(in crate::board) const MAX_FINDINGS: usize = 64;
+pub(in crate::board) const MAX_COMPONENTS: usize = 32;
 
 /// The retained material and projected shape used to calculate this evidence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +75,7 @@ pub struct Finding {
 
 /// One distinct fill-graph component intersecting the projection in matching-net zone material.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MatchingComponent {
     pub component: IslandComponent,
     /// The zone of one representative overlap, not a list of every contributing zone.
@@ -101,6 +102,7 @@ pub enum NetBasis {
 
 /// Evidence for one checked track/layer/net tuple on one caller-validated source.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Coverage {
     pub method: Method,
     pub state: State,
@@ -130,9 +132,45 @@ pub fn analyze_cancellable(
     expected_net: Uuid,
     canceled: Option<&AtomicBool>,
 ) -> Result<Coverage, String> {
+    let islands = on_layer(fill, reference_layer).flat_map(|(zone_index, zone)| {
+        zone.islands.iter().enumerate().map(move |(index, island)| ZoneIsland::from_fill(fill, zone_index, zone, index, island))
+    });
+    analyze_islands(islands, track, expected_net, canceled)
+}
+
+/// A single record in the selected layer's retained-island order. Unavailable graph membership
+/// is only a refusal if the proof actually needs it, just like the original fill reader.
+#[derive(Clone, Copy)]
+pub(in crate::board) struct ZoneIsland<'a> {
+    pub zone: Uuid,
+    pub net: Uuid,
+    pub component: Option<IslandComponent>,
+    pub region: &'a Regions,
+}
+
+impl<'a> ZoneIsland<'a> {
+    /// Preserve original whole-fill graph indices; nothing is renumbered by selected layer.
+    pub fn from_fill(fill: &Fill, zone_index: usize, zone: &ZoneFill, index: usize, island: &'a Island) -> Self {
+        Self { zone: zone.id, net: zone.net, component: fill.island_component(zone_index, index), region: &island.region }
+    }
+
+    /// A missing graph entry is inconsistent fill, not an unconnected island.
+    fn required_component(self) -> Checked<IslandComponent> {
+        self.component.ok_or_else(|| Stop::Unavailable("Reference fill island has no completed graph component.".into()))
+    }
+}
+
+/// Use the same proof and advisory passes for native fill and checked isolated-worker input.
+/// The restartable iterator must retain order, including off-envelope islands that spend scan units.
+pub(in crate::board) fn analyze_islands<'a>(
+    islands: impl Iterator<Item = ZoneIsland<'a>> + Clone,
+    track: &Track,
+    expected_net: Uuid,
+    canceled: Option<&AtomicBool>,
+) -> Result<Coverage, String> {
     let mut budget = Budget::new(MAX_PROOF_BOOLEANS, canceled);
     let (projected, mut report) = project(track, &budget, Method::ProjectedTrackCapsuleZoneFill)?;
-    let (missing, witnesses) = match prove(fill, reference_layer, expected_net, &projected, report.projected_bounds_nm, &mut budget) {
+    let (missing, witnesses) = match prove(islands.clone(), expected_net, &projected, report.projected_bounds_nm, &mut budget) {
         Ok(proof) => proof,
         Err(Stop::WorkLimit) => {
             budget.sample().map_err(Stop::message)?;
@@ -142,10 +180,10 @@ pub fn analyze_cancellable(
     };
     report.state = if missing.is_empty() { State::Covered } else { State::Uncovered };
     append_findings(&mut report, &budget, FindingKind::MissingExpected, &missing).map_err(Stop::message)?;
-    let matching = matching_evidence(fill, reference_layer, expected_net, &projected, witnesses, &mut report, canceled);
+    let matching = matching_evidence(islands.clone(), expected_net, &projected, witnesses, &mut report, canceled);
     report.evidence_truncated |= advisory_truncated(matching)?;
     if !missing.is_empty() && report.findings.len() < MAX_FINDINGS {
-        let attribution = deficit_evidence(fill, reference_layer, expected_net, &missing, &mut report, canceled);
+        let attribution = deficit_evidence(islands, expected_net, &missing, &mut report, canceled);
         report.evidence_truncated |= advisory_truncated(attribution)?;
     } else if !missing.is_empty() {
         report.evidence_truncated = true;
@@ -251,8 +289,8 @@ fn encloses(outer: [f64; 4], inner: [f64; 4]) -> bool {
     outer[0] <= inner[0] && outer[1] <= inner[1] && outer[2] >= inner[2] && outer[3] >= inner[3]
 }
 
-/// Select only the addressed layer, preserving the fill's graph indices.
-fn on_layer(fill: &Fill, layer: Uuid) -> impl Iterator<Item = (usize, &ZoneFill)> {
+/// Visit only the selected layer, retaining original fill indexes and order.
+fn on_layer(fill: &Fill, layer: Uuid) -> impl Iterator<Item = (usize, &ZoneFill)> + Clone {
     fill.zones.iter().enumerate().filter(move |(_, zone)| zone.layer == layer)
 }
 
@@ -261,9 +299,8 @@ fn on_layer(fill: &Fill, layer: Uuid) -> impl Iterator<Item = (usize, &ZoneFill)
 /// smaller ones, irrespective of authored priority/UUID order. Once the residual is empty,
 /// later matching material cannot change the answer. Retain a full-projection witness only
 /// when one subtraction proved it, to avoid clipping the identical overlap again.
-fn prove(
-    fill: &Fill,
-    layer: Uuid,
+fn prove<'a>(
+    islands: impl Iterator<Item = ZoneIsland<'a>>,
     net: Uuid,
     projected: &Regions,
     projected_bounds: [f64; 4],
@@ -272,29 +309,27 @@ fn prove(
     let mut deferred = Vec::new();
     let mut missing = projected.clone();
     let mut missing_bounds = projected_bounds;
-    for (zone_index, zone) in on_layer(fill, layer).filter(|(_, zone)| zone.net == net) {
-        for (island_index, island) in zone.islands.iter().enumerate() {
-            budget.scan()?;
-            let envelope = bounds(&island.region)?;
-            if !cuts::near(envelope, missing_bounds, cuts::BOUND_RESERVE_NM) {
-                continue;
-            }
-            if !encloses(envelope, projected_bounds) {
-                deferred.push((&island.region, envelope));
-                continue;
-            }
-            let next = budget.boolean(&missing, &island.region, Operation::Difference)?;
-            if next.is_empty() {
-                let witness = if &missing == projected {
-                    Some(MatchingComponent { zone: zone.id, component: component(fill, zone_index, island_index)?, bounds_nm: projected_bounds })
-                } else {
-                    None
-                };
-                return Ok((next, witness));
-            }
-            missing = next;
-            missing_bounds = bounds(&missing)?;
+    for island in islands.filter(|island| island.net == net) {
+        budget.scan()?;
+        let envelope = bounds(island.region)?;
+        if !cuts::near(envelope, missing_bounds, cuts::BOUND_RESERVE_NM) {
+            continue;
         }
+        if !encloses(envelope, projected_bounds) {
+            deferred.push((island.region, envelope));
+            continue;
+        }
+        let next = budget.boolean(&missing, island.region, Operation::Difference)?;
+        if next.is_empty() {
+            let witness = if &missing == projected {
+                Some(MatchingComponent { zone: island.zone, component: island.required_component()?, bounds_nm: projected_bounds })
+            } else {
+                None
+            };
+            return Ok((next, witness));
+        }
+        missing = next;
+        missing_bounds = bounds(&missing)?;
     }
     for (region, envelope) in deferred {
         if cuts::near(envelope, missing_bounds, cuts::BOUND_RESERVE_NM) {
@@ -308,16 +343,10 @@ fn prove(
     Ok((missing, None))
 }
 
-/// A missing graph entry is inconsistent fill evidence, not an unconnected island.
-fn component(fill: &Fill, zone: usize, island: usize) -> Checked<IslandComponent> {
-    fill.island_component(zone, island).ok_or_else(|| Stop::Unavailable("Reference fill island has no completed graph component.".into()))
-}
-
 /// Record one exact representative overlap per component. Skip further intersections in a
 /// witnessed group; sharing a net alone does not make two islands one component.
-fn matching_evidence(
-    fill: &Fill,
-    layer: Uuid,
+fn matching_evidence<'a>(
+    islands: impl Iterator<Item = ZoneIsland<'a>>,
     net: Uuid,
     projected: &Regions,
     witness: Option<MatchingComponent>,
@@ -326,23 +355,21 @@ fn matching_evidence(
 ) -> Checked<()> {
     report.matching.extend(witness);
     let mut budget = Budget::new(MAX_EVIDENCE_BOOLEANS, canceled);
-    for (zone_index, zone) in on_layer(fill, layer).filter(|(_, zone)| zone.net == net) {
-        for (island_index, island) in zone.islands.iter().enumerate() {
-            budget.scan()?;
-            if !cuts::near(report.projected_bounds_nm, bounds(&island.region)?, cuts::BOUND_RESERVE_NM) {
-                continue;
+    for island in islands.filter(|island| island.net == net) {
+        budget.scan()?;
+        if !cuts::near(report.projected_bounds_nm, bounds(island.region)?, cuts::BOUND_RESERVE_NM) {
+            continue;
+        }
+        let component = island.required_component()?;
+        if report.matching.iter().any(|group| group.component == component) {
+            continue;
+        }
+        let overlap = budget.boolean(projected, island.region, Operation::Intersection)?;
+        if !overlap.is_empty() {
+            if report.matching.len() == MAX_COMPONENTS {
+                return Err(Stop::WorkLimit);
             }
-            let component = component(fill, zone_index, island_index)?;
-            if report.matching.iter().any(|group| group.component == component) {
-                continue;
-            }
-            let overlap = budget.boolean(projected, &island.region, Operation::Intersection)?;
-            if !overlap.is_empty() {
-                if report.matching.len() == MAX_COMPONENTS {
-                    return Err(Stop::WorkLimit);
-                }
-                report.matching.push(MatchingComponent { zone: zone.id, component, bounds_nm: bounds(&overlap)? });
-            }
+            report.matching.push(MatchingComponent { zone: island.zone, component, bounds_nm: bounds(&overlap)? });
         }
     }
     Ok(())
@@ -350,25 +377,29 @@ fn matching_evidence(
 
 /// Attribute the proved deficit to actual other-net zones. Only claim absent zone fill after
 /// subtracting every relevant foreign island; a partially processed residual is not a void.
-fn deficit_evidence(fill: &Fill, layer: Uuid, net: Uuid, missing: &Regions, report: &mut Coverage, canceled: Option<&AtomicBool>) -> Checked<()> {
+fn deficit_evidence<'a>(
+    islands: impl Iterator<Item = ZoneIsland<'a>>,
+    net: Uuid,
+    missing: &Regions,
+    report: &mut Coverage,
+    canceled: Option<&AtomicBool>,
+) -> Checked<()> {
     let mut budget = Budget::new(MAX_EVIDENCE_BOOLEANS, canceled);
     let missing_bounds = bounds(missing)?;
     let mut voids = missing.clone();
-    for (_, zone) in on_layer(fill, layer).filter(|(_, zone)| zone.net != net) {
-        for island in &zone.islands {
-            budget.scan()?;
-            if !cuts::near(missing_bounds, bounds(&island.region)?, cuts::BOUND_RESERVE_NM) {
-                continue;
-            }
-            if report.findings.len() == MAX_FINDINGS {
-                return Err(Stop::WorkLimit);
-            }
-            let overlap = budget.boolean(missing, &island.region, Operation::Intersection)?;
-            if !overlap.is_empty() {
-                append_findings(report, &budget, FindingKind::WrongNet { zone: zone.id, net: zone.net }, &overlap)?;
-                if !voids.is_empty() {
-                    voids = budget.boolean(&voids, &island.region, Operation::Difference)?;
-                }
+    for island in islands.filter(|island| island.net != net) {
+        budget.scan()?;
+        if !cuts::near(missing_bounds, bounds(island.region)?, cuts::BOUND_RESERVE_NM) {
+            continue;
+        }
+        if report.findings.len() == MAX_FINDINGS {
+            return Err(Stop::WorkLimit);
+        }
+        let overlap = budget.boolean(missing, island.region, Operation::Intersection)?;
+        if !overlap.is_empty() {
+            append_findings(report, &budget, FindingKind::WrongNet { zone: island.zone, net: island.net }, &overlap)?;
+            if !voids.is_empty() {
+                voids = budget.boolean(&voids, island.region, Operation::Difference)?;
             }
         }
     }

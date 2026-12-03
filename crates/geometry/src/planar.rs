@@ -146,6 +146,31 @@ impl Regions {
         }
         guard("planar worker transport", || checked_assembled(regions))
     }
+    /// Write the exact ephemeral profile, preserving whether its topology was assembled from
+    /// independently enclosed loops. The caller owns the writer (and any byte budget).
+    /// The legacy fill-worker representation is unchanged.
+    pub fn write_exact_worker(&self, writer: impl std::io::Write) -> Result<()> {
+        serde_json::to_writer(writer, &(2_u32, WORKER_KERNEL_PIN, self.assembled, &self.regions)).map_err(|e| invalid(&e.to_string()))
+    }
+
+    /// Recover the exact worker profile and its preparation mode after pin, resource, and
+    /// coordinate checks. Cached topology is disposable and is not part of the payload.
+    pub fn from_exact_worker_bytes(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > 8 * 1024 * 1024 {
+            return Err(invalid("planar worker payload is too large"));
+        }
+        let (version, pin, assembled, regions): (u32, String, bool, Vec<Region2>) =
+            serde_json::from_slice(bytes).map_err(|e| invalid(&e.to_string()))?;
+        if version != 2 || pin != WORKER_KERNEL_PIN {
+            return Err(invalid("incompatible exact planar worker payload"));
+        }
+        guard("exact planar worker transport", || {
+            let mut result = checked_assembled(regions)?;
+            result.assembled = assembled;
+            Ok(result)
+        })
+    }
+
     /// Expand an existing physical copper core by its exact represented radius, including
     /// half-nanometre values. Repeated capsule/point vertices are collapsed before choosing
     /// the kernel's polygon offset or the analytic circle/capsule primitive.
