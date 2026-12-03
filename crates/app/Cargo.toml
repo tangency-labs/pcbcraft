@@ -49,6 +49,8 @@ solidcraft-geom = { workspace = true }
 solidcraft-gpu = { workspace = true }
 solidcraft-render = { workspace = true }
 image = { version = "=0.25.10", default-features = false, features = ["hdr"] }
+# `ui.screenshot` returns its PNG inline in the live JSON reply.
+base64 = "=0.22.1"
 solidcraft-viewport = { workspace = true }
 solidcraft-viewport-egui = { workspace = true }
 solidcraft-viewport-gpu = { workspace = true }

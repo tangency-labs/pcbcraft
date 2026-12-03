@@ -1548,6 +1548,33 @@ fn describe_command_distinguishes_live_typos_from_headless_refusals() {
     }
 }
 
+/// `ui.screenshot` reaches the agent as MCP image content, followed by what the picture shows
+/// without the base64 text; a headless session refuses it as needing a live editor.
+#[test]
+fn a_screenshot_is_returned_as_image_content() {
+    struct LiveWindow;
+    impl crate::Backend for LiveWindow {
+        fn call(&mut self, method: &str, params: Value) -> Result<Value, crate::Failure> {
+            assert_eq!((method, &params["command"]), ("engine.execute", &json!("ui.screenshot")));
+            Ok(json!({"schema":"pcbcraft-ui/1","window":0,"width":2,"height":1,"view":null,"mime_type":"image/png","png_base64":"iVBORw0KGgo="}))
+        }
+        fn has_live_editor(&self) -> bool {
+            true
+        }
+        fn describe(&self) -> String {
+            "a live window fixture".into()
+        }
+    }
+    let mut live = Server::new(Box::new(LiveWindow));
+    let shot = call(&mut live, "execute", json!({"command":"ui.screenshot","params":{"window":0}}));
+    assert_eq!(shot["content"][0], json!({"type":"image","data":"iVBORw0KGgo=","mimeType":"image/png"}), "{shot}");
+    let about: Value = serde_json::from_str(shot["content"][1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(about, json!({"schema":"pcbcraft-ui/1","window":0,"width":2,"height":1,"view":null}));
+    assert_eq!(shot["structuredContent"], about);
+    let refused = call(&mut server(), "execute", json!({"command":"ui.screenshot","params":{"window":0}}));
+    assert_eq!(refused["structuredContent"]["error"]["code"], "needs_live_editor", "{refused}");
+}
+
 /// MCP omission reaches the direct empty-map convention; explicit null fails tool validation.
 #[test]
 fn execute_omission_and_null_differ_at_the_mcp_boundary() {

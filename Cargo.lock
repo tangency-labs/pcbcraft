@@ -2951,6 +2951,7 @@ version = "0.1.1"
 name = "pcbcraft-app"
 version = "0.1.1"
 dependencies = [
+ "base64 0.22.1",
  "craft-agents",
  "craft-control",
  "eframe",

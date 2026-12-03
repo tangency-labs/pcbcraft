@@ -380,6 +380,8 @@ pub struct PcbApp {
     remote_copper: live_control::RemoteCopper,
     #[cfg(not(target_arch = "wasm32"))]
     remote_package_completion: live_control::RemotePackageCompletion,
+    #[cfg(not(target_arch = "wasm32"))]
+    remote_screenshots: live_control::RemoteScreenshots,
     files: project_files::ProjectFiles,
     file_notice: Option<String>,
     preferences: Preferences,
@@ -2975,7 +2977,7 @@ impl PcbApp {
             self.message = None;
             self.file_notice = Some(format!("{title} through MCP"));
         }
-        request.answer(result);
+        self.answer_or_hold(request, result, false);
         self.repaint_editors(ctx);
     }
 
@@ -3035,11 +3037,13 @@ impl PcbApp {
         self.finish_waiting(ctx);
     }
 
-    /// Native timers must run even when the window has no paint pass.
+    /// Native timers must run even when the window has no paint pass. Held screenshots are
+    /// answered here too, so a window that stops painting still gets its timeout reply.
     #[cfg(not(target_arch = "wasm32"))]
     fn native_project_tick(&mut self, ctx: &egui::Context, now: std::time::Duration) {
         self.project_file_tick(ctx);
         self.autosave_tick(ctx, now);
+        self.poll_remote_screenshots(ctx);
     }
 
     /// Process explicit editor actions before timed Save on a painted pass. The framework
@@ -3077,6 +3081,7 @@ impl PcbApp {
             self.poll_remote_check(&ctx);
             self.poll_remote_copper(&ctx);
             self.poll_remote_package_completion(&ctx);
+            self.poll_remote_screenshots(&ctx);
             self.poll_live_control(&ctx);
         }
         self.poll_route_previews();

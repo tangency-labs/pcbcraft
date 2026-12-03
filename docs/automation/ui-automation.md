@@ -1,9 +1,10 @@
 # UI automation
 
 The native live MCP connection can locate named controls and send pointer,
-keyboard and text input through the editor's ordinary egui event handling. This
-supports repeatable demonstrations and interaction tests. It does not move the
-operating system's pointer or record video. Headless sessions and the browser
+keyboard and text input through the editor's ordinary egui event handling, and
+can [take screenshots](#take-a-screenshot) of what the main window presents. This
+supports repeatable demonstrations, interaction tests and visual checks. It does
+not move the operating system's pointer or record video. Headless sessions and the browser
 build do not expose this native input endpoint.
 
 Input targets one native window by its ID: the original window (`window: 0`),
@@ -323,6 +324,58 @@ An accepted request cancels queued input and retires the current `layout`.
 Until it settles, `ui.handles`, `ui.at`, `ui.project` and input report stale
 geometry; afterwards, look up targets again. Window position and screen recording
 are outside these commands.
+
+## Take a screenshot
+
+```json
+{"name":"execute","arguments":{"command":"ui.screenshot","params":{"window":0,"view":3,"max_side":1600}}}
+```
+
+`ui.screenshot` returns a PNG of what the main editor window (`window: 0`)
+presents ([#638](https://github.com/tangency-labs/pcbcraft/issues/638)). Without
+`view` it shows the whole window; with the ID of a view visible in it, from
+`inspect_editor`, it is cropped to that view's canvas, including panels and
+cards floating over it. Detached editor windows cannot be captured yet: the
+desktop framework paints them without running screenshot requests. Move the
+view into the main window to capture it. The
+picture's longest side is at most `max_side` pixels (64 to 4096, 2048 by default);
+a larger window or view is scaled down to fit. It is read-only: the project,
+Undo history, views, cameras and selection stay as they were.
+
+The window answers once its views have settled, a few frames after the request.
+A view that keeps moving is taken as it is after about half a second. A view
+that has not painted its canvas yet, for example while a Fit is still being
+applied, is waited for until the deadline. The picture and its geometry come
+from the same paint. Through MCP `execute` the
+PNG arrives as image content, followed by a text part and structured result
+that say what it shows:
+
+- `window`, the `layout` token of that paint and the display `scale`;
+- `rect`: the captured area in window-local logical points, `[x, y, width, height]`;
+- `width` and `height` of the picture in pixels;
+- `view` for a view picture: its `id`, `origin` (where model point `(0, 0)` lies
+  in the picture, in pixels), `nm_per_pixel` on each axis and `mirrored`. Model
+  point `(x_nm, y_nm)` lies at `origin.x ± x_nm / nm_per_pixel.x`,
+  `origin.y + y_nm / nm_per_pixel.y`, with `−` when the view is mirrored.
+
+A direct live connection receives the same fields with the PNG as `png_base64`
+and its `mime_type`.
+
+Requests are refused at once for an unknown or detached window, a minimized
+window, a view that is not visible in the window or has no model canvas (Parts
+Library browsing), and a `max_side` out of range. Up to four screenshots can be
+in progress at once, counting pictures still being encoded for callers that have
+gone. A view that stops being shown before its picture is taken, for example
+because Home opens, is answered that it is no longer visible.
+
+A window that presents no frame within four seconds, for example because it is
+hidden, is answered with why. The copied local connection gives each request
+about two seconds, so there a screenshot that is not ready shortly before that
+limit is answered `unavailable` with the stage it reached: no frame yet (the
+window may be hidden or covered) or not yet encoded (a smaller `max_side`
+encodes sooner). Headless MCP sessions have no window and refuse the command;
+rendering a sheet, symbol or board without the editor remains open on
+[#638](https://github.com/tangency-labs/pcbcraft/issues/638).
 
 ## Perform input
 

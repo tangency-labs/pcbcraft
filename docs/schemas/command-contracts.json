@@ -17242,6 +17242,30 @@
       },
       "scope": "window"
     },
+    "ui.screenshot": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "max_side": {
+            "default": 2048,
+            "maximum": 4096,
+            "minimum": 64,
+            "type": "integer"
+          },
+          "view": {
+            "type": "integer"
+          },
+          "window": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "window"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
     "ui.cancel": {
       "params": {
         "additionalProperties": false,
