@@ -1583,6 +1583,10 @@ fn headless_save_as_reaches_only_the_host_writer() {
     ] {
         assert_eq!(save(&mut edit, bad.clone())["structuredContent"]["error"]["code"], "invalid_params", "{bad}");
     }
+    // A call pinned to another command API version is refused before the writer runs.
+    let version = pcbcraft_engine::command_api::COMMAND_API_VERSION;
+    let pinned = call(&mut edit, "execute", json!({"command": "file.save_as", "version": version + 1, "params": {"path": base, "format": "folder"}}));
+    assert_eq!(pinned["structuredContent"]["error"]["code"], "version_mismatch", "{pinned}");
     let described = call(&mut edit, "describe_command", json!({"command": "file.save_as"}));
     assert_eq!(body(&described)["params"]["required"], json!(["path", "format"]));
     let refused = save(&mut writer(SessionScope::ReadOnly, editor.snapshot()), json!({"path": base, "format": "folder"}));
