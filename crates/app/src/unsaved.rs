@@ -151,6 +151,7 @@ impl PcbApp {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.startup_open_pending = false;
+            self.startup_live_mcp = None;
         }
         self.file_notice = None;
         Ok(())
