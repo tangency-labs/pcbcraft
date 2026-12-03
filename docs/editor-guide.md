@@ -56,6 +56,13 @@ then right-click over stacked bodies and use **Select symbol** to choose a refer
 before dragging that part away. Warnings update after edits, undo and reopen
 without changing saved files or document history.
 
+MCP and other headless clients get the same warning from the read-only
+`schematic.check_overlaps` command, which groups the overlapping symbols on each
+sheet by the same body rule. It measures text inside a symbol's drawing by its
+anchor point only, so the canvas can also warn about symbol text that the command
+does not report. See
+[board and schematic commands](automation/board-commands.md#overlapping-symbols).
+
 ## Preferences and grid
 
 Wheel zoom moves through intermediate scales over a short transition in schematic,

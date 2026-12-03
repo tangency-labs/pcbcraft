@@ -11983,6 +11983,14 @@
         "type": "object"
       }
     },
+    "schematic.check_overlaps": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
     "schematic.clean_up_wires": {
       "params": {
         "additionalProperties": false,

@@ -54,7 +54,8 @@ impl Session {
 /// returns data without setting a system clipboard. Export/publication preparation does
 /// not write files, and netlist comparison only reads the text it is given. Annotation
 /// preview keeps its proposal and Apply token only in the session. Sheet split and wire
-/// cleanup previews cache no proposal, and zone fill inspection starts no pour.
+/// cleanup previews cache no proposal, and zone fill inspection starts no pour. The symbol
+/// overlap check only measures drawings in the open snapshot.
 /// Library checks only report findings. Lifecycle lookup and inspection, and symbol definition reads, only read exact pinned or loaded content.
 /// Applying annotation, splitting a sheet, cleaning up wires, loading or removing library
 /// sources, adopting lifecycle assertions, pouring or removing zone fill, and Cut mutate state.
@@ -63,6 +64,7 @@ pub fn is_read_command(id: &str) -> bool {
     matches!(
         id,
         no_connect::CHECK
+            | crate::schematic::overlaps::CHECK
             | clipboard_text::LABELS
             | clipboard_text::OUTLINE
             | clipboard::COPY
