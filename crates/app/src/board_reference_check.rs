@@ -795,7 +795,8 @@ fn show_reference(
     }
 }
 
-/// Reveal each reported matching overlap and its representative zone, without selecting or editing it.
+/// Explain the reported fill-model group kinds in the open disclosure and reveal only a
+/// representative overlap and its authored zone, without selecting or editing the zone.
 fn show_matching_groups(ui: &mut Ui, layer: Uuid, prefix: &str, geometry: &Coverage, focus: &mut Option<Location>) {
     if geometry.matching.is_empty() {
         return;
@@ -803,15 +804,20 @@ fn show_matching_groups(ui: &mut Ui, layer: Uuid, prefix: &str, geometry: &Cover
     let handle = format!("{prefix}:matching:{layer}");
     let title = format!("Matching fill groups ({})", geometry.matching.len());
     controls::named_collapsing(ui, &handle, &title, false, None, handle.clone(), |ui| {
+        if geometry.matching.iter().any(|group| matches!(group.component, IslandComponent::Copper(_))) {
+            ui.add(egui::Label::new(shell::dim("Copper groups include modeled pad, track, via or arc copper.")).wrap());
+        }
+        if geometry.matching.iter().any(|group| matches!(group.component, IslandComponent::Floating(_))) {
+            ui.add(egui::Label::new(shell::dim("Zone-only groups have no modeled pad, track, via or arc copper.")).wrap());
+        }
+        ui.add(egui::Label::new(shell::dim("Finished connectivity is not verified.")).wrap());
         for group in &geometry.matching {
-            let (kind, id, detail) = match group.component {
-                IslandComponent::Copper(id) => {
-                    ("copper", id, "Fill model includes pad, track, via or arc copper; finished connectivity is not verified.")
-                }
-                IslandComponent::Floating(id) => ("zone-only", id, "Fill model includes zones only; finished connectivity is not verified."),
+            let (kind, id) = match group.component {
+                IslandComponent::Copper(id) => ("copper", id),
+                IslandComponent::Floating(id) => ("zone-only", id),
             };
-            let button = format!("Show {kind} group {id}");
-            if controls::named_button(ui, true, button, format!("{handle}:{kind}:{id}")).on_hover_text(detail).clicked() {
+            let button = format!("Show {kind} group {id} overlap");
+            if controls::named_button(ui, true, button, format!("{handle}:{kind}:{id}")).clicked() {
                 *focus = Some(Location { bounds_nm: group.bounds_nm, layer, zone: Some(group.zone), marker: Marker::MaterialWitness });
             }
         }

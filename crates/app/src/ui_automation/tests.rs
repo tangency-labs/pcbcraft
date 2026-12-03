@@ -1288,22 +1288,27 @@ fn named_reference_copper_check_locates_and_rejects_a_stale_fill() {
     h.get_by_label("Zone fill only. Finished openings and return connections are not checked.");
     h.get_by_label("Retained zone fill spans the whole projection.");
     let group = &result["reference_copper"]["references"][0]["geometry"]["matching"][0];
-    let kind = if group["component"].get("copper").is_some() { "copper" } else { "zone-only" };
-    let wire_kind = if kind == "copper" { "copper" } else { "floating" };
+    let id = group["component"]["copper"].as_u64().unwrap_or_else(|| panic!("expected a copper group: {group}"));
     let section = format!("reference_copper:matching:{}", front.as_str().unwrap());
-    let witness = format!("{section}:{kind}:{}", group["component"][wire_kind].as_u64().unwrap());
+    let witness = format!("{section}:copper:{id}");
     click_handle(&mut h, &section);
     let deadline = Instant::now() + Duration::from_secs(5);
     while command(&mut h, "ui.at", json!({"window":0,"handle":witness})).is_err() {
         assert!(Instant::now() < deadline, "Matching witness did not appear");
         tick(&mut h);
     }
+    h.get_by_label("Copper groups include modeled pad, track, via or arc copper.");
+    assert!(h.query_by_label("Zone-only groups have no modeled pad, track, via or arc copper.").is_none());
+    h.get_by_label("Finished connectivity is not verified.");
+    h.get_by_role_and_label(egui::accesskit::Role::Button, &format!("Show copper group {id} overlap"));
     click_handle(&mut h, &witness);
     let state = h.state();
     let marker = state.views.active.board.reference_check.location(&state.session, target, selection).unwrap();
     assert_eq!(marker.marker, crate::board_reference_check::Marker::MaterialWitness);
     assert_eq!(json!(marker.bounds_nm), group["bounds_nm"]);
     assert_eq!(json!(marker.zone), group["zone"]);
+    let board_view = state.session.project().unwrap().board_view(target).unwrap();
+    assert_eq!(marker.frame_bounds_nm(board_view), marker.bounds_nm);
     assert_eq!(state.views.active.board.tracks.selected, [track].into());
     let before_unfill = encode_documents(state.session.snapshot().unwrap()).unwrap();
     execute(&mut h, UNFILL_ZONES, json!({"board":board}));
@@ -1379,7 +1384,8 @@ fn named_zone_policy_reports_empty_ready_fill_and_retires_reference_witness() {
     let [group] = geometry["matching"].as_array().unwrap().as_slice() else { panic!("one floating group: {retained}") };
     assert_eq!(json!(zone), group["zone"]);
     let section = format!("reference_copper:matching:{front}");
-    let witness = format!("{section}:zone-only:{}", group["component"]["floating"].as_u64().unwrap());
+    let id = group["component"]["floating"].as_u64().unwrap();
+    let witness = format!("{section}:zone-only:{id}");
     let select_check = |h: &mut Harness<'_, PcbApp>| {
         click_handle(h, "reference_copper:check");
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1398,6 +1404,10 @@ fn named_zone_policy_reports_empty_ready_fill_and_retires_reference_witness() {
     click_handle(&mut h, &format!("reference_copper:net:{net}"));
     select_check(&mut h);
     click_handle(&mut h, &section);
+    h.get_by_label("Zone-only groups have no modeled pad, track, via or arc copper.");
+    assert!(h.query_by_label("Copper groups include modeled pad, track, via or arc copper.").is_none());
+    h.get_by_label("Finished connectivity is not verified.");
+    h.get_by_role_and_label(egui::accesskit::Role::Button, &format!("Show zone-only group {id} overlap"));
     click_handle(&mut h, &witness);
     let location = |h: &Harness<'_, PcbApp>| {
         let selection = Some(crate::board_reference_check::Selection::Track { id: track, layer: back });
