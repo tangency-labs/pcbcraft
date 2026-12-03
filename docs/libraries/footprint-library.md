@@ -35,7 +35,12 @@ its assignment before it can place; a stale form closes without changing data.
 `unconnected_pads` and `expected_revision`. Mapping values are a pad ID or a
 nonempty pad-ID list. Native part instances open their package/requirements
 form so the selected package retains its definition-owned map. `pcb.place_assigned_footprint` takes the board/component,
-`x_nm`, `y_nm` and revision, resolving solely from the project. Both use the same
+`x_nm`, `y_nm`, optional `rotation` (counterclockwise whole degrees, default 0)
+and `side` (`front`, the default, or `back`) and revision, resolving solely from
+the project, so a part can be placed in its final pose in one undo step. A
+placement whose pads would join two nets, through existing tracks, vias or other
+pads, is refused with the nets named, the same rule `pcb.set_footprint_transform`
+applies to moves and rotations. Both use the same
 engine command catalog in GUI, live and headless MCP. `inspect_project` reports
 `project.footprint_assignments` with `placed` status and a null `board` for
 schematic-only choices, and a compact `footprint_catalog` of

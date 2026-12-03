@@ -1,4 +1,5 @@
 use super::*;
+mod placement_pose;
 mod schematic_only;
 use crate::{
     PLACE_RESISTOR,
