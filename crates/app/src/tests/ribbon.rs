@@ -333,7 +333,8 @@ fn pcb_editing_fields_are_persistent_outside_the_commands() {
                     _ => None,
                 })
                 .unwrap();
-            let fields = labels.iter().map(|name| h.get_by_label(name).rect()).reduce(egui::Rect::union).unwrap();
+            // The active layer's colour swatch shares its slot, so it belongs to the fields.
+            let fields = labels.iter().chain(["Color…"].iter()).map(|name| h.get_by_label(name).rect()).reduce(egui::Rect::union).unwrap();
             assert!((section.center().x - fields.center().x).abs() <= 1.0, "{width} {tab}: section caption {section:?}, fields {fields:?}");
             assert!(section.bottom() <= h.get_by_label("PCB canvas").rect().top(), "{width} {tab}: section caption overlaps canvas");
             assert!(h.query_by_role_and_label(egui::Role::Button, "Layer & sizes").is_none());

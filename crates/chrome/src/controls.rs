@@ -176,7 +176,7 @@ pub fn swatch_button(ui: &mut Ui, enabled: bool, label: &str, color: egui::Color
             let fill = if enabled { color } else { color.gamma_multiply(0.4) };
             ui.painter().rect_filled(patch, t.space_2 as u8, fill);
             ui.painter().rect_stroke(patch, t.space_2 as u8, egui::Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
-            response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
             crate::automation::publish(ui, &response, format!("button:{label}"));
             response
         })
