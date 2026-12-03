@@ -72,8 +72,10 @@ Board → Pour copper** explicitly recalculates it. Circular tracks participate
 as curved copper on their own layer. The status bar shows active
 work or a calculation failure. Zone Properties shows **Filled copper** when the
 current pour retains copper for the selected zone, or **No retained copper** when
-the pour completed but nothing remains in that zone. This differs from **Unfilled**
-after removing pours and does not describe other copper on the layer. Pending or
+the pour completed but nothing remains in that zone. It also shows how many islands
+the current fill removed from that zone, even if some copper remains. These are
+zone-local results, not a statement about all copper on the layer. **Unfilled**
+means pours were explicitly removed. Pending or
 failed fill contributes no copper; a previous revision's
 material is never displayed as current. A closed Board Outline is required. **Layout → Board → Remove pours** removes
 the actual derived copper while retaining zone outlines, so affected airwires

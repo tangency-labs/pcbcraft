@@ -1443,6 +1443,90 @@ fn named_zone_policy_reports_empty_ready_fill_and_retires_reference_witness() {
     assert_eq!(edit(&mut h, CHECK, request)["reference_copper"]["references"], retained["reference_copper"]["references"]);
 }
 
+/// Zone Properties reports removed islands separately when the same successful pour retains copper.
+#[test]
+fn named_zone_policy_reports_one_removed_island_with_retained_copper() {
+    use pcbcraft_engine::{
+        REFILL_ZONES,
+        board::{
+            fill::INSPECT_FILL,
+            zones::{ADD_ZONE, Connection, Options, SET_ZONE},
+        },
+        net_labels,
+        persistence::encode_documents,
+    };
+
+    let mut h = crate::tests::fill_harness();
+    h.set_size(egui::vec2(1600., 1050.));
+    let project = h.state().session.project().unwrap();
+    let target = project.board_target().unwrap();
+    let view = project.board_view(target).unwrap();
+    let (zone, front) = (view.zones()[0].id, view.zones()[0].layer);
+    let edit = |h: &mut Harness<'_, PcbApp>, id, mut params: Value| {
+        params["expected_revision"] = json!(h.state().session.revision());
+        h.state_mut().session.execute(id, &params).unwrap()
+    };
+    let rectangle =
+        |left, right, top, bottom| [[left, top], [right, top], [right, bottom], [left, bottom]].map(|[x_nm, y_nm]| json!({"x_nm":x_nm,"y_nm":y_nm}));
+    let added = edit(&mut h, net_labels::ADD, json!({"name":"DIVIDER","style":"global","x_nm":-50_000_000,"y_nm":0}));
+    let divider = &added["project"]["net_registry"]["nets"].as_array().unwrap().iter().find(|net| net["name"] == "DIVIDER").unwrap()["id"];
+    // Exclude the left pad, then cut across the zone so only the right island has a same-net pad.
+    edit(&mut h, SET_ZONE, json!({"board":target.board,"zone":zone,"points":rectangle(2_000_000,13_000_000,-2_000_000,2_000_000)}));
+    edit(
+        &mut h,
+        ADD_ZONE,
+        json!({"board":target.board,"layer":front,"net":divider,"points":rectangle(4_000_000,6_000_000,-3_000_000,3_000_000),
+            "options":Options { priority: 10, connection: Connection::Solid, ..Options::default() }}),
+    );
+    let refill = |h: &mut Harness<'_, PcbApp>| {
+        h.state_mut().session.execute(REFILL_ZONES, &json!({"board":target.board})).unwrap();
+        h.run();
+    };
+    let inspect = |h: &mut Harness<'_, PcbApp>| {
+        let status = command(h, INSPECT_FILL, json!({"board":target.board})).unwrap();
+        assert_eq!(status["revision"], json!(h.state().session.revision()));
+        let fill = &status["zone_fill"]["result"];
+        assert_eq!(fill["state"], "ready", "{status}");
+        fill["zones"].as_array().unwrap().iter().find(|row| row["id"] == json!(zone)).unwrap().clone()
+    };
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    let board = &mut h.state_mut().views.active.board;
+    board.zones.selected = Some(zone.to_string());
+    board.properties_collapsed = false;
+    let revision = h.state().session.revision();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    refill(&mut h);
+    let ordinary = inspect(&mut h);
+    assert_eq!(ordinary["islands"], 2, "{ordinary}");
+    assert_eq!(ordinary["removed"], json!([]), "{ordinary}");
+    h.get_by_label("Filled copper");
+    assert!(h.query_by_label("1 island removed").is_none());
+    assert_eq!(h.state().session.revision(), revision);
+
+    let toggle = format!("zone_properties:{}:{zone}:remove_unconnected_islands", h.state().views.active.id().0);
+    click_handle(&mut h, &toggle);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    let edited = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    refill(&mut h);
+    let mixed = inspect(&mut h);
+    assert_eq!(mixed["islands"], 1, "{mixed}");
+    let [removed] = mixed["removed"].as_array().unwrap().as_slice() else { panic!("expected one removed island: {mixed}") };
+    assert_eq!(removed["reason"], "unconnected", "{mixed}");
+    h.get_by_label("Filled copper");
+    h.get_by_label("1 island removed");
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), edited);
+
+    h.state_mut().session.apply("edit.undo", &Value::Null).unwrap();
+    refill(&mut h);
+    assert_eq!(inspect(&mut h), ordinary);
+    h.get_by_label("Filled copper");
+    assert!(h.query_by_label("1 island removed").is_none());
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
 /// Two retained islands from one authored zone give two local witnesses. When both become
 /// wrong-net findings under another expected net, both actions must still be distinguishable.
 #[test]

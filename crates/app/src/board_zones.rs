@@ -80,7 +80,7 @@ impl PcbApp {
 }
 
 /// Edit the selected authored zone through the same command as MCP, retaining full settings.
-/// Describe retained material for this zone, not just completion of the current pour.
+/// Describe retained material and island removals for this zone's current completed pour.
 /// Missing/retired net identities remain visible and are never silently substituted.
 /// Popup choices commit when their values change, independently of the trigger's response flags.
 pub(super) fn properties(
@@ -99,20 +99,23 @@ pub(super) fn properties(
     }
     let choices = &state.zone_choices.as_ref()?.2;
     let fill = view.filled_zones();
-    let fill_status = if !view.zone_fill_enabled() {
-        "Unfilled"
+    let (fill_status, removed) = if !view.zone_fill_enabled() {
+        ("Unfilled", 0)
     } else {
         match &fill {
             Some(Ok(result)) => match result.zones.iter().find(|filled| filled.id == zone.id) {
-                Some(filled) if filled.islands.is_empty() => "No retained copper",
-                Some(_) => "Filled copper",
-                None => "Net unavailable",
+                Some(filled) => (if filled.islands.is_empty() { "No retained copper" } else { "Filled copper" }, filled.dropped),
+                None => ("Net unavailable", 0),
             },
-            Some(Err(_)) => "Fill unavailable",
-            None => "Fill pending",
+            Some(Err(_)) => ("Fill unavailable", 0),
+            None => ("Fill pending", 0),
         }
     };
     properties::identity(ui, "Zone", fill_status);
+    if removed != 0 {
+        let islands = if removed == 1 { "island" } else { "islands" };
+        ui.add(egui::Label::new(shell::dim(format!("{removed} {islands} removed"))).wrap());
+    }
     let status = view.zone_net_state(zone.net);
     let current = choices.iter().find(|c| c.id == Some(zone.net)).map_or_else(|| zone.net.to_string(), |c| c.label.clone());
     let mut net = "current".to_owned();
