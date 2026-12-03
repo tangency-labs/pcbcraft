@@ -835,7 +835,9 @@ impl PcbApp {
 
     /// Show the already open definition for a Parts Library Edit instead of refusing it. The
     /// document keeps its edits, history, view and publication binding; the notice names a
-    /// revision that differs from the one selected. Document limits do not apply.
+    /// revision that differs from the one selected. Document limits do not apply. Like a save,
+    /// export or publication result, the notice replaces a shown failed-open error (see
+    /// `adopt_opened_library`); the live command path does not clear the shell message itself.
     fn switch_to_open_definition(&mut self, ctx: &Context, id: u64, selected_revision: u32) -> Result<(), String> {
         let doc = self.library_editors.documents.get(&id).ok_or("Missing library document.")?;
         let snapshot = doc.session.snapshot();
@@ -849,6 +851,7 @@ impl PcbApp {
             format!("Switched to the open {noun}, open at revision {}; its edits were kept.", open_revision)
         };
         self.library_editors.focus(Some(id))?;
+        self.library_editors.notice_written = true;
         self.library_editors.notice = Some(notice);
         self.place_library_document(ctx, id, pcbcraft_chrome::workspace::Placement::Here)
     }

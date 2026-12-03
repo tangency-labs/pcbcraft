@@ -591,6 +591,45 @@ fn catalog_edit_of_an_open_item_names_its_open_revision_when_another_is_selected
     assert_eq!(app.library_editors.notice(), Some(format!("Switched to the open symbol, open at revision {base}; its edits were kept.").as_str()));
 }
 
+/// Switching to an already open item through the live `app.library_catalog_edit` command
+/// replaces a shown failed-open error with the switch notice instead of hiding behind it. An
+/// unrelated shell message is kept, as for save, export and publication results.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn catalog_edit_switch_replaces_a_shown_open_error() {
+    let (mut app, _temp) = fixture();
+    let ctx = Context::default();
+    let view = app.views.active.id();
+    let browse = json!({"view":view.0,"source":"workshop-source","type":1,"item":"connector"});
+    app.run_window_command(&ctx, "app.library_browse", &browse).unwrap();
+    app.run_window_command(&ctx, "app.library_catalog_edit", &json!({"view":view.0})).unwrap();
+    let switched = "Switched to the open symbol; its edits were kept.";
+    let switch_again = |app: &mut PcbApp| {
+        app.run_window_command(&ctx, "app.set_workspace", &json!({"view":view.0,"workspace":"library"})).unwrap();
+        app.run_window_command(&ctx, "app.library_browse", &browse).unwrap();
+        app.run_window_command(&ctx, "app.library_catalog_edit", &json!({"view":view.0})).unwrap();
+        app.adopt_opened_library(&ctx);
+    };
+
+    // A picker open fails, and the shell shows its error.
+    let open_error = "This is a published footprint, not an editable library item.";
+    let send = app.library_editors.files.stand_in();
+    app.library_editors.open_target = Some(view);
+    send.send(Err(open_error.into())).unwrap();
+    app.library_editors.poll();
+    app.adopt_opened_library(&ctx);
+    assert_eq!(app.message.as_deref(), Some(open_error));
+
+    switch_again(&mut app);
+    assert_eq!(app.message, None);
+    assert_eq!(app.library_editors.notice(), Some(switched));
+
+    app.message = Some("Unrelated problem".into());
+    switch_again(&mut app);
+    assert_eq!(app.message.as_deref(), Some("Unrelated problem"));
+    assert_eq!(app.library_editors.notice(), Some(switched));
+}
+
 /// A conflicting catalog revision is refused even when its identity is already open: the live
 /// `app.library_catalog_edit` command follows the disabled Edit in Parts Library and does not
 /// switch to the open document, which keeps its edits and stays in the background.
