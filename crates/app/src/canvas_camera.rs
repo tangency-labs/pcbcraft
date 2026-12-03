@@ -17,7 +17,7 @@ const BOARD_FIT_MAX_ZOOM: f32 = 8.0;
 /// Closest zoom Zoom to selection reaches, so one small or point-like object stays in context.
 const SELECTION_MAX_ZOOM: f32 = 8.0;
 /// Scale change of one Zoom in or Zoom out step.
-const ZOOM_STEP: f32 = 1.25;
+pub(crate) const ZOOM_STEP: f32 = 1.25;
 /// Start empty boards at 32 logical points/mm so ordinary copper widths are visible.
 const INITIAL_BOARD_ZOOM: f32 = 4.0;
 /// A wheel notch settles within this interval; live pinch gestures remain immediate.
@@ -352,6 +352,18 @@ impl Camera {
         self.center_requested = None;
         self.fit_requested = None;
         self.zoom_at(self.zoom * ZOOM_STEP.powi(steps), self.uncovered_center());
+    }
+
+    /// Apply a navigation bar step or Fit. Zoom to selection depends on the caller's selection,
+    /// so it leaves the camera alone here.
+    pub(crate) fn navigate_bar(&mut self, command: pcbcraft_chrome::canvas_navigation::Command) {
+        use pcbcraft_chrome::canvas_navigation::Command;
+        match command {
+            Command::ZoomIn => self.zoom_step(1),
+            Command::ZoomOut => self.zoom_step(-1),
+            Command::Fit => self.request_fit(),
+            Command::ZoomToSelection => {}
+        }
     }
 
     /// Canvas-relative bounds of the selected symbols, wire paths, named-net anchors, no-connect
@@ -922,13 +934,14 @@ fn board_extent(footprint: pcbcraft_engine::board::view::FootprintView<'_>) -> i
         .flat_map(|pad| {
             let default = pad.default_copper_land();
             let overrides = pad.stack.into_iter().flat_map(|stack| stack.copper).filter_map(|(_, land)| land);
-            std::iter::once(pad.center).chain(default.into_iter().chain(overrides).flat_map(|land| land.corners))
+            std::iter::once(pad.center).chain(default.into_iter().chain(overrides).flat_map(|land| land.bounds_points()))
         })
         .chain(footprint.graphics.into_iter().flat_map(|g| {
             let half = (g.stroke_nm.unwrap_or(0) + 1) / 2;
             g.points.into_iter().flat_map(move |p| extents(p, half))
         }))
         .chain(footprint.non_plated_holes.into_iter().flat_map(|hole| extents(hole.center, (hole.diameter_nm + 1) / 2)))
+        .chain(footprint.mechanical_slots.into_iter().flat_map(|slot| slot.extents()))
 }
 
 /// Opposite corners of a square enclosing a round opening or stroke cap.

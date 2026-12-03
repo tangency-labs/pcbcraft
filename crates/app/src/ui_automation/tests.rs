@@ -78,6 +78,23 @@ fn named_ribbon_click_and_keyboard_follow_real_editor_tools() {
     assert_eq!(h.state().session.inspect(), before);
 }
 
+/// The named Home action starts the open job directly.
+#[test]
+fn named_home_open_starts_the_project_picker() {
+    let mut h = crate::tests::startup_harness();
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.run();
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"home:open_tile"})).unwrap();
+    assert!(handles["handles"].as_array().unwrap().iter().any(|t| t["name"] == "home:open_tile" && t["enabled"] == true), "{handles}");
+    command(&mut h, "ui.click", json!({"window":0,"target":{"handle":"home:open_tile"}})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    let files = h.state().files.inspect(h.state().session());
+    assert!(files["operation"]["kind"] == "open" || files["last"]["operation"] == "open", "{files}");
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+}
+
 /// Parts Library's early content return still publishes the shared host's named
 /// controls and accepts queued input without changing the parked project.
 #[test]
@@ -1716,6 +1733,60 @@ fn named_pin_types_toggle_switches_the_labels() {
     assert_eq!(h.state().library_editors.shows_pin_types(document), Some(true));
 }
 
+/// The pin table can be edited through named input only: a name cell, a type option, an added
+/// pin, a deleted pin and OK, applied as one library edit.
+#[test]
+fn named_pin_table_edits_pins_through_named_targets() {
+    let mut h = ready();
+    let ctx = h.ctx.clone();
+    h.state_mut().run_window_command(&ctx, "app.library_new", &json!({"kind":"symbol"})).unwrap();
+    h.run();
+    let document = h.state().library_editors.active.unwrap();
+    let revision = h.state().library_editors.document_revision(document).unwrap();
+    click_handle(&mut h, "menu:Library");
+    click_handle(&mut h, "definition_library:pin_list");
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"library_pin_list:"})).unwrap();
+    let names: Vec<&str> = handles["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str()).collect();
+    for expected in
+        ["library_pin_list:copy", "library_pin_list:import", "library_pin_list:add", "library_pin_list:primary", "library_pin_list:cancel"]
+    {
+        assert!(names.contains(&expected), "{expected} in {names:?}");
+    }
+    let first = names.iter().find_map(|name| name.strip_suffix(":name")).unwrap().to_owned();
+    let second = names.iter().filter_map(|name| name.strip_suffix(":delete")).find(|row| *row != first).unwrap().to_owned();
+    click_handle(&mut h, &format!("{first}:name"));
+    click_handle(&mut h, &format!("{first}:name"));
+    command(&mut h, "ui.key", json!({"window":0,"key":"End"})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    command(&mut h, "ui.text", json!({"window":0,"text":"X"})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    command(&mut h, "ui.key", json!({"window":0,"key":"Enter"})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    click_handle(&mut h, &format!("{first}:type"));
+    click_handle(&mut h, &format!("{first}:type:input"));
+    click_handle(&mut h, &format!("{second}:delete"));
+    click_handle(&mut h, "library_pin_list:add");
+    click_handle(&mut h, "library_pin_list:primary");
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+    assert_eq!(h.state().library_editors.document_revision(document), Some(revision + 1), "one library edit");
+    let pins: Vec<_> = h
+        .state()
+        .library_editors
+        .document_snapshot(document)
+        .unwrap()
+        .objects
+        .values()
+        .filter_map(|primitive| match primitive {
+            pcbcraft_engine::authoring::Primitive::Pin { number, name, electrical_type, .. } => {
+                Some((number.clone(), name.clone(), electrical_type.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(pins.contains(&("1".into(), Some("INX".into()), "input")), "{pins:?}");
+    assert_eq!(pins.len(), 2, "one deleted and one added: {pins:?}");
+}
+
 /// Assignment searches and picks a pinned footprint before committing the draft.
 #[test]
 fn named_footprint_assignment_selects_a_pinned_revision() {
@@ -2050,4 +2121,20 @@ fn named_catalog_refuses_unavailable_parts_without_changing_history() {
     assert!(h.state().automation.job.is_none());
     click_handle(&mut h, "catalog:cancel");
     assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
+
+/// Each pane's navigation bar is reachable by name: Zoom in steps that view's camera through a
+/// named click, and Zoom to selection reports disabled until the view has a selection.
+#[test]
+fn named_navigation_bar_steps_the_addressed_view() {
+    let mut h = ready();
+    let view = h.state().views.active.id().0;
+    let base = format!("canvas_navigation:{view}");
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":base})).unwrap();
+    assert_eq!(handles["handles"].as_array().unwrap().len(), 4, "{handles}");
+    let zoom = h.state().views.active.camera.zoom();
+    click_handle(&mut h, &format!("{base}:zoom_in"));
+    assert!((h.state().views.active.camera.zoom() - zoom * 1.25).abs() < 1e-4 * zoom);
+    let selection = format!("{base}:zoom_selection");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":selection})).unwrap_err().contains("disabled"));
 }

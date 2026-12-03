@@ -231,6 +231,7 @@ impl FootprintRevisionJob {
         let assignment = Assignment { component: update.instance.ordinal, library, definition, definition_revision, mapping, unconnected_pads };
         let selection = native_selection(&update, &assignment)?;
         let mut candidate = project.clone();
+        self.catalog.pin_reference_images(&mut candidate, &update.candidate).map_err(CommandError::InvalidParams)?;
         if let Some(selection) = selection {
             Arc::make_mut(&mut candidate.components)
                 .get_mut(&assignment.component)

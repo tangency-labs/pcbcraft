@@ -41,6 +41,7 @@ fn exhaustive(mut builder: IslandBuilder, end: usize) -> IslandBuilder {
 /// Square pads, front-only and through, tracks of mixed widths on both layers and vias, packed
 /// closely enough that many touch. Rows one millimetre apart carry 1 mm tracks, so those rows
 /// meet exactly at their edges.
+/// Generate dense mixed-layer contacts for the island traversal.
 fn crowded(tracks: usize) -> (Vec<Land>, Vec<Track>, Vec<Via>, [Uuid; 2]) {
     let layers = [Uuid::from_u128(1), Uuid::from_u128(2)];
     let lands = (0..tracks / 10)
@@ -56,6 +57,7 @@ fn crowded(tracks: usize) -> (Vec<Land>, Vec<Track>, Vec<Via>, [Uuid; 2]) {
                 asymmetric_drill: None,
                 center: at(x + 400_000, y + 400_000),
                 shape: if k % 4 == 0 { PadShape::Circle } else { PadShape::Rectangle },
+                analytic: None,
                 corner_radius_nm: 0,
                 size_nm: (800_000, 800_000),
             }
@@ -116,6 +118,7 @@ fn indexed_islands_match_exhaustive_pairs() {
 
 /// Exactly `items` pads, tracks and vias from the crowded pattern, with a via on a track end
 /// and two overlapping pads isolated from the other copper, to distinguish the contact phases.
+/// Place isolated overlapping pad pairs to exercise independent contact islands.
 fn crossing(items: usize) -> (Vec<Land>, Vec<Track>, Vec<Via>) {
     let (mut lands, mut tracks, mut vias, layers) = crowded(2 * items);
     lands.truncate(items / 10);
@@ -131,6 +134,7 @@ fn crossing(items: usize) -> (Vec<Land>, Vec<Track>, Vec<Via>) {
             asymmetric_drill: None,
             center: at(x + 400_000, y + 400_000),
             shape: PadShape::Rectangle,
+            analytic: None,
             corner_radius_nm: 0,
             size_nm: (800_000, 800_000),
         });
@@ -153,8 +157,8 @@ fn pairwise_and_indexed_islands_agree_around_the_switch_size() {
         let expected = exhaustive(IslandBuilder::new(&lands, &tracks, &vias), items).finish(&lands, &tracks, &vias);
         let pads = exhaustive(IslandBuilder::pad_contacts(&lands, &tracks, &vias, &expected.1), lands.len()).finish(&lands, &tracks, &vias);
         let copper_items = CopperItems { lands: &lands, tracks: &tracks, vias: &vias, arcs: &[] };
-        assert_eq!(build_islands(copper_items, false), Ok(expected.clone()));
-        assert_eq!(build_islands(copper_items, true), Ok(pads.clone()));
+        assert_eq!(build_islands(copper_items, None), Ok(expected.clone()));
+        assert_eq!(build_islands(copper_items, Some(&DirectPadTies::default())), Ok(pads.clone()));
         assert_eq!(IslandBuilder::complete(&lands, &tracks, &vias, false).finish(&lands, &tracks, &vias), expected);
         assert_eq!(IslandBuilder::complete(&lands, &tracks, &vias, true).finish(&lands, &tracks, &vias), pads);
         for pairwise in [true, false] {

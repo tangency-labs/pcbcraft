@@ -61,7 +61,7 @@ fn usb4105() -> std::sync::Arc<Item> {
         editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Pad { pad } }).unwrap();
     }
     for x_nm in [-HOLE_PITCH_NM / 2, HOLE_PITCH_NM / 2] {
-        let hole = CircularNpth { center: Point { x_nm, y_nm: HOLE_Y_NM }, diameter_nm: HOLE_DIAMETER_NM };
+        let hole = CircularNpth { center: Point { x_nm, y_nm: HOLE_Y_NM }, diameter_nm: HOLE_DIAMETER_NM, machining: Vec::new() };
         editor.execute(editor.revision(), Action::Insert { primitive: Primitive::NonPlatedHole { hole } }).unwrap();
     }
     editor.snapshot()

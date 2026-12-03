@@ -1297,8 +1297,10 @@ mod tests {
                             corner_radius_nm: 0,
                             drill_nm: None,
                             plated_slot: None,
+                            machining: Vec::new(),
                             opposite_copper: None,
                             pad_stack: None,
+                            process: None,
                         },
                     },
                 },
@@ -2495,8 +2497,10 @@ mod tests {
                         corner_radius_nm: 0,
                         drill_nm: None,
                         plated_slot: None,
+                        machining: Vec::new(),
                         opposite_copper: None,
                         pad_stack: None,
+                        process: None,
                     },
                 });
             }

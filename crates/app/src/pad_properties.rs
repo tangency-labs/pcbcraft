@@ -261,9 +261,17 @@ fn land_fields(ui: &mut Ui, id: Id, land: &mut OffsetLand, unit: Unit, offset: b
         PadShape::Circle => "circle",
         PadShape::Oval => "oval",
         PadShape::Polygon { .. } => "polygon",
+        PadShape::Compound { .. } => "compound",
+        PadShape::ChamferedRectangle { .. } => "chamfered",
+        PadShape::Trapezoid { .. } => "trapezoid",
     };
-    if shape == "polygon" {
-        ui.label("Polygon");
+    if land.geometry.shape.is_polygon() || land.geometry.shape.uses_analytic_material() {
+        ui.label(match shape {
+            "polygon" => "Polygon",
+            "compound" => "Compound",
+            "chamfered" => "Chamfered rectangle",
+            _ => "Trapezoid",
+        });
     } else {
         let mut selected = shape.to_owned();
         let shape_handle = handle.map(|handle| format!("{handle}:shape"));

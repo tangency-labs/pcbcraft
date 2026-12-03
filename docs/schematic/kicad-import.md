@@ -56,17 +56,72 @@ Unsupported pad geometry, a board-only pad with an explicit net, or an
 unmatched footprint without that designation stops the import with a source
 reference.
 
-A custom SMD pad with one filled, strictly convex polygon can be imported when
-its circular anchor lies entirely inside the stroked polygon. The converter
-keeps the pad number, outline, stroke, orientation and source layer membership.
-Other custom primitive combinations still stop import with a pad reference.
+The board importer resolves solder-mask and paste clearances from the pad,
+footprint and board setup, in that order. For board formats older than
+`20240202`, a written zero in a pad or footprint inherits the next setting.
+On later formats it overrides that setting. Paste combines its absolute
+clearance with its relative clearance along each pad axis. Copper-derived
+openings follow later copper edits when the clearances leave the copper shape
+and size intact. Openings that differ from the copper land are pinned as native
+geometry. Paste openings on plated through-hole pads are pinned even when they
+match the copper. Pads on process layers only keep their written shape and size.
+If a clearance closes an opening, the imported pad keeps the opening
+omitted. The report names any non-plated hole or layered copper pad stack whose
+clearance was left out. Unsupported aperture geometry stops import with the
+footprint, pad and process layer in the error.
+
+The clearance rules were checked against KiCad 10.0.8 Gerber exports from
+hand-written boards, including the two file versions at the zero-override
+boundary. DRC on a pair of pads also confirmed that a zero copper clearance
+inherits through board version 20240201 and overrides from 20240202. The
+importer uses independently implemented geometry.
+
+A custom SMD pad can use a filled straight-edged polygon or a union of filled,
+unstroked straight polygons and rectangles. The result must have a single simple
+outline that covers the anchor. A single convex polygon may have a stroke.
+The converter preserves pad numbering, orientation and layer membership. Mask and
+paste use the resolved process clearances where the native opening can represent
+them. Unsupported geometry such as curved primitives, disconnected unions, or
+a convex-hull clearance on concave copper stops import with a pad reference.
 
 Board-only logos can carry supported stroke artwork. A footprint with no
-supported pads, holes or artwork reports an error with its reference.
+supported pads, holes, artwork or outline paths reports an error with its
+reference.
 
 The project library shows pinned items under **Schematic symbols** and **Board
 footprints**. The footprint rows use source package names and list the
 placements that use them. The project carries the definitions for offline use.
+
+Supported footprint lines, rectangles, circles, polygons, arcs and stroke
+text on user layers stay on the footprint. Standalone `${REFERENCE}` and
+`${VALUE}` text follows the placement’s live designator or value. Closed
+shapes can retain a solid fill without an outline stroke. Board-visible artwork
+creates corresponding user layers in PCB Layout, while private artwork stays
+in the Footprint Editor. Footprint arcs use the native whole-degree arc
+representation.
+
+Closed contours written on a footprint's KiCad `Edge.Cuts` layer follow the
+footprint onto **Board Outline**. The combined board profile determines which
+contours supply the exterior and which are enclosed cutouts. Line segments and converted curves use the
+same contour assembly as board-level outline geometry. A cutout's complete
+contour must stay inside the board profile for copper pours, 3D, and
+fabrication to use it. Open footprint paths can complete the board profile
+when their endpoints meet the other outline paths at the placed coordinates.
+The importer reports an unresolved profile so it can be corrected in Layout.
+
+Centered non-plated oval drills retain their finished width, length, centre and
+angle as mechanical slots. Fabrication writes the slots to the non-plated
+drill file as linear routes, using [Ucamco XNC 2021.11 §§3.6–3.12](https://www.ucamco.com/files/downloads/file_en/452/xnc-format-specification-revision-2021-11_en.pdf#page=15).
+Footprint and board previews show the finished capsule, and the 3D substrate
+subtracts the same opening. A requested mask opening that matches the slot
+is retained for its original face. Import refuses a nonzero solder-mask margin
+for a masked non-plated slot because the native slot aperture uses the finished
+drill size. The import report identifies other mismatched mask geometry.
+
+Single-axis trapezoids and pads with straight chamfers retain their copper
+contours as native polygons. Those contours also carry through to inherited
+mask and paste openings. Pads with both rounded and chamfered corners still
+require mixed curve support.
 
 The report names footprints whose artwork was left out and lists omitted
 manufacturing settings.
@@ -90,7 +145,7 @@ endpoints and keeps nested cutouts as separate contours. It reports when it
 joins a mutually unique pair of endpoints separated by at most 5 µm, and refuses
 other open, branched, touching, or crossing boundaries. Native outline drawings
 use straight segments, so curved edges become chords with a 10 µm tolerance
-before endpoint repair. Footprint-local Edge.Cuts geometry stops the import
+before endpoint repair. Unsupported footprint-local Edge.Cuts records stop import
 with the source footprint reference.
 
 The stackup preserves the source copper layer order, declared finished thickness,

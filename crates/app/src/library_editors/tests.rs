@@ -573,6 +573,56 @@ fn definition_forks_and_project_focus_keep_document_authority_separate() {
     drop(send);
 }
 
+/// The existing board ribbon opens the placement's pin even without a schematic assignment.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn board_only_reference_image_opens_from_its_offline_pinned_footprint() {
+    use egui_kittest::kittest::NodeT as _;
+    use pcbcraft_engine::{
+        kicad_import,
+        persistence::{decode_packed, encode_packed},
+    };
+
+    let schematic = kicad_import::import(include_str!("../../../kicad/tests/fixtures/divider.kicad_sch"), "Reference image").unwrap();
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAAECAIAAAArjXluAAAACXBIWXMAAA9hAAAPYQGoP6dpAAAAEklEQVR4nGNQaahXMOhkwEYBAG3oB/HmjYP0AAAAAElFTkSuQmCC";
+    let source = format!(
+        r#"(kicad_pcb (version 20260206)
+         (footprint "Original:Reference" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "I1")
+           (image (at 1 2) (scale 1.5) (layer "F.Fab") (data "{png}"))))"#
+    );
+    let imported = kicad_import::board::import(schematic, &source).unwrap();
+    let saved = encode_packed(imported.project).unwrap();
+    let project = decode_packed(&saved).unwrap().project;
+    let board = project.boards().next().unwrap();
+    let placement = board.footprints().find(|placement| placement.reference == "I1").unwrap();
+    assert!(placement.component.is_empty());
+    let pinned = board.footprint_definition(&placement.id).unwrap();
+
+    let mut app = PcbApp::default();
+    app.session.open_snapshot(project.clone());
+    app.home = false;
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    let view = h.state().views.active.id();
+    let ctx = h.ctx.clone();
+    h.state_mut().run_window_command(&ctx, "view.set_workspace", &json!({"view":view.0,"workspace":"board"})).unwrap();
+    let view = h.state().views.active.id();
+    h.state_mut().run_window_command(&ctx, "view.select_footprints", &json!({"view":view.0,"footprints":[placement.id]})).unwrap();
+    h.run();
+    crate::tests::click(&mut h, "Libraries");
+    let edit_copy = "Edit the selected definition as an independent copy";
+    assert!(!h.get_by_label(edit_copy).accesskit_node().is_disabled());
+    crate::tests::click(&mut h, edit_copy);
+    h.run();
+    let editors = &h.state().library_editors;
+    let editor = &editors.documents[&editors.active.unwrap()];
+    let item = editor.session.snapshot();
+    assert_eq!(item.assets, pinned.assets);
+    assert_eq!(item.reference_images, pinned.reference_images);
+    assert_eq!(editor.reference_images.extents(&item).count(), 4);
+    assert!(Arc::ptr_eq(&h.state().session.snapshot().unwrap(), &project));
+}
+
 /// Live view actions share selection/navigation handlers while preserving definition bytes,
 /// revisions and history; incompatible camera requests fail before changing selection.
 #[cfg(not(target_arch = "wasm32"))]
@@ -773,6 +823,53 @@ fn picker_opens_definition_beside_project_without_changing_project_authority() {
     h.get_by_label("Library canvas");
     assert!(Arc::ptr_eq(&project, &h.state().session.snapshot().unwrap()));
 }
+/// The drawing canvas has the navigation bar without Zoom to selection: it steps the zoom about
+/// the canvas and Fit returns to the framed drawing, leaving the drawing's history alone.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_definition_canvas_navigation_bar_steps_and_fits() {
+    let mut app = PcbApp::default();
+    app.new_library_item(Kind::Footprint);
+    let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    let id = h.state().library_editors.active.unwrap();
+    let zoom = |h: &Harness<'_, PcbApp>| h.state().library_editors.documents[&id].camera.zoom();
+    let (fitted, revision) = (zoom(&h), h.state().library_editors.documents[&id].session.revision());
+    crate::tests::click(&mut h, "Zoom in (Library canvas)");
+    assert!((zoom(&h) - fitted * 1.25).abs() < 1e-4 * fitted, "{fitted} -> {}", zoom(&h));
+    crate::tests::click(&mut h, "Zoom out (Library canvas)");
+    crate::tests::click(&mut h, "Zoom out (Library canvas)");
+    assert!((zoom(&h) - fitted / 1.25).abs() < 1e-4 * fitted);
+    crate::tests::click(&mut h, "Fit (Library canvas)");
+    assert!((zoom(&h) - fitted).abs() < 1e-4 * fitted);
+    assert!(h.query_by_label("Zoom to selection (Library canvas)").is_none());
+    assert_eq!(h.state().library_editors.documents[&id].session.revision(), revision);
+}
+
+/// In a split, the inactive pane's bar zooms that pane without taking focus, so a gesture in
+/// the focused pane is not cancelled.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_inactive_definition_pane_bar_keeps_focus() {
+    let mut h = crate::tests::harness();
+    h.state_mut().run("project.new", &json!({"name":"Library split"}));
+    h.run();
+    choose_workspace(&mut h, "Footprint Editor");
+    crate::tests::click(&mut h, "View");
+    h.get_by_label("Split library workspace").scroll_to_me();
+    h.run();
+    crate::tests::click(&mut h, "Split library workspace");
+    let panes = h.state().views.hosts[&h.state().views.main].layout.visible_views();
+    let active = h.state().views.active.id();
+    let other = *panes.iter().find(|id| **id != active).unwrap();
+    let zoom = |h: &Harness<'_, PcbApp>| h.state().inspect_library_view(other).unwrap()["zoom_percent"].as_f64().unwrap();
+    let before = zoom(&h);
+    let at = h.get_by_label(&format!("Zoom in (Library canvas {})", other.0 + 1)).rect().center();
+    crate::tests::same_frame_click(&mut h, at);
+    assert_eq!(h.state().views.active.id(), active);
+    assert!((zoom(&h) - (before * 1.25).round()).abs() <= 1.0, "{before} -> {}", zoom(&h));
+}
+
 /// Two views share one definition/history while selection, camera, panels and fields stay
 /// independently addressed. Stale definition revisions remain invalid after a sibling edits.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1877,10 +1974,11 @@ fn native_paste_chord_only_arms_the_focused_library_view() {
     // inside the active view's pane — only that canvas receives `active: true`.
     let active_view = h.state().views.active.id();
     let pane = h.state().views.hosts[&h.state().views.host].rects.iter().find(|(view, _)| *view == active_view).map(|(_, rect)| *rect).unwrap();
-    // The detached window renders as an overlay layer above the main host: hover a
-    // canvas spot it does not cover — the uncovered-point gate is what the test checks.
-    let spot = (0..10)
-        .map(|i| egui::pos2(pane.min.x + pane.width() * (i as f32 + 0.5) / 10.0, pane.center().y))
+    // The detached window renders as an overlay layer above the main host, placed after the
+    // layers drawn before it: hover a canvas spot it does not cover — the uncovered-point gate
+    // is what the test checks.
+    let spot = (0..100)
+        .map(|i| egui::pos2(pane.min.x + pane.width() * ((i % 10) as f32 + 0.5) / 10.0, pane.min.y + pane.height() * ((i / 10) as f32 + 0.5) / 10.0))
         .find(|p| h.ctx.layer_id_at(*p).is_none_or(|layer| layer.order == egui::Order::Background))
         .expect("a canvas spot uncovered by the detached window must exist");
     h.hover_at(spot);

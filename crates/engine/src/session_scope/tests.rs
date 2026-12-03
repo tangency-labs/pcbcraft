@@ -220,6 +220,17 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 }
                 continue;
             }
+            board::power::VOLTAGE_DROP => {
+                // A read with the same derivation story; the source and load pads address
+                // real copper on the fixture's nets.
+                let params = json!({"target":net,"source":{"footprint":"footprint-2","pad":"1"},"loads":[{"target":{"footprint":"footprint-3","pad":"1"},"current":{"value":"1","unit":"A"}}],"temperature_rise":{"value":"10","unit":"K"}});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_ne!(expected.code(), ErrorCode::OutOfScope, "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
             board::route::PLAN_ROUTE => json!({"from":{"x_nm":0,"y_nm":0},"to":{"x_nm":1_000_000,"y_nm":0},"layer":layer}),
             net_classes::RESOLVE => json!({"classes":[]}),
             nets::INSPECT_APPEARANCE => json!({"target":net}),

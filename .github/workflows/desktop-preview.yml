@@ -10,6 +10,9 @@ on:
       nightly:
         type: boolean
         default: false
+      use-blacksmith:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -21,7 +24,7 @@ env:
 jobs:
   package:
     name: Package ${{ matrix.platform }}
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ inputs.use-blacksmith && matrix.blacksmith_runner || matrix.runner }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -29,10 +32,13 @@ jobs:
         include:
           - platform: linux-x86_64
             runner: ubuntu-22.04
+            blacksmith_runner: blacksmith-8vcpu-ubuntu-2204
           - platform: windows-x64
             runner: windows-2025
+            blacksmith_runner: blacksmith-8vcpu-windows-2025
           - platform: macos-aarch64
             runner: macos-15
+            blacksmith_runner: blacksmith-6vcpu-macos-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:

@@ -29,6 +29,12 @@ fn is_pitch_edit(command: &str, params: &Value) -> bool {
     command == ALIGN_FOOTPRINTS && params.get("pitch_nm").is_some()
 }
 
+/// Verified placed net-tie pads of the candidate, so every direct pad pass omits the same
+/// intentional tie edges as the short checks. Boards without placed ties get an empty policy.
+fn direct_pad_ties(candidate: &Project, target: BoardTarget) -> DirectPadTies {
+    candidate.board_view(target).map_or_else(DirectPadTies::default, DirectPadTies::capture)
+}
+
 /// Whether to capture an immutable copper-edit job for these command parameters.
 pub fn can_prepare_copper_edit(command: &str, params: &Value) -> bool {
     is_copper_edit(command) || is_pitch_edit(command, params)
@@ -584,11 +590,19 @@ impl CopperEditJob {
                 self.added = added;
                 self.replacement_origins = replacements;
                 self.candidate = candidate.map(Arc::new);
+                if let Some(candidate) = &self.candidate
+                    && !self.added.is_empty()
+                    && has_placed_net_ties(candidate)
+                {
+                    let view =
+                        candidate.board_view(self.context.source.target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+                    view.require_pad_group_drc_support().map_err(CommandError::Unavailable)?;
+                }
                 if self.candidate.is_none() {
                     self.finish_prepared()?;
                     return Ok(true);
                 }
-                if self.added.is_empty() {
+                if self.added.is_empty() && !self.candidate.as_ref().is_some_and(|candidate| has_placed_net_ties(candidate)) {
                     if self.candidate.as_ref().is_some_and(|candidate| self.needs_relation_islands(candidate)) {
                         self.relation_only_contacts = true;
                     } else {
@@ -609,6 +623,7 @@ impl CopperEditJob {
                     return Ok(false);
                 }
                 let projected = std::mem::take(&mut self.pitch_lands);
+                projected.iter().try_for_each(Land::validate_material).map_err(CommandError::Unavailable)?;
                 self.builder = Some(IslandBuilder::new(&projected, view.tracks(), view.vias()));
                 self.lands = Some(Arc::new(projected));
             }
@@ -628,6 +643,7 @@ impl CopperEditJob {
                     if base.next < source.snapshot.board.footprints.len() {
                         return Ok(false);
                     }
+                    base.lands.iter().try_for_each(Land::validate_material).map_err(CommandError::Unavailable)?;
                     base.ready = Some(Arc::new(std::mem::take(&mut base.lands)));
                 }
                 self.lands = base.ready.clone();
@@ -641,19 +657,32 @@ impl CopperEditJob {
                     return Ok(false);
                 }
                 if !self.moved_footprints.is_empty() {
-                    let Some(builder) = &mut self.builder else {
+                    let (Some(builder), Some(lands), Some(candidate)) = (self.builder.take(), &self.lands, &self.candidate) else {
                         return Err(CommandError::Unavailable("missing pitch contacts".into()));
                     };
-                    builder.begin_pad_contacts();
+                    let ties = direct_pad_ties(candidate, self.context.source.target);
+                    let builder = if has_placed_net_ties(candidate) {
+                        let (tracks, vias) = (&candidate.board.tracks, &candidate.board.vias);
+                        let (copper, members) = builder.finish(lands, tracks, vias);
+                        let builder = IslandBuilder::pad_contacts(lands, tracks, vias, &members).with_direct_pad_ties(lands, &ties);
+                        self.class_islands = Some((copper, members));
+                        builder
+                    } else {
+                        let mut builder = builder;
+                        builder.begin_pad_contacts();
+                        builder
+                    };
+                    self.builder = Some(builder);
                     self.phase = 3;
                     self.work = 0;
                     return Ok(false);
                 }
                 if self.relation_only_contacts {
-                    let Some(builder) = &mut self.builder else {
+                    let (Some(builder), Some(lands), Some(candidate)) = (&mut self.builder, &self.lands, &self.candidate) else {
                         return Err(CommandError::Unavailable("missing relation contacts".into()));
                     };
                     builder.begin_pad_contacts();
+                    builder.install_direct_pad_ties(lands, &direct_pad_ties(candidate, self.context.source.target));
                     self.relation_pad_contacts = true;
                     self.phase = 3;
                     self.work = 0;
@@ -673,12 +702,15 @@ impl CopperEditJob {
                         || self.replacement_origins.is_some()
                         || candidate.has_dimensional_net_classes()
                         || vias.iter().any(|v| v.net_assignment.is_some())
+                        || has_placed_net_ties(candidate)
                     {
                         let copper = IslandBuilder::copper_from_members(lands, tracks, vias, &members);
                         builder.begin_pad_contacts();
+                        builder.install_direct_pad_ties(lands, &direct_pad_ties(candidate, self.context.source.target));
                         self.class_islands = Some((copper, members));
                     } else if needs_relations {
                         builder.begin_pad_contacts();
+                        builder.install_direct_pad_ties(lands, &direct_pad_ties(candidate, self.context.source.target));
                         self.relation_pad_contacts = true;
                     } else {
                         self.builder = None;
@@ -705,9 +737,16 @@ impl CopperEditJob {
                             contacts: builder.walk_work.contacts,
                         });
                     }
-                    let members = builder.finish_members();
+                    let mut members = builder.finish_members();
                     if let Some((a, b)) = short_from_members(candidate, lands, tracks, vias, &members, &self.added, &self.moved_footprints) {
                         return Err(CommandError::InvalidParams(format!("this move would connect nets {a} and {b}")));
+                    }
+                    if let Some((copper, routed)) = self.class_islands.take() {
+                        let view =
+                            candidate.board_view(self.context.source.target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+                        let merged = if needs_relations { members.clone() } else { std::mem::take(&mut members) };
+                        let geometry = crate::board::clearance::BoardGeometry::from_contacts(view, lands.as_ref().clone(), copper, routed, merged);
+                        validate_tie_contacts(&self.context.source.snapshot, view.target, &geometry, &self.added, &self.moved_footprints)?;
                     }
                     if needs_relations {
                         self.relation_groups = Some(members);
@@ -772,6 +811,11 @@ impl CopperEditJob {
                         self.relation_groups = Some(merged.clone());
                     }
                     let geometry = crate::board::clearance::BoardGeometry::from_contacts(view, lands.as_ref().clone(), copper, members, merged);
+                    if let Err(error) =
+                        validate_tie_contacts(&self.context.source.snapshot, view.target, &geometry, &self.added, &self.moved_footprints)
+                    {
+                        reject_short(error)?;
+                    }
                     let context = crate::board::class_rules::NetRules::new(view, self.context.source.effective.clone())?
                         .map(|rules| rules.capture(view, &geometry))
                         .transpose()?;
@@ -881,6 +925,106 @@ mod tests {
         let prepared = job.take_result().unwrap().unwrap();
         assert!(job.take_result().unwrap().is_none());
         prepared
+    }
+
+    /// A bridge-only tangency at zero clearance cannot enter history via either entry point.
+    /// A connected member may land on the bridge, but removing its independent pad contact
+    /// while leaving its bridge contact behind is rejected by candidate validation.
+    #[test]
+    fn route_preparation_checks_tie_contacts_against_final_independent_intent() {
+        use crate::board::{
+            definition::USER_ARTWORK_FORMAT,
+            pad_groups::Group,
+            rules::SET_RULES,
+            user_artwork::{Artwork, CopperOwner, LayerRef, LocalSide},
+        };
+        use crate::library_graphics::{Fill, Geometry, Graphic};
+
+        let mut s = routed_fixture();
+        let mut project = s.snapshot().unwrap();
+        let point = |x_nm, y_nm| Point { x_nm, y_nm };
+        let board = Arc::make_mut(&mut Arc::make_mut(&mut project).board);
+        let key = board.footprints()[0].key().unwrap();
+        let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+        definition.format = USER_ARTWORK_FORMAT.to_owned();
+        definition.pads[0].center = point(-1_000_000, 0);
+        definition.pads[1].center = point(1_000_000, 0);
+        definition.net_ties = vec![Group { id: "bridge".into(), pads: vec!["1".into(), "2".into()] }];
+        definition.layer_artwork.push(Artwork::Shape {
+            layer: LayerRef::Copper { side: LocalSide::Mounting, owner: CopperOwner::NetTie { id: "bridge".into() } },
+            shape: Graphic {
+                geometry: Geometry::Rectangle { min: point(-900_000, -100_000), max: point(900_000, 100_000) },
+                stroke_nm: 0,
+                fill: Fill::Solid,
+            },
+        });
+        s.open_snapshot(project);
+        let mut rules = view(&s).effective_rules().values;
+        rules.clearance_nm = 0;
+        s.apply(SET_RULES, &json!({"board":view(&s).target.board,"rules":rules,"expected_revision":s.revision()})).unwrap();
+
+        let board = view(&s);
+        let footprint = board.footprints().next().unwrap();
+        let at = footprint.position;
+        let lead = footprint.pads.iter().find(|pad| pad.net_membership.is_some()).unwrap().center;
+        let layer = copper_layers(&s)[0];
+        let tangent = point(at.x_nm, at.y_nm + 225_000);
+        let input = |s: &Session, points: &[Point]| json!({"layer":layer,"width_nm":250_000,"points":points,"expected_revision":s.revision()});
+        let approach = point(at.x_nm, at.y_nm + 1_000_000);
+        let crossing = input(&s, &[approach, tangent]);
+        let query = s.clearance_query(board.target, 0).unwrap();
+        let bridge_contact = |from| {
+            let copper = crate::board::geometry::Contour::capsule(from, tangent, 125_000.);
+            let result = query.probe(&copper, &[layer], None).unwrap();
+            result.decisions.iter().find(|decision| query.is_tie_bridge(decision.second) && decision.touches).unwrap().clearance_violation
+        };
+        assert!(bridge_contact(approach));
+        assert!(!bridge_contact(lead));
+        let before = s.snapshot().unwrap();
+        let mut job = s.prepare_interactive_route_with(&s.copper_preparation(board.target).unwrap(), &crossing).unwrap();
+        while !job.step(1) {}
+        let error = job.take_result().err().unwrap();
+        assert!(error.to_string().contains("unauthorized contact with net tie"), "{error}");
+        let error = s.apply(ADD_TRACKS, &crossing).unwrap_err();
+        assert!(error.to_string().contains("unauthorized contact with net tie"), "{error}");
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+
+        let high = at.y_nm + 1_000_000;
+        let via_lead = point(lead.x_nm, high);
+        let above = point(at.x_nm, high);
+        s.apply(ADD_TRACKS, &input(&s, &[lead, via_lead, above, tangent])).unwrap();
+        let feeder = view(&s).tracks().iter().find(|track| track.start == lead || track.end == lead).unwrap().id;
+        let before = s.snapshot().unwrap();
+        let error = s.apply(DELETE_TRACKS, &json!({"tracks":[feeder],"expected_revision":s.revision()})).unwrap_err();
+        assert!(error.to_string().contains("unauthorized contact with net tie"), "{error}");
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+
+        let at = view(&s).footprints().nth(1).unwrap().position;
+        let mut imported = s.snapshot().unwrap();
+        let tracks = &mut Arc::make_mut(&mut Arc::make_mut(&mut imported).board).tracks;
+        tracks.push(Track {
+            id: Uuid::from_u128(1),
+            locked: false,
+            layer,
+            width_nm: 250_000,
+            start: point(at.x_nm, at.y_nm + 1_000_000),
+            end: point(at.x_nm, at.y_nm + 225_000),
+        });
+        tracks.sort_unstable_by_key(|track| track.id);
+        s.open_snapshot(imported);
+        let count = view(&s).tracks().len();
+        s.apply(ADD_TRACKS, &params(&s)).unwrap();
+        assert_eq!(view(&s).tracks().len(), count + 1, "untouched pre-existing violations must not block unrelated edits");
+
+        let mut malformed = s.snapshot().unwrap();
+        let board = Arc::make_mut(&mut Arc::make_mut(&mut malformed).board);
+        Arc::make_mut(board.definitions.get_mut(&key).unwrap()).layer_artwork.clear();
+        s.open_snapshot(malformed);
+        let context = s.copper_preparation(view(&s).target).unwrap();
+        let mut projection = crate::board::clearance::preparation::Preparation::new(context.source().clone());
+        assert!(projection.step(1).err().unwrap().to_string().contains("disconnected pads"));
+        assert!(projection.cached().err().unwrap().to_string().contains("disconnected pads"));
+        assert!(s.apply(ADD_TRACKS, &params(&s)).unwrap_err().to_string().contains("disconnected pads"));
     }
     /// Preparation and abandoned work preserve the exact snapshot, bytes and history; publication
     /// adopts the validated candidate once and ordinary Undo restores the original document.

@@ -74,7 +74,7 @@ my-board/
   boards/<board-slug-and-id>/instances.json
   library/symbols/<library>/<symbol>.r<revision>.json
   library/footprints/<library>/<footprint>.r<revision>.json
-  assets/                       # reserved for future asset references
+  assets/                       # project-owned binary payloads, named by SHA-256
 ```
 
 Opening `project.json` opens the entire project. Copy the folder or export its
@@ -1484,11 +1484,11 @@ A `.pc` contains the same relative document paths and a root `manifest.json`:
 }
 ```
 
-The example is abbreviated: `parts` lists every document except the manifest,
-sorted by path, with its exact size and SHA-256 digest. Assets are reserved;
-nonempty assets and asset files are refused until the engine supports their
-references. The working folder carries no manifest or cross-file hashes, which
-would otherwise change alongside every edit.
+The abbreviated example has no binary assets. `parts` lists the project documents, and
+`assets` lists the binary payloads under `assets/<lowercase SHA-256>`. Each list is
+sorted by path and records the exact size and SHA-256 digest. A packaged footprint
+asset must name a payload whose path and digest agree. Working folders carry no
+manifest, and their asset filenames still authenticate the payload bytes.
 
 A present manifest is authoritative. Missing parts, unlisted files, duplicate
 claims, malformed manifests, unknown versions and size/digest mismatches fail
@@ -1518,8 +1518,9 @@ comments. A first save of a manifest-less archive intentionally adds the manifes
 |---|---|
 | Legacy single JSON document | 4 MiB |
 | Each split JSON document | 16 MiB |
-| All split documents combined | 48 MiB |
-| Project documents | 4,096 |
+| Each binary asset payload | 8 MiB |
+| All split documents and assets combined | 48 MiB |
+| Project documents and assets | 4,096 |
 | Container v3 manifest | 1 MiB |
 | Packed file | 64 MiB |
 

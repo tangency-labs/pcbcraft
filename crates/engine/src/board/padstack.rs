@@ -82,6 +82,10 @@ impl OffsetLand {
     pub fn place(&self, pad: Point, transform: &impl Fn(Point) -> Point) -> Option<PadLand> {
         Some(self.geometry.place(self.center(pad)?, transform))
     }
+
+    pub(super) fn place_on(&self, pad: Point, footprint: &super::Footprint) -> Option<PadLand> {
+        Some(self.geometry.place_on(self.center(pad)?, footprint))
+    }
 }
 
 /// Explicit geometry or an explicitly absent feature. Omitted overrides inherit.
@@ -94,17 +98,17 @@ pub enum LayerFeature {
 
 impl LayerFeature {
     /// Project a feature that has geometry and keep a deliberate omission empty.
-    pub(super) fn place(&self, center: Point, transform: &impl Fn(Point) -> Point) -> Option<PadLand> {
+    pub(super) fn place_on(&self, center: Point, footprint: &super::Footprint) -> Option<PadLand> {
         match self {
-            Self::Shape { land } => land.place(center, transform),
+            Self::Shape { land } => land.place_on(center, footprint),
             Self::Omitted => None,
         }
     }
 
     /// Check geometry whenever the override defines a physical shape.
-    fn valid(&self, center: Point, drill_nm: Option<i64>) -> bool {
+    fn valid(&self, center: Point, drill_nm: Option<i64>, paste: bool) -> bool {
         match self {
-            Self::Shape { land } => land.valid(center, drill_nm),
+            Self::Shape { land } => (paste || !land.geometry.shape.has_paste_anchor_addback()) && land.valid(center, drill_nm),
             Self::Omitted => true,
         }
     }
@@ -135,6 +139,14 @@ pub struct PadStack {
 }
 
 impl PadStack {
+    pub(super) fn has_analytic_lands(&self) -> bool {
+        self.copper
+            .iter()
+            .map(|entry| &entry.feature)
+            .chain([&self.mounting_mask, &self.opposite_mask, &self.mounting_paste, &self.opposite_paste].into_iter().flatten())
+            .any(|feature| matches!(feature, LayerFeature::Shape { land } if land.geometry.shape.uses_analytic_material()))
+    }
+
     /// Whether any explicit copper or process feature needs polygon support.
     pub(super) fn has_polygon(&self) -> bool {
         self.copper
@@ -142,6 +154,15 @@ impl PadStack {
             .map(|entry| &entry.feature)
             .chain([&self.mounting_mask, &self.opposite_mask, &self.mounting_paste, &self.opposite_paste].into_iter().flatten())
             .any(|feature| matches!(feature, LayerFeature::Shape { land } if land.geometry.shape.is_polygon()))
+    }
+
+    /// Whether any override needs the format-14 outline semantics.
+    pub(super) fn has_concave_polygon(&self) -> bool {
+        self.copper
+            .iter()
+            .map(|entry| &entry.feature)
+            .chain([&self.mounting_mask, &self.opposite_mask, &self.mounting_paste, &self.opposite_paste].into_iter().flatten())
+            .any(|feature| matches!(feature, LayerFeature::Shape { land } if land.geometry.shape.needs_concave_format()))
     }
 
     /// Transform the authored orientations and offset vectors around the pad's own center.
@@ -155,7 +176,7 @@ impl PadStack {
         ) {
             if let LayerFeature::Shape { land } = feature {
                 land.offset = vector.point(land.offset)?;
-                land.geometry.rotation = transform.angle(land.geometry.rotation as i16);
+                land.geometry.rotation = land.geometry.shape.transformed_rotation(land.geometry.rotation, transform);
                 land.geometry.shape = land.geometry.shape.reflected_local(transform);
             }
         }
@@ -179,12 +200,14 @@ impl PadStack {
                         && ![&self.mounting_mask, &self.opposite_mask, &self.mounting_paste, &self.opposite_paste]
                             .into_iter()
                             .any(|feature| matches!(feature, Some(LayerFeature::Shape { .. }))))
-                    && entry.feature.valid(center, drill)
+                    && entry.feature.valid(center, drill, false)
+                    && match &entry.feature {
+                        LayerFeature::Shape { land } => land.geometry.continuous_copper(),
+                        LayerFeature::Omitted => true,
+                    }
             })
-            && [&self.mounting_mask, &self.opposite_mask, &self.mounting_paste, &self.opposite_paste]
-                .into_iter()
-                .flatten()
-                .all(|feature| feature.valid(center, None))
+            && [&self.mounting_mask, &self.opposite_mask].into_iter().flatten().all(|feature| feature.valid(center, None, false))
+            && [&self.mounting_paste, &self.opposite_paste].into_iter().flatten().all(|feature| feature.valid(center, None, true))
     }
 }
 
@@ -218,7 +241,16 @@ impl LandGeometry {
                 PadShape::RoundedRectangle => (1..=self.width_nm.min(self.height_nm) / 2).contains(&self.corner_radius_nm),
                 PadShape::Circle => self.width_nm == self.height_nm && self.corner_radius_nm == 0,
                 PadShape::Polygon { points, stroke_nm } => self.corner_radius_nm == 0 && PadShape::valid_polygon(points, *stroke_nm),
+                PadShape::Compound { .. } | PadShape::ChamferedRectangle { .. } | PadShape::Trapezoid { .. } => {
+                    self.corner_radius_nm == 0 && self.shaped_material(center, 0, false).is_ok_and(|material| !material.is_empty())
+                }
             }
+    }
+
+    /// Check the topology after erosion for copper only. Process apertures may split.
+    pub(super) fn continuous_copper(&self) -> bool {
+        !matches!(self.shape, PadShape::Compound { offset_nm, .. } if offset_nm != 0)
+            || self.shape.analytic_material([self.width_nm, self.height_nm]).is_ok_and(|material| material.region_count() == 1)
     }
 
     /// Project a local land without changing the center or diameter of its physical hole.
@@ -233,17 +265,39 @@ impl LandGeometry {
 
     /// Materialize the exact same integer corner convention as ordinary footprint pads.
     pub(super) fn place(&self, center: Point, transform: &impl Fn(Point) -> Point) -> PadLand {
+        self.place_with_pose(center, transform, 0, false)
+    }
+
+    pub(super) fn place_on(&self, center: Point, footprint: &super::Footprint) -> PadLand {
+        self.place_with_pose(center, &|point| footprint.point(point), footprint.rotation, footprint.bottom)
+    }
+
+    fn place_with_pose(&self, center: Point, transform: &impl Fn(Point) -> Point, rotation: u16, bottom: bool) -> PadLand {
+        let center_on_board = transform(center);
         PadLand {
-            center: transform(center),
+            center: center_on_board,
             corners: self.local_corners(center).map(transform),
             size_nm: (self.width_nm, self.height_nm),
             shape: self.shape.map_polygon(|p| {
                 let (x_nm, y_nm) = super::rotate(p.x_nm, p.y_nm, self.rotation);
                 transform(Point { x_nm: center.x_nm + x_nm, y_nm: center.y_nm + y_nm })
             }),
+            analytic: self.analytic_at(center_on_board, rotation, bottom),
             corner_radius_nm: self.corner_radius_nm,
             cardinal: self.rotation.is_multiple_of(90),
         }
+    }
+
+    pub(super) fn analytic_at(&self, center: Point, rotation: u16, bottom: bool) -> Option<super::view::AnalyticLand> {
+        if !self.shape.uses_analytic_material() {
+            return None;
+        }
+        self.shaped_material(center, rotation, bottom).ok().map(super::view::AnalyticLand::new)
+    }
+
+    fn shaped_material(&self, center: Point, rotation: u16, bottom: bool) -> Result<pcbcraft_geometry::planar::Regions, String> {
+        let material = self.shape.analytic_material([self.width_nm, self.height_nm])?;
+        super::compound_pad::place_material(material, center, self.rotation, rotation, bottom)
     }
 }
 
@@ -263,6 +317,7 @@ impl PlatedPadStack {
         let valid = |land: &LandGeometry| {
             // Integer rotation can round the projected land in either direction.
             land.valid(center)
+                && land.continuous_copper()
                 && drill_nm > 0
                 && drill_nm < land.width_nm.min(land.height_nm)
                 && land.place(center, &|point| point).contour().boundary_margin_nm(center) > drill_nm as f64 / 2.
@@ -292,8 +347,8 @@ impl PlatedPadStack {
             layers,
             drill_center: transform(self.center),
             drill_nm: self.drill_nm,
-            default_land: self.default_land.place(self.center, &transform),
-            opposite_land: self.opposite_land.as_ref().map(|land| (opposite_layer, land.place(self.center, &transform))),
+            default_land: self.default_land.place_with_pose(self.center, &transform, rotation, bottom),
+            opposite_land: self.opposite_land.as_ref().map(|land| (opposite_layer, land.place_with_pose(self.center, &transform, rotation, bottom))),
         })
     }
 }
@@ -376,10 +431,22 @@ pub(crate) fn validate_footprint(
     for (number, pad) in &footprint.pad_overrides {
         let default = definition.and_then(|d| d.pads.iter().find(|candidate| candidate.number == *number));
         if !default.is_some_and(|default| {
-            pad.number == *number && pad.center == default.center && pad.copper == default.copper && pad.valid() && pad != default
+            let mut default = default.clone();
+            default.process = None;
+            pad.process.is_none()
+                && pad.number == *number
+                && pad.center == default.center
+                && pad.copper == default.copper
+                && pad.valid()
+                && pad != &default
         }) {
             return Err(format!("Footprint {} has an invalid board override for pad {number}", footprint.id));
         }
+        let process = default
+            .and_then(|default| default.process)
+            .unwrap_or_default()
+            .inherit(definition.and_then(|definition| definition.process).unwrap_or_default());
+        process.validate_apertures(pad).map_err(|why| format!("Footprint {} pad {number} process opening: {why}", footprint.id))?;
     }
     if has_padstacks || footprint.pad_overrides.values().any(|pad| pad.pad_stack.as_ref().is_some_and(|stack| !stack.copper.is_empty())) {
         for default in definition.into_iter().flat_map(|definition| &definition.pads) {
@@ -447,7 +514,15 @@ impl crate::Session {
         let properties = view.pad_properties(id, number).ok_or_else(|| CommandError::NotFound("unknown physical pad".into()))?;
         let mut replacement = serde_json::from_value::<Option<super::definition::RectPad>>(params["properties"].clone())
             .map_err(|error| CommandError::InvalidParams(error.to_string()))?;
-        if replacement.as_ref() == Some(properties.default) {
+        let mut default = properties.default.clone();
+        let inherited_process = default.process.take();
+        if let Some(pad) = &mut replacement {
+            if pad.process.is_some() && pad.process != inherited_process {
+                return Err(CommandError::InvalidParams("Edit pad zone process settings in the footprint definition.".into()));
+            }
+            pad.process = None;
+        }
+        if replacement.as_ref() == Some(&default) {
             replacement = None;
         }
         if replacement.as_ref() == properties.overridden.then_some(properties.effective) {

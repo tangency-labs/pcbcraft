@@ -587,7 +587,7 @@ fn convex(points: &[(i64, i64)]) -> bool {
 /// The circle through three points in the y-down frame, as center, radius and whole-degree start
 /// and sweep from `a` through `m` to `b`. `None` when the points are (nearly) in a line, the
 /// sweep rounds to nothing or the radius is more than `reach_nm`.
-fn arc(a: (i64, i64), m: (i64, i64), b: (i64, i64), reach_nm: i64) -> Option<((i64, i64), i64, i64, i64)> {
+pub(super) fn arc(a: (i64, i64), m: (i64, i64), b: (i64, i64), reach_nm: i64) -> Option<((i64, i64), i64, i64, i64)> {
     let (ax, ay, mx, my, bx, by) = (a.0 as f64, a.1 as f64, m.0 as f64, m.1 as f64, b.0 as f64, b.1 as f64);
     let d = 2.0 * (ax * (my - by) + mx * (by - ay) + bx * (ay - my));
     if d.abs() < 1.0 {

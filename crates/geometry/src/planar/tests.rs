@@ -15,6 +15,37 @@ fn placing_a_rounded_profile_keeps_its_arc_clearance() {
     assert!(local.place_profile([MAX_LENGTH_NM - 500_000, 0]).is_none());
 }
 
+#[test]
+fn rigid_profile_transform_preserves_lines_curved_holes_and_winding() {
+    let stock = rectangle(0, 0, 8 * MM, 6 * MM);
+    let hole = Regions::circle([2 * MM, 3 * MM], 2 * MM + 1).unwrap();
+    let local = stock.boolean(&hole, Operation::Difference).unwrap();
+    let placed = local.transform_profile([12 * MM, 8 * MM], 30_000, true).unwrap();
+    area_is(&placed, 48. - std::f64::consts::PI * 1.000_000_5_f64.powi(2));
+    assert_eq!(placed.contains([15_232_051, 6_401_924]).unwrap(), Some(false));
+    assert_eq!(placed.contains([13_366_025, 7_633_975]).unwrap(), Some(true));
+
+    let boundaries = placed.boundaries().unwrap();
+    let boundary = &boundaries[0];
+    assert_eq!(boundary.outer.len(), 4);
+    assert!(boundary.outer.iter().all(|edge| matches!(edge, Edge::Line { .. })));
+    assert_eq!(boundary.holes.len(), 1);
+    let mut sweep = 0.0;
+    for edge in &boundary.holes[0] {
+        let Edge::Arc { center_nm, radius_nm, sweep_rad, .. } = *edge else { panic!("expected a circular boundary: {edge:?}") };
+        assert!((center_nm[0] - (13.5 + 3.0_f64.sqrt()) * MM as f64).abs() < 1e-6);
+        assert!((center_nm[1] - (9.0 - 1.5 * 3.0_f64.sqrt()) * MM as f64).abs() < 1e-6);
+        assert!((radius_nm - 1_000_000.5).abs() < 1e-6);
+        sweep += sweep_rad;
+    }
+    assert!((sweep + std::f64::consts::TAU).abs() < 1e-12);
+
+    let quarter_turn = local.transform_profile([12 * MM, 8 * MM], -270_000, false).unwrap();
+    assert_eq!(quarter_turn.contains([9 * MM, 10 * MM]).unwrap(), Some(false));
+    assert_eq!(quarter_turn.contains([11 * MM, 9 * MM]).unwrap(), Some(true));
+    assert!(local.transform_profile([MAX_LENGTH_NM, 0], 30_000, true).is_err());
+}
+
 const MM: i64 = 1_000_000;
 
 /// Original rectangular profiles in nanometres, independent of kernel-generated expectations.
@@ -457,6 +488,38 @@ fn covered_holes_preserve_the_union_with_adjacent_cutters() {
     let actual = Regions::union_all(&[filled, partial_cover]).unwrap();
     assert!(actual.boolean(&expected, Operation::Difference).unwrap().is_empty());
     assert!(expected.boolean(&actual, Operation::Difference).unwrap().is_empty());
+}
+
+#[test]
+fn circular_ring_preserves_fractional_boundaries_and_fills_at_the_center() {
+    use std::f64::consts::{PI, TAU};
+
+    let center = [3 * MM, -2 * MM];
+    let ring = Regions::circular_ring(center, 2_000_000., 500_000.5).unwrap();
+    area_is(&ring, PI * (2.500_000_5_f64.powi(2) - 1.499_999_5_f64.powi(2)));
+    assert_eq!(ring.contains(center).unwrap(), Some(false));
+    assert_eq!(ring.contains([5 * MM, -2 * MM]).unwrap(), Some(true));
+    let boundary = &ring.boundaries().unwrap()[0];
+    assert_eq!(boundary.holes.len(), 1);
+    for (edges, radius, sweep) in [(&boundary.outer, 2_500_000.5, TAU), (&boundary.holes[0], 1_499_999.5, -TAU)] {
+        let mut total_sweep = 0.0;
+        for edge in edges {
+            let Edge::Arc { radius_nm, sweep_rad, .. } = *edge else { panic!("expected a circular boundary: {edge:?}") };
+            assert!((radius_nm - radius).abs() < 1e-6);
+            total_sweep += sweep_rad;
+        }
+        assert!((total_sweep - sweep).abs() < 1e-12);
+    }
+
+    for half_width in [2_000_000., 3_000_000.] {
+        let disk = Regions::circular_ring(center, 2_000_000., half_width).unwrap();
+        assert_eq!(disk.contains(center).unwrap(), Some(true));
+        assert!(disk.boundaries().unwrap()[0].holes.is_empty());
+        area_is(&disk, PI * ((2_000_000. + half_width) / MM as f64).powi(2));
+    }
+    assert!(Regions::circular_ring(center, f64::NAN, 500_000.).is_err());
+    assert!(Regions::circular_ring(center, 2_000_000., 0.0).is_err());
+    assert!(Regions::circular_ring([MAX_LENGTH_NM, 0], 2_000_000., 500_000.).is_err());
 }
 
 /// The circular side and round caps give the exact swept area for either traversal.

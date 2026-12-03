@@ -1,4 +1,5 @@
 use super::*;
+use crate::board::setup::LayerPurpose;
 use crate::{
     ADD_DRAWING, ADD_TRACKS, ADD_VIA, SET_FOOTPRINT_TRANSFORM,
     board::track::tests::{copper_layers, route, routed_fixture, view},
