@@ -333,6 +333,21 @@ fn invalid_layer_changes_and_deletes_change_nothing() {
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
 }
 
+/// A layer change on the first vertex is refused with a message that names the change, its
+/// vertex, the vertices it could use and the `layer` parameter for the starting layer (#868).
+#[test]
+fn a_layer_change_on_the_first_vertex_names_the_rule() {
+    let mut s = routed_fixture();
+    let [front, back] = copper_layers(&s)[..] else { panic!("two copper layers") };
+    let p = |x| Point { x_nm: x, y_nm: 20_000_000 };
+    let points = [p(0), p(2_000_000), p(4_000_000), p(6_000_000)];
+    let Err(CommandError::InvalidParams(message)) = route_with_vias(&mut s, front, &points, &[(0, back)]) else { panic!("refused") };
+    assert!(message.starts_with("layer change 1 is at vertex 0; each change must be at a vertex from 1 to 3 of the 4 points"), "{message}");
+    assert!(message.contains("set the starting layer with `layer`"), "{message}");
+    let Err(CommandError::InvalidParams(message)) = route_with_vias(&mut s, front, &points, &[(2, back), (2, front)]) else { panic!("refused") };
+    assert!(message.starts_with("layer change 2 is at vertex 2; each change must be at a vertex from 3 to 3"), "{message}");
+}
+
 /// A route may end on a via, ready for the other layer.
 #[test]
 fn a_route_can_end_on_a_via() {

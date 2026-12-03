@@ -1565,9 +1565,19 @@ fn route_addition(project: &Project, params: &Value) -> Result<RouteAddition, Co
         return Err(CommandError::InvalidParams("tracks must stay on a copper layer of the board setup".into()));
     }
     let (mut previous, mut current) = (0, layer);
-    for change in &changes {
+    for (number, change) in changes.iter().enumerate() {
         if change.at <= previous || change.at >= points.len() {
-            return Err(CommandError::InvalidParams("layer changes need strictly increasing vertex indices after the first".into()));
+            // Name the change, its vertex and the vertices it could use, so a lone change at the
+            // first vertex (which cannot hold a via) is not read as a list-order fault (#868).
+            return Err(CommandError::InvalidParams(format!(
+                "layer change {} is at vertex {}; each change must be at a vertex from {} to {} of the {} points, after any earlier change. \
+                 A via cannot sit on the first vertex: set the starting layer with `layer`.",
+                number + 1,
+                change.at,
+                previous + 1,
+                points.len() - 1,
+                points.len()
+            )));
         }
         if !copper.contains(&change.layer) {
             return Err(CommandError::InvalidParams("a layer change must move to a copper layer of the board setup".into()));
