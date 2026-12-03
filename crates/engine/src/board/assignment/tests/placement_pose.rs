@@ -98,7 +98,26 @@ fn placement_with_rotation_and_side_lands_in_its_final_pose() {
     assert!(((pads[1].center.y_nm - pads[0].center.y_nm).abs() - spread.abs()).abs() <= 1, "{pads:?}");
 
     session.apply("edit.undo", &json!({})).unwrap();
-    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+    assert_restored(&encode_documents(session.snapshot().unwrap()).unwrap(), &before);
     session.apply("edit.redo", &json!({})).unwrap();
     assert_eq!(session.project().unwrap().board.footprints.last().unwrap().rotation, 90);
+}
+
+/// Undo restores the earlier snapshot exactly except that it raises `numeric_id_high_water`, so
+/// numeric IDs the undone edit allocated are never reused. Compare every document byte for byte
+/// and `project.json` without that field.
+fn assert_restored(after: &std::collections::BTreeMap<String, Vec<u8>>, before: &std::collections::BTreeMap<String, Vec<u8>>) {
+    assert_eq!(after.keys().collect::<Vec<_>>(), before.keys().collect::<Vec<_>>());
+    for (path, bytes) in after {
+        if path == "project.json" {
+            let strip = |bytes: &[u8]| {
+                let mut value: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+                value.as_object_mut().unwrap().remove("numeric_id_high_water");
+                value
+            };
+            assert_eq!(strip(bytes), strip(&before[path]), "{path}");
+        } else {
+            assert!(bytes == &before[path], "{path} differs after Undo");
+        }
+    }
 }
