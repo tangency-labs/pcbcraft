@@ -560,6 +560,38 @@ fn junction(
     };
     let other = if left_arc.is_some() { right } else { left };
     let (cx, cy) = arc.center();
+    // Two same-net arcs can share an endpoint and cross again inside both sweeps:
+    // that second junction makes the span between them parallel copper the tree
+    // must refuse. Concentric overlaps surface as parallel edges in the solve.
+    if let Some(other_arc) = other.contour.arc_geometry() {
+        let (ox, oy) = other_arc.center();
+        let (dx, dy) = (ox - cx, oy - cy);
+        let distance = dx.hypot(dy);
+        let (r1, r2) = (arc.radius(), other_arc.radius());
+        if distance > 0. && (r1 - r2).abs() < distance && distance < r1 + r2 {
+            let a = (distance * distance - r2 * r2 + r1 * r1) / (2. * distance);
+            let height_squared = r1 * r1 - a * a;
+            if height_squared >= 0. {
+                let height = height_squared.sqrt();
+                let (ux, uy) = (dx / distance, dy / distance);
+                let mut shared_points: Vec<(f64, f64)> = Vec::new();
+                for sign in [1., -1.] {
+                    let (px, py) = (cx + a * ux - sign * height * uy, cy + a * uy + sign * height * ux);
+                    let angle = (py - cy).atan2(px - cx);
+                    let other_angle = (py - oy).atan2(px - ox);
+                    if arc.contains_angle(angle) && other_arc.contains_angle(other_angle) {
+                        shared_points.push((px, py));
+                    }
+                }
+                if shared_points.len() == 2
+                    && (shared_points[0].0 - shared_points[1].0).hypot(shared_points[0].1 - shared_points[1].1) > CENTERLINE_MEET_NM
+                {
+                    let shared = left.contour.gap_midpoint(&right.contour);
+                    return ((shared, shared), 0., true);
+                }
+            }
+        }
+    }
     let identity = other.name.parse::<Uuid>().ok();
     let witnesses: Vec<(f64, f64)> = match other.kind {
         ObjectKind::Track => match identity.map(|id| (tracks.get(&id), arcs.get(&id))) {
@@ -654,7 +686,7 @@ fn join_pair(
     let (left, right) = (&geometry.items[a], &geometry.items[b]);
     let ((left_point, right_point), witness_gap, parallel_pair) = junction(left, right, tracks, arcs);
     if parallel_pair {
-        builder.refusal("a track crosses the same arc twice, forming parallel copper paths");
+        builder.refusal("a pair of copper objects crosses at two junctions, forming parallel copper paths");
         return Ok(());
     }
     let contact_node = |builder: &mut Builder, item_index: usize| -> Result<Option<usize>, CommandError> {

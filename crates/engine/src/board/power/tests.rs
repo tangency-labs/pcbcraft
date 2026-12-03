@@ -1149,7 +1149,46 @@ mod command {
             let reply = drop_query(&mut session, &target, &source, &[(load.clone(), "0.5")]).unwrap();
             let report = &reply["voltage_drop"];
             assert_eq!(report["status"], "unsupported", "reasons: {}", report["reasons"]);
-            assert!(report["reasons"][0].as_str().unwrap().contains("crosses the same arc twice"), "reasons: {}", report["reasons"]);
+            assert!(report["reasons"][0].as_str().unwrap().contains("parallel copper paths"), "reasons: {}", report["reasons"]);
+        }
+
+        /// Two same-net arcs sharing an endpoint and crossing again inside both
+        /// sweeps form parallel copper between the junctions, using the review's
+        /// geometry: 5 mm radii, centers (0, 0) and (6, 0), both starting at
+        /// (3, 4) and sweeping through (3, -4).
+        #[test]
+        fn two_arcs_crossing_twice_are_unsupported() {
+            let mut session = routed_fixture();
+            let board = view(&session).target.board;
+            let layer = copper_layers(&session)[0];
+            known_thickness(&mut session, board);
+            let (_, pads, target) = net_pads(&session);
+            let (source, load) = (pads[0].1.clone(), pads[2].1.clone());
+            let shared_start = crate::schematic::Point { x_nm: 3_000_000, y_nm: 4_000_000 };
+            session.apply(crate::ADD_VIA, &json!({"board":board,"target":target,"at":shared_start,"via_diameter_nm":500_000,"via_drill_nm":300_000,"expected_revision":session.revision()})).unwrap();
+            let first = json!({
+                "id": uuid::Uuid::from_u128(0x72636170_0000_4000_8000_000000000007),
+                "layer": layer,
+                "width_nm": 200_000,
+                "center": {"x_nm": 0, "y_nm": 0},
+                "start": shared_start,
+                "end": {"x_nm": 0, "y_nm": -5_000_000},
+                "direction": "counterclockwise"
+            });
+            let second = json!({
+                "id": uuid::Uuid::from_u128(0x72636170_0000_4000_8000_000000000008),
+                "layer": layer,
+                "width_nm": 200_000,
+                "center": {"x_nm": 6_000_000, "y_nm": 0},
+                "start": shared_start,
+                "end": {"x_nm": 6_000_000, "y_nm": -5_000_000},
+                "direction": "clockwise"
+            });
+            session.apply(crate::board::arc::SET_ARCS, &json!({"board":board,"arcs":[first,second],"expected_revision":session.revision()})).unwrap();
+            let reply = drop_query(&mut session, &target, &source, &[(load.clone(), "0.5")]).unwrap();
+            let report = &reply["voltage_drop"];
+            assert_eq!(report["status"], "unsupported", "reasons: {}", report["reasons"]);
+            assert!(report["reasons"][0].as_str().unwrap().contains("parallel copper paths"), "reasons: {}", report["reasons"]);
         }
 
         /// A comb of one thousand teeth splits the spine at every contact and the
