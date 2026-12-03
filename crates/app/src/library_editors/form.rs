@@ -4,7 +4,7 @@ use pcbcraft_chrome::units::{self, Unit};
 use pcbcraft_chrome::{automation, controls};
 
 /// Shown below the reference offset fields when the default pad clearance trims the reference.
-pub(super) const REFERENCE_CLIPPED: &str = "Default pad clearance clips part of this reference";
+pub(super) const REFERENCE_CLIPPED: &str = "This reference may violate the default pad clearance";
 
 #[derive(Debug)]
 pub(super) struct Draft {
@@ -39,7 +39,7 @@ impl Draft {
         self.value != self.original || self.numbers.values().any(|(old, new)| old != new)
     }
     /// Use human-readable fields rather than exposing serialization keys or a JSON text editor.
-    /// `reference_clipped` reports that the default pad clearance trims the committed generated
+    /// `reference_clipped` flags a possible default pad clearance violation for the committed generated
     /// reference; a warning then sits below the reference offset fields while the reference is
     /// enabled (#613).
     pub(super) fn show(&mut self, ui: &mut Ui, expanded: bool, reference_clipped: bool, scope: &str) {

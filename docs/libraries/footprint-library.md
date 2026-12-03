@@ -214,8 +214,8 @@ Optional `artwork` adds up to 256 parameterized drawing objects. Each carries a
 `purpose` (`fabrication`, `silkscreen`, `courtyard`) and `graphic` with editable
 `geometry`, physical `stroke_nm` and `fill: "none"`. The shared geometry supports
 lines, rectangles, circles, arcs, polylines and stroke text as described in the
-[symbol format](symbol-library.md). Silkscreen paths are clipped against pad
-clearance by the board renderer. Absent artwork is omitted on save, preserving
+[symbol format](symbol-library.md). Board DRC checks the complete silkscreen paths
+against solder-mask openings. Absent artwork is omitted on save, preserving
 legacy definitions. These fields were introduced in `pcbcraft-footprint/1`. Old readers
 will reject unknown fields/shapes rather than silently dropping them. Later
 authored fields take a new format instead: `pcbcraft-footprint/7` adds the optional
@@ -303,8 +303,7 @@ OFL-1.1 [Relief SingleLine font](https://github.com/isdat-type/Relief-SingleLine
 Its [data, notices and conversion recipe](../../crates/engine/assets/fonts/pcbcraft-technical/README.md)
 ship with the engine. It includes real lowercase forms and uses a question mark
 for unsupported characters. Reference text is derived from the component
-reference and placed using its complete ink bounds, including Q's descender,
-so pad-clearance clipping does not erase meaningful letter strokes. Text height
+reference and placed using its complete ink bounds, including Q's descender. Text height
 specifies nominal capital height; curves retain the font's optical overshoot.
 Stroke width and minimum ink spacing remain physical quantities. The earlier
 `pcbcraft-stroke-1` geometry and legacy rectangle graphics remain available for
@@ -314,12 +313,10 @@ The optional `reference_offset` adds a local X/Y displacement to the automatic
 anchor. In the Footprint Editor, select **Definition**, enable **Generate
 silkscreen reference**, and set the offsets in Properties. The canvas previews
 the template as `REF`, unclipped and in the normal silkscreen colour, so it is
-easy to position. When the default pad clearance would trim part of a stroke,
-**Default pad clearance clips part of this reference** appears below the offset
-fields once the applied offsets place it there, and disappears when the
-reference moves out of the clearance. The check measures the `REF` template, so
-a longer placed reference can still be clipped. Generated output still clips
-the strokes. A board placement can add its own offset, and its
+easy to position. **This reference may violate the default pad clearance**
+appears below the offset fields when the template approaches a pad. Board DRC
+checks the placed reference and actual mask openings. A board placement can
+add its own offset, and its
 component still supplies the printed reference text.
 
 Selecting reference lettering opens **Silkscreen text** in PCB Properties. The

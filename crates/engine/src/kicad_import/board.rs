@@ -372,7 +372,18 @@ pub fn import_with_model_files(
                 omitted_copper,
             );
         }
+        let mut printed_reference = None;
         for (index, source) in footprint.fields.iter().enumerate() {
+            if let Some(artwork) = source.artwork.as_ref().filter(|artwork| matches!(artwork.layer.as_str(), "F.SilkS" | "B.SilkS")) {
+                printed_reference =
+                    convert_printed_reference(artwork, source.visible, &definition, rotation, bottom, board.silkscreen.unwrap_or_default());
+                if printed_reference.is_none() {
+                    imported
+                        .report
+                        .note(&format!("footprint {:?}: printed reference has unsupported styling, position or face", footprint.reference));
+                }
+                continue;
+            }
             use board::user_artwork::{Artwork, Field, FieldRole};
             let role = match source.name.as_str() {
                 "Reference" => FieldRole::Reference,
@@ -466,6 +477,10 @@ pub fn import_with_model_files(
         placed.unconnected_pads = unconnected;
         placed.rotation = rotation;
         placed.bottom = bottom;
+        if let Some((text, offset)) = printed_reference {
+            placed.reference_text = Some(text);
+            placed.reference_offset = (offset != board::DEFAULT_REFERENCE_OFFSET).then_some(offset);
+        }
         board.definitions.insert(definition.key(), Arc::new(definition));
         board.append(placed).map_err(|why| error(why.into()))?;
     }
@@ -954,6 +969,33 @@ fn convert_layer_artwork(
     };
     item.validate().ok()?;
     Some(item)
+}
+
+/// Convert a mounting-face reference to editable native print settings.
+/// Unsupported glyph stretch, reflection or fractional rotation is reported by the caller.
+fn convert_printed_reference(
+    artwork: &source::Artwork,
+    visible: bool,
+    definition: &FootprintDefinition,
+    rotation: u16,
+    bottom: bool,
+    settings: board::silkscreen::Settings,
+) -> Option<(board::reference::Text, Point)> {
+    let source::ArtworkShape::Text(text) = &artwork.shape else { return None };
+    if artwork.layer != if bottom { "B.SilkS" } else { "F.SilkS" } || text.width_nm != text.height_nm || text.mirrored != bottom {
+        return None;
+    }
+    let style = footprint_text_style(text, rotation, bottom);
+    let appearance = board::reference::Text {
+        size: Some(board::reference::Size { height_nm: text.height_nm, stroke_width_nm: text.thickness_nm }),
+        rotation: Some(degrees(style.rotation_mdeg as i32).ok()?),
+        align: style.horizontal,
+        visible: Some(visible),
+        ..Default::default()
+    };
+    appearance.validate().ok()?;
+    let offset = definition.reference_offset_for_ink(&text.content, settings, &appearance, local(text.at, bottom), style.vertical?)?;
+    Some((appearance, offset))
 }
 
 /// Convert the source's written text style to footprint-local rotation and reflection.
@@ -2352,6 +2394,72 @@ mod tests {
         let moved = session.project().unwrap().boards().next().unwrap().footprints().next().unwrap();
         let moved_span = vec![point(21_000_000, 19_000_000), point(25_000_000, 19_000_000)];
         assert!(moved.user_graphics.iter().any(|graphic| graphic.points == moved_span));
+    }
+
+    /// Front properties and legacy back references generate the same physical paths
+    /// used by Layout, 3D, and fabrication, including after a save and placement move.
+    #[test]
+    fn printed_footprint_references_keep_their_face_and_follow_the_footprint() {
+        use crate::board::setup::Side;
+
+        let source = r#"(kicad_pcb (version 20260206)
+          (gr_rect (start 0 0) (end 40 40) (layer "Edge.Cuts"))
+          (footprint "Test:Front" (layer "F.Cu") (at 10 10 90) (attr board_only)
+            (property "Reference" "R1" (at 4 -3 90) (layer "F.SilkS") (effects (font (size 0.6 0.6) (thickness 0.1))))
+            (pad "1" smd rect (at 0 0 90) (size 1 1) (layers "F.Cu")))
+          (footprint "Test:Back" (layer "B.Cu") (at 20 20 180) (attr board_only)
+            (fp_text reference "R2" (at -4 3 135) (layer "B.SilkS") (effects (font (size 0.6 0.6) (thickness 0.1)) (justify mirror)))
+            (pad "1" smd rect (at 0 0 180) (size 1 1) (layers "B.Cu")))
+          (footprint "Test:Hidden" (layer "F.Cu") (at 29 29) (attr board_only)
+            (property "Reference" "R3" (at 3 3) (layer "F.SilkS") (hide yes) (effects (font (size 0.6 0.6) (thickness 0.1))))
+            (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu"))))"#;
+        let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Printed references").unwrap(), source).unwrap();
+        assert!(!imported.report.notes().any(|(note, _)| note.contains("artwork left out") || note.contains("printed reference")));
+        let bytes = crate::persistence::encode_packed(imported.project).unwrap();
+        let project = crate::persistence::decode_packed(&bytes).unwrap().project;
+        assert_eq!(crate::persistence::encode_packed(project.clone()).unwrap(), bytes);
+        let mut session = crate::Session::default();
+        session.open_snapshot(project);
+        let view = session.project().unwrap().boards().next().unwrap();
+        let footprints: Vec<_> = view.footprints().collect();
+        for (reference, side, target) in [("R1", Side::Front, [7_000_000, 6_000_000]), ("R2", Side::Back, [24_000_000, 17_000_000])] {
+            let footprint = footprints.iter().find(|footprint| footprint.reference == reference).unwrap();
+            let printed: Vec<_> = footprint.graphics.iter().filter(|graphic| graphic.reference).collect();
+            assert!(!printed.is_empty(), "{reference}");
+            assert!(printed.iter().all(|graphic| graphic.side == side && graphic.stroke_nm == Some(100_000)));
+            assert!(
+                printed
+                    .iter()
+                    .flat_map(|graphic| &graphic.points)
+                    .all(|point| { (point.x_nm - target[0]).abs() < 1_000_000 && (point.y_nm - target[1]).abs() < 1_000_000 }),
+                "{reference} ink must remain near its rotated source anchor"
+            );
+        }
+        let hidden = footprints.iter().find(|footprint| footprint.reference == "R3").unwrap();
+        assert!(!hidden.reference_appearance.visible);
+        assert!(!hidden.graphics.iter().any(|graphic| graphic.reference));
+        let outputs = view.fabrication_outputs().unwrap();
+        for face in ["Top", "Bottom"] {
+            let filename = format!("-Silkscreen_{face}.gbr");
+            let gerber = outputs.iter().find(|file| file.name.ends_with(&filename)).unwrap();
+            assert!(gerber.contents.contains("D01*"));
+        }
+
+        let first = footprints.iter().find(|footprint| footprint.reference == "R1").unwrap();
+        let first_id = first.id.clone();
+        let before = first.graphics.iter().find(|graphic| graphic.reference).unwrap().points[0];
+        session
+            .apply(
+                crate::SET_FOOTPRINT_TRANSFORM,
+                &serde_json::json!({
+                    "footprint":first_id, "x_nm":12_000_000, "y_nm":13_000_000, "side":"front", "rotation":90,
+                    "expected_revision":session.revision(),
+                }),
+            )
+            .unwrap();
+        let moved = session.project().unwrap().boards().next().unwrap().footprints().find(|footprint| footprint.id == first_id).unwrap();
+        let after = moved.graphics.iter().find(|graphic| graphic.reference).unwrap().points[0];
+        assert_eq!((after.x_nm - before.x_nm, after.y_nm - before.y_nm), (2_000_000, 3_000_000));
     }
 
     #[test]

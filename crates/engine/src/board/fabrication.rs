@@ -56,7 +56,7 @@ pub const EXPORT_FABRICATION: &str = "pcb.export_fabrication";
 /// Silkscreen strokes without an authored width use 0.12 mm.
 pub(super) const DEFAULT_SILK_NM: i64 = 120_000;
 /// The outline is drawn with a thin 0.1 mm line, the conventional profile width.
-const OUTLINE_NM: i64 = 100_000;
+pub(super) const OUTLINE_NM: i64 = 100_000;
 /// Segments per corner for rounded pads that cannot use a macro.
 const CORNER_SEGMENTS: usize = 6;
 /// Allow 1 nm of radius error when comparing the emitted and authored diameters.
@@ -995,8 +995,7 @@ impl BoardView<'_> {
             }
             let mut gerber = Gerber::new(frame);
             for (pad, placed_cardinal, ..) in &pads {
-                let inherited = || layer.and_then(|layer| pad.aperture_copper_land_on(layer));
-                if let Some(land) = pad.aperture_override(surface, false).unwrap_or_else(inherited) {
+                if let Some(land) = pad.solder_mask_opening(surface, layer) {
                     gerber.pad(&land, *placed_cardinal && land.cardinal, ApertureFunction::Material)?;
                 }
             }
