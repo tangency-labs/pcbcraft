@@ -254,9 +254,9 @@ current snapshot is written through the same storage path as
 nothing. The reply gives the written `path`, its `format` and the session
 `revision` that was written; the session, its revision and Undo history are
 unchanged. An existing file or folder, a destination inside the project folder
-the session opened, or a missing or relative path returns `invalid_params` and
-writes nothing. Other write failures, such as a missing parent folder, return
-`unavailable`. The opened project is never written.
+the session opened (including one under folders that don't exist yet), or a
+missing or relative path returns `invalid_params` and writes nothing. Other write
+failures, such as a missing parent folder elsewhere, return `unavailable`. The opened project is never written.
 
 The session keeps no saved location: `file.save` and every other `file.`
 command still return `needs_live_editor`. `list_commands` and `describe_command`
