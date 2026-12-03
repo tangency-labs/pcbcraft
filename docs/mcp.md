@@ -106,9 +106,10 @@ has not started applying its result when the wait ends, the reply is `cancelled`
 in `details.wait_s`, and nothing changed. A job that was already applying its result when the
 wait ended is allowed to finish, so a later `no_reply` from the client does not mean nothing
 changed: inspect the project before retrying. Any other request that runs out of time closes
-without a reply, which the client reports as `no_reply`, because it may already have run. When you start the bridge
-yourself, with `--connect` or `--connection-file`, pass `--wait 630` too: with a shorter wait,
-a long design check can end in `no_reply` before the editor answers.
+without a reply, which the client reports as `no_reply`, because it may already have run.
+When you start the bridge yourself, with `--connect` or `--connection-file`, pass
+`--wait 630` too: with a shorter wait, a long design check can end in `no_reply` before the
+editor answers.
 
 ### Start a local connection from the command line
 
