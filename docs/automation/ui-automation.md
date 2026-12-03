@@ -343,8 +343,10 @@ a larger window or view is scaled down to fit. It is read-only: the project,
 Undo history, views, cameras and selection stay as they were.
 
 The window answers once its views have settled, a few frames after the request.
-A view that keeps moving is taken as it is after about half a second, and the
-picture and its geometry come from the same paint. Through MCP `execute` the
+A view that keeps moving is taken as it is after about half a second. A view
+that has not painted its canvas yet, for example while a Fit is still being
+applied, is waited for until the deadline. The picture and its geometry come
+from the same paint. Through MCP `execute` the
 PNG arrives as image content, followed by a text part and structured result
 that say what it shows:
 
@@ -362,7 +364,8 @@ and its `mime_type`.
 Requests are refused at once for an unknown or detached window, a minimized
 window, a view that is not visible in the window or has no model canvas (Parts
 Library browsing), and a `max_side` out of range. Up to four screenshots can be
-in progress at once.
+in progress at once, counting pictures still being encoded for callers that have
+gone.
 
 A window that presents no frame within four seconds, for example because it is
 hidden, is answered with why. The copied local connection gives each request

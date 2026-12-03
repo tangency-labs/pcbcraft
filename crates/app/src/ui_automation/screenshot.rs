@@ -92,22 +92,73 @@ pub(super) struct Shots {
     frames: (Sender<Frame>, Receiver<Frame>),
     /// Encoded results from the worker threads.
     encoded: (Sender<Answer>, Receiver<Answer>),
-    /// Requests being cropped and encoded.
+    /// Requests being cropped and encoded whose answer is still wanted.
     encoding: Vec<u64>,
+    /// Encoder threads whose result has not been collected, including those of forgotten
+    /// requests: each holds a crop buffer, so each keeps its admission slot until it is done.
+    running: usize,
     /// Answers decided on the editor thread, such as a closed window or a missing view.
     done: Vec<Answer>,
 }
 
 impl Default for Shots {
     fn default() -> Self {
-        Shots { next: 0, queued: Vec::new(), taken: Vec::new(), frames: channel(), encoded: channel(), encoding: Vec::new(), done: Vec::new() }
+        Shots {
+            next: 0,
+            queued: Vec::new(),
+            taken: Vec::new(),
+            frames: channel(),
+            encoded: channel(),
+            encoding: Vec::new(),
+            running: 0,
+            done: Vec::new(),
+        }
     }
 }
 
 impl Shots {
-    /// Requests not yet answered, in any stage.
+    /// Admission slots in use: requests not yet answered in any stage, and encoders still
+    /// running for requests that were forgotten.
     fn in_flight(&self) -> usize {
-        self.queued.len() + self.taken.len() + self.encoding.len() + self.done.len()
+        self.queued.len() + self.taken.len() + self.running + self.done.len()
+    }
+
+    /// Start encoding each frame the window handed back for a request still waiting for it, on
+    /// a worker thread that wakes the root pass when done. A frame nobody waits for is dropped.
+    fn start_encoding(&mut self, ctx: &egui::Context) {
+        while let Ok((token, image)) = self.frames.1.try_recv() {
+            let Some(index) = self.taken.iter().position(|(taken, ..)| *taken == token) else { continue };
+            let (_, capture, _) = self.taken.remove(index);
+            let (encoded, repaint) = (self.encoded.0.clone(), ctx.clone());
+            let spawned = std::thread::Builder::new().name("pcbcraft-screenshot".into()).spawn(move || {
+                let _ = encoded.send((token, encode(&image, &capture)));
+                repaint.request_repaint_of(egui::ViewportId::ROOT);
+            });
+            match spawned {
+                Ok(_) => {
+                    self.running += 1;
+                    self.encoding.push(token);
+                }
+                Err(_) => self.done.push((token, Err("Could not start encoding the screenshot; retry".into()))),
+            }
+        }
+    }
+
+    /// Release the slot of each encoder that finished, and keep its result if its request
+    /// still wants it.
+    fn collect_encoded(&mut self) {
+        while let Ok(answer) = self.encoded.1.try_recv() {
+            self.finish_encoding(answer);
+        }
+    }
+
+    /// One encoder finished with `answer`.
+    fn finish_encoding(&mut self, (token, result): Answer) {
+        self.running = self.running.saturating_sub(1);
+        if let Some(index) = self.encoding.iter().position(|encoding| *encoding == token) {
+            self.encoding.remove(index);
+            self.done.push((token, result));
+        }
     }
 }
 
@@ -148,6 +199,19 @@ impl Shots {
     pub(super) fn deliver(&self, token: u64, image: ColorImage) {
         self.frames.0.send((token, Arc::new(image))).unwrap();
     }
+
+    /// Start encoding the frames handed back, without collecting any result.
+    pub(super) fn begin_encoding(&mut self, ctx: &egui::Context) {
+        self.start_encoding(ctx);
+    }
+
+    /// Wait for every running encoder to finish and collect its result.
+    pub(super) fn wait_for_encoders(&mut self) {
+        while self.running > 0 {
+            let answer = self.encoded.1.recv_timeout(Duration::from_secs(10)).expect("an encoder finished");
+            self.finish_encoding(answer);
+        }
+    }
 }
 
 impl PcbApp {
@@ -177,7 +241,7 @@ impl PcbApp {
         let view = query.view.map(ViewId);
         if let Some(view) = view {
             self.automation_camera(view).ok_or("The addressed view has no model canvas; capture the whole window instead")?;
-            if !self.views.hosts.get(&host).is_some_and(|h| h.layout.visible_views().contains(&view)) || (self.home && host == self.views.main) {
+            if !self.automation_view_shown(host, view) {
                 return Err("The addressed view is not visible in this window".into());
             }
         }
@@ -193,7 +257,9 @@ impl PcbApp {
     }
 
     /// After this window's accepted paint: ask it for the frame of requests that have settled,
-    /// with the geometry this pass recorded. A requested view that is no longer on the canvas
+    /// with the geometry this pass recorded. A requested view that is still visible but left out
+    /// of this paint's canvases, because it is still navigating or has not painted, keeps its
+    /// request waiting until it is back or the deadline passes. A view that is no longer visible
     /// is answered with why.
     pub(super) fn automation_issue_screenshots(&mut self, ctx: &egui::Context, host: HostId) {
         if self.automation.shots.queued.iter().all(|queued| queued.host != host) {
@@ -201,12 +267,23 @@ impl PcbApp {
         }
         let Some(snapshot) = self.automation.snapshots.get(&host) else { return };
         let current = self.automation_current(host, snapshot);
+        let unsettled: Vec<ViewId> = self
+            .automation
+            .shots
+            .queued
+            .iter()
+            .filter_map(|queued| queued.view.filter(|_| queued.host == host))
+            .filter(|view| !snapshot.canvases.iter().any(|canvas| canvas.view == *view) && self.automation_view_shown(host, *view))
+            .collect();
         let mut due = Vec::new();
         self.automation.shots.queued.retain_mut(|queued| {
             if queued.host != host {
                 return true;
             }
             queued.paints += 1;
+            if queued.view.is_some_and(|view| unsettled.contains(&view)) {
+                return true;
+            }
             let elapsed = queued.since.elapsed();
             let ready = elapsed >= SETTLE && queued.paints >= SETTLE_PAINTS && (current || elapsed >= SETTLE + MOVING);
             if ready {
@@ -218,7 +295,7 @@ impl PcbApp {
             let rect = match view {
                 None => Ok((snapshot.rect, None)),
                 Some(view) => snapshot.canvases.iter().find(|canvas| canvas.view == view).map_or_else(
-                    || Err("The addressed view is no longer on this window's canvas".to_string()),
+                    || Err("The addressed view is no longer visible in this window".to_string()),
                     |canvas| {
                         let points_per_nm = f64::from(canvas.unit) / pcbcraft_engine::schematic::GRID_NM as f64;
                         Ok((canvas.rect, Some(ViewMapping { view, origin: canvas.origin, points_per_nm, mirrored: canvas.mirrored })))
@@ -246,32 +323,22 @@ impl PcbApp {
         }
     }
 
+    /// Whether `view` has a model canvas and is laid out visibly in `host`, with Home not
+    /// covering it, whether or not its latest paint published the canvas.
+    fn automation_view_shown(&self, host: HostId, view: ViewId) -> bool {
+        self.automation_camera(view).is_some()
+            && self.views.hosts.get(&host).is_some_and(|h| h.layout.visible_views().contains(&view))
+            && !(self.home && host == self.views.main)
+    }
+
     /// Each frame on the root pass: start encoding the frames that came, and return every
     /// request answered since the last call. Requests whose window closed, or that waited past
     /// the deadline, are answered with why.
     pub(crate) fn automation_screenshots(&mut self, ctx: &egui::Context) -> Vec<Answer> {
         let hosts = &self.views.hosts;
         let shots = &mut self.automation.shots;
-        while let Ok((token, image)) = shots.frames.1.try_recv() {
-            let Some(index) = shots.taken.iter().position(|(taken, ..)| *taken == token) else { continue };
-            let (_, capture, _) = shots.taken.remove(index);
-            let (encoded, repaint) = (shots.encoded.0.clone(), ctx.clone());
-            shots.encoding.push(token);
-            let spawned = std::thread::Builder::new().name("pcbcraft-screenshot".into()).spawn(move || {
-                let _ = encoded.send((token, encode(&image, &capture)));
-                repaint.request_repaint_of(egui::ViewportId::ROOT);
-            });
-            if spawned.is_err() {
-                shots.encoding.retain(|encoding| *encoding != token);
-                shots.done.push((token, Err("Could not start encoding the screenshot; retry".into())));
-            }
-        }
-        while let Ok((token, result)) = shots.encoded.1.try_recv() {
-            if let Some(index) = shots.encoding.iter().position(|encoding| *encoding == token) {
-                shots.encoding.remove(index);
-                shots.done.push((token, result));
-            }
-        }
+        shots.start_encoding(ctx);
+        shots.collect_encoded();
         let now = Instant::now();
         let mut answered = std::mem::take(&mut shots.done);
         shots.queued.retain(|queued| {
@@ -313,6 +380,7 @@ impl PcbApp {
     }
 
     /// Drop a request whose caller is gone, at any stage; a late frame or encoding is discarded.
+    /// A running encoder keeps its admission slot until it finishes.
     pub(crate) fn automation_forget_screenshot(&mut self, token: u64) {
         let shots = &mut self.automation.shots;
         shots.queued.retain(|queued| queued.token != token);

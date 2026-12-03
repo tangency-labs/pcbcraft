@@ -479,12 +479,27 @@ impl PcbApp {
     }
 
     /// [`Self::poll_remote_screenshots`] as of `now`, so expiry and the answer margin read one
-    /// clock. A request near its deadline is told the stage it reached: no frame yet (the
-    /// window may be hidden) or still encoding (a smaller `max_side` encodes sooner).
+    /// clock. Finished pictures are collected first, so one that is ready is delivered even
+    /// inside the margin. A request that is still unfinished near its deadline is told the
+    /// stage it reached: no frame yet (the window may be hidden) or still encoding (a smaller
+    /// `max_side` encodes sooner).
     pub(super) fn poll_remote_screenshots_at(&mut self, ctx: &egui::Context, now: Instant) {
+        let mut finished = self.automation_screenshots(ctx);
         let held = std::mem::take(&mut self.remote_screenshots.0);
         for (request, chat, port, token) in held {
-            if !request.expired_at(now) && request.deadline.saturating_duration_since(now) <= SCREENSHOT_ANSWER_MARGIN {
+            let valid = !request.expired_at(now)
+                && if chat {
+                    self.assistant.turn_open() && self.assistant.generation() == Some(request.generation())
+                } else {
+                    self.live_control.as_ref().is_some_and(|live| live.port() == port && live.current() == request.generation())
+                };
+            if !valid {
+                self.automation_forget_screenshot(token);
+                request.answer(Err(Failure::new(ErrorCode::Cancelled, "Screenshot request expired or its connection closed")));
+            } else if let Some(index) = finished.iter().position(|(answered, _)| *answered == token) {
+                let (_, result) = finished.swap_remove(index);
+                request.answer(result.map_err(Failure::from));
+            } else if request.deadline.saturating_duration_since(now) <= SCREENSHOT_ANSWER_MARGIN {
                 let why = if self.automation_screenshot_awaits_frame(token) {
                     "The window presented no frame within this connection's reply time; it may be hidden or covered"
                 } else {
@@ -492,25 +507,8 @@ impl PcbApp {
                 };
                 self.automation_forget_screenshot(token);
                 request.answer(Err(Failure::new(ErrorCode::Unavailable, why)));
-                continue;
-            }
-            let valid = !request.expired_at(now)
-                && if chat {
-                    self.assistant.turn_open() && self.assistant.generation() == Some(request.generation())
-                } else {
-                    self.live_control.as_ref().is_some_and(|live| live.port() == port && live.current() == request.generation())
-                };
-            if valid {
-                self.remote_screenshots.0.push((request, chat, port, token));
             } else {
-                self.automation_forget_screenshot(token);
-                request.answer(Err(Failure::new(ErrorCode::Cancelled, "Screenshot request expired or its connection closed")));
-            }
-        }
-        for (token, result) in self.automation_screenshots(ctx) {
-            if let Some(index) = self.remote_screenshots.0.iter().position(|(.., held)| *held == token) {
-                let (request, ..) = self.remote_screenshots.0.remove(index);
-                request.answer(result.map_err(Failure::from));
+                self.remote_screenshots.0.push((request, chat, port, token));
             }
         }
     }

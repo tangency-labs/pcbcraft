@@ -91,6 +91,48 @@ fn a_view_screenshot_is_cropped_to_its_canvas_with_its_mapping() {
     }
 }
 
+/// A view left out of a paint's canvases while it is still visible, as one that is navigating
+/// is, keeps its request waiting instead of answering that the view is gone; the next paint
+/// that publishes the canvas takes it.
+#[test]
+fn a_view_still_settling_keeps_its_screenshot_waiting() {
+    let mut h = ready();
+    let ctx = h.ctx.clone();
+    let view = h.state().views.hosts[&HostId::ROOT].focused;
+    let token = request(&mut h, json!({"window":0,"view":view.0}));
+    h.state_mut().automation.shots.settle();
+    for _ in 0..4 {
+        h.state_mut().automation.snapshots.get_mut(&HostId::ROOT).unwrap().canvases.clear();
+        h.state_mut().automation_issue_screenshots(&ctx, HostId::ROOT);
+    }
+    assert!(!h.state().automation.shots.taken().contains(&token), "waits while the view is unsettled");
+    assert!(h.state_mut().automation_screenshots(&ctx).is_empty(), "not answered as a missing view");
+    take(&mut h, token);
+    h.state().automation.shots.deliver(token, frame());
+    assert_eq!(answer(&mut h, token).unwrap()["view"]["id"], view.0);
+}
+
+/// An encoder whose request was forgotten keeps its admission slot until it finishes, so
+/// disconnecting callers cannot run more than four encoders at once; its picture is dropped.
+#[test]
+fn a_forgotten_encoder_keeps_its_slot_until_it_finishes() {
+    let mut h = ready();
+    let ctx = h.ctx.clone();
+    let token = request(&mut h, json!({"window":0}));
+    take(&mut h, token);
+    h.state().automation.shots.deliver(token, frame());
+    h.state_mut().automation.shots.begin_encoding(&ctx);
+    h.state_mut().automation_forget_screenshot(token);
+    for _ in 0..3 {
+        request(&mut h, json!({"window":0}));
+    }
+    let error = command(&mut h, "ui.screenshot", json!({"window":0})).unwrap_err();
+    assert!(error.contains("already in progress"), "the running encoder holds its slot: {error}");
+    h.state_mut().automation.shots.wait_for_encoders();
+    assert!(h.state_mut().automation_screenshots(&ctx).iter().all(|(answered, _)| *answered != token), "its picture is dropped");
+    request(&mut h, json!({"window":0}));
+}
+
 /// Requests the window cannot answer, including a detached window, are refused at once with
 /// why; more than four in flight are refused; and requests whose window presents no frame are
 /// answered after the deadline.
@@ -183,6 +225,17 @@ fn the_live_host_holds_a_screenshot_until_its_picture_or_its_caller_is_gone() {
     assert!(!h.state().automation_screenshot_awaits_frame(token));
     h.step();
     assert!(!h.state().automation.shots.taken().contains(&token));
+
+    // A picture that finished before the margin is delivered, not reported as unencoded.
+    let response = send(&mut h, deadline);
+    let token = h.state().automation.shots.last_token();
+    take(&mut h, token);
+    h.state().automation.shots.deliver(token, frame());
+    h.state_mut().automation.shots.begin_encoding(&ctx);
+    h.state_mut().automation.shots.wait_for_encoders();
+    h.state_mut().poll_remote_screenshots_at(&ctx, deadline - Duration::from_millis(100));
+    let reply = response.try_recv().unwrap();
+    assert_eq!(reply["result"]["width"], 64, "{reply}");
 
     // A logic-only pass, without a paint, answers held requests too.
     let response = send(&mut h, Instant::now());
