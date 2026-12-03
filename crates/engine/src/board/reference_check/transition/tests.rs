@@ -195,6 +195,26 @@ fn separate_direct_witness_from_full_projection_and_global_connectivity() {
     assert_eq!(fixture.run()["return_contact"]["status"], "direct_both");
 }
 
+/// At the exact L3 stock-side boundary and 1 nm outside it, input geometry may touch or
+/// separate but must not prove positive-area contact through Boolean snap tolerance.
+#[test]
+fn tangent_and_one_nanometre_gap_do_not_prove_direct_return() {
+    for (x_nm, expected) in [(11_700_000, "unproven"), (11_699_999, "separated"), (11_710_000, "positive_area")] {
+        let mut fixture = fixture();
+        let board = view(&fixture.session).target.board;
+        let ret = fixture.ret;
+        edit(&mut fixture.session, "pcb.move_tracks", json!({"board":board,"vias":[ret],"dx_nm":x_nm-RETURN_AT.0,"dy_nm":0}));
+        fixture.refill();
+        let result = fixture.run();
+        let row = &result["return_contact"]["sides"][1];
+        assert_eq!(row["contact"]["status"], expected, "{result:#}");
+        assert_eq!(result["return_contact"]["status"] == "direct_both", expected == "positive_area", "{result:#}");
+        if expected == "separated" {
+            assert!((row["contact"]["gap_nm"].as_f64().unwrap() - 1.0).abs() < 0.1, "{row:#}");
+        }
+    }
+}
+
 /// Different-net and branched transitions never imply a stitch, while omitting a nominee
 /// still permits both legs to be checked. Manual keys cannot hide an additional branch.
 #[test]

@@ -335,20 +335,22 @@ fn contact(a: &Regions, b: &Regions, budget: &mut Budget<'_>) -> Checked<Contact
     if a.is_empty() || b.is_empty() {
         return Ok(Contact::Unproven);
     }
+    // Distance uses the analytic input boundaries, not the Boolean's tolerance. Never
+    // promote a known positive gap into contact because the kernel snapped a tiny crossing.
+    budget.scan()?;
+    match a.material_gap_nm(b).map_err(geometry_error)? {
+        Some(gap_nm) if gap_nm > TOLERANCE_NM => return Ok(Contact::Separated { gap_nm }),
+        Some(gap_nm) if gap_nm > 0. => return Ok(Contact::Unproven),
+        None => return Ok(Contact::Unproven),
+        _ => (),
+    }
     if near(bounds(a)?, bounds(b)?) {
         let overlap = budget.boolean(a, b, Operation::Intersection)?;
         if let Some(area_nm2) = positive_area(&overlap)? {
             return Ok(Contact::PositiveArea { bounds_nm: bounds(&overlap)?, area_nm2 });
         }
-        if !overlap.is_empty() {
-            return Ok(Contact::Unproven);
-        }
     }
-    budget.scan()?;
-    Ok(match a.material_gap_nm(b).map_err(geometry_error)? {
-        Some(gap_nm) if gap_nm > TOLERANCE_NM => Contact::Separated { gap_nm },
-        _ => Contact::Unproven,
-    })
+    Ok(Contact::Unproven)
 }
 
 /// Refuse an intersection whose measured area cannot be distinguished from zero.

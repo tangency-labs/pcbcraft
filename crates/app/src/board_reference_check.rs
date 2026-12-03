@@ -119,7 +119,7 @@ enum CardJob {
 #[derive(Debug)]
 enum CardReport {
     Track(reference_check::Report),
-    Transition(transition::Report),
+    Transition(Box<transition::Report>),
 }
 
 impl Work for CardJob {
@@ -153,7 +153,7 @@ impl Work for CardJob {
     fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
         Ok(match self {
             Self::Track(job) => job.take_report().map(CardReport::Track),
-            Self::Transition(job) => job.take_report().map(CardReport::Transition),
+            Self::Transition(job) => job.take_report().map(|report| CardReport::Transition(Box::new(report))),
         })
     }
 
