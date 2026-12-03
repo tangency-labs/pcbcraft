@@ -224,7 +224,7 @@ fn version_gate_preserves_local_nets_and_refuses_invalid_native_fields() {
     check(&invalid, "requires board format 67");
     invalid = valid.clone();
     invalid.as_object_mut().unwrap().remove("reference_intent");
-    check(&invalid, "format 67 requires it");
+    check(&invalid, "both formats require it");
     invalid = valid.clone();
     invalid["reference_intent"] = json!({});
     check(&invalid, "must be nonempty");
@@ -255,7 +255,7 @@ fn surviving_uuid_requires_explicit_per_binding_reaffirmation() {
     let mut s = Session::default();
     s.apply("project.new", &json!({"create_board":true})).unwrap();
     edit(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":4}));
-    for x in 0..4 {
+    for x in 0..5 {
         edit(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":x*25_400_000,"y_nm":0}));
     }
     let pins = pins(&s);
@@ -264,6 +264,8 @@ fn surviving_uuid_requires_explicit_per_binding_reaffirmation() {
     edit(&mut s, CONNECT_PINS, json!({"from":pins[1],"to":pins[2]}));
     let middle = s.project().unwrap().wires().last().unwrap().id();
     edit(&mut s, CONNECT_PINS, json!({"from":pins[2],"to":pins[3]}));
+    let alternate_cut = s.project().unwrap().wires().last().unwrap().id();
+    edit(&mut s, CONNECT_PINS, json!({"from":pins[3],"to":pins[4]}));
 
     let project = s.project().unwrap();
     let board = project.board_target().unwrap().board;
@@ -280,7 +282,8 @@ fn surviving_uuid_requires_explicit_per_binding_reaffirmation() {
         "signals":[{"signal_layer":layers[0],"below":{"layer":layers[1],"net":net}}]}]});
     edit(&mut s, SET_BOARD_SETUP, json!({"board":board,"setup":setup,"reference_intent":intent}));
     let board_path = s.project().unwrap().board_document_path().unwrap();
-    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let branch_base = s.snapshot().unwrap();
+    let before = encode_documents(branch_base.clone()).unwrap();
     let pair = |project: &crate::Project| {
         let view = project.boards().next().unwrap();
         (view.reference_binding_state(default).unwrap(), view.reference_binding_state(below).unwrap())
@@ -333,7 +336,9 @@ fn surviving_uuid_requires_explicit_per_binding_reaffirmation() {
     assert_eq!(s.execute(PREVIEW_PLANE_ZONE, &args).unwrap()["plan"]["net"], json!(net));
     let acknowledged = encode_documents(s.snapshot().unwrap()).unwrap();
     let native: Value = serde_json::from_slice(&acknowledged[&board_path]).unwrap();
-    assert_eq!(native["reference_intent"]["reviewed_lineage"], json!([{"binding":default,"splits_seen":1}]));
+    assert_eq!(native["format"], "pcbcraft-board/68");
+    let expected = branch_fingerprint(&s.project().unwrap().net_registry, net).unwrap();
+    assert_eq!(native["reference_intent"]["reviewed_lineage"], json!([{"binding":default,"branch_fingerprint":expected}]));
     let reopened = decode_documents(&acknowledged).unwrap();
     assert_eq!(pair(&reopened), (Ready, Split));
     assert_eq!(encode_documents(reopened).unwrap(), acknowledged);
@@ -356,9 +361,67 @@ fn surviving_uuid_requires_explicit_per_binding_reaffirmation() {
     assert_eq!(view.reference_intent().plane_default(layers[1]), Some(net));
     assert!(view.zones().is_empty());
 
+    // Git can choose independent, byte-for-byte native documents from two valid histories.
+    // Both split the same parent once, but review on this branch cannot authorize the other.
+    let mut alternate = Session::default();
+    alternate.open_snapshot(branch_base);
+    edit(&mut alternate, DELETE_WIRE, json!({"wire":alternate_cut}));
+    assert_eq!(pair(alternate.project().unwrap()), (Split, Split));
+    let other: Vec<_> = lineage_branches(&alternate.project().unwrap().net_registry, net).collect();
+    assert_eq!(other.len(), 1);
+    assert_ne!(other[0], child);
+    let mut mixed = encode_documents(alternate.snapshot().unwrap()).unwrap();
+    mixed.insert(board_path.clone(), acknowledged[&board_path].clone());
+    alternate.open_snapshot(decode_documents(&mixed).unwrap());
+    assert_eq!(encode_documents(alternate.snapshot().unwrap()).unwrap(), mixed);
+    assert_eq!(pair(alternate.project().unwrap()), (Split, Split));
+    let mut generation = generation_args(&alternate);
+    assert!(alternate.execute(PREVIEW_PLANE_ZONE, &generation).unwrap_err().to_string().contains("split"));
+    generation["acceptance"] = ready["acceptance"].clone();
+    assert!(alternate.execute(APPLY_PLANE_ZONE, &generation).unwrap_err().to_string().contains("split"));
+    assert_eq!(encode_documents(alternate.snapshot().unwrap()).unwrap(), mixed);
+    edit(&mut alternate, SET_BOARD_SETUP, json!({"board":board,"setup":setup,"review_reference_bindings":[default]}));
+    let generation = generation_args(&alternate);
+    assert_eq!(alternate.execute(PREVIEW_PLANE_ZONE, &generation).unwrap()["plan"]["net"], json!(net));
+
+    // Exercise the historical wire format in the decoder, not a hand-edit in a product workflow.
+    let raw = std::str::from_utf8(&acknowledged[&board_path]).unwrap();
+    let historical =
+        raw.replace("pcbcraft-board/68", "pcbcraft-board/67").replace(&format!(r#""branch_fingerprint":"{expected}""#), r#""splits_seen":1"#);
+    assert_ne!(raw, historical);
+    let mut old_docs = acknowledged.clone();
+    old_docs.insert(board_path.clone(), historical.into_bytes());
+    let legacy = decode_documents(&old_docs).unwrap();
+    assert_eq!(encode_documents(legacy.clone()).unwrap(), old_docs);
+    assert_eq!(pair(&legacy), (Split, Split));
+    let mut legacy_session = Session::default();
+    legacy_session.open_snapshot(legacy);
+    assert!(legacy_session.execute(PREVIEW_PLANE_ZONE, &generation_args(&legacy_session)).unwrap_err().to_string().contains("split"));
+    edit(&mut legacy_session, SET_BOARD_SETUP, json!({"board":board,"setup":setup,"review_reference_bindings":[default]}));
+    assert_eq!(encode_documents(legacy_session.snapshot().unwrap()).unwrap(), acknowledged);
+
+    // Dropping the logical split entirely likewise cannot revive an old, nonempty review.
+    // Explicit review of the unsplit branch clears the row and restores the older header.
+    for reviewed_board in [&acknowledged[&board_path], &old_docs[&board_path]] {
+        let mut rolled_back = before.clone();
+        rolled_back.insert(board_path.clone(), reviewed_board.clone());
+        let mut reverted = Session::default();
+        reverted.open_snapshot(decode_documents(&rolled_back).unwrap());
+        assert_eq!(pair(reverted.project().unwrap()), (Split, Ready));
+        assert_eq!(encode_documents(reverted.snapshot().unwrap()).unwrap(), rolled_back);
+        assert!(reverted.execute(PREVIEW_PLANE_ZONE, &generation_args(&reverted)).is_err());
+        edit(&mut reverted, SET_BOARD_SETUP, json!({"board":board,"setup":setup,"review_reference_bindings":[default]}));
+        assert_eq!(pair(reverted.project().unwrap()), (Ready, Ready));
+        assert_eq!(encode_documents(reverted.snapshot().unwrap()).unwrap(), before);
+    }
+
     let mut malformed = acknowledged;
     let mut invalid = native;
     invalid["reference_intent"]["reviewed_lineage"][0]["splits_seen"] = json!(2);
+    malformed.insert(board_path.clone(), serde_json::to_vec(&invalid).unwrap());
+    assert!(decode_documents(&malformed).unwrap_err().contains("well-formed review rows"));
+    invalid["reference_intent"]["reviewed_lineage"][0].as_object_mut().unwrap().remove("splits_seen");
+    invalid["format"] = json!("pcbcraft-board/67");
     malformed.insert(board_path, serde_json::to_vec(&invalid).unwrap());
-    assert!(decode_documents(&malformed).unwrap_err().contains("more splits than the local registry"));
+    assert!(decode_documents(&malformed).unwrap_err().contains("exact reference review requires board format 68"));
 }

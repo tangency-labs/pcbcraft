@@ -7,12 +7,10 @@ use super::{
     setup::{self, BoardSetup},
     view::BoardView,
 };
-use crate::nets::{
-    Registry, State,
-    intent::{split_counts, splits_in},
-};
+use crate::nets::{Registry, State};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Weak},
@@ -348,13 +346,27 @@ impl ReferenceIntent {
     }
 }
 
-/// Native-only record that attests the current registry lineage at an exact binding. An absent
-/// row means zero known split branches, so unsplit/pre-follow-up documents remain readable.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Native-only per-binding review. Historical counts remain readable but do not identify
+/// which branches the user reviewed; only an exact fingerprint can authorize a split binding.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReviewedLineage {
     binding: ReferenceBinding,
-    splits_seen: u32,
+    #[serde(default, deserialize_with = "setup::present", skip_serializing_if = "Option::is_none")]
+    splits_seen: Option<u32>,
+    #[serde(default, deserialize_with = "setup::present", skip_serializing_if = "Option::is_none")]
+    branch_fingerprint: Option<String>,
+}
+
+impl ReviewedLineage {
+    /// A row has one proof representation, never both, and no empty or unbounded payload.
+    fn valid(&self) -> bool {
+        match (&self.splits_seen, &self.branch_fingerprint) {
+            (Some(count), None) => (1..=crate::nets::MAX_RECORDS as u32).contains(count),
+            (None, Some(digest)) => digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+            _ => false,
+        }
+    }
 }
 
 /// The board snapshot owns last-reviewed lineage next to the editable choices. Only the latter
@@ -391,8 +403,8 @@ impl TryFrom<StoredIntentRecords> for StoredReferenceIntent {
     fn try_from(records: StoredIntentRecords) -> Result<Self, String> {
         let intent = ReferenceIntent::new(records.plane_defaults, records.profiles)?;
         let mut reviewed_lineage = records.reviewed_lineage;
-        if reviewed_lineage.len() > ReferenceBinding::MAX_BINDINGS || reviewed_lineage.iter().any(|row| row.splits_seen == 0) {
-            return Err("Saved reference lineage must have only bounded, nonzero rows.".into());
+        if reviewed_lineage.len() > ReferenceBinding::MAX_BINDINGS || reviewed_lineage.iter().any(|row| !row.valid()) {
+            return Err("Saved reference lineage must have only bounded, well-formed review rows.".into());
         }
         reviewed_lineage.sort_unstable_by_key(|row| row.binding);
         if reviewed_lineage.windows(2).any(|pair| pair[0].binding == pair[1].binding) {
@@ -418,17 +430,17 @@ impl StoredReferenceIntent {
         &self.reviewed_lineage
     }
 
-    /// Validate stored authority without promoting historical identities or synthesizing reviews.
+    /// Old count-only boards keep their original file header until an exact review is authored.
+    pub(crate) fn has_exact_lineage(&self) -> bool {
+        self.reviewed_lineage.iter().any(|row| row.branch_fingerprint.is_some())
+    }
+
+    /// A valid but stale fingerprint remains readable after an alternate history or file merge.
+    /// Structural binding errors still fail load; authority is determined by the live comparison.
     pub(crate) fn validate(&self, setup: Option<&BoardSetup>, registry: &Registry) -> Result<(), String> {
         self.intent.validate(setup, registry, None)?;
-        if !self.reviewed_lineage.is_empty() {
-            let counts = split_counts(&registry.records);
-            for row in &self.reviewed_lineage {
-                let target = self.intent.binding_target(row.binding).ok_or("Saved reference lineage names an absent binding.")?;
-                if row.splits_seen > counts.get(&target.net).copied().unwrap_or_default() {
-                    return Err(format!("Saved reference lineage for net {} records more splits than the local registry.", target.net));
-                }
-            }
+        if self.reviewed_lineage.iter().any(|row| self.intent.binding_target(row.binding).is_none()) {
+            return Err("Saved reference lineage names an absent binding.".into());
         }
         Ok(())
     }
@@ -450,31 +462,42 @@ impl StoredReferenceIntent {
                 .ok_or_else(|| format!("Only an unchanged saved reference binding can be reaffirmed: {binding:?}."))?;
             validate_net(registry, target.net, false)?;
         }
-        let counts = split_counts(&registry.records);
+        let fingerprints = branch_fingerprints(registry);
         let reviewed_lineage = intent
             .bindings()
             .filter_map(|(binding, target)| {
                 let reaffirm = reviews.binary_search(&binding).is_ok();
                 let unchanged = self.intent.binding_target(binding) == Some(target);
-                let splits_seen =
-                    if unchanged && !reaffirm { self.splits_seen(binding) } else { counts.get(&target.net).copied().unwrap_or_default() };
-                (splits_seen != 0).then_some(ReviewedLineage { binding, splits_seen })
+                if unchanged && !reaffirm {
+                    self.lineage_review(binding).cloned()
+                } else {
+                    let fingerprint = fingerprints.get(&target.net)?.clone();
+                    Some(ReviewedLineage { binding, splits_seen: None, branch_fingerprint: Some(fingerprint) })
+                }
             })
             .collect();
         Ok(Self { intent: intent.clone(), reviewed_lineage })
     }
 
-    /// Find a single attestation in canonical row order; missing rows have a zero baseline.
-    fn splits_seen(&self, binding: ReferenceBinding) -> u32 {
-        self.reviewed_lineage.binary_search_by_key(&binding, |row| row.binding).ok().map_or(0, |i| self.reviewed_lineage[i].splits_seen)
+    /// Find one saved review without crossing the binding's default/profile/physical-side key.
+    fn lineage_review(&self, binding: ReferenceBinding) -> Option<&ReviewedLineage> {
+        self.reviewed_lineage.binary_search_by_key(&binding, |row| row.binding).ok().map(|i| &self.reviewed_lineage[i])
+    }
+
+    /// A missing review authorizes only an unsplit binding; a count-only review never authorizes.
+    fn lineage_matches(&self, binding: ReferenceBinding, current: Option<&str>) -> bool {
+        match self.lineage_review(binding) {
+            Some(row) => row.branch_fingerprint.as_deref().is_some_and(|saved| Some(saved) == current),
+            None => current.is_none(),
+        }
     }
 
     /// Evaluate a binding against a caller-provided lineage lookup. Inactive states take
     /// precedence; neither a split nor a historical state can silently choose another net.
-    fn state(&self, binding: ReferenceBinding, registry: &Registry, splits: impl FnOnce(Uuid) -> u32) -> Option<ReferenceBindingState> {
+    fn state(&self, binding: ReferenceBinding, registry: &Registry, lineage_matches: impl FnOnce(Uuid) -> bool) -> Option<ReferenceBindingState> {
         let target = self.intent.binding_target(binding)?;
         Some(match net_state(registry, target.net) {
-            Some(State::Active {}) if splits(target.net) > self.splits_seen(binding) => ReferenceBindingState::Split,
+            Some(State::Active {}) if !lineage_matches(target.net) => ReferenceBindingState::Split,
             Some(State::Active {}) => ReferenceBindingState::Ready,
             Some(State::Ambiguous { .. }) => ReferenceBindingState::Ambiguous,
             Some(State::Retired { .. }) => ReferenceBindingState::Retired,
@@ -591,6 +614,42 @@ fn lineage_branches(registry: &Registry, id: Uuid) -> impl Iterator<Item = Uuid>
     registry.records.iter().filter(move |record| record.lineage.iter().any(|parent| parent.net == Some(id))).map(|record| record.id)
 }
 
+/// Domain-separated digest of a parent and the sorted, distinct UUIDs of its direct lineage branches.
+/// Include historical descendants and exclude display names and registry positions.
+fn start_branch_fingerprint(parent: Uuid) -> Sha256 {
+    let mut digest = Sha256::new();
+    digest.update(b"pcbcraft:reference-branches:1\0");
+    digest.update(parent.as_bytes());
+    digest
+}
+
+/// Fingerprint one selected net without building all board review rows.
+fn branch_fingerprint(registry: &Registry, parent: Uuid) -> Option<String> {
+    let mut branches = lineage_branches(registry, parent).peekable();
+    branches.peek()?;
+    let mut digest = start_branch_fingerprint(parent);
+    for branch in branches {
+        digest.update(branch.as_bytes());
+    }
+    Some(format!("{:x}", digest.finalize()))
+}
+
+/// Bulk query for setup forms, hashing in the same registry order once. Multiple lineage entries
+/// for one parent inside one child are a single branch, even when their source anchors differ.
+fn branch_fingerprints(registry: &Registry) -> BTreeMap<Uuid, String> {
+    let mut digests = BTreeMap::new();
+    for record in &registry.records {
+        for parent in record.lineage.iter().filter_map(|source| source.net) {
+            let (last, digest) = digests.entry(parent).or_insert_with(|| (None, start_branch_fingerprint(parent)));
+            if *last != Some(record.id) {
+                digest.update(record.id.as_bytes());
+                *last = Some(record.id);
+            }
+        }
+    }
+    digests.into_iter().map(|(parent, (_, digest))| (parent, format!("{:x}", digest.finalize()))).collect()
+}
+
 impl<'a> BoardView<'a> {
     /// Capture the source of active names without walking a graph or retaining its snapshot.
     pub fn reference_net_basis(self) -> ReferenceNetBasis {
@@ -627,16 +686,18 @@ impl<'a> BoardView<'a> {
     /// Check the exact saved binding against the current registry; `None` means no such binding.
     pub fn reference_binding_state(self, binding: ReferenceBinding) -> Option<ReferenceBindingState> {
         let project = self.project();
-        project.board.reference_intent.state(binding, &project.net_registry, |net| splits_in(&project.net_registry.records, net))
+        let stored = &project.board.reference_intent;
+        stored.state(binding, &project.net_registry, |net| stored.lineage_matches(binding, branch_fingerprint(&project.net_registry, net).as_deref()))
     }
 
     /// Capture all non-ready binding states in one registry pass for authoring forms.
     pub fn reference_bindings_needing_review(self) -> impl Iterator<Item = (ReferenceBinding, ReferenceBindingState)> + 'a {
         let project = self.project();
         let stored = &project.board.reference_intent;
-        let counts = if stored.is_empty() { BTreeMap::new() } else { split_counts(&project.net_registry.records) };
+        let fingerprints = if stored.is_empty() { BTreeMap::new() } else { branch_fingerprints(&project.net_registry) };
         stored.intent.bindings().filter_map(move |(binding, _)| {
-            let state = stored.state(binding, &project.net_registry, |net| counts.get(&net).copied().unwrap_or_default())?;
+            let state =
+                stored.state(binding, &project.net_registry, |net| stored.lineage_matches(binding, fingerprints.get(&net).map(String::as_str)))?;
             (state != ReferenceBindingState::Ready).then_some((binding, state))
         })
     }

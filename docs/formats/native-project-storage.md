@@ -362,9 +362,10 @@ same historical records.
 ### Current board records
 
 Boards with authored plane defaults or signal reference profiles use
-`pcbcraft-board/67`. The nonempty `reference_intent` object lives alongside
+`pcbcraft-board/67`, or `pcbcraft-board/68` when at least one binding has an
+exact split review. The nonempty `reference_intent` object lives alongside
 `setup`, not inside it. The project board registry and instance document formats
-are unchanged. Without intent, the writer selects the previous format as before.
+are unchanged. Boards without exact reviews keep their previous write format.
 
 - `plane_defaults` contains `{ "layer": UUID, "net": UUID }` rows sorted by
   copper layer UUID, with at most one row per layer. A default does not create,
@@ -378,16 +379,22 @@ are unchanged. Without intent, the writer selects the previous format as before.
   for each selected side. Above means toward the front in the physical copper
   order; below means toward the back. The layers must belong to the board's
   copper stack. Adjacency and specific copper roles are not required.
-- `reviewed_lineage` optionally stores `{ "binding": selector, "splits_seen": n }`
+- `reviewed_lineage` optionally stores `{ "binding": selector, "branch_fingerprint": hex }`
   when a new or changed binding selects a net with existing split descendants,
   or when an unchanged binding is explicitly reaffirmed after a split. Selectors are
   `{ "kind": "plane_default", "layer": UUID }` or
   `{ "kind": "profile_side", "profile": UUID, "signal_layer": UUID, "side": "above" | "below" }`.
-  Rows sort by kind (defaults first), then by their UUID keys and side (above
-  first). A row requires an existing binding and a positive count no greater
-  than the number of registry records whose immutable lineage names its net.
-  A missing row means zero. The engine derives this field; it is not part of
-  authoring or inspection of the `reference_intent` choices.
+  Rows sort by kind (defaults first), then by their UUID keys and side (above first),
+  and require an existing binding. The fingerprint is lowercase SHA-256 of the
+  bytes `pcbcraft:reference-branches:1` followed by a zero byte, the parent UUID
+  (16 bytes), and the distinct direct descendant UUIDs (16 bytes each) in sorted
+  order, including historical descendants. A mismatch requires reaffirmation,
+  not a repair on open. A missing row authorizes only a net without descendants.
+  Historical `{ "binding": selector, "splits_seen": n }` rows with a positive,
+  bounded count remain readable and round-trip, but never authorize the binding.
+  Format 68 can contain other bindings with these historical rows. The engine
+  writes only one representation per row; neither field is accepted through
+  ordinary Board Setup authoring.
 
 The writer omits empty arrays and absent sides. The reader rejects explicit
 nulls and unknown fields. References use exact UUIDs from the board's persistent

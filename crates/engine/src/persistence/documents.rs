@@ -128,6 +128,8 @@ pub(crate) const ZONE_HOLES_BOARD_FORMAT: &str = "pcbcraft-board/63";
 pub(crate) const LOCAL_NETS_BOARD_FORMAT: &str = "pcbcraft-board/66";
 /// Whole-layer defaults or named reference profiles require an intent-aware reader.
 pub(crate) const REFERENCE_INTENT_BOARD_FORMAT: &str = "pcbcraft-board/67";
+/// Branch-specific review authority must not be accepted by a count-only reader.
+pub(super) const EXACT_REFERENCE_REVIEW_BOARD_FORMAT: &str = "pcbcraft-board/68";
 pub(crate) const POUR_KEEPOUT_BOARD_FORMAT: &str = "pcbcraft-board/64";
 pub(crate) const BOARD_TEXT_FORMAT: &str = "pcbcraft-board/65";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
@@ -1178,9 +1180,13 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 
     // Current boards use one record vocabulary. The older headers still require or forbid
     // particular records, while all versions share the record and geometry validators.
-    let has_reference_intent = board.format == REFERENCE_INTENT_BOARD_FORMAT;
+    let exact_reference_review = board.format == EXACT_REFERENCE_REVIEW_BOARD_FORMAT;
+    let has_reference_intent = exact_reference_review || board.format == REFERENCE_INTENT_BOARD_FORMAT;
     if has_reference_intent != board.reference_intent.is_some() || board.reference_intent.as_ref().is_some_and(|intent| intent.is_empty()) {
-        return Err("board.json: reference_intent requires board format 67 and must be nonempty; format 67 requires it".into());
+        return Err("board.json: reference_intent requires board format 67 or 68 and must be nonempty; both formats require it".into());
+    }
+    if exact_reference_review != board.reference_intent.as_ref().is_some_and(|intent| intent.has_exact_lineage()) {
+        return Err("board.json: exact reference review requires board format 68; format 68 requires at least one exact review".into());
     }
     let supports_local_nets = has_reference_intent || board.format == LOCAL_NETS_BOARD_FORMAT;
     if (!supports_local_nets && board.local_nets.is_some())
@@ -1529,7 +1535,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let setup = match (board.format.as_str(), board.setup) {
         (
-            REFERENCE_INTENT_BOARD_FORMAT
+            EXACT_REFERENCE_REVIEW_BOARD_FORMAT
+            | REFERENCE_INTENT_BOARD_FORMAT
             | LOCAL_NETS_BOARD_FORMAT
             | BOARD_TEXT_FORMAT
             | POUR_KEEPOUT_BOARD_FORMAT
@@ -1544,7 +1551,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             Some(value),
         ) => Some(decode_setup(&value, false)?),
         (
-            REFERENCE_INTENT_BOARD_FORMAT
+            EXACT_REFERENCE_REVIEW_BOARD_FORMAT
+            | REFERENCE_INTENT_BOARD_FORMAT
             | LOCAL_NETS_BOARD_FORMAT
             | BOARD_TEXT_FORMAT
             | POUR_KEEPOUT_BOARD_FORMAT
@@ -2062,7 +2070,7 @@ impl Versioned for SheetDocument {
 }
 
 impl Versioned for BoardDocument {
-    const NEWEST: &'static str = REFERENCE_INTENT_BOARD_FORMAT;
+    const NEWEST: &'static str = EXACT_REFERENCE_REVIEW_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3323,7 +3331,9 @@ impl BoardPlacementFormat {
 /// Select the native writer's generation. Placement facts are needed only if no higher
 /// format is required; metered writers supply them from their existing footprint pass.
 fn board_write_format(board: &Board, placement_format: impl FnOnce() -> BoardPlacementFormat) -> &'static str {
-    if !board.reference_intent.is_empty() {
+    if board.reference_intent.has_exact_lineage() {
+        EXACT_REFERENCE_REVIEW_BOARD_FORMAT
+    } else if !board.reference_intent.is_empty() {
         REFERENCE_INTENT_BOARD_FORMAT
     } else if !board.local_nets.is_empty() {
         LOCAL_NETS_BOARD_FORMAT
