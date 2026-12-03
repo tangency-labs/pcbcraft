@@ -64,6 +64,167 @@ fn live_save_as_and_open_round_trip_folders_and_archives() {
     }
 }
 
+/// A real native file command must finish successfully at the requested location, not just queue.
+fn native_file_command(h: &mut Harness<'_, PcbApp>, connection: (u16, &str), command: &str, params: Value, path: &std::path::Path, format: &str) {
+    let started = window(h, connection, command, params);
+    let operation = &started["file"]["operation"];
+    assert!(operation["id"].is_u64(), "{started}");
+    finish_file(h);
+    let completed = payload(tool(h, connection, "inspect_editor", json!({})));
+    assert_eq!(completed["file"]["last"]["id"], operation["id"]);
+    assert_eq!(completed["file"]["last"]["operation"], operation["kind"]);
+    assert_eq!(completed["file"]["last"]["status"], "succeeded", "{completed}");
+    assert_eq!(completed["file"]["location"], json!({"path":path.display().to_string(),"format":format}));
+    assert_eq!(completed["unsaved"], false);
+}
+
+/// Read exact bytes, including any unexpected files inside this otherwise empty fixture folder.
+fn folder_bytes(root: &std::path::Path) -> pcbcraft_engine::persistence::Documents {
+    let mut files = pcbcraft_engine::persistence::Documents::new();
+    let mut directories = vec![root.to_owned()];
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                directories.push(path);
+            } else {
+                assert!(kind.is_file(), "unexpected entry: {}", path.display());
+                let name = path.strip_prefix(root).unwrap().iter().map(|part| part.to_str().unwrap()).collect::<Vec<_>>().join("/");
+                files.insert(name, std::fs::read(path).unwrap());
+            }
+        }
+    }
+    files
+}
+
+/// Resolve a named net for authoring, then check its stored UUID after renaming and opening it.
+fn net_id(project: &Value, name: &str) -> Value {
+    let row = project["net_registry"]["nets"].as_array().unwrap().iter().find(|row| row["name"] == name).unwrap();
+    assert!(row["id"].is_string(), "{row}");
+    row["id"].clone()
+}
+
+/// Save a renamed four-layer design with real poured copper through both native file formats.
+/// The reopens retain explicit reference and zone IDs, but the saved records contain no fill.
+#[test]
+fn live_native_files_preserve_four_layer_reference_intent_without_fill() {
+    use pcbcraft_engine::{
+        ADD_DRAWING, INITIALIZE_BOARD_SETUP, SET_BOARD_SETUP,
+        board::{
+            fill::INSPECT_FILL,
+            identity::CREATE_BOARD,
+            plane_zone::{APPLY_PLANE_ZONE, PREVIEW_PLANE_ZONE},
+            zones::ADD_ZONE,
+        },
+        net_labels,
+        persistence::decode_packed,
+    };
+
+    let (_dir, root) = project_directory();
+    let (folder, archive) = (root.join("reference-board"), root.join("reference-board.pc"));
+    let mut h = harness();
+    new_project(&mut h);
+    let (port, token) = connect(&mut h);
+    let connection = (port, token.as_str());
+    let edit = |h: &mut Harness<'_, PcbApp>, command, mut params: Value| {
+        params["expected_revision"] = json!(h.state().session().revision());
+        window(h, connection, command, params)
+    };
+    let created = edit(&mut h, CREATE_BOARD, json!({}));
+    let board = &created["project"]["boards"][0]["id"];
+    let configured = edit(&mut h, INITIALIZE_BOARD_SETUP, json!({"board":board,"copper_layers":4}));
+    let mut setup = configured["project"]["board"]["setup"].clone();
+    let [front, inner_plane, inner_mixed, back]: [&mut Value; 4] =
+        setup["stackup"]["strata"].as_array_mut().unwrap().iter_mut().filter(|row| row["kind"] == "copper").collect::<Vec<_>>().try_into().unwrap();
+    front["role"] = json!("signal");
+    inner_plane["role"] = json!("plane");
+    inner_mixed["role"] = json!("mixed");
+    back["role"] = json!("signal");
+    let (signal, plane, mixed) = (front["layer"].clone(), inner_plane["layer"].clone(), inner_mixed["layer"].clone());
+    let ground = edit(&mut h, net_labels::ADD, json!({"name":"GND","style":"global","x_nm":0,"y_nm":0}));
+    let ground = &ground["project"];
+    let ground_label = &ground["schematic"]["net_labels"][0]["id"];
+    let gnd = net_id(ground, "GND");
+    let power = edit(&mut h, net_labels::ADD, json!({"name":"VDD","style":"global","x_nm":25_400_000,"y_nm":0}));
+    let vdd = net_id(&power["project"], "VDD");
+    let profile = uuid::Uuid::from_u128(1);
+    let intent = json!({
+        "plane_defaults":[{"layer":plane,"net":gnd}],
+        "profiles":[{"id":profile,"name":"Front over ground","signals":[{"signal_layer":signal,"below":{"layer":plane,"net":gnd}}]}]
+    });
+    edit(&mut h, SET_BOARD_SETUP, json!({"board":board,"setup":setup,"reference_intent":intent}));
+
+    let rect =
+        |left, right, top, bottom| [[left, top], [right, top], [right, bottom], [left, bottom]].map(|[x_nm, y_nm]| json!({"x_nm":x_nm,"y_nm":y_nm}));
+    let catalog = setup["layers"].as_array_mut().unwrap();
+    let outline = &catalog.iter().find(|layer| layer["purpose"] == "outline").unwrap()["id"];
+    edit(&mut h, ADD_DRAWING, json!({"board":board,"layer":outline,"points":rect(0, 8_000_000, 0, 6_000_000),"closed":true}));
+    let review = edit(&mut h, PREVIEW_PLANE_ZONE, json!({"board":board,"layer":plane}));
+    let generated = edit(&mut h, APPLY_PLANE_ZONE, json!({"board":board,"layer":plane,"acceptance":review["acceptance"]}));
+    assert_eq!(generated["created"], true);
+    for (net, left, right) in [(&gnd, 500_000, 3_500_000), (&vdd, 4_500_000, 7_500_000)] {
+        edit(&mut h, ADD_ZONE, json!({"board":board,"layer":mixed,"net":net,"points":rect(left, right, 500_000, 5_500_000)}));
+    }
+    let before = payload(tool(&mut h, connection, "inspect_project", json!({})));
+    let zones = &before["project"]["boards"][0]["zones"];
+    let rows = zones.as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().any(|zone| zone["id"] == generated["zone"] && zone["layer"] == plane && zone["net"] == gnd));
+    for net in [&gnd, &vdd] {
+        assert!(rows.iter().any(|zone| zone["layer"] == mixed && zone["net"] == *net));
+    }
+
+    // Names change through the ordinary editor commands, without resending the saved bindings.
+    for (id, name) in [(&signal, "Top routing"), (&plane, "Ground plane")] {
+        catalog.iter_mut().find(|layer| layer["id"] == *id).unwrap()["name"] = json!(name);
+    }
+    edit(&mut h, SET_BOARD_SETUP, json!({"board":board,"setup":setup}));
+    edit(&mut h, net_labels::SET, json!({"id":ground_label,"name":"RETURN","style":"global","x_nm":0,"y_nm":0}));
+    h.run();
+    let fill = window(&mut h, connection, INSPECT_FILL, json!({"board":board}));
+    let fill = &fill["zone_fill"]["result"];
+    assert_eq!(fill["state"], "ready", "{fill}");
+    let poured = fill["zones"].as_array().unwrap();
+    assert_eq!(poured.len(), rows.len());
+    assert!(poured.iter().all(|zone| zone["islands"].as_u64().is_some_and(|count| count > 0)), "{fill}");
+
+    native_file_command(&mut h, connection, "file.save_as", json!({"path":folder,"format":"folder"}), &folder, "folder");
+    let saved_folder = folder_bytes(&folder);
+    let board_path = h.state().session().project().unwrap().board_document_path().unwrap();
+    let board_document: Value = serde_json::from_slice(&saved_folder[&board_path]).unwrap();
+    assert_eq!(board_document["setup"], setup);
+    assert_eq!(board_document["reference_intent"], intent);
+    let mut authored_zones = zones.clone();
+    for zone in authored_zones.as_array_mut().unwrap() {
+        zone.as_object_mut().unwrap().remove("net_state");
+    }
+    assert_eq!(board_document["zones"], authored_zones, "only authored zone records belong in native files");
+    assert!(board_document.get("zone_fill").is_none());
+    native_file_command(&mut h, connection, "file.save_as", json!({"path":archive,"format":"archive"}), &archive, "archive");
+    let saved_archive = std::fs::read(&archive).unwrap();
+    assert_eq!(decode_packed(&saved_archive).unwrap().documents, saved_folder);
+
+    for (path, format) in [(&folder, "folder"), (&archive, "archive")] {
+        let prior = h.state().session().snapshot().unwrap();
+        native_file_command(&mut h, connection, "file.open", json!({"path":path}), path, format);
+        assert!(!Arc::ptr_eq(&prior, &h.state().session().snapshot().unwrap()), "{format} must reopen from disk");
+        let opened = payload(tool(&mut h, connection, "inspect_project", json!({})));
+        let project = &opened["project"];
+        let reopened = &project["boards"][0];
+        assert_eq!(reopened["id"], *board, "{format}");
+        assert_eq!(reopened["reference_intent"], intent, "{format}");
+        assert_eq!(reopened["zones"], *zones, "{format}");
+        assert_eq!(project["board"]["setup"], setup, "{format}");
+        assert_eq!(net_id(project, "RETURN"), gnd, "{format}");
+        assert_eq!(net_id(project, "VDD"), vdd, "{format}");
+        native_file_command(&mut h, connection, "file.save", json!({}), path, format);
+    }
+    assert_eq!(folder_bytes(&folder), saved_folder, "no-op save must preserve every folder document");
+    assert!(std::fs::read(&archive).unwrap() == saved_archive, "no-op save must preserve the complete archive");
+}
+
 /// Refused, failed and superseded operations keep the current design, its unsaved state and its
 /// undo history, and inspection reports each failure.
 #[test]

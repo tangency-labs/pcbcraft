@@ -4540,6 +4540,14 @@
             "minimum": 0,
             "type": "integer"
           },
+          "method": {
+            "default": "zone_fill",
+            "enum": [
+              "zone_fill",
+              "finished_material"
+            ],
+            "type": "string"
+          },
           "profile": {
             "format": "uuid",
             "type": "string"

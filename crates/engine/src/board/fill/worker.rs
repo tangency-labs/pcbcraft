@@ -316,5 +316,5 @@ fn decode_fill(wire: WireFill, view: BoardView<'_>) -> Result<Fill, String> {
     {
         return Err("Invalid fill worker copper membership.".into());
     }
-    Ok(Fill { board: wire.board, zones, problems: wire.problems, copper, members: wire.members, island_components })
+    Ok(Fill { board: wire.board, zones, problems: wire.problems, copper, members: wire.members, island_components, geometry: None })
 }

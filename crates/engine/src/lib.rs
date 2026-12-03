@@ -219,6 +219,7 @@ enum ParamKind {
     ReferenceIntent,
     ReviewReferenceBindings,
     ReferenceSides,
+    ReferenceCopperMethod,
     SilkscreenSettings,
     ZoneOptions,
     ZonePoints,
@@ -511,6 +512,7 @@ impl ParamKind {
             Self::ReferenceIntent => board::reference_intent::ReferenceIntent::schema(),
             Self::ReviewReferenceBindings => board::reference_intent::ReferenceBinding::review_schema(),
             Self::ReferenceSides => board::reference_check::references_schema(),
+            Self::ReferenceCopperMethod => json!({"type":"string","enum":["zone_fill","finished_material"],"default":"zone_fill"}),
             Self::SilkscreenSettings => json!({"type":"object","properties": {
                 "text_height_nm":{"type":"integer","minimum":1,"maximum":10_000_000},
                 "stroke_width_nm":{"type":"integer","minimum":1,"maximum":5_000_000},
@@ -1005,6 +1007,10 @@ impl ParamKind {
                 .map_err(|_| "must list distinct valid reference binding selectors"),
             Self::ReferenceSides if value.is_object() => Ok(()),
             Self::ReferenceSides => Err("must contain an above or below layer/net pair"),
+            Self::ReferenceCopperMethod => match value.as_str() {
+                Some("zone_fill" | "finished_material") => Ok(()),
+                _ => Err("must be `zone_fill` or `finished_material`"),
+            },
             Self::CopperLayers if value.as_u64().is_some_and(|n| (2..=64).contains(&n) && n.is_multiple_of(2)) => Ok(()),
             Self::AutoHeal | Self::Disconnect | Self::KeepConnected if value.is_boolean() => Ok(()),
             Self::Junctions
@@ -2522,6 +2528,12 @@ const CATALOG: &[Command] = &[
                 summary: "Explicit above and/or below layer/net pairs for this check only; choose exactly one of profile or references",
                 kind: ParamKind::ReferenceSides,
             },
+            Param {
+                name: "method",
+                required: false,
+                summary: "Zone fill only (default), or modeled finished-layer copper including routed material. Neither qualifies an electrical return path.",
+                kind: ParamKind::ReferenceCopperMethod,
+            },
             EXPECTED_REVISION,
         ],
     },
@@ -4008,7 +4020,7 @@ pub struct Session {
     /// Runtime authority shared only by clearance captures from this session, never persisted.
     clearance_identity: Arc<()>,
     /// One disposable captured-board query cache; history snapshots never retain this cache.
-    clearance_cache: std::sync::Mutex<Option<board::clearance::Cached>>,
+    clearance_cache: board::clearance::GeometryCache,
     libraries: Arc<library::sources::Catalog>,
     project: Option<Arc<Project>>,
     undo: Vec<HistoryEntry>,
@@ -4040,7 +4052,7 @@ impl Default for Session {
         Self {
             scope: SessionScope::Edit,
             clearance_identity: Arc::new(()),
-            clearance_cache: std::sync::Mutex::new(None),
+            clearance_cache: Default::default(),
             libraries: Arc::new(library::sources::Catalog::bundled()),
             project: None,
             undo: Vec::new(),
@@ -4087,7 +4099,7 @@ impl Session {
     /// A sheet projection is normalized to the first sheet without changing authored documents.
     /// Restoring this live project's older content retains its adopted allocation watermark.
     pub fn open_snapshot(&mut self, project: Arc<Project>) {
-        self.clearance_cache = std::sync::Mutex::new(None);
+        self.clearance_cache = Default::default();
         self.update_plan = None;
         self.setup_preview = None;
         self.annotation_preview = None;
@@ -4119,7 +4131,7 @@ impl Session {
         self.undo.clear();
         self.redo.clear();
         self.local_history_step = None;
-        self.clearance_cache = std::sync::Mutex::new(None);
+        self.clearance_cache = Default::default();
         self.update_plan = None;
         self.setup_preview = None;
         self.annotation_preview = None;

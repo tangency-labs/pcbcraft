@@ -360,3 +360,299 @@ fn manual_conformance_and_straight_track_selection() {
     assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
 }
+
+/// Select the finished-material method while keeping the legacy source parameters identical.
+fn finished(s: &Session, signal: Uuid, references: Value) -> Value {
+    let mut request = manual(s, references);
+    request["track"] = json!(signal);
+    request["method"] = json!(Method::FinishedMaterial);
+    request
+}
+
+/// Build two accepted routed strips with no authored zones; all edits go through shared commands.
+fn strip_fixture() -> (Session, [Uuid; 4], [Uuid; 2], Uuid, Uuid) {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    let board = view(&s).target.board;
+    edit(&mut s, INITIALIZE_BOARD_SETUP, json!({"board":board,"copper_layers":4}));
+    let layers: [Uuid; 4] = view(&s).setup().unwrap().copper_stack().map(|copper| copper.layer).collect::<Vec<_>>().try_into().unwrap();
+    for i in 0..5 {
+        edit(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":i*25_400_000,"y_nm":0}));
+        let symbol = s.project().unwrap().symbols()[i as usize].id();
+        edit(
+            &mut s,
+            "pcb.place_footprint",
+            json!({"board":board,"symbol":symbol,"definition":"header-1x02-254",
+            "mapping":{"1":"1","2":"2"},"x_nm":if i == 4 { 16_000_000 } else { 4_000_000+(i%2)*8_000_000 },"y_nm":if i == 4 { 11_000_000 } else { 4_000_000+(i/2)*6_000_000 }}),
+        );
+    }
+    let pins = pins(&s);
+    for (a, name) in [(0, "REF_A"), (2, "REF_B")] {
+        edit(&mut s, CONNECT_PINS, json!({"from":pins[a],"to":pins[a+1]}));
+        let project = s.project().unwrap();
+        let at = project.terminal_position(project.symbols()[a].terminals()[0]).unwrap();
+        edit(&mut s, "schematic.place_net_label", json!({"style":"local","name":name,"x_nm":at.x_nm,"y_nm":at.y_nm}));
+    }
+    edit(&mut s, "pcb.initialize_update_baseline", json!({"board":board}));
+    let project = s.project().unwrap();
+    let nets = [0, 2].map(|i| {
+        let component = project.symbols()[i].component;
+        project.net_registry.records.iter().find(|record| record.anchors().any(|anchor| anchor.object == component)).unwrap().id
+    });
+    let outline = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let points = [[0, 0], [20_000_000, 0], [20_000_000, 20_000_000], [0, 20_000_000]].map(|[x_nm, y_nm]| json!({"x_nm":x_nm,"y_nm":y_nm}));
+    edit(&mut s, ADD_DRAWING, json!({"board":board,"layer":outline,"points":points,"closed":true}));
+    for y in [4_000_000, 10_000_000] {
+        edit(
+            &mut s,
+            ADD_TRACKS,
+            json!({"board":board,"layer":layers[1],"width_nm":500_000,"points":[{"x_nm":2_730_000,"y_nm":y},{"x_nm":4_500_000,"y_nm":y}]}),
+        );
+    }
+    edit(
+        &mut s,
+        ADD_TRACKS,
+        json!({"board":board,"layer":layers[0],"width_nm":250_000,"points":[{"x_nm":3_600_000,"y_nm":4_000_000},{"x_nm":4_350_000,"y_nm":4_000_000}]}),
+    );
+    let tracks = view(&s).tracks();
+    let signal = tracks.iter().find(|track| track.layer == layers[0]).unwrap().id;
+    let strip = tracks.iter().find(|track| track.layer == layers[1] && track.start.y_nm == 4_000_000).unwrap().id;
+    (s, layers, nets, signal, strip)
+}
+
+/// Run the exact explicit comparison and require a report from the finished-material method.
+fn strip_geometry(s: &mut Session, signal: Uuid, layer: Uuid, net: Uuid) -> Value {
+    let params = finished(s, signal, json!({"below":{"layer":layer,"net":net}}));
+    let reply = s.execute(CHECK, &params).unwrap();
+    let report = &reply["reference_copper"];
+    let row = &report["references"][0];
+    assert_eq!(report["method"], "finished_material", "{reply}");
+    assert_eq!(report["track"], json!(signal));
+    assert_eq!(row["reference"], params["references"]["below"]);
+    assert_eq!(row["status"], "evaluated", "{reply}");
+    assert_eq!(row["geometry"]["method"], "projected_track_capsule_finished_material");
+    assert_eq!(row["geometry"]["net_basis"], "accepted_board");
+    assert_eq!(row["geometry"]["fill_basis"], "not_required_no_authored_zones");
+    row["geometry"].clone()
+}
+
+/// Cold material preparation must sample during contact work, not only before and after it.
+/// Use legal command-authored tracks and deterministic cancellation without timing a thread.
+#[test]
+fn finished_cold_geometry_samples_during_contacts() {
+    let (mut s, layers, _, _, _) = strip_fixture();
+    let points: Vec<_> = (0..=180).map(|i| json!({"x_nm":1_000_000+i*80_000,"y_nm":8_000_000})).collect();
+    edit(&mut s, ADD_TRACKS, json!({"layer":layers[2],"width_nm":20_000,"points":points}));
+    let board = view(&s);
+    let samples = std::cell::Cell::new(0);
+    let error = BoardGeometry::cancellable_physical_islands(board, &|| {
+        let n = samples.get() + 1;
+        samples.set(n);
+        if n == 5 { Err("Canceled during bounded contact scanning".into()) } else { Ok(()) }
+    })
+    .err()
+    .unwrap();
+    assert_eq!(error, "Canceled during bounded contact scanning");
+    assert_eq!(samples.get(), 5);
+    let cancellable = BoardGeometry::cancellable_physical_islands(board, &|| Ok(())).unwrap();
+    let (ordinary, _, _) = BoardGeometry::try_with_physical_islands(board).unwrap();
+    assert_eq!(cancellable.members, ordinary.members);
+}
+
+/// Native ordinary copper without zones can cover a strip; a genuine bore defeats that result
+/// even on the same net. The old method remains zone-only and the new analysis does not pour.
+#[test]
+fn finished_strip_uses_accepted_copper_and_subtracts_a_same_net_bore() {
+    let (mut s, layers, nets, signal, strip) = strip_fixture();
+    let board = view(&s).target.board;
+    let request = finished(&s, signal, json!({"below":{"layer":layers[1],"net":nets[0]}}));
+    let mut zone_only = request.clone();
+    zone_only["method"] = json!(Method::ZoneFill);
+    let historic = s.execute(CHECK, &zone_only).unwrap();
+    assert!(historic["reference_copper"].get("method").is_none());
+    assert_eq!(historic["reference_copper"]["references"][0]["geometry"]["method"], "projected_track_capsule_no_authored_zones");
+    assert_eq!(strip_geometry(&mut s, signal, layers[1], nets[0])["state"], "covered");
+    let foreign = strip_geometry(&mut s, signal, layers[1], nets[1]);
+    assert_eq!(foreign["state"], "uncovered");
+    assert!(
+        foreign["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["kind"] == "wrong_net_copper" && f["net"] == json!(nets[0]) && f["object"] == json!(strip))
+    );
+    // Same-net bore at the center of the signal capsule; via insertion remains a validated edit.
+    edit(&mut s, "pcb.add_via", json!({"board":board,"at":{"x_nm":3_850_000,"y_nm":4_000_000},"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    let via = view(&s).vias()[0].id;
+    let before = s.snapshot().unwrap();
+    let geometry = strip_geometry(&mut s, signal, layers[1], nets[0]);
+    assert_eq!(geometry["state"], "uncovered", "{geometry}");
+    let cuts = geometry["findings"].as_array().unwrap();
+    let bore = cuts.iter().find(|f| f["kind"] == "drill_opening").unwrap();
+    assert_eq!(bore["object"], json!(via));
+    assert!(cuts.iter().any(|f| f["kind"] == "missing_expected" && f["bounds_nm"] == bore["bounds_nm"]));
+    // A through bore can also sever the narrower modeled signal track in this group. Any
+    // resulting uncertainty cannot erase or change the independently measured drill witness.
+    assert!(!cuts.iter().any(|f| f["kind"] == "wrong_net_copper"));
+    let exact = 2. * (125_000_f64 * (150_000_f64.powi(2) - 125_000_f64.powi(2)).sqrt() + 150_000_f64.powi(2) * (125_000_f64 / 150_000_f64).asin());
+    assert!((bore["area_nm2"].as_f64().unwrap() - exact).abs() < 5_000., "{bore}");
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert!(view(&s).filled_zones().is_none());
+}
+
+/// An active merged schematic UUID cannot authenticate copper on either retained board net.
+/// Scope remains accepted through a pending update and changes only on reviewed Apply.
+#[test]
+fn finished_strip_requires_reviewed_acceptance_for_merged_net() {
+    let (mut s, layers, nets, signal, strip) = strip_fixture();
+    let pins = pins(&s);
+    edit(&mut s, CONNECT_PINS, json!({"from":pins[1],"to":pins[2]}));
+    let merged = s
+        .project()
+        .unwrap()
+        .net_registry
+        .records
+        .iter()
+        .find(|record| view(&s).zone_net_state(record.id) == "active" && !nets.contains(&record.id))
+        .unwrap()
+        .id;
+    let geometry = strip_geometry(&mut s, signal, layers[1], merged);
+    assert_eq!(geometry["state"], "uncovered");
+    assert!(geometry["findings"].as_array().unwrap().iter().any(|f| f["kind"] == "unresolved_copper" && f["object"] == json!(strip)));
+    assert!(!geometry["findings"].as_array().unwrap().iter().any(|f| f["kind"] == "wrong_net_copper"));
+    let board = view(&s).target.board;
+    let plan = s.execute("pcb.preview_update", &json!({"board":board,"expected_revision":s.revision()})).unwrap();
+    edit(&mut s, "pcb.apply_update", json!({"board":board,"plan_token":plan["board_update_preview"]["plan_token"]}));
+    assert_eq!(strip_geometry(&mut s, signal, layers[1], merged)["state"], "covered");
+    assert!(view(&s).filled_zones().is_none());
+}
+
+/// A closed outer contour does not excuse an open or crossing stock path. Legacy zone-fill
+/// evidence may still be evaluated, but the finished method must reject the ambiguous input.
+#[test]
+fn finished_stock_rejects_unresolved_outline() {
+    for closed in [false, true] {
+        let (mut s, layers, nets, signal, _) = strip_fixture();
+        let board = view(&s).target.board;
+        let outline = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+        let points = if closed {
+            [[6_000_000, -500_000], [7_000_000, -500_000], [7_000_000, 5_000_000], [6_000_000, 5_000_000]].as_slice()
+        } else {
+            [[6_000_000, 3_000_000], [6_000_000, 5_000_000]].as_slice()
+        };
+        let points: Vec<_> = points.iter().map(|[x_nm, y_nm]| json!({"x_nm":x_nm,"y_nm":y_nm})).collect();
+        edit(&mut s, ADD_DRAWING, json!({"board":board,"layer":outline,"points":points,"closed":closed}));
+        let request = finished(&s, signal, json!({"below":{"layer":layers[1],"net":nets[0]}}));
+        let reply = s.execute(CHECK, &request).unwrap();
+        let row = &reply["reference_copper"]["references"][0];
+        assert_eq!(row["status"], "unavailable", "{row}");
+        assert!(row["reason"].as_str().unwrap().contains(if closed { "touching or crossing" } else { "open paths" }), "{row}");
+    }
+}
+
+/// A retained explicit assignment can seed an ordinary group only when its selected UUID is
+/// not pending review. Use a physically isolated strip and a via outside the projection, so
+/// neither accepted pads nor the drill could independently prevent an erroneous covered verdict.
+#[test]
+fn finished_split_survivor_via_does_not_prove_unreviewed_ownership() {
+    let (mut s, layers, nets, _, _) = strip_fixture();
+    let board = view(&s).target.board;
+    let target = |s: &Session, net| {
+        let p = s.project().unwrap();
+        json!({"kind":"persistent","project":p.id,"scope":p.net_scope(),"net":net})
+    };
+    // Add another terminal to REF_A, then accept the complete three-pin group before making the split.
+    let pins = pins(&s);
+    let join_before: std::collections::BTreeSet<_> = s.project().unwrap().wires().iter().map(|wire| wire.id()).collect();
+    edit(&mut s, CONNECT_PINS, json!({"from":pins[1],"to":pins[4]}));
+    let new_wire = s.project().unwrap().wires().iter().find(|wire| !join_before.contains(&wire.id())).unwrap().id();
+    let plan = s.execute("pcb.preview_update", &json!({"board":board,"expected_revision":s.revision()})).unwrap();
+    edit(&mut s, "pcb.apply_update", json!({"board":board,"plan_token":plan["board_update_preview"]["plan_token"]}));
+    let y = 16_000_000;
+    edit(
+        &mut s,
+        ADD_TRACKS,
+        json!({"board":board,"layer":layers[1],"width_nm":500_000,"points":[{"x_nm":4_000_000,"y_nm":y},{"x_nm":12_000_000,"y_nm":y}]}),
+    );
+    edit(
+        &mut s,
+        ADD_TRACKS,
+        json!({"board":board,"layer":layers[0],"width_nm":250_000,"points":[{"x_nm":6_000_000,"y_nm":y},{"x_nm":10_000_000,"y_nm":y}]}),
+    );
+    let signal = view(&s).tracks().iter().find(|track| track.layer == layers[0] && track.start.y_nm == y).unwrap().id;
+    let via_net = target(&s, nets[0]);
+    edit(
+        &mut s,
+        "pcb.add_via",
+        json!({"board":board,"at":{"x_nm":4_000_000,"y_nm":y},"via_diameter_nm":600_000,"via_drill_nm":300_000,"target":via_net}),
+    );
+    assert_eq!(strip_geometry(&mut s, signal, layers[1], nets[0])["state"], "covered");
+    edit(&mut s, crate::DELETE_WIRE, json!({"wire":new_wire}));
+    assert_eq!(view(&s).zone_net_state(nets[0]), "active");
+    let memberships = s.project().unwrap().accepted_net_memberships();
+    assert!(memberships.pending.contains(&memberships.ids[&nets[0]]));
+    assert_eq!(strip_geometry(&mut s, signal, layers[1], nets[0])["state"], "uncovered");
+}
+
+/// On a reviewed board, an explicitly assigned via on a named schematic-only net cannot
+/// lend accepted-board authority to an ordinary strip until the board accepts a real terminal.
+#[test]
+fn finished_named_net_without_accepted_terminal_cannot_seed_strip() {
+    let (mut s, layers, _, _, _) = strip_fixture();
+    let board = view(&s).target.board;
+    edit(&mut s, crate::net_labels::ADD, json!({"name":"DISPOSABLE_REF","style":"local","x_nm":-20_320_000,"y_nm":0}));
+    let project = s.project().unwrap();
+    let new_net = project.inspect_net_registry().unwrap()["nets"].as_array().unwrap().iter().find(|entry| entry["name"] == "DISPOSABLE_REF").unwrap()
+        ["id"]
+        .clone();
+    let net: Uuid = serde_json::from_value(new_net).unwrap();
+    let target = json!({"kind":"persistent","project":project.id,"scope":project.net_scope(),"net":net});
+    let y = 16_000_000;
+    for (layer, width_nm, start, end) in [(layers[1], 500_000, 4_000_000, 12_000_000), (layers[0], 250_000, 6_000_000, 10_000_000)] {
+        edit(&mut s, ADD_TRACKS, json!({"board":board,"layer":layer,"width_nm":width_nm,"points":[{"x_nm":start,"y_nm":y},{"x_nm":end,"y_nm":y}]}));
+    }
+    edit(
+        &mut s,
+        "pcb.add_via",
+        json!({"board":board,"at":{"x_nm":4_000_000,"y_nm":y},"via_diameter_nm":600_000,"via_drill_nm":300_000,"target":target}),
+    );
+    let signal = view(&s).tracks().iter().find(|track| track.layer == layers[0] && track.start.y_nm == y).unwrap().id;
+    let geometry = strip_geometry(&mut s, signal, layers[1], net);
+    assert_eq!(geometry["state"], "uncovered", "{geometry}");
+    assert!(geometry["findings"].as_array().unwrap().iter().any(|f| f["kind"] == "unresolved_copper"));
+}
+
+/// Intersecting through bores may alter a plated join which the planar check cannot prove,
+/// even though both are distant from the selected projection.
+#[test]
+fn finished_overlapping_through_bores_do_not_prove_inherited_owner() {
+    let (mut s, layers, nets, signal, strip) = strip_fixture();
+    let board = view(&s).target.board;
+    assert_eq!(strip_geometry(&mut s, signal, layers[1], nets[0])["state"], "covered");
+    // The pad centered at 2.730 mm with an existing through bore gives the strip its only
+    // accepted owner. A same-net via overlaps that bore away from the signal projection.
+    edit(&mut s, "pcb.add_via", json!({"board":board,"at":{"x_nm":3_100_000,"y_nm":4_000_000},"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    let geometry = strip_geometry(&mut s, signal, layers[1], nets[0]);
+    assert_eq!(geometry["state"], "uncovered", "{geometry}");
+    let findings = geometry["findings"].as_array().unwrap();
+    assert!(findings.iter().any(|f| f["kind"] == "unresolved_copper" && f["object"] == json!(strip)));
+    assert!(!findings.iter().any(|f| f["kind"] == "drill_opening" || f["kind"] == "wrong_net_copper"));
+}
+
+/// A cutout away from the requested capsule can still sever its inherited conductor.
+/// The affected strip is not proven same-net or wrong-net, and the local sample is in stock.
+#[test]
+fn finished_remote_cutout_revokes_inherited_strip_ownership() {
+    let (mut s, layers, nets, signal, strip) = strip_fixture();
+    assert_eq!(strip_geometry(&mut s, signal, layers[1], nets[0])["state"], "covered");
+    let board = view(&s).target.board;
+    let outline = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let points = [[3_320_000, 3_400_000], [3_420_000, 3_400_000], [3_420_000, 4_600_000], [3_320_000, 4_600_000]]
+        .map(|[x_nm, y_nm]| json!({"x_nm":x_nm,"y_nm":y_nm}));
+    edit(&mut s, ADD_DRAWING, json!({"board":board,"layer":outline,"points":points,"closed":true}));
+    let geometry = strip_geometry(&mut s, signal, layers[1], nets[0]);
+    assert_eq!(geometry["state"], "uncovered", "{geometry}");
+    let findings = geometry["findings"].as_array().unwrap();
+    assert!(findings.iter().any(|f| f["kind"] == "unresolved_copper" && f["object"] == json!(strip)));
+    assert!(!findings.iter().any(|f| f["kind"] == "outside_stock" || f["kind"] == "wrong_net_copper"));
+}

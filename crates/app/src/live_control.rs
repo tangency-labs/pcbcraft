@@ -1612,16 +1612,23 @@ mod checker_tests {
         let expected = app.session.execute(reference_check::CHECK, &params).unwrap();
         assert!(expected["reference_copper"].get("profile").is_none());
         assert_eq!(expected["reference_copper"]["references"], profile["reference_copper"]["references"]);
-        let current = app.live_control.as_ref().unwrap().current();
-        let (request, reply) = Request::local(
-            json!({"method":"engine.execute","params":{"command":reference_check::CHECK,"inspect":false,"params":params}}),
-            Instant::now() + Duration::from_secs(10),
-            current,
-        );
-        app.start_remote_check(&ctx, request, false);
-        drain(&mut app, &ctx);
-        assert_eq!(reply.try_recv().unwrap()["result"], expected);
-        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+        let mut finished = params.clone();
+        finished["method"] = json!("finished_material");
+        let expected_finished = app.session.execute(reference_check::CHECK, &finished).unwrap();
+        let geometry = &expected_finished["reference_copper"]["references"][0]["geometry"];
+        assert_eq!(geometry["method"], "projected_track_capsule_finished_material", "{expected_finished}");
+        for (params, expected) in [(params, expected), (finished, expected_finished)] {
+            let current = app.live_control.as_ref().unwrap().current();
+            let (request, reply) = Request::local(
+                json!({"method":"engine.execute","params":{"command":reference_check::CHECK,"inspect":false,"params":params}}),
+                Instant::now() + Duration::from_secs(10),
+                current,
+            );
+            app.start_remote_check(&ctx, request, false);
+            drain(&mut app, &ctx);
+            assert_eq!(reply.try_recv().unwrap()["result"], expected);
+            assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+        }
     }
 
     /// Deferred MCP reports preserve the existing response shape and never block a later edit.

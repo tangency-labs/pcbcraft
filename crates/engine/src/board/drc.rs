@@ -1068,14 +1068,14 @@ impl BoardView<'_> {
         Outline::from_profile(outline, cutout_error)
     }
 
-    /// Resolve strictly closed stock for a synchronous opt-in operation. Unlike ordinary fill
-    /// and design checks, this operation cannot infer intent from open or meeting boundaries.
-    /// Bound the resolver's pairwise work before admitting input, including footprint paths.
-    pub(super) fn closed_stock_bounds(self) -> Result<[i64; 4], String> {
+    /// Resolve strictly closed stock for opt-in physical evidence. Unlike ordinary fill and
+    /// design checks, this cannot infer intent from open or meeting boundaries. Bound the
+    /// resolver's pairwise work before admitting input, including footprint paths.
+    pub(super) fn strict_stock(self) -> Result<(Outline, Regions), String> {
         const MAX_PATHS: usize = 128;
         const MAX_VERTICES: usize = 4096;
         const MAX_CONTOURS: usize = 64;
-        let limit = || "The Board Outline exceeds the full-board zone review limit. Draw an ordinary zone instead.".to_owned();
+        let limit = || "The Board Outline exceeds the supported stock resolution limit.".to_owned();
         let mut outline = self.authored_outline();
         let mut vertices = outline.iter().map(|drawing| drawing.points.len()).sum::<usize>();
         if outline.len() > MAX_PATHS || vertices > MAX_VERTICES {
@@ -1095,15 +1095,21 @@ impl BoardView<'_> {
         }
         let outline = Outline::from_profile(outline, None);
         if outline.edges.iter().any(|edge| !edge.closed) {
-            return Err("The Board Outline has open paths. Close or remove them before generating a full-board zone.".into());
+            return Err("The Board Outline has open paths. Close or remove them before resolving finished stock.".into());
         }
         if !outline.ambiguous.is_empty() {
-            return Err("The Board Outline has touching or crossing contours. Separate them before generating a full-board zone.".into());
+            return Err("The Board Outline has touching or crossing contours. Separate them before resolving finished stock.".into());
         }
         let (stock, _) = outline.closed_material().map_err(|error| format!("Invalid Board Outline: {error}"))?;
         if stock.is_empty() {
-            return Err("Draw a closed Board Outline before generating a full-board zone.".into());
+            return Err("Draw a closed Board Outline before resolving finished stock.".into());
         }
+        Ok((outline, stock))
+    }
+
+    /// Get the exact native stock envelope after running the shared strict stock validation.
+    pub(super) fn closed_stock_bounds(self) -> Result<[i64; 4], String> {
+        let (outline, _) = self.strict_stock()?;
         // Resolved contours are straight integer paths. Voids are enclosed and cannot widen
         // their aggregate envelope. Keep these exact extrema rather than rounding the kernel's
         // millimetres back to nanometres, which could expand a coordinate past the native limit.

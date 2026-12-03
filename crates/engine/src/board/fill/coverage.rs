@@ -1,5 +1,5 @@
-//! Geometric support under one straight trace, from the retained zone fill on a selected layer.
-//! This does not inspect bare pads/tracks/vias on that layer or predict electrical return quality.
+//! Geometric support under one straight trace, with distinct zone-only and finished-material inputs.
+//! Neither method predicts electrical return quality.
 
 use super::{Fill, IslandComponent, ZoneFill, clip, cuts};
 use crate::board::{geometry::Contour, track::Track};
@@ -7,6 +7,8 @@ use pcbcraft_geometry::planar::{Operation, Regions};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use uuid::Uuid;
+
+pub(in crate::board) mod finished;
 
 // Each stage has its own scan and indivisible Boolean limits; the report is separately bounded.
 const MAX_SCANNED_ISLANDS: usize = 4_096;
@@ -23,22 +25,24 @@ pub enum Method {
     ProjectedTrackCapsuleZoneFill,
     /// The same projection on a layer with no authored zones; no fill generation is needed.
     ProjectedTrackCapsuleNoAuthoredZones,
+    /// The same projection against accepted ordinary copper plus retained fill, clipped to stock and bores.
+    ProjectedTrackCapsuleFinishedMaterial,
 }
 
-/// Whether the complete projected track is supported by matching-net zone fill.
+/// Whether the complete projected track is supported by the selected matching-net material.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
     /// No deficit in the checked analytic difference. This does not require one connected group.
     Covered,
-    /// The difference contains positive-area material without the required zone fill.
+    /// The difference contains positive-area material without the required material.
     Uncovered,
     /// The proof work limit was reached before coverage could be determined.
     Incomplete,
 }
 
-/// Why a portion of the projection lacks matching reference fill.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Why a portion of the projection lacks proven matching material.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FindingKind {
     /// Part of the complete deficit, which can include other-net fill as well as voids.
@@ -47,6 +51,14 @@ pub enum FindingKind {
     WrongNet { net: Uuid, zone: Uuid },
     /// Deficit with no retained zone-fill material. Other conductors are not evaluated here.
     NoZoneFill,
+    /// Projected signal beyond modeled stock or over a board-profile cutout.
+    OutsideStock,
+    /// Projected signal over a physical opening; ownership does not affect the subtraction.
+    DrillOpening { object: String },
+    /// In-stock residual overlaps a proven foreign-net ordinary conductor.
+    WrongNetCopper { net: Uuid, object: String },
+    /// In-stock residual overlaps copper without a proven accepted UUID; not a wrong-net verdict.
+    UnresolvedCopper { object: String },
 }
 
 /// One connected piece of the relevant analytic difference or intersection.
@@ -56,6 +68,9 @@ pub struct Finding {
     pub kind: FindingKind,
     /// A conservative board-coordinate envelope, not an exact contour or a centerline length.
     pub bounds_nm: [f64; 4],
+    /// Analytic witness area, only supplied for finished-material findings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub area_nm2: Option<f64>,
 }
 
 /// One distinct fill-graph component intersecting the projection in matching-net zone material.
@@ -68,7 +83,23 @@ pub struct MatchingComponent {
     pub bounds_nm: [f64; 4],
 }
 
-/// Evidence for one checked track/layer/net tuple on one caller-validated fill source.
+/// Whether finished-material analysis depended on a captured pour for this layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FillBasis {
+    NotRequiredNoAuthoredZones,
+    Ready,
+}
+
+/// Intent basis for ordinary copper ownership, independent of zone UUIDs and drill subtraction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetBasis {
+    AcceptedBoard,
+    LegacyLiveSchematic,
+}
+
+/// Evidence for one checked track/layer/net tuple on one caller-validated source.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Coverage {
     pub method: Method,
@@ -78,6 +109,12 @@ pub struct Coverage {
     pub matching: Vec<MatchingComponent>,
     /// Advisory work or presentation limits omitted witnesses or components from a proved verdict.
     pub evidence_truncated: bool,
+    /// Present only for finished-material evidence; zone-only serialization is unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fill_basis: Option<FillBasis>,
+    /// Present only for finished-material evidence; never implies physically proved connectivity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub net_basis: Option<NetBasis>,
 }
 
 /// Inspect the full straight-track capsule on a known reference layer. The caller must supply
@@ -139,7 +176,16 @@ fn project(track: &Track, budget: &Budget<'_>, method: Method) -> Result<(Region
     let projected_bounds_nm = bounds(&projected).map_err(Stop::message)?;
     Ok((
         projected,
-        Coverage { method, state: State::Incomplete, projected_bounds_nm, findings: Vec::new(), matching: Vec::new(), evidence_truncated: false },
+        Coverage {
+            method,
+            state: State::Incomplete,
+            projected_bounds_nm,
+            findings: Vec::new(),
+            matching: Vec::new(),
+            evidence_truncated: false,
+            fill_basis: None,
+            net_basis: None,
+        },
     ))
 }
 
@@ -155,13 +201,13 @@ impl Stop {
     fn message(self) -> String {
         match self {
             Self::Unavailable(message) => message,
-            Self::WorkLimit => "Reference zone coverage exceeded its work bound.".into(),
+            Self::WorkLimit => "Reference copper coverage exceeded its work bound.".into(),
         }
     }
 }
 
 struct Budget<'a> {
-    remaining_islands: usize,
+    remaining_candidates: usize,
     remaining_booleans: usize,
     canceled: Option<&'a AtomicBool>,
 }
@@ -169,20 +215,20 @@ struct Budget<'a> {
 impl<'a> Budget<'a> {
     /// Start an independent stage of bounded geometry work.
     fn new(remaining_booleans: usize, canceled: Option<&'a AtomicBool>) -> Self {
-        Self { remaining_islands: MAX_SCANNED_ISLANDS, remaining_booleans, canceled }
+        Self { remaining_candidates: MAX_SCANNED_ISLANDS, remaining_booleans, canceled }
     }
 
     /// Sample even during the candidate scan; a skipped candidate still counts as work.
     fn scan(&mut self) -> Checked<()> {
         self.sample()?;
-        self.remaining_islands = self.remaining_islands.checked_sub(1).ok_or(Stop::WorkLimit)?;
+        self.remaining_candidates = self.remaining_candidates.checked_sub(1).ok_or(Stop::WorkLimit)?;
         Ok(())
     }
 
     /// Check cancellation independently of whether any candidate or exact operation was needed.
     fn sample(&self) -> Checked<()> {
         if self.canceled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-            return Err(Stop::Unavailable("Reference zone coverage canceled.".into()));
+            return Err(Stop::Unavailable("Reference copper coverage canceled.".into()));
         }
         Ok(())
     }
@@ -191,7 +237,7 @@ impl<'a> Budget<'a> {
     fn boolean(&mut self, a: &Regions, b: &Regions, op: Operation) -> Checked<Regions> {
         self.sample()?;
         self.remaining_booleans = self.remaining_booleans.checked_sub(1).ok_or(Stop::WorkLimit)?;
-        clip(a, b, op).map_err(|error| Stop::Unavailable(format!("Reference zone coverage {op:?}: {error}")))
+        clip(a, b, op).map_err(|error| Stop::Unavailable(format!("Reference copper coverage {op:?}: {error}")))
     }
 }
 
@@ -345,7 +391,12 @@ fn append_findings(report: &mut Coverage, budget: &Budget<'_>, kind: FindingKind
     report.evidence_truncated |= material.region_count() > free;
     for island in material.islands().take(free) {
         budget.sample()?;
-        report.findings.push(Finding { kind, bounds_nm: bounds(&island)? });
+        let area_nm2 = report
+            .fill_basis
+            .map(|_| island.area().map(|area| area.value_nm2))
+            .transpose()
+            .map_err(|error| Stop::Unavailable(format!("Reference copper witness area: {error}")))?;
+        report.findings.push(Finding { kind: kind.clone(), bounds_nm: bounds(&island)?, area_nm2 });
     }
     Ok(())
 }

@@ -123,8 +123,10 @@ After selecting one straight track on the canvas, choose
 `reference_copper:layer` and `reference_copper:net`, or choose
 `reference_copper:profile:PROFILE_ID` under `reference_copper:profile`. The
 net chooser publishes `reference_copper:net:search`, `reference_copper:net:previous`
-and `reference_copper:net:next` when their corresponding controls are shown. Then
-use `reference_copper:check`. Current result locations use
+and `reference_copper:net:next` when their corresponding controls are shown. Under
+`reference_copper:method`, choose `reference_copper:method:zone_fill` or
+`reference_copper:method:finished_material`, or keep the default zone-fill check.
+Then use `reference_copper:check`. Current result locations use
 `reference_copper:locate:LAYER_ID:ROW`, where `ROW` starts at zero in that
 layer's report. A stale fill removes result locations without editing copper.
 See [reference planes](../pcb/reference-planes.md) for the shared commands.

@@ -1109,19 +1109,14 @@ impl BoardView<'_> {
     /// Group via hits, plated pad drills and finished plated slots by tool diameter.
     fn plated_drill_hits(self) -> Result<DrillHits, String> {
         let mut holes = DrillHits::new();
-        for via in self.vias() {
-            holes.entry(via.drill_nm).or_default().push([via.at; 2]);
-        }
-        for pad in self.footprints().flat_map(|footprint| footprint.pads) {
-            if let Some(drill) = pad.drill_nm {
-                if drill < DRILL_UNIT_NM / 2 {
-                    return Err(format!("Plated drill diameter {drill} nm rounds to zero at the 0.001 mm output resolution."));
-                }
-                holes.entry(drill).or_default().push([pad.center; 2]);
+        for opening in self.plated_openings() {
+            let opening = opening?;
+            let width = opening.width_nm;
+            if width < DRILL_UNIT_NM / 2 {
+                let kind = if opening.slot { "slot width" } else { "drill diameter" };
+                return Err(format!("Plated {kind} {width} nm rounds to zero at the 0.001 mm output resolution."));
             }
-            if let Some(slot) = pad.plated_slot {
-                add_routed_opening(&mut holes, slot, "Plated")?;
-            }
+            holes.entry(width).or_default().push(opening.centers);
         }
         Ok(holes)
     }

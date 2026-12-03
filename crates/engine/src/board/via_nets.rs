@@ -20,6 +20,9 @@ pub const SET_VIA_NET: &str = "pcb.set_via_net";
 pub(crate) struct Memberships {
     pub ids: BTreeMap<Uuid, usize>,
     pub names: BTreeMap<usize, String>,
+    /// Synthetic indices with no one-to-one mapping to an existing accepted board baseline.
+    /// Useful as provisional authored intent, not sufficient to prove ordinary material ownership.
+    pub pending: BTreeSet<usize>,
 }
 
 impl Project {

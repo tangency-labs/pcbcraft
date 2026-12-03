@@ -52,6 +52,7 @@ fn fill(zones: Vec<ZoneFill>, vias: &[Uuid]) -> Fill {
         copper: Default::default(),
         members: (0..vias.len()).map(|index| vec![index]).collect(),
         island_components: Vec::new(),
+        geometry: None,
     };
     fill.copper.vias.extend(vias.iter().copied().zip(0..));
     join_contacts(&[], |index| index, &mut fill, None).unwrap();
@@ -130,12 +131,12 @@ fn wrong_layer_and_wrong_net_do_not_satisfy_coverage() {
     let empty = check(&fill);
     assert_eq!(empty.state, State::Uncovered);
     assert_eq!(empty.matching.len(), 0);
-    assert_eq!(empty.findings.iter().map(|f| f.kind).collect::<Vec<_>>(), [FindingKind::MissingExpected, FindingKind::NoZoneFill]);
+    assert_eq!(empty.findings.iter().map(|f| f.kind.clone()).collect::<Vec<_>>(), [FindingKind::MissingExpected, FindingKind::NoZoneFill]);
     fill.zones.push(zone(12, L2, VCC, plane(), vec![]));
     let report = check(&fill);
     assert!(report.matching.is_empty());
     assert_eq!(
-        report.findings.iter().map(|f| f.kind).collect::<Vec<_>>(),
+        report.findings.iter().map(|f| f.kind.clone()).collect::<Vec<_>>(),
         [FindingKind::MissingExpected, FindingKind::WrongNet { net: VCC, zone: Uuid::from_u128(12) }]
     );
 }

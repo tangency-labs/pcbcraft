@@ -1,0 +1,396 @@
+//! Whole-track geometric coverage by modeled finished planar material, not electrical contact.
+use super::*;
+use crate::board::{
+    clearance::{BoardGeometry, Cached, GeometryCache, index::Tree},
+    reference_intent::ReferenceTarget,
+    view::BoardView,
+    work::Source,
+};
+use std::{cell::OnceCell, collections::BTreeMap, sync::Arc};
+
+/// Share the current fill's preparation, or prepare/capture the same ordinary geometry on the
+/// worker for an unzoned layer. A browser-decoded fill can have material but no preparation.
+pub(in crate::board) fn prepare(
+    source: &Source,
+    fill: Option<&Fill>,
+    cache: &GeometryCache,
+    canceled: &AtomicBool,
+) -> Result<Arc<BoardGeometry>, String> {
+    let budget = Budget::new(0, Some(canceled));
+    budget.sample().map_err(Stop::message)?;
+    let view = source.snapshot.board_view(source.target).ok_or("Captured board unavailable.")?;
+    view.require_no_teardrops()?;
+    if let Some(geometry) = fill.and_then(|fill| fill.geometry.as_ref()) {
+        return Ok(geometry.clone());
+    }
+    if let Some(geometry) = Cached::geometry(cache, &source.snapshot, source.target) {
+        return Ok(geometry);
+    }
+    view.require_pad_group_drc_support()?;
+    let geometry = BoardGeometry::cancellable_physical_islands(view, &|| budget.sample().map_err(Stop::message))?;
+    budget.sample().map_err(Stop::message)?;
+    let geometry = Arc::new(geometry);
+    Cached::offer(cache, &source.snapshot, source.target, &geometry);
+    Ok(geometry)
+}
+
+/// Reuse retained regions and proved native copper in one material operation, with through
+/// openings applied first so no overlapping positive can patch a bore. A `None` fill means the
+/// caller proved there are no authored zones on this layer. All inputs must share one snapshot.
+pub(in crate::board) fn analyze(
+    view: BoardView<'_>,
+    geometry: &BoardGeometry,
+    fill: Option<&Fill>,
+    track: &Track,
+    reference: ReferenceTarget,
+    canceled: &AtomicBool,
+) -> Result<Coverage, String> {
+    let mut budget = Budget::new(MAX_PROOF_BOOLEANS, Some(canceled));
+    let (projected, mut report) = project(track, &budget, Method::ProjectedTrackCapsuleFinishedMaterial)?;
+    report.fill_basis = Some(if fill.is_some() { FillBasis::Ready } else { FillBasis::NotRequiredNoAuthoredZones });
+    report.net_basis = Some(if view.project().board.baseline.is_some() { NetBasis::AcceptedBoard } else { NetBasis::LegacyLiveSchematic });
+    match prove(view, geometry, fill, reference, &projected, &mut report, &mut budget) {
+        Ok(()) => Ok(report),
+        Err(Stop::WorkLimit) => {
+            budget.sample().map_err(Stop::message)?;
+            report.findings.clear();
+            report.evidence_truncated = false;
+            Ok(report)
+        }
+        Err(error) => Err(error.message()),
+    }
+}
+
+/// Clip stock and all openings independently of copper ownership. Each disjoint physical cut
+/// contributes its own deficit witness. Attribute foreign/unknown metal only inside the residual
+/// that is both in stock and outside every bore; attribution cannot spend the proof budget.
+fn prove(
+    view: BoardView<'_>,
+    geometry: &BoardGeometry,
+    fill: Option<&Fill>,
+    reference: ReferenceTarget,
+    projected: &Regions,
+    report: &mut Coverage,
+    budget: &mut Budget<'_>,
+) -> Checked<()> {
+    let (_, stock) = view.strict_stock().map_err(Stop::Unavailable)?;
+    let outside = budget.boolean(projected, &stock, Operation::Difference)?;
+    let mut inside = if outside.is_empty() { projected.clone() } else { budget.boolean(projected, &stock, Operation::Intersection)? };
+    let mut any_physical_deficit = !outside.is_empty();
+    let mut plated = Vec::new();
+    let mut recesses = Vec::new();
+    record_deficit(report, budget, FindingKind::OutsideStock, &outside)?;
+    if !inside.is_empty() {
+        let envelope = bounds(&inside)?;
+        // Do not interpret a secondary recess as a through cut or ignore its intersection.
+        // This method does not yet assign partial thickness at a machined copper stratum.
+        for recess in view.machined_recesses() {
+            budget.sample()?;
+            if let Some(diameter) = recess.diameter_at_depth(0, 0) {
+                let mouth = Contour::capsule(recess.center, recess.center, diameter as f64 / 2.);
+                if near(mouth.bounds(), envelope) && !budget.boolean(&inside, &contour_region(&mouth)?, Operation::Intersection)?.is_empty() {
+                    return Err(Stop::Unavailable("Finished-material coverage cannot resolve a secondary recess in this projection.".into()));
+                }
+                recesses.push(mouth);
+            }
+        }
+        // Pad drills and slots span all copper strata, even where their positive land is omitted.
+        for opening in view.plated_openings() {
+            budget.sample()?;
+            let opening = opening.map_err(Stop::Unavailable)?;
+            let contour = opening.contour();
+            if near(envelope, contour.bounds()) {
+                budget.scan()?;
+                any_physical_deficit |= cut_opening(&mut inside, &contour, opening.object, report, budget)?;
+                if inside.is_empty() {
+                    break;
+                }
+            }
+            plated.push(contour);
+        }
+    }
+    if inside.is_empty() {
+        report.state = State::Uncovered;
+        return budget.sample();
+    }
+    let envelope = bounds(&inside)?;
+    let mut ordinary = Vec::new();
+    for node in geometry.on_layer(envelope, reference.layer, cuts::BOUND_RESERVE_NM) {
+        budget.scan()?;
+        let item = &geometry.items[node];
+        if item.mechanical {
+            any_physical_deficit |= cut_opening(&mut inside, &item.contour, item.name.clone(), report, budget)?;
+            if inside.is_empty() {
+                report.state = State::Uncovered;
+                return budget.sample();
+            }
+        } else {
+            ordinary.push(node);
+        }
+    }
+    let mut ownership = Ownership {
+        stock: &stock,
+        plated: &plated,
+        recesses: &recesses,
+        geometry,
+        view,
+        certified_groups: BTreeMap::new(),
+        plated_index: OnceCell::new(),
+    };
+    budget.sample()?;
+    let zones = || fill.into_iter().flat_map(|fill| on_layer(fill, reference.layer).map(|(_, zone)| zone));
+    let mut deferred = Vec::new();
+    // As in the zone-only method, do not spend the proof budget on redundant partial zones
+    // before a larger retained region has a chance to prove complete coverage.
+    for zone in zones().filter(|zone| zone.net == reference.net) {
+        for island in &zone.islands {
+            budget.scan()?;
+            let material = &island.region;
+            let candidate = bounds(material)?;
+            if !near(candidate, envelope) {
+                continue;
+            }
+            if encloses(candidate, envelope) {
+                inside = budget.boolean(&inside, material, Operation::Difference)?;
+                if inside.is_empty() {
+                    break;
+                }
+            } else {
+                deferred.push(material);
+            }
+        }
+        if inside.is_empty() {
+            break;
+        }
+    }
+    // Use only accepted singleton material; a clearance option, conflict, or unrelated zone
+    // component is not a substitute for ownership. No second contact graph is built.
+    for &node in &ordinary {
+        if inside.is_empty() {
+            break;
+        }
+        let item = &geometry.items[node];
+        if near(bounds(&inside)?, item.contour.bounds()) && ownership.net(node, Some(reference.net), budget)? == Some(reference.net) {
+            inside = budget.boolean(&inside, &contour_region(&item.contour)?, Operation::Difference)?;
+        }
+    }
+    for material in deferred {
+        if inside.is_empty() {
+            break;
+        }
+        if near(bounds(&inside)?, bounds(material)?) {
+            inside = budget.boolean(&inside, material, Operation::Difference)?;
+        }
+    }
+    report.state = if inside.is_empty() && !any_physical_deficit { State::Covered } else { State::Uncovered };
+    if !inside.is_empty() {
+        append_findings(report, budget, FindingKind::MissingExpected, &inside)?;
+        let mut advisory = Budget::new(MAX_EVIDENCE_BOOLEANS, budget.canceled);
+        match attribute(&inside, &mut ownership, ordinary, zones(), reference, report, &mut advisory) {
+            Ok(()) => (),
+            Err(Stop::WorkLimit) => report.evidence_truncated = true,
+            Err(error) => return Err(error),
+        }
+    }
+    budget.sample()
+}
+
+/// Attribute only the proved residual; an unknown contributor never counts as a wrong net.
+fn attribute<'a>(
+    missing: &Regions,
+    ownership: &mut Ownership<'_>,
+    ordinary: Vec<usize>,
+    zones: impl Iterator<Item = &'a ZoneFill>,
+    reference: ReferenceTarget,
+    report: &mut Coverage,
+    budget: &mut Budget<'_>,
+) -> Checked<()> {
+    let envelope = bounds(missing)?;
+    for zone in zones.filter(|zone| zone.net != reference.net) {
+        for island in &zone.islands {
+            budget.scan()?;
+            if near(envelope, bounds(&island.region)?) {
+                let overlap = budget.boolean(missing, &island.region, Operation::Intersection)?;
+                append_findings(report, budget, FindingKind::WrongNet { net: zone.net, zone: zone.id }, &overlap)?;
+            }
+        }
+    }
+    for node in ordinary {
+        budget.scan()?;
+        let item = &ownership.geometry.items[node];
+        if near(envelope, item.contour.bounds()) {
+            let overlap = budget.boolean(missing, &contour_region(&item.contour)?, Operation::Intersection)?;
+            if overlap.is_empty() {
+                continue;
+            }
+            let net = ownership.net(node, None, budget)?;
+            if net == Some(reference.net) {
+                continue;
+            }
+            let object = item.name.clone();
+            let kind = net.map_or_else(
+                || FindingKind::UnresolvedCopper { object: object.clone() },
+                |net| FindingKind::WrongNetCopper { net, object: object.clone() },
+            );
+            append_findings(report, budget, kind, &overlap)?;
+        }
+    }
+    Ok(())
+}
+
+/// Accepted ordinary intent plus a conservative check on its original contact groups. This does
+/// not infer new edges or create a second graph. If any affected vertex or edge loses its proof,
+/// the inherited group cannot provide material ownership; intrinsic pad/via intent is distinct.
+struct Ownership<'a> {
+    stock: &'a Regions,
+    plated: &'a [Contour],
+    recesses: &'a [Contour],
+    geometry: &'a BoardGeometry,
+    view: BoardView<'a>,
+    certified_groups: BTreeMap<usize, bool>,
+    plated_index: OnceCell<Tree>,
+}
+
+impl Ownership<'_> {
+    /// In the proof stage, skip work on nonmatching contributors. Advisory attribution can
+    /// request any known owner, and then uses exactly the same topology and membership policy.
+    fn net(&mut self, node: usize, expected: Option<Uuid>, budget: &mut Budget<'_>) -> Checked<Option<Uuid>> {
+        let nets = self.geometry.material_nets(self.view);
+        let net = nets.owners[node];
+        if net.is_none() || expected.is_some_and(|expected| net != Some(expected)) {
+            return Ok(None);
+        }
+        if let Some(group) = nets.inherited_groups[node] {
+            let intact = if let Some(&intact) = self.certified_groups.get(&group) {
+                intact
+            } else {
+                let intact = self.group_intact(group, budget)?;
+                self.certified_groups.insert(group, intact);
+                intact
+            };
+            if !intact {
+                return Ok(None);
+            }
+        }
+        Ok(net)
+    }
+
+    /// Compare affected members/contacts to the pre-cut input. Positive-area surviving contact
+    /// suffices; if a cut leaves only tangency or unsupported geometry, do not certify it.
+    fn group_intact(&self, group: usize, budget: &mut Budget<'_>) -> Checked<bool> {
+        let members = &self.geometry.members[group];
+        for &node in members {
+            budget.scan()?;
+            let item = &self.geometry.items[node];
+            let envelope = item.contour.bounds();
+            for mouth in self.recesses {
+                budget.scan()?;
+                if near(envelope, mouth.bounds()) && item.contour.touches(mouth) {
+                    return Ok(false);
+                }
+            }
+            let needs_stock = !self.stock.covers_box(envelope).map_err(|error| Stop::Unavailable(error.to_string()))?;
+            let index = self.plated_index.get_or_init(|| Tree::new(self.plated.iter().map(Contour::bounds).collect()));
+            let openings = index.candidates(envelope, cuts::BOUND_RESERVE_NM);
+            for &layer in &item.layers {
+                for i in self.geometry.on_layer(envelope, layer, cuts::BOUND_RESERVE_NM) {
+                    budget.scan()?;
+                    let candidate = &self.geometry.items[i];
+                    if candidate.mechanical && item.contour.touches(&candidate.contour) {
+                        // A mechanical cut makes membership potentially layer-dependent; do
+                        // not re-solve the contact graph for that group in this bounded method.
+                        return Ok(false);
+                    }
+                }
+            }
+            if !needs_stock && openings.is_empty() {
+                continue;
+            }
+            let original = contour_region(&item.contour)?;
+            if needs_stock && !budget.boolean(&original, self.stock, Operation::Difference)?.is_empty() {
+                // In particular, stock can remove a plated barrel without visibly splitting
+                // any of its lands. Never certify existing through joins on clipped stock.
+                return Ok(false);
+            }
+            let mut intersecting_openings: Vec<&Contour> = Vec::new();
+            let mut remaining = original.clone();
+            for opening in openings {
+                budget.scan()?;
+                let hole = &self.plated[opening];
+                if !item.contour.touches(hole) {
+                    continue;
+                }
+                // Overlapping plated bores can destroy the original through-join even
+                // when the remaining planar land is connected. This check has no shared
+                // barrel model for intersecting bores, so do not certify the inherited net.
+                for previous in &intersecting_openings {
+                    budget.scan()?;
+                    if previous.touches(hole) {
+                        return Ok(false);
+                    }
+                }
+                intersecting_openings.push(hole);
+                remaining = budget.boolean(&remaining, &contour_region(hole)?, Operation::Difference)?;
+                if remaining.is_empty() {
+                    return Ok(false);
+                }
+            }
+            if remaining.region_count() != original.region_count() {
+                return Ok(false);
+            }
+            if remaining == original {
+                continue;
+            }
+            for &other in members {
+                budget.scan()?;
+                if node == other {
+                    continue;
+                }
+                let other = &self.geometry.items[other];
+                if !item.layers.iter().any(|layer| other.layers.contains(layer)) || !item.contour.touches(&other.contour) {
+                    continue;
+                }
+                // Every plated opening reaches both members on every shared layer. If an
+                // overlap survives the already cut operand, it is also outside the other
+                // member's through cuts. Secondary operations and stock were refused above.
+                let contact = budget.boolean(&remaining, &contour_region(&other.contour)?, Operation::Intersection)?;
+                if contact.is_empty() {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// Subtract only the new contribution of this cut. An overlapping later opening can neither
+/// erase the earlier witness nor count the same deficit twice.
+fn cut_opening(inside: &mut Regions, contour: &Contour, object: String, report: &mut Coverage, budget: &mut Budget<'_>) -> Checked<bool> {
+    let opening = contour_region(contour)?;
+    let removed = budget.boolean(inside, &opening, Operation::Intersection)?;
+    if removed.is_empty() {
+        return Ok(false);
+    }
+    *inside = budget.boolean(inside, &opening, Operation::Difference)?;
+    record_deficit(report, budget, FindingKind::DrillOpening { object }, &removed)?;
+    Ok(true)
+}
+
+/// One physical deficit contributes to both generic absence and specific physical attribution.
+fn record_deficit(report: &mut Coverage, budget: &Budget<'_>, cause: FindingKind, missing: &Regions) -> Checked<()> {
+    append_findings(report, budget, FindingKind::MissingExpected, missing)?;
+    append_findings(report, budget, cause, missing)
+}
+
+/// Share the board-coordinate contour adapter. No clearance reserve is applied to the material.
+fn contour_region(contour: &Contour) -> Checked<Regions> {
+    if contour.arc_geometry().is_some() {
+        return Err(Stop::Unavailable("Finished-material coverage does not resolve circular routed copper in this projection.".into()));
+    }
+    super::super::region(contour, 0).map_err(Stop::Unavailable)
+}
+
+/// Overinclusive shortlisting; only the checked Boolean computes the exact deficit.
+fn near(a: [f64; 4], b: [f64; 4]) -> bool {
+    cuts::near(a, b, cuts::BOUND_RESERVE_NM)
+}

@@ -128,6 +128,9 @@ pub struct Fill {
     pub copper: Copper,
     pub(crate) members: Vec<Vec<usize>>,
     island_components: Vec<Vec<IslandComponent>>,
+    /// Native fill and material checks share the exact-source physical contours. Browser wire
+    /// results have no native preparation and carry None; no snapshot/cache is retained here.
+    pub(super) geometry: Option<Arc<BoardGeometry>>,
 }
 
 impl Fill {
@@ -439,9 +442,18 @@ fn compute_cancellable(view: BoardView<'_>, canceled: Option<&AtomicBool>, repor
     view.require_pad_group_drc_support()?;
     view.require_no_teardrops()?;
     let (geometry, copper, members) = BoardGeometry::try_with_physical_islands(view)?;
+    let geometry = Arc::new(geometry);
     let root = |node: usize| geometry.items[node].island;
     let objects = obstacles(view, &geometry)?;
-    let mut fill = Fill { board: view.target, zones: Vec::new(), problems: Vec::new(), copper, members, island_components: Vec::new() };
+    let mut fill = Fill {
+        board: view.target,
+        zones: Vec::new(),
+        problems: Vec::new(),
+        copper,
+        members,
+        island_components: Vec::new(),
+        geometry: Some(geometry.clone()),
+    };
     if view.zones().is_empty() {
         join_contacts(&geometry.members, root, &mut fill, canceled)?;
         return Ok(Arc::new(fill));

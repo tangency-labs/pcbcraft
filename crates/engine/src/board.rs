@@ -41,6 +41,7 @@ std::thread_local! {
 }
 pub mod materials;
 pub mod movement;
+mod openings;
 pub mod orientation;
 pub mod origin;
 pub mod outline;

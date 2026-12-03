@@ -1,8 +1,9 @@
 //! Board-local reference geometry queries. Capturing a job never starts or waits for a pour.
 use super::{
+    clearance::{BoardGeometry, GeometryCache},
     fill::{
         Fill, FillObservation, ProblemKind,
-        coverage::{self, Coverage},
+        coverage::{self, Coverage, finished},
     },
     reference_intent::{ReferenceBinding, ReferenceBindingState, ReferenceTarget},
     setup,
@@ -24,8 +25,19 @@ mod tests;
 
 pub use super::reference_intent::ReferenceSide as Side;
 
-/// Check zone-fill evidence for a straight track against a saved profile or explicit references.
+/// Check geometric evidence for a straight track against a saved profile or explicit references.
 pub const CHECK: &str = "pcb.check_reference_copper";
+
+/// Select the geometric evidence to inspect; neither method qualifies a return path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Method {
+    /// Historical default: retained zone fill only, excluding ordinary pads, tracks and vias.
+    #[default]
+    ZoneFill,
+    /// Modeled material from accepted ordinary copper and current retained fill, after stock and openings.
+    FinishedMaterial,
+}
 
 /// One layer's coverage, unavailable evidence, or a historical observation of unfinished fill.
 #[derive(Debug, Serialize)]
@@ -62,6 +74,9 @@ pub struct Report {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile: Option<Uuid>,
     pub fill_generation: Option<u64>,
+    /// Present for explicitly requested finished-material reports, including pending/unavailable rows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub method: Option<Method>,
     pub references: Vec<ResultRow>,
 }
 
@@ -218,10 +233,17 @@ pub struct Job {
     source: Source,
     track: Track,
     profile: Option<Uuid>,
+    method: Method,
+    material: Option<MaterialPreparation>,
     pending: std::vec::IntoIter<(Side, ReferenceTarget, Basis)>,
     rows: Vec<ResultRow>,
     total: usize,
     canceled: Arc<AtomicBool>,
+}
+
+struct MaterialPreparation {
+    cache: GeometryCache,
+    geometry: Option<Result<Arc<BoardGeometry>, String>>,
 }
 
 impl Session {
@@ -244,6 +266,13 @@ impl Session {
             .cloned()
             .ok_or_else(|| CommandError::NotFound("Choose an existing straight track on the addressed board.".into()))?;
         let (profile, sides) = selection(params, view, track.layer)?;
+        let method: Method = params
+            .get("method")
+            .map(|value| serde_json::from_value(value.clone()))
+            .transpose()
+            .map_err(|error| CommandError::InvalidParams(format!("`method`: {error}")))?
+            .unwrap_or_default();
+        let material = (method == Method::FinishedMaterial).then(|| MaterialPreparation { cache: self.clearance_cache.clone(), geometry: None });
         let mut fill = None;
         let pending: Vec<_> = sides
             .iter()
@@ -279,6 +308,8 @@ impl Session {
             },
             track,
             profile,
+            method,
+            material,
             pending: pending.into_iter(),
             rows: Vec::with_capacity(total),
             total,
@@ -322,13 +353,28 @@ impl Job {
         let Some((side, reference, basis)) = self.pending.next() else { return true };
         let evidence = match basis {
             Basis::Observation(evidence) => evidence,
-            Basis::NoAuthoredZones => geometry_evidence(coverage::analyze_no_authored_zones(&self.track, &self.canceled)),
-            Basis::CurrentFill(fill) => {
-                geometry_evidence(coverage::analyze_cancellable(&fill, &self.track, reference.layer, reference.net, Some(&self.canceled)))
-            }
+            Basis::NoAuthoredZones => self.analyze(reference, None),
+            Basis::CurrentFill(fill) => self.analyze(reference, Some(&fill)),
         };
         self.rows.push(ResultRow { side, reference, evidence });
         self.pending.len() == 0
+    }
+
+    /// Reuse one physical preparation across reported sides; only evaluate it on the worker.
+    fn analyze(&mut self, reference: ReferenceTarget, fill: Option<&Fill>) -> Evidence {
+        let result = if let Some(material) = &mut self.material {
+            let prepared = material.geometry.get_or_insert_with(|| finished::prepare(&self.source, fill, &material.cache, &self.canceled));
+            match (self.source.snapshot.board_view(self.source.target), prepared) {
+                (Some(view), Ok(geometry)) => finished::analyze(view, geometry, fill, &self.track, reference, &self.canceled),
+                (_, Err(reason)) => Err(reason.clone()),
+                (None, _) => Err("Captured board unavailable.".into()),
+            }
+        } else if let Some(fill) = fill {
+            coverage::analyze_cancellable(fill, &self.track, reference.layer, reference.net, Some(&self.canceled))
+        } else {
+            coverage::analyze_no_authored_zones(&self.track, &self.canceled)
+        };
+        geometry_evidence(result)
     }
 
     /// Take only a complete, still-authoritative report, once; hosts also check session authority.
@@ -339,6 +385,7 @@ impl Job {
                 track: self.track.id,
                 signal_layer: self.track.layer,
                 profile: self.profile,
+                method: (self.method == Method::FinishedMaterial).then_some(self.method),
                 fill_generation: self.source.fill_slot_stamp.as_ref().map(|stamp| stamp.generation),
                 references: std::mem::take(&mut self.rows),
             }

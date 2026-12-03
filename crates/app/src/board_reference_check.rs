@@ -10,9 +10,9 @@ use pcbcraft_engine::{
     board::{
         fill::{
             IslandComponent,
-            coverage::{FindingKind, State as CoverageState},
+            coverage::{FillBasis, FindingKind, Method as GeometryMethod, NetBasis, State as CoverageState},
         },
-        reference_check::{Evidence, Job, Report, Side},
+        reference_check::{Evidence, Job, Method, Report, Side},
         reference_intent::{ManualReferenceNet, ReferenceNetBasis},
         view::{BoardTarget, BoardView},
         work::Source,
@@ -38,8 +38,11 @@ enum Choice {
 
 impl Choice {
     /// Both entries submit the same engine command, requiring exactly one source.
-    fn request(self, session: &Session, board: BoardTarget, track: Uuid) -> Value {
+    fn request(self, session: &Session, board: BoardTarget, track: Uuid, method: Method) -> Value {
         let mut params = json!({"board":board.board,"track":track,"expected_revision":session.revision()});
+        if method != Method::ZoneFill {
+            params["method"] = json!(method);
+        }
         match self {
             Self::Profile(profile) => params["profile"] = json!(profile),
             Self::Manual { layer, net, above } => {
@@ -78,7 +81,8 @@ pub(super) struct State {
     owner: Option<(BoardTarget, u64)>,
     /// Labels are presentation only; never recalculate the net graph on every painted frame.
     nets: Option<NetLabels>,
-    submitted: Option<Choice>,
+    method: Method,
+    submitted: Option<(Choice, Method)>,
     net_picker: ReferencePicker,
     queue: Queue<Job>,
     generation: u64,
@@ -100,6 +104,7 @@ impl Default for State {
             manual_net: None,
             owner: None,
             nets: None,
+            method: Method::ZoneFill,
             submitted: None,
             net_picker: ReferencePicker::default(),
             queue: Queue::default(),
@@ -156,8 +161,8 @@ impl State {
         self.focused = None;
         self.result = None;
         self.notice = None;
-        self.submitted = Some(choice);
-        match session.reference_check_job(&choice.request(session, board, track)) {
+        self.submitted = Some((choice, self.method));
+        match session.reference_check_job(&choice.request(session, board, track, self.method)) {
             Ok(job) => {
                 self.generation = self.generation.wrapping_add(1);
                 self.queue.submit(Request { id: self.generation, job });
@@ -183,9 +188,9 @@ impl State {
             && source.target() == board
             && source.is_current(session)
             && Some(report.track) == track
-            && self
-                .submitted
-                .is_some_and(|choice| choice.matches(self.profile, self.manual_layer, self.manual_net.as_ref().map(ManualReferenceNet::id))))
+            && self.submitted.is_some_and(|(choice, method)| {
+                method == self.method && choice.matches(self.profile, self.manual_layer, self.manual_net.as_ref().map(ManualReferenceNet::id))
+            }))
         .then_some(self.focused)
         .flatten()
     }
@@ -196,6 +201,7 @@ impl State {
         if self.owner != Some(owner) {
             self.owner = Some(owner);
             self.profile = None;
+            self.method = Method::ZoneFill;
             self.manual_layer = None;
             self.manual_net = None;
             self.net_picker.reset();
@@ -310,6 +316,10 @@ impl State {
                 } else {
                     None
                 };
+                if choice.is_some() {
+                    choose_method(ui, &mut self.method);
+                }
+                let submitted = choice.map(|choice| (choice, self.method));
                 let ready = track.zip(choice);
                 ui.horizontal(|ui| {
                     if controls::named_button(ui, ready.is_some() && !self.waiting, "Check reference copper", "reference_copper:check").clicked() {
@@ -323,13 +333,13 @@ impl State {
                     }
                 });
                 if self.waiting {
-                    ui.label(shell::dim("Checking the current copper fill…"));
+                    ui.label(shell::dim("Checking reference copper…"));
                 } else if let Some(notice) = &self.notice {
                     ui.label(shell::dim(notice));
                 }
                 if track.is_some()
                     && self.result.as_ref().is_some_and(|(source, report)| {
-                        source.target() == board.target && source.is_current(session) && Some(report.track) == track && self.submitted == choice
+                        source.target() == board.target && source.is_current(session) && Some(report.track) == track && self.submitted == submitted
                     })
                 {
                     self.refresh_nets(board);
@@ -340,11 +350,14 @@ impl State {
                     ui.label(shell::dim("The board or fill changed. Check again before using the result."));
                     return;
                 }
-                if Some(report.track) != track || self.submitted != choice {
+                if Some(report.track) != track || self.submitted != submitted {
                     ui.label(shell::dim("Selection changed. Check again before using the result."));
                     return;
                 }
-                ui.label(shell::dim("Zone-fill coverage only; not a high-frequency return-path check."));
+                ui.label(shell::dim(match self.method {
+                    Method::ZoneFill => "Zone-fill coverage only; not an electrical return-path check.",
+                    Method::FinishedMaterial => "Modeled finished copper only; not an electrical return-path check.",
+                }));
                 let layers = board.layers();
                 let nets = self.nets.as_ref().map_or(&[][..], |nets| nets.labels.as_slice());
                 let display_net = |net| net_name(nets, net).map_or_else(|| net.to_string(), str::to_owned);
@@ -363,14 +376,31 @@ impl State {
                                 ui.label(reason);
                             }
                             Evidence::Evaluated { geometry } => {
-                                let label = match geometry.state {
-                                    CoverageState::Covered => "Covered by the requested net's zone fill",
-                                    CoverageState::Uncovered if matches!(geometry.method, pcbcraft_engine::board::fill::coverage::Method::ProjectedTrackCapsuleNoAuthoredZones) =>
+                                let finished = geometry.method == GeometryMethod::ProjectedTrackCapsuleFinishedMaterial;
+                                let label = match (geometry.state, geometry.method) {
+                                    (CoverageState::Covered, GeometryMethod::ProjectedTrackCapsuleFinishedMaterial) =>
+                                        "Covered by the requested net's modeled finished copper",
+                                    (CoverageState::Covered, _) => "Covered by the requested net's zone fill",
+                                    (CoverageState::Uncovered, GeometryMethod::ProjectedTrackCapsuleNoAuthoredZones) =>
                                         "No authored zones on this reference layer. Draw a zone or review plane generation in Board Setup.",
-                                    CoverageState::Uncovered => "Requested net's zone fill is missing under part of the track",
-                                    CoverageState::Incomplete => "Coverage work limit reached; no verdict",
+                                    (CoverageState::Uncovered, GeometryMethod::ProjectedTrackCapsuleFinishedMaterial) =>
+                                        "Expected finished copper is not proven under part of the track",
+                                    (CoverageState::Uncovered, _) => "Requested net's zone fill is missing under part of the track",
+                                    (CoverageState::Incomplete, _) => "Coverage work limit reached; no verdict",
                                 };
                                 ui.label(label);
+                                if let Some(basis) = geometry.net_basis {
+                                    ui.label(shell::dim(match basis {
+                                        NetBasis::AcceptedBoard => "Net assignments: accepted board connectivity",
+                                        NetBasis::LegacyLiveSchematic => "Net assignments: live schematic (no accepted board update)",
+                                    }));
+                                }
+                                if let Some(basis) = geometry.fill_basis {
+                                    ui.label(shell::dim(match basis {
+                                        FillBasis::NotRequiredNoAuthoredZones => "No zones authored on this layer; no fill consulted",
+                                        FillBasis::Ready => "Uses current retained zone fill",
+                                    }));
+                                }
                                 if !geometry.matching.is_empty() {
                                     let floating = geometry.matching.iter().filter(|group| matches!(group.component, IslandComponent::Floating(_))).count();
                                     ui.label(shell::dim(format!(
@@ -380,9 +410,14 @@ impl State {
                                 }
                                 for (index, finding) in geometry.findings.iter().enumerate() {
                                     let (label, zone) = match &finding.kind {
-                                        FindingKind::MissingExpected => ("Show missing-fill range".to_owned(), None),
+                                        FindingKind::MissingExpected if finished => ("Show missing-copper range".into(), None),
+                                        FindingKind::MissingExpected => ("Show missing-fill range".into(), None),
                                         FindingKind::WrongNet { net, zone } => (format!("Reveal {} zone", display_net(*net)), Some(*zone)),
-                                        FindingKind::NoZoneFill => ("Show no-fill range".to_owned(), None),
+                                        FindingKind::NoZoneFill => ("Show no-fill range".into(), None),
+                                        FindingKind::OutsideStock => ("Show range outside board stock".into(), None),
+                                        FindingKind::DrillOpening { object } => (format!("Show drill opening · {object}"), None),
+                                        FindingKind::WrongNetCopper { net, .. } => (format!("Show {} copper", display_net(*net)), None),
+                                        FindingKind::UnresolvedCopper { .. } => ("Show copper with unresolved net".into(), None),
                                     };
                                     let handle = format!("reference_copper:locate:{}:{index}", row.reference.layer);
                                     if controls::named_button(ui, true, label, handle).clicked() {
@@ -416,14 +451,31 @@ impl State {
         if focus.is_some() {
             self.focused = focus;
         } else if self.result.as_ref().is_some_and(|(_, report)| Some(report.track) != track)
-            || self
-                .submitted
-                .is_some_and(|choice| !choice.matches(self.profile, self.manual_layer, self.manual_net.as_ref().map(ManualReferenceNet::id)))
+            || self.submitted.is_some_and(|(choice, method)| {
+                method != self.method || !choice.matches(self.profile, self.manual_layer, self.manual_net.as_ref().map(ManualReferenceNet::id))
+            })
         {
             self.focused = None;
         }
         focus
     }
+}
+
+/// One explicit method choice changes only the next check, never the board or profile.
+fn choose_method(ui: &mut Ui, current: &mut Method) {
+    let options = [(Method::ZoneFill, "Zone fill only", "zone_fill"), (Method::FinishedMaterial, "Modeled finished copper", "finished_material")];
+    let selected = options.iter().find(|(kind, _, _)| *kind == *current).map_or("Zone fill only", |(_, label, _)| *label);
+    let response = controls::Choice::from_id_salt("reference_copper:method")
+        .selected_text(selected)
+        .width(ui.available_width())
+        .show_ui(ui, |ui| {
+            for (kind, label, name) in options {
+                let option = ui.selectable_value(current, kind, label);
+                automation::publish(ui, &option, format!("reference_copper:method:{name}"));
+            }
+        })
+        .response;
+    automation::publish(ui, &response, "reference_copper:method");
 }
 
 /// Reuse the native picker row and publish the exact UUID choice, independent of its visible label.

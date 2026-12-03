@@ -1227,6 +1227,35 @@ fn named_reference_copper_check_locates_and_rejects_a_stale_fill() {
     let camera = &state.views.active.camera;
     assert!(camera.shows(crate::board_canvas::reference_range_rect(camera, egui::Rect::ZERO, region.bounds_nm)));
     assert_eq!(state.views.active.board.tracks.selected, [track].into());
+
+    // Changing the analytic method must revoke the old marker immediately, not wait for a
+    // new job. The next click reuses the exact reference layer and net, never edits the board.
+    click_handle(&mut h, "reference_copper:method");
+    click_handle(&mut h, "reference_copper:method:finished_material");
+    let state = h.state();
+    assert!(state.views.active.board.reference_check.location(&state.session, target, Some(track)).is_none());
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":locate})).is_err());
+    let mut finished_request = request.clone();
+    finished_request["method"] = json!("finished_material");
+    let finished = execute(&mut h, CHECK, finished_request);
+    let geometry = &finished["reference_copper"]["references"][0]["geometry"];
+    assert_eq!(geometry["method"], "projected_track_capsule_finished_material", "{finished}");
+    assert_eq!(geometry["state"], "uncovered", "{finished}");
+    click_handle(&mut h, "reference_copper:check");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while command(&mut h, "ui.at", json!({"window":0,"handle":locate})).is_err() {
+        assert!(Instant::now() < deadline, "Finished copper result did not expose a range");
+        tick(&mut h);
+        std::thread::yield_now();
+    }
+    click_handle(&mut h, &locate);
+    let state = h.state();
+    let marker = state.views.active.board.reference_check.location(&state.session, target, Some(track)).unwrap();
+    assert_eq!(json!(marker.bounds_nm), geometry["findings"][0]["bounds_nm"]);
+    assert_eq!(state.session.revision(), revision);
+    assert_eq!(encode_documents(state.session.snapshot().unwrap()).unwrap(), before);
+    click_handle(&mut h, "reference_copper:method");
+    click_handle(&mut h, "reference_copper:method:zone_fill");
     execute(&mut h, UNFILL_ZONES, json!({"board":board}));
     let state = h.state();
     assert!(state.views.active.board.reference_check.location(&state.session, target, Some(track)).is_none());
