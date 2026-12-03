@@ -71,7 +71,9 @@ middle of the gap between the nearest copper of its two objects, an `outside_boa
 finding's is a point of the copper that is off the board, and an `edge_clearance`
 finding's is the middle of the gap to the nearest board edge, or where the copper crosses
 it. Findings about a filled zone use the zone's first outline point, or the other
-object's reference point for a zone-to-object clearance. Saved board defaults apply unless a request supplies a
+object's reference point for a zone-to-object clearance; a `zone_fabrication` finding,
+retained fill that fabrication export cannot write as Gerber regions, marks the offending
+feature. Saved board defaults apply unless a request supplies a
 supported hard-limit override; authored minimums can only tighten upward and
 maximums downward. The report includes per-property `sources`. Kinds are `short`,
 `clearance`, `track_width`, `via_diameter`, `via_drill`, `annular_ring`, `unconnected`,
