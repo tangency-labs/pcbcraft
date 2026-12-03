@@ -1178,6 +1178,9 @@ impl PcbApp {
             if let Some(symbol) = item.symbol() {
                 crate::library_preview::workspace_symbol(ui, &symbol, &mut state.symbol_camera);
                 chrome::detail(ui, "Units", &symbol.units().len().to_string());
+                if let Some(source) = &symbol.source {
+                    chrome::detail(ui, "Source", &source.reference);
+                }
             }
             if let Some(footprint) = item.footprint() {
                 crate::library_preview::workspace_footprint(ui, &footprint, &mut state.footprint_camera);
