@@ -98,6 +98,15 @@ isn't on your PATH, set its command to the full path of the binary in
 `target/debug`. Close the setup dialog before editing. The copied configuration
 grants access to this window until you disable the connection or close the app.
 
+The editor answers most requests within two seconds. Work it runs on a background
+worker while the window keeps responding gets up to ten minutes: `pcb.check_design`,
+prepared copper edits, `pcb.apply_footprint_revision` and `schematic.complete_packages`.
+The copied configuration passes `--wait 630`, so the client outlasts that wait. If such a job
+does not finish in time, the reply is `cancelled` with the wait in `details.wait_s`, and
+nothing changed. Any other request that runs out of time closes without a reply, which the
+client reports as `no_reply`, because it may already have run. If you start the server by
+hand with a shorter `--wait`, a long design check can end in `no_reply` before the editor answers.
+
 For a quick check, open `crates/app/tests/fixtures/split/two-resistors/project.json`. Use
 `inspect_project` to get R1's symbol ID and the current revision. Call `execute`
 with `schematic.move_symbol` and pass the ID as `symbol`, coordinates as integer
