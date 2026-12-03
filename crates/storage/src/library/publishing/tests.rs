@@ -273,3 +273,13 @@ fn create_in_an_empty_folder_does_not_need_a_readable_parent() {
     result.unwrap();
     assert!(chosen.join("library.json").is_file());
 }
+
+/// A filesystem root has no parent or folder name, but may still be chosen as an existing
+/// folder: it reaches the emptiness check instead of being refused for its shape (#728 review).
+#[cfg(unix)]
+#[test]
+fn a_chosen_root_is_judged_as_an_existing_folder() {
+    let manifest = new_library("root-library", "Root library", "MIT OR Apache-2.0").unwrap();
+    let refusal = create(std::path::Path::new("/"), &manifest).unwrap_err();
+    assert!(refusal.contains("empty folder"), "{refusal}");
+}
