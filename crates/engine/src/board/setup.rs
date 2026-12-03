@@ -747,8 +747,9 @@ impl Session {
     /// Create the initial topology once. Populated boards require explicit opt-in to resolve
     /// existing ComponentSide/AllCopper bindings through the engine's front/all-copper rules;
     /// marker-only pads remain markers. Placements, definitions and mappings are unchanged.
-    /// Existing technical drawing layers, including the Board Outline layer a board created without
-    /// a setup reports, are promoted with their original identities. Optional
+    /// Without a supplied `setup`, existing technical drawing layers, including the Board Outline
+    /// layer a board created without a setup reports, are promoted with their original
+    /// identities; a supplied setup is adopted as given, so the caller keeps those IDs. Optional
     /// silkscreen settings and a supplied complete setup draft are validated before publication;
     /// occupied drawing layers must remain valid in the adopted catalog.
     pub(crate) fn initialize_board_setup(&mut self, params: &Value) -> Result<(), CommandError> {

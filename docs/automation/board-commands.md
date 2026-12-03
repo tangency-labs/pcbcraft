@@ -11,10 +11,11 @@ also when `inspect: false` reduces the reply to the revision. Call
 and the current `expected_revision` next. A board created with `setup` already has
 its layers and its reply has no `next`.
 
-Initializing the setup keeps the IDs of the technical layers the board already
-reports, including the Board Outline layer, so outline drawings stay on it and an
-ID read before initializing still addresses the same layer. Only the board
-document changes.
+When `setup` is omitted, initializing keeps the IDs of the technical layers the
+board already reports, including the Board Outline layer, so outline drawings stay
+on it and an ID read before initializing still addresses the same layer. A
+complete `setup` supplied by the caller is adopted as given: keep those layer IDs
+in it to preserve them. Only the board document changes.
 
 ## Placement origin
 
