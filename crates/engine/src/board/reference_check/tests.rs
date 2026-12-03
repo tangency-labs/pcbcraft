@@ -7,7 +7,7 @@ use crate::{
         fill::UNFILL_ZONES,
         setup::LayerPurpose,
         track::tests::view,
-        zones::{ADD_ZONE, Connection, Options},
+        zones::{ADD_ZONE, Connection, Options, SET_ZONE},
     },
     persistence::encode_documents,
 };
@@ -487,6 +487,119 @@ fn finished_foreign_arc_cannot_erase_proved_deficit() {
     let row = &reply["reference_copper"]["references"][0];
     assert_eq!(row["status"], "unavailable", "{row}");
     assert!(row["reason"].as_str().unwrap().contains("circular routed copper"));
+}
+
+/// A deferred retained zone and independently seeded strip can jointly prove coverage even
+/// with overlapping circular copper. The same arc is unsupported if the proof needs its material.
+#[test]
+fn finished_mixed_coverage_distinguishes_redundant_and_required_arc() {
+    let (mut s, layers, nets, _, _) = strip_fixture();
+    let board = view(&s).target.board;
+    let [front, l2, ..] = layers;
+    let net = nets[0];
+    let project = s.project().unwrap();
+    let target = json!({"kind":"persistent","project":project.id,"scope":project.net_scope(),"net":net});
+    let point = |x_nm: i64, y_nm: i64| json!({"x_nm":x_nm,"y_nm":y_nm});
+    let y = 16_000_000;
+    for (layer, start, end, width) in [(front, 6_000_000, 10_000_000, 250_000), (l2, 9_000_000, 10_800_000, 500_000)] {
+        edit(&mut s, ADD_TRACKS, json!({"board":board,"layer":layer,"width_nm":width,"points":[point(start,y),point(end,y)]}));
+    }
+    let signal = view(&s).tracks().iter().find(|track| track.layer == front && track.start.y_nm == y).unwrap().id;
+    // The through bores are outside the projection; each via seeds only its own routed copper.
+    for x in [5_000_000, 10_800_000] {
+        edit(&mut s, "pcb.add_via", json!({"board":board,"at":point(x,y),"via_diameter_nm":600_000,"via_drill_nm":300_000,"target":target}));
+    }
+    let rectangle = |left, right| [point(left, 15_500_000), point(right, 15_500_000), point(right, 16_500_000), point(left, 16_500_000)];
+    edit(
+        &mut s,
+        ADD_ZONE,
+        json!({"board":board,"layer":l2,"target":target,"points":rectangle(5_600_000,9_100_000),
+        "options":Options{connection:Connection::Solid,..Options::default()}}),
+    );
+    let zone = view(&s).zones()[0].id;
+    let set_zone = |s: &mut Session, left, right| edit(s, SET_ZONE, json!({"board":board,"zone":zone,"points":rectangle(left,right)}));
+    let check = |s: &mut Session| {
+        let fill_status = s.execute("pcb.refill_zones", &json!({"board":board})).unwrap();
+        assert_eq!(fill_status["zone_fill"]["result"]["state"], "ready", "{fill_status:#}");
+        let (generation, _) = view(s).completed_zone_fill().unwrap();
+        let params = finished(s, signal, json!({"below":{"layer":l2,"net":net}}));
+        let run = |s: &mut Session, params: &Value| {
+            let reply = s.execute(CHECK, params).unwrap();
+            let report = &reply["reference_copper"];
+            assert_eq!(reply["revision"], params["expected_revision"], "{reply:#}");
+            assert_eq!(report["track"], json!(signal), "{report:#}");
+            assert_eq!(report["fill_generation"], generation, "{report:#}");
+            let rows = report["references"].as_array().unwrap();
+            assert_eq!(rows.len(), 1, "{report:#}");
+            assert_eq!(rows[0]["reference"], params["references"]["below"], "{report:#}");
+            rows[0].clone()
+        };
+        let finished = run(s, &params);
+        let mut zone_params = params;
+        zone_params["method"] = json!(Method::ZoneFill);
+        let zone = run(s, &zone_params);
+        assert_eq!(zone["status"], "evaluated", "{zone:#}");
+        assert_eq!(zone["geometry"]["method"], "projected_track_capsule_zone_fill", "{zone:#}");
+        (finished, zone["geometry"].clone())
+    };
+    let evaluated = |row: &Value, state| {
+        assert_eq!(row["status"], "evaluated", "{row:#}");
+        assert_eq!(row["geometry"]["method"], "projected_track_capsule_finished_material", "{row:#}");
+        assert_eq!(row["geometry"]["net_basis"], "accepted_board", "{row:#}");
+        assert_eq!(row["geometry"]["fill_basis"], "ready", "{row:#}");
+        assert_eq!(row["geometry"]["state"], state, "{row:#}");
+    };
+    let (no_arc, zone_only) = check(&mut s);
+    assert_eq!(zone_only["state"], "uncovered", "{zone_only:#}");
+    evaluated(&no_arc, "covered");
+    assert_eq!(no_arc["geometry"]["findings"], json!([]));
+
+    // Shifting only the left edge exposes the signal's left cap; no ordinary strip reaches it.
+    set_zone(&mut s, 6_100_000, 9_100_000);
+    let (left_gap, _) = check(&mut s);
+    evaluated(&left_gap, "uncovered");
+    let findings = left_gap["geometry"]["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1, "{left_gap:#}");
+    assert_eq!(findings[0]["kind"], "missing_expected", "{left_gap:#}");
+    assert!((findings[0]["bounds_nm"][2].as_f64().unwrap() - 6_100_000.).abs() <= 1., "{left_gap:#}");
+
+    // This 0.7 mm stroke overlaps the projection and reaches the missing cap. Add it last
+    // because straight route commands require a linear board.
+    let arc = json!({"id":Uuid::from_u128(0x2309),"layer":l2,"width_nm":700_000,
+        "center":point(5_000_000,19_000_000),"start":point(5_000_000,y),"end":point(8_000_000,19_000_000),"direction":"clockwise"});
+    let add_arc = |s: &mut Session| edit(s, SET_ARCS, json!({"board":board,"arcs":[arc]}));
+    let set_zone_with_arc = |s: &mut Session, left, right| {
+        // Existing zone edits require a linear board. Restore the same arc after editing.
+        edit(s, SET_ARCS, json!({"board":board,"arcs":[]}));
+        set_zone(s, left, right);
+        add_arc(s);
+    };
+    add_arc(&mut s);
+    let (required, shifted_zone_only) = check(&mut s);
+    assert_eq!(shifted_zone_only["state"], "uncovered", "{shifted_zone_only:#}");
+    assert_eq!(required["status"], "unavailable", "{required:#}");
+    assert!(required["reason"].as_str().unwrap().contains("circular routed copper"), "{required:#}");
+    assert!(required.get("geometry").is_none(), "{required:#}");
+
+    // An enclosing zone covers before ordinary processing. Restore the partial zone next to
+    // exercise the case where neither the retained zone nor the straight strip suffices alone.
+    set_zone_with_arc(&mut s, 5_600_000, 10_400_000);
+    let (enclosing, enclosing_zone_only) = check(&mut s);
+    assert_eq!(enclosing_zone_only["state"], "covered", "{enclosing_zone_only:#}");
+    evaluated(&enclosing, "covered");
+    set_zone_with_arc(&mut s, 5_600_000, 9_100_000);
+    let (redundant, redundant_zone_only) = check(&mut s);
+    assert_eq!(redundant_zone_only["state"], "uncovered", "{redundant_zone_only:#}");
+    assert_eq!(redundant, no_arc, "Adding a redundant overlapping arc must not erase the supported proof.");
+
+    // Leave a gap beyond x=8.6 mm, clear of the full arc envelope ending at x=8.35 mm.
+    set_zone_with_arc(&mut s, 5_600_000, 8_600_000);
+    let (remote_gap, _) = check(&mut s);
+    evaluated(&remote_gap, "uncovered");
+    let findings = remote_gap["geometry"]["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1, "{remote_gap:#}");
+    assert_eq!(findings[0]["kind"], "missing_expected", "{remote_gap:#}");
+    assert!(findings[0]["bounds_nm"][0].as_f64().unwrap() > 8_350_000., "{remote_gap:#}");
 }
 
 /// Adding only reachable ordinary copper outside the projected track must not exhaust the

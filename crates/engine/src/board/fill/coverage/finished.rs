@@ -166,15 +166,27 @@ fn prove(
             break;
         }
     }
-    // Use only accepted singleton material; a clearance option, conflict, or unrelated zone
-    // component is not a substitute for ownership. No second contact graph is built.
+    // Use only accepted singleton material. A circular operand (or a circular edge in its
+    // ownership proof) cannot contribute, but may turn out not to be needed. Keep the bounds
+    // of the attempted contributor, not the bounds of an arc elsewhere in its contact group.
+    let mut unresolved = Vec::new();
     for &node in &ordinary {
         if inside.is_empty() {
             break;
         }
         let item = &geometry.items[node];
-        if near(bounds(&inside)?, item.contour.bounds()) && ownership.net(node, Some(reference.net), budget)? == Some(reference.net) {
-            inside = budget.boolean(&inside, &contour_region(&item.contour)?, Operation::Difference)?;
+        let envelope = item.contour.bounds();
+        if !near(bounds(&inside)?, envelope) {
+            continue;
+        }
+        let operand = ownership
+            .net(node, Some(reference.net), budget)
+            .and_then(|net| if net == Some(reference.net) { contour_region(&item.contour).map(Some) } else { Ok(None) });
+        match operand {
+            Ok(Some(material)) => inside = budget.boolean(&inside, &material, Operation::Difference)?,
+            Ok(None) => (),
+            Err(Stop::UnsupportedCircularContour) => unresolved.push(envelope),
+            Err(error) => return Err(error),
         }
     }
     for material in deferred {
@@ -183,6 +195,16 @@ fn prove(
         }
         if near(bounds(&inside)?, bounds(material)?) {
             inside = budget.boolean(&inside, material, Operation::Difference)?;
+        }
+    }
+    budget.sample()?;
+    if !unresolved.is_empty() && !inside.is_empty() {
+        let residual = bounds(&inside)?;
+        for envelope in unresolved {
+            budget.sample()?;
+            if near(residual, envelope) {
+                return Err(Stop::UnsupportedCircularContour);
+            }
         }
     }
     report.state = if inside.is_empty() && !any_physical_deficit { State::Covered } else { State::Uncovered };
@@ -268,8 +290,16 @@ struct Ownership<'a> {
     recesses: &'a [Contour],
     geometry: &'a BoardGeometry,
     view: BoardView<'a>,
-    certified_groups: BTreeMap<usize, bool>,
+    certified_groups: BTreeMap<usize, GroupCertificate>,
     plated_index: OnceCell<Tree>,
+}
+
+/// Immutable outcome of checking a group's inherited ownership. Transient failures do not
+/// belong in this cache; an unsupported circular edge must not be retried for every member.
+#[derive(Clone, Copy)]
+enum GroupCertificate {
+    Intact(bool),
+    UnsupportedCircular,
 }
 
 impl Ownership<'_> {
@@ -282,15 +312,21 @@ impl Ownership<'_> {
             return Ok(None);
         }
         if let Some(group) = nets.inherited_groups[node] {
-            let intact = if let Some(&intact) = self.certified_groups.get(&group) {
-                intact
+            let certificate = if let Some(&certificate) = self.certified_groups.get(&group) {
+                certificate
             } else {
-                let intact = self.group_intact(group, budget)?;
-                self.certified_groups.insert(group, intact);
-                intact
+                let certificate = match self.group_intact(group, budget) {
+                    Ok(intact) => GroupCertificate::Intact(intact),
+                    Err(Stop::UnsupportedCircularContour) => GroupCertificate::UnsupportedCircular,
+                    Err(error) => return Err(error),
+                };
+                self.certified_groups.insert(group, certificate);
+                certificate
             };
-            if !intact {
-                return Ok(None);
+            match certificate {
+                GroupCertificate::Intact(true) => (),
+                GroupCertificate::Intact(false) => return Ok(None),
+                GroupCertificate::UnsupportedCircular => return Err(Stop::UnsupportedCircularContour),
             }
         }
         Ok(net)
