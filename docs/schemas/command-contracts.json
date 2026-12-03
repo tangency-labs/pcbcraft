@@ -3788,6 +3788,12 @@
           },
           "current": {
             "additionalProperties": false,
+            "examples": [
+              {
+                "unit": "A",
+                "value": "0.3"
+              }
+            ],
             "properties": {
               "unit": {
                 "const": "A"
@@ -3925,6 +3931,12 @@
           },
           "temperature_rise": {
             "additionalProperties": false,
+            "examples": [
+              {
+                "unit": "K",
+                "value": "10"
+              }
+            ],
             "properties": {
               "unit": {
                 "const": "K"
@@ -3963,6 +3975,12 @@
               "properties": {
                 "current": {
                   "additionalProperties": false,
+                  "examples": [
+                    {
+                      "unit": "A",
+                      "value": "0.3"
+                    }
+                  ],
                   "properties": {
                     "unit": {
                       "const": "A"
@@ -4009,6 +4027,12 @@
           },
           "max_drop": {
             "additionalProperties": false,
+            "examples": [
+              {
+                "unit": "V",
+                "value": "0.02"
+              }
+            ],
             "properties": {
               "unit": {
                 "const": "V"
@@ -4164,6 +4188,12 @@
           },
           "temperature_rise": {
             "additionalProperties": false,
+            "examples": [
+              {
+                "unit": "K",
+                "value": "10"
+              }
+            ],
             "properties": {
               "unit": {
                 "const": "K"

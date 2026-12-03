@@ -118,6 +118,13 @@ The analysis request takes an addressed board, one scoped net target — persist
 derived — a source pad, one to sixty-four load pads with their currents, the
 allowed temperature rise, and an optional `max_drop` limit in volts.
 
+Send the `value` as a [canonical decimal string](../libraries/part-schema.md#canonical-quantities)
+with its exact base `unit`: `A` for load current, `K` for temperature rise and
+`V` for the drop limit. For example, send `"0.3"`, not `"0.300"` or the JSON
+number `0.3`. To convert padded or SI-prefixed text, call `library.parse_quantity`
+with `{"quantity":"voltage","value":"20 mV"}` (use `"current"` for `"300 mA"`).
+Copy only the returned `value` and `unit` into the analysis request, not `type`.
+
 ```json
 {
   "command": "pcb.analyze_voltage_drop",

@@ -311,55 +311,59 @@ impl BoardView<'_> {
     }
 }
 
-/// Parse one `{value, unit}` parameter as an exact canonical decimal in the
-/// quantity's base unit and return its numeric value.
-///
-/// Only the base-unit spelling is accepted, matching the authored-intent
-/// command's quantity convention; callers scale before sending.
-fn quantity_value(params: &Value, name: &str, quantity: Quantity) -> Result<f64, CommandError> {
-    let input = params.get(name).ok_or_else(|| CommandError::InvalidParams(format!("A {name} quantity is required.")))?;
-    let value = input
-        .get("value")
-        .and_then(Value::as_str)
-        .ok_or_else(|| CommandError::InvalidParams(format!("The {name} quantity needs an exact decimal value.")))?;
-    let unit =
-        input.get("unit").and_then(Value::as_str).ok_or_else(|| CommandError::InvalidParams(format!("The {name} quantity needs its unit.")))?;
-    if unit != quantity.unit() || !decimal(value) {
-        return Err(CommandError::InvalidParams(format!("Expected an exact canonical decimal in {}.", quantity.unit())));
+/// Decode the request's canonical base-unit spelling. Normalization is a separate command.
+fn canonical_input(input: &Value, quantity: Quantity) -> Result<&str, &'static str> {
+    let value = input.get("value").and_then(Value::as_str).filter(|value| decimal(value)).ok_or(
+        "needs a canonical decimal string for `value` (no exponent, leading plus, redundant leading zeros or trailing fractional zeros). Use `library.parse_quantity` to normalize, then copy only `value` and `unit`.",
+    )?;
+    if input.get("unit").and_then(Value::as_str) != Some(quantity.unit()) {
+        return Err(
+            "needs the exact base `unit` shown in the command schema. Use `library.parse_quantity` to convert compatible units, then copy only `value` and `unit`.",
+        );
     }
-    let parsed: f64 = value.parse().map_err(|_| CommandError::InvalidParams(format!("The {name} quantity is out of range.")))?;
-    if !parsed.is_finite() {
-        return Err(CommandError::InvalidParams(format!("The {name} quantity is out of range.")));
-    }
-    Ok(parsed)
+    Ok(value)
 }
 
-/// Describe the `{value, unit}` shape of one typed quantity parameter.
-fn quantity_schema(unit: &str) -> Value {
+/// Decode a canonical base-unit parameter and convert it to a finite solver input.
+fn quantity_value(params: &Value, name: &str, quantity: Quantity) -> Result<f64, CommandError> {
+    let value = canonical_input(&params[name], quantity).map_err(|reason| CommandError::InvalidParams(format!("`{name}` {reason}")))?;
+    value
+        .parse::<f64>()
+        .ok()
+        .filter(|parsed| parsed.is_finite())
+        .ok_or_else(|| CommandError::InvalidParams(format!("The {name} quantity is out of range.")))
+}
+
+/// Advertise the canonical spelling with an example, without changing the accepted schema.
+fn quantity_schema(quantity: Quantity, example: &str) -> Value {
+    let unit = quantity.unit();
     json!({"type":"object","additionalProperties":false,"required":["value","unit"],"properties":{
-        "value":{"type":"string","maxLength":38},
+        "value":{
+            "type":"string","maxLength":38,
+            "description":format!("Exact canonical decimal string in {unit}: no exponent, leading plus, redundant leading zeros or trailing fractional zeros. Zero is written as \"0\". Use `library.parse_quantity` to normalize a quantity, then copy only `value` and `unit`."),
+        },
         "unit":{"const":unit}
-    }})
+    },"examples":[{"value":example,"unit":unit}]})
 }
 
 /// Validate the requested-current parameter shape independently of a project.
 pub(crate) fn validate_current(value: &Value) -> Result<(), &'static str> {
-    validate_quantity(value, Quantity::Current)
+    canonical_input(value, Quantity::Current).map(|_| ())
 }
 
 /// Validate the temperature-rise parameter shape independently of a project.
 pub(crate) fn validate_temperature(value: &Value) -> Result<(), &'static str> {
-    validate_quantity(value, Quantity::Temperature)
+    canonical_input(value, Quantity::Temperature).map(|_| ())
 }
 
 /// Describe the requested-current parameter for the command catalog.
 pub(crate) fn current_schema() -> Value {
-    quantity_schema(Quantity::Current.unit())
+    quantity_schema(Quantity::Current, "0.3")
 }
 
 /// Describe the temperature-rise parameter for the command catalog.
 pub(crate) fn temperature_schema() -> Value {
-    quantity_schema(Quantity::Temperature.unit())
+    quantity_schema(Quantity::Temperature, "10")
 }
 
 /// Describe the load-pad list for the command catalog.
@@ -378,27 +382,21 @@ pub(crate) fn validate_loads(value: &Value) -> Result<(), &'static str> {
         if crate::board::track::pad_address(load.get("target").unwrap_or(&Value::Null)).is_none() {
             return Err("each load needs a footprint and pad number");
         }
-        if validate_current(load.get("current").unwrap_or(&Value::Null)).is_err() {
-            return Err("each load needs an exact decimal current in A");
-        }
+        validate_current(&load["current"]).map_err(|_| {
+            "requires each load's `current` as a canonical decimal string in A (e.g. `0.3`, not `0.300`). Use `library.parse_quantity` with `quantity` set to `current`, then copy only `value` and `unit`."
+        })?;
     }
     Ok(())
 }
 
 /// Describe the optional drop limit for the command catalog.
 pub(crate) fn drop_limit_schema() -> Value {
-    quantity_schema(Quantity::Voltage.unit())
+    quantity_schema(Quantity::Voltage, "0.02")
 }
 
 /// Validate the optional drop limit shape independently of a project.
 pub(crate) fn validate_drop_limit(value: &Value) -> Result<(), &'static str> {
-    validate_quantity(value, Quantity::Voltage)
-}
-
-fn validate_quantity(value: &Value, quantity: Quantity) -> Result<(), &'static str> {
-    let value_ok = value.get("value").and_then(Value::as_str).is_some_and(decimal);
-    let unit_ok = value.get("unit").and_then(Value::as_str) == Some(quantity.unit());
-    if value_ok && unit_ok { Ok(()) } else { Err("requires an exact decimal value with the expected base unit") }
+    canonical_input(value, Quantity::Voltage).map(|_| ())
 }
 
 impl Session {

@@ -446,7 +446,7 @@ mod command {
         use crate::{
             ADD_TRACKS, REFILL_ZONES, SET_BOARD_SETUP,
             board::{
-                power::resolve_net_membership,
+                power::{TRACK_CAPACITY, VOLTAGE_DROP, resolve_net_membership},
                 track::tests::{copper_layers, routed_fixture, view},
             },
             nets::{ClassTarget, State},
@@ -532,6 +532,69 @@ mod command {
                 &json!({"target":target,"source":source,"loads":load_values,
                     "temperature_rise":{"value":"10","unit":"K"},"max_drop":{"value":"0.01","unit":"V"}}),
             )
+        }
+
+        /// Discovery shows how to supply canonical inputs. Refusals identify the value to
+        /// normalize without silently accepting alternate spellings or modifying history.
+        #[test]
+        fn power_quantity_discovery_and_refusal_preserve_canonical_inputs() {
+            use crate::{CommandError, command, library::sources::PARSE_QUANTITY};
+
+            let drop = command(VOLTAGE_DROP).unwrap().to_json();
+            let params = &drop["params"]["properties"];
+            let capacity = command(TRACK_CAPACITY).unwrap().to_json();
+            let capacity_params = &capacity["params"]["properties"];
+            let current = &params["loads"]["items"]["properties"]["current"];
+            assert_eq!(current["examples"], capacity_params["current"]["examples"]);
+            assert_eq!(params["temperature_rise"]["examples"], capacity_params["temperature_rise"]["examples"]);
+            for (schema, unit, value) in [(current, "A", "0.3"), (&params["max_drop"], "V", "0.02"), (&params["temperature_rise"], "K", "10")] {
+                assert_eq!(schema["examples"], json!([{"value":value, "unit":unit}]));
+                let guidance = schema["properties"]["value"]["description"].as_str().unwrap();
+                assert!(
+                    guidance.contains("canonical decimal string")
+                        && guidance.contains("trailing fractional zeros")
+                        && guidance.contains(PARSE_QUANTITY)
+                );
+            }
+
+            let (mut session, source, load, target, _) = routed_path();
+            let before = session.inspect();
+            let mut request = json!({
+                "target": target, "source": source, "loads": [{"target":load,"current":{"value":"0.300","unit":"A"}}],
+                "temperature_rise":{"value":"10","unit":"K"}, "max_drop":{"value":"0.020","unit":"V"}
+            });
+            let assert_refused = |session: &mut crate::Session, request: &Value, field: &str| {
+                let Err(CommandError::InvalidParams(reason)) = session.execute(VOLTAGE_DROP, request) else {
+                    panic!("expected invalid power input for {field}: {request}");
+                };
+                assert!(reason.contains(field) && reason.contains(PARSE_QUANTITY), "{reason}");
+                assert_eq!(session.inspect(), before);
+            };
+            assert_refused(&mut session, &request, "`loads`");
+            for invalid in [json!(0.3), json!("0.30"), json!("3e-1"), json!("+0.3"), json!("00.3"), json!("-0")] {
+                request["loads"][0]["current"]["value"] = invalid;
+                assert_refused(&mut session, &request, "`current`");
+            }
+            request["loads"][0]["current"] = json!({"value":"300","unit":"mA"});
+            assert_refused(&mut session, &request, "`current`");
+
+            let normalize = |session: &mut crate::Session, quantity: &str, text: &str| {
+                let parsed = session.execute(PARSE_QUANTITY, &json!({"quantity":quantity,"value":text})).unwrap();
+                json!({"value":parsed["value"],"unit":parsed["unit"]})
+            };
+            request["loads"][0]["current"] = normalize(&mut session, "current", "0.300 A");
+            assert_refused(&mut session, &request, "`max_drop`");
+            request["max_drop"] = normalize(&mut session, "voltage", "20 mV");
+            request["temperature_rise"]["value"] = json!("10.0");
+            assert_refused(&mut session, &request, "`temperature_rise`");
+            request["temperature_rise"] = normalize(&mut session, "temperature", "10.0 K");
+
+            let reply = session.execute(VOLTAGE_DROP, &request).unwrap();
+            let report = &reply["voltage_drop"];
+            assert_eq!(report["status"], "calculated");
+            assert_eq!(report["loads"][0]["current"], json!({"value":"0.3", "unit":"A", "provenance":"request"}));
+            assert_eq!(report["max_drop"], json!({"value":"0.02", "unit":"V", "provenance":"request"}));
+            assert_eq!(session.inspect(), before);
         }
 
         /// A context supplies accepted pad identities, even for an unrouted pad. Its returned
