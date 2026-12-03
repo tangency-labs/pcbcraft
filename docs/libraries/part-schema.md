@@ -347,6 +347,13 @@ Canonical record readers reject noncanonical decimal/unit spellings such as
 operation. This prevents two saved records from expressing 0.1 Ω as different
 quantities merely because they were entered or displayed at different scales.
 
+A refused value names its parameter and quotes the canonical spelling to store,
+for example `Fixed parameter vendor:voltage (unit "V"): Quantity value "1.0" is
+not a canonical decimal; write "1"`. `library.check` refuses the part document
+with that reason, `library.load_source` lists it under the source's `problems`,
+and `library.resolve_part` for the part's revision reports it after
+`Unavailable Part <library>/<id> r<revision>:`.
+
 ## Validation and original example
 
 JSON Schema enforces record structure, field ownership, scalar bounds and
