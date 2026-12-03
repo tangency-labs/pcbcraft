@@ -404,9 +404,8 @@ impl State {
         (self.open && source.target() == board && source.is_current(session) && self.matches_submission(selection)).then_some(self.focused).flatten()
     }
 
-    /// Revoke a still-running Web reservation before polling, even if the canvas changed
-    /// selection after drawing the card on this pass.
-    #[cfg(target_arch = "wasm32")]
+    /// Revoke an unpublished check before polling, even if the canvas changed selection
+    /// after drawing the card on this pass. A previously published report remains source-gated.
     pub(super) fn cancel_changed_selection(&mut self, selection: Option<Selection>) -> bool {
         if self.waiting && !self.matches_submission(selection) {
             self.cancel();
@@ -976,6 +975,103 @@ fn net_name(nets: &[(Uuid, String)], net: Uuid) -> Option<&str> {
 mod tests {
     use super::*;
     use pcbcraft_engine::board::{fill::coverage::MatchingComponent, reference_intent::ReferenceTarget};
+
+    /// A real canvas pick in the publication pass must retire an unfinished check, even when
+    /// the document and Ready fill stay fixed. Completed current reports are a separate case.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn native_reference_check_retires_pending_submission_on_canvas_pick() {
+        use egui_kittest::kittest::Queryable;
+        use pcbcraft_engine::{ADD_TRACKS, REFILL_ZONES, persistence::encode_documents, schematic::Point};
+
+        let mut h = crate::tests::fill_harness();
+        h.set_size(egui::vec2(1600., 1050.));
+        let target = h.state().views.active.board.target.unwrap();
+        let view = h.state().session.project().unwrap().board_view(target).unwrap();
+        let zone = &view.zones()[0];
+        let (reference, net) = (zone.layer, zone.net);
+        let signal = view.setup().unwrap().copper_stack().last().unwrap().layer;
+        let points = |y_nm| [Point { x_nm: 2_000_000, y_nm }, Point { x_nm: 5_000_000, y_nm }];
+        for y in [-2_000_000, 2_000_000] {
+            let session = &mut h.state_mut().session;
+            session
+                .apply(
+                    ADD_TRACKS,
+                    &json!({"board":target.board,"layer":signal,"width_nm":250_000,"points":points(y),"expected_revision":session.revision()}),
+                )
+                .unwrap();
+        }
+        h.state_mut().session.execute(REFILL_ZONES, &json!({"board":target.board})).unwrap();
+        let view = h.state().session.project().unwrap().board_view(target).unwrap();
+        let [a, b] = [-2_000_000, 2_000_000].map(|y| view.tracks().iter().find(|track| track.start.y_nm == y).unwrap().id);
+        {
+            let board = &mut h.state_mut().views.active.board;
+            board.reference_check.open = true;
+            board.set_layer(&signal.to_string(), true, Some(true));
+            board.tracks.selected = [a].into();
+        }
+        h.run();
+        let app = h.state_mut();
+        let card = &mut app.views.active.board.reference_check;
+        card.manual_layer = Some(reference);
+        card.manual_net = ManualReferenceNet::choose(app.session.project().unwrap().board_view(target).unwrap(), net);
+        assert!(card.manual_net.is_some());
+        h.run();
+
+        let revision = h.state().session.revision();
+        let bytes = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+        let (generation, fill) = h.state().session.project().unwrap().board_view(target).unwrap().completed_zone_fill().unwrap();
+        let position = |h: &egui_kittest::Harness<'_, crate::PcbApp>, y_nm| {
+            let canvas = h.get_by_label("PCB canvas").rect();
+            h.state().views.active.camera.screen(Point { x_nm: 3_500_000, y_nm }, canvas)
+        };
+        let submission = Submission::Track { track: a, choice: Choice::Manual { layer: reference, net, above: true }, method: Method::ZoneFill };
+        let pos = position(&h, 2_000_000);
+        h.hover_at(pos);
+        h.run();
+        let app = h.state_mut();
+        app.views.active.board.reference_check.run(&app.session, target, submission);
+        assert!(app.views.active.board.reference_check.pending());
+        // Feed the click in one application pass. Harness::event steps each queued event
+        // separately, which would allow a poll before the canvas commits the pick.
+        h.input_mut().events.extend([true, false].map(|pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }));
+        h.step();
+        let app = h.state();
+        assert_eq!(app.views.active.board.tracks.selected, [b].into(), "test must select B on the real canvas");
+        assert_eq!(app.session.revision(), revision);
+        let (after, after_fill) = app.session.project().unwrap().board_view(target).unwrap().completed_zone_fill().unwrap();
+        assert_eq!(after, generation);
+        assert!(std::sync::Arc::ptr_eq(&fill, &after_fill));
+        let card = &app.views.active.board.reference_check;
+        assert!(!card.pending());
+        assert!(card.result.is_none(), "the unpublished A report must be retired on the B pick");
+
+        let pos = position(&h, -2_000_000);
+        crate::tests::click_canvas_at(&mut h, pos);
+        let app = h.state_mut();
+        assert_eq!(app.views.active.board.tracks.selected, [a].into());
+        assert!(app.views.active.board.reference_check.result.is_none());
+        app.views.active.board.reference_check.run(&app.session, target, submission);
+        h.run();
+        let app = h.state();
+        let (_, CardReport::Track(report)) = app.views.active.board.reference_check.result.as_ref().unwrap() else { panic!("real track report") };
+        assert_eq!(report.track, a);
+        assert_eq!(report.fill_generation, Some(generation));
+        let pos = position(&h, 2_000_000);
+        crate::tests::click_canvas_at(&mut h, pos);
+        assert_eq!(h.state().views.active.board.tracks.selected, [b].into());
+        let pos = position(&h, -2_000_000);
+        crate::tests::click_canvas_at(&mut h, pos);
+        let app = h.state();
+        assert_eq!(app.views.active.board.tracks.selected, [a].into());
+        assert!(app.views.active.board.reference_check.result.is_some(), "a report published before switching is still current");
+        assert_eq!(encode_documents(app.session.snapshot().unwrap()).unwrap(), bytes);
+    }
 
     /// Equal counts (or equal numeric IDs from different namespaces) cannot stand in for a group.
     #[test]

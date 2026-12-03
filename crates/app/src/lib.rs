@@ -3148,14 +3148,19 @@ impl PcbApp {
         let visible = self.views.hosts.get(&editor_layout::HostId::ROOT).filter(|_| !self.home).map(|host| host.layout.visible_views());
         for view in self.views.all_mut() {
             #[cfg(target_arch = "wasm32")]
-            if view.board.reference_check.pending() {
-                if view.workspace != Workspace::Board || !visible.as_ref().is_some_and(|ids| ids.contains(&view.id())) {
-                    view.board.reference_check.cancel();
-                } else if let Some(board) = view.board.target.and_then(|target| self.session.project()?.board_view(target)) {
-                    let selection = Self::reference_check_selection(&view.board, board);
-                    if view.board.reference_check.cancel_changed_selection(selection) {
-                        ctx.request_repaint();
-                    }
+            if view.board.reference_check.pending()
+                && (view.workspace != Workspace::Board || !visible.as_ref().is_some_and(|ids| ids.contains(&view.id())))
+            {
+                view.board.reference_check.cancel();
+            }
+            // Canvas input runs after the card paints. Match the final selection before
+            // either host can accept a completion for a check the user has left.
+            if view.board.reference_check.pending()
+                && let Some(board) = view.board.target.and_then(|target| self.session.project()?.board_view(target))
+            {
+                let selection = Self::reference_check_selection(&view.board, board);
+                if view.board.reference_check.cancel_changed_selection(selection) {
+                    ctx.request_repaint();
                 }
             }
             if view.board.reference_check.poll(&self.session, view.board.target) {
