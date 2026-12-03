@@ -460,7 +460,9 @@ fn pin_remap_live_reply_preflight_matches_actual_inspection_bytes() {
         Some(craft_control::Frame::Oversized)
     ));
     live(&mut app, id, 0, "cancel", review["token"].clone()).unwrap();
-    let reason = live(&mut app, id, 0, "preview", pins).unwrap_err();
+    let reply = live(&mut app, id, 0, "preview", pins);
+    assert!(reply.is_err(), "oversized preview was accepted");
+    let reason = reply.unwrap_err();
     assert_eq!(reason.code(), ErrorCode::Unavailable.as_str());
     assert!(reason.message().contains("review cannot be captured") && reason.message().contains("reply byte limit"), "{reason}");
     assert!(matches!(app.dialog, Dialog::None));
