@@ -1647,9 +1647,62 @@
         },
         "opposite_paste": {
           "$ref": "#/$defs/feature"
+        },
+        "mounting_paste_openings": {
+          "$ref": "#/$defs/paste_openings"
+        },
+        "opposite_paste_openings": {
+          "$ref": "#/$defs/paste_openings"
         }
       },
-      "minProperties": 1
+      "minProperties": 1,
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "mounting_paste",
+              "mounting_paste_openings"
+            ]
+          }
+        },
+        {
+          "not": {
+            "required": [
+              "opposite_paste",
+              "opposite_paste_openings"
+            ]
+          }
+        }
+      ]
+    },
+    "paste_openings": {
+      "description": "Two or more separate paste openings on one face, offset from the pad centre. The engine also requires each to lie on the face's convex copper land without overlapping or touching another.",
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 64,
+      "items": {
+        "allOf": [
+          {
+            "$ref": "#/$defs/offset_land"
+          },
+          {
+            "properties": {
+              "geometry": {
+                "properties": {
+                  "shape": {
+                    "enum": [
+                      "rectangle",
+                      "rounded_rectangle",
+                      "circle",
+                      "oval"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        ]
+      }
     },
     "feature": {
       "oneOf": [

@@ -378,6 +378,26 @@ class Footprint14CandidateTests(unittest.TestCase):
         slot["mounting_mask"] = "open"
         self.assertNotEqual(self.check(document, enable=False).returncode, 0)
 
+    def test_native_footprint_windowed_paste_openings(self):
+        """Accept 2 to 64 simple paste openings per face, never beside a single opening."""
+        document = json.loads((ROOT / "libraries/basic-components/footprints/resistor-0402.json").read_text())
+        window = {"geometry": {"width_nm": 200000, "height_nm": 200000, "rotation": 0, "shape": "rectangle"},
+                  "offset": {"x_nm": -130000, "y_nm": 0}}
+        document["format"] = "pcbcraft-footprint/14"
+        stack = document["pads"][0]["pad_stack"] = {
+            "mounting_paste_openings": [window, dict(window, offset={"x_nm": 130000, "y_nm": 0})],
+        }
+        result = self.check(document, enable=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for invalid in (
+            {"mounting_paste_openings": [window]},
+            {"mounting_paste_openings": [window] * 65},
+            dict(stack, mounting_paste={"kind": "omitted"}),
+            {"opposite_paste_openings": [dict(window, geometry=dict(window["geometry"], shape={"trapezoid": {"kind": "x", "delta_nm": 1000}})), window]},
+        ):
+            document["pads"][0]["pad_stack"] = invalid
+            self.assertNotEqual(self.check(document, enable=False).returncode, 0, invalid)
+
     def test_candidate_supports_extended_land_shapes_in_the_pad_stack(self):
         """Use extended lands on an inner layer and an independently derived mask opening."""
         document = self.example()

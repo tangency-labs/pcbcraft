@@ -543,6 +543,11 @@ impl RectPad {
             || self.pad_stack.as_ref().is_some_and(|stack| stack.has_concave_polygon())
     }
 
+    /// Whether a face carries separate paste openings, which need footprint format 14.
+    pub(crate) fn has_paste_openings(&self) -> bool {
+        self.pad_stack.as_ref().is_some_and(|stack| stack.has_paste_openings())
+    }
+
     pub(crate) fn has_analytic_lands(&self) -> bool {
         self.shape.uses_analytic_material()
             || self.opposite_copper.as_ref().is_some_and(|land| land.shape.uses_analytic_material())
@@ -601,7 +606,9 @@ impl RectPad {
             return false;
         }
         if let Some(stack) = &self.pad_stack
-            && (self.opposite_copper.is_some() || !stack.valid(self.center, self.copper, self.drill_nm, self.plated_slot.is_some()))
+            && (self.opposite_copper.is_some()
+                || !stack.valid(self.center, self.copper, self.drill_nm, self.plated_slot.is_some())
+                || stack.validate_paste_openings(self).is_err())
         {
             return false;
         }
@@ -811,10 +818,13 @@ impl FootprintDefinition {
             || !self.assets.is_empty()
             || !self.imported_body_models.is_empty()
             || !self.reference_images.is_empty()
-            || self
-                .pads
-                .iter()
-                .any(|pad| pad.process.is_some() || pad.has_concave_polygon() || pad.has_analytic_lands() || !pad.machining.is_empty())
+            || self.pads.iter().any(|pad| {
+                pad.process.is_some()
+                    || pad.has_concave_polygon()
+                    || pad.has_analytic_lands()
+                    || !pad.machining.is_empty()
+                    || pad.has_paste_openings()
+            })
             || self.non_plated_holes.iter().any(|hole| !hole.machining.is_empty())
             || !self.outline_cutouts.is_empty()
             || !self.outline_segments.is_empty()
@@ -824,7 +834,7 @@ impl FootprintDefinition {
         }
         if has_format_14_content {
             return Err(format!(
-                "extended footprint artwork, concave pads, outline paths, slots, machining and process rules require {USER_ARTWORK_FORMAT}"
+                "extended footprint artwork, concave pads, separate paste openings, outline paths, slots, machining and process rules require {USER_ARTWORK_FORMAT}"
             ));
         }
         let has_polygon = self.pads.iter().any(RectPad::has_polygon);
@@ -894,6 +904,11 @@ impl FootprintDefinition {
         }
         if self.mechanical_slots.len() > MAX_MECHANICAL_HOLES || self.mechanical_slots.iter().any(|slot| !slot.valid()) {
             return Err("invalid non-plated slot count, centre or finished dimensions".into());
+        }
+        for pad in &self.pads {
+            if let Some(stack) = &pad.pad_stack {
+                stack.validate_paste_openings(pad).map_err(|why| format!("pad {} paste openings: {why}", pad.number))?;
+            }
         }
         let numbers: BTreeSet<_> = self.pads.iter().map(|pad| pad.number.as_str()).collect();
         if self.orientation.as_ref().and_then(|o| o.pin_1.as_deref()).is_some_and(|pin| !numbers.contains(pin)) {

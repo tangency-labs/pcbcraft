@@ -806,7 +806,13 @@ impl Item {
             || !self.fields.is_empty()
             || self.process.is_some()
             || self.objects.values().any(|object| match object {
-                Primitive::Pad { pad } => pad.process.is_some() || pad.has_concave_polygon() || pad.has_analytic_lands() || !pad.machining.is_empty(),
+                Primitive::Pad { pad } => {
+                    pad.process.is_some()
+                        || pad.has_concave_polygon()
+                        || pad.has_analytic_lands()
+                        || !pad.machining.is_empty()
+                        || pad.has_paste_openings()
+                }
                 Primitive::NonPlatedHole { hole } => !hole.machining.is_empty(),
                 _ => false,
             })
@@ -960,7 +966,13 @@ impl Item {
                 || !self.layer_artwork.is_empty()
                 || !self.fields.is_empty()
                 || self.process.is_some()
-                || pads.iter().any(|pad| pad.process.is_some() || pad.has_concave_polygon() || pad.has_analytic_lands() || !pad.machining.is_empty())
+                || pads.iter().any(|pad| {
+                    pad.process.is_some()
+                        || pad.has_concave_polygon()
+                        || pad.has_analytic_lands()
+                        || !pad.machining.is_empty()
+                        || pad.has_paste_openings()
+                })
                 || non_plated_holes.iter().any(|hole| !hole.machining.is_empty())
                 || !self.outline_cutouts.is_empty()
                 || !self.outline_segments.is_empty()
@@ -1816,12 +1828,15 @@ mod tests {
                 offset: Point { x_nm: 90_000, y_nm: -40_000 },
             },
         };
+        let LayerFeature::Shape { land: opening } = feature.clone() else { unreachable!() };
         pad.pad_stack = Some(Box::new(PadStack {
             copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: feature.clone() }],
             mounting_mask: Some(feature.clone()),
             opposite_mask: Some(LayerFeature::Omitted),
             mounting_paste: Some(feature.clone()),
-            opposite_paste: Some(feature),
+            opposite_paste: Some(feature.clone()),
+            opposite_paste_openings: vec![opening.clone(), opening],
+            ..PadStack::default()
         }));
         let transform = Transform {
             pivot: Point { x_nm: -120_000, y_nm: 80_000 },
@@ -1837,6 +1852,11 @@ mod tests {
         assert_eq!(stack.opposite_mask, Some(LayerFeature::Omitted));
         for feature in [Some(stack.copper[0].feature.clone()), stack.mounting_mask, stack.mounting_paste, stack.opposite_paste] {
             let Some(LayerFeature::Shape { land }) = feature else { panic!("expected transformed land") };
+            assert_eq!(land.offset, Point { x_nm: 40_000, y_nm: -90_000 });
+            assert_eq!(land.geometry.rotation, 245);
+        }
+        assert_eq!(stack.opposite_paste_openings.len(), 2);
+        for land in &stack.opposite_paste_openings {
             assert_eq!(land.offset, Point { x_nm: 40_000, y_nm: -90_000 });
             assert_eq!(land.geometry.rotation, 245);
         }
