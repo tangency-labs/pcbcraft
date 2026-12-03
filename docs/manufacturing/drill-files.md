@@ -1,11 +1,14 @@
 # Fabrication drill files
 
 **Manufacture › Fabrication › Output Setup** and `pcb.export_fabrication` keep
-plated pad drills and through vias in `-PTH.drl`. If the board contains circular
-non-plated footprint holes or non-plated slots, `-NPTH.drl` contains just those
-and the fabrication archive's manifest lists both files. A board with neither
-has no `-NPTH.drl` member. Non-plated openings do not create copper, mask or
-paste features.
+plated pad drills and through vias in `-PTH.drl`. When drill output is
+selected and the board contains circular non-plated footprint holes or
+non-plated slots, `-NPTH.drl` contains just those and the fabrication archive's
+manifest lists both files. A board with neither has no `-NPTH.drl` member, and an
+output configuration without drill output writes neither drill file. Non-plated
+openings create no copper or paste features, and no mask opening unless the
+footprint's pad stack asks for one on that side (`mounting_mask` or
+`opposite_mask`).
 
 Both files measure from the selected placement origin, with Y reversed from
 board coordinates and lengths written in millimeters to three decimal places.
