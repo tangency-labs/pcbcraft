@@ -25,6 +25,13 @@ require the existing local connection token. Geometry is collected only after a
 UI query opts in; if the first call reports that geometry is not ready, wait for
 the window to paint and retry the query.
 
+When a document or window command is refused because a dialog is open, its error
+`details.dialog` and `inspect_editor`'s `dialog` give the dialog's `kind`, `window`
+and, for dialogs that publish one, a `dismiss` target. Click that target in that
+window to close the dialog without applying it, or locate the dialog's own controls
+with `ui.handles`, then retry the command. See
+[the MCP guide](../mcp.md#live-mcp-in-the-desktop-editor) for the fields.
+
 ## Locate a control
 
 ```json
