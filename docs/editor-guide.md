@@ -70,6 +70,8 @@ using Fit or an explicit view command stops pending wheel movement. Fine grid
 marks fade near density changes while the coarser marks remain visible.
 
 To bring selected objects close up, choose **View → Zoom to selection**, or right-click on a schematic sheet and choose **Zoom to Selection**.
+To select and frame one symbol, net or footprint, double-click its Browser row, or
+right-click the row and choose **Zoom to Selection**.
 The view frames the selected objects without the paper frame; one small object
 stops at 8× so its surroundings stay visible. It works for a schematic selection
 and for selected footprints, tracks, vias, zones and board graphics. **Zoom in**

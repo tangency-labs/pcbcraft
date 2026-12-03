@@ -1554,22 +1554,26 @@ impl PcbApp {
 
     /// Select and center a Browser pick only in its originating view and revision. Selection is
     /// view state, so the project and its revision are unchanged; stale picks do not move a camera.
-    fn show_pick(&mut self, source: ViewInput, pick: project_browser::Pick) {
+    /// Returns whether the pick was selected.
+    fn show_pick(&mut self, source: ViewInput, pick: project_browser::Pick) -> bool {
         if self.views.active.workspace != Workspace::Schematic
             || self.home
             || !matches!(self.dialog, Dialog::None)
             || !self.views.active.accepts(source, &self.session)
         {
-            return;
+            return false;
         }
         self.select(if pick.wire { Selection::one_wire(pick.id) } else { Selection::one_symbol(pick.id) });
         self.views.active.camera.center_on(pick.at);
+        true
     }
 
     /// Apply a Browser intent after deferred view validation. Only the originating pane
     /// navigates; object picks then use the existing selection coordinator and camera methods.
-    /// Invalid targets select nothing, and native render slots return to the main host.
-    fn apply_browser_action(&mut self, source: ViewId, action: project_browser::Action) {
+    /// Invalid targets select nothing, and native render slots return to the main host. A zoomed
+    /// pick frames its selection like Zoom to selection; before the canvas has geometry it keeps
+    /// the deferred centering instead.
+    fn apply_browser_action(&mut self, ctx: &egui::Context, source: ViewId, action: project_browser::Action) {
         use project_browser::Action;
         if let Action::ManageSheet { command, sheet } = action {
             self.begin_sheet_edit(source, command, sheet);
@@ -1604,7 +1608,7 @@ impl PcbApp {
                     project.board_view(target.board).and_then(|board| crate::inspection_selection::pad(board, target.pad)).is_some()
                 }
             },
-            Action::Schematic { sheet, pick } => project.for_sheet(*sheet).is_some_and(|project| {
+            Action::Schematic { sheet, pick, .. } => project.for_sheet(*sheet).is_some_and(|project| {
                 if pick.wire {
                     project.wires().iter().any(|wire| wire.id() == pick.id)
                 } else {
@@ -1629,17 +1633,23 @@ impl PcbApp {
             | Action::SetPage { .. }
             | Action::SetTemplate { .. }
             | Action::UpdatePcb => {}
-            Action::Schematic { pick, .. } => {
+            Action::Schematic { pick, zoom, .. } => {
                 if let Some(source) = self.views.active.input(&self.session) {
                     let at = pick.at;
-                    self.show_pick(source, pick);
+                    let selected = self.show_pick(source, pick);
                     self.views.active.camera.request_center(at);
+                    if zoom && selected {
+                        let _ = self.zoom_to_selection(ctx, view);
+                    }
                 }
             }
             Action::Inspection { source, modifiers } => self.pick_browser_inspection(source, modifiers),
-            Action::Footprint { id, at, .. } => {
+            Action::Footprint { id, at, zoom, .. } => {
                 self.views.select_board(std::collections::BTreeSet::from([id]), &self.session, self.preferences.selection_follow);
                 self.views.active.camera.request_center(at);
+                if zoom {
+                    let _ = self.zoom_to_selection(ctx, view);
+                }
             }
         }
         self.views.bind_main();

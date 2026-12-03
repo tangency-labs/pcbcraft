@@ -81,6 +81,48 @@ fn common_browser_navigates_both_workspaces_without_document_edits() {
     }
 }
 
+/// Zoom to Selection on a Browser row, from its context menu or a double click, selects and
+/// frames the object in its own workspace. It is a view change: project bytes stay the same. A row
+/// from the other workspace keeps only its explicit Show action.
+#[test]
+fn browser_rows_zoom_to_their_object_without_document_edits() {
+    let mut h = project_harness(1400.0);
+    let before = h.state().session.inspect();
+    let bytes = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let fitted = h.state().views.active.camera.zoom();
+    click(&mut h, "Expand Symbols");
+    crate::tests::open_browser_row(&mut h, "R1  R", "Zoom to Selection");
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some("symbol-2"));
+    assert!(h.state().views.active.camera.zoom() > fitted);
+    click(&mut h, "Expand Board");
+    h.get_by_label("Footprint R1  R").click_secondary();
+    h.run();
+    assert!(h.query_by_label("Zoom to Selection").is_none());
+    h.key_press(egui::Key::Escape);
+    h.run();
+
+    crate::tests::open_browser_row(&mut h, "Board Board", "Open in PCB layout");
+    let fitted = h.state().views.active.camera.zoom();
+    let at = h.get_by_label("Footprint R1  R").rect().center();
+    h.hover_at(at);
+    // Let earlier clicks age out of egui's click counter, then click twice within the
+    // double-click interval; the harness otherwise advances a quarter second per frame.
+    h.run_steps(24);
+    let start = h.ctx.input(|input| input.time);
+    for (step, pressed) in [true, false, true, false].into_iter().enumerate() {
+        h.input_mut().time = Some(start + (step + 1) as f64 * 0.02);
+        h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+        h.step();
+    }
+    h.input_mut().time = None;
+    h.run();
+    assert_eq!(h.state().views.active.workspace, Workspace::Board);
+    assert_eq!(h.state().views.active.board.selection.len(), 1);
+    assert!(h.state().views.active.camera.zoom() > fitted);
+    assert_eq!(h.state().session.inspect(), before);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
+}
+
 /// A Browser tree fold, header collapse and visibility toggle are presentation changes. The
 /// shared visibility flag applies to PCB too, with Layers remaining available beneath it.
 #[test]
@@ -171,7 +213,7 @@ fn stale_browser_actions_leave_navigation_and_selection_alone() {
         let project = h.state().session.project().unwrap();
         let board = project.board_target().unwrap();
         let footprint = project.board_view(board).unwrap().footprints().next().unwrap();
-        let action = Action::Footprint { board, id: footprint.id, at: footprint.position };
+        let action = Action::Footprint { board, id: footprint.id, at: footprint.position, zoom: false };
         let ctx = h.ctx.clone();
         let source = h.state().views.active.id();
         h.state_mut().queue_view_action(&ctx, source, ViewAction::Browse(action));

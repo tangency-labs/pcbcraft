@@ -210,7 +210,8 @@ and the row handle. Actions add `:menu:KEY` to that row handle. A sheet
 exposes `rename_sheet`, `delete_sheet`, `paper`, and `frame`, among other
 actions. Open `paper` to discover choices such as `paper:a3` and
 `paper:portrait`. Frame choices use `frame:none` or
-`frame:LIBRARY:NAME:REVISION`. The actions are available while their
+`frame:LIBRARY:NAME:REVISION`. Symbol, net and footprint rows in the
+view's own workspace expose `zoom_to_selection`. The actions are available while their
 menu is open, with disabled actions reported in discovery.
 
 The footprint Properties modal uses
