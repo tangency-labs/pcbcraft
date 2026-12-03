@@ -69,6 +69,29 @@ fn quantities_display_with_si_prefixes_and_round_trip() {
     assert_eq!(display_quantity("01", "V"), "01 V");
 }
 
+/// Common capacitor and inductor values show as engineers write them, not as base units (#844).
+/// A prefix changes at each power of 1000: 999 pF stays pico, 1000 pF becomes 1 nF.
+#[test]
+fn passive_values_display_with_engineering_prefixes() {
+    use super::display_quantity;
+    for (quantity, value, shown) in [
+        (Quantity::Capacitance, "0.000001", "1 µF"),
+        (Quantity::Capacitance, "0.0000022", "2.2 µF"),
+        (Quantity::Capacitance, "0.0000001", "100 nF"),
+        (Quantity::Capacitance, "0.000000000999", "999 pF"),
+        (Quantity::Capacitance, "0.000000001", "1 nF"),
+        (Quantity::Capacitance, "0.0000000000022", "2.2 pF"),
+        (Quantity::Capacitance, "0.00047", "470 µF"),
+        (Quantity::Inductance, "0.00001", "10 µH"),
+        (Quantity::Resistance, "4700", "4.7 kΩ"),
+        (Quantity::Resistance, "999", "999 Ω"),
+        (Quantity::Ratio, "0.000001", "0.000001"),
+    ] {
+        assert_eq!(display_quantity(value, quantity.unit()), shown);
+        assert_eq!(quantity.parse(shown).unwrap(), CanonicalQuantity::new(value, quantity.unit()).unwrap(), "{shown}");
+    }
+}
+
 /// New prefix boundaries round-trip exactly, including exa next to scientific notation
 /// and base-unit letters that must not be mistaken for case-sensitive prefix aliases.
 #[test]
