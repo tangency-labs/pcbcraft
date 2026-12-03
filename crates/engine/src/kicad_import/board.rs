@@ -60,11 +60,13 @@ pub fn import_with_model_files(
 }
 
 /// Import a routed board and its own electrical assignments without schematic components.
+/// The new project's IDs are seeded by `name` and `text`, so the same board gives the same project.
 pub fn import_standalone(
     name: &str,
     text: &str,
     resolve_model: &mut dyn FnMut(&str) -> Option<board::footprint_assets::Asset>,
 ) -> Result<Imported, CommandError> {
+    let _ids = crate::id_entropy::SeededScope::new(&[b"kicad-standalone-board", name.as_bytes(), text.as_bytes()]);
     let mut session = crate::Session::default();
     let name = super::symbols::clip(name, 200).unwrap_or_else(|| "Imported".into());
     session.apply("project.new", &serde_json::json!({"name":name}))?;
@@ -73,6 +75,8 @@ pub fn import_standalone(
 }
 
 /// Convert geometry once in either mode. Only paired imports consult schematic terminals.
+/// New IDs are seeded by the incoming project's ID, the board text and the settings, so a
+/// reproducible schematic import followed by the same board gives the same project.
 fn convert(
     mut imported: Imported,
     text: &str,
@@ -80,6 +84,14 @@ fn convert(
     resolve_model: &mut dyn FnMut(&str) -> Option<board::footprint_assets::Asset>,
     standalone: bool,
 ) -> Result<Imported, CommandError> {
+    let settings_text = settings.map(serde_json::Value::to_string).unwrap_or_default();
+    let _ids = crate::id_entropy::SeededScope::new(&[
+        b"kicad-board",
+        imported.project.id().as_bytes(),
+        &[u8::from(standalone), u8::from(settings.is_some())],
+        text.as_bytes(),
+        settings_text.as_bytes(),
+    ]);
     let source = source::read_board(text).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
     let copper = if source.copper_layers.is_empty() { vec!["F.Cu".to_owned(), "B.Cu".to_owned()] } else { source.copper_layers };
     if copper.first().map(String::as_str) != Some("F.Cu")
@@ -1803,6 +1815,31 @@ mod tests {
         let bad = source.replace("(rect_delta 1 0)", "(rect_delta 2.001 0)");
         let error = import(super::super::import(MECHANICAL_SCHEMATIC, "Straight corners").unwrap(), &bad).unwrap_err();
         assert!(error.to_string().contains("trapezoid sides cross"), "{error}");
+    }
+
+    /// IDs invented for records KiCad gives none (here the outline and the segment without a
+    /// UUID) and for the project, board, layers and fields follow from the source, so the same
+    /// files give byte-identical documents. A different board gives different invented IDs.
+    #[test]
+    fn reimporting_the_same_sources_gives_identical_documents() {
+        use crate::persistence::encode_documents;
+        let outline = r#" (gr_rect (start 0 0) (end 25 25) (stroke (width 0.05) (type default)) (layer "Edge.Cuts")))"#;
+        let board = format!("{}{outline}", ROUTED_BOARD.strip_suffix(')').unwrap());
+        let run = |board: &str| {
+            let schematic = super::super::import(SCHEMATIC, "Repeatable").unwrap();
+            let project = import(schematic, board).unwrap().project;
+            (project.board_target().unwrap().board, encode_documents(project).unwrap())
+        };
+        let (first_board, first) = run(&board);
+        let (second_board, second) = run(&board);
+        assert_eq!(first_board, second_board);
+        assert_eq!(first.keys().collect::<Vec<_>>(), second.keys().collect::<Vec<_>>());
+        for (path, bytes) in &first {
+            assert!(second[path] == *bytes, "{path} differs between identical imports");
+        }
+        let (other_board, _) = run(&board.replace("(end 25 25)", "(end 25 26)"));
+        assert_ne!(first_board, other_board);
+        assert_ne!(crate::fresh_id().unwrap(), crate::fresh_id().unwrap());
     }
 
     /// A front arc, through via and back track share the schematic net after offline reopen.

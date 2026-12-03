@@ -43,6 +43,13 @@ out and listed.
   The board source limit is 32 MiB.
   Existing destinations are never replaced.
 
+Importing the same source files again gives the same project: the IDs the
+import creates for the project, sheets, board, layers, fields and records
+without a KiCad UUID are derived from the source content, so a second import
+into a fresh destination writes the same folder names, file names and bytes.
+Any change to the source files changes all of those derived IDs. IDs created
+by later edits stay random.
+
 Ordinary symbol pins that touch in the KiCad schematic keep their electrical
 connection in PCBcraft. The import preserves their original positions and draws
 no extra wire at the contact.
