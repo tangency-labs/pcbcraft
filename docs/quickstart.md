@@ -490,9 +490,10 @@ Both workspaces use the same **Browser**, with **Sheets** and **Boards** under t
 project. Ordinary clicks stay in the current workspace: document rows from the
 other workspace expand or collapse for inspection. To switch from a Browser row,
 right-click and choose **Open in Schematic** or **Open in PCB layout**. Object
-rows select and center within their workspace; a double click or their **Zoom to
-Selection** context action also frames the object (for a net row, one of its wires). Their **Show in…** context action
-explicitly opens another workspace. The workspace picker remains available.
+rows select and center within their workspace. On symbol, net and footprint rows, a
+double click or the **Zoom to Selection** context action also frames the object (for a
+net row, one of its wires). Their **Show in…** context action explicitly opens another
+workspace. The workspace picker remains available.
 In the board workspace, Properties shows its stored reference, value, definition
 and unit-aware coordinate readouts.
 

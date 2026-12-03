@@ -126,6 +126,8 @@ use project_files::SaveFormat;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const BUILD_SHA: Option<&str> = option_env!("PCBCRAFT_BUILD_SHA");
+/// Frames a Browser zoom waits for a newly opened canvas to settle its geometry.
+const BROWSER_ZOOM_FRAMES: u8 = 8;
 const PREFERENCES_KEY: &str = "pcbcraft.preferences";
 #[cfg(not(target_arch = "wasm32"))]
 const RECENT_PROJECTS_KEY: &str = "pcbcraft.recent_projects";
@@ -437,6 +439,8 @@ pub struct PcbApp {
     pointer: Option<pcbcraft_engine::schematic::Point>,
     /// The point being found this frame; it becomes `pointer` at the start of the next.
     pointer_next: Option<pcbcraft_engine::schematic::Point>,
+    /// A Browser Zoom to Selection waiting for its view's canvas geometry, with the frames left.
+    pending_zoom: Option<(ViewId, u8)>,
     /// Whether the browser's leave-page warning is on, once it has been set.
     #[cfg(target_arch = "wasm32")]
     leave_warning: Option<bool>,
@@ -1639,7 +1643,7 @@ impl PcbApp {
                     let selected = self.show_pick(source, pick);
                     self.views.active.camera.request_center(at);
                     if zoom && selected {
-                        let _ = self.zoom_to_selection(ctx, view);
+                        self.zoom_browser_pick(ctx, view);
                     }
                 }
             }
@@ -1650,11 +1654,40 @@ impl PcbApp {
                 // Selection filters can refuse a locked footprint and keep another selection,
                 // which Zoom to selection must not frame instead.
                 if zoom && self.views.active.board.selection.contains(&id) {
-                    let _ = self.zoom_to_selection(ctx, view);
+                    self.zoom_browser_pick(ctx, view);
                 }
             }
         }
         self.views.bind_main();
+    }
+
+    /// Frame a Browser pick's new selection. A sheet or board the pane opens for the pick has
+    /// no canvas geometry yet, so its framing waits for the next settled paint.
+    fn zoom_browser_pick(&mut self, ctx: &egui::Context, view: ViewId) {
+        self.pending_zoom = None;
+        if self.zoom_to_selection(ctx, view).is_err() {
+            self.pending_zoom = Some((view, BROWSER_ZOOM_FRAMES));
+            ctx.request_repaint();
+        }
+    }
+
+    /// Retry a waiting Browser zoom once its view has painted without pending Fit or centering.
+    /// Gives up after a few frames, or when the view closed, so a hidden view cannot keep
+    /// repainting.
+    fn finish_browser_zoom(&mut self, ctx: &egui::Context) {
+        let Some((view, frames)) = self.pending_zoom.take() else {
+            return;
+        };
+        match self.views.view(view).map(|view| view.camera.navigation_pending()) {
+            Some(true) if frames > 0 => {
+                self.pending_zoom = Some((view, frames - 1));
+                ctx.request_repaint();
+            }
+            Some(false) => {
+                let _ = self.zoom_to_selection(ctx, view);
+            }
+            _ => {}
+        }
     }
 
     /// Show the command error or placement hint alongside the project name, and at the right
@@ -3143,6 +3176,7 @@ impl PcbApp {
         #[cfg(not(target_arch = "wasm32"))]
         self.detached_editor(&ctx);
         self.finish_editor_drag(&ctx);
+        self.finish_browser_zoom(&ctx);
         self.finish_view_actions(&ctx);
         self.poll_copper_preparations(&ctx);
         self.poll_zone_fills(&ctx);

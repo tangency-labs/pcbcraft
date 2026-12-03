@@ -184,7 +184,6 @@ impl Camera {
     }
 
     /// Whether the next paint still needs to apply a Fit or a deferred center request.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn navigation_pending(&self) -> bool {
         self.fit_requested.is_some() || self.center_requested.is_some()
     }

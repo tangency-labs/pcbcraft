@@ -117,10 +117,44 @@ fn browser_rows_zoom_to_their_object_without_document_edits() {
     h.input_mut().time = None;
     h.run();
     assert_eq!(h.state().views.active.workspace, Workspace::Board);
-    assert_eq!(h.state().views.active.board.selection.len(), 1);
+    let project = h.state().session.project().unwrap();
+    let footprint = project.board_view(project.board_target().unwrap()).unwrap().footprints().next().unwrap();
+    assert_eq!(h.state().views.active.board.selection, std::collections::BTreeSet::from([footprint.id.clone()]));
     assert!(h.state().views.active.camera.zoom() > fitted);
+    let canvas = h.get_by_label("PCB canvas").rect();
+    let center = h.state().views.active.camera.screen(footprint.position, canvas);
+    assert!(canvas.shrink2(canvas.size() / 4.0).contains(center), "{center:?} is framed inside {canvas:?}");
     assert_eq!(h.state().session.inspect(), before);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
+}
+
+/// Zoom to Selection on a symbol of a sheet the pane has not shown yet opens that sheet,
+/// selects the symbol and frames it once the new canvas has its geometry; centering alone
+/// keeps the zoom.
+#[test]
+fn zooming_to_a_symbol_on_an_unopened_sheet_frames_it() {
+    let shown = |zoom: bool| {
+        let mut h = project_harness(1400.0);
+        let revision = h.state().session.revision();
+        h.state_mut().run(pcbcraft_engine::sheets::CREATE_SHEET, &json!({"name":"Second","expected_revision":revision}));
+        let second = h.state().session.project().unwrap().sheets().nth(1).unwrap().target;
+        let revision = h.state().session.revision();
+        h.state_mut()
+            .run(pcbcraft_engine::PLACE_SYMBOL, &json!({"sheet":second.id(),"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":revision}));
+        h.run();
+        let project = h.state().session.project().unwrap();
+        let symbol = project.for_sheet(second).unwrap().symbols()[0].clone();
+        let pick = crate::project_browser::Pick { id: symbol.id(), wire: false, at: symbol.position };
+        let ctx = h.ctx.clone();
+        let source = h.state().views.active.id();
+        h.state_mut().queue_view_action(&ctx, source, ViewAction::Browse(Action::Schematic { sheet: second, pick, zoom }));
+        h.state_mut().finish_view_actions(&ctx);
+        h.run();
+        assert_eq!(h.state().views.active.target(), Some(crate::editor_view::DocumentTarget::Sheet(second)));
+        assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(symbol.id().as_str()));
+        h.state().views.active.camera.zoom()
+    };
+    assert!(shown(true) > shown(false));
 }
 
 /// A locked footprint the selection filters exclude is not selected, so a zoomed pick keeps the
