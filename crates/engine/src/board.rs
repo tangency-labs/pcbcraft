@@ -29,6 +29,7 @@ pub mod geometry;
 pub mod identity;
 pub mod land_pattern;
 mod library_migration;
+pub(crate) mod local_nets;
 #[cfg(test)]
 mod lock_storage_tests;
 pub mod user_artwork;
@@ -472,6 +473,7 @@ fn placed_point(origin: Point, rotation: u16, bottom: bool, local: Point) -> Poi
 /// Board-local placements and immutable definitions, indexed independently from view state.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Board {
+    pub(crate) local_nets: Arc<local_nets::LocalNets>,
     pub(crate) zones: Vec<zones::Zone>,
     pub(crate) pour_keepouts: Vec<zones::PourKeepout>,
     pub(crate) ownership: identity::Ownership,

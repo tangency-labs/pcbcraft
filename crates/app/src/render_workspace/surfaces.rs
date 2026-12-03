@@ -335,6 +335,43 @@ mod tests {
         assert_eq!(outer_pad_land(pad, true, Side::Back, layer), pad.default_copper_land());
     }
 
+    /// Small imported designators retain the strokes nearest a pad for the board DRC to flag.
+    #[test]
+    fn imported_small_reference_mesh() {
+        let schematic = r#"(kicad_sch (version 20231120)
+            (lib_symbols (symbol "Test:R" (property "Reference" "R") (property "Value" "R")
+              (symbol "R_1_1" (pin passive line (at -2.54 0 0) (length 1.27) (name "~") (number "1")))))
+            (symbol (lib_id "Test:R") (at 20 20 0) (unit 1) (property "Reference" "R1")))"#;
+        let artwork = r#"(kicad_pcb (version 20260206)
+            (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+            (footprint "Test:R" (at 10 10) (layer "F.Cu") (attr board_only)
+              (property "Reference" "R2" (at 0.75 0) (layer "F.SilkS") (effects (font (size 0.5 0.5) (thickness 0.08))))
+              (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu"))))"#;
+        let schematic = pcbcraft_engine::kicad_import::import(schematic, "Imported silkscreen").unwrap();
+        let board = pcbcraft_engine::kicad_import::board::import(schematic, artwork).unwrap();
+        let view = board.project.boards().next().unwrap();
+        let layers = scene::layers(view);
+        let front = layers.iter().position(|layer| layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(Side::Front)).unwrap();
+        let selection = Selection {
+            layers: scene::layer_bit(front),
+            visibility: pcbcraft_chrome::render_workspace::Visibility::ALL,
+            fill: None,
+            artwork_only: false,
+        };
+        let mut left = f64::INFINITY;
+        let mut right = f64::NEG_INFINITY;
+        visit(view, 1_600_000, copper::RASTER_OFFSET_MM, selection, |material, layer, triangle| {
+            assert!(material == Material::Silkscreen && layer == layers[front].id);
+            assert!(triangle.iter().all(|p| p.z > 0. && (p.x - 10.75).abs() < 0.6 && (p.y + 10.).abs() < 0.4));
+            for point in triangle {
+                left = left.min(point.x);
+                right = right.max(point.x);
+            }
+        })
+        .unwrap();
+        assert!(left < 10.5 && right > 10.95, "complete ink: {left} to {right}");
+    }
+
     /// Thin logo fragments can use the polygon mesh only when the stock and drills prove
     /// the entire polygon is visible. Touching either keeps the ordinary clipping path.
     #[test]

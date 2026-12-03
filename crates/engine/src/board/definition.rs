@@ -651,8 +651,8 @@ impl RectPad {
 }
 
 impl FootprintDefinition {
-    /// Resolve generated reference strokes in local coordinates for editing and fabrication.
-    /// Apply both the library default and the placement displacement before clipping to copper.
+    /// Resolve complete generated reference strokes in local coordinates for editing and fabrication.
+    /// Apply both the library default and the placement displacement.
     pub fn reference_paths(&self, text: &str, style: super::silkscreen::Settings, offset: Point) -> Vec<Vec<Point>> {
         self.reference_paths_with(text, style, offset, None, self.pads.iter())
     }
@@ -667,13 +667,11 @@ impl FootprintDefinition {
         appearance: Option<&super::reference::Text>,
         pads: impl Iterator<Item = &'a RectPad> + Clone,
     ) -> Vec<Vec<Point>> {
-        let (paths, style) = self.reference_layout(text, style, offset, appearance, pads.clone());
-        super::silkscreen::clipped(paths, pads, style)
+        self.reference_layout(text, style, offset, appearance, pads).0
     }
 
-    /// Resolve the generated reference for the editor preview without clipping it to copper, so
-    /// the full text stays visible while it is positioned. Also report whether `style`'s pad
-    /// clearance would trim part of a stroke (#613); fabrication output keeps the clipped paths.
+    /// Resolve the complete library preview and flag potential clearance concerns against
+    /// conservative unplaced pad bounds. Board DRC uses the actual installed mask openings.
     pub fn reference_preview(&self, text: &str, style: super::silkscreen::Settings, offset: Point) -> (Vec<Vec<Point>>, bool) {
         let (paths, style) = self.reference_layout(text, style, offset, None, self.pads.iter());
         let length = |paths: &[Vec<Point>]| -> f64 {
@@ -737,6 +735,41 @@ impl FootprintDefinition {
             point.y_nm = local_y + default.y_nm + y + offset.y_nm;
         }
         (paths, style)
+    }
+
+    /// Find the placement offset that aligns the printed ink with a footprint-local source anchor.
+    /// The text axes define justification even when the imported text is rotated.
+    pub(crate) fn reference_offset_for_ink(
+        &self,
+        reference: &str,
+        style: super::silkscreen::Settings,
+        appearance: &super::reference::Text,
+        at: Point,
+        vertical: super::drawing::VerticalAlign,
+    ) -> Option<Point> {
+        let resolved = super::reference::Resolved::new(Some(self), reference, style, Some(appearance));
+        let mut visible = appearance.clone();
+        visible.visible = Some(true);
+        let (paths, _) = self.reference_layout(reference, style, super::DEFAULT_REFERENCE_OFFSET, Some(&visible), self.pads.iter());
+        let inverse = (360 - resolved.rotation) % 360;
+        let mut points = paths.into_iter().flatten().map(|point| super::rotate(point.x_nm, point.y_nm, inverse));
+        let first = points.next()?;
+        let (left, top, right, bottom) =
+            points.fold((first.0, first.1, first.0, first.1), |(l, t, r, b), (x, y)| (l.min(x), t.min(y), r.max(x), b.max(y)));
+        let stroke = resolved.size.stroke_width_nm;
+        let x = match resolved.align {
+            crate::schematic::TextAlign::Start => left - stroke / 2,
+            crate::schematic::TextAlign::End => right + (stroke + 1) / 2,
+            crate::schematic::TextAlign::Middle => (left + right) / 2,
+        };
+        let y = match vertical {
+            super::drawing::VerticalAlign::Top => top - stroke / 2,
+            super::drawing::VerticalAlign::Bottom => bottom + (stroke + 1) / 2,
+            super::drawing::VerticalAlign::Middle => (top + bottom) / 2,
+        };
+        let (x, y) = super::rotate(x, y, resolved.rotation);
+        let offset = Point { x_nm: at.x_nm - x, y_nm: at.y_nm - y };
+        super::valid_reference_offset(offset).then_some(offset)
     }
 
     /// Return the exact identity used by placements and pinned project copies.

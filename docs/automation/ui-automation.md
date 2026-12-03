@@ -372,7 +372,8 @@ and its `mime_type`.
 
 Requests are refused at once for an unknown or detached window, a minimized
 window, a view that is not visible in the window or has no model canvas (Parts
-Library browsing), and a `max_side` out of range. Up to four screenshots can be
+Library browsing, a 3D render pane or a Manufacturing pane: capture the whole
+window instead), and a `max_side` out of range. Up to four screenshots can be
 in progress at once, counting pictures still being encoded for callers that have
 gone. A view that stops being shown before its picture is taken, for example
 because Home opens, is answered that it is no longer visible.

@@ -751,21 +751,13 @@ fn zone_fill_clears_non_plated_openings_without_electrical_contact() {
     }
 }
 
-/// The editor preview keeps the whole generated reference and reports when the default pad
-/// clearance would trim it: not at the default offset, but at +0.1 mm Y from the report (#613).
+/// The full reference survives a clearance concern at the +0.1 mm Y offset from #613.
 #[test]
-fn reference_preview_reports_when_the_pad_clearance_trims_it() {
+fn reference_preview_warns_without_trimming_the_ink() {
     use crate::authoring::{Item, Kind};
     let mut item = Item::new(Kind::Footprint).unwrap();
     item.reference_font = Some("pcbcraft-technical-1".into());
     let preview = |item: &Item| item.footprint().unwrap().reference_preview("REF", Default::default(), super::super::DEFAULT_REFERENCE_OFFSET);
-    let ink = |paths: &[Vec<Point>]| -> f64 {
-        paths
-            .iter()
-            .flat_map(|path| path.windows(2))
-            .map(|pair| ((pair[1].x_nm - pair[0].x_nm) as f64).hypot((pair[1].y_nm - pair[0].y_nm) as f64))
-            .sum()
-    };
     let (paths, trimmed) = preview(&item);
     assert!(!paths.is_empty());
     assert!(!trimmed, "the default offset clears the pads");
@@ -773,7 +765,7 @@ fn reference_preview_reports_when_the_pad_clearance_trims_it() {
     let (paths, trimmed) = preview(&item);
     assert!(trimmed, "+0.1 mm Y moves the reference into the clearance");
     let printed = item.footprint().unwrap().reference_paths("REF", Default::default(), super::super::DEFAULT_REFERENCE_OFFSET);
-    assert!(ink(&paths) > ink(&printed) + 1., "the preview keeps the strokes fabrication clips");
+    assert_eq!(paths, printed, "fabrication and the preview retain the same strokes");
     item.reference_offset = Some(Point { x_nm: 0, y_nm: -100_000 });
     assert!(!preview(&item).1, "moving out of the clearance clears the warning");
 }

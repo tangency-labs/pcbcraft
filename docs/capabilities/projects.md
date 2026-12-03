@@ -107,10 +107,12 @@
 - The import is exact or refused with reasons (including KiCad 10 jumper pin groups and parts
   shown in another body style than the normal one), checked against the nets the file describes.
 
+- Desktop and CLI [KiCad project import](../schematic/kicad-import.md) open schematic
+  hierarchies, projects with matching boards, and standalone routed boards.
+
 ### Remaining scope
 
-- Sub-sheets, buses, board import and a desktop menu entry remain in
-  [#60](https://github.com/tangency-labs/pcbcraft/issues/60).
+- Schematic bus support is tracked in [#43](https://github.com/tangency-labs/pcbcraft/issues/43).
 - IPC-2581/ODB++/EDIF in [#119](https://github.com/tangency-labs/pcbcraft/issues/119).
 
 ## Sharing

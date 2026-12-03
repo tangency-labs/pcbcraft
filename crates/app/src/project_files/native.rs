@@ -106,7 +106,7 @@ pub(super) fn pick_project_file(directory: Option<&Path>) -> Option<PathBuf> {
 /// Choose one interchange entry point. The file type determines the import scope.
 #[cfg(not(test))]
 pub(super) fn pick_kicad_source() -> Option<PathBuf> {
-    rfd::FileDialog::new().set_title("Import").add_filter("KiCad files", &["kicad_pro", "kicad_sch"]).pick_file()
+    rfd::FileDialog::new().set_title("Import").add_filter("KiCad files", &["kicad_pro", "kicad_sch", "kicad_pcb"]).pick_file()
 }
 
 /// Locate a renamed or relocated root when a selected KiCad project has no same-stem schematic.
