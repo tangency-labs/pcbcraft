@@ -1,5 +1,5 @@
-//! Deterministic track displacement over disposable copper. Pads, vias and locks stay fixed;
-//! every returned replacement is still checked by the shared compound transaction.
+//! Deterministic track displacement over disposable copper, with optional through-via motion.
+//! The shared compound transaction checks every proposed change before publication.
 use super::*;
 use crate::board::{
     clearance::Object,
@@ -20,7 +20,9 @@ use std::{
 };
 
 mod corridor;
+mod joints;
 use crate::board::clearance::{RouteFragments, RouteObstacles};
+pub(super) use joints::drag;
 
 /// A coordinated retry reopens the directly hit runs with shared spacing.
 #[derive(Clone, Copy)]
@@ -35,16 +37,25 @@ enum Cascade {
 pub enum Mode {
     #[default]
     Walkaround,
+    /// Show collisions on the preferred path and refuse an obstructed edit.
+    Highlight,
     Shove,
+    /// Allow an incoming route to displace through vias and their attached endpoints.
+    ShoveVias,
 }
 
 impl Mode {
+    /// Whether the policy may move copper outside the active gesture.
+    pub fn shoves(self) -> bool {
+        matches!(self, Self::Shove | Self::ShoveVias)
+    }
+
     /// A shove can affect many independent runs. Give its cooperatively stepped
     /// search the full allowed budget, with the smaller default for walkaround.
     pub fn default_probe_budget(self) -> usize {
         match self {
-            Self::Walkaround => DEFAULT_BUDGET,
-            Self::Shove => MAX_BUDGET,
+            Self::Walkaround | Self::Highlight => DEFAULT_BUDGET,
+            Self::Shove | Self::ShoveVias => MAX_BUDGET,
         }
     }
 }
@@ -67,12 +78,13 @@ impl FixedCopper {
     }
     /// Resolve supported exact copper and explicit layers without mutating a board.
     fn geometry(&self, query: &ClearanceQuery) -> Result<(Contour, Vec<Uuid>), CommandError> {
-        match *self {
+        use crate::board::footprint_rule_area::Restriction;
+        let (shape, layers, restriction): (_, Vec<_>, _) = match *self {
             Self::Segment { start, end, layer, width_nm } => {
                 if start == end {
                     return Err(CommandError::InvalidParams("Fixed route segments need distinct ends.".into()));
                 }
-                Ok((Contour::segment(start, end, width_nm)?, vec![layer]))
+                (Contour::segment(start, end, width_nm)?, vec![layer], Restriction::Tracks)
             }
             Self::Via { at, diameter_nm } => {
                 if !(crate::board::track::MIN_VIA_DRILL_NM + 1..=crate::board::track::MAX_VIA_DIAMETER_NM).contains(&diameter_nm) {
@@ -80,9 +92,13 @@ impl FixedCopper {
                 }
                 let view = query.authority().view().ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
                 let layers = view.layers().into_iter().filter(|l| l.purpose == crate::board::setup::LayerPurpose::Copper).map(|l| l.id).collect();
-                Ok((Contour::segment(at, at, diameter_nm)?, layers))
+                (Contour::segment(at, at, diameter_nm)?, layers, Restriction::Vias)
             }
+        };
+        if let Some(area) = query.authority().restricted_area(&shape, &layers, restriction)? {
+            return Err(CommandError::InvalidParams(format!("Fixed route copper violates {area}.")));
         }
+        Ok((shape, layers))
     }
 }
 
@@ -145,6 +161,7 @@ async fn charge(progress: &AtomicUsize, budget: usize) -> bool {
 }
 
 /// Source-qualified membership and physical contacts at the immutable gesture pickup.
+#[derive(Clone)]
 struct Pickup {
     source: Option<usize>,
     nets: Vec<usize>,
@@ -214,6 +231,12 @@ impl Propagation<'_> {
             let result = query.probe_membership_excluding(contour, layers, nets, |i| self.replaced.contains(&self.chains.owner[i]))?;
             self.stats.candidate_hits += result.decisions.len();
             for hit in result.decisions {
+                if query.is_tie_bridge(hit.second) {
+                    if hit.clearance_violation || hit.conflicting_nets {
+                        return Ok(false);
+                    }
+                    continue;
+                }
                 let owner = self.chains.owner[hit.second];
                 let object = &query.objects()[hit.second];
                 if object.mechanical && hit.clearance_violation {
@@ -355,8 +378,8 @@ pub(super) async fn run(query: &ClearanceQuery, request: &Request, budget: usize
         mode: Mode::Walkaround,
         ..request.clone()
     };
-    let mut pickup = super::walkaround::Walker::new(query, &start, budget, progress.clone())?;
-    let rejected = match pickup.displacement_anchor(point).await {
+    let mut picker = super::walkaround::Walker::new(query, &start, budget, progress.clone())?;
+    let rejected = match picker.displacement_anchor(point).await {
         Ok(true) => None,
         Ok(false) => Some((Outcome::Blocked { last_legal: request.head }, true)),
         Err(super::walkaround::Stop::Exhausted) => Some((Outcome::Incomplete, false)),
@@ -366,11 +389,13 @@ pub(super) async fn run(query: &ClearanceQuery, request: &Request, budget: usize
         return Ok(Plan {
             adjusted_target: None,
             start_blocked,
+            via_moves: Vec::new(),
             replacements: Vec::new(),
             shove: Some(ShoveStats::default()),
             points: vec![request.head],
             outcome,
             blocker: None,
+            collisions: Default::default(),
             probes: progress.load(Ordering::Relaxed),
         });
     }
@@ -380,17 +405,25 @@ pub(super) async fn run(query: &ClearanceQuery, request: &Request, budget: usize
             return Ok(Plan {
                 adjusted_target: None,
                 start_blocked: false,
+                via_moves: Vec::new(),
                 replacements: Vec::new(),
                 shove: Some(ShoveStats::default()),
                 points: vec![request.head],
                 outcome: Outcome::Incomplete,
                 blocker: None,
+                collisions: Default::default(),
                 probes: progress.load(Ordering::Relaxed),
             });
         }
         Err(error) => return Err(error),
     };
-    Search::prepare(query, &chains, request, budget, progress).await?.solve(request).await
+    let pickup = pickup(query, request)?;
+    if request.mode == Mode::ShoveVias
+        && let Some(plan) = joints::Motion::route(query, &chains, request, &pickup, budget, progress.clone()).await?
+    {
+        return Ok(plan);
+    }
+    Search::prepare(query, &chains, request, budget, progress, pickup, &BTreeSet::new()).await?.solve(request).await
 }
 
 /// A previously certified guide is one candidate for the new cursor. The whole
@@ -399,6 +432,8 @@ enum Approach {
     Walk(bool),
     BoardEdge,
     Continue(Vec<Point>),
+    /// D-drag supplies exact existing segment endpoints, including non-posture angles.
+    Drag,
 }
 
 /// Preserve earlier turns when possible, trying both ways to connect the last corner
@@ -432,6 +467,7 @@ struct Search<'a> {
     geometry: ClearanceQuery,
     incoming: RouteFragments,
     pickup: Pickup,
+    drag_direction: Option<(Point, Point)>,
     fixed: Vec<(Contour, Vec<Uuid>)>,
     movable: BTreeSet<usize>,
     stats: ShoveStats,
@@ -447,8 +483,9 @@ impl<'a> Search<'a> {
         request: &Request,
         budget: usize,
         progress: Arc<AtomicUsize>,
+        pickup: Pickup,
+        frozen: &BTreeSet<usize>,
     ) -> Result<Self, CommandError> {
-        let pickup = pickup(query, request)?;
         let fixed: Vec<_> = request.fixed.iter().map(|p| p.geometry(query)).collect::<Result<_, _>>()?;
         let relevant_layers: BTreeSet<_> =
             std::iter::once(request.layer).chain(fixed.iter().flat_map(|(_, layers)| layers.iter().copied())).collect();
@@ -457,6 +494,7 @@ impl<'a> Search<'a> {
             .iter()
             .filter(|(i, t)| {
                 !t.locked
+                    && !frozen.contains(&chains.owner[**i])
                     && relevant_layers.contains(&t.layer)
                     && !pickup.islands.contains(&query.objects()[**i].island)
                     && chains.units.contains_key(&chains.owner[**i])
@@ -489,30 +527,7 @@ impl<'a> Search<'a> {
         let mut incoming = RouteFragments::default();
         add_path(&mut incoming, &geometry, &fixed, pickup.source, &mut ShoveStats::default()).await?;
         incoming.finish_gesture();
-        Ok(Self { query, chains, geometry, incoming, pickup, fixed, movable, stats, budget, progress })
-    }
-
-    /// Certify the incoming open stroke, including the contiguous fixed prefix on
-    /// this layer. A candidate must preserve spacing to its own earlier legs.
-    async fn legal_incoming(&self, request: &Request, points: &[Point]) -> bool {
-        if points.len() < 2 {
-            return true;
-        }
-        let mut prefix = Vec::new();
-        let mut head = points[0];
-        for piece in request.fixed.iter().rev() {
-            let FixedCopper::Segment { start, end, layer, width_nm } = piece else { continue };
-            if *end != head || *layer != request.layer || *width_nm != request.width_nm {
-                break;
-            }
-            prefix.push(*start);
-            head = *start;
-        }
-        prefix.reverse();
-        prefix.extend_from_slice(points);
-        let nets = &self.pickup.nets;
-        let spacing = request.width_nm as f64 + self.query.membership_clearance(nets, nets) as f64;
-        chains::legal_stroke(&prefix, spacing).await
+        Ok(Self { query, chains, geometry, incoming, pickup, drag_direction: None, fixed, movable, stats, budget, progress })
     }
 
     /// Try both elbow directions before carrying turns forward from an earlier cursor target.
@@ -522,7 +537,14 @@ impl<'a> Search<'a> {
             .into_iter()
             .chain([Approach::BoardEdge, Approach::BoardEdge])
             .chain(std::iter::once_with(|| continuations(request)).flatten());
-        let reuse_previous = request.previous.last() != Some(&request.target) || self.legal_incoming(request, &request.previous).await;
+        self.solve_guides(request, guides).await
+    }
+
+    /// Certify each guide and propagate its collisions under the same gesture budget.
+    async fn solve_guides(&self, request: &Request, guides: impl Iterator<Item = Approach>) -> Result<Plan, CommandError> {
+        let nets = &self.pickup.nets;
+        let clearance_nm = self.query.membership_clearance(nets, nets);
+        let reuse_previous = request.previous.last() != Some(&request.target) || legal_incoming(request, &request.previous, clearance_nm).await;
         let incoming = RouteObstacles::new(&self.geometry, &self.incoming);
         let fixed_segments = request.fixed.iter().filter(|piece| matches!(piece, FixedCopper::Segment { .. })).count();
         let mut tested = Vec::new();
@@ -561,6 +583,18 @@ impl<'a> Search<'a> {
                     route.flipped = flipped;
                     plan
                 }
+                Approach::Drag => Plan {
+                    points: vec![request.head, request.target],
+                    outcome: Outcome::Reached,
+                    adjusted_target: None,
+                    start_blocked: false,
+                    replacements: Vec::new(),
+                    via_moves: Vec::new(),
+                    shove: None,
+                    blocker: None,
+                    collisions: Default::default(),
+                    probes: self.progress.load(Ordering::Relaxed),
+                },
                 Approach::Continue(points) => {
                     if tested.contains(&points) {
                         continue;
@@ -599,12 +633,15 @@ impl<'a> Search<'a> {
                 continue;
             }
             tested.push(proposed.points.clone());
-            if fixed_segments + proposed.points.len() > crate::board::track::MAX_PATH_POINTS {
-                incomplete = true;
-                continue;
-            }
-            if !self.legal_incoming(&route, &proposed.points).await {
-                continue;
+            // Dragged pieces can branch. Only an incoming route is one contiguous stroke.
+            if self.drag_direction.is_none() {
+                if fixed_segments + proposed.points.len() > crate::board::track::MAX_PATH_POINTS {
+                    incomplete = true;
+                    continue;
+                }
+                if !legal_incoming(&route, &proposed.points, clearance_nm).await {
+                    continue;
+                }
             }
             let orders = [(false, route.flipped), (true, route.flipped), (false, !route.flipped), (true, !route.flipped)];
             let walk = orders.map(|(reverse, flipped)| Cascade::Walk { reverse, flipped, posture: route.posture, keep_bends: true });
@@ -651,11 +688,13 @@ impl<'a> Search<'a> {
         Ok(Plan {
             adjusted_target: None,
             start_blocked: false,
+            via_moves: Vec::new(),
             replacements: Vec::new(),
             shove: Some(stats),
             points: vec![request.head],
             outcome: if incomplete { Outcome::Incomplete } else { Outcome::Blocked { last_legal: request.head } },
             blocker: if incomplete { None } else { blocker },
+            collisions: Default::default(),
             probes,
         })
     }
@@ -690,11 +729,13 @@ impl<'a> Search<'a> {
                     return Ok(Plan {
                         adjusted_target: None,
                         start_blocked: false,
+                        via_moves: Vec::new(),
                         replacements: Vec::new(),
                         shove: None,
                         points: vec![request.head],
                         outcome: Outcome::Incomplete,
                         blocker: None,
+                        collisions: Default::default(),
                         probes: walker.probes(),
                     });
                 }
@@ -709,11 +750,13 @@ impl<'a> Search<'a> {
             Err(super::walkaround::Stop::Exhausted) => Ok(Plan {
                 adjusted_target: None,
                 start_blocked: false,
+                via_moves: Vec::new(),
                 replacements: Vec::new(),
                 shove: None,
                 points: vec![request.head],
                 outcome: Outcome::Incomplete,
                 blocker: None,
+                collisions: Default::default(),
                 probes: walker.probes(),
             }),
             Err(super::walkaround::Stop::Failed(error)) => Err(error),
@@ -763,6 +806,12 @@ impl<'a> Search<'a> {
             }
             .enqueue(query, &route, nets, islands)
             .await?;
+        if let Some((from, toward)) = self.drag_direction {
+            for push in pushes.values_mut() {
+                push.from = from;
+                push.toward = toward;
+            }
+        }
         incomplete |= segment_count > MAX_TRACKS;
         let (mut corridor, reverse_displacements, displacement_flipped, displacement_posture, keep_bends) = match strategy {
             Cascade::Walk { reverse, flipped, posture, keep_bends } => (None, reverse, flipped, posture, keep_bends),

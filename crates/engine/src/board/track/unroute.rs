@@ -110,6 +110,13 @@ async fn prepare(project: &Project, target: BoardTarget, params: &Value) -> Prep
     report.insert("removed".into(), Value::Object(removed));
     report.insert("requested".into(), json!({"from":params["from"],"to":params["to"]}));
     report.insert("unrouted".into(), Value::Array(unrouted));
+    if let Some(candidate) = &candidate
+        && super::has_placed_net_ties(candidate)
+    {
+        let view = candidate.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+        let geometry = crate::board::clearance::BoardGeometry::try_with_arcs(view).map_err(CommandError::InvalidParams)?;
+        super::validate_tie_contacts(project, target, &geometry, &BTreeSet::new(), &BTreeSet::new())?;
+    }
     Ok((candidate.filter(|_| !dry_run), Value::Object(report)))
 }
 
@@ -184,8 +191,11 @@ async fn delete_candidate(project: &Project, tracks: &[Uuid], vias: &[Uuid]) -> 
         return Err(super::locks::locked(kind, id));
     }
     let board = Board {
+        local_nets: source.local_nets.clone(),
         zones: copy_items(&source.zones).await,
+        pour_keepouts: copy_items(&source.pour_keepouts).await,
         ownership: source.ownership.clone(),
+        pad_override_format: source.pad_override_format,
         baseline: source.baseline.clone(),
         assignments: copy_map(&source.assignments).await,
         outline: source.outline,
@@ -241,7 +251,9 @@ async fn copy_drawings(drawings: Option<&crate::board::drawing::Drawings>) -> Op
             layer: drawing.layer,
             points,
             closed: drawing.closed,
+            filled: drawing.filled,
             stroke_nm: drawing.stroke_nm,
+            text: drawing.text.clone(),
         });
     }
     Some(crate::board::drawing::Drawings { layers, items })
@@ -256,21 +268,51 @@ struct Cut {
 /// Find a removable arm on a stable shortest contact path, reserving the paths back to `to`
 /// from every other pad. Refuse alternate routes or collateral breaks instead of cutting more
 /// than the selected arm. Validate before the deletion code sees any IDs.
+/// Find candidate deletions on the captured board and refuse cuts that would break another connection.
 async fn plan(view: BoardView<'_>, from: &Value, to: &Value) -> Result<Cut, CommandError> {
     let mut lands = Vec::new();
     let addresses = [from, to].map(|value| (value["footprint"].as_str(), value["pad"].as_str()));
     let mut endpoints = [None; 2];
     let project = view.project();
+    let mut artwork_ids = BTreeSet::new();
+    for footprint in project.board.footprints() {
+        yield_unit().await;
+        if project.board.definition_for(footprint).is_some_and(super::super::pad_groups::has_pad_copper) {
+            artwork_ids.insert(format!("footprint-{}", footprint.id));
+        }
+    }
+    let mut resolved = BTreeMap::new();
+    for footprint in view.footprints_for_ids(&artwork_ids) {
+        yield_unit().await;
+        if let Some(error) = &footprint.pad_copper_error {
+            return Err(CommandError::Unavailable(error.clone()));
+        }
+        resolved.insert(footprint.id.clone(), super::lands_from_footprints(std::iter::once(footprint)));
+    }
     for footprint in project.board.footprints() {
         yield_unit().await;
         // Match the resolved footprint view, but skip graphics and unused display-net names.
-        if !project.components.contains_key(&footprint.component)
-            && !project.board.baseline.as_ref().is_some_and(|baseline| baseline.components.contains_key(&footprint.component))
-        {
+        if footprint.reference_on(project).is_none() {
             continue;
         }
         let Some(definition) = project.board.definition_for(footprint) else { continue };
+        if definition.has_padstacks() || !footprint.pad_overrides.is_empty() {
+            return Err(CommandError::Unavailable("Unroute connection does not yet support layer-specific plated pads.".into()));
+        }
         let id = format!("footprint-{}", footprint.id);
+        if let Some(projected) = resolved.remove(&id) {
+            for land in projected {
+                yield_unit().await;
+                land.validate_material().map_err(CommandError::Unavailable)?;
+                for (endpoint, address) in endpoints.iter_mut().zip(addresses) {
+                    if address == (Some(id.as_str()), Some(land.key.1.as_str())) {
+                        endpoint.get_or_insert(lands.len());
+                    }
+                }
+                lands.push(land);
+            }
+            continue;
+        }
         for pad in &definition.pads {
             yield_unit().await;
             let Some(number) = crate::schematic::PinNumber::new(&pad.number) else { continue };
@@ -287,9 +329,12 @@ async fn plan(view: BoardView<'_>, from: &Value, to: &Value) -> Result<Cut, Comm
                 corners: rectangle_points(footprint, pad.center, pad.width_nm, pad.height_nm, pad.rotation),
                 layers,
                 net: None,
+                group: 0,
+                asymmetric_drill: None,
                 plated_slot: pad.plated_slot.and_then(|slot| slot.resolve(center, footprint.rotation, footprint.bottom)),
                 center,
-                shape: pad.shape,
+                shape: pad.land().place_on(pad.center, footprint).shape,
+                analytic: pad.land().analytic_at(center, footprint.rotation, footprint.bottom),
                 corner_radius_nm: pad.corner_radius_nm,
                 size_nm: (pad.width_nm, pad.height_nm),
             });
@@ -298,7 +343,7 @@ async fn plan(view: BoardView<'_>, from: &Value, to: &Value) -> Result<Cut, Comm
     let [Some(from), Some(to)] = endpoints else {
         return Err(CommandError::NotFound("Both endpoints must be pads with copper on the addressed board.".into()));
     };
-    if from == to {
+    if lands[from].key == lands[to].key {
         return Err(CommandError::InvalidParams("Choose two distinct pads.".into()));
     }
     let (tracks, vias) = (view.tracks(), view.vias());
@@ -309,16 +354,24 @@ async fn plan(view: BoardView<'_>, from: &Value, to: &Value) -> Result<Cut, Comm
     let no_removals = vec![false; contacts.bounds.len()];
     let mut before = vec![None; no_removals.len()];
     let original = contacts.walk(to, &no_removals, &mut before).await;
-    let Some(first) = before[from] else {
+    let from_key = &lands[from].key;
+    let same_from = |pad: usize| lands.get(pad).is_some_and(|land| &land.key == from_key);
+    let Some(mut first) = before[from] else {
         return Err(CommandError::InvalidParams("The pads are not joined by routed copper.".into()));
     };
+    while same_from(first) {
+        let Some(parent) = before[first] else { break };
+        first = parent;
+    }
     // Routed islands don't count direct pad-on-pad overlaps, and no track cut separates a
     // pad from one it touches. Overlaps elsewhere get the post-cut connectivity checks.
-    if !contacts.contacts(from, true).await.is_empty() {
-        return Err(CommandError::InvalidParams("The pad to detach overlaps another pad; delete copper explicitly.".into()));
+    for pad in std::iter::once(from).chain(contacts.pad_links[from].iter().copied()) {
+        if !contacts.contacts(pad, true).await.is_empty() {
+            return Err(CommandError::InvalidParams("The pad to detach overlaps another pad; delete copper explicitly.".into()));
+        }
     }
     let mut protected = no_removals.clone();
-    for pad in (0..lands.len()).filter(|&pad| pad != from) {
+    for pad in (0..lands.len()).filter(|&pad| !same_from(pad)) {
         yield_unit().await;
         let mut node = pad;
         while let Some(parent) = before[node] {
@@ -352,7 +405,7 @@ async fn plan(view: BoardView<'_>, from: &Value, to: &Value) -> Result<Cut, Comm
     contacts.walk(to, &remove, &mut after).await;
     for pad in 0..lands.len() {
         yield_unit().await;
-        let retained = if pad == from { after[pad].is_none() } else { before[pad].is_none() || after[pad].is_some() };
+        let retained = if same_from(pad) { after[pad].is_none() } else { before[pad].is_none() || after[pad].is_some() };
         if !retained {
             return Err(CommandError::InvalidParams("Cannot separate these pads without cutting another connection.".into()));
         }
@@ -509,6 +562,7 @@ struct Contacts {
     layers: Vec<Vec<Uuid>>,
     index: Index,
     pads: usize,
+    pad_links: Vec<Vec<usize>>,
 }
 impl Contacts {
     /// Project one geometry node at a time, then build the global hierarchy cooperatively.
@@ -535,16 +589,29 @@ impl Contacts {
             bounds.push(contour.bounds());
         }
         let index = Index::new(&bounds).await;
-        Self { contours, bounds, layers, index, pads: lands.len() }
+        let mut by_pad = BTreeMap::<_, Vec<_>>::new();
+        for (index, land) in lands.iter().enumerate() {
+            yield_unit().await;
+            by_pad.entry(&land.key).or_default().push(index);
+        }
+        let mut pad_links = vec![Vec::new(); lands.len()];
+        for group in by_pad.values().filter(|group| group.len() > 1) {
+            for &index in group {
+                yield_unit().await;
+                pad_links[index].extend(group.iter().copied().filter(|&other| other != index));
+            }
+        }
+        Self { contours, bounds, layers, index, pads: lands.len(), pad_links }
     }
 
     /// Prune disjoint subtrees and decide exact contacts in increasing source-ID order.
     /// Direct pad overlap remains strict; routed contacts remain inclusive.
     async fn contacts(&self, node: usize, pads_only: bool) -> Vec<usize> {
-        let mut result = Vec::new();
+        let linked = self.pad_links.get(node).map_or(&[][..], Vec::as_slice);
+        let mut result = if pads_only { Vec::new() } else { linked.to_vec() };
         for other in self.index.query(self.bounds[node]).await {
             yield_unit().await;
-            if other == node || (pads_only && other >= self.pads) {
+            if other == node || linked.contains(&other) || (pads_only && other >= self.pads) {
                 continue;
             }
             let touching = if pads_only {
@@ -555,6 +622,9 @@ impl Contacts {
             if touching {
                 result.push(other);
             }
+        }
+        if !pads_only && !linked.is_empty() {
+            result.sort_unstable();
         }
         result
     }

@@ -104,6 +104,14 @@ pub enum PaperBackground {
     Uniform,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PanelPlacement {
+    #[default]
+    WindowEdges,
+    FocusedPane,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
@@ -144,6 +152,12 @@ pub struct Preferences {
     /// it when the app starts and keep their own spacing afterward, independently of the
     /// schematic preference. It is presentation only and never saved in the project.
     pub board_grid_nm: i64,
+    /// Whether schematic views snap to their grid, last chosen in any schematic view. Like
+    /// [`Self::schematic_grid_nm`] it seeds every schematic view at startup, after which each
+    /// view keeps its own setting. Off places at the pointer's exact position.
+    pub schematic_grid_snap: bool,
+    /// Whether PCB views snap to their grid, remembered separately from the schematic choice.
+    pub board_grid_snap: bool,
     /// Clean up touched wire routes after editing. Explicit Heal is available in either mode.
     /// This is a user preference, never part of a project or its undo history.
     pub auto_heal_wires: bool,
@@ -157,6 +171,17 @@ pub struct Preferences {
     /// the window edge and each other. Cards placed over the canvas always float, and each view
     /// retains its own dock side and floating positions.
     pub panel_style: PanelStyle,
+    pub panel_placement: PanelPlacement,
+    /// Minutes between recovery snapshots of unsaved work, one of
+    /// [`INTERVAL_MINUTES`]. They go to the recovery recorder, not the ordinary project save.
+    /// 0, the default, attaches no recorder and records nothing; a long synchronous GUI edit
+    /// requests an early snapshot only when an interval is set (live/Assistant, direct session
+    /// and asynchronous edits are not timed by that hook).
+    pub autosave_minutes: u8,
+    /// Minutes between automatic saves of a project that already has a folder or `.pc` file,
+    /// through the ordinary save; one of [`INTERVAL_MINUTES`]. 0, the default, never saves on
+    /// its own.
+    pub save_to_project_minutes: u8,
 }
 
 impl Default for Preferences {
@@ -178,12 +203,28 @@ impl Default for Preferences {
             board_grid_style: grid::Style::Off,
             schematic_grid_nm: grid::SCHEMATIC_SPACING_DEFAULT_NM,
             board_grid_nm: grid::BOARD_SPACING_DEFAULT_NM,
+            schematic_grid_snap: true,
+            board_grid_snap: true,
             auto_heal_wires: true,
             selection_follow: SelectionFollow::default(),
             units: Unit::default(),
             panel_style: PanelStyle::default(),
+            panel_placement: PanelPlacement::default(),
+            autosave_minutes: DEFAULT_SNAPSHOT_MINUTES,
+            save_to_project_minutes: 0,
         }
     }
+}
+
+/// The intervals, in minutes, a person may choose for timed snapshots or saves. 0 is Off.
+pub(crate) const INTERVAL_MINUTES: [u8; 4] = [0, 1, 5, 10];
+/// Recovery snapshots are Off by default until PCBCraft can offer the recorded work back after a
+/// crash; until then an entry would only take up space.
+const DEFAULT_SNAPSHOT_MINUTES: u8 = 0;
+
+/// Whether `minutes` is one of the intervals Preferences offers for snapshots and saves.
+pub(crate) fn valid_interval(minutes: u8) -> bool {
+    INTERVAL_MINUTES.contains(&minutes)
 }
 
 impl Preferences {
@@ -191,6 +232,14 @@ impl Preferences {
     pub(crate) fn grid_opacity(self, board: bool) -> u8 {
         let visible = if board { self.board_grid_visible } else { self.schematic_grid_visible };
         if visible { self.grid_opacity_percent } else { 0 }
+    }
+
+    /// Grid opacity and style for the symbol and footprint editors: dots at the shared Grid
+    /// opacity, so 0% hides them as it hides the other grids. The schematic and PCB grid
+    /// switches stay with their workspaces; the PCB grid starts hidden, which would otherwise
+    /// leave the footprint editor without a visible grid. Painting only; snapping is unaffected.
+    pub(crate) fn definition_grid(self) -> (u8, grid::Style) {
+        (self.grid_opacity_percent, grid::Style::Dots)
     }
 
     /// Resolve paper/canvas colours and effective grid visibility for a schematic view.
@@ -245,7 +294,8 @@ impl Preferences {
 
     /// Read saved settings. Anything unreadable falls back to the defaults rather than stopping the
     /// app from starting, a scale or zoom speed off its range or step goes back to 100%, and a
-    /// grid opacity above 100% or a grid spacing outside its range goes back to the default.
+    /// grid opacity above 100%, a grid spacing outside its range or a snapshot or save interval
+    /// that Preferences does not offer goes back to the default.
     pub fn parse(text: &str) -> Self {
         let mut preferences: Self = serde_json::from_str(text).unwrap_or_else(|e| {
             log::warn!("preferences: ignoring what was saved: {e}");
@@ -266,6 +316,13 @@ impl Preferences {
         }
         if !grid::SPACING_RANGE_NM.contains(&preferences.board_grid_nm) {
             preferences.board_grid_nm = grid::BOARD_SPACING_DEFAULT_NM;
+        }
+        let defaults = Self::default();
+        if !valid_interval(preferences.autosave_minutes) {
+            preferences.autosave_minutes = defaults.autosave_minutes;
+        }
+        if !valid_interval(preferences.save_to_project_minutes) {
+            preferences.save_to_project_minutes = defaults.save_to_project_minutes;
         }
         preferences
     }
@@ -294,6 +351,9 @@ pub(crate) struct PreferencesWindow {
     state: WindowState,
     /// What Cancel restores: the settings when the window opened, or at the last Apply.
     kept: Preferences,
+    /// Saving values are inert until Apply or OK; a close can replace this dialog.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) saving: Option<(u8, u8)>,
     /// The slider's displayed value while a pointer gesture still owns it.
     pending_scale: Option<u16>,
     libraries: Option<crate::placement_filters::Editor>,
@@ -316,9 +376,13 @@ const VIEWS: usize = 2;
 const SCHEMATIC: usize = 3;
 const LIBRARIES: usize = 4;
 const SHORTCUTS: usize = 5;
-/// The AI page follows Shortcuts, as SolidCraft's Assistant page does. Desktop only.
+/// Recovery snapshots and timed saves to the project folder. Desktop only: the browser keeps
+/// no recovery store and saves by download.
 #[cfg(not(target_arch = "wasm32"))]
-const AI: usize = 6;
+const SAVING: usize = 6;
+/// The AI page follows Shortcuts and Saving, as SolidCraft's Assistant page does. Desktop only.
+#[cfg(not(target_arch = "wasm32"))]
+const AI: usize = 7;
 
 /// The settings a page draws, and the shortcut list the read-only Shortcuts page shows.
 pub(crate) struct PageData<'a> {
@@ -326,6 +390,8 @@ pub(crate) struct PageData<'a> {
     libraries: &'a mut crate::placement_filters::Editor,
     pub shortcuts: &'a [(&'static str, &'static str, String)],
     pending_scale: &'a mut Option<u16>,
+    #[cfg(not(target_arch = "wasm32"))]
+    saving: &'a mut Option<(u8, u8)>,
     /// The Assistant draws the AI page and may ask to add an agent from it.
     #[cfg(not(target_arch = "wasm32"))]
     pub assistant: &'a mut crate::assistant::Assistant,
@@ -336,7 +402,15 @@ pub(crate) struct PageData<'a> {
 impl PreferencesWindow {
     /// Open on Appearance, remembering the current settings for Cancel.
     pub(crate) fn new(preferences: Preferences) -> Self {
-        Self { state: WindowState::default(), kept: preferences, pending_scale: None, libraries: None, return_to_catalog: false }
+        Self {
+            state: WindowState::default(),
+            kept: preferences,
+            #[cfg(not(target_arch = "wasm32"))]
+            saving: None,
+            pending_scale: None,
+            libraries: None,
+            return_to_catalog: false,
+        }
     }
 
     /// Open placement discovery settings while retaining the originating catalog's browsing state.
@@ -384,16 +458,28 @@ impl PreferencesWindow {
             Page { icon: MenuIcon::Keyboard, label: "Shortcuts", draw: shortcuts_page },
         ];
         #[cfg(not(target_arch = "wasm32"))]
+        pages.push(Page { icon: MenuIcon::Settings, label: "Saving", draw: saving });
+        #[cfg(not(target_arch = "wasm32"))]
         pages.push(Page { icon: MenuIcon::Assistant, label: "AI", draw: ai_page });
+        #[cfg(not(target_arch = "wasm32"))]
+        let saving_page = self.state.page == SAVING;
+        #[cfg(target_arch = "wasm32")]
+        let saving_page = false;
         // Search results span pages, so there is no single page whose defaults to restore.
-        let defaults_enabled =
-            matches!(self.state.page, APPEARANCE | NAVIGATION | VIEWS | SCHEMATIC | LIBRARIES) && !settings::searching(&self.state.query);
-        let footer = Footer { apply_enabled: *preferences != self.kept || libraries.dirty(), defaults_enabled };
+        let defaults_enabled = (matches!(self.state.page, APPEARANCE | NAVIGATION | VIEWS | SCHEMATIC | LIBRARIES) || saving_page)
+            && !settings::searching(&self.state.query);
+        #[cfg(not(target_arch = "wasm32"))]
+        let saving_dirty = self.saving.is_some_and(|draft| draft != (preferences.autosave_minutes, preferences.save_to_project_minutes));
+        #[cfg(target_arch = "wasm32")]
+        let saving_dirty = false;
+        let footer = Footer { apply_enabled: *preferences != self.kept || libraries.dirty() || saving_dirty, defaults_enabled };
         let mut data = PageData {
             preferences,
             libraries,
             shortcuts,
             pending_scale: &mut self.pending_scale,
+            #[cfg(not(target_arch = "wasm32"))]
+            saving: &mut self.saving,
             #[cfg(not(target_arch = "wasm32"))]
             assistant,
             #[cfg(not(target_arch = "wasm32"))]
@@ -415,6 +501,11 @@ impl PreferencesWindow {
                 Ok(value) => {
                     *library_preferences = value.clone();
                     data.libraries.applied(value);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let Some((snapshots, project)) = data.saving.take() {
+                        data.preferences.autosave_minutes = snapshots;
+                        data.preferences.save_to_project_minutes = project;
+                    }
                 }
                 Err(error) => {
                     data.libraries.error = Some(error);
@@ -430,12 +521,24 @@ impl PreferencesWindow {
                 Outcome::Open
             }
             settings::Action::Cancel => {
-                *data.preferences = self.kept;
+                // Explicit live preference changes must survive Cancel, too.
+                *data.preferences = Preferences {
+                    autosave_minutes: data.preferences.autosave_minutes,
+                    save_to_project_minutes: data.preferences.save_to_project_minutes,
+                    ..self.kept
+                };
                 Outcome::Closed
             }
             settings::Action::Defaults => {
                 if self.state.page == LIBRARIES {
                     data.libraries.defaults();
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if saving_page {
+                    let mut defaults = *data.preferences;
+                    restore_page_defaults(&mut defaults, SAVING);
+                    *data.saving = Some((defaults.autosave_minutes, defaults.save_to_project_minutes));
+                    return Outcome::Open;
                 }
                 restore_page_defaults(data.preferences, self.state.page);
                 Outcome::Open
@@ -464,12 +567,49 @@ fn restore_page_defaults(preferences: &mut Preferences, page: usize) {
             preferences.board_grid_style = defaults.board_grid_style;
             preferences.units = defaults.units;
             preferences.panel_style = defaults.panel_style;
+            preferences.panel_placement = defaults.panel_placement;
         }
         NAVIGATION => preferences.navigation = defaults.navigation,
         VIEWS => preferences.selection_follow = defaults.selection_follow,
         SCHEMATIC => preferences.auto_heal_wires = defaults.auto_heal_wires,
+        #[cfg(not(target_arch = "wasm32"))]
+        SAVING => {
+            preferences.autosave_minutes = defaults.autosave_minutes;
+            preferences.save_to_project_minutes = defaults.save_to_project_minutes;
+        }
         _ => {}
     }
+}
+
+/// The interval choices for a snapshot or save setting, Off first.
+#[cfg(not(target_arch = "wasm32"))]
+const INTERVAL_CHOICES: [(u8, &str); 4] = [(0, "Off"), (1, "1 min"), (5, "5 min"), (10, "10 min")];
+
+/// Recovery snapshots of unsaved work, and the opt-in timed save to the project folder.
+#[cfg(not(target_arch = "wasm32"))]
+fn saving(ui: &mut Ui, data: &mut PageData<'_>) {
+    settings::heading(ui, "Saving", "How PCBCraft keeps unsaved work safe.");
+    let effective = (data.preferences.autosave_minutes, data.preferences.save_to_project_minutes);
+    let mut draft = data.saving.unwrap_or(effective);
+    settings::section(ui, "Recovery", |ui| {
+        settings::row_with_keywords(ui, "Recovery snapshots", &["autosave", "crash", "recover", "backup", "interval"], |ui| {
+            settings::segmented(ui, &mut draft.0, &INTERVAL_CHOICES);
+        });
+        settings::hint(
+            ui,
+            "Keeps a copy of unsaved work in a recovery folder outside the project, renewed at this interval and right after a slow change. Off keeps nothing. Copies left by earlier sessions are removed after 14 days. Restoring a copy after a crash is not available yet.",
+        );
+    });
+    settings::section(ui, "Project", |ui| {
+        settings::row_with_keywords(ui, "Save to project", &["autosave", "automatic", "save", "interval"], |ui| {
+            settings::segmented(ui, &mut draft.1, &INTERVAL_CHOICES);
+        });
+        settings::hint(
+            ui,
+            "Saves a project that already has a folder or .pc file after it has been changed, the same way Save does. Older project formats wait for an explicit Save first to upgrade, and a project changed by another program is not overwritten.",
+        );
+    });
+    *data.saving = (draft != effective).then_some(draft);
 }
 
 /// Automatic wire cleanup shares the Modify menu's saved preference. Disabling it preserves
@@ -559,6 +699,13 @@ fn appearance(ui: &mut Ui, data: &mut PageData<'_>) {
             ui,
             "Floating separates the ribbon and panels into cards. Compact joins them to the window edge and each other. Cards over the canvas stay floating.",
         );
+        settings::row_with_keywords(ui, "Panel placement", &["split", "pane", "window", "edges", "3d"], |ui| {
+            settings::segmented(
+                ui,
+                &mut preferences.panel_placement,
+                &[(PanelPlacement::WindowEdges, "Window edges"), (PanelPlacement::FocusedPane, "Focused pane")],
+            );
+        });
     });
     settings::section(ui, "Canvas", |ui| {
         settings::row_with_keywords(ui, "PCB grid", &["board", "layout", "grid", "dots", "lines", "hide"], |ui| {
@@ -655,7 +802,7 @@ fn views(ui: &mut Ui, data: &mut PageData<'_>) {
     settings::heading(
         ui,
         "Views",
-        "Following reveals selections without changing zoom. Primary is the original view, even when detached; closing it transfers that role to the main window’s focused view.",
+        "Following brings selections and highlighted nets into view without changing zoom. Primary is the original view, even when detached; closing it transfers that role to the main window’s focused view.",
     );
     settings::section(ui, "Selection", |ui| {
         settings::row_with_keywords(ui, "Follow selection", &["split", "pan", "highlight", "primary", "secondary"], |ui| {
@@ -733,6 +880,7 @@ mod tests {
         assert_eq!(Preferences::parse(&preferences.to_text()), preferences);
     }
 
+    /// Personal preferences, including the two save cadences, survive a settings round trip.
     #[test]
     fn saved_settings_come_back() {
         let preferences = Preferences {
@@ -759,15 +907,21 @@ mod tests {
             board_grid_style: grid::Style::Dots,
             schematic_grid_nm: 25 * grid::NM_PER_MIL,
             board_grid_nm: 10 * grid::NM_PER_MIL,
+            schematic_grid_snap: false,
+            board_grid_snap: false,
             auto_heal_wires: false,
             selection_follow: SelectionFollow::SecondaryFollowsPrimary,
             units: Unit::Mm,
             panel_style: PanelStyle::Compact,
+            panel_placement: PanelPlacement::FocusedPane,
+            autosave_minutes: 10,
+            save_to_project_minutes: 1,
         };
         for style in [grid::Style::Off, grid::Style::Dots, grid::Style::Lines] {
             let preferences = Preferences { board_grid_style: style, ..preferences };
             assert_eq!(Preferences::parse(&preferences.to_text()), preferences);
         }
+        assert_eq!(Preferences::parse("{}").panel_placement, PanelPlacement::WindowEdges);
         // Settings saved before units existed show mils, as the grid did then.
         assert_eq!(Preferences::parse("{\"grid_opacity_percent\":40}").units, Unit::Mil);
         // Settings saved before paper keep the grid outside it, as the canvas did then.
@@ -775,6 +929,18 @@ mod tests {
         assert_eq!(Preferences::parse("{\"grid_opacity_percent\":40}").schematic_paper_background, PaperBackground::Uniform);
         let hidden = Preferences { grid_opacity_percent: 0, ..Preferences::default() };
         assert_eq!(Preferences::parse(&hidden.to_text()), hidden);
+    }
+
+    /// The symbol and footprint editors show their grid by default even though the PCB grid
+    /// starts hidden, follow the shared Grid opacity, and are hidden by 0% like the others (#616).
+    #[test]
+    fn definition_editor_grid_follows_the_shared_opacity() {
+        let defaults = Preferences::default();
+        assert_eq!(defaults.board_grid_style, grid::Style::Off);
+        assert_eq!(defaults.definition_grid(), (grid::OPACITY_DEFAULT, grid::Style::Dots));
+        let faded = Preferences { grid_opacity_percent: 35, board_grid_style: grid::Style::Lines, schematic_grid_visible: false, ..defaults };
+        assert_eq!(faded.definition_grid(), (35, grid::Style::Dots));
+        assert_eq!(Preferences { grid_opacity_percent: 0, ..defaults }.definition_grid().0, 0);
     }
 
     /// Theme defaults stay dynamic until explicitly overridden, and custom values remain
@@ -836,6 +1002,10 @@ mod tests {
         assert_eq!(Preferences::default().board_grid_nm, 254_000, "the PCB grid defaults to 10 mil");
         assert_eq!(Preferences::parse("{\"schematic_grid_nm\":635000}").schematic_grid_nm, 635_000);
         assert_eq!(Preferences::parse("{\"board_grid_nm\":254000}").board_grid_nm, 254_000);
+        // Settings saved before snapping could be turned off snap in both workspaces.
+        assert!(older.schematic_grid_snap && older.board_grid_snap);
+        let unsnapped = Preferences::parse("{\"board_grid_snap\":false}");
+        assert!(unsnapped.schematic_grid_snap && !unsnapped.board_grid_snap);
         // An out-of-range spacing resets only itself; a value of the wrong type is unreadable,
         // so everything falls back.
         for bad in ["0", "-1270000", "999999999999"] {
@@ -854,6 +1024,28 @@ mod tests {
         }
     }
 
+    /// Unoffered u8 intervals reset only that setting; unreadable types reset the whole file.
+    /// Settings saved before these fields existed get neither snapshots nor a timed save.
+    #[test]
+    fn saving_intervals_keep_only_the_offered_values() {
+        let older = Preferences::parse("{\"grid_opacity_percent\":40}");
+        assert_eq!((older.autosave_minutes, older.save_to_project_minutes), (0, 0));
+        for minutes in [0u8, 1, 5, 10] {
+            let parsed = Preferences::parse(&format!("{{\"autosave_minutes\":{minutes},\"save_to_project_minutes\":{minutes}}}"));
+            assert_eq!((parsed.autosave_minutes, parsed.save_to_project_minutes), (minutes, minutes));
+        }
+        for bad in [2u8, 4, 6, 11, 255] {
+            let parsed = Preferences::parse(&format!("{{\"autosave_minutes\":{bad},\"grid_opacity_percent\":40}}"));
+            assert_eq!((parsed.autosave_minutes, parsed.grid_opacity_percent), (0, 40), "{bad}");
+            let parsed = Preferences::parse(&format!("{{\"save_to_project_minutes\":{bad},\"grid_opacity_percent\":40}}"));
+            assert_eq!((parsed.save_to_project_minutes, parsed.grid_opacity_percent), (0, 40), "{bad}");
+        }
+        // A value the stored type cannot hold makes the whole file unreadable, as for grid spacing.
+        for bad in ["-1", "256", "1.5", "\"5\"", "null"] {
+            assert_eq!(Preferences::parse(&format!("{{\"autosave_minutes\":{bad},\"grid_opacity_percent\":40}}")), Preferences::default(), "{bad}");
+        }
+    }
+
     #[test]
     fn the_system_theme_is_followed_only_when_asked() {
         let of = |theme| Preferences { theme, ..Preferences::default() };
@@ -863,6 +1055,7 @@ mod tests {
         assert!(!of(ThemeChoice::Light).is_dark(Some(egui::Theme::Dark)));
     }
 
+    /// Restoring a page resets its settings and preserves settings owned by other pages.
     #[test]
     fn page_defaults_reset_only_that_page() {
         let mut preferences = Preferences {
@@ -882,11 +1075,25 @@ mod tests {
             board_grid_style: grid::Style::Lines,
             schematic_grid_nm: 10 * grid::NM_PER_MIL,
             board_grid_nm: 25 * grid::NM_PER_MIL,
+            schematic_grid_snap: true,
+            board_grid_snap: true,
             auto_heal_wires: false,
             selection_follow: SelectionFollow::Both,
             units: Unit::Mm,
             panel_style: PanelStyle::Compact,
+            panel_placement: PanelPlacement::FocusedPane,
+            autosave_minutes: 10,
+            save_to_project_minutes: 10,
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        let (expected_autosave, expected_save_to_project) = {
+            restore_page_defaults(&mut preferences, SAVING);
+            assert_eq!((preferences.autosave_minutes, preferences.save_to_project_minutes), (0, 0));
+            assert_eq!(preferences.theme, ThemeChoice::Light, "the Saving reset leaves other pages alone");
+            (0, 0)
+        };
+        #[cfg(target_arch = "wasm32")]
+        let (expected_autosave, expected_save_to_project) = (10, 10);
         restore_page_defaults(&mut preferences, NAVIGATION);
         // Grid spacing is chosen in the views, not on a page, so no page reset touches it.
         assert_eq!(preferences.schematic_grid_nm, 10 * grid::NM_PER_MIL);
@@ -904,13 +1111,21 @@ mod tests {
                 schematic_grid_nm: 10 * grid::NM_PER_MIL,
                 board_grid_nm: 25 * grid::NM_PER_MIL,
                 auto_heal_wires: false,
+                autosave_minutes: expected_autosave,
+                save_to_project_minutes: expected_save_to_project,
                 ..Preferences::default()
             }
         );
         restore_page_defaults(&mut preferences, SCHEMATIC);
         assert_eq!(
             preferences,
-            Preferences { schematic_grid_nm: 10 * grid::NM_PER_MIL, board_grid_nm: 25 * grid::NM_PER_MIL, ..Preferences::default() }
+            Preferences {
+                schematic_grid_nm: 10 * grid::NM_PER_MIL,
+                board_grid_nm: 25 * grid::NM_PER_MIL,
+                autosave_minutes: expected_autosave,
+                save_to_project_minutes: expected_save_to_project,
+                ..Preferences::default()
+            }
         );
     }
 

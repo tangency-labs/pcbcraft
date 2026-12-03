@@ -54,7 +54,7 @@ fn explicit_via_isolated_intent_persistence_and_history() {
     let reopened = decode_documents(&saved).unwrap();
     assert_eq!(encode_documents(reopened.clone()).unwrap(), saved);
     assert_eq!(reopened.board.vias[0].net_assignment, Some(assigned));
-    assert!(saved.values().any(|b| String::from_utf8_lossy(b).contains("pcbcraft-board/24")));
+    assert!(saved.values().any(|b| String::from_utf8_lossy(b).contains(crate::persistence::CURRENT_BOARD_FORMAT)));
     run(&mut s, crate::MOVE_TRACKS, json!({"vias":[id],"dx_nm":3_000_000,"dy_nm":0})).unwrap();
     assert_eq!(view(&s).vias()[0].net_assignment, Some(assigned));
     s.apply("edit.undo", &Value::Null).unwrap();
@@ -163,10 +163,13 @@ fn native_assignment_version_and_null_guards_preserve_legacy_bytes() {
     let target = targets(&s).remove(0);
     run(&mut s, SET_VIA_NET, json!({"vias":[id],"target":target})).unwrap();
     let saved = encode_documents(s.snapshot().unwrap()).unwrap();
-    let key = saved.iter().find(|(_, b)| String::from_utf8_lossy(b).contains("pcbcraft-board/24")).unwrap().0.clone();
+    let key = saved.iter().find(|(_, b)| String::from_utf8_lossy(b).contains(crate::persistence::CURRENT_BOARD_FORMAT)).unwrap().0.clone();
     for format in ["pcbcraft-board/13", "pcbcraft-board/19", "pcbcraft-board/21", "pcbcraft-board/22", "pcbcraft-board/23", "pcbcraft-board/25"] {
         let mut bad = saved.clone();
-        bad.insert(key.clone(), String::from_utf8(saved[&key].clone()).unwrap().replace("pcbcraft-board/24", format).into_bytes());
+        bad.insert(
+            key.clone(),
+            String::from_utf8(saved[&key].clone()).unwrap().replace(crate::persistence::CURRENT_BOARD_FORMAT, format).into_bytes(),
+        );
         assert!(decode_documents(&bad).is_err());
     }
     let mut value: Value = serde_json::from_slice(&saved[&key]).unwrap();
@@ -176,8 +179,7 @@ fn native_assignment_version_and_null_guards_preserve_legacy_bytes() {
     assert!(decode_documents(&bad).is_err());
 }
 
-/// Via format 24 retains optional extended stack fields; clearing either feature preserves
-/// exact bytes and the header required by the remaining authored vocabulary.
+/// Assigned vias and stack fields keep the current header when either feature is cleared.
 #[test]
 fn native_assignment_accepts_optional_extended_stack_in_format_24() {
     let mut s = routed_fixture();
@@ -189,23 +191,28 @@ fn native_assignment_accepts_optional_extended_stack_in_format_24() {
     stack["stackup"]["finished_thickness_nm"] = json!(1_600_000);
     run(&mut s, crate::SET_BOARD_SETUP, json!({"setup":stack})).unwrap();
     let combined = encode_documents(s.snapshot().unwrap()).unwrap();
-    let key = combined.iter().find(|(_, b)| String::from_utf8_lossy(b).contains("pcbcraft-board/24")).unwrap().0.clone();
+    let key = combined.iter().find(|(_, b)| String::from_utf8_lossy(b).contains(crate::persistence::CURRENT_BOARD_FORMAT)).unwrap().0.clone();
     let reopened = decode_documents(&combined).unwrap();
     assert_eq!(reopened.board_setup().unwrap().stackup().finished_thickness_nm, Some(1_600_000));
     assert_eq!(reopened.board.vias[0].net_assignment, view(&s).vias()[0].net_assignment);
     assert_eq!(encode_documents(reopened).unwrap(), combined);
     for format in ["pcbcraft-board/21", "pcbcraft-board/22", "pcbcraft-board/23"] {
         let mut bad = combined.clone();
-        bad.insert(key.clone(), String::from_utf8(combined[&key].clone()).unwrap().replace("pcbcraft-board/24", format).into_bytes());
+        bad.insert(
+            key.clone(),
+            String::from_utf8(combined[&key].clone()).unwrap().replace(crate::persistence::CURRENT_BOARD_FORMAT, format).into_bytes(),
+        );
         assert!(decode_documents(&bad).is_err(), "{format} must not accept both vocabularies");
     }
     run(&mut s, SET_VIA_NET, json!({"vias":[id],"automatic":true})).unwrap();
     let stacked = encode_documents(s.snapshot().unwrap()).unwrap();
-    assert!(String::from_utf8_lossy(&stacked[&key]).contains("pcbcraft-board/23"));
+    assert!(String::from_utf8_lossy(&stacked[&key]).contains(crate::persistence::CURRENT_BOARD_FORMAT));
     assert_eq!(encode_documents(decode_documents(&stacked).unwrap()).unwrap(), stacked);
     let mut missing_assignment = stacked.clone();
-    missing_assignment
-        .insert(key.clone(), String::from_utf8(stacked[&key].clone()).unwrap().replace("pcbcraft-board/23", "pcbcraft-board/24").into_bytes());
+    missing_assignment.insert(
+        key.clone(),
+        String::from_utf8(stacked[&key].clone()).unwrap().replace(crate::persistence::CURRENT_BOARD_FORMAT, "pcbcraft-board/24").into_bytes(),
+    );
     assert!(decode_documents(&missing_assignment).is_err());
     s.apply("edit.undo", &Value::Null).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), combined);
@@ -235,17 +242,20 @@ fn native_assignment_retains_profiles_and_optional_stack_in_format_24() {
         run(&mut s, ADOPT_ASSEMBLY_PROFILE, adoption).unwrap();
         let legacy = encode_documents(s.snapshot().unwrap()).unwrap();
         let format = if extended_stack { "pcbcraft-board/23" } else { "pcbcraft-board/22" };
-        let key = legacy.iter().find(|(_, b)| String::from_utf8_lossy(b).contains(format)).unwrap().0.clone();
+        let key = crate::persistence::test_board_path(&legacy);
         assert_eq!(encode_documents(decode_documents(&legacy).unwrap()).unwrap(), legacy);
         run(&mut s, SET_VIA_NET, json!({"vias":[id],"target":target})).unwrap();
         let assigned = encode_documents(s.snapshot().unwrap()).unwrap();
-        assert!(String::from_utf8_lossy(&assigned[&key]).contains("pcbcraft-board/24"));
+        assert!(String::from_utf8_lossy(&assigned[&key]).contains(crate::persistence::CURRENT_BOARD_FORMAT));
         let reopened = decode_documents(&assigned).unwrap();
         assert_eq!(reopened.board.assembly_profiles, s.project().unwrap().board.assembly_profiles);
         assert_eq!(reopened.assembly_profiles(), s.project().unwrap().assembly_profiles());
         assert_eq!(encode_documents(reopened).unwrap(), assigned);
         let mut old_header = assigned.clone();
-        old_header.insert(key.clone(), String::from_utf8(assigned[&key].clone()).unwrap().replace("pcbcraft-board/24", format).into_bytes());
+        old_header.insert(
+            key.clone(),
+            String::from_utf8(assigned[&key].clone()).unwrap().replace(crate::persistence::CURRENT_BOARD_FORMAT, format).into_bytes(),
+        );
         assert!(decode_documents(&old_header).is_err());
         run(&mut s, SET_VIA_NET, json!({"vias":[id],"automatic":true})).unwrap();
         let cleared = encode_documents(s.snapshot().unwrap()).unwrap();
@@ -426,4 +436,169 @@ fn route_and_automatic_vias_inherit_assigned_island_without_pads() {
     assert!(view.vias().iter().all(|v| nets[&v.id] == net));
     assert!(view.tracks().iter().all(|t| nets[&t.id] == net));
     assert!(view.inspect_vias().iter().all(|v| v["connected_to_pad"] == false));
+}
+
+/// Add an authored zone outline for `target` on `layer`, returning the zone's persistent net.
+fn zone(s: &mut Session, target: &Value, layer: Uuid, points: &[(i64, i64)]) -> Uuid {
+    let points: Vec<_> = points.iter().map(|&(x, y)| json!({"x_nm":x,"y_nm":y})).collect();
+    let before: BTreeSet<_> = view(s).zones().iter().map(|zone| zone.id).collect();
+    run(s, crate::board::zones::ADD_ZONE, json!({"layer":layer,"target":target,"points":points})).unwrap();
+    view(s).zones().iter().find(|zone| !before.contains(&zone.id)).unwrap().net
+}
+
+/// The registry's display name for a persistent net, as error messages show it.
+fn net_name(s: &Session, net: Uuid) -> String {
+    let rows = s.project().unwrap().inspect_net_registry().unwrap();
+    rows["nets"].as_array().unwrap().iter().find(|row| row["id"] == json!(net)).unwrap()["name"].as_str().unwrap().to_owned()
+}
+
+/// A current target for any net other than `net`, read after earlier promotions.
+fn other_target(s: &Session, net: Uuid) -> Value {
+    let rows = s.project().unwrap().inspect_net_registry().unwrap();
+    let row = rows["nets"].as_array().unwrap().iter().find(|row| row["id"] != json!(net)).unwrap().clone();
+    json!({"kind":"derived","anchor":row["anchor"]})
+}
+
+/// A square around (x, -30 mm), well below the fixture's pads.
+fn square(x: i64, half: i64) -> Vec<(i64, i64)> {
+    let y = -30_000_000;
+    vec![(x - half, y - half), (x + half, y - half), (x + half, y + half), (x - half, y + half)]
+}
+
+/// A via dropped with no explicit net inside one zone, or inside overlapping zones of the same
+/// net on different layers, takes that net as a retained assignment. Outside every zone it stays
+/// automatic. Undo removes the via and its assignment in one step.
+#[test]
+fn a_via_dropped_in_a_zone_takes_the_zone_net() {
+    let mut s = routed_fixture();
+    let layers = copper_layers(&s);
+    let target = targets(&s).remove(0);
+    let net = zone(&mut s, &target, layers[0], &square(-30_000_000, 5_000_000));
+    assert_eq!(zone(&mut s, &target, layers[1], &square(-28_000_000, 5_000_000)), net);
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+
+    let inside = via(&mut s, None, -29_000_000);
+    let placed = view(&s).vias().iter().find(|v| v.id == inside).unwrap().clone();
+    assert_eq!(placed.net_assignment.map(|a| a.net), Some(net));
+    let row = view(&s).inspect_vias().into_iter().find(|row| row["id"] == json!(inside)).unwrap();
+    assert_eq!((row["assignment_mode"].as_str(), row["net_state"].as_str()), (Some("explicit"), Some("active")));
+    assert_eq!(row["connected_to_pad"], false, "an unfilled outline is no physical connection");
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+
+    let outside = via(&mut s, None, 10_000_000);
+    assert_eq!(view(&s).vias().iter().find(|v| v.id == outside).unwrap().net_assignment, None);
+}
+
+/// Overlapping zones of different nets never pick one: placement without a net is refused with
+/// both readable names and changes nothing, and an explicit choice places the via on that net.
+#[test]
+fn different_zone_nets_are_refused_until_one_is_chosen() {
+    let mut s = routed_fixture();
+    let layers = copper_layers(&s);
+    let first_target = targets(&s).remove(0);
+    let first = zone(&mut s, &first_target, layers[0], &square(-30_000_000, 5_000_000));
+    let second_target = other_target(&s, first);
+    let second = zone(&mut s, &second_target, layers[1], &square(-30_000_000, 5_000_000));
+    assert_ne!(first, second);
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let revision = s.revision();
+
+    let error = run(&mut s, crate::ADD_VIA, json!({"at":{"x_nm":-30_000_000,"y_nm":-30_000_000}})).unwrap_err().to_string();
+    for net in [first, second] {
+        assert!(error.contains(&net_name(&s, net)), "{error}");
+    }
+    assert_eq!(s.revision(), revision);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+
+    let chosen = via(&mut s, Some(&second_target), -30_000_000);
+    assert_eq!(view(&s).vias().iter().find(|v| v.id == chosen).unwrap().net_assignment.map(|a| a.net), Some(second));
+}
+
+/// Copper the via touches decides first: a via dropped on a pad inside a zone of another net
+/// keeps automatic mode and the pad's net instead of taking the zone's.
+#[test]
+fn a_contacted_pad_net_wins_over_the_zone() {
+    let mut s = routed_fixture();
+    let layers = copper_layers(&s);
+    let pad = view(&s)
+        .footprints()
+        .flat_map(|f| f.pads.clone())
+        .find(|p| p.net.is_some() && p.through_hole)
+        .or_else(|| view(&s).footprints().flat_map(|f| f.pads.clone()).find(|p| p.net.is_some()));
+    let pad = pad.unwrap();
+    let pad_net = pad.net.clone().unwrap();
+    let other = targets(&s)
+        .into_iter()
+        .find(|t| {
+            let anchor = &t["anchor"];
+            s.project().unwrap().inspect_net_registry().unwrap()["nets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| &row["anchor"] == anchor && row["name"].as_str() != Some(pad_net.as_str()))
+        })
+        .unwrap();
+    let c = pad.center;
+    let half = 3_000_000;
+    let points = [(c.x_nm - half, c.y_nm - half), (c.x_nm + half, c.y_nm - half), (c.x_nm + half, c.y_nm + half), (c.x_nm - half, c.y_nm + half)];
+    for layer in &layers {
+        zone(&mut s, &other, *layer, &points);
+    }
+    let before: BTreeSet<_> = view(&s).vias().iter().map(|v| v.id).collect();
+    run(&mut s, crate::ADD_VIA, json!({"at":c})).unwrap();
+    let id = view(&s).vias().iter().find(|v| !before.contains(&v.id)).unwrap().id;
+    assert_eq!(view(&s).vias().iter().find(|v| v.id == id).unwrap().net_assignment, None);
+    assert_eq!(view(&s).copper_nets().unwrap().get(&id), Some(&pad_net));
+}
+
+/// A via that takes a zone's net gets that net's class default size, the same via an explicit
+/// target for the net gives, even when the class limits exclude the board default. Explicit
+/// sizes that weaken the class limits stay refused.
+#[test]
+fn a_zone_net_via_takes_the_class_default_size() {
+    let mut s = routed_fixture();
+    let layers = copper_layers(&s);
+    let target = targets(&s).remove(0);
+    run(
+        &mut s,
+        crate::net_classes::CREATE,
+        json!({"name":"Power via","rules":{"min_via_diameter_nm":800_000,"preferred_via_diameter_nm":1_000_000,"preferred_via_drill_nm":400_000}}),
+    )
+    .unwrap();
+    let class = s.project().unwrap().net_classes().definitions.last().unwrap().id;
+    run(&mut s, crate::nets::SET_CLASSES, json!({"target":target,"classes":[class]})).unwrap();
+    let net = zone(&mut s, &target, layers[0], &square(-30_000_000, 5_000_000));
+    let revision = s.revision();
+    let weak = run(&mut s, crate::ADD_VIA, json!({"at":{"x_nm":-31_000_000,"y_nm":-30_000_000},"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    assert!(weak.is_err(), "{weak:?}");
+    assert_eq!(s.revision(), revision);
+
+    let inherited = via(&mut s, None, -30_000_000);
+    let explicit = via(&mut s, Some(&target), -29_000_000);
+    let size = |id: Uuid| view(&s).vias().iter().find(|v| v.id == id).map(|v| (v.diameter_nm, v.drill_nm, v.net_assignment.map(|a| a.net))).unwrap();
+    assert_eq!(size(inherited), (1_000_000, 400_000, Some(net)));
+    assert_eq!(size(inherited), size(explicit));
+}
+
+/// Taking a zone net in empty copper adds no whole-board work to placement: no island pass and
+/// no extra footprint projection. The via is checked against the copper it could touch.
+#[test]
+fn a_zone_via_in_empty_copper_adds_no_whole_board_work() {
+    use crate::board::{track::WHOLE_BOARD_ISLANDS, view::FOOTPRINT_GEOMETRY_RESOLUTIONS};
+    let mut s = routed_fixture();
+    let layers = copper_layers(&s);
+    let target = targets(&s).remove(0);
+    let net = zone(&mut s, &target, layers[0], &square(-30_000_000, 5_000_000));
+    let work = || (WHOLE_BOARD_ISLANDS.get(), FOOTPRINT_GEOMETRY_RESOLUTIONS.with(|count| count.get()));
+    let passes = |s: &mut Session, x: i64| {
+        let before = work();
+        let id = via(s, None, x);
+        let after = work();
+        ((after.0 - before.0, after.1 - before.1), view(s).vias().iter().find(|v| v.id == id).unwrap().net_assignment.map(|a| a.net))
+    };
+    let (outside, unassigned) = passes(&mut s, 10_000_000);
+    let (inside, assigned) = passes(&mut s, -30_000_000);
+    assert_eq!((unassigned, assigned), (None, Some(net)));
+    assert_eq!(inside, outside, "placing inside the zone added (island passes, footprint projections)");
 }

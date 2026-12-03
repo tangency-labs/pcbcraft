@@ -6,8 +6,9 @@ use super::*;
 #[path = "release_board_checks.rs"]
 mod release_board_checks;
 use crate::board::{
+    arc::geometry::ArcGeometry,
     pair_index::{PairStep, PairWalk},
-    track::{Copper, IslandBuilder, lands_from_footprints},
+    track::{Copper, CopperItems, IslandBuilder, lands_from_footprints},
 };
 
 pub use super::super::work::{Progress as CheckProgress, Source as CheckSource};
@@ -19,15 +20,20 @@ pub struct CheckJob {
     phase: u8,
     lands: Vec<Land>,
     builder: Option<IslandBuilder>,
+    arcs: Vec<ArcGeometry>,
     copper: Copper,
     members: Vec<Vec<usize>>,
     geometry: Option<BoardGeometry>,
+    outline: Option<Outline>,
+    keepouts: Option<Result<CopperKeepouts, String>>,
     class_rules: Option<super::super::class_rules::Context>,
     clearance_walk: Option<PairWalk>,
     cursor: (usize, usize),
     work: usize,
     found: Findings,
     courtyards: Vec<super::courtyard::Courtyard>,
+    silk: Option<silkscreen::Capture>,
+    silk_check: Option<silkscreen::Check>,
     report: Option<Report>,
     zone_worker: Option<super::super::fill::FillJob>,
     zone_problems: Option<Vec<super::super::fill::Problem>>,
@@ -56,15 +62,20 @@ impl Session {
             phase: 0,
             lands: Vec::new(),
             builder: None,
+            arcs: Vec::new(),
             copper: Copper::default(),
             members: Vec::new(),
             geometry: None,
+            outline: None,
+            keepouts: None,
             class_rules: None,
             clearance_walk: None,
             cursor: (0, 1),
             work: 0,
             found: Findings::default(),
             courtyards: Vec::new(),
+            silk: None,
+            silk_check: None,
             report: None,
             zone_worker,
             zone_problems: None,
@@ -106,13 +117,19 @@ impl CheckJob {
             "Unrouted connections",
             "Board outline",
             "Courtyards",
+            "Silkscreen",
             "Finishing report",
             "Complete",
         ];
-        let count = self
-            .geometry
-            .as_ref()
-            .map_or_else(|| self.lands.len() + self.source.snapshot.board.tracks.len() + self.source.snapshot.board.vias.len(), |g| g.items.len());
+        let count = self.geometry.as_ref().map_or_else(
+            || {
+                self.lands.len()
+                    + self.source.snapshot.board.tracks.len()
+                    + self.source.snapshot.board.vias.len()
+                    + self.source.snapshot.board.arcs.len()
+            },
+            |g| g.items.len(),
+        );
         let total = match self.phase {
             0 => self.source.snapshot.board.footprints.len(),
             1 => count.saturating_mul(count.saturating_sub(1)) / 2,
@@ -129,7 +146,7 @@ impl CheckJob {
     /// finalization stages yield at phase boundaries and retain supported model/report bounds.
     /// A zero budget does no work. Completion returns no partial findings; take the report once.
     pub fn step(&mut self, budget: usize) -> bool {
-        if self.phase == 10 {
+        if self.phase == 11 {
             return true;
         }
         if budget == 0 {
@@ -143,12 +160,34 @@ impl CheckJob {
             0 => {
                 let footprints: Vec<_> = view.footprints_range(self.work, budget.min(32)).collect();
                 self.courtyards.extend(footprints.iter().filter_map(super::courtyard::Courtyard::capture));
+                let silk = self.silk.get_or_insert_with(|| silkscreen::Capture::new(view));
+                for footprint in &footprints {
+                    silk.footprint(view, footprint);
+                }
                 self.lands.extend(lands_from_footprints(footprints.into_iter()));
                 self.work = self.work.saturating_add(budget.min(32));
                 if self.work < self.source.snapshot.board.footprints.len() {
                     return false;
                 }
-                self.builder = Some(IslandBuilder::new(&self.lands, view.tracks(), view.vias()));
+                let arcs = self
+                    .lands
+                    .iter()
+                    .try_for_each(Land::validate_material)
+                    .and_then(|()| view.arc_tracks().iter().map(ArcGeometry::from_track).collect::<Result<Vec<_>, _>>());
+                match arcs {
+                    Ok(arcs) => self.arcs = arcs,
+                    Err(message) => {
+                        self.report = Some(view.unsupported_geometry(&self.source.effective, message));
+                        self.phase = 11;
+                        return true;
+                    }
+                }
+                let items = CopperItems { lands: &self.lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks() };
+                self.builder = Some(if self.arcs.is_empty() {
+                    IslandBuilder::new(items.lands, items.tracks, items.vias)
+                } else {
+                    IslandBuilder::with_arc_geometries(items, &self.arcs)
+                });
             }
             1 => {
                 if !self.builder.as_mut().is_some_and(|b| b.step(budget)) {
@@ -156,9 +195,16 @@ impl CheckJob {
                     return false;
                 }
                 if let Some(builder) = self.builder.take() {
-                    (self.copper, self.members) = builder.finish(&self.lands, view.tracks(), view.vias());
+                    let items = CopperItems { lands: &self.lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks() };
+                    (self.copper, self.members) = builder.finish_with_arcs(items);
+                    let builder = if self.arcs.is_empty() {
+                        IslandBuilder::pad_contacts(items.lands, items.tracks, items.vias, &self.members)
+                    } else {
+                        IslandBuilder::with_arc_geometries(items, &self.arcs).resume_pad_contacts(&self.members)
+                    };
+                    let ties = crate::board::pad_groups::DirectPadTies::capture(view);
+                    self.builder = Some(builder.with_direct_pad_ties(items.lands, &ties));
                 }
-                self.builder = Some(IslandBuilder::pad_contacts(&self.lands, view.tracks(), view.vias(), &self.members));
             }
             2 => {
                 if !self.builder.as_mut().is_some_and(|b| b.step_pads(self.lands.len(), budget)) {
@@ -166,13 +212,15 @@ impl CheckJob {
                     return false;
                 }
                 if let Some(builder) = self.builder.take() {
-                    let (_, merged) = builder.finish(&self.lands, view.tracks(), view.vias());
-                    self.geometry = Some(BoardGeometry::from_contacts(
+                    let items = CopperItems { lands: &self.lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks() };
+                    let (_, merged) = builder.finish_with_arcs(items);
+                    self.geometry = Some(BoardGeometry::project_contacts(
                         view,
                         std::mem::take(&mut self.lands),
                         self.copper.clone(),
                         std::mem::take(&mut self.members),
                         merged,
+                        std::mem::take(&mut self.arcs),
                     ));
                 }
             }
@@ -185,7 +233,7 @@ impl CheckJob {
             4 => {
                 view.check_dimensions(rules, self.class_rules.as_ref(), &mut self.found);
                 if let Some(g) = &self.geometry {
-                    view.check_slot_rings(&g.lands, rules, self.class_rules.as_ref(), &mut self.found);
+                    view.check_plated_rings(&g.lands, rules, self.class_rules.as_ref(), &mut self.found);
                     if let Some(problems) = self.zone_problems.take() {
                         BoardView::add_zone_problems(problems, &mut self.found);
                     } else {
@@ -217,7 +265,13 @@ impl CheckJob {
                             let message = super::clearance_message(a, b, d.gap_nm, d.clearance_nm);
                             let mut names = vec![a.name.clone(), b.name.clone()];
                             names.sort();
-                            self.found.push(Violation { kind: Kind::Clearance, message, at: midpoint(a.at, b.at), items: names, nets: Vec::new() });
+                            self.found.push(Violation {
+                                kind: Kind::Clearance,
+                                message,
+                                at: super::clearance_marker(a, b),
+                                items: names,
+                                nets: Vec::new(),
+                            });
                         }
                     }
                     if !done {
@@ -246,15 +300,18 @@ impl CheckJob {
             7 => {
                 if let Some(g) = &self.geometry {
                     let end = self.work.saturating_add(budget).min(g.items.len());
-                    view.check_outline(&g.items[self.work..end], rules, self.class_rules.as_ref(), &mut self.found);
+                    let outline = self.outline.get_or_insert_with(|| view.outline_edges());
+                    BoardView::check_outline(outline, &g.items[self.work..end], rules, self.class_rules.as_ref(), &mut self.found);
+                    match self.keepouts.get_or_insert_with(|| CopperKeepouts::new(view)) {
+                        Ok(keepouts) => BoardView::check_copper_keepouts(keepouts, &g.items[self.work..end], &mut self.found),
+                        Err(message) if self.work == 0 => BoardView::rule_area_error(message.clone(), &mut self.found),
+                        Err(_) => {}
+                    }
                     self.work = end;
                     if end < g.items.len() {
                         return false;
                     }
-                    // Empty boards still check authored outlines.
-                    if g.items.is_empty() {
-                        view.check_outline(&[], rules, self.class_rules.as_ref(), &mut self.found);
-                    }
+                    self.outline = None;
                 }
                 self.cursor = (0, 1);
             }
@@ -263,6 +320,11 @@ impl CheckJob {
                     let (i, j) = self.cursor;
                     if i >= self.courtyards.len() {
                         break;
+                    }
+                    if j == i + 1
+                        && let Some(Ok(keepouts)) = &self.keepouts
+                    {
+                        self.courtyards[i].check_rule_areas(view, keepouts, &mut self.found);
                     }
                     if j >= self.courtyards.len() {
                         self.cursor = (i + 1, i + 2);
@@ -279,6 +341,18 @@ impl CheckJob {
                 }
             }
             9 => {
+                if let Some(silk) = self.silk.take() {
+                    self.silk_check = Some(silk.finish(view, &mut self.found));
+                    return false;
+                }
+                if let Some(silk) = &mut self.silk_check
+                    && !silk.step(budget, &mut self.found)
+                {
+                    return false;
+                }
+                self.silk_check = None;
+            }
+            10 => {
                 let mut report = std::mem::take(&mut self.found).finish(rules, self.source.effective.sources.clone());
                 report.class_rules = self.class_rules.take();
                 self.report = Some(report);
@@ -287,7 +361,7 @@ impl CheckJob {
         }
         self.phase += 1;
         self.work = 0;
-        self.phase == 10
+        self.phase == 11
     }
     /// Consume a complete report once; pending and canceled work never masquerades as a pass.
     pub fn take_report(&mut self) -> Option<Report> {

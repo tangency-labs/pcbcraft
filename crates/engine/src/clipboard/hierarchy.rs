@@ -82,6 +82,7 @@ impl Fragment {
         root.occurrence_id = project.sheet_occurrence(project.sheet_target()).map(|record| record.id);
         root.symbols = Arc::new(project.symbols().iter().filter(|s| items.symbols.contains(&s.id())).cloned().collect());
         root.net_labels = Arc::new(project.net_labels().iter().filter(|l| items.net_labels.contains(&l.object_id())).cloned().collect());
+        root.texts = Arc::new(project.texts().iter().filter(|t| items.texts.contains(&t.object_id())).cloned().collect());
         root.subsheets = Arc::new(blocks);
         root.labels = Arc::new(labels);
         let symbols: BTreeSet<_> = root.symbols.iter().map(|s| s.ordinal).collect();
@@ -136,7 +137,12 @@ impl Fragment {
         }
         if p.board_target().is_some()
             || self.has_hierarchy() != extended
-            || p.symbols().is_empty() && p.wires().is_empty() && p.net_labels().is_empty() && p.labels.is_empty() && p.subsheets.is_empty()
+            || p.symbols().is_empty()
+                && p.wires().is_empty()
+                && p.net_labels().is_empty()
+                && p.labels.is_empty()
+                && p.subsheets.is_empty()
+                && p.texts().is_empty()
             || self.cut_sheets && p.subsheets.is_empty()
         {
             return Err(invalid("clipboard must contain a nonempty schematic fragment of the declared version"));
@@ -218,11 +224,11 @@ impl Fragment {
                 if index == 0 {
                     copy.at = transformed(source.at, self.anchor, at, options.quarter_turns)?;
                     let occupied = &next.sheets[dest_index].labels;
-                    copy.slot = (0..model::MAX_LABELS as u8)
-                        .find(|slot| !occupied.iter().any(|l| l.direction.right() == copy.direction.right() && l.slot == *slot))
+                    copy.slot = model::available_pin_slot(occupied.iter(), copy.direction, copy.parent_pin.is_some())
                         .ok_or_else(|| CommandError::CapExceeded("no free parent pin slot".into()))?;
                 }
                 copy.name.push_str(&options.net_name_suffix);
+                copy.imported_aliases.clear();
                 Arc::make_mut(&mut Arc::make_mut(&mut next.sheets)[dest_index].labels).push(copy);
             }
             for source in source.subsheets.iter() {
@@ -258,6 +264,7 @@ impl Fragment {
                 symbols: projection.symbols().iter().map(|s| s.id()).collect(),
                 wires: projection.wires().iter().map(|w| w.id()).collect(),
                 net_labels: projection.net_labels().iter().map(|l| l.object_id()).collect(),
+                texts: projection.texts().iter().map(|t| t.object_id()).collect(),
                 ..Default::default()
             };
             if items.is_empty() {
@@ -277,6 +284,21 @@ impl Fragment {
             let position = if index == 0 { transformed(flat.anchor(), self.anchor, at, options.quarter_turns)? } else { flat.anchor() };
             let (mut candidate, added, copied_lock) = flat.placed_with_parts(&destination, position, cursor, &policy, &mut shared_parts)?;
             introduced_lock |= copied_lock;
+            if source.labels.iter().any(|label| !label.imported_aliases.is_empty()) {
+                let aliases: BTreeMap<_, _> = source
+                    .net_labels
+                    .iter()
+                    .zip(candidate.net_labels().iter().skip(destination.net_labels().len()))
+                    .map(|(old, new)| (old.id, new.id))
+                    .collect();
+                let ports: BTreeMap<_, _> = source.labels.iter().map(|label| (labels[&label.id], label)).collect();
+                for label in Arc::make_mut(&mut candidate.sheet_mut().labels) {
+                    if let Some(original) = ports.get(&label.id) {
+                        label.imported_aliases = original.imported_aliases.iter().filter_map(|id| aliases.get(id).copied()).collect();
+                        label.imported_aliases.sort_unstable();
+                    }
+                }
+            }
             for (offset, source) in source.wires.iter().enumerate() {
                 for (end, original) in source.endpoints.iter().enumerate() {
                     let replacement = match original {
@@ -384,6 +406,7 @@ impl Session {
         let sheet = &mut Arc::make_mut(&mut next.sheets)[root];
         Arc::make_mut(&mut sheet.symbols).retain(|s| !items.symbols.contains(&s.id()));
         Arc::make_mut(&mut sheet.net_labels).retain(|l| !items.net_labels.contains(&l.object_id()));
+        Arc::make_mut(&mut sheet.texts).retain(|t| !items.texts.contains(&t.object_id()));
         Arc::make_mut(&mut sheet.labels).retain(|l| !label_ids.contains(&l.id));
         let block_ids: BTreeSet<_> = blocks.iter().map(|b| b.id).collect();
         Arc::make_mut(&mut sheet.subsheets).retain(|b| !block_ids.contains(&b.id));

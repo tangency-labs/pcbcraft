@@ -1,4 +1,4 @@
-//! Single-page PDF encoding. The writer receives points and text, not project data.
+//! PDF page and outline encoding. The writer receives points and text, not project data.
 
 use std::{collections::BTreeMap, fmt::Write};
 
@@ -15,6 +15,12 @@ pub(super) struct Page {
     ink: String,
     codes: BTreeMap<char, usize>,
     glyphs: Vec<Glyph>,
+    links: Vec<Link>,
+}
+
+struct Link {
+    rect: [f64; 4],
+    destination: usize,
 }
 
 struct Glyph {
@@ -27,7 +33,23 @@ struct Glyph {
 impl Page {
     /// Start in PDF points with a paper-sized clip, black ink and round line ends and joins.
     pub(super) fn new([width, height]: [f64; 2]) -> Self {
-        Self { size: [width, height], ink: format!("q\n0 0 {width:.5} {height:.5} re W n\n1 J 1 j\n"), codes: BTreeMap::new(), glyphs: Vec::new() }
+        Self {
+            size: [width, height],
+            ink: format!("q\n0 0 {width:.5} {height:.5} re W n\n1 J 1 j\n"),
+            codes: BTreeMap::new(),
+            glyphs: Vec::new(),
+            links: Vec::new(),
+        }
+    }
+
+    /// Normalize the click region, clip it to the paper and omit empty/off-paper regions.
+    pub(super) fn link(&mut self, a: [f64; 2], b: [f64; 2], destination: usize) {
+        let [width, height] = self.size;
+        let [left, bottom] = [a[0].min(b[0]).max(0.), a[1].min(b[1]).max(0.)];
+        let [right, top] = [a[0].max(b[0]).min(width), a[1].max(b[1]).min(height)];
+        if right - left >= 0.00001 && top - bottom >= 0.00001 {
+            self.links.push(Link { rect: [left, bottom, right, top], destination });
+        }
     }
 
     /// Paint a nonempty polyline with optional closure and a solid ink or paper fill.
@@ -44,6 +66,33 @@ impl Page {
             Fill::Solid => "B\n",
             Fill::Background => "1 g B 0 g\n",
         });
+    }
+
+    /// Switch the colour of the lettering glyphs between paper white (`true`, for lettering on
+    /// a Solid fill) and the black ink. Viewers paint the uncoloured Type 3 glyphs with either
+    /// the fill or the stroke colour, so both are set. Callers switch back to black right after
+    /// the lettering, so later paths keep the black ink.
+    pub(super) fn lettering_white(&mut self, white: bool) {
+        self.ink.push_str(if white { "1 g 1 G\n" } else { "0 g 0 G\n" });
+    }
+
+    /// Save the graphics state and clip later output to the rectangle between two corners, in
+    /// PDF points. [`Self::restore`] ends the clip and restores colours set meanwhile.
+    pub(super) fn clip_rect(&mut self, a: [f64; 2], b: [f64; 2]) {
+        let [left, bottom] = [a[0].min(b[0]), a[1].min(b[1])];
+        let [width, height] = [(a[0] - b[0]).abs(), (a[1] - b[1]).abs()];
+        let _ = writeln!(self.ink, "q\n{left:.5} {bottom:.5} {width:.5} {height:.5} re W n");
+    }
+
+    /// Restore the graphics state saved by [`Self::clip_rect`].
+    pub(super) fn restore(&mut self) {
+        self.ink.push_str("Q\n");
+    }
+
+    /// The page's content stream so far, for tests that check emitted operators.
+    #[cfg(test)]
+    pub(super) fn ink(&self) -> &str {
+        &self.ink
     }
 
     /// Measure a single line with the same advances used in the emitted font.
@@ -116,24 +165,160 @@ impl Page {
         Ok(code)
     }
 
-    /// Finish the page tree, font resources and classic byte-offset cross-reference table.
-    pub(super) fn finish(mut self) -> Result<Vec<u8>, PdfError> {
-        self.ink.push_str("Q\n");
-        let mut objects = Objects(vec![
-            "<< /Type /Catalog /Pages 2 0 R >>".into(),
-            "<< /Type /Pages /Count 1 /Kids [3 0 R] >>".into(),
-            String::new(),
-            stream(&self.ink),
-        ]);
+    /// Encode a single standalone page without an outline.
+    pub(super) fn finish(self) -> Result<Vec<u8>, PdfError> {
+        let mut document = Document::new();
+        document.add_page(self);
+        document.finish(&[])
+    }
+}
+
+/// An outline entry in page order. A child refers to an earlier parent page index.
+pub(super) struct Bookmark<'a> {
+    pub(super) title: &'a str,
+    pub(super) parent: Option<usize>,
+}
+
+pub(super) struct Document {
+    objects: Objects,
+    pages: Vec<usize>,
+    links: Vec<(usize, Vec<Link>)>,
+}
+
+impl Document {
+    /// Reserve the catalog and page tree before assigning page and resource references.
+    pub(super) fn new() -> Self {
+        Self { objects: Objects(vec![String::new(); 2]), pages: Vec::new(), links: Vec::new() }
+    }
+
+    /// Append a page and its local resources; each page gets a distinct indirect reference.
+    pub(super) fn add_page(&mut self, mut page: Page) {
+        page.ink.push_str("Q\n");
+        let id = self.objects.push(String::new());
+        let contents = self.objects.push(stream(&page.ink));
         let mut fonts = String::new();
-        for (i, glyphs) in self.glyphs.chunks(CODES).enumerate() {
-            let id = objects.font(glyphs);
-            let _ = write!(fonts, "/F{i} {id} 0 R ");
+        for (i, glyphs) in page.glyphs.chunks(CODES).enumerate() {
+            let font = self.objects.font(glyphs);
+            let _ = write!(fonts, "/F{i} {font} 0 R ");
         }
-        let [width, height] = self.size;
-        objects.0[2] =
-            format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width:.5} {height:.5}] /Resources << /Font << {fonts}>> >> /Contents 4 0 R >>");
-        objects.encode()
+        let [width, height] = page.size;
+        // The dictionary stays open until `finish` has added any link annotations.
+        self.objects.fill(
+            id,
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width:.5} {height:.5}] /Resources << /Font << {fonts}>> >> /Contents {contents} 0 R"
+            ),
+        );
+        self.pages.push(id);
+        if !page.links.is_empty() {
+            self.links.push((id, page.links));
+        }
+    }
+
+    /// Close the page dictionaries, tree and optional outline, then write the xref table.
+    pub(super) fn finish(mut self, bookmarks: &[Bookmark<'_>]) -> Result<Vec<u8>, PdfError> {
+        self.add_annotations();
+        let mut kids = String::new();
+        for (i, page) in self.pages.iter().enumerate() {
+            let sep = if i == 0 { "" } else { " " };
+            let _ = write!(kids, "{sep}{page} 0 R");
+            self.objects.append(*page, " >>");
+        }
+        self.objects.fill(2, format!("<< /Type /Pages /Count {} /Kids [{kids}] >>", self.pages.len()));
+        let mut catalog = String::from("<< /Type /Catalog /Pages 2 0 R");
+        if !bookmarks.is_empty() {
+            let outline = self.add_outlines(bookmarks);
+            let _ = write!(catalog, " /Outlines {outline} 0 R /PageMode /UseOutlines");
+        }
+        catalog.push_str(" >>");
+        self.objects.fill(1, catalog);
+        self.objects.encode()
+    }
+
+    /// Now that every page has an indirect reference, attach document-internal destinations.
+    fn add_annotations(&mut self) {
+        for (source, links) in std::mem::take(&mut self.links) {
+            let mut annots = String::from(" /Annots [");
+            for link in links {
+                let [l, b, r, t] = link.rect;
+                let Some(dest) = self.pages.get(link.destination) else {
+                    debug_assert!(false, "link to missing page {}", link.destination);
+                    continue;
+                };
+                let id = self
+                    .objects
+                    .push(format!("<< /Type /Annot /Subtype /Link /Rect [{l:.5} {b:.5} {r:.5} {t:.5}] /Border [0 0 0] /Dest [{dest} 0 R /Fit] >>"));
+                let _ = write!(annots, "{id} 0 R ");
+            }
+            annots.push(']');
+            self.objects.append(source, &annots);
+        }
+    }
+
+    /// Emit an open outline tree, with explicit sibling/parent links and one `/Fit` per page.
+    fn add_outlines(&mut self, bookmarks: &[Bookmark<'_>]) -> usize {
+        debug_assert_eq!(bookmarks.len(), self.pages.len());
+        let root = bookmarks.len();
+        let mut edges: Vec<_> = (0..=root).map(|_| OutlineLinks::default()).collect();
+        for (i, bookmark) in bookmarks.iter().enumerate().rev() {
+            // Children follow their parent, so each entry's descendants are complete here.
+            let parent = bookmark.parent.unwrap_or(root);
+            let descendants = edges.get(i).map_or(0, |links| links.descendants);
+            let next = edges.get_mut(parent).and_then(|links| {
+                links.last.get_or_insert(i);
+                links.descendants += 1 + descendants;
+                links.first.replace(i)
+            });
+            if let Some(links) = edges.get_mut(i) {
+                links.next = next;
+            }
+            if let Some(links) = next.and_then(|sibling| edges.get_mut(sibling)) {
+                links.prev = Some(i);
+            }
+        }
+        let base = self.objects.0.len() + 1;
+        let entry = |index: usize| base + 1 + index;
+        let mut outline = String::from("<< /Type /Outlines");
+        if let Some(links) = edges.get(root) {
+            links.write_children(&mut outline, entry);
+        }
+        outline.push_str(" >>");
+        self.objects.push(outline);
+        for ((bookmark, page), links) in bookmarks.iter().zip(&self.pages).zip(&edges) {
+            let parent = bookmark.parent.map_or(base, entry);
+            let mut item = String::from("<< /Title <FEFF");
+            for unit in bookmark.title.encode_utf16() {
+                let _ = write!(item, "{unit:04X}");
+            }
+            let _ = write!(item, "> /Parent {parent} 0 R /Dest [{page} 0 R /Fit]");
+            for (name, sibling) in [("Prev", links.prev), ("Next", links.next)] {
+                if let Some(sibling) = sibling {
+                    let _ = write!(item, " /{name} {} 0 R", entry(sibling));
+                }
+            }
+            links.write_children(&mut item, entry);
+            item.push_str(" >>");
+            self.objects.push(item);
+        }
+        base
+    }
+}
+
+#[derive(Default)]
+struct OutlineLinks {
+    first: Option<usize>,
+    last: Option<usize>,
+    prev: Option<usize>,
+    next: Option<usize>,
+    descendants: usize,
+}
+
+impl OutlineLinks {
+    /// Give non-leaves child references and a positive count of visible descendants.
+    fn write_children(&self, out: &mut String, entry: impl Fn(usize) -> usize) {
+        if let (Some(first), Some(last)) = (self.first, self.last) {
+            let _ = write!(out, " /First {} 0 R /Last {} 0 R /Count {}", entry(first), entry(last), self.descendants);
+        }
     }
 }
 
@@ -155,6 +340,26 @@ impl Objects {
     fn push(&mut self, object: String) -> usize {
         self.0.push(object);
         self.0.len()
+    }
+
+    /// Replace a reserved object by its one-based reference number. References come only from
+    /// [`Objects::push`] or the two slots that [`Document::new`] reserves.
+    fn fill(&mut self, id: usize, object: String) {
+        let slot = id.checked_sub(1).and_then(|index| self.0.get_mut(index));
+        debug_assert!(slot.is_some(), "unreserved PDF object {id}");
+        if let Some(slot) = slot {
+            *slot = object;
+        }
+    }
+
+    /// Extend a reserved object by its one-based reference number, under the same contract as
+    /// [`Objects::fill`].
+    fn append(&mut self, id: usize, text: &str) {
+        let slot = id.checked_sub(1).and_then(|index| self.0.get_mut(index));
+        debug_assert!(slot.is_some(), "unreserved PDF object {id}");
+        if let Some(slot) = slot {
+            slot.push_str(text);
+        }
     }
 
     /// Build the Type 3 CharProcs, widths and ToUnicode CMap for one code range.

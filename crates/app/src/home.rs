@@ -14,8 +14,11 @@ enum Action {
     New,
     NewBoard,
     Open,
+    #[cfg(not(target_arch = "wasm32"))]
+    ImportKiCad,
     Save,
     SaveAs,
+    CloseProject,
     Preferences,
     About,
     #[cfg(not(target_arch = "wasm32"))]
@@ -67,7 +70,10 @@ impl PcbApp {
             rows.push(("home:save", "Save", key(&COMMAND_S), can_save, Some(Action::Save)));
             rows.push(("home:save_as", "Save As…", key(&SAVE_AS), can_save, Some(Action::SaveAs)));
         }
-        let first_save = 3;
+        #[cfg(not(target_arch = "wasm32"))]
+        rows.insert(3, ("home:import_kicad", "Import…", String::new(), file_ready, Some(Action::ImportKiCad)));
+        let first_save = if IN_BROWSER { 3 } else { 4 };
+        rows.push(("home:close_project", "Close Project", String::new(), self.can_close_document(), Some(Action::CloseProject)));
         let first_app = rows.len();
         rows.push(("home:preferences", "Preferences", ui.ctx().format_shortcut(&COMMAND_COMMA), true, Some(Action::Preferences)));
         rows.push(("home:about", "About PCBCraft", String::new(), true, Some(Action::About)));
@@ -77,7 +83,12 @@ impl PcbApp {
             if index == first_save || index == first_app {
                 home::separator(ui);
             }
-            if home::nav_row(ui, id, label, &shortcut, picked.is_none(), enabled).clicked() {
+            let row = home::nav_row(ui, id, label, &shortcut, picked.is_none(), enabled);
+            #[cfg(not(target_arch = "wasm32"))]
+            if picked == Some(Action::ImportKiCad) {
+                pcbcraft_chrome::automation::publish_enabled(ui, &row, id, enabled);
+            }
+            if row.clicked() {
                 *action = picked;
             }
         }
@@ -89,7 +100,7 @@ impl PcbApp {
         let open_caption = if IN_BROWSER {
             "Choose a .pc project file".to_owned()
         } else {
-            format!("Choose a .pc project file ({})", ui.ctx().format_shortcut(&COMMAND_O))
+            format!("Choose project.json or a .pc file ({})", ui.ctx().format_shortcut(&COMMAND_O))
         };
         let tiles = [
             (
@@ -165,6 +176,8 @@ impl PcbApp {
             Action::New => self.new_project(ctx),
             Action::NewBoard => self.unless_unsaved(super::unsaved::Then::NewBoard, ctx),
             Action::Open => self.open_project_file(ctx),
+            #[cfg(not(target_arch = "wasm32"))]
+            Action::ImportKiCad => self.request_kicad_import(ctx),
             Action::Save => {
                 self.home = false;
                 self.primary_save(ctx);
@@ -174,6 +187,7 @@ impl PcbApp {
                 self.dialog = Dialog::SaveEncoding;
             }
             Action::Preferences => self.open_preferences(),
+            Action::CloseProject => self.message = self.request_close_document(ctx).err(),
             Action::About => self.dialog = Dialog::About,
             #[cfg(not(target_arch = "wasm32"))]
             Action::OpenRecent(index) => {

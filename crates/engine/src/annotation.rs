@@ -11,22 +11,31 @@ use serde_json::{Value, json};
 /// Preview schematic reference designators without publishing any edit.
 pub const PREVIEW: &str = "annotate.preview";
 
+mod apply;
+pub use apply::APPLY;
+pub(crate) use apply::ReviewedPreview;
+
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// One representative unit for the shared designator of a part instance.
 struct Target<'a> {
     part: &'a PartInstance,
     unit: &'a SymbolPlacement,
     sheet: Uuid,
+    /// Every sheet holding a unit of the part, in project order; its shared designator changes on all.
+    sheets: Vec<Uuid>,
     occurrence: Uuid,
 }
 
 #[derive(Serialize)]
 struct Row<'a> {
+    #[serde(skip)]
+    ordinal: u64,
     part_instance: String,
     symbol: String,
     sheet: Uuid,
+    sheets: Vec<Uuid>,
     occurrence: Uuid,
     at: Point,
     locked: bool,
@@ -69,11 +78,26 @@ fn targets(project: &Project, scope: Option<SheetTarget>) -> Vec<Target<'_>> {
             if seen.insert(unit.component)
                 && let Some(part) = project.components.get(&unit.component)
             {
-                targets.push(Target { part, unit, sheet: sheet.sheet_id, occurrence: occurrences[&sheet.sheet_id] });
+                let sheets = part_sheets(project, unit.component);
+                targets.push(Target { part, unit, sheet: sheet.sheet_id, sheets, occurrence: occurrences[&sheet.sheet_id] });
             }
         }
     }
     targets
+}
+
+/// List, in project order, every sheet holding a unit of `part`, including sheets outside a
+/// narrower scope: Apply renames the shared designator of all its units. The part/unit index and
+/// each sheet's sorted placements make this a binary search per placed unit and sheet.
+fn part_sheets(project: &Project, part: u64) -> Vec<Uuid> {
+    let symbols: Vec<u64> =
+        project.units.range((part, String::new())..).take_while(|((owner, _), _)| *owner == part).map(|(_, symbol)| *symbol).collect();
+    project
+        .sheets
+        .iter()
+        .filter(|sheet| symbols.iter().any(|symbol| sheet.symbols.binary_search_by_key(symbol, |unit| unit.ordinal).is_ok()))
+        .map(|sheet| sheet.sheet_id)
+        .collect()
 }
 
 /// Find the first free canonical designator in the engine's allowed number range. Valid symbol
@@ -120,9 +144,11 @@ fn plan<'a>(targets: &[Target<'a>], parts: impl Iterator<Item = &'a PartInstance
             }
         }
         rows.push(Row {
+            ordinal: part.ordinal,
             part_instance: part.id(),
             symbol: target.unit.id(),
             sheet: target.sheet,
+            sheets: target.sheets.clone(),
             occurrence: target.occurrence,
             at: target.unit.position,
             locked: part.designator_locked(),
@@ -133,14 +159,23 @@ fn plan<'a>(targets: &[Target<'a>], parts: impl Iterator<Item = &'a PartInstance
     Preview { rows, errors }
 }
 
+/// Produce the same proposal from a resolved scope for both review and publication.
+fn draft(project: &Project, scope: Option<SheetTarget>) -> Preview<'_> {
+    plan(&targets(project, scope), project.components.values())
+}
+
 impl Session {
     /// Resolve the catalog-validated sheet scope and return proposals at the current revision.
-    /// Omitted scope means the whole project, regardless of the active sheet. No preview is cached.
-    /// The returned revision is preview-only and grants no Apply authority.
-    pub(super) fn preview_annotation(&self, params: &Value) -> Result<Value, CommandError> {
-        let project = self.open_project()?;
+    /// Omitted scope means the whole project, regardless of the active sheet. The returned
+    /// revision is preview-only and grants no Apply authority. Only the separate session-local
+    /// token authorizes Apply; replacing it does not touch the authored snapshot or history.
+    pub(super) fn preview_annotation(&mut self, params: &Value) -> Result<Value, CommandError> {
+        let project = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
         let scope = params.get("sheet").and_then(Value::as_str).map(|sheet| project.resolve_sheet(Some(sheet))).transpose()?;
-        let targets = targets(project, scope);
-        Ok(json!({"revision":self.revision(), "annotation_preview":plan(&targets, project.components.values())}))
+        let revision = self.revision();
+        let token = crate::fresh_id()?;
+        let reply = json!({"revision":revision, "token":token, "annotation_preview":draft(&project, scope)});
+        self.annotation_preview = Some(ReviewedPreview { token, revision, scope, project });
+        Ok(reply)
     }
 }

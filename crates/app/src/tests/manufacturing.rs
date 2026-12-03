@@ -1,0 +1,207 @@
+use super::{board_views::board_harness, *};
+
+/// Open a real export beside its project, verify painted overlays and keep the project editable
+/// from its own pane. A rejected replacement must leave the first package visible.
+#[test]
+fn manufacturing_reviews_export_beside_pcb_and_preserves_project() {
+    let mut h = board_harness();
+    let ctx = h.ctx.clone();
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}))
+        .unwrap();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    let outline = h
+        .state()
+        .session
+        .project()
+        .and_then(|p| p.board_view(p.board_target()?))
+        .unwrap()
+        .layers()
+        .iter()
+        .find(|layer| layer.name == "Board Outline")
+        .unwrap()
+        .id;
+    let at = |x_nm, y_nm| json!({"x_nm": x_nm, "y_nm": y_nm});
+    let revision = h.state().session.revision();
+    h.state_mut().session.apply(pcbcraft_engine::ADD_DRAWING, &json!({
+        "layer": outline, "points": [at(-4_000_000, -3_000_000), at(4_000_000, -3_000_000), at(4_000_000, 3_000_000), at(-4_000_000, 3_000_000)],
+        "closed": true, "expected_revision": revision,
+    })).unwrap();
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(
+            pcbcraft_engine::ADD_VIA,
+            &json!({"at":at(2_500_000,1_000_000),"via_diameter_nm":700_000,"via_drill_nm":356_000,"expected_revision":revision}),
+        )
+        .unwrap();
+    h.run();
+    let before = h.state().session.snapshot().unwrap();
+    let revision = h.state().session.revision();
+    let board = h.state().views.active.id();
+    click_tab(&mut h, "Manufacture");
+    click(&mut h, "Configure fabrication outputs");
+    assert!(h.state().fabrication_exports.captured.is_none());
+    click(&mut h, "Generate ZIP");
+    let archive = &h.state().fabrication_exports.captured.as_ref().unwrap().1;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("build.zip");
+    std::fs::write(&path, archive.bytes()).unwrap();
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(path.clone()))).unwrap();
+    h.run();
+    assert_eq!(crate::window_commands::inspect_editor(h.state())["last_fabrication_export"], json!(path));
+
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Open Manufacturing beside current view");
+    let view = h.state().views.active.id();
+    assert_ne!(view, board);
+    assert!(h.state().views.active.input(&h.state().session).is_none());
+    click(&mut h, "Open the last saved fabrication ZIP");
+    let inspect = |app: &PcbApp| app.views.view(view).unwrap().manufacturing.as_ref().unwrap().inspect(&app.manufacturing_files, view);
+    for _ in 0..120 {
+        h.run();
+        if !inspect(h.state())["package"].is_null() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let state = inspect(h.state());
+    assert_eq!(state["package"]["filename"], "build.zip", "{state:#}");
+    assert_eq!(state["package"]["selected_outputs"], true);
+    assert!(
+        state["package"]["layers"].as_array().unwrap().iter().any(|layer| {
+            layer["role"] == "plated_drill"
+                && layer["drill_tools"].as_array().unwrap().iter().any(|tool| tool["diameter_nm"] == 356_000 && tool["hits"] == 1)
+        }),
+        "{state:#}",
+    );
+    let layer = state["package"]["layers"].as_array().unwrap().iter().find(|layer| layer["role"] == "top_copper").unwrap();
+    assert!(h.query_by_label("Top copper").is_some());
+    let has_copper = |h: &egui_kittest::Harness<'_, PcbApp>| {
+        let color = pcbcraft_chrome::Tokens::get().board_front;
+        let canvas = h.get_by_label("Fabrication canvas").rect();
+        h.output().shapes.iter().any(|shape| {
+            shape.clip_rect.intersect(canvas).width() > canvas.width() / 2.0
+                && match &shape.shape {
+                    egui::Shape::Circle(circle) => circle.fill == color,
+                    egui::Shape::Rect(rect) => rect.fill == color,
+                    _ => false,
+                }
+        })
+    };
+    assert!(has_copper(&h));
+    // Its navigation bar steps and fits this canvas only; the artwork has no selection to frame.
+    let zoom = |h: &egui_kittest::Harness<'_, PcbApp>| h.state().views.view(view).unwrap().manufacturing.as_ref().unwrap().zoom();
+    let fitted = zoom(&h);
+    let board_zoom = h.state().views.view(board).unwrap().camera.zoom();
+    h.get_by_label_contains("Zoom in (Fabrication canvas").click();
+    h.run();
+    assert!((zoom(&h) - fitted * 1.25).abs() < 1e-4 * fitted, "{fitted} -> {}", zoom(&h));
+    h.get_by_label_contains("Fit (Fabrication canvas").click();
+    h.run();
+    assert!((zoom(&h) - fitted).abs() < 1e-4 * fitted, "{fitted} -> {}", zoom(&h));
+    assert!(h.query_by_label_contains("Zoom to selection (Fabrication canvas").is_none());
+    assert_eq!(h.state().views.view(board).unwrap().camera.zoom(), board_zoom);
+    // The Assistant drawer floats over this right-hand pane; in a window wide enough to leave
+    // room beside it, the bar moves clear of it.
+    h.set_size(egui::vec2(2400.0, 900.0));
+    h.run();
+    click(&mut h, "Assistant");
+    h.run();
+    let drawer = h.ctx.memory(|memory| memory.area_rect(egui::Id::unique("assistant_drawer"))).expect("the Assistant drawer is open");
+    for label in ["Zoom out (Fabrication canvas", "Fit (Fabrication canvas"] {
+        let button = h.get_by_label_contains(label).rect();
+        assert!(!drawer.intersects(button), "{label} under the Assistant: {button:?} {drawer:?}");
+    }
+    h.state_mut()
+        .run_window_command(&ctx, "app.set_fabrication_layer", &json!({"view":view.0,"filename":layer["filename"],"visible":false}))
+        .unwrap();
+    h.run();
+    assert!(!has_copper(&h));
+    let state = inspect(h.state());
+    assert!(state["package"]["layers"].as_array().unwrap().iter().any(|layer| layer["role"] == "top_copper" && layer["visible"] == false));
+
+    let invalid = dir.path().join("invalid.zip");
+    std::fs::write(&invalid, b"invalid").unwrap();
+    h.state_mut().run_window_command(&ctx, "app.open_fabrication_package", &json!({"view":view.0,"path":invalid})).unwrap();
+    for _ in 0..120 {
+        h.run();
+        if !inspect(h.state())["error"].is_null() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let state = inspect(h.state());
+    assert_eq!(state["package"]["filename"], "build.zip");
+    assert!(state["error"].as_str().unwrap().contains("Invalid fabrication ZIP"));
+    assert_eq!(h.state().session.revision(), revision);
+    assert!(Arc::ptr_eq(&h.state().session.snapshot().unwrap(), &before));
+    assert!(h.state().views.view(board).unwrap().input(&h.state().session).is_some());
+}
+
+/// Layout captures a draft without publishing. Manufacturing can save that board's recipe and
+/// reopen it, then export a deliberately partial package without a second document edit.
+#[test]
+fn output_setup_is_shared_and_generates_only_the_saved_selection() {
+    let mut h = board_harness();
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(
+            pcbcraft_engine::INITIALIZE_BOARD_SETUP,
+            &json!({
+                "copper_layers":2, "resolve_existing_footprints":true, "expected_revision":revision
+            }),
+        )
+        .unwrap();
+    let revision = h.state().session.revision();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    click(&mut h, "Configure fabrication outputs");
+    assert!(matches!(h.state().dialog, Dialog::OutputSetup(_)));
+    click(&mut h, "Cancel");
+    assert_eq!(h.state().session.revision(), revision);
+    assert!(h.state().fabrication_exports.captured.is_none());
+
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Open Manufacturing beside current view");
+    click(&mut h, "Configure fabrication outputs");
+    // Skip the only output requiring a closed board outline on this fixture.
+    click(&mut h, "Clear layers");
+    assert!(!h.get_by_label("Generate ZIP").accesskit_node().is_disabled(), "drill-only is a valid selection");
+    click(&mut h, "Select all");
+    click(&mut h, "Board Outline");
+    click(&mut h, "Excellon drill files");
+    let output_name = h.get_by_role_and_label(egui::Role::TextInput, "Output name");
+    output_name.click();
+    h.run();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.run();
+    h.get_by_role_and_label(egui::Role::TextInput, "Output name").type_text("Proto Rev 2-fabrication.ZIP");
+    h.run();
+    assert!(h.query_by_label("proto-rev-2-fabrication.zip").is_some());
+    click(&mut h, "Save recipe");
+    let saved = h.state().session.project().unwrap().output_recipes();
+    assert_eq!(saved.len(), 1);
+    assert!(!saved[0].content.drill);
+    assert_eq!(saved[0].content.file_stem, "proto-rev-2");
+    assert!(h.state().fabrication_exports.captured.is_none());
+    let saved_revision = h.state().session.revision();
+    click(&mut h, "Cancel");
+    click(&mut h, "Configure fabrication outputs");
+    h.get_by_role_and_label(egui::Role::ComboBox, "Recipe").click();
+    h.run();
+    click(&mut h, "Fabrication");
+    click(&mut h, "Generate ZIP");
+    let (name, archive) = h.state().fabrication_exports.captured.as_ref().unwrap();
+    assert_eq!(name, "proto-rev-2-fabrication.zip");
+    let package = pcbcraft_engine::board::fabrication::review::Package::read(archive.bytes()).unwrap();
+    assert!(package.selected_outputs);
+    assert_eq!(package.layers.len(), 8);
+    assert!(package.findings.is_empty());
+    assert_eq!(h.state().session.revision(), saved_revision);
+    assert!(matches!(h.state().dialog, Dialog::None));
+}

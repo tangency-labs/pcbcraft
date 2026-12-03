@@ -76,6 +76,88 @@ fn compound_route_preserves_branch_width_layer_identity_and_one_history_entry() 
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), after);
 }
 
+/// Every split fragment retains imported net intent after its copper island separates.
+#[test]
+fn standalone_track_replacement_retains_net_after_deletion_and_reopen() {
+    let source = r#"(kicad_pcb (version 20260206)
+        (segment (start 10 0) (end 10 20) (width 0.25) (layer "F.Cu") (net "isolated")
+          (uuid "fb9d4c11-ac36-478a-8f6d-e543077c0da2")))"#;
+    let project = crate::kicad_import::board::import_standalone("Standalone", source, &mut |_| None).unwrap().project;
+    let mut s = Session::default();
+    s.open_snapshot(project);
+    let original = view(&s).tracks()[0].id;
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let command = params(&s, json!([{"track":original,"points":[p(10,0),p(10,5),p(10,10),p(10,20)]}]));
+    let prepared = finish(s.prepare_copper_edit(ADD_TRACKS, &command).unwrap()).unwrap();
+    s.commit_copper_edit(prepared).unwrap();
+    let split = encode_documents(s.snapshot().unwrap()).unwrap();
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    s.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), split);
+
+    let middle = view(&s).tracks().iter().find(|track| track.start == p(10, 5)).unwrap().id;
+    let tail = view(&s).tracks().iter().find(|track| track.start == p(10, 10)).unwrap().id;
+    for removed in [middle, original] {
+        s.apply(DELETE_TRACKS, &json!({"board":view(&s).target.board,"tracks":[removed],"expected_revision":s.revision()})).unwrap();
+        let (copper, nets) = view(&s).copper_with_nets().unwrap();
+        assert_eq!(nets.get(&tail).map(String::as_str), Some("isolated"));
+        if removed == middle {
+            assert_ne!(copper.tracks[&original], copper.tracks[&tail]);
+        }
+    }
+
+    let deleted = encode_documents(s.snapshot().unwrap()).unwrap();
+    s.apply("edit.undo", &Value::Null).unwrap();
+    s.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), deleted);
+    let reopened = decode_documents(&deleted).unwrap();
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), deleted);
+    let board = reopened.boards().next().unwrap();
+    assert_eq!(board.copper_nets().unwrap().get(&tail).map(String::as_str), Some("isolated"));
+}
+
+/// A moved via's follower may keep its far contact on a later fragment of a displaced track.
+#[test]
+fn a_via_follower_keeps_its_contact_on_a_later_replacement_fragment() {
+    let contact = p(20, 0);
+    let old_center = p(20, 10);
+    let new_center = p(21, 10);
+    for support_end in [contact, p(30, 0)] {
+        let mut s = board();
+        let support = add(&mut s, vec![p(0, 0), support_end], 500_000)[0];
+        let follower = add(&mut s, vec![contact, old_center], 250_000)[0];
+        s.apply(ADD_VIA, &json!({"at":old_center,"expected_revision":s.revision()})).unwrap();
+        let via = view(&s).vias()[0].id;
+        let before = encode_documents(s.snapshot().unwrap()).unwrap();
+        let revision = s.revision();
+        let mut points = vec![p(0, 0), p(5, 0), p(6, -1), p(19, -1), contact];
+        if support_end != contact {
+            points.push(support_end);
+        }
+        let mut command = params(
+            &s,
+            json!([
+                {"track":support,"points":points},
+                {"track":follower,"points":[contact,new_center]},
+            ]),
+        );
+        command["via_moves"] = json!([{"via":via,"at":new_center}]);
+        s.apply(ADD_TRACKS, &command).unwrap();
+        assert_eq!(s.revision(), revision + 1);
+        assert_eq!(view(&s).vias()[0].at, new_center);
+        let tracks = view(&s).tracks();
+        assert_eq!(tracks.iter().find(|t| t.id == support).unwrap().end, p(5, 0));
+        assert!(tracks.iter().any(|t| t.id != support && t.end == contact));
+        assert!(tracks.iter().any(|t| t.id == follower && t.start == contact && t.end == new_center));
+        let after = encode_documents(s.snapshot().unwrap()).unwrap();
+        s.apply("edit.undo", &Value::Null).unwrap();
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+        s.apply("edit.redo", &Value::Null).unwrap();
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), after);
+    }
+}
+
 /// Disconnected branches, fixed vias and pad-interior contacts cannot be lost, even when the
 /// replacement has no short and retains both of its original endpoints.
 #[test]
@@ -206,6 +288,31 @@ fn same_net_merge_option_still_refuses_a_short_atomically() {
     assert!(s.apply(ADD_TRACKS, &command).is_err());
     assert_eq!(s.revision(), revision);
     assert_eq!(before, encode_documents(s.snapshot().unwrap()).unwrap());
+}
+
+/// Even explicitly assigned same-net vias cannot acquire a new contact through displacement.
+#[test]
+fn same_net_merge_does_not_allow_coincident_displaced_vias() {
+    let mut s = routed_fixture();
+    let net = s.project().unwrap().inspect_net_registry().unwrap()["nets"][0]["anchor"].clone();
+    let target = json!({"kind":"derived","anchor":net});
+    let (start, occupied) = (p(-30, -30), p(-27, -30));
+    for at in [start, occupied] {
+        s.apply(ADD_VIA, &json!({"at":at,"target":target,"expected_revision":s.revision()})).unwrap();
+    }
+    let moved = view(&s).vias().iter().find(|via| via.at == start).unwrap().id;
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    let mut command = params(&s, json!([]));
+    command["merge_same_net"] = json!(true);
+    command["via_moves"] = json!([{"via":moved,"at":occupied}]);
+    assert!(s.apply(ADD_TRACKS, &command).is_err());
+    assert_eq!(s.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+
+    command["via_moves"] = json!([{"via":moved,"at":p(-29,-30)}]);
+    s.apply(ADD_TRACKS, &command).unwrap();
+    assert_eq!(s.revision(), revision + 1);
 }
 
 /// Uniform degree-two joins may move together; branching, vias, locks and width
@@ -428,4 +535,40 @@ fn compound_edit_enforces_spacing_on_nearly_parallel_return() {
     assert!(s.apply(ADD_TRACKS, &command(&s, 300_000)).is_err());
     assert_eq!(s.revision(), revision);
     s.apply(ADD_TRACKS, &command(&s, 600_000)).expect("a separated return is legal");
+}
+
+/// A branch may pivot at its original joint, but its new leg must clear the support
+/// outside that joint. A slightly angled return can overlap even without exact backtracking.
+#[test]
+fn a_retained_joint_cannot_fold_onto_the_support() {
+    let trace = |a, b| PadContour::capsule(a, b, 125_000.);
+    let support = trace(p(0, 0), p(20, 0));
+    let branch = trace(p(0, 0), p(0, 10));
+    let pivoted = trace(p(0, 0), p(10, 10));
+    let folded = trace(p(0, 0), p(10, 1));
+    assert!(retained_track_joint(&support, &branch, &support, &pivoted, 150_000.));
+    assert!(!retained_track_joint(&support, &branch, &support, &folded, 150_000.));
+}
+
+/// Report the stationary via responsible for a Highlight drag's short and refuse the edit.
+#[test]
+fn highlight_reports_foreign_via_causing_short() {
+    let mut session = routed_fixture();
+    let registry = session.project().unwrap().inspect_net_registry().unwrap();
+    let nets = registry["nets"].as_array().unwrap();
+    assert!(nets.len() >= 2);
+    let (start, foreign, original_end, end) = (p(-30, -30), p(-25, -31), p(-20, -30), p(-20, -32));
+    for (at, net) in [(start, &nets[0]), (foreign, &nets[1])] {
+        let target = json!({"kind":"derived","anchor":net["anchor"]});
+        session.apply(ADD_VIA, &json!({"at":at,"target":target,"expected_revision":session.revision()})).unwrap();
+    }
+    let track = add(&mut session, vec![start, original_end], 250_000)[0];
+    let via = view(&session).vias().iter().find(|via| via.at == foreign).unwrap().id;
+    let revision = session.revision();
+    let before = session.snapshot().unwrap();
+    let command = json!({"tracks":[{"track":track,"start":start,"end":end}],"mode":"highlight","expected_revision":revision});
+    let error = session.apply(crate::RESHAPE_TRACKS, &command).unwrap_err();
+    assert_eq!(session.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    assert!(matches!(&error, CommandError::CopperCollision { blockers } if blockers.contains(&via.to_string())), "{error:?}");
 }

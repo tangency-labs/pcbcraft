@@ -32,7 +32,7 @@ fn local_stroke_keeps_the_automatic_anchor_above_the_actual_body() {
     let original = bottom(definition.reference_paths("R1", style, super::super::DEFAULT_REFERENCE_OFFSET), style.stroke_width_nm);
     for stroke in [50_000, 150_000] {
         let text = Text { size: Some(Size { height_nm: 1_500_000, stroke_width_nm: stroke }), ..Default::default() };
-        let paths = definition.reference_paths_with("R1", style, super::super::DEFAULT_REFERENCE_OFFSET, Some(&text));
+        let paths = definition.reference_paths_with("R1", style, super::super::DEFAULT_REFERENCE_OFFSET, Some(&text), definition.pads.iter());
         assert_eq!(bottom(paths, stroke), original);
     }
 }
@@ -67,7 +67,10 @@ fn printed_words_and_style_are_local_and_reset_restores_inheritance() {
     assert_eq!(changed_files.len(), 1);
     assert!(changed_files[0].ends_with("-Silkscreen_Top.gbr"));
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();
-    assert_eq!(serde_json::from_slice::<Value>(&saved[&crate::persistence::test_board_path(&saved)]).unwrap()["format"], "pcbcraft-board/15");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&saved[&crate::persistence::test_board_path(&saved)]).unwrap()["format"],
+        crate::persistence::CURRENT_BOARD_FORMAT
+    );
     assert_eq!(
         saved.iter().filter(|(path, bytes)| original.get(*path) != Some(*bytes)).map(|(path, _)| path.as_str()).collect::<Vec<_>>(),
         [crate::persistence::test_board_path(&saved)]

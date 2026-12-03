@@ -170,15 +170,23 @@ impl Backend for Headless {
 /// Run an operation against the supplied session. Its owner controls execution policy.
 /// Window commands and editor inspection fail with a reason instead of silently succeeding,
 /// because a bare session has no window to act on. Clipboard/export queries, provisional
-/// property and annotation previews, and connection unroute retain their result data even
-/// when project inspection is suppressed.
+/// property and annotation previews, connection unroute and the KiCad import's report retain
+/// their result data even when project inspection is suppressed.
 #[cfg(any(test, not(target_arch = "wasm32")))]
 pub(crate) fn call_session(session: &mut Session, method: &str, params: &Value) -> Result<Value, Failure> {
     serve_session(session, method, params, COMMAND_API_VERSION)
 }
 
+/// Whether `inspect: false` still returns this command's own data because the engine admits
+/// it to read-only sessions, so a new query is covered once it is reviewed for that scope.
+/// The two preview cancellations are read commands that answer with the project inspection,
+/// so they keep the revision-only reply.
+fn read_command_keeps_result(id: &str) -> bool {
+    pcbcraft_engine::is_read_command(id) && !matches!(id, pcbcraft_engine::CANCEL_UPDATE | pcbcraft_engine::CANCEL_BOARD_SETUP_PREVIEW)
+}
+
 /// Dispatch with the serving backend's version before invoking engine handlers.
-/// Symbol-field previews return the engine result even when inspection is disabled.
+/// Symbol-field and net-label previews return the engine result even when inspection is disabled.
 fn serve_session(session: &mut Session, method: &str, params: &Value, api_version: u32) -> Result<Value, Failure> {
     match method {
         "engine.commands" => Ok(Value::Array(describe_engine_commands(DEPRECATIONS))),
@@ -191,11 +199,17 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                 command_api::check_version(id, &params["version"], api_version)?;
             }
             if params["inspect"].as_bool() == Some(false)
-                && !(id == pcbcraft_engine::SET_SYMBOL_FIELDS && params["params"]["dry_run"].as_bool() == Some(true))
+                && !pcbcraft_engine::is_document_preview(id, &params["params"])
+                && !read_command_keeps_result(id)
                 && !matches!(
                     id,
                     pcbcraft_engine::nets::INSPECT_CLASSES
+                        | pcbcraft_engine::nets::intent::INSPECT
+                        | pcbcraft_engine::nets::SHEET_OVERVIEW
+                        | pcbcraft_engine::nets::INSPECT_APPEARANCE
                         | pcbcraft_engine::board::class_rules::ROUTE_RULES
+                        | pcbcraft_engine::board::power::TRACK_CAPACITY
+                        | pcbcraft_engine::board::power::VOLTAGE_DROP
                         | pcbcraft_engine::board::route::PLAN_ROUTE
                         | pcbcraft_engine::UNROUTE_CONNECTION
                         | pcbcraft_engine::net_classes::INSPECT
@@ -204,18 +218,24 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                         | pcbcraft_engine::part_groups::INSPECT_GROUPS
                         | pcbcraft_engine::PREVIEW_UPDATE
                         | pcbcraft_engine::annotation::PREVIEW
+                        | pcbcraft_engine::sheet_split::PREVIEW
+                        | pcbcraft_engine::wire::cleanup::PREVIEW
                         | pcbcraft_engine::PREVIEW_ASSEMBLY_PROFILE
                         | pcbcraft_engine::PREVIEW_BOARD_SETUP
                         | pcbcraft_engine::INSPECT_LAYER_GROUPS
                         | pcbcraft_engine::COMPLETE_PACKAGES
+                        | pcbcraft_engine::part_instances::SET_FIELDS
+                        | pcbcraft_engine::JOIN_WIRES
                         | pcbcraft_engine::no_connect::CHECK
                         | pcbcraft_engine::pin_functions::SET
                         | pcbcraft_engine::CHECK_DESIGN
+                        | pcbcraft_engine::CHECK_ASSEMBLY
                         | pcbcraft_engine::REFILL_ZONES
                         | pcbcraft_engine::UNFILL_ZONES
                         | pcbcraft_engine::board::fill::INSPECT_FILL
                         | pcbcraft_engine::EXPORT_FABRICATION
                         | pcbcraft_engine::board::arc::SET_ARCS
+                        | pcbcraft_engine::MERGE_TRACKS
                         | pcbcraft_engine::board::teardrop::EDIT_TEARDROPS
                         | pcbcraft_engine::netlist::EXPORT_NETLIST
                         | pcbcraft_engine::netlist::EXPORT_BOARD_NETLIST
@@ -227,13 +247,19 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                         | pcbcraft_engine::clipboard_text::LABELS
                         | pcbcraft_engine::clipboard_text::OUTLINE
                         | pcbcraft_engine::library::sources::AVAILABLE_REVISIONS
+                        | pcbcraft_engine::library::sources::PREVIEW_ADOPTION
+                        | pcbcraft_engine::library::sources::APPLY_ADOPTION
                         | pcbcraft_engine::library::sources::WHERE_USED
                         | pcbcraft_engine::library::sources::PREVIEW_FOOTPRINT_REVISION
+                        | pcbcraft_engine::library::sources::lifecycle::ADOPT
                         | pcbcraft_engine::library::sources::RESOLVE_PART
                         | pcbcraft_engine::library::sources::PARSE_QUANTITY
                         | pcbcraft_engine::library::sources::PREPARE_PART_PUBLICATION
                         | pcbcraft_engine::library::sources::PREPARE_PUBLICATION
                         | pcbcraft_engine::library::sources::PREVIEW_PIN_REMAP
+                        | pcbcraft_engine::library::sources::PREVIEW_PIN_TABLE
+                        | pcbcraft_engine::kicad_import::IMPORT
+                        | pcbcraft_engine::library::check::CHECK
                 )
             {
                 session.apply(id, &params["params"]).map(|revision| json!({"revision": revision})).map_err(Failure::from)

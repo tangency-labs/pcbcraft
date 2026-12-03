@@ -1,9 +1,10 @@
 //! Runtime authority for command dispatch. Project snapshots do not carry permission to edit.
 
 use crate::{
-    CANCEL_BOARD_SETUP_PREVIEW, CANCEL_UPDATE, CHECK_DESIGN, CommandError, EXPORT_FABRICATION, INSPECT_LAYER_GROUPS, PREVIEW_ASSEMBLY_PROFILE,
-    PREVIEW_BOARD_SETUP, PREVIEW_UPDATE, Session, annotation, board, clipboard, clipboard_text, command, library::sources, net_classes, netlist,
-    nets, no_connect, parameters, part_groups, sheets,
+    CANCEL_BOARD_SETUP_PREVIEW, CANCEL_UPDATE, CHECK_ASSEMBLY, CHECK_DESIGN, CommandError, EXPORT_FABRICATION, INSPECT_LAYER_GROUPS,
+    PREVIEW_ASSEMBLY_PROFILE, PREVIEW_BOARD_SETUP, PREVIEW_UPDATE, Session, annotation, board, clipboard, clipboard_text, command,
+    library::{check, sources},
+    net_classes, netlist, nets, no_connect, parameters, part_groups, part_instances, sheet_split, sheets,
 };
 
 /// Command access set by the host when a session is created.
@@ -51,9 +52,14 @@ impl Session {
 
 /// These commands return data or manage only ephemeral review state. In particular, Copy
 /// returns data without setting a system clipboard. Export/publication preparation does
-/// not write files, netlist comparison only reads the text it is given, and annotation
-/// preview caches no proposal. Loading/removing library sources and Cut are not reads.
-fn is_read_command(id: &str) -> bool {
+/// not write files, and netlist comparison only reads the text it is given. Annotation
+/// preview keeps its proposal and Apply token only in the session. Sheet split and wire
+/// cleanup previews cache no proposal, and zone fill inspection starts no pour.
+/// Library checks only report findings. Lifecycle lookup and inspection, and symbol definition reads, only read exact pinned or loaded content.
+/// Applying annotation, splitting a sheet, cleaning up wires, loading or removing library
+/// sources, adopting lifecycle assertions, pouring or removing zone fill, and Cut mutate state.
+/// MCP also returns these read commands' own replies when a caller suppresses inspection.
+pub fn is_read_command(id: &str) -> bool {
     matches!(
         id,
         no_connect::CHECK
@@ -65,6 +71,8 @@ fn is_read_command(id: &str) -> bool {
             | parameters::LIST
             | parameters::RESOLVE
             | annotation::PREVIEW
+            | sheet_split::PREVIEW
+            | crate::wire::cleanup::PREVIEW
             | netlist::EXPORT_NETLIST
             | netlist::COMPARE_NETLIST
             | netlist::EXPORT_BOARD_NETLIST
@@ -75,24 +83,39 @@ fn is_read_command(id: &str) -> bool {
             | INSPECT_LAYER_GROUPS
             | PREVIEW_ASSEMBLY_PROFILE
             | board::class_rules::ROUTE_RULES
+            | board::power::TRACK_CAPACITY
+            | board::power::VOLTAGE_DROP
             | board::route::PLAN_ROUTE
+            | board::fill::INSPECT_FILL
             | CHECK_DESIGN
+            | CHECK_ASSEMBLY
             | EXPORT_FABRICATION
             | net_classes::INSPECT
             | net_classes::RESOLVE
             | nets::INSPECT_CLASSES
+            | nets::intent::INSPECT
+            | nets::SHEET_OVERVIEW
+            | crate::net_labels::bus::INSPECT
+            | nets::INSPECT_APPEARANCE
             | part_groups::INSPECT
             | part_groups::INSPECT_GROUPS
+            | part_instances::INSPECT_FIELDS
             | sources::LIST
             | sources::SEARCH
             | sources::AVAILABLE_REVISIONS
+            | sources::PREVIEW_ADOPTION
             | sources::WHERE_USED
             | sources::RESOLVE_PART
+            | sources::READ_SYMBOL
             | sources::PARSE_QUANTITY
             | sources::PREVIEW_PIN_REMAP
+            | sources::PREVIEW_PIN_TABLE
             | sources::PREVIEW_FOOTPRINT_REVISION
             | sources::PREPARE_PART_PUBLICATION
             | sources::PREPARE_PUBLICATION
+            | check::CHECK
+            | sources::lifecycle::LOOKUP
+            | sources::lifecycle::INSPECT
     )
 }
 

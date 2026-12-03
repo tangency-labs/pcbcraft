@@ -65,18 +65,22 @@ fn objects(bytes: &[u8]) -> Vec<&str> {
 
 /// Extract shown strings using page font resources and their ToUnicode maps, not by looking
 /// for metadata or expected string literals in the output. Each PDF text object starts a line.
-fn extract(objects: &[&str]) -> String {
-    runs(objects).into_iter().map(|(text, _)| text + "\n").collect()
+fn extract(objects: &[&str], page: usize) -> String {
+    runs(objects, page).into_iter().map(|(text, _)| text + "\n").collect()
 }
 
-/// Decode each PDF text object with the translation of its text matrix, in points.
-fn runs(objects: &[&str]) -> Vec<(String, [f64; 2])> {
-    text_runs(objects).into_iter().map(|(text, matrix)| (text, [matrix[4], matrix[5]])).collect()
+/// Decode each PDF text object of the one-based page object with the translation of its
+/// text matrix, in points.
+fn runs(objects: &[&str], page: usize) -> Vec<(String, [f64; 2])> {
+    text_runs(objects, page).into_iter().map(|(text, matrix)| (text, [matrix[4], matrix[5]])).collect()
 }
 
-/// Decode each PDF text object with its full 6-number text matrix (`a b c d e f Tm`).
-fn text_runs(objects: &[&str]) -> Vec<(String, [f64; 6])> {
-    let resources = objects[2].split_once("/Font << ").unwrap().1.split_once(">>").unwrap().0;
+/// Decode each PDF text object of the one-based page object with its full 6-number text
+/// matrix (`a b c d e f Tm`).
+fn text_runs(objects: &[&str], page: usize) -> Vec<(String, [f64; 6])> {
+    let object = objects[page - 1];
+    let contents = reference(object, "/Contents ").unwrap();
+    let resources = object.split_once("/Font << ").unwrap().1.split_once(">>").unwrap().0;
     let resources: Vec<_> = resources.split_whitespace().collect();
     let mut encodings = BTreeMap::new();
     let (resources, remainder) = resources.as_chunks::<4>();
@@ -104,7 +108,7 @@ fn text_runs(objects: &[&str]) -> Vec<(String, [f64; 6])> {
     let mut runs = Vec::new();
     let mut text = String::new();
     let mut matrix = [f64::NAN; 6];
-    for line in objects[3].lines() {
+    for line in objects[contents - 1].lines() {
         if line == "ET" {
             runs.push((std::mem::take(&mut text), matrix));
         } else if let Some(tm) = line.strip_suffix(" Tm") {
@@ -150,7 +154,7 @@ fn addressed_sheet_has_searchable_text_and_its_saved_media_box() {
     let (x, y) = objects[3].lines().find_map(|line| line.strip_suffix(" m")).unwrap().split_once(' ').unwrap();
     assert!((x.parse::<f64>().unwrap() * 25.4 / 72. - 5.).abs() < 0.1);
     assert!((y.parse::<f64>().unwrap() * 25.4 / 72. - 205.).abs() < 0.1);
-    let text = extract(&objects);
+    let text = extract(&objects, 3);
     for expected in ["R1", "R2", "R3", "CLOCK_IN", "POWER_OUT", "Révision (B)"] {
         assert!(text.lines().any(|line| line == expected), "missing {expected}: {text}");
     }
@@ -170,7 +174,7 @@ fn quarter_turned_fields_sit_beside_the_body() {
     let turned = view.symbols().iter().find(|s| s.turns() == 1).unwrap().id();
     apply(&mut session, crate::SET_SYMBOL_FIELDS, json!({"sheet":id,"symbol":turned,"reference":"R9","value":"4k7"}));
     let bytes = export(session.project().unwrap(), target).unwrap();
-    let runs = runs(&objects(&bytes));
+    let runs = runs(&objects(&bytes), 3);
     let find = |shown: &str| runs.iter().find(|(text, _)| text == shown).unwrap().1;
     let (reference, value) = (find("R9"), find("4k7"));
     // The A4 paper's top-left is the sheet origin. Upright Start-aligned text begins at its anchor.
@@ -198,6 +202,10 @@ fn zero_area_turned_body_uses_centered_field_fallback() {
     let centered = [add(symbol.position, -GRID_NM, -GRID_NM), add(symbol.position, GRID_NM, GRID_NM)];
     assert_eq!(body_bounds(&symbol, &[horizontal]), centered);
     assert_eq!(body_bounds(&symbol, &[vertical]), centered);
+    // The extent itself keeps the whole stroke, for callers that need the drawn ink.
+    let [low, high] = body_extent(&symbol, &[Shape::Line(Point { x_nm: -4 * GRID_NM, y_nm: 0 }, Point { x_nm: 4 * GRID_NM, y_nm: 0 })]).unwrap();
+    assert_eq!((high.x_nm - low.x_nm) + (high.y_nm - low.y_nm), 8 * GRID_NM);
+    assert_eq!(body_extent(&symbol, &[]), None);
 }
 
 /// A saved net-name offset follows the contact's quarter-turn without turning the text itself.
@@ -212,7 +220,7 @@ fn saved_net_name_offset_turns_with_contact() {
         json!({"sheet":target.id(),"name":"TURNED_NET","style":"local","x_nm":x,"y_nm":y,"rotation":90,"text":text}),
     );
     let bytes = export(session.project().unwrap(), target).unwrap();
-    let runs = runs(&objects(&bytes));
+    let runs = runs(&objects(&bytes), 3);
     let (_, [tx, ty]) = runs.iter().find(|(name, _)| name == "TURNED_NET").unwrap();
     let contact_x = x as f64 * PT_PER_NM;
     let contact_y = (210_000_000 - y) as f64 * PT_PER_NM;
@@ -231,7 +239,7 @@ fn hierarchy_labels_point_to_their_contacts() {
     }
     let bytes = export(session.project().unwrap(), target).unwrap();
     let objects = objects(&bytes);
-    let runs = runs(&objects);
+    let runs = runs(&objects, 3);
     let contact_x = x as f64 * PT_PER_NM;
     let grid = GRID_NM as f64 * PT_PER_NM;
     for (name, _, y, side) in labels {
@@ -296,7 +304,7 @@ fn ohm_and_common_unit_symbols_draw_real_glyphs() {
     apply(&mut session, crate::SET_SYMBOL_FIELDS, json!({"sheet":id,"symbol":r3,"reference":"R3","value":"±5% 25°C ?"}));
     let bytes = export(session.project().unwrap(), target).unwrap();
     let objects = objects(&bytes);
-    let text = extract(&objects);
+    let text = extract(&objects, 3);
     for expected in ["10 kΩ", "10 k\u{2126} 10 µF 10 μF", "±5% 25°C ?"] {
         assert!(text.lines().any(|line| line == expected), "missing {expected}: {text}");
     }
@@ -382,7 +390,218 @@ fn unicode_runs_cross_font_dictionaries_without_losing_text() {
     let bytes = page.finish().unwrap();
     let objects = objects(&bytes);
     assert!(objects[2].contains("/F1 "));
-    assert_eq!(extract(&objects).trim_end(), text);
+    assert_eq!(extract(&objects, 3).trim_end(), text);
+}
+
+/// Read the one-based indirect reference named by a dictionary key.
+fn reference(object: &str, key: &str) -> Option<usize> {
+    let (_, value) = object.split_once(key)?;
+    let (id, _) = value.split_once(" 0 R")?;
+    Some(id.parse().unwrap())
+}
+
+/// Exercise the actual command and persistence paths with three levels and nonalphabetical
+/// slot/root order. The repeated definition is added separately at the occurrence boundary.
+fn hierarchy_fixture() -> (std::sync::Arc<Project>, SheetTarget, SheetTarget, SheetTarget) {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let root = session.project().unwrap().sheet_target();
+    apply(&mut session, crate::sheets::RENAME_SHEET, json!({"sheet":root.id(),"name":"Main"}));
+    apply(&mut session, crate::sheets::CREATE_SHEET, json!({"name":"Flat"}));
+    let add_child = |session: &mut Session, parent: SheetTarget, name, x| {
+        apply(session, crate::hierarchy::CREATE_CHILD, json!({"sheet":parent.id(),"name":name,"x_nm":x,"y_nm":20*GRID_NM}));
+        session.project().unwrap().sheets().last().unwrap().target
+    };
+    let left = add_child(&mut session, root, "Z Branch", 60 * GRID_NM);
+    let right = add_child(&mut session, root, "A Branch", 20 * GRID_NM);
+    let shared = add_child(&mut session, left, "Shared (µ) 🚀", 20 * GRID_NM);
+    apply(&mut session, crate::sheets::page::SET_PAGE, json!({"sheet":shared.id(),"paper":"a3","orientation":"portrait","at":{"x_nm":0,"y_nm":0}}));
+    apply(&mut session, crate::net_labels::ADD, json!({"sheet":shared.id(),"name":"SHARED_INK","style":"local","x_nm":20*GRID_NM,"y_nm":20*GRID_NM}));
+    let original = session.snapshot().unwrap();
+    let stored = encode_documents(original.clone()).unwrap();
+    let reopened = prepare_opened(decode_documents(&stored).unwrap()).unwrap();
+    assert_eq!(export_project(&original).unwrap(), export_project(&reopened).unwrap());
+    (reopened, root, right, shared)
+}
+
+/// Follow the page tree's actual references and verify their page-tree parent and distinctness.
+fn kids(objects: &[&str]) -> Vec<usize> {
+    let tree = reference(objects[0], "/Pages ").unwrap();
+    let node = objects[tree - 1];
+    let refs = node.split_once("/Kids [").unwrap().1.split_once(']').unwrap().0;
+    let words: Vec<_> = refs.split_whitespace().collect();
+    assert_eq!(words.len() % 3, 0);
+    assert!(node.contains(&format!("/Count {} /Kids", words.len() / 3)));
+    words
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|r| {
+            assert_eq!(r[1..], ["0", "R"]);
+            let id: usize = r[0].parse().unwrap();
+            let page = objects[id - 1];
+            assert!(page.starts_with("<< /Type /Page "));
+            assert_eq!(reference(page, "/Parent "), Some(tree));
+            id
+        })
+        .collect()
+}
+
+struct Outline<'a>(&'a str, &'a [Outline<'a>]);
+
+/// Walk the emitted tree via First/Next, checking reverse links, parent links, last child,
+/// open-descendant counts, UTF-16 titles and destinations against the expected occurrence tree.
+fn check_outline(objects: &[&str], parent: usize, pages: &[usize], cursor: &mut usize, expected: &[Outline<'_>]) {
+    let object = objects[parent - 1];
+    let mut next = reference(object, "/First ");
+    let mut prev = None;
+    let start = *cursor;
+    for Outline(title, children) in expected {
+        let id = next.unwrap();
+        let item = objects[id - 1];
+        let hex = item.split_once("/Title <FEFF").unwrap().1.split_once('>').unwrap().0;
+        assert_eq!(hex.len() % 4, 0);
+        let utf16: Vec<_> =
+            hex.as_bytes().as_chunks::<4>().0.iter().map(|hex| u16::from_str_radix(std::str::from_utf8(hex).unwrap(), 16).unwrap()).collect();
+        assert_eq!(String::from_utf16(&utf16).unwrap(), *title);
+        assert_eq!(reference(item, "/Parent "), Some(parent));
+        assert_eq!(reference(item, "/Prev "), prev);
+        assert!(item.contains(&format!("/Dest [{} 0 R /Fit]", pages[*cursor])));
+        *cursor += 1;
+        check_outline(objects, id, pages, cursor, children);
+        next = reference(item, "/Next ");
+        prev = Some(id);
+    }
+    assert_eq!(next, None);
+    assert_eq!(reference(object, "/Last "), prev);
+    let count = object.split_once("/Count ").map(|(_, s)| s.split_whitespace().next().unwrap().parse::<usize>().unwrap());
+    assert_eq!(count, (start != *cursor).then_some(*cursor - start));
+}
+
+/// Export the supported single-use project and follow its real bookmarks and pages.
+#[test]
+fn project_pages_follow_saved_roots_and_hierarchy() {
+    let (project, _, right, _) = hierarchy_fixture();
+    let before = encode_documents(project.clone()).unwrap();
+    let bytes = export_project(&project).unwrap();
+    assert_eq!(bytes, export_project(&project.for_sheet(right).unwrap()).unwrap());
+    assert_eq!(encode_documents(project).unwrap(), before);
+    let objects = objects(&bytes);
+    let pages = kids(&objects);
+    assert_eq!(pages.len(), 5);
+    let root = reference(objects[0], "/Outlines ").unwrap();
+    check_outline(
+        &objects,
+        root,
+        &pages,
+        &mut 0,
+        &[Outline("Main", &[Outline("Z Branch", &[Outline("Shared (µ) 🚀", &[])]), Outline("A Branch", &[])]), Outline("Flat", &[])],
+    );
+    assert!(extract(&objects, pages[2]).lines().any(|line| line == "SHARED_INK"));
+}
+
+/// Opposite definition and placement orders must not split frame numbers from PDF destinations.
+#[test]
+fn reverse_sibling_placement_numbers_pdf_pages_and_bookmarks_together() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let main = session.project().unwrap().sheet_target();
+    apply(&mut session, crate::sheets::RENAME_SHEET, json!({"sheet":main.id(),"name":"Main"}));
+    let [a, b] = ["A", "B"].map(|name| {
+        apply(&mut session, crate::sheets::CREATE_SHEET, json!({"name":name}));
+        session.project().unwrap().sheets().last().unwrap().target
+    });
+    for (child, x) in [(b, 20 * GRID_NM), (a, 60 * GRID_NM)] {
+        apply(&mut session, crate::hierarchy::PLACE_SHEET, json!({"sheet":main.id(),"child":child.id(),"x_nm":x,"y_nm":20*GRID_NM}));
+    }
+    // A nested, mixed-case reference uses the same occurrence context as the Default Page field.
+    apply(&mut session, crate::parameters::SET, json!({"scope":"sheet","sheet":b.id(),"name":"Title","value":"Index @instance.pAgE"}));
+    let project = session.project().unwrap();
+    assert_eq!(project.page_order(), [main, a, b]);
+    let bytes = export_project(project).unwrap();
+    let pdf = objects(&bytes);
+    let pages = kids(&pdf);
+    assert_eq!(pages.len(), 3);
+    check_outline(&pdf, reference(pdf[0], "/Outlines ").unwrap(), &pages, &mut 0, &[Outline("Main", &[Outline("B", &[]), Outline("A", &[])])]);
+    for (page, expected) in pages.iter().zip(["1 of 3", "2 of 3", "3 of 3"]) {
+        let text = extract(&pdf, *page);
+        assert!(text.lines().any(|line| line == expected), "missing {expected}: {text}");
+    }
+    assert!(extract(&pdf, pages[1]).lines().any(|line| line == "Index 2"));
+
+    let bytes = export(project, b).unwrap();
+    let pdf = objects(&bytes);
+    let pages = kids(&pdf);
+    assert_eq!(pages.len(), 1);
+    let text = extract(&pdf, pages[0]);
+    assert!(text.lines().any(|line| line == "3 of 3"));
+    assert!(text.lines().any(|line| line == "Index 3"));
+}
+
+/// The page content outside text objects, independent of that page's font codes.
+fn vector_ink<'a>(objects: &[&'a str], page: usize) -> Vec<&'a str> {
+    let id = reference(objects[page - 1], "/Contents ").unwrap();
+    let (_, stream) = objects[id - 1].split_once("\nstream\n").unwrap();
+    let mut sections = stream.split("BT\n");
+    std::iter::once(sections.next().unwrap()).chain(sections.map(|text| text.split_once("ET\n").unwrap().1)).collect()
+}
+
+/// The exporter accepts distinct occurrence IDs of the same definition without folding them.
+/// Until native repeated-instance authoring exists, only the extra occurrence is synthetic.
+#[test]
+fn repeated_definition_has_two_destinations_and_reproducible_bytes() {
+    let (project, _, right, shared) = hierarchy_fixture();
+    let mut records = project.occurrence_instances().sheet_occurrences;
+    let shared_occurrence = records.iter().find(|r| r.definition == shared.id()).unwrap();
+    let parent = records.iter().find(|r| r.definition == right.id()).unwrap().id;
+    let id = (1..).map(uuid::Uuid::from_u128).find(|id| records.iter().all(|r| r.id != *id)).unwrap();
+    records.push(crate::instances::SheetOccurrence { id, parent: Some(parent), parent_slot: Some(1), ..shared_occurrence.clone() });
+    let bytes = export_occurrences(&project, &records).unwrap();
+    records.reverse();
+    assert_eq!(bytes, export_occurrences(&project, &records).unwrap());
+    let objects = objects(&bytes);
+    let pages = kids(&objects);
+    assert_eq!(pages.len(), 6);
+    assert_eq!(pages.iter().copied().collect::<std::collections::BTreeSet<_>>().len(), 6);
+    let root = reference(objects[0], "/Outlines ").unwrap();
+    check_outline(
+        &objects,
+        root,
+        &pages,
+        &mut 0,
+        &[
+            Outline("Main", &[Outline("Z Branch", &[Outline("Shared (µ) 🚀", &[])]), Outline("A Branch", &[Outline("Shared (µ) 🚀", &[])])]),
+            Outline("Flat", &[]),
+        ],
+    );
+    let first = extract(&objects, pages[2]);
+    let second = extract(&objects, pages[4]);
+    assert!(first.lines().any(|line| line == "SHARED_INK"));
+    assert!(first.lines().any(|line| line == "3 of 6"));
+    assert!(second.lines().any(|line| line == "5 of 6"));
+    assert!(first.lines().filter(|line| *line != "3 of 6").eq(second.lines().filter(|line| *line != "5 of 6")));
+    assert_eq!(vector_ink(&objects, pages[2]), vector_ink(&objects, pages[4]));
+    for page in [pages[2], pages[4]] {
+        let media = objects[page - 1].split_once("/MediaBox [0 0 ").unwrap().1.split_once(']').unwrap().0;
+        let (width, height) = media.split_once(' ').unwrap();
+        assert!((width.parse::<f64>().unwrap() * 25.4 / 72. - 297.).abs() < 0.1);
+        assert!((height.parse::<f64>().unwrap() * 25.4 / 72. - 420.).abs() < 0.1);
+    }
+}
+
+/// Reject an unreachable parent cycle and do not emit partial bytes for missing paper.
+#[test]
+fn hierarchy_export_refuses_an_incomplete_document() {
+    let (project, root, _, shared) = hierarchy_fixture();
+    let mut records = project.occurrence_instances().sheet_occurrences;
+    let leaf = records.iter().find(|r| r.definition == shared.id()).unwrap().id;
+    let root = records.iter_mut().find(|r| r.definition == root.id()).unwrap();
+    root.parent = Some(leaf);
+    root.parent_slot = Some(1);
+    assert_eq!(export_occurrences(&project, &records), Err(PdfError::InvalidHierarchy));
+    let mut active = project.for_sheet(shared).unwrap();
+    active.sheet_mut().page = None;
+    assert_eq!(export_project(&active), Err(PdfError::MissingPaper));
 }
 
 /// Selecting an alternate pin function replaces the primary pin label in exported schematic PDFs.
@@ -429,7 +648,7 @@ fn selected_alternate_pin_function_appears_in_exported_pdf() {
     );
 
     let before_bytes = export(session.project().unwrap(), target).unwrap();
-    let before_text = extract(&objects(&before_bytes));
+    let before_text = extract(&objects(&before_bytes), 3);
     assert!(before_text.contains("GPIO"), "missing primary pin label before override: {before_text}");
     assert!(!before_text.contains("ADC_IN"), "unexpected alternate pin label before override: {before_text}");
 
@@ -442,7 +661,7 @@ fn selected_alternate_pin_function_appears_in_exported_pdf() {
         .unwrap();
 
     let after_bytes = export(session.project().unwrap(), target).unwrap();
-    let after_text = extract(&objects(&after_bytes));
+    let after_text = extract(&objects(&after_bytes), 3);
     assert!(after_text.contains("ADC_IN"), "missing selected alternate pin label in PDF: {after_text}");
     assert!(!after_text.contains("GPIO"), "overridden primary pin label remained in PDF: {after_text}");
 }
@@ -461,7 +680,7 @@ fn saved_net_label_text_keeps_180_rotation_and_start_alignment() {
         json!({"sheet":target.id(),"name":"INVERTED_NET","style":"local","x_nm":x,"y_nm":y,"rotation":0,"text":text}),
     );
     let bytes = export(session.project().unwrap(), target).unwrap();
-    let runs = text_runs(&objects(&bytes));
+    let runs = text_runs(&objects(&bytes), 3);
     let (_, [a, b, c, d, tx, ty]) = *runs.iter().find(|(name, _)| name == "INVERTED_NET").unwrap();
     assert!(
         (a + 1.).abs() < 1e-5 && b.abs() < 1e-5 && c.abs() < 1e-5 && (d + 1.).abs() < 1e-5,
@@ -474,4 +693,199 @@ fn saved_net_label_text_keeps_180_rotation_and_start_alignment() {
         (tx - anchor_x).abs() < 1e-4 && (ty - expected_ty).abs() < 1e-4,
         "expected Start-aligned anchor ({anchor_x}, {expected_ty}), got ({tx}, {ty})"
     );
+}
+
+/// Build a net that spans three pages, alongside a disconnected local label with the same
+/// spelling and a global label with no other destination. A differently named port joins the
+/// spanning net by contact, not by its label text.
+fn navigation_fixture() -> (Session, SheetTarget) {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let main = session.project().unwrap().sheet_target();
+    apply(&mut session, crate::hierarchy::CREATE_CHILD, json!({"sheet":main.id(),"name":"Child","x_nm":60*GRID_NM,"y_nm":30*GRID_NM}));
+    apply(&mut session, crate::sheets::CREATE_SHEET, json!({"name":"Local Only"}));
+    apply(&mut session, crate::sheets::CREATE_SHEET, json!({"name":"Other Global"}));
+    let sheets: Vec<_> = session.project().unwrap().sheets().map(|info| info.target).collect();
+    for (index, sheet) in sheets.iter().enumerate() {
+        let style = if index == 2 { "local" } else { "global" };
+        apply(&mut session, crate::net_labels::ADD, json!({"sheet":sheet.id(),"name":"BUS","style":style,"x_nm":20*GRID_NM,"y_nm":20*GRID_NM}));
+    }
+    apply(
+        &mut session,
+        crate::hierarchy::ADD_LABEL,
+        json!({"sheet":sheets[1].id(),"name":"PORT_DATA","direction":"input","x_nm":20*GRID_NM,"y_nm":20*GRID_NM}),
+    );
+    apply(&mut session, crate::net_labels::ADD, json!({"sheet":main.id(),"name":"NO_PEER","style":"global","x_nm":30*GRID_NM,"y_nm":30*GRID_NM}));
+    (session, main)
+}
+
+/// Follow a page's annotation references and parse only document-local links with positive area.
+fn annotations(objects: &[&str], page: usize) -> Vec<(usize, [f64; 4])> {
+    let Some((_, tail)) = objects[page - 1].split_once("/Annots [") else { return Vec::new() };
+    let words: Vec<_> = tail.split_once(']').unwrap().0.split_whitespace().collect();
+    let (refs, remainder) = words.as_chunks::<3>();
+    assert!(remainder.is_empty());
+    refs.iter()
+        .map(|r| {
+            assert_eq!(r[1..], ["0", "R"]);
+            let id: usize = r[0].parse().unwrap();
+            let annotation = objects[id - 1];
+            assert!(annotation.starts_with("<< /Type /Annot /Subtype /Link "));
+            let dest = reference(annotation, "/Dest [").unwrap();
+            assert!(annotation.contains(&format!("/Dest [{dest} 0 R /Fit]")));
+            let rect = annotation.split_once("/Rect [").unwrap().1.split_once(']').unwrap().0;
+            let bounds: Vec<f64> = rect.split_whitespace().map(|value| value.parse().unwrap()).collect();
+            let [l, b, r, t] = <[f64; 4]>::try_from(bounds).unwrap();
+            assert!(l >= 0. && b >= 0. && r > l && t > b);
+            (dest, [l, b, r, t])
+        })
+        .collect()
+}
+
+/// Check the real page destinations, clipping space, wrap and absence of false matches.
+#[test]
+fn connects_sheet_symbols_and_cycles_net_pages_without_name_matching() {
+    let (session, root) = navigation_fixture();
+    let project = session.project().unwrap().for_sheet(root).unwrap();
+    let bytes = export_project(&project).unwrap();
+    assert_eq!(bytes, export_project(&project).unwrap());
+    let objects = objects(&bytes);
+    let pages = kids(&objects);
+    assert_eq!(pages.len(), 4);
+    let destinations = |page| annotations(&objects, page).into_iter().map(|(dest, _)| dest).collect::<Vec<_>>();
+    assert_eq!(destinations(pages[0]), [pages[1], pages[1]]); // BUS and sheet symbol; NO_PEER has no link.
+    assert_eq!(destinations(pages[1]), [pages[3], pages[3]]); // BUS and PORT_DATA skip the equal-looking local label.
+    assert!(destinations(pages[2]).is_empty());
+    assert_eq!(destinations(pages[3]), [pages[0]]); // Wrap.
+    let main = project.page().unwrap();
+    let [top_left, bottom_right] = main.corners();
+    let block = &project.sheet_symbols()[0];
+    let size = project.sheet_symbol_size(block);
+    let [l, b, r, t] = annotations(&objects, pages[0])[1].1;
+    let mm = |v: f64| v * 25.4 / 72.;
+    let coordinate_nm = |n: i64| n as f64 / 1_000_000.;
+    assert!((mm(l) - coordinate_nm(block.at.x_nm - top_left.x_nm)).abs() < 0.001);
+    assert!((mm(r) - mm(l) - coordinate_nm(size.x_nm)).abs() < 0.001);
+    assert!((mm(t) - coordinate_nm(bottom_right.y_nm - block.at.y_nm)).abs() < 0.001);
+    assert!((mm(t) - mm(b) - coordinate_nm(size.y_nm)).abs() < 0.001);
+    let single = export(&project, root).unwrap();
+    assert!(annotations(&self::objects(&single), 3).is_empty());
+}
+
+/// A partly visible annotation is clipped to the media box; a wholly invisible one is omitted.
+#[test]
+fn link_rectangles_are_clipped_to_paper() {
+    let mut page = pdf::Page::new([80., 60.]);
+    page.link([30., 90.], [-10., 20.], 1);
+    page.link([-20., 5.], [-10., 20.], 1);
+    let mut document = pdf::Document::new();
+    document.add_page(page);
+    document.add_page(pdf::Page::new([80., 60.]));
+    let bytes = document.finish(&[]).unwrap();
+    let objects = objects(&bytes);
+    let pages = kids(&objects);
+    assert_eq!(annotations(&objects, pages[0]), [(pages[1], [0., 20., 30., 60.])]);
+}
+/// A bus label exports the canvas glyph: a heavy stub from its anchor and a width slash across
+/// it, with the name as searchable text. An ordinary local label draws neither stroke.
+#[test]
+fn bus_labels_export_their_stub_and_width_slash() {
+    let (mut session, target) = fixture();
+    let (x, y) = (80 * GRID_NM, 40 * GRID_NM);
+    apply(&mut session, crate::net_labels::ADD, json!({"sheet":target.id(),"name":"D[0..7]","style":"bus","x_nm":x,"y_nm":y}));
+    let bytes = export(session.project().unwrap(), target).unwrap();
+    let objects = objects(&bytes);
+    assert!(runs(&objects, 3).iter().any(|(text, _)| text == "D[0..7]"));
+    let page = |dx: i64, dy: i64| ((x + dx) as f64 * PT_PER_NM, (210_000_000 - (y + dy)) as f64 * PT_PER_NM);
+    let stroke = |width: i64, a: (f64, f64), b: (f64, f64)| {
+        format!("{:.5} w\n{:.5} {:.5} m\n{:.5} {:.5} l\nS\n", width as f64 * PT_PER_NM, a.0, a.1, b.0, b.1)
+    };
+    let unit = GRID_NM / 10;
+    let stub = stroke(3 * STROKE_NM, page(0, 0), page(20 * unit, 0));
+    let slash = stroke(STROKE_NM, page(7 * unit, 4 * unit), page(13 * unit, -4 * unit));
+    assert!(objects[3].contains(&stub), "the bus stub starts at the anchor");
+    assert!(objects[3].contains(&slash), "the width slash crosses the stub");
+
+    let (session, target) = fixture();
+    let bytes = export(session.project().unwrap(), target).unwrap();
+    let heavy = format!("{:.5} w\n", (3 * STROKE_NM) as f64 * PT_PER_NM);
+    assert!(!self::objects(&bytes)[3].contains(&heavy), "ordinary labels draw no bus stub");
+}
+
+/// Free sheet text is drawn on its own page at its saved anchor, height and quarter turn, and
+/// stays off the pages of other sheets.
+#[test]
+fn sheet_text_is_drawn_at_its_anchor_height_and_rotation() {
+    let (mut session, target) = fixture();
+    let id = target.id();
+    apply(&mut session, "schematic.place_text", json!({"sheet":id,"text":"Fit before power-up","x_nm":30*GRID_NM,"y_nm":40*GRID_NM}));
+    apply(
+        &mut session,
+        "schematic.place_text",
+        json!({"sheet":id,"text":"Turned note","x_nm":80*GRID_NM,"y_nm":40*GRID_NM,"rotation":90,"height_nm":2_540_000}),
+    );
+    let project = prepare_opened(decode_documents(&encode_documents(session.snapshot().unwrap()).unwrap()).unwrap()).unwrap();
+    let bytes = export(&project, target).unwrap();
+    let objects = objects(&bytes);
+    let runs = text_runs(&objects, 3);
+    let (_, flat) = runs.iter().find(|(text, _)| text == "Fit before power-up").expect("upright note is drawn");
+    let (_, turned) = runs.iter().find(|(text, _)| text == "Turned note").expect("turned note is drawn");
+    let mm = |pt: f64| pt * 25.4 / 72.;
+    // Upright: an unrotated matrix; X starts at the anchor.
+    assert!((flat[0] - 1.).abs() < 1e-6 && flat[1].abs() < 1e-6, "{flat:?}");
+    assert!((mm(flat[4]) - 30. * 1.27).abs() < 0.1, "{flat:?}");
+    // A quarter turn counterclockwise on the sheet.
+    assert!(turned[0].abs() < 1e-6 && (turned[1] - 1.).abs() < 1e-6, "{turned:?}");
+    // Font sizes in points: the 1.27 mm default and the 2.54 mm turned note.
+    let content = objects.iter().find(|object| object.contains("Tf")).unwrap();
+    for size in [1.27, 2.54] {
+        assert!(content.contains(&format!(" {:.5} Tf", size * 72. / 25.4)), "missing {size} mm text: {content}");
+    }
+    let first = session.project().unwrap().sheets().next().unwrap().target;
+    let other = objects_text(&export(&project, first).unwrap());
+    assert!(!other.contains("Fit before power-up"));
+}
+
+/// The extracted text of the one page an export of a single sheet writes.
+fn objects_text(bytes: &[u8]) -> String {
+    extract(&objects(bytes), 3)
+}
+
+/// Lettering over a Solid rectangle is printed black, then again in white clipped to the
+/// rectangle, so exactly the glyphs on the fill turn white; both fill and stroke colour are
+/// set because viewers paint Type 3 glyphs with either (#732).
+#[test]
+fn lettering_on_a_solid_fill_prints_white() {
+    use crate::{library_graphics::Geometry, schematic::Shape};
+    let (session, target) = fixture();
+    let sheet = session.project().unwrap().for_sheet(target).unwrap();
+    let symbol = sheet.symbols()[0].clone();
+    let point = |x_nm, y_nm| Point { x_nm, y_nm };
+    let text = |x_nm| {
+        Shape::Graphic(Graphic {
+            geometry: Geometry::Text { at: point(x_nm, 0), text: "IN".into(), height_nm: 1_270_000, rotation: 0, align: TextAlign::Middle },
+            stroke_nm: 120_000,
+            fill: Fill::None,
+        })
+    };
+    let solid = Shape::Graphic(Graphic {
+        geometry: Geometry::Rectangle { min: point(-2_540_000, -2_540_000), max: point(2_540_000, 2_540_000) },
+        stroke_nm: 100_000,
+        fill: Fill::Solid,
+    });
+    let covering = Shape::Graphic(Graphic {
+        geometry: Geometry::Rectangle { min: point(0, -1_270_000), max: point(1_270_000, 1_270_000) },
+        stroke_nm: 100_000,
+        fill: Fill::Background,
+    });
+    let mut page = Drawing::new(sheet.page().unwrap());
+    draw_shapes(&mut page, &symbol, vec![text(0), solid, covering], &mut [0; 2]).unwrap();
+    let ink = page.pdf.ink();
+    let clips: Vec<_> = ink.split("re W n\n").collect();
+    assert_eq!(clips.len(), 4, "paper, Solid rectangle, and covering Background clips: {ink}");
+    let base = clips[1];
+    assert!(base.find("1 g B 0 g").unwrap() < base.find("BT\n").unwrap(), "lettering follows the fills: {ink}");
+    assert!(!base.contains("1 g 1 G"), "{ink}");
+    assert!(clips[2].starts_with("1 g 1 G\nBT\n"), "white lettering inside Solid: {ink}");
+    assert!(clips[3].starts_with("BT\n"), "black lettering across the covering Background: {ink}");
 }

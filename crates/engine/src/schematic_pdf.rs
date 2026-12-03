@@ -1,5 +1,7 @@
-//! Read-only vector export of one addressed schematic sheet.
+//! Read-only vector export of an addressed sheet or a project hierarchy.
 
+mod navigation;
+mod occurrences;
 mod pdf;
 #[cfg(test)]
 mod tests;
@@ -9,6 +11,7 @@ use std::collections::BTreeMap;
 use crate::{
     Project, SheetTarget,
     library_graphics::{Fill, Geometry, Graphic},
+    net_labels::Style,
     schematic::{GRID_NM, Point, Shape, SymbolPlacement, TextAlign, WireEndpoint, fields::Layout, place},
     sheets::{page::Page, template::Align},
 };
@@ -19,10 +22,11 @@ const LABEL_NM: i64 = GRID_NM;
 /// Vertical clearance between a turned body's centre line and its automatic Reference or Value.
 const FIELD_GAP_NM: i64 = GRID_NM / 10;
 
-/// An addressed sheet could not be encoded as a one-page PDF.
+/// A complete schematic PDF could not be produced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PdfError {
     UnknownSheet,
+    InvalidHierarchy,
     MissingPaper,
     FontUnavailable,
     DocumentTooLarge,
@@ -33,6 +37,7 @@ impl std::fmt::Display for PdfError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::UnknownSheet => "The sheet address does not belong to this project.",
+            Self::InvalidHierarchy => "The schematic occurrences do not form a valid hierarchy.",
             Self::MissingPaper => "The sheet has no paper; open it with paper adoption before exporting.",
             Self::FontUnavailable => "The bundled regular stroke face could not be loaded.",
             Self::DocumentTooLarge => "The document exceeds the PDF cross-reference offset range.",
@@ -48,8 +53,43 @@ impl std::error::Error for PdfError {}
 /// This function never writes files, changes project state, or traverses pages for export.
 pub fn export(project: &Project, target: SheetTarget) -> Result<Vec<u8>, PdfError> {
     let sheet = project.for_sheet(target).ok_or(PdfError::UnknownSheet)?;
+    draw_page(&sheet, None, None)?.finish()
+}
+
+/// Export every project sheet occurrence, with a bookmark per page and nested child bookmarks.
+/// Visit roots in project sheet order, then children by ascending parent sheet-symbol ID,
+/// depth first. The same order numbers the pages in the title block. Separate occurrences of
+/// a definition always get separate pages. Sheet symbols link to their children and global
+/// labels and ports link to the next page on their net. The active editor sheet has no effect.
+/// If any page cannot be drawn, return no document.
+pub fn export_project(project: &Project) -> Result<Vec<u8>, PdfError> {
+    export_occurrences(project, &project.occurrence_instances().sheet_occurrences)
+}
+
+/// Draw pages from the occurrence projection rather than from a set of unique definitions.
+fn export_occurrences(project: &Project, records: &[crate::instances::SheetOccurrence]) -> Result<Vec<u8>, PdfError> {
+    let ordered = occurrences::ordered(project, records)?;
+    let sheets = ordered.iter().map(|visit| project.for_sheet(visit.sheet.target).ok_or(PdfError::UnknownSheet)).collect::<Result<Vec<_>, _>>()?;
+    let links = navigation::Navigation::new(project, &ordered, &sheets);
+    let mut document = pdf::Document::new();
+    let pages = ordered.len();
+    let mut bookmarks = Vec::with_capacity(pages);
+    for (index, (visit, sheet)) in ordered.into_iter().zip(&sheets).enumerate() {
+        document.add_page(draw_page(sheet, Some((index + 1, pages)), Some((&links, index)))?);
+        bookmarks.push(pdf::Bookmark { title: visit.sheet.name, parent: visit.parent.map(|(parent, _)| parent) });
+    }
+    document.finish(&bookmarks)
+}
+
+/// Render the saved paper, frame and geometry. Project export supplies its occurrence's
+/// one-based page number and page count, and resolved link targets; addressed export keeps
+/// the editor frame values and draws no links.
+fn draw_page(sheet: &Project, output_page: Option<(usize, usize)>, nav: Option<(&navigation::Navigation, usize)>) -> Result<pdf::Page, PdfError> {
     let paper = sheet.page().ok_or(PdfError::MissingPaper)?;
-    let frame = sheet.frame().ok_or(PdfError::MissingPaper)?;
+    let frame = match output_page {
+        Some((page, pages)) => paper.frame(&|text| sheet.resolve_text_for_output_page(sheet.sheet_target(), text, page, pages)),
+        None => sheet.frame().ok_or(PdfError::MissingPaper)?,
+    };
     let mut page = Drawing::new(paper);
     for line in frame.lines {
         page.path(line, STROKE_NM, false, Fill::None);
@@ -62,12 +102,22 @@ pub fn export(project: &Project, target: SheetTarget) -> Result<Vec<u8>, PdfErro
         };
         page.text(text.at, text.size_nm, 0, align, &text.text)?;
     }
-    draw_wires(&sheet, &mut page);
+    draw_wires(sheet, &mut page);
     for symbol in sheet.symbols() {
-        draw_symbol(&sheet, &mut page, symbol)?;
+        draw_symbol(sheet, &mut page, symbol)?;
     }
-    draw_labels(&sheet, &mut page)?;
-    page.pdf.finish()
+    draw_labels(sheet, &mut page, nav)?;
+    draw_texts(sheet, &mut page)?;
+    Ok(page.pdf)
+}
+
+/// Draw the sheet's free text notes as searchable text, upright like the canvas.
+fn draw_texts(sheet: &Project, page: &mut Drawing) -> Result<(), PdfError> {
+    for text in sheet.texts() {
+        let (degrees, align) = text.drawn();
+        page.text(text.at, text.height_nm, degrees, align, &text.text)?;
+    }
+    Ok(())
 }
 
 struct Drawing {
@@ -89,6 +139,11 @@ impl Drawing {
         [pt(at.x_nm - self.left), pt(self.bottom - at.y_nm)]
     }
 
+    /// Attach an invisible jump to a physical region of the current sheet.
+    fn link(&mut self, a: Point, b: Point, destination: usize) {
+        self.pdf.link(self.point(a), self.point(b), destination);
+    }
+
     /// Write one connected vector path in physical units, with a minimum print stroke.
     fn path(&mut self, points: impl IntoIterator<Item = Point>, width_nm: i64, closed: bool, fill: Fill) {
         let (left, bottom) = (self.left, self.bottom);
@@ -98,6 +153,19 @@ impl Drawing {
     /// Anchor regular text at its mid height; angles are counter-clockwise on the finished page.
     fn text(&mut self, at: Point, height: i64, degrees: u16, align: TextAlign, text: &str) -> Result<(), PdfError> {
         self.pdf.text(self.point(at), pt(height), f64::from(degrees).to_radians(), align, text)
+    }
+
+    /// Text as [`Self::text`], printed in paper white when `knockout` is set (lettering on a
+    /// Solid fill) and back in black ink afterwards. Without `knockout` the output is unchanged.
+    fn knockout_text(&mut self, knockout: bool, at: Point, height: i64, degrees: u16, align: TextAlign, text: &str) -> Result<(), PdfError> {
+        if knockout {
+            self.pdf.lettering_white(true);
+        }
+        let result = self.text(at, height, degrees, align, text);
+        if knockout {
+            self.pdf.lettering_white(false);
+        }
+        result
     }
 
     /// Render a vector circle with the same bounded polyline projection as authored graphics.
@@ -146,12 +214,41 @@ fn draw_wires(sheet: &Project, page: &mut Drawing) {
     }
 }
 
+/// Draw one placed unit. When Solid fills are present, paint lettering above the geometry
+/// and apply the ordered contrast clips. Other drawings keep their authored PDF paint order.
+fn draw_shapes(page: &mut Drawing, symbol: &SymbolPlacement, shapes: Vec<Shape>, bounds: &mut [i64; 2]) -> Result<(), PdfError> {
+    let fills = crate::library_graphics::LetteringFills::new(shapes.iter().filter_map(|shape| match shape {
+        Shape::Graphic(graphic) => Some(graphic),
+        _ => None,
+    }));
+    let anchor = |shape: &Shape| match shape {
+        Shape::Text(at, ..) | Shape::Graphic(Graphic { geometry: Geometry::Text { at, .. }, .. }) => Some(*at),
+        _ => None,
+    };
+    for shape in &shapes {
+        if !fills.has_solid() || anchor(shape).is_none() {
+            draw_shape(page, symbol, shape, false, bounds)?;
+        }
+    }
+    if fills.has_solid() {
+        for (shape, at) in shapes.iter().filter_map(|shape| anchor(shape).map(|at| (shape, at))) {
+            let (knockout, clips) = fills.contrast(at);
+            draw_shape(page, symbol, shape, knockout, bounds)?;
+            for (min, max, knockout) in clips {
+                page.pdf.clip_rect(page.point(posed(symbol, min)), page.point(posed(symbol, max)));
+                let result = draw_shape(page, symbol, shape, knockout, bounds);
+                page.pdf.restore();
+                result?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Draw the selected unit of a placed symbol in its authored pose, then its instance fields.
 fn draw_symbol(sheet: &Project, page: &mut Drawing, symbol: &SymbolPlacement) -> Result<(), PdfError> {
     let mut bounds = [symbol.position.y_nm; 2];
-    for shape in sheet.symbol_graphics(symbol) {
-        draw_shape(page, symbol, &shape, &mut bounds)?;
-    }
+    draw_shapes(page, symbol, sheet.symbol_graphics(symbol), &mut bounds)?;
     let Some(part) = sheet.component(symbol) else { return Ok(()) };
     let reference = symbol.display_reference(part.reference());
     let value = part.display_value();
@@ -194,9 +291,9 @@ fn draw_symbol(sheet: &Project, page: &mut Drawing, symbol: &SymbolPlacement) ->
     Ok(())
 }
 
-/// Bound the posed body drawing without generated pin ink, as the canvas does for automatic
-/// field placement. An empty or zero-area drawing uses a two-grid square around the symbol center.
-fn body_bounds(symbol: &SymbolPlacement, drawing: &[Shape]) -> [Point; 2] {
+/// The extent of the posed body drawing without generated pin ink, or `None` for an empty
+/// drawing. A body of collinear strokes has an extent without area.
+pub(crate) fn body_extent(symbol: &SymbolPlacement, drawing: &[Shape]) -> Option<[Point; 2]> {
     let mut points = Vec::new();
     for shape in drawing {
         match shape {
@@ -208,19 +305,24 @@ fn body_bounds(symbol: &SymbolPlacement, drawing: &[Shape]) -> [Point; 2] {
         }
     }
     let mut points = points.into_iter().map(|p| posed(symbol, p));
-    if let Some(first) = points.next() {
-        let [low, high] = points.fold([first; 2], |[low, high], p| {
-            [Point { x_nm: low.x_nm.min(p.x_nm), y_nm: low.y_nm.min(p.y_nm) }, Point { x_nm: high.x_nm.max(p.x_nm), y_nm: high.y_nm.max(p.y_nm) }]
-        });
-        if low.x_nm < high.x_nm && low.y_nm < high.y_nm {
-            return [low, high];
-        }
+    let first = points.next()?;
+    Some(points.fold([first; 2], |[low, high], p| {
+        [Point { x_nm: low.x_nm.min(p.x_nm), y_nm: low.y_nm.min(p.y_nm) }, Point { x_nm: high.x_nm.max(p.x_nm), y_nm: high.y_nm.max(p.y_nm) }]
+    }))
+}
+
+/// Bound the posed body drawing without generated pin ink, as the canvas does for automatic
+/// field placement. An empty or zero-area drawing uses a two-grid square around the symbol center.
+pub(crate) fn body_bounds(symbol: &SymbolPlacement, drawing: &[Shape]) -> [Point; 2] {
+    match body_extent(symbol, drawing) {
+        Some([low, high]) if low.x_nm < high.x_nm && low.y_nm < high.y_nm => [low, high],
+        _ => [add(symbol.position, -GRID_NM, -GRID_NM), add(symbol.position, GRID_NM, GRID_NM)],
     }
-    [add(symbol.position, -GRID_NM, -GRID_NM), add(symbol.position, GRID_NM, GRID_NM)]
 }
 
 /// Reuse physical graphics polylines, but keep all lettering as PDF text rather than outlining it.
-fn draw_shape(page: &mut Drawing, symbol: &SymbolPlacement, shape: &Shape, bounds: &mut [i64; 2]) -> Result<(), PdfError> {
+/// Use white for lettering whose contrast pass is over Solid ink.
+fn draw_shape(page: &mut Drawing, symbol: &SymbolPlacement, shape: &Shape, knockout: bool, bounds: &mut [i64; 2]) -> Result<(), PdfError> {
     let mut path = |local: &[Point], width_nm, closed, fill| {
         let path = local.iter().map(|&p| posed(symbol, p)).inspect(|p| {
             bounds[0] = bounds[0].min(p.y_nm);
@@ -244,13 +346,13 @@ fn draw_shape(page: &mut Drawing, symbol: &SymbolPlacement, shape: &Shape, bound
                 (0, true) | (2, false) => reverse_align(*align),
                 _ => *align,
             };
-            page.text(posed(symbol, *at), LABEL_NM, 0, align, text)?;
+            page.knockout_text(knockout, posed(symbol, *at), LABEL_NM, 0, align, text)?;
         }
         Shape::Graphic(graphic) => {
             if let Geometry::Text { at, text, height_nm, rotation, align } = &graphic.geometry {
                 let local = if symbol.is_mirrored() { 180 - i32::from(*rotation) } else { i32::from(*rotation) };
                 let (degrees, align) = upright(local - 90 * i32::from(symbol.turns()), *align);
-                page.text(posed(symbol, *at), *height_nm, (360 - degrees) % 360, align, text)?;
+                page.knockout_text(knockout, posed(symbol, *at), *height_nm, (360 - degrees) % 360, align, text)?;
             } else {
                 for line in graphic.paths() {
                     path(&line, graphic.stroke_nm, graphic.closed(), graphic.fill);
@@ -262,8 +364,10 @@ fn draw_shape(page: &mut Drawing, symbol: &SymbolPlacement, shape: &Shape, bound
 }
 
 /// Draw saved net names and hierarchy interfaces on this sheet only, including turned name
-/// offsets and directional child-side markers at their wire contacts.
-fn draw_labels(sheet: &Project, page: &mut Drawing) -> Result<(), PdfError> {
+/// offsets and directional child-side markers at their wire contacts. In project exports,
+/// attach only resolved destinations; hidden global label text does not remove the drawn
+/// linkable symbol.
+fn draw_labels(sheet: &Project, page: &mut Drawing, nav: Option<(&navigation::Navigation, usize)>) -> Result<(), PdfError> {
     for label in sheet.net_labels() {
         let global = label.style.global();
         let default = Layout {
@@ -281,11 +385,21 @@ fn draw_labels(sheet: &Project, page: &mut Drawing) -> Result<(), PdfError> {
             let (dx, dy) = place(x, y, (label.rotation / 90) as u8, false);
             add(label.at, dx, dy)
         };
+        if label.style == Style::Bus {
+            // The canvas glyph in tenths of a grid step: a heavy stub along the label's direction
+            // and a short width slash across it. The name sits above it like a local label's.
+            let unit = GRID_NM / 10;
+            page.path([pose(0, 0), pose(20 * unit, 0)], 3 * STROKE_NM, false, Fill::None);
+            page.path([pose(7 * unit, 4 * unit), pose(13 * unit, -4 * unit)], STROKE_NM, false, Fill::None);
+        }
         let shown = if layout.show_name { format!("Net name: {}", label.name) } else { label.name.clone() };
         let at = if global {
             let h = layout.height_nm.max(LABEL_NM);
             let width = (page.pdf.text_width(pt(h), &shown)? / PT_PER_NM).ceil() as i64 + 2 * h;
             page.path([pose(0, 0), pose(h, -h), pose(width, -h), pose(width, h), pose(h, h)], STROKE_NM, true, Fill::None);
+            if let Some(destination) = nav.and_then(|(nav, _)| nav.net(WireEndpoint::NetLabel(label.id))) {
+                page.link(pose(0, -h), pose(width, h), destination);
+            }
             pose((h + width) / 2, 0)
         } else {
             pose(LABEL_NM / 3, -layout.height_nm)
@@ -306,10 +420,20 @@ fn draw_labels(sheet: &Project, page: &mut Drawing) -> Result<(), PdfError> {
         let wing = GRID_NM / 4;
         page.path([add(label.at, dx, -wing), label.at, add(label.at, dx, wing)], STROKE_NM, false, Fill::None);
         page.text(add(label.at, dx + dx / 2, 0), LABEL_NM, 0, align, &label.name)?;
+        if let Some(destination) = nav.and_then(|(nav, _)| nav.net(WireEndpoint::Label(label.id))) {
+            // Cover the marker and the name on whichever side the direction puts it.
+            let width = (page.pdf.text_width(pt(LABEL_NM), &label.name)? / PT_PER_NM).ceil() as i64;
+            let end = dx + dx / 2 + dx.signum() * width;
+            page.link(add(label.at, 0, -LABEL_NM), add(label.at, end, LABEL_NM), destination);
+        }
     }
     for block in sheet.sheet_symbols() {
         let size = sheet.sheet_symbol_size(block);
-        page.path(rectangle(block.at, add(block.at, size.x_nm, size.y_nm)), STROKE_NM, true, Fill::None);
+        let extent = add(block.at, size.x_nm, size.y_nm);
+        page.path(rectangle(block.at, extent), STROKE_NM, true, Fill::None);
+        if let Some(destination) = nav.and_then(|(nav, index)| nav.child(index, block.id)) {
+            page.link(block.at, extent, destination);
+        }
         page.text(add(block.at, 0, -LABEL_NM), LABEL_NM, 0, TextAlign::Start, sheet.child_name(block))?;
         for pin in sheet.sheet_pins(block) {
             let (dx, align) = if pin.label.direction.right() { (-GRID_NM, TextAlign::End) } else { (GRID_NM, TextAlign::Start) };

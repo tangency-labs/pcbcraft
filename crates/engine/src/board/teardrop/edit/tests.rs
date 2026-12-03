@@ -63,7 +63,7 @@ fn ten_vias_report_two_clearance_blocks() {
         assert!(retained.is_empty());
         assert!(accepted.iter().all(|prior| prior.intent.id < addition.intent.id));
         seen.push(addition.intent.id);
-        let quad = Contour { core: addition.copper.vertices, radius: 0. };
+        let quad = Contour::quadrilateral(addition.copper.vertices);
         let block = obstacles.iter().find_map(|(id, obstacle)| {
             let actual_nm = quad.gap(obstacle);
             // Fixture policy only: the flank leaves 32 µm while the original via and track clear 35 µm.
@@ -160,7 +160,7 @@ fn command_adds_eight_reports_two_and_round_trips_intent() {
     assert!(matches!(encode_documents(std::sync::Arc::new(missing_setup)), Err(error) if error.contains("teardrops require a copper board setup")));
     let saved = encode_documents(current).unwrap();
     let mut board_json: serde_json::Value = serde_json::from_slice(saved.get(&path).unwrap()).unwrap();
-    assert_eq!(board_json["format"], "pcbcraft-board/37");
+    assert_eq!(board_json["format"], crate::persistence::CURRENT_BOARD_FORMAT);
     assert_eq!(board_json["teardrops"], json!(expected));
     let mut without_setup = saved.clone();
     let mut unconfigured = board_json.clone();
@@ -177,6 +177,17 @@ fn command_adds_eight_reports_two_and_round_trips_intent() {
         session.execute(crate::INSPECT_LAYER_GROUPS, &json!({"board":target.board})).unwrap(),
         json!({"revision":applied_revision,"layer_groups":groups})
     );
+    let findings = view(&session).orientation_findings();
+    assert_eq!(
+        session.execute(crate::CHECK_ASSEMBLY, &json!({"board":target.board})).unwrap(),
+        json!({"revision":applied_revision,"assembly_check":{"board":target,"findings":findings}})
+    );
+    assert_eq!(session.apply(crate::CHECK_ASSEMBLY, &json!({"board":target.board})).unwrap(), applied_revision);
+    assert_eq!(
+        session.execute(crate::CHECK_ASSEMBLY, &json!({"board":uuid::Uuid::from_u128(9)})).unwrap_err().code(),
+        crate::error_codes::ErrorCode::NotFound
+    );
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
     session.execute("edit.undo", &serde_json::Value::Null).unwrap();
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before_docs);
     session.execute("edit.redo", &serde_json::Value::Null).unwrap();

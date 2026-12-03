@@ -426,6 +426,11 @@ impl BoardSetup {
     /// be changed with its physical stackup, so this builder refuses copper. The source setup
     /// is unchanged; callers adopt the candidate through revision-checked `pcb.set_board_setup`.
     pub fn with_added_technical_layer(&self, name: String, purpose: LayerPurpose, side: Option<Side>) -> Result<Self, CommandError> {
+        self.with_technical_layer_id(fresh_id()?, name, purpose, side)
+    }
+
+    /// Adopt a known stable layer identity when importing user artwork.
+    pub(crate) fn with_technical_layer_id(&self, id: Uuid, name: String, purpose: LayerPurpose, side: Option<Side>) -> Result<Self, CommandError> {
         if purpose == LayerPurpose::Copper {
             return Err(CommandError::InvalidParams("copper layers must be defined with the physical stackup".into()));
         }
@@ -434,7 +439,7 @@ impl BoardSetup {
             return Err(CommandError::InvalidParams(format!("duplicate layer name: {name}")));
         }
         let mut layers = self.layers.clone();
-        layers.push(Layer { id: fresh_id()?, name, purpose, side });
+        layers.push(Layer { id, name, purpose, side });
         Self::try_from(SetupRecords { materials: self.materials.clone(), layers, stackup: self.stackup.clone() }).map_err(CommandError::InvalidParams)
     }
 
@@ -525,6 +530,11 @@ impl BoardSetup {
         Self::try_from(SetupRecords { materials: self.materials.clone(), layers: self.layers.clone(), stackup }).map_err(CommandError::InvalidParams)
     }
 
+    /// Adopt physical declarations while keeping the already allocated layer catalog.
+    pub(crate) fn with_physical_stackup(&self, stackup: Stackup, materials: Vec<Material>) -> Result<Self, CommandError> {
+        Self::try_from(SetupRecords { materials, layers: self.layers.clone(), stackup }).map_err(CommandError::InvalidParams)
+    }
+
     /// Explicit pad-resolution consent permits membership changes only when retained layer IDs
     /// keep their roles/sides and both physical surface IDs survive. Drawing validation separately
     /// rejects removing occupied graphic layers; footprints retain their immutable definitions.
@@ -541,22 +551,14 @@ impl BoardSetup {
         &self.materials
     }
 
-    /// Whether saving needs the material-aware board format instead of the legacy layer-only format.
-    pub(crate) fn requires_material_format(&self) -> bool {
-        !self.materials.is_empty()
-            || self.stackup.strata.iter().any(|stratum| {
-                matches!(stratum, Stratum::Dielectric { construction: Some(_), .. } | Stratum::Dielectric { thickness_tolerance_nm: Some(_), .. })
-            })
-    }
-
-    /// Whether saving needs the board format that carries thermal conductivity, thermal
-    /// expansion, dielectric strength or tracking reports on a material.
+    /// Whether this setup includes thermal conductivity, thermal expansion, dielectric
+    /// strength or tracking reports on a material.
     pub(crate) fn requires_report_format(&self) -> bool {
         self.materials.iter().any(Material::has_thermal_or_insulation_reports)
     }
 
-    /// Whether saving needs the board format that carries copper roles, base copper, copper
-    /// thickness qualifiers or the declared finished board thickness.
+    /// Whether this setup includes copper roles, base copper, copper thickness qualifiers
+    /// or declared finished board thickness.
     pub(crate) fn requires_stack_format(&self) -> bool {
         let stackup = &self.stackup;
         stackup.finished_thickness_nm.is_some()
@@ -827,6 +829,10 @@ impl Session {
                 "populated layer changes require resolve_existing_footprints=true and compatible retained surface identities and layer roles"
                     .to_owned(),
             ));
+        }
+        if !before.same_topology(&setup) {
+            super::padstack::validate_topology_change(&project.board, before, &setup).map_err(CommandError::InvalidParams)?;
+            super::footprint_rule_area::validate_topology_change(&project.board, before, &setup).map_err(CommandError::InvalidParams)?;
         }
         let silkscreen = params
             .get("silkscreen")

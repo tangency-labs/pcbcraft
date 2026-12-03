@@ -35,8 +35,8 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "list_commands",
             "List commands",
-            "Every available command, with its summary and parameters. `filter` keeps those whose id or summary contains it. A second part gives the command API version, the catalog revision and the optional features this build offers.",
-            json!({"filter": {"type": "string"}}),
+            "Every available command, with its summary and parameters. Set `detail` to false for a compact list of IDs and opening summary sentences. `describe_command` gives the full descriptor for one command. `filter` keeps those whose id or summary contains it. A second part gives the command API version, the catalog revision and the optional features this build offers.",
+            json!({"filter": {"type": "string"}, "detail": {"type": "boolean", "default": true}}),
             &[],
             Effect::ReadOnly,
         ),
@@ -51,7 +51,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "execute",
             "Run a command",
-            "Run a project or live-window command. ui. commands locate controls or send ordinary input, which can edit, save or close documents; input returns a ticket to poll with ui.inspect. Other window commands (view., window., arrangement., app., file.) answer with the editor; set inspect to false for only the revision. Project edits answer with the project or just the revision. Board-update and annotation previews return review data even with inspect set to false. Optionally pin `version` to the discovered command API version. Successful use of deprecated commands or parameters adds warnings.",
+            "Run a project or live-window command. ui. commands locate controls or send ordinary input, which can edit, save or close documents; input returns a ticket to poll with ui.inspect. Other window commands (view., window., arrangement., app., file.) answer with the editor; set inspect to false for only the revision. Project edits answer with the project or just the revision. Board-update, annotation and sheet-split previews return review data even with inspect set to false. Optionally pin `version` to the discovered command API version. Successful use of deprecated commands or parameters adds warnings.",
             json!({"command": {"type": "string"}, "params": {"type": "object"}, "inspect": {"type": "boolean", "default": true}, "version": {"type": "integer", "minimum": 1}}),
             &["command"],
             Effect::Edits,
@@ -132,6 +132,23 @@ fn listing(commands: &Value, all: &[Value], mut about: Value, scope: Option<Sess
     })
 }
 
+/// A command's descriptor without its parameters and title, and with only the first sentence of
+/// its summary; `describe_command` gives the rest. Full descriptors for the whole live catalog
+/// exceed what agents whose clients cannot open long tool results can read (#636).
+fn brief(command: &Value) -> Value {
+    let mut command = command.clone();
+    if let Some(fields) = command.as_object_mut() {
+        fields.remove("params");
+        fields.remove("title");
+        if let Some(Value::String(summary)) = fields.get_mut("summary")
+            && let Some(end) = summary.find(". ")
+        {
+            summary.truncate(end + 1);
+        }
+    }
+    command
+}
+
 /// A failed command is a tool result the agent can read, not a protocol error. The message
 /// stays the first text part as clients have always read it; the second part and the
 /// structured result carry the stable code and details.
@@ -165,13 +182,30 @@ fn describe_command(backend: &mut dyn Backend, id: &str) -> Result<Value, Failur
     }
 }
 
+/// A `ui.screenshot` result as MCP image content followed by what the picture shows, which is
+/// also the structured result, so the agent sees the picture rather than its base64 text.
+/// Warnings join the metadata. A result without a picture is returned as text.
+fn screenshot(mut result: Value, warnings: Vec<Value>) -> Value {
+    let picture = result.as_object_mut().and_then(|fields| fields.remove("png_base64"));
+    let mime = result.as_object_mut().and_then(|fields| fields.remove("mime_type"));
+    let (Some(Value::String(data)), Some(Value::String(mime))) = (picture, mime) else {
+        return text(&result);
+    };
+    if !warnings.is_empty() {
+        result["warnings"] = Value::Array(warnings);
+    }
+    json!({"content": [{"type": "image", "data": data, "mimeType": mime}, {"type": "text", "text": result.to_string()}], "structuredContent": result})
+}
+
 /// Preserve the first text part and append warning metadata only on warned success.
 fn execute(backend: &mut dyn Backend, args: &Value) -> Value {
     let mut request = json!({"command": args["command"], "params": args["params"], "inspect": args["inspect"]});
     if let Some(version) = args.get("version") {
         request["version"] = version.clone();
     }
+    let picture = args["command"] == "ui.screenshot";
     match backend.execute(request) {
+        Ok((result, warnings)) if picture => screenshot(result, warnings),
         Ok((result, warnings)) if warnings.is_empty() => text(&result),
         Ok((result, warnings)) => {
             let metadata = json!({"warnings": warnings});
@@ -193,7 +227,9 @@ pub fn call_tool(backend: &mut dyn Backend, name: &str, args: &Value) -> Value {
                         let field = |key: &str| c[key].as_str().unwrap_or_default().to_lowercase();
                         field("id").contains(&filter) || field("summary").contains(&filter)
                     };
-                    listing(&Value::Array(all.iter().filter(keeps).cloned().collect()), &all, metadata, backend.scope())
+                    let detail = args["detail"].as_bool().unwrap_or(true);
+                    let listed = all.iter().filter(keeps).map(|command| if detail { command.clone() } else { brief(command) }).collect();
+                    listing(&Value::Array(listed), &all, metadata, backend.scope())
                 }
                 Err(message) => failure(&message),
             };

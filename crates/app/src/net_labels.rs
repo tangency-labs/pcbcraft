@@ -38,6 +38,11 @@ pub(super) struct Edit {
 }
 
 impl Edit {
+    /// The inline and expanded forms address the same net label in its own view.
+    fn scope(&self) -> String {
+        format!("properties:{}:net_label:{}", self.source.view().0, self.label.id)
+    }
+
     /// Capture a net marker's complete property draft without changing its electrical anchor.
     fn new(source: ViewInput, sheet: SheetTarget, label: Label, units: pcbcraft_chrome::units::Unit) -> Self {
         let x = pcbcraft_chrome::units::edit_label(label.at.x_nm, units);
@@ -107,13 +112,14 @@ pub(super) fn visual(style: Style) -> chrome::Style {
     match style {
         Style::Local => chrome::Style::Local,
         Style::Global => chrome::Style::Global,
+        Style::Bus => chrome::Style::Bus,
     }
 }
 
 /// Measure name/glyph bounds without adding any shapes to the scene.
-pub(super) fn bounds(ui: &Ui, camera: &Camera, rect: Rect, label: &Label) -> Rect {
+pub(super) fn bounds(painter: &egui::Painter, camera: &Camera, rect: Rect, label: &Label) -> Rect {
     chrome::bounds_with_text(
-        ui.painter(),
+        painter,
         camera.screen(label.at, rect),
         &label.name,
         visual(label.style),
@@ -124,10 +130,11 @@ pub(super) fn bounds(ui: &Ui, camera: &Camera, rect: Rect, label: &Label) -> Rec
 }
 
 /// Resolve exact local physical contacts for painting, independently of matching remote net
-/// names. Prepare each route once and stop checking anchors after their first contact.
+/// names. Prepare each route once and stop checking anchors after their first contact. A bus
+/// label is no contact, so it neither attaches nor is attached by a label sharing its anchor.
 pub(super) fn attached(project: &Project) -> BTreeSet<u64> {
     let mut remaining = BTreeMap::<(i64, i64), Vec<u64>>::new();
-    for label in project.net_labels() {
+    for label in project.net_labels().iter().filter(|label| label.style.contact()) {
         remaining.entry((label.at.x_nm, label.at.y_nm)).or_default().push(label.id);
     }
     let mut attached = BTreeSet::new();
@@ -198,6 +205,7 @@ pub(super) fn paint(
     tool: Option<&Tool>,
     placement: Option<Placement>,
     selected: &pcbcraft_engine::selection::Selection,
+    net: Option<&std::collections::BTreeSet<pcbcraft_engine::schematic::WireEndpoint>>,
     editing: Option<&crate::inline_text::Target>,
 ) {
     let painter = ui.painter_at(rect);
@@ -220,7 +228,13 @@ pub(super) fn paint(
             visual(label.style),
             label.rotation,
             camera.unit_step(),
-            if selected.net_labels.contains(&label.object_id()) { Tokens::get().accent } else { Tokens::get().text },
+            if selected.net_labels.contains(&label.object_id()) {
+                Tokens::get().accent
+            } else if net.is_some_and(|net| net.contains(&pcbcraft_engine::schematic::WireEndpoint::NetLabel(label.id))) {
+                Tokens::get().schematic_highlight
+            } else {
+                Tokens::get().text
+            },
             attached.contains(&label.id),
             appearance.as_ref(),
         );
@@ -249,6 +263,7 @@ pub(super) fn paint(
 pub(super) fn input(
     ui: &mut Ui,
     response: &Response,
+    view: crate::editor_view::ViewId,
     rect: Rect,
     camera: &Camera,
     project: &Project,
@@ -290,8 +305,11 @@ pub(super) fn input(
         && response.drag_started_by(egui::PointerButton::Primary)
         && !ui.input(|i| i.modifiers.shift || i.modifiers.ctrl || i.modifiers.command)
         && let Some(origin) = ui.input(|i| i.pointer.press_origin())
-        && let Some(label) =
-            project.net_labels().iter().rev().find(|label| filters.allows_net_label(label.style) && bounds(ui, camera, rect, label).contains(origin))
+        && let Some(label) = project
+            .net_labels()
+            .iter()
+            .rev()
+            .find(|label| filters.allows_net_label(label.style) && bounds(ui.painter(), camera, rect, label).contains(origin))
     {
         if selection.len() <= 1 || !selection.net_labels.contains(&label.object_id()) {
             return Some(Some(Click::NetLabelDrag(label.clone(), camera.screen(label.at, rect) - origin)));
@@ -308,7 +326,11 @@ pub(super) fn input(
         .hover_pos()
         .or_else(|| response.interact_pointer_pos())
         .and_then(|p| {
-            project.net_labels().iter().rev().find(|label| filters.allows_net_label(label.style) && bounds(ui, camera, rect, label).contains(p))
+            project
+                .net_labels()
+                .iter()
+                .rev()
+                .find(|label| filters.allows_net_label(label.style) && bounds(ui.painter(), camera, rect, label).contains(p))
         })
         .cloned();
     let menu_id = response.id.with("named_anchor_context");
@@ -322,9 +344,12 @@ pub(super) fn input(
     }
     if let Some(id) = ui.data(|data| data.get_temp::<u64>(menu_id))
         && let Some(label) = project.net_labels().iter().find(|label| label.id == id && filters.allows_net_label(label.style))
-        && let Some(menu) = pcbcraft_chrome::menu::context(response, |ui| {
+        && let Some(menu) = pcbcraft_chrome::menu::named_context(response, format!("canvas_menu:{}:schematic:net_label:{id}", view.0), |ui| {
             if MenuItem::new("Edit text…").show(ui) {
                 return Some(Click::NetLabelAction(label.clone(), Action::EditText));
+            }
+            if MenuItem::new("Move to New Sheet…").show(ui) {
+                return Some(Click::SplitNetLabel(label.id));
             }
             for (name, action) in
                 [("Properties…", Action::Properties), ("Move", Action::Move), ("Rotate", Action::Rotate), ("Delete Net Label", Action::Delete)]
@@ -483,6 +508,10 @@ impl PcbApp {
                 {
                     edit.error = Some("Enter a net name of 1–200 characters without surrounding whitespace or control characters.".into());
                 }
+                // Refuse a malformed bus name here, beside the fields, before a placement starts.
+                Ok(label) if label.style == Style::Bus && engine::bus::members(&label.name).is_err() => {
+                    edit.error = engine::bus::members(&label.name).err().map(|reason| format!("Enter a bus name such as D[0..7]: {reason}."));
+                }
                 Ok(label) if label.id == 0 => {
                     self.views.active.schematic.tool =
                         Some(Tool::NetLabel { label, revision: edit.source.revision, drag: None, orient_to_pin: edit.orient_to_pin });
@@ -539,20 +568,29 @@ impl PcbApp {
                     return;
                 }
                 apply |= label_fields(ui, &mut edit, false);
+                let scope = edit.scope();
                 if let Some(error) = &edit.error {
                     ui.label(shell::error(error));
                 }
                 if edit.read().as_ref() != Ok(&current.label) {
-                    apply |= pcbcraft_chrome::controls::button(ui, "Apply changes").clicked();
-                    if pcbcraft_chrome::controls::button(ui, "Reset changes").clicked() {
+                    let response = pcbcraft_chrome::controls::button(ui, "Apply changes");
+                    pcbcraft_chrome::automation::publish(ui, &response, format!("{scope}:apply"));
+                    apply |= response.clicked();
+                    let response = pcbcraft_chrome::controls::button(ui, "Reset changes");
+                    pcbcraft_chrome::automation::publish(ui, &response, format!("{scope}:reset"));
+                    if response.clicked() {
                         edit = current.clone();
                     }
                 }
-                more = pcbcraft_chrome::controls::button(ui, "More properties ↗").clicked();
-                net_rules = ui
-                    .add_enabled_ui(edit.read().as_ref() == Ok(&current.label), |ui| pcbcraft_chrome::controls::button(ui, "Net rules…"))
-                    .inner
-                    .clicked();
+                let response = pcbcraft_chrome::controls::button(ui, "More properties ↗");
+                pcbcraft_chrome::automation::publish(ui, &response, format!("{scope}:more"));
+                more = response.clicked();
+                if current.label.style.contact() {
+                    let response =
+                        ui.add_enabled_ui(edit.read().as_ref() == Ok(&current.label), |ui| pcbcraft_chrome::controls::button(ui, "Net rules…")).inner;
+                    pcbcraft_chrome::automation::publish(ui, &response, format!("{scope}:net_rules"));
+                    net_rules = response.clicked();
+                }
             },
         );
         if collapse {
@@ -615,32 +653,50 @@ impl Edit {
 /// Text-label properties edit name, scope and placement through the shared label command.
 fn label_fields(ui: &mut Ui, edit: &mut Edit, focus: bool) -> bool {
     use pcbcraft_chrome::properties as form;
-    let name = form::text(ui, "Net name", &mut edit.label.name);
+    let scope = edit.scope();
+    let name = form::named_text(ui, "Net name", &mut edit.label.name, format!("{scope}:name"));
     if focus && !edit.focused {
         name.request_focus();
         edit.focused = true;
     }
     let enter = name.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-    let mut key = if edit.label.style == Style::Global { "global" } else { "local" }.to_owned();
-    form::choice(ui, "Scope", ui.scope_id().with("label_style"), &mut key, &[("local", "Local".into()), ("global", "Global".into())]);
-    edit.label.style = if key == "global" { Style::Global } else { Style::Local };
+    let mut key = match edit.label.style {
+        Style::Local => "local",
+        Style::Global => "global",
+        Style::Bus => "bus",
+    }
+    .to_owned();
+    form::named_choice(
+        ui,
+        "Scope",
+        ui.scope_id().with("label_style"),
+        &mut key,
+        &[("local", "Local".into()), ("global", "Global".into()), ("bus", "Bus".into())],
+        &format!("{scope}:scope"),
+    );
+    edit.label.style = match key.as_str() {
+        "global" => Style::Global,
+        "bus" => Style::Bus,
+        _ => Style::Local,
+    };
     if edit.label.id == 0 {
         let mut rotation = if edit.orient_to_pin { "auto".into() } else { edit.label.rotation.to_string() };
-        form::choice(
+        form::named_choice(
             ui,
             "Rotation",
             ui.scope_id().with("label_rotation"),
             &mut rotation,
             &[("auto", "Auto (follow pin)".into()), ("0", "0°".into()), ("90", "90°".into()), ("180", "180°".into()), ("270", "270°".into())],
+            &format!("{scope}:rotation"),
         );
         edit.orient_to_pin = rotation == "auto";
         edit.label.rotation = rotation.parse().unwrap_or(0);
     } else {
-        form::rotation(ui, &mut edit.label.rotation);
+        form::named_rotation(ui, &mut edit.label.rotation, &format!("{scope}:rotation"));
     }
     let position_enter = if edit.label.id != 0 {
-        let x = form::text(ui, "X", &mut edit.x);
-        let y = form::text(ui, "Y", &mut edit.y);
+        let x = form::named_text(ui, "X", &mut edit.x, format!("{scope}:x"));
+        let y = form::named_text(ui, "Y", &mut edit.y, format!("{scope}:y"));
         (x.lost_focus() || y.lost_focus()) && ui.input(|i| i.key_pressed(Key::Enter))
     } else {
         false

@@ -39,6 +39,8 @@ pub struct PackedProject {
     pub documents: Documents,
     /// Whether the archive needs a current manifest on export (missing or explicitly converted).
     pub needs_manifest: bool,
+    /// Whether all project entries in the input archive used Deflate.
+    pub deflated: bool,
 }
 
 /// Encode a portable container v3 with a fixed `project.json` entry point.
@@ -48,7 +50,17 @@ pub fn encode_packed(project: Arc<Project>) -> Result<Vec<u8>, String> {
 
 /// Package already validated split documents without changing their text formatting.
 pub fn encode_packed_documents(documents: Documents) -> Result<Vec<u8>, String> {
-    let mut encoder = PackedEncoder::new(documents)?;
+    encode_with_method(documents, CompressionMethod::Stored)
+}
+
+/// Package the same native documents using Deflate for a desktop archive.
+pub fn encode_deflated_packed_documents(documents: Documents) -> Result<Vec<u8>, String> {
+    encode_with_method(documents, CompressionMethod::Deflated)
+}
+
+/// Drive the bounded encoder to completion with the chosen ZIP method.
+fn encode_with_method(documents: Documents, method: CompressionMethod) -> Result<Vec<u8>, String> {
+    let mut encoder = PackedEncoder::with_method(documents, method)?;
     loop {
         if let Some(bytes) = encoder.step()? {
             return Ok(bytes);
@@ -61,19 +73,37 @@ pub struct PackedEncoder {
     documents: Documents,
     paths: Vec<String>,
     parts: Vec<Part>,
+    assets: Vec<Part>,
     index: usize,
     offset: usize,
     hash: Sha256,
     writer: Option<ZipWriter<Cursor<Vec<u8>>>>,
     finished: bool,
+    method: CompressionMethod,
 }
 
 impl PackedEncoder {
     /// Retain encoded documents after checking count, path and size limits.
     pub fn new(documents: Documents) -> Result<Self, String> {
+        Self::with_method(documents, CompressionMethod::Stored)
+    }
+
+    /// Check the document set before initializing a Store or Deflate encoder.
+    fn with_method(documents: Documents, method: CompressionMethod) -> Result<Self, String> {
         super::documents::check_documents(&documents)?;
         let paths = documents.keys().cloned().collect();
-        Ok(Self { documents, paths, parts: Vec::new(), index: 0, offset: 0, hash: Sha256::new(), writer: None, finished: false })
+        Ok(Self {
+            documents,
+            paths,
+            parts: Vec::new(),
+            assets: Vec::new(),
+            index: 0,
+            offset: 0,
+            hash: Sha256::new(),
+            writer: None,
+            finished: false,
+            method,
+        })
     }
 
     /// Hash or copy one chunk, emitting a deterministic manifest and fixed ZIP metadata.
@@ -90,13 +120,17 @@ impl PackedEncoder {
                 self.finished = true;
                 return Ok(Some(bytes));
             }
-            let manifest = serde_json::to_vec(&Manifest { format: FORMAT.to_owned(), parts: std::mem::take(&mut self.parts), assets: Vec::new() })
-                .map_err(error)?;
+            let manifest = serde_json::to_vec(&Manifest {
+                format: FORMAT.to_owned(),
+                parts: std::mem::take(&mut self.parts),
+                assets: std::mem::take(&mut self.assets),
+            })
+            .map_err(error)?;
             if manifest.len() > MANIFEST_LIMIT {
                 return Err("project manifest exceeds its size limit".to_owned());
             }
             let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
-            writer.start_file(MANIFEST, options()).map_err(error)?;
+            writer.start_file(MANIFEST, options(self.method)).map_err(error)?;
             writer.write_all(&manifest).map_err(error)?;
             self.writer = Some(writer);
             self.index = 0;
@@ -107,17 +141,18 @@ impl PackedEncoder {
         let end = (self.offset + CHUNK).min(bytes.len());
         if let Some(writer) = &mut self.writer {
             if self.offset == 0 {
-                writer.start_file(path, options()).map_err(error)?;
+                writer.start_file(path, options(self.method)).map_err(error)?;
             }
             writer.write_all(&bytes[self.offset..end]).map_err(error)?;
         } else {
             self.hash.update(&bytes[self.offset..end]);
             if end == bytes.len() {
-                self.parts.push(Part {
-                    path: path.clone(),
-                    size_bytes: bytes.len(),
-                    sha256: format!("{:x}", std::mem::take(&mut self.hash).finalize()),
-                });
+                let record = Part { path: path.clone(), size_bytes: bytes.len(), sha256: format!("{:x}", std::mem::take(&mut self.hash).finalize()) };
+                if super::assets::is_asset_path(path) {
+                    self.assets.push(record);
+                } else {
+                    self.parts.push(record);
+                }
             }
         }
         self.offset = end;
@@ -131,12 +166,12 @@ impl PackedEncoder {
 
 /// Fixed entry metadata makes archives reproducible without affecting working-folder diffs.
 /// Every entry records Unix as its creator with mode 0644, on every platform.
-fn options() -> SimpleFileOptions {
+fn options(method: CompressionMethod) -> SimpleFileOptions {
     SimpleFileOptions::default()
         // Left unset, the zip crate records MS-DOS on Windows builds and Unix elsewhere, which
         // changes the bytes and makes readers derive a mode from DOS attributes instead.
         .system(zip::System::Unix)
-        .compression_method(CompressionMethod::Stored)
+        .compression_method(method)
         .last_modified_time(zip::DateTime::default())
         .unix_permissions(0o644)
 }
@@ -157,6 +192,16 @@ pub fn decode_legacy_packed(bytes: &[u8]) -> Result<PackedProject, String> {
     decode_layout(bytes, "pcbcraft-container/2", "project.pc")
 }
 
+/// Check a manifest's container format before its fields are read. A format from a newer
+/// release is refused by name; any other format than `format` is refused as unsupported.
+fn check_manifest_format(header: &serde_json::Value, format: &str) -> Result<(), String> {
+    super::documents::refuse_newer_format(MANIFEST, header["format"].as_str().unwrap_or_default(), FORMAT)?;
+    if header["format"].as_str() != Some(format) {
+        return Err(format!("manifest.json: unsupported container format {}; expected {format}", header["format"]));
+    }
+    Ok(())
+}
+
 /// Share ZIP bounds, safe-path and integrity validation across explicit layout boundaries.
 fn decode_layout(bytes: &[u8], format: &str, entry_point: &str) -> Result<PackedProject, String> {
     if bytes.len() > MAX_ARCHIVE_BYTES {
@@ -171,6 +216,7 @@ fn decode_layout(bytes: &[u8], format: &str, entry_point: &str) -> Result<Packed
     let mut entries = Documents::new();
     let mut directories = Vec::new();
     let mut total = 0;
+    let mut deflated = true;
     for index in 0..zip.len() {
         let entry = zip.by_index(index).map_err(error)?;
         check_local_header(bytes, usize::try_from(entry.header_start()).map_err(error)?)?;
@@ -201,6 +247,7 @@ fn decode_layout(bytes: &[u8], format: &str, entry_point: &str) -> Result<Packed
             directories.push(name);
             continue;
         }
+        deflated &= entry.compression() == CompressionMethod::Deflated;
         let limit = if path.ends_with(MANIFEST) { MANIFEST_LIMIT } else { MAX_DOCUMENT_BYTES };
         let size = entry.size();
         if size > limit as u64 || total + size > (MAX_DOCUMENTS_BYTES + MANIFEST_LIMIT) as u64 {
@@ -217,10 +264,7 @@ fn decode_layout(bytes: &[u8], format: &str, entry_point: &str) -> Result<Packed
     // Establish the container boundary before root discovery: neither an old entry point nor
     // a missing new entry point may disguise a present unsupported or malformed manifest.
     if let Some(manifest) = entries.get(MANIFEST) {
-        let header: serde_json::Value = serde_json::from_slice(manifest).map_err(error)?;
-        if header["format"].as_str() != Some(format) {
-            return Err(format!("manifest.json: unsupported container format {}; expected {format}", header["format"]));
-        }
+        check_manifest_format(&serde_json::from_slice(manifest).map_err(error)?, format)?;
     }
     // Any manifest prevents metadata filtering, including malformed or misplaced manifests.
     // Filter before root discovery so Apple's sidecar tree cannot masquerade as a second root.
@@ -255,15 +299,19 @@ fn decode_layout(bytes: &[u8], format: &str, entry_point: &str) -> Result<Packed
     }
     let manifest = documents.remove(MANIFEST);
     if let Some(bytes) = &manifest {
+        // A manifest under one top-level folder reaches this point without the early check.
+        let header: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| format!("manifest.json: {e}"))?;
+        check_manifest_format(&header, format)?;
+        // Decode the original bytes so duplicate fields still fail typed validation.
         let manifest: Manifest = serde_json::from_slice(bytes).map_err(|e| format!("manifest.json: {e}"))?;
-        if manifest.format != format {
-            return Err(format!("manifest.json: unsupported container format {}", manifest.format));
-        }
-        if !manifest.assets.is_empty() {
-            return Err("manifest.json: bundled assets are not yet supported".to_owned());
+        if format != FORMAT && !manifest.assets.is_empty() {
+            return Err("manifest.json: project assets require the current container format".into());
         }
         let mut listed = BTreeSet::new();
-        for part in manifest.parts {
+        for (is_asset, part) in manifest.parts.into_iter().map(|part| (false, part)).chain(manifest.assets.into_iter().map(|part| (true, part))) {
+            if super::assets::is_asset_path(&part.path) != is_asset {
+                return Err(format!("{}: manifest entry is in the wrong payload list", part.path));
+            }
             if !listed.insert(part.path.clone()) {
                 return Err(format!("manifest.json: duplicate part {}", part.path));
             }
@@ -281,7 +329,7 @@ fn decode_layout(bytes: &[u8], format: &str, entry_point: &str) -> Result<Packed
     let documents = if legacy { super::convert_legacy_documents(documents)? } else { super::migrate_power_markers(documents)? };
     let migrated = documents != original_documents;
     let project = decode_documents(&documents)?;
-    Ok(PackedProject { project, documents, needs_manifest: migrated || legacy || manifest.is_none() })
+    Ok(PackedProject { project, documents, needs_manifest: migrated || legacy || manifest.is_none(), deflated })
 }
 
 /// Recognize Apple's reserved sidecar directory at the archive root or inside its wrapper.

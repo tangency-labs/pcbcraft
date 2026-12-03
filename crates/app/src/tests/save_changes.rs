@@ -11,6 +11,89 @@ use pcbcraft_engine::PLACE_SYMBOL;
 use super::*;
 use crate::unsaved::Then;
 
+/// Every UI entry point reaches the same prompt, and discarding ends the session's history.
+#[test]
+fn close_project_from_file_home_and_browser() {
+    for source in ["File", "Home", "Browser"] {
+        let mut h = unsaved_project();
+        match source {
+            "File" => press(&mut h, "File"),
+            "Home" => open_home(&mut h),
+            _ => {
+                let name = h.state().session().project().unwrap().name.clone();
+                let pos = h.get_by_role_and_label(egui::Role::Button, &name).rect().center();
+                h.hover_at(pos);
+                settle(&mut h);
+                for pressed in [true, false] {
+                    h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+                    settle(&mut h);
+                }
+            }
+        }
+        press(&mut h, "Close Project");
+        assert!(matches!(h.state().dialog, Dialog::SaveChanges(Then::CloseProject)), "{source}");
+        press(&mut h, "Don't Save");
+        assert!(h.state().home && h.state().session().project().is_none(), "{source}");
+        assert!(!h.state().session().available("edit.undo"));
+        assert!(!h.state().session().available("edit.redo"));
+        assert!(!h.state().close_allowed);
+        h.get_by_label("New Schematic");
+    }
+}
+
+/// A live Close asks the person about unsaved edits. Only a successful save completes it.
+#[test]
+fn close_project_after_save_or_stay_open_on_cancel_and_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    for outcome in ["cancel", "saved", "cancelled", "failed", "edited", "cancel close"] {
+        let mut h = unsaved_project();
+        let ctx = h.ctx.clone();
+        let original = h.state().session().snapshot().unwrap();
+        h.state_mut().run_window_command(&ctx, "file.close", &json!({})).unwrap();
+        settle(&mut h);
+        if outcome == "cancel" {
+            press(&mut h, "Cancel");
+        } else {
+            press(&mut h, "Save");
+            assert_eq!(h.state().waiting, Some(crate::unsaved::Waiting::ForSave(Then::CloseProject)));
+            assert!(h.state().project_action_pending());
+            match outcome {
+                "saved" => h.state_mut().files.finish_stand_in(dir.path().join("saved")),
+                "cancelled" => h.state_mut().files.end_stand_in(None),
+                "cancel close" => {
+                    assert!(h.query_by_label("Close without waiting").is_none());
+                    assert!(h.query_by_label("Stop waiting").is_none());
+                    press(&mut h, "Cancel close");
+                    assert!(h.state().waiting.is_none());
+                    assert!(h.state().files.stand_in_waiting());
+                    h.state_mut().files.finish_stand_in(dir.path().join("kept-open"));
+                }
+                "edited" => {
+                    h.state_mut().run("project.rename", &json!({"name": "Edit during save"}));
+                    h.state_mut().files.finish_stand_in(dir.path().join("edited"));
+                }
+                _ => h.state_mut().files.end_stand_in(Some("Disk full")),
+            }
+            settle(&mut h);
+        }
+        if outcome == "saved" {
+            assert!(h.state().home && h.state().session().project().is_none());
+            assert!(!h.state().close_allowed);
+        } else if outcome == "cancel close" {
+            assert!(!h.state().home && !h.state().close_allowed);
+            assert!(h.state().session().project().is_some());
+            assert!(!h.state().files.dirty(h.state().session()));
+        } else {
+            if outcome == "edited" {
+                assert_eq!(h.state().session().project().unwrap().name, "Edit during save");
+            } else {
+                assert!(Arc::ptr_eq(&original, &h.state().session().snapshot().unwrap()));
+            }
+            assert!(h.state().files.dirty(h.state().session()));
+        }
+    }
+}
+
 /// Shared prompt actions stay independent at compact widths: disabled or omitted Save never
 /// disables Don't Save or Cancel, and unowned Enter never approves an unsaved-work decision.
 #[test]
@@ -282,8 +365,7 @@ fn every_close_control_reaches_the_question() {
     assert!(matches!(h.state().dialog, Dialog::SaveChanges(Then::Close)));
 }
 
-/// Open asks the same question as closing. Don't Save goes on to choose a location; Save opens
-/// only after the save succeeds.
+/// Both answers start the picker, with Save waiting for a successful write first.
 #[test]
 fn open_asks_the_same_question() {
     let dir = tempfile::tempdir().unwrap();
@@ -292,8 +374,9 @@ fn open_asks_the_same_question() {
     h.run();
     assert!(matches!(h.state().dialog, Dialog::SaveChanges(Then::Open)));
     click(&mut h, "Don't Save");
-    assert!(matches!(h.state().dialog, Dialog::OpenLocation));
-    click(&mut h, "Cancel");
+    super::recent_projects::finish_file(&mut h);
+    assert_eq!(h.state().files.inspect(h.state().session())["last"]["status"], "cancelled");
+    assert!(h.state().files.dirty(h.state().session()));
 
     h.key_press_modifiers(Modifiers::COMMAND, Key::O);
     h.run();
@@ -301,7 +384,9 @@ fn open_asks_the_same_question() {
     assert!(matches!(h.state().dialog, Dialog::None));
     h.state_mut().files.finish_stand_in(dir.path().join("before-open"));
     settle(&mut h);
-    assert!(matches!(h.state().dialog, Dialog::OpenLocation));
+    super::recent_projects::finish_file(&mut h);
+    assert_eq!(h.state().files.inspect(h.state().session())["last"]["status"], "cancelled");
+    assert!(!h.state().files.dirty(h.state().session()));
 }
 
 /// New PCB carries its workspace choice through a successful Save; a cancelled or failed save
@@ -376,7 +461,8 @@ fn dont_save_waits_for_a_running_save() {
         settle(&mut h);
         match then {
             Then::Open => {
-                assert!(matches!(h.state().dialog, Dialog::OpenLocation));
+                super::recent_projects::finish_file(&mut h);
+                assert_eq!(h.state().files.inspect(h.state().session())["last"]["status"], "cancelled");
                 assert!(!h.state().files.dirty(h.state().session()), "the finished save was recorded");
             }
             _ => {

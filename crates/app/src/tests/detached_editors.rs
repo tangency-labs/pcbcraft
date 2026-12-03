@@ -14,7 +14,9 @@ use super::*;
 use crate::editor_layout::HostId;
 
 mod board_properties;
+mod input;
 mod pane_drag;
+mod window_size;
 
 /// A nested Assistant viewport does not begin editor collection and must not publish its
 /// window-local controls into the original editor's background layer.
@@ -34,7 +36,6 @@ fn ui_automation_ignores_detached_assistant_targets() {
 }
 
 /// Named geometry remains window-local even though immediate hosts share the toolkit registry.
-/// The pinned framework lacks the input hook for these child windows, which must refuse input.
 #[test]
 fn ui_automation_lookup_keeps_detached_hosts_separate() {
     let (mut h, peer) = multi_window();
@@ -53,17 +54,13 @@ fn ui_automation_lookup_keeps_detached_hosts_separate() {
         assert!(targets["handles"].as_array().unwrap().iter().any(|target| target["name"] == format!("canvas:{}", view.0)), "{targets}");
     }
     assert!(!child_targets["handles"].as_array().unwrap().iter().any(|target| target["name"] == format!("canvas:{}", root.0)));
-    assert!(
-        h.state_mut()
-            .automation_command(&ctx, "ui.click", &json!({"window":1,"target":{"handle":"tab:View"}}))
-            .unwrap_err()
-            .contains("detached windows support named lookup only")
-    );
 }
 
 #[derive(Default)]
 struct Peer {
     origin: Option<Pos2>,
+    /// The client size this peer reports; 1100×760 when unset.
+    size: Option<egui::Vec2>,
     focused: bool,
     maximized: bool,
     close: bool,
@@ -127,6 +124,7 @@ fn many_windows() -> (Harness<'static, PcbApp>, Peers) {
             peer.decorations = viewport.builder.decorations;
             peer.title = viewport.builder.title.clone();
             input.focused = peer.focused;
+            input.screen_rect = peer.size.map(|size| Rect::from_min_size(Pos2::ZERO, size)).or(input.screen_rect);
             input.events = std::mem::take(&mut peer.events);
             let mut info = egui::ViewportInfo {
                 parent: Some(ViewportId::ROOT),
@@ -327,7 +325,7 @@ fn detached_window_uses_the_primary_chrome_policy_and_child_window_controls() {
         assert!(!h.state().views.is_split(), "detaching does not require splitting first");
         let before = h.state().session.snapshot().unwrap();
         detach(&mut h);
-        assert_eq!(peer.borrow().decorations, Some(!integrated));
+        assert_eq!(peer.borrow().decorations, Some(!integrated || cfg!(target_os = "macos")));
         assert_eq!(peer.borrow().nodes.values().any(|node| node.label() == Some("Close window")), integrated);
         if integrated {
             for (label, command) in [
@@ -446,6 +444,9 @@ fn native_window_gestures_for_workspace(workspace: Option<&str>) {
                 (drag, ViewportCommand::StartDrag),
                 (brand, ViewportCommand::StartDrag),
             ];
+            if cfg!(target_os = "macos") {
+                cases.retain(|(_, command)| *command == ViewportCommand::StartDrag);
+            }
             if let Some(title) = title {
                 cases.push((title.center(), ViewportCommand::StartDrag));
             }
@@ -556,6 +557,7 @@ fn titlebar_double_click_preserves_clicks_and_targets_its_host() {
 
 /// Wayland can return the pointer after a native grab without a button release. The previous
 /// window gesture must not suppress resize cursors or keep ownership of the next edge press.
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn native_resize_recovers_after_the_compositor_consumes_release() {
     for child in [false, true] {
@@ -603,6 +605,45 @@ fn native_resize_recovers_after_the_compositor_consumes_release() {
             assert!(matches!(h.state().dialog, Dialog::Preferences(_)), "ordinary controls work after native grabs");
             assert_eq!(h.state().session.inspect(), before);
         }
+    }
+}
+
+/// A compositor can end a title-bar move or edge resize without the client seeing the release
+/// or the pointer leave (#816). Nothing may still look held afterwards: live UI input is gated
+/// on held buttons, and the next ordinary click must work.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn native_grab_leaves_no_held_button_when_the_release_never_arrives() {
+    for start_move in [false, true] {
+        let (mut h, _peer) = multi_window();
+        h.state_mut().integrated_titlebar = true;
+        detach(&mut h);
+        h.input_mut().focused = true;
+        h.run_steps(3);
+        let before = h.state().session.inspect();
+        let send = |h: &mut Harness<'_, PcbApp>, event| {
+            h.event(event);
+            h.step();
+        };
+        let start = if start_move { pos2(18.0, 24.0) } else { pos2(1400.0 - 2.0, 900.0 - 2.0) };
+        send(&mut h, Event::PointerMoved(start));
+        send(&mut h, Event::PointerButton { pos: start, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        if start_move {
+            send(&mut h, Event::PointerMoved(start + vec2(20., 8.)));
+        }
+        let command = if start_move { ViewportCommand::StartDrag } else { ViewportCommand::BeginResize(egui::ResizeDirection::SouthEast) };
+        assert!(h.output().viewport_output[&editor_windows::viewport(HostId::ROOT)].commands.contains(&command), "move={start_move}");
+        // The compositor consumed the release; the pointer stayed over the focused window.
+        h.run_steps(2);
+        assert!(!h.ctx.input(|input| input.pointer.any_down()), "move={start_move}: a button still looks held");
+        assert!(
+            !h.output().viewport_output[&editor_windows::viewport(HostId::ROOT)].commands.contains(&command),
+            "move={start_move}: grab restarted"
+        );
+        let preferences = h.get_by_label("Preferences").rect();
+        window_click(&mut h, None, preferences.center());
+        assert!(matches!(h.state().dialog, Dialog::Preferences(_)), "move={start_move}: the next click works");
+        assert_eq!(h.state().session.inspect(), before);
     }
 }
 
@@ -782,6 +823,51 @@ fn detach_close_and_dock_preserve_views_without_copying_the_project() {
             assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
         }
     }
+}
+
+/// Detaching a view into its own window and docking it back keeps its snapping, and the view
+/// left behind keeps its own; neither move touches the project.
+#[test]
+fn detach_and_dock_keep_each_views_snapping() {
+    let (mut h, _peer) = multi_window();
+    let ctx = h.ctx.clone();
+    h.state_mut().split_editors(&ctx, true);
+    h.state_mut().set_view_snap(ViewId(1), false);
+    h.run();
+    let bytes = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+    let snap = |h: &Harness<'_, PcbApp>| [0, 1].map(|id| h.state().views.view(ViewId(id)).unwrap().camera.snap_enabled());
+    h.state_mut().run_window_command(&ctx, "view.detach", &json!({"view": 1})).unwrap();
+    h.run();
+    assert_eq!(h.state().views.owner(ViewId(1)), Some(HostId(1)));
+    assert_eq!(snap(&h), [true, false]);
+    h.state_mut().run_window_command(&ctx, "view.dock", &json!({"view": 1, "beside": 0})).unwrap();
+    h.run();
+    assert!(h.state().views.detached_hosts().is_empty());
+    assert_eq!(snap(&h), [true, false]);
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
+}
+
+/// Detaching the only visible pane after collapsing a split brings back the parked pane with
+/// its own snapping, not the detached pane's.
+#[test]
+fn detaching_after_a_collapse_keeps_the_parked_panes_snapping() {
+    let (mut h, _peer) = multi_window();
+    let ctx = h.ctx.clone();
+    h.state_mut().split_editors(&ctx, true);
+    h.state_mut().views.bind(ViewId(0));
+    h.state_mut().set_view_snap(ViewId(0), false);
+    h.run();
+    h.state_mut().split_editors(&ctx, false);
+    h.run();
+    let snap = |h: &Harness<'_, PcbApp>, id| h.state().views.view(ViewId(id)).unwrap().camera.snap_enabled();
+    assert_eq!((snap(&h, 0), snap(&h, 1)), (false, true));
+    h.state_mut().run_window_command(&ctx, "view.detach", &json!({"view": 0})).unwrap();
+    h.run();
+    assert_eq!(h.state().views.owner(ViewId(0)), Some(HostId(1)));
+    assert_eq!(h.state().views.active.id(), ViewId(1), "the parked pane takes the root's place");
+    assert_eq!((snap(&h, 0), snap(&h, 1)), (false, true));
 }
 
 /// Child input edits the shared session exactly once; root Delete cannot act on a highlight,
@@ -1143,6 +1229,10 @@ fn split_and_multiple_native_windows_coexist_and_share_edits() {
     let view_tab = child_rect(&first, "View").center();
     child_click_at(&mut h, &first, view_tab);
     let split = child_rect(&first, "Split editor views").center();
+    // The window starts with the root's split; collapsing and reopening it exercises the
+    // child's own split control and leaves the same two panes.
+    child_click_at(&mut h, &first, split);
+    assert_eq!(h.state().views.hosts[&HostId(1)].layout.views().len(), 1, "the first press collapses the copied split");
     child_click_at(&mut h, &first, split);
     let child_panes = h.state().views.hosts[&HostId(1)].layout.views();
     assert_eq!(child_panes.len(), 2);
@@ -1187,9 +1277,11 @@ fn split_and_multiple_native_windows_coexist_and_share_edits() {
 fn docking_into_an_existing_split_preserves_other_views() {
     let (mut h, peers) = many_windows();
     click(&mut h, "View");
+    // Windows opened from an unsplit root hold one view each; the root is split afterwards so
+    // docking still targets an existing split and still empties the window it came from.
+    click(&mut h, "Open another editor window");
+    click(&mut h, "Open another editor window");
     click(&mut h, "Split editor views");
-    click(&mut h, "Open another editor window");
-    click(&mut h, "Open another editor window");
     let root = h.state().views.hosts[&HostId::ROOT].layout.views();
     let docked = h.state().views.hosts[&HostId(1)].focused;
     let other = h.state().views.hosts[&HostId(2)].focused;
@@ -1242,7 +1334,181 @@ fn queued_host_actions_reject_closed_views_and_replacement_projects() {
     }
 }
 
-/// Navigation fans out once to each eligible view, with stable primary-directed policies.
+/// A host's layout in its own pane order: panes, cached documents, active documents, divider
+/// ratios and axes, so a window and its copy compare equal.
+fn saved_shape(host: &crate::editor_layout::ViewHost, collapsed: bool) -> Option<crate::arrangements::SavedLayout> {
+    let tree = if collapsed { host.collapsed.as_ref()? } else { &host.layout };
+    let mut ids = host.layout.views();
+    ids.extend(host.parked.iter().copied());
+    let indices: BTreeMap<ViewId, usize> = ids.iter().enumerate().map(|(index, id)| (*id, index)).collect();
+    tree.saved_state(&indices)
+}
+
+/// Document, workspace, zoom, position and snapping of each listed view, whatever its canvas size.
+fn presentation(h: &Harness<'_, PcbApp>, ids: &[ViewId]) -> Vec<(Option<crate::editor_view::DocumentTarget>, Workspace, f32, Pos2, bool)> {
+    ids.iter()
+        .map(|id| {
+            let view = h.state().views.view(*id).unwrap();
+            let camera = &view.camera;
+            (view.target(), view.workspace, camera.zoom(), camera.screen(Point { x_nm: 0, y_nm: 0 }, Rect::ZERO), camera.snap_enabled())
+        })
+        .collect()
+}
+
+/// **View → New window** and `view.open_window` are one command: the new window starts with the
+/// source window's panes, split, focused pane and cameras, as independent views, while the
+/// source window and the project stay as they were.
+#[test]
+fn new_window_starts_with_the_source_windows_panes() {
+    let (mut h, _peer) = multi_window();
+    let ctx = h.ctx.clone();
+    let before = h.state().session.snapshot().unwrap();
+    let revision = h.state().session.revision();
+    h.state_mut().split_editors(&ctx, true);
+    let schematic = h.state().views.hosts[&HostId::ROOT].focused;
+    let board = h.state().views.hosts[&HostId::ROOT].layout.visible_views()[1];
+    h.state_mut().views.view_mut(schematic).unwrap().camera.center_on(Point { x_nm: 5_080_000, y_nm: 2_540_000 });
+    h.state_mut().views.view_mut(schematic).unwrap().camera.set_zoom(2.0);
+    h.state_mut().set_view_snap(schematic, false);
+    h.state_mut().run_window_command(&ctx, "view.set_workspace", &json!({"view": board.0, "workspace": "board"})).unwrap();
+    h.run();
+    let panes = h.state().views.hosts[&HostId::ROOT].layout.visible_views();
+    let focused = h.state().views.hosts[&HostId::ROOT].focused;
+    let shape = saved_shape(&h.state().views.hosts[&HostId::ROOT], false);
+    let shown = presentation(&h, &panes);
+    assert_eq!(shown.iter().map(|(_, workspace, ..)| *workspace).collect::<Vec<_>>(), [Workspace::Schematic, Workspace::Board]);
+    assert_eq!(h.state().views.hosts[&HostId::ROOT].layout.views().len(), 3, "the PCB pane still caches the schematic it switched from");
+
+    h.state_mut().run_window_command(&ctx, "view.open_window", &json!({"view": focused.0})).unwrap();
+    let copies = h.state().views.hosts[&HostId(1)].layout.visible_views();
+    assert_eq!(copies.len(), 2, "the new window starts with both panes");
+    assert!(copies.iter().all(|id| !panes.contains(id)), "each pane is a new view");
+    assert_eq!(saved_shape(&h.state().views.hosts[&HostId(1)], false), shape, "the same split, cached documents, active documents and divider");
+    let position = panes.iter().position(|id| *id == focused).unwrap();
+    assert_eq!(h.state().views.hosts[&HostId(1)].focused, copies[position], "the focused pane's copy takes focus");
+    assert_eq!(h.state().views.hosts[&HostId(1)].layout.views().len(), 3, "the cached schematic document is copied too");
+    assert_eq!(presentation(&h, &copies), shown, "each copy shows its document at the same zoom and position");
+
+    h.state_mut().views.view_mut(copies[1]).unwrap().camera.set_zoom(4.0);
+    h.state_mut().views.view_mut(copies[0]).unwrap().camera.center_on(Point { x_nm: 0, y_nm: 0 });
+    assert_eq!(presentation(&h, &panes), shown, "navigating a copy leaves its source where it was");
+    h.state_mut().views.view_mut(panes[0]).unwrap().camera.set_zoom(3.0);
+    assert_ne!(h.state().views.view(copies[0]).unwrap().camera.zoom(), 3.0, "navigating a source leaves its copy where it was");
+    assert_eq!(h.state().views.hosts[&HostId::ROOT].layout.visible_views(), panes);
+    assert_eq!(h.state().views.hosts[&HostId::ROOT].focused, focused);
+    assert_eq!(h.state().views.active.id(), focused, "the source window keeps the render slot");
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    assert_eq!(h.state().session.revision(), revision);
+
+    click(&mut h, "View");
+    click(&mut h, "Open another editor window");
+    let ribbon = h.state().views.hosts[&HostId(2)].layout.visible_views();
+    assert_eq!(ribbon.len(), 2, "the ribbon button opens the same arrangement");
+    assert_eq!(saved_shape(&h.state().views.hosts[&HostId(2)], false), shape);
+    // The schematic pane was zoomed to 3.0 above, so only the untouched PCB pane is compared.
+    assert_eq!(presentation(&h, &ribbon)[1..], shown[1..], "the PCB pane the ribbon addressed starts where its source is");
+}
+
+/// A window opened from a collapsed split starts collapsed too, remembering the same parked
+/// pane and cameras, so its split reopens to the source window's arrangement.
+#[test]
+fn new_window_remembers_a_collapsed_split_like_its_source() {
+    let (mut h, peers) = many_windows();
+    let ctx = h.ctx.clone();
+    h.state_mut().split_editors(&ctx, true);
+    let parked_camera = &mut h.state_mut().views.view_mut(ViewId(1)).unwrap().camera;
+    parked_camera.set_zoom(3.0);
+    parked_camera.center_on(Point { x_nm: 25_400_000, y_nm: -12_700_000 });
+    h.run();
+    h.state_mut().split_editors(&ctx, false);
+    h.run();
+    assert_eq!(h.state().views.hosts[&HostId::ROOT].parked, vec![ViewId(1)]);
+    let remembered = saved_shape(&h.state().views.hosts[&HostId::ROOT], true);
+    assert!(remembered.is_some(), "the source window remembers its split");
+    let shown = presentation(&h, &[ViewId(0), ViewId(1)]);
+    assert_eq!(shown[0].1, shown[1].1, "both cameras belong to the same workspace");
+    assert_ne!(shown[0].2, shown[1].2, "the parked camera starts with a distinct zoom");
+    assert_ne!(shown[0].3, shown[1].3, "the parked camera starts with a distinct pan");
+
+    h.state_mut().run_window_command(&ctx, "view.open_window", &json!({"view": 0})).unwrap();
+    let child = &h.state().views.hosts[&HostId(1)];
+    assert_eq!(child.layout.visible_views().len(), 1, "the new window starts collapsed like its source");
+    assert_eq!(child.parked.len(), 1, "the parked pane is copied too");
+    assert_eq!(saved_shape(child, true), remembered, "with the same remembered split");
+    let members = [child.layout.visible_views()[0], child.parked[0]];
+    assert_eq!(presentation(&h, &members), shown, "the visible and parked copies keep their own zoom");
+
+    h.run();
+    let peer = peers.borrow()[&editor_windows::viewport(HostId(1))].clone();
+    focus_host(&mut h, &peers, HostId(1));
+    let view_tab = child_rect(&peer, "View").center();
+    child_click_at(&mut h, &peer, view_tab);
+    let split = child_rect(&peer, "Split editor views").center();
+    child_click_at(&mut h, &peer, split);
+    let child = &h.state().views.hosts[&HostId(1)];
+    assert_eq!(child.layout.visible_views(), members, "reopening restores the remembered split");
+    assert!(child.parked.is_empty());
+    assert!(child.collapsed.is_none());
+    assert_eq!(saved_shape(child, false), remembered);
+    assert_eq!(presentation(&h, &members), shown, "reopening retains the copied pane cameras");
+    assert_eq!(h.state().views.hosts[&HostId::ROOT].layout.visible_views(), vec![ViewId(0)], "the source window stays collapsed");
+    assert_eq!(h.state().views.hosts[&HostId::ROOT].parked, vec![ViewId(1)]);
+
+    for split in [false, true] {
+        h.state_mut().run_window_command(&ctx, "view.split", &json!({"view": members[0].0, "split": split})).unwrap();
+        h.run();
+    }
+    let reopened = presentation(&h, &members);
+    assert_eq!(reopened[0].2, reopened[1].2, "later splits still seed from the focused zoom");
+    assert_eq!(reopened[0].3, reopened[1].3, "later splits still seed from the focused pan");
+}
+
+/// The address chooses the new window's focus: a visible pane's own copy, or the copy of the
+/// source window's focused pane when `view` names a cached document. The source focus stays.
+#[test]
+fn new_window_focus_follows_the_addressed_view() {
+    let (mut h, _peer) = multi_window();
+    let ctx = h.ctx.clone();
+    h.state_mut().split_editors(&ctx, true);
+    let pane = h.state().views.hosts[&HostId::ROOT].layout.visible_views()[1];
+    h.state_mut().run_window_command(&ctx, "view.set_workspace", &json!({"view": pane.0, "workspace": "board"})).unwrap();
+    h.state_mut().activate_editor(&ctx, ViewId(0));
+    h.run();
+    let cached = h.state().views.hosts[&HostId::ROOT].layout.views()[1];
+    assert_eq!(h.state().views.hosts[&HostId::ROOT].focused, ViewId(0));
+    assert!(!h.state().views.hosts[&HostId::ROOT].layout.visible_views().contains(&cached), "the schematic stays cached in the second pane");
+
+    h.state_mut().run_window_command(&ctx, "view.open_window", &json!({"view": cached.0})).unwrap();
+    let child = &h.state().views.hosts[&HostId(1)];
+    assert_eq!(child.layout.visible_views().len(), 2);
+    assert_eq!(child.focused, child.layout.visible_views()[0], "a cached document leaves focus on the source window's focused pane");
+    assert_eq!(h.state().views.hosts[&HostId::ROOT].focused, ViewId(0));
+
+    let second = h.state().views.hosts[&HostId::ROOT].layout.visible_views()[1];
+    h.state_mut().run_window_command(&ctx, "view.open_window", &json!({"view": second.0})).unwrap();
+    let child = &h.state().views.hosts[&HostId(2)];
+    assert_eq!(child.focused, child.layout.visible_views()[1], "a visible but unfocused pane's own copy takes focus");
+    assert_eq!(h.state().views.hosts[&HostId::ROOT].focused, ViewId(0));
+}
+
+/// A workspace ribbon's **New window** names that workspace, so it opens one view even when
+/// the source window is split; only the project ribbon's **View → New window** copies the layout.
+#[test]
+fn manufacturing_new_window_opens_one_view() {
+    let (mut h, _peer) = multi_window();
+    let ctx = h.ctx.clone();
+    h.state_mut().split_editors(&ctx, true);
+    h.state_mut().place_manufacturing(&ctx, pcbcraft_chrome::workspace::Placement::Here).unwrap();
+    h.run();
+    assert_eq!(h.state().views.hosts[&HostId::ROOT].layout.visible_views().len(), 2);
+    click(&mut h, "View");
+    click(&mut h, "Open Manufacturing in a new window");
+    let child = &h.state().views.hosts[&HostId(1)];
+    assert_eq!(child.layout.visible_views().len(), 1, "the new window holds Manufacturing alone");
+    assert!(h.state().views.view(child.focused).is_some_and(|view| view.manufacturing.is_some()));
+    assert_eq!(h.state().views.hosts[&HostId::ROOT].layout.visible_views().len(), 2, "the source window keeps its panes");
+}
+
 /// Manual navigation is not repeatedly undone, and each recipient keeps its edit selection.
 #[test]
 fn selection_follow_fans_out_across_hosts_without_focus_or_selection_transfer() {
@@ -2261,4 +2527,150 @@ fn library_main_does_not_claim_detached_rule_pages() {
     child_click_at(&mut h, &peer, at);
     assert!(matches!(h.state().dialog, Dialog::None));
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Check whether a viewport pass requested native focus for the main window.
+fn requests_root_focus(output: &egui::FullOutput) -> bool {
+    output.viewport_output.get(&ViewportId::ROOT).is_some_and(|root| root.commands.contains(&ViewportCommand::Focus))
+}
+
+/// Clicking Home in detached Parts Library requests focus where Home is displayed.
+#[test]
+fn detached_parts_home_focuses_main_window() {
+    let (mut h, peer) = multi_window();
+    let ctx = h.ctx.clone();
+    h.state_mut().place_library_workspace(&ctx, pcbcraft_chrome::workspace::Placement::Window).unwrap();
+    focus(&mut h, &peer, true);
+    assert!(!h.state().home);
+
+    let pos = child_rect(&peer, "Home").center();
+    peer.borrow_mut().events.push(Event::PointerMoved(pos));
+    h.run();
+    let mut requested_focus = false;
+    for pressed in [true, false] {
+        peer.borrow_mut().events.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        h.step();
+        requested_focus |= requests_root_focus(h.output()) || requests_root_focus(&peer.borrow().output);
+    }
+    assert!(h.state().home);
+    assert!(requested_focus, "Home opened without a focus request for the main window");
+}
+
+/// Save As from a detached Parts Library opens in the main host and requests focus there.
+#[test]
+fn detached_parts_save_as_focuses_project_dialog_owner() {
+    let (mut h, peer) = multi_window();
+    let ctx = h.ctx.clone();
+    h.state_mut().place_library_workspace(&ctx, pcbcraft_chrome::workspace::Placement::Window).unwrap();
+    focus(&mut h, &peer, true);
+    peer.borrow_mut().events.push(Event::Key {
+        key: Key::S,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::COMMAND.plus(Modifiers::SHIFT),
+    });
+    let mut requested_focus = false;
+    for _ in 0..4 {
+        h.step();
+        requested_focus |= requests_root_focus(h.output()) || requests_root_focus(&peer.borrow().output);
+    }
+    assert!(matches!(h.state().dialog, Dialog::SaveEncoding));
+    assert!(requested_focus, "Save As is open in the main window without a focus request");
+    h.step();
+    assert!(!requests_root_focus(h.output()) && !requests_root_focus(&peer.borrow().output), "an open dialog should not keep requesting focus");
+}
+
+/// The reporter belongs to the window whose app-bar button opened it.
+#[test]
+fn the_issue_report_opens_in_the_initiating_detached_window() {
+    let (mut h, peer) = multi_window();
+    let ctx = h.ctx.clone();
+    h.state_mut().place_library_workspace(&ctx, pcbcraft_chrome::workspace::Placement::Window).unwrap();
+    focus(&mut h, &peer, true);
+    let pos = child_rect(&peer, "Report a bug").center();
+    child_click_at(&mut h, &peer, pos);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::Report(_)), "the report button should open a draft");
+    assert!(h.query_by_label("Continue on GitHub").is_none(), "the detached library's report appeared in the main window");
+    child_rect(&peer, "Continue on GitHub");
+    let Dialog::Report(draft) = &mut h.state_mut().dialog else { panic!("report not open") };
+    assert_eq!(draft.host, HostId(1));
+    draft.description = "Detached window report".into();
+    h.state_mut().close_editor_host(HostId(1), &ctx);
+    h.run();
+    let Dialog::Report(draft) = &h.state().dialog else { panic!("closing the window dropped the report") };
+    assert_eq!(draft.description, "Detached window report");
+    h.get_by_label("Continue on GitHub");
+}
+
+/// The navigation bar in a detached window steps the zoom of the view it sits on, through the
+/// child's own input, and leaves the primary window's view where it was.
+#[test]
+fn the_detached_navigation_bar_zooms_only_its_own_view() {
+    let (mut h, peer) = multi_window();
+    detach(&mut h);
+    let child = h.state().views.hosts[&HostId(1)].focused;
+    let root = h.state().views.active.id();
+    assert_ne!(child, root);
+    let zoom = |h: &Harness<'_, PcbApp>, id: ViewId| h.state().views.view(id).unwrap().camera.zoom();
+    let (before, primary) = (zoom(&h, child), zoom(&h, root));
+    // The child window has one pane, so its bar names the canvas as the canvas itself does.
+    child_click_at(&mut h, &peer, child_rect(&peer, "Zoom in (Schematic canvas)").center());
+    assert!((zoom(&h, child) - before * 1.25).abs() < 1e-4 * before, "{before} -> {}", zoom(&h, child));
+    assert_eq!(zoom(&h, root), primary);
+}
+
+/// A dialog drawn only in a detached window leaves the main window enabled, but its navigation
+/// bars are blocked like its canvas, a sibling workspace pane's too: the buttons read as
+/// disabled and a click does not zoom.
+#[test]
+fn a_detached_dialog_blocks_the_main_navigation_bar() {
+    let (mut h, peer) = multi_window();
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::PLACE_FOOTPRINT,
+        &json!({"symbol":"symbol-2","definition":"generic-through-hole-2","pin_1_pad":1,"x_nm":0,"y_nm":0,"expected_revision":revision}),
+    );
+    let root = h.state().views.active.id();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Open Footprint Editor beside current view");
+    let ctx = h.ctx.clone();
+    h.state_mut().activate_editor(&ctx, root);
+    h.run();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Open PCB Layout in new window");
+    let child = h.state().views.hosts[&HostId(1)].focused;
+    // Board Properties is drawn only in the window of the view it was opened from.
+    let canvas = child_rect(&peer, "PCB canvas");
+    let origin = h.state().views.view(child).unwrap().camera.screen(Point { x_nm: 0, y_nm: 0 }, canvas);
+    focus(&mut h, &peer, true);
+    peer.borrow_mut().events.push(Event::PointerMoved(origin));
+    h.run();
+    h.run_steps(24);
+    // A double-click opens it; the harness's quarter-second frames are too slow for one.
+    let start = h.ctx.input(|input| input.time);
+    for (step, pressed) in [true, false, true, false].into_iter().enumerate() {
+        h.input_mut().time = Some(start + (step + 1) as f64 * 0.02);
+        peer.borrow_mut().events.push(Event::PointerButton { pos: origin, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        h.step();
+    }
+    h.input_mut().time = None;
+    h.run();
+    focus(&mut h, &peer, false);
+    assert!(matches!(h.state().dialog, Dialog::BoardProperties(_)));
+    assert!(h.query_by_label("Footprint Properties").is_none(), "the dialog is in the detached window");
+    child_rect(&peer, "Footprint Properties");
+    let zoom = h.state().views.view(root).unwrap().camera.zoom();
+    // The sibling footprint editor's bar is blocked too.
+    assert!(h.get_by_label_contains("Zoom in (Library canvas").accesskit_node().is_disabled());
+    let button = h.get_by_label_contains("Zoom in (Schematic canvas");
+    assert!(button.accesskit_node().is_disabled());
+    let at = button.rect().center();
+    h.hover_at(at);
+    h.run();
+    h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    h.run();
+    assert_eq!(h.state().views.view(root).unwrap().camera.zoom(), zoom);
 }

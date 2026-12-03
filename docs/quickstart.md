@@ -1,17 +1,17 @@
 # Try PCBCraft
 
 This guide starts with schematic editing and continues through the supported
-PCB tools and shared MCP commands. The [capability table](capabilities.md)
+PCB tools and shared MCP commands. The [capability inventory](capabilities.md)
 records current limits, while the [documentation map](README.md) links focused
 guides and format references. Before replacing an existing board setup through
 MCP, use `pcb.preview_board_setup` with the candidate setup and current revision
 to review affected objects, consent and refusals without changing the project.
-[Setup review](board-materials.md#review-a-setup-edit) explains token-based Apply
+[Setup review](pcb/board-materials.md#review-a-setup-edit) explains token-based Apply
 and cancellation. The two-resistor example below is an original
 development fixture; the polished MVP demo and its end-to-end acceptance remain
 separate work.
 
-Boards with [existing footprint locks](pcb-layout-workflow.md#placed-footprint-locks)
+Boards with [existing footprint locks](pcb/locks.md#placed-footprint-locks)
 refuse move, rotate, flip, align and delete edits on those footprints. Track/via
 locks remain the supported way to lock and unlock objects interactively.
 
@@ -41,28 +41,40 @@ opening it or showing its recent-project preview leaves its files unchanged.
 To create a separate converted copy instead, use
 `./target/debug/pcbcraft-cli convert /path/to/old-project /path/to/new-project`.
 The destination must not exist; a `.pc` destination creates a portable package.
-The [conversion guide](native-project-storage.md#convert-a-previous-split-project)
+The [conversion guide](formats/native-project-storage.md#convert-a-previous-split-project)
 explains supported old inputs and failure behavior. Converted copies and new
 projects store each board under its registered `boards/<folder>/board.json` path.
 Supported flat `project.json` projects open unchanged and migrate on their first
 Save, even without design edits; later unchanged saves produce no diff.
 The current format also retains one stable occurrence ID per sheet, stored beside
 the board in `instances.json` or in `project.json` for a schematic-only project.
-First Save adds these [occurrence records](sheet-occurrence-storage.md) to older
+First Save adds these [occurrence records](formats/sheet-occurrence-storage.md) to older
 board-folder projects while preserving their existing board paths.
-Named nets and explicitly promoted nets use a [sparse persistent registry](net-registry-storage.md)
-in those same instance homes. Its first record selects project/17, with
-instances/2 for a board; opening or inspecting an older project does not promote nets.
+Named nets and explicitly promoted nets use a [sparse persistent registry](formats/net-registry-storage.md)
+in those same instance homes. Opening or inspecting an older project leaves its
+net identities unchanged.
 
-On Home, choose **Open Project**, then **Project file or archive…**, and select
+On Home, choose **Open Project** and select
 `crates/app/tests/fixtures/split/two-resistors/project.json` from your checkout.
 The folder contains two wired resistors and their pinned symbol definition.
+The desktop picker also opens packed `.pc` and `.zip` projects. It starts in
+the open project's directory or, from Home with no local project, in the
+directory last used to open a project.
+
+[![The Start screen offers New Schematic, New PCB, and Open Project.](book/images/home.png)](book/images/home.png)
+
 On desktop you can also name the project on the command line:
 `cargo run --locked -p pcbcraft -- crates/app/tests/fixtures/split/two-resistors`
 opens it as the app starts.
 Use **File → Save As… → Project folder…** to save your own copy in a new or empty
 folder outside the checkout before making changes. This keeps the tracked test
-fixture intact. **View → Fit** brings the circuit into view. On desktop, use the
+fixture intact.
+
+[![Save Project As offers a working project folder or a packed .pc project.](book/images/save-as.png)](book/images/save-as.png)
+
+A sheet with a drawing fits its paper and contents the first time you open it.
+Returning to an open sheet keeps its pan and zoom. **View → Fit** frames it
+again. On desktop, use the
 house button to return to Home: **Recent projects** lists successful opens and
 saves as compact cards with saved schematic previews, including this copy. The
 previews adjust their height to the card width as the window resizes. Clicking
@@ -114,7 +126,9 @@ name. Hover a symbol and press **E** to edit, **G** to move with wires attached,
 **M** to disconnect and move, or **Delete** to remove it. Held dragging also
 retains wire contacts, including contacts made by placing onto an existing wire;
 Undo reverses the complete edit. Local/global labels retain their label properties.
-See [named nets](net-labels.md) for contact rules and current limits.
+
+[![The Parts Catalog opened to the Power library, listing GND and the bundled supply symbols.](book/images/power-catalog.png)](book/images/power-catalog.png)
+See [named nets](schematic/net-labels.md) for contact rules and current limits.
 
 **VCC (bar)** uses the flat-bar drawing; **VCC** keeps the arrow. Both default to
 the same `VCC` net name, which can be changed before placement.
@@ -151,7 +165,7 @@ the same `VCC` net name, which can be changed before placement.
    to choose a hidden symbol before moving it.
    **Manage libraries…** in the catalog or **Libraries → Sources** adds native
    library folders on desktop or uploads a portable library bundle on either
-   platform. Try the original [Workshop source example](native-library-sources.md),
+   platform. Try the original [Workshop source example](libraries/native-library-sources.md),
    then select Workshop in the catalog. Placed symbols keep their pinned
    definition and license attribution after the source is removed. The
    [native part example](../examples/native-parts/README.md) also offers a generic
@@ -165,6 +179,8 @@ the same `VCC` net name, which can be changed before placement.
    header's **Expand** control returns to the large form with the same library,
    search and selection. The compact catalog stays open during placement and can
    be floated or docked at either edge from its **…** menu.
+
+   [![The Parts Catalog filtered to resistor, with the symbol preview and Place button.](book/images/find-resistor.png)](book/images/find-resistor.png)
 3. Click an unconnected pin or free wire end to start directly, or press **W**
    or choose **Capture → Wire** to activate the tool, then click a pin, wire or
    grid point to choose the start. Connected nodes require the Wire tool. The green wire cursor
@@ -178,6 +194,8 @@ the same `VCC` net name, which can be changed before placement.
    free-end handle onto a pin or segment also connects it; simply crossing a
    wire still leaves the routes separate. Redrawing onto the same net keeps your new
    path when the old alternative has no intermediate pin or branch.
+
+   [![Wire tool preview from R1 to R2, with a green ring around the destination pin.](book/images/wire-preview.png)](book/images/wire-preview.png)
    For an intentionally unused pin or open wire end, hover its lead or endpoint
    and press **Q**, or use **Capture → No connect** and click several targets.
    The X snaps to each attachment. Press **Esc**, select a placed X, then press
@@ -185,6 +203,11 @@ the same `VCC` net name, which can be changed before placement.
    **Esc** cancels the drag. Right-click **Delete** also removes the marker. **Analyze → Electrical menu → No-connect check** inspects
    this intent and any saved wiring conflicts. Remove the X before adding a wire;
    marked endpoints block new connections, including with **W**.
+
+   On this three-pin power header, pin 1 carries +3V3, pin 2 is ground,
+   and pin 3 is deliberately left spare.
+
+   [![J1 has wires from pins 1 and 2 to +3V3 and GND, with a blue no-connect X on the spare third pin.](book/images/spare-connector-pin.png)](book/images/spare-connector-pin.png)
 4. Left-drag empty canvas or right-drag to select several objects. Left-to-right
    selects fully enclosed bodies/routes; right-to-left selects touched ones.
    **Shift** adds and **Ctrl** toggles hits. Drag a selected member to move the
@@ -195,7 +218,7 @@ the same `VCC` net name, which can be changed before placement.
    **Ctrl+C**, **Ctrl+X** and **Ctrl+V** copy/cut/paste through the system
    clipboard, including between split panes, windows and running instances.
    Paste previews at the pointer; **R** rotates, a click places, and **Esc** cancels.
-   **Ctrl+Shift+V** opens [Paste Options](clipboard.md) for references, named-net
+   **Ctrl+Shift+V** opens [Paste Options](schematic/clipboard.md) for references, named-net
    isolation or original-position placement. Use **⌘** instead of Ctrl on macOS.
    Copying a sheet body includes its child subtree. For a same-project Cut,
    Paste Options requires **Reuse original unparented sheets** to be enabled
@@ -233,6 +256,9 @@ the same `VCC` net name, which can be changed before placement.
    and **Open** ask **Save**, **Don't Save** or **Cancel**. **Save** carries on
    only once the save succeeds. In the browser, leaving or reloading the page
    shows the browser's own warning while the project is unsaved.
+   On the desktop, **Preferences → Saving** sets how often unsaved work is
+   copied to your recovery folder and whether a project that already has a
+   folder or file is saved on a timer. Both are off by default.
 
 The status bar shows the grid point under the pointer; click its unit, or press
 **Ctrl+U**, to read coordinates and the grid in mm instead of mil. The wheel zooms
@@ -251,10 +277,15 @@ PCB routing is under **Layout → Route**, and **Draw → Line / Rectangle** use
 the active layer. Copper shapes are conductive linework; technical-layer graphics
 retain a physical stroke. The layer, Track / line width and via dimensions stay
 visible across PCB tabs, with alignment actions in **Layout → Modify**.
-For exact spacing between footprint origins, use [set-pitch distribution through MCP](pcb-layout-workflow.md#set-pitch-distribution).
-The route preview walks around fixed copper, keeping its starting net through
-vertices and vias. An unconnected pad cannot acquire a named net by crossing it;
-blocked or incomplete searches keep the last legal preview and refuse that target.
+Through MCP you can [set exact spacing between footprint origins](pcb-layout-workflow.md#set-pitch-distribution)
+or [align to a fixed reference footprint](pcb-layout-workflow.md#align-to-a-reference-footprint).
+The router defaults to Walkaround and keeps its starting net through vertices
+and vias. Open **Layout → Route → Router Settings** to choose Walkaround, Shove,
+or Highlight collisions for new routes, **D**, and held drags on a single track.
+The settings card can float or dock through its **⋯** menu while you work. In
+Highlight collisions, existing blockers turn green and placement waits for a
+clear path. Release a held drag on the validated preview to commit one undoable
+edit. [Router policies and limitations](pcb/route-planning.md#track-shove)
 
 The PCB grid is hidden by default. **Preferences → Appearance → PCB grid** offers
 **Off**, **Dots** and **Lines**, remembered across sessions and shared by all PCB
@@ -266,7 +297,8 @@ replace the other's startup choice.
 To compare views, choose **View → Split**, pan one pane, and select a symbol:
 the other pane highlights it while keeping its own selection. **View → Settings**
 can also pan other views to reveal a selection. On desktop, **View → New window**
-opens another view without moving the existing panes; repeat it for another
+opens another editor window laid out like this one, with the same panes and cameras as
+independent views; repeat it for another
 window, and use Split inside either window. **Detach** moves the active pane,
 while **Dock** in a detached window adds its active pane to the main window.
 Right-click a sheet tab to open beside it or close that pane. Closing a detached
@@ -311,8 +343,12 @@ The engine supports up to 64 sheets and zero or one physical board. Right-click
 **Sheets → New sheet**; sheet rows also offer
 **Rename Sheet…** and **Delete Sheet…**. Creating a sheet opens it in that pane.
 The breadcrumb uses the actual sheet name and its position in the sheet count.
-Deletion asks for confirmation and removes its symbols, wires and associated
-footprints together; Undo restores them. Other views of a deleted sheet become
+Deletion asks for confirmation and removes the sheet’s symbols and wires.
+Parts with symbols on other sheets keep their footprints. When a part loses its
+last placed symbol, its footprint is removed immediately if it is outside the
+board’s accepted state. Accepted footprints stay until you review and apply
+[Update PCB](pcb/single-board-update.md#initializing-accepted-state). You can undo
+the deletion. Other views of a deleted sheet become
 unavailable until it is restored or another document is opened.
 
 To add a subsheet, press **S** or choose **Sheets → Subsheet**, click its parent canvas and give the child a name,
@@ -324,8 +360,8 @@ Place a hierarchical label with **H** or **Sheets → Hierarchical label**, ente
 connect its pointed anchor with **W**. A matching sheet pin appears automatically
 on the parent symbol. Names and directions stay synchronized when you edit the
 label with **E** or its context menu. The Browser shows the same nesting in
-schematic and PCB workspaces. See [hierarchical sheets](hierarchical-sheets.md).
-See [arrangements](board-workspace-plan.md#named-arrangements-and-reopening-a-project)
+schematic and PCB workspaces. See [hierarchical sheets](schematic/hierarchical-sheets.md).
+See [arrangements](design/board-workspace-plan.md#named-arrangements-and-reopening-a-project)
 for storage and monitor-restoration limits.
 
 Close the original window while another editor remains: the surviving window
@@ -344,7 +380,7 @@ Wayland and X11; Windows and macOS still need platform qualification.
 ## Inspect and edit component properties
 
 Typed part values accept engineering prefixes from atto through exa, such as
-`1 fF` or `1 PHz`, within the [documented precision limits](part-schema.md).
+`1 fF` or `1 PHz`, within the [documented precision limits](libraries/part-schema.md).
 
 Select a symbol to use the compact **Properties** card. Edit reference, value,
 rotation or its **X/Y** position and choose **Apply changes**, or open **More properties** for the
@@ -359,6 +395,8 @@ and electrical type without moving wires. The **Library** tab shows the exact
 pinned definition. The **Footprint**
 control opens the package chooser; apply pending component edits before changing
 packages. **View → Properties** controls this window's inspector.
+
+[![R1 Symbol properties with reference, value, footprint, and placement fields.](book/images/symbol-properties.png)](book/images/symbol-properties.png)
 
 With nothing selected on a schematic sheet, use **Properties → Paper** to change
 the sheet's paper size, orientation, or frame.
@@ -384,7 +422,7 @@ texts `before` and `after` (null for an absent document). An unchanged preview
 returns an empty list when both snapshots are encodable. Encoding can refuse a
 preview at the native size limits; ordinary Apply does not perform those full
 encodes, so successful Apply does not guarantee a later Save fits. See the
-[storage limits and refusal behavior](native-project-storage.md#designator-locks).
+[storage limits and refusal behavior](formats/native-project-storage.md#designator-locks).
 New net and lineage-capture UUIDs from topology edits are provisional: Apply
 can allocate different UUIDs even at the same revision. Adopting legacy storage
 persists the deterministic circuit-use and sheet-occurrence compatibility UUIDs
@@ -401,16 +439,18 @@ Inspection reports `designator_locked` even when false. Automatic annotation and
 its skipped-item report are not implemented yet; the engine's
 `PartInstance::can_annotate_designator()` predicate exposes this lock policy for
 that implementation. There is no separate unit-letter lock. See the
-[storage contract](native-project-storage.md#designator-locks).
+[storage contract](formats/native-project-storage.md#designator-locks).
 
 ### Complete loose packages
 
 To group equivalent loose units, opt in through the headless or live MCP
-[`schematic.complete_packages`](mcp.md#native-part-definitions-and-quantities)
+[`schematic.complete_packages`](automation/part-commands.md#native-part-definitions-and-quantities)
 command. Preview with `dry_run: true` before applying. Locked owners stay as
 placed; ordinary placement does not complete packages automatically.
 
 ## Inspect a board beside its schematic
+
+[![Schematic and PCB Layout open side by side on the same LED flasher project.](book/images/split.png)](book/images/split.png)
 
 Generate an original example into a directory that does not already exist. This
 command uses a relative path beside your checkout, which works the same in
@@ -426,9 +466,8 @@ resistor, a two-pin connector, two connections and two generic footprint
 placements. It draws no board outline and is an inspection fixture, not a
 fabrication-ready board. The generic placements have no assigned package, so each
 footprint appears only as pad-center markers, without copper pad shapes, body
-outlines, courtyards or silkscreen. The [sensor node demo](../examples/README.md)
-and [transistor flasher](../examples/flasher.md) described at the end of this
-section show complete packages.
+outlines, courtyards or silkscreen. The [transistor flasher](../examples/flasher.md)
+described below shows complete packages.
 
 Click the workspace tile and choose **PCB layout** to switch the focused pane.
 To select several footprints, start a drag on empty canvas. Dragging left to right
@@ -526,11 +565,10 @@ made during that move; both the schematic and PCB views share that history.
 Save and reopen the folder/archive to check the stored position and orientation.
 A concurrent edit or a change of focused view cancels unfinished input.
 
-The [sensor node demo](../examples/README.md) contains a small MCU, an I²C
-temperature sensor, two status LEDs and a routed two-layer board. The
-[transistor flasher](../examples/flasher.md) is a second example. Its pinned SMD packages include rounded copper pads, body outlines,
-courtyards and silkscreen. Older generic
-placements retain pad-center markers; opening them does not assign a package.
+The [transistor flasher](../examples/flasher.md) is a routed two-layer board.
+Its pinned SMD packages include rounded copper pads, body outlines, courtyards
+and silkscreen. Older generic placements retain their pad-center markers when
+you open the project.
 Board-wide text height, stroke width and pad clearance are in **Board setup →
 Silkscreen**, where **Apply board setup** applies them together with any staged layer
 or stackup edits. A new setup starts from a two-layer 1.6 mm FR-4 draft with
@@ -552,8 +590,10 @@ save/reopen retains the package and mapping offline. The chooser also supports
 assigning an unassigned component directly from PCB layout. On a board with
 recorded accepted state, changing a placed package records a proposal for the
 next reviewed update. See the
-[footprint contract](footprint-library.md#assigning-and-placing-a-package) for
+[footprint contract](libraries/footprint-library.md#assigning-and-placing-a-package) for
 mapping constraints and source limits.
+
+[![Assign Footprint shows Resistor 0402 and maps terminal 1 to pad 1 and terminal 2 to pad 2.](book/images/footprint-assignment.png)](book/images/footprint-assignment.png)
 
 Click a placed reference designator to select its text and open **Properties**.
 The owning footprint highlights in lighter layer colors, and a dashed leader
@@ -581,8 +621,11 @@ Cancellation retains accepted assignments; reopen Update PCB and choose
 Compatible pad mappings are preselected, including named terminals. The starter
 LED defaults to terminal 1 (Anode) → pad 2 and terminal 2 (Cathode) → pad 1 from
 revision-qualified library data. Saved package mappings take precedence, and
-you can change any default before assigning. The report includes full mapping and connection changes;
-Show filters control visibility while totals always count every warning/error.
+you can change any default before assigning. Click a change message to reveal its
+parts in open schematic and PCB panes without approving the update. Only existing
+footprints can be highlighted on the PCB. The report includes full mapping and
+connection changes; Show filters control visibility while totals always count
+every warning/error.
 Turn off **Place new footprints after updating** to keep the updated report open
 and place later. **Copy report** includes all message categories.
 **Close** leaves an unapplied review unchanged, while board creation/current-state
@@ -606,10 +649,13 @@ closure across drawings, edge clearance or manufacturing validity.
 The interactive route tool supports straight segments only. `pcb.set_arc_tracks`
 replaces the board's complete list of exact circular records in the open project.
 Save the project separately to write those changes to disk. Boards containing
-arcs display an unsupported-geometry explanation instead of an incomplete PCB
-view; DRC, queries, clipboard and fabrication refuse them.
-See [circular copper records](circular-copper-records.md) before trying that
-storage command. Undo or remove the records to resume ordinary PCB editing.
+arcs support viewing and navigation in PCB Layout when they have no saved teardrop
+intents. A board containing both displays an unsupported-geometry notice.
+The shared clearance query and DRC check arcs on their copper layers. Canvas
+editing, clipboard, default fabrication exports and recipes that select copper
+layers remain unavailable on arc boards. See
+[circular copper records](pcb/circular-copper-records.md) for the command and
+supported operations. Undo or remove the records to resume ordinary PCB editing.
 
 To route a track, activate a copper layer and press **X**. The crosshair follows
 the pointer, and the target marker shows nearby grid points and copper contacts.
@@ -625,11 +671,14 @@ opens a sparse definition: check a dimension to give the class an opinion, or le
 it unchecked to inherit defaults. Save class commits one undoable edit. Classes
 can be authored in a schematic-only project; they do not create a board.
 
+To declare a net's or class's working voltage, use the **Working voltage** page in
+**Analyze → Rules** or the [electrical intent commands](formats/electrical-intent.md).
+
 Select a schematic wire, net label or PCB track/via and choose **Net rules…** in
 Properties, or use the **Effective net rules** page in Rules to search for a current net.
 Check the classes to assign and choose **Assign classes**. The page shows effective
 hard limits, routing preferences, conflicts, rule IDs/revisions and assignment
-origins. Naming a net does not classify it. See the [editor workflow](net-class-editor.md)
+origins. Naming a net does not classify it. See the [editor workflow](pcb/net-class-editor.md)
 for supported targets and the shared MCP commands.
 
 **Board Setup → Design rules** embeds **Board defaults** and **Net classes** as
@@ -642,17 +691,20 @@ window.
 dimension drawings as the class editor. Clear **Use built-in
 defaults** to author values, then Apply; checking it restores built-in values.
 New routes use those preferences while existing copper keeps its dimensions.
-See [board rules](board-rules.md) for overrides and sources. Starting a route on classified copper adopts that
+See [board rules](pcb/board-rules.md) for overrides and sources. Starting a route on classified copper adopts that
 net's preferred width unless you selected an explicit ribbon width, and uses its
 clearance halo. Explicit changed widths/vias must meet
 applicable hard limits, and unresolved defaults report an error without creating
 copper. `pcb.route_rules` inspects a contact's dimensions, sources and conflicts;
-see the [consumer contract](net-class-consumers.md).
+see the [consumer contract](formats/net-class-consumers.md).
 
 Run **Analyze → DRC** to check the board. The check shows its current stage while
 pan and zoom remain available. **Cancel check**, **Esc** or leaving the view stops
 unfinished work; **Run again** replaces it with a check of the current revision.
-Edits and project reopening invalidate unfinished reports.
+Edits and project reopening invalidate unfinished reports. Click a current finding
+to center its marker; if it names pads or footprints, their parts are also
+highlighted in open PCB and schematic views. Run the check again before navigating
+from an out-of-date result.
 
 Pad clearance is measured against the
 resolved circular, oval, rounded-rectangle or rectangular copper contour, including
@@ -671,14 +723,14 @@ Share the entire project folder or its `.pc` archive, rather than the entry
 point alone. Used symbol definitions are pinned so the recipient does not need
 your source library. The folder is the Git-friendly working form; opening and
 saving a current project without edits preserves its document bytes. The
-[storage guide](native-project-storage.md) explains the compatibility break and failed
+[storage guide](formats/native-project-storage.md) explains the compatibility break and failed
 or interrupted saves.
 
 Selected tracks and vias brighten in their copper colors, like footprint pads,
 and have a **Lock** choice in Properties. **Locked** keeps
 them selectable while protecting geometry and sizes from edits; unlock them
 before moving, reshaping or deleting them. Copy/duplicate retain locks, and Cut
-refuses protected copper. See the [lock policy](pcb-layout-workflow.md#fixed-tracks-and-vias)
+refuses protected copper. See the [lock policy](pcb/locks.md#fixed-tracks-and-vias)
 for mixed selections and indirect footprint/segment changes.
 
 To remove one arm from a routed connection without deleting the rest of the net,
@@ -688,7 +740,7 @@ to see which tracks and vias would be removed.
 ## Try the same project through MCP
 
 For repeatable UI demonstrations in the native app, the live connection can
-[locate controls and send ordinary input](ui-automation.md). Start with
+[locate controls and send ordinary input](automation/ui-automation.md). Start with
 `ui.handles` for the intended window, send a named `ui.click`, and wait for its
 completion ticket through `ui.inspect` before continuing.
 
@@ -706,14 +758,14 @@ in a terminal waits for MCP input; it is not an interactive command prompt.
 Headless edits change only that process's in-memory session. They do not edit an
 open GUI window or save back to the file. For a review that must not edit even
 that snapshot, add `--read-only` to the headless arguments. See
-[headless MCP](mcp.md#headless-mcp) for scope discovery and refusal details.
+[headless MCP](automation/headless-mcp.md#headless-mcp) for scope discovery and refusal details.
 
 To read back a connectivity export, call `execute` with
 `{"command":"project.export_netlist","params":{}}`. Take the text from
 `netlist.files[0].contents` in the reply, then call `execute` with
 `command: "project.compare_netlist"` and that text as `params.netlist`.
 The comparison returns counts, connectivity differences and annotation notes
-without changing the revision or Undo history. See the [JSON netlist guide](netlist-format.md#comparing-a-file-with-the-design)
+without changing the revision or Undo history. See the [JSON netlist guide](formats/netlist-format.md#comparing-a-file-with-the-design)
 for accepted-board files, net identity and input limits.
 
 For the new layer/stackup foundation, use `describe_command` with
@@ -726,11 +778,11 @@ copy with the current revision to rename layers or specify `thickness_nm`.
 Unspecified thickness stays unknown, and undo restores the previous setup.
 The same command accepts project-local custom material definitions, sourced Tg
 and Dk/Df reports, and core or ordered prepreg construction. Use the discovered
-schema and [material contract](board-materials.md) for the exact fields and units;
+schema and [material contract](pcb/board-materials.md) for the exact fields and units;
 material references pin both ID and revision. Updating a retained material
 definition requires a new revision and explicit reference changes.
 The Board setup dialog uses these same commands; live and headless MCP share them.
-The [representation plan](pcb-representation.md) describes the remaining work.
+The [representation plan](design/pcb-representation.md) describes the remaining work.
 
 For the open desktop window instead, choose **Help → Connect AI assistants… →
 Enable local connection** and copy its configuration into your MCP client. If
@@ -774,13 +826,16 @@ and latest addresses, source status and diagnostics. This is read-only: it does
 not refresh a library, change geometry or adopt a revision. Missing sources are
 unknown, and available does not imply compatible. Native parts compare the owning
 part rather than separately updating its drawing dependencies. See
-[query available revisions](native-library-sources.md#query-available-revisions)
+[query available revisions](libraries/native-library-sources.md#query-available-revisions)
 for the result contract. For one placed instance, pass the reported `board`
 and `part_instance` to `library.preview_footprint_revision`. The
-[pad preview](native-library-sources.md#preview-footprint-pad-changes) shows what
+[pad preview](libraries/native-library-sources.md#preview-footprint-pad-changes) shows what
 would change and which straight track ends or through vias would lose contact;
-standalone circular track ends are not checked. Nothing is applied; pad map
-resolution and adoption remain future work.
+standalone circular track ends are not checked. Nothing changes until you
+[apply the reviewed revision](libraries/native-library-sources.md#apply-a-reviewed-footprint-revision)
+with `pcb.apply_footprint_revision`. Pass the successful unfiltered preview's
+board, instance, revision and acceptance digest plus a complete terminal map.
+Tracks and vias stay in place, so run the board design checks after adoption.
 
 To find where an exact revision is used in the open project, select that item in
 Parts Library and click **Where used** in Preview. From MCP, pass its exact
@@ -790,8 +845,15 @@ address (replace these example values with your library item's address):
 {"command":"library.where_used","params":{"library":"parts-demo","kind":"footprint","definition":"resistor-0603","definition_revision":1},"inspect":false}
 ```
 
-See [where-used](native-library-sources.md#find-where-a-revision-is-used) for
+See [where-used](libraries/native-library-sources.md#find-where-a-revision-is-used) for
 what counts as a use and how to distinguish assignments from board placements.
+
+If a loaded source has a publisher lifecycle assertion, use
+[`library.lifecycle_assertion`](libraries/native-library-sources.md#lifecycle-assertions)
+with its exact assertion revision. Pass the returned digest and the project
+revision to `project.adopt_lifecycle`; `dry_run: true` previews the assessment
+without editing. `project.inspect_lifecycle` works offline after adoption. This
+changes lifecycle metadata, not the definition selected by the placed part.
 
 For multiple-sheet projects, take the desired sheet UUID from `inspect_project`
 and include it as `sheet` in schematic edits and footprint placement. Use
@@ -863,7 +925,7 @@ means missing association or evidence (for example, no open project or no matchi
 placed copy), not a known no-net/no-package result. Only the library draft
 changes, in one Undo step. Cancel leaves both documents alone. To associate nets,
 edit the same published identity/revision used by the project; **Edit copy** does
-not infer that association. See [pin renumbering](properties-and-library-editors.md#review-pin-renumbering).
+not infer that association. See [pin renumbering](libraries/properties-and-library-editors.md#review-pin-renumbering).
 
 On desktop, **Parts Library → New → Library** creates a writable native folder.
 Create a symbol or footprint and publish it to that collection first, or choose an
@@ -888,7 +950,7 @@ a placed item, return to the project, select one symbol or footprint and use
 **Libraries → Edit copy**. To create another definition, use **Library → New**
 inside its editor. Forking and authoring leave the source and placed copies unchanged. Applying the resulting
 definition to a project is follow-up work; see the
-[editor notes](properties-and-library-editors.md#authoring-basics) for scope.
+[editor notes](libraries/properties-and-library-editors.md#authoring-basics) for scope.
 
 ## Inspect accepted board connections
 
@@ -903,7 +965,7 @@ that view, and the status bar reports airwires and missing endpoints. Schematic
 changes affect those connections after a reviewed board update accepts them;
 footprint moves and rotations update the displayed geometry immediately. These
 lines show logical connections and do not establish routed copper or fabrication
-readiness; see [accepted board connections](board-ratsnest.md).
+readiness; see [accepted board connections](pcb/board-ratsnest.md).
 
 ### Copying PCB groups
 
@@ -913,20 +975,19 @@ Copy, Cut, Paste and Duplicate; keyboard shortcuts match the schematic. Copied
 footprints duplicate their schematic counterparts too, so PCB Paste Options
 shows the destination sheet and schematic anchor for each source circuit.
 Same-project Cut/Paste can reuse the original unplaced components. Review the
-[clipboard guide](clipboard.md) for layer mapping, named nets and relocation.
+[clipboard guide](schematic/clipboard.md) for layer mapping, named nets and relocation.
 
 Ctrl+Shift+X (macOS: Command+Shift+X) starts the standalone via tool. On native
 non-Latin layouts, it uses physical X when the logical character has no key
 mapping; Windows Shift+Delete remains Cut.
 
-With a configured board, a closed Board Outline and a resolvable placement origin,
-**Manufacture → Fabrication → Outputs** generates one ZIP without editing the design.
-The embedded `manifest.json` lists Gerber and drill member byte sizes and SHA-256.
-If the board has circular non-plated holes, the ZIP includes `-NPTH.drl`
-separately from the plated `-PTH.drl` file.
-Desktop can replace the same ZIP on re-export; cancellation, a busy output worker or
-destination errors can prevent a successful save. In the browser, Outputs requests
-one download; check that your browser saved it.
+In PCB Layout, open **Output Setup** from **Layout → Board** or **Manufacture →
+Fabrication**. Choose what to include and select **Generate ZIP**. You can save
+the settings as a project recipe for later use. The same form is available
+under **Manufacturing → Review → Package**. Gerber profile output uses closed
+Board Outline loops, and the embedded manifest records the byte size and SHA-256
+of every included file. Desktop asks where to save the ZIP, and the browser
+requests one download.
 
 For pads exported on a layer, round pads retain C flashes.
 R/O flashes require individually quarter-turn library and placement rotations and a
@@ -951,7 +1012,7 @@ library and Type in Browser, search its items, and select a row for Preview.
 folder. Remove leaves files intact, while Delete moves an eligible folder to
 system trash after confirmation. In the browser, added libraries need reopening
 after a reload. Projects keep their pinned copies. See the
-[native source guide](native-library-sources.md) for limits and source diagnostics.
+[native source guide](libraries/native-library-sources.md) for limits and source diagnostics.
 
 ## Create a reusable part
 
@@ -962,7 +1023,7 @@ record in the Parts Catalog to place it. A published generic part with a package
 can also receive an orderable manufacturer/MPN record through **Add orderable
 part**. These forms live in the Library workspace; drawing changes still use the
 Symbol and Footprint Editors. Unpublished part documents last for the current
-session, so publish finished work before closing. The [source guide](native-library-sources.md#generic-and-orderable-part-documents)
+session, so publish finished work before closing. The [source guide](libraries/native-library-sources.md#generic-and-orderable-part-documents)
 covers exact revisions, typed values and recovery.
 
 Generic library parts do not require a symbol. In Parts Library, use **Add
@@ -974,7 +1035,7 @@ create board-owned symbol-less instances.
 For standalone vias, choose **Via** and click its ribbon **Via net** to search for
 a current board net and confirm **Use net** before placing, or keep **Automatic**.
 Selected-via Properties uses the same search form to change or clear
-that assignment; [via net assignments](via-net-assignments.md) explains how intent
+that assignment; [via net assignments](pcb/via-net-assignments.md) explains how intent
 remains distinct from physical copper connections.
 
 ## Try copper-zone fill
@@ -991,12 +1052,13 @@ and choose **Fit board**. The front-copper zone connects three resistor pads wit
 thermal spokes while clearing their other pads. Move a footprint or zone and
 wait for automatic refill; **Layout → Board → Pour copper** requests another
 calculation. Change the selected zone's Connection to Solid or None in Properties
-to compare pad contact and airwires. See the [zone guide](copper-zone-outlines.md)
+to compare pad contact and airwires. See the [zone guide](pcb/copper-zone-outlines.md)
 for checking, worker failures and current output limits.
 
 **Layout → Board → Remove pours** (Ctrl+B, or Command+B on macOS) removes the
 copper while retaining zone outlines and settings; affected airwires return.
 **Pour copper** (B) restores the fill and resumes automatic refill after edits.
-Fabrication export is unavailable on boards with copper zones. Each zone belongs
+Fabrication export writes the poured copper into the copper Gerber files and is
+refused while copper is not poured for the current board. Each zone belongs
 to a chosen net and copper layer. Full-board zone generation from a layer's
 assigned default net is planned in #263.

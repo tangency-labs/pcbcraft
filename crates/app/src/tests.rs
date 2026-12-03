@@ -9,6 +9,9 @@ use serde_json::{Value, json};
 
 use super::*;
 
+mod annotation_review;
+#[cfg(not(target_arch = "wasm32"))]
+mod autosave;
 // The browser build has no Assistant, which both tests expect.
 #[cfg(not(target_arch = "wasm32"))]
 mod app_bar_utilities;
@@ -17,6 +20,7 @@ mod board_drawing;
 mod board_fill;
 pub(crate) use board_fill::board as fill_harness;
 mod board_layers;
+mod board_nudge;
 mod board_properties;
 mod board_ratsnest;
 mod board_tracks;
@@ -26,6 +30,7 @@ mod board_views;
 mod board_zones;
 #[cfg(not(target_arch = "wasm32"))]
 mod cli_open;
+mod component_table;
 mod designator_locks;
 #[cfg(not(target_arch = "wasm32"))]
 mod detached_editors;
@@ -33,26 +38,37 @@ mod display_units;
 mod editor_views;
 mod footprint_assignment;
 mod grab;
+mod grid_snap;
 mod grid_spacing;
 mod hierarchy;
 mod inspection_selection;
+mod issue_report;
+#[cfg(not(target_arch = "wasm32"))]
+mod kicad_import;
+#[cfg(not(target_arch = "wasm32"))]
+mod manufacturing;
 mod mirror;
 mod multiple_sheets;
 mod multiunit;
+mod net_appearance;
 mod net_labels;
 mod no_connect;
 mod optional_board;
 mod panel_docking;
 #[cfg(not(target_arch = "wasm32"))]
 mod recent_projects;
+mod redo_shortcut;
 mod ribbon;
 mod save_changes;
 mod selection_filters;
 mod selection_move;
 mod sheet_parameters;
+mod sheet_split;
+mod sheet_text;
 mod split_editors;
 mod symbol_overlap;
 mod tool_modes;
+mod wire_cleanup;
 mod zoom;
 
 /// Compare restored authored state while preserving the allocation metadata retained by Undo.
@@ -63,9 +79,6 @@ pub(crate) fn assert_same_content(expected: &Arc<pcbcraft_engine::Project>, actu
     let normalize = |documents: &mut pcbcraft_engine::persistence::Documents| {
         let mut entry: Value = serde_json::from_slice(&documents["project.json"]).unwrap();
         let watermark = entry.as_object_mut().unwrap().remove("numeric_id_high_water").and_then(|value| value.as_u64()).unwrap_or(0);
-        if entry["format"] == "pcbcraft-project/7" {
-            entry["format"] = json!("pcbcraft-project/6");
-        }
         documents.insert("project.json".into(), serde_json::to_vec(&entry).unwrap());
         watermark
     };
@@ -128,6 +141,22 @@ pub(super) fn dual_led_copy() -> (tempfile::TempDir, std::path::PathBuf) {
 /// ribbon's left edge, is first scrolled into view as a person would; fully visible controls are
 /// clicked at once, so no extra frame can change the UI.
 pub(super) fn click(harness: &mut Harness<'_, PcbApp>, label: &str) {
+    queue_click(harness, label);
+    harness.run();
+}
+
+/// Hover a point, then press and release the primary button there in one frame, as a native
+/// click arrives; the harness queue would otherwise split the two over separate frames.
+pub(super) fn same_frame_click(harness: &mut Harness<'_, PcbApp>, at: egui::Pos2) {
+    harness.hover_at(at);
+    harness.run();
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    harness.input_mut().events.extend([button(true), button(false)]);
+    harness.run();
+}
+
+/// Bring the named control into view and queue its click so the caller can wait for the result.
+pub(super) fn queue_click(harness: &mut Harness<'_, PcbApp>, label: &str) {
     let layout = label.strip_prefix("Arrangement ").filter(|name| *name != "name");
     if (layout.is_some() || label == "New arrangement") && harness.query_by_label(label).is_none() {
         harness.get_by_label("File").click();
@@ -147,7 +176,6 @@ pub(super) fn click(harness: &mut Harness<'_, PcbApp>, label: &str) {
         harness.run();
     }
     harness.get_by_label(label).click();
-    harness.run();
 }
 
 /// Select an actual ribbon tab when a Browser row has the same visible label.
@@ -234,9 +262,11 @@ fn the_empty_workspace_reports_no_project() {
 }
 
 /// The first frame shows the Home actions, and cancelling Open does not enter the empty editor.
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn startup_opens_home_and_cancelled_dialogs_leave_it_visible() {
     let mut harness = startup_harness();
+    harness.get_by_label(&format!("v{}", display_version()));
     new_project_tile(&harness);
     harness.get_by_label("Open Project");
     assert!(harness.state().session().project().is_none());
@@ -246,8 +276,9 @@ fn startup_opens_home_and_cancelled_dialogs_leave_it_visible() {
     assert!(harness.get_by_label("Save").accesskit_node().is_disabled());
 
     click(&mut harness, "Open Project");
-    harness.get_by_label("Project file or archive…");
-    click(&mut harness, "Cancel");
+    recent_projects::finish_file(&mut harness);
+    assert_eq!(harness.state().files.inspect(harness.state().session())["last"]["status"], "cancelled");
+    assert!(matches!(harness.state().dialog, Dialog::None));
     new_project_tile(&harness);
     assert!(harness.state().home);
     assert!(harness.state().session().project().is_none());
@@ -565,17 +596,9 @@ fn the_help_menu_holds_about_shortcuts_issues_and_ai_connection() {
     harness.get_by_label("Draw wire");
     click(&mut harness, "OK");
 
-    click(&mut harness, "Help");
-    harness.get_by_label("Report an Issue…").click();
-    harness.step();
-    assert!(
-        harness
-            .output()
-            .platform_output
-            .commands
-            .iter()
-            .any(|command| matches!(command, egui::OutputCommand::OpenUrl(url) if url.url == BUG_REPORT_URL))
-    );
+    choose(&mut harness, "Help", "Report an Issue…");
+    assert!(matches!(harness.state().dialog, Dialog::Report(_)));
+    click(&mut harness, "Close");
 
     choose(&mut harness, "Help", "Connect AI assistants…");
     assert!(matches!(harness.state().dialog, Dialog::LocalMcp { .. }));
@@ -583,21 +606,21 @@ fn the_help_menu_holds_about_shortcuts_issues_and_ai_connection() {
 }
 
 /// The workspace tile opens a picker that lists Schematic as current and the planned
-/// 3D/simulation workspaces as disabled rows. Clicking a planned row does nothing; Escape, a click outside and
+/// simulation workspace as a disabled row. Clicking it does nothing; Escape, a click outside and
 /// choosing Schematic each close the picker. Keys pressed in the picker don't reach the canvas.
 #[test]
 fn the_workspace_tile_opens_a_picker_with_planned_workspaces() {
     let mut harness = harness();
+    harness.set_size(egui::vec2(1000.0, 900.0));
+    harness.run();
     let picker_open = |harness: &Harness<'_, PcbApp>| harness.query_by_label("PCB Layout").is_some();
     click(&mut harness, "Choose workspace");
     assert!(picker_open(&harness));
     harness.get_by_label("Symbol and footprint definitions keep their own histories while schematic and PCB views share the project.");
-    for planned in ["3D render", "Simulate"] {
-        assert!(harness.get_by_label(planned).accesskit_node().is_disabled(), "{planned} is planned");
-    }
+    assert!(harness.get_by_label("Simulate").accesskit_node().is_disabled());
     assert!(!harness.get_by_label("Schematic").accesskit_node().is_disabled());
 
-    harness.get_by_label("3D render").click();
+    harness.get_by_label("Simulate").click();
     harness.run();
     assert!(picker_open(&harness), "a planned row doesn't close the picker");
     harness.key_press(Key::Escape);
@@ -683,17 +706,11 @@ fn integrated_titlebar_keeps_window_controls_accessible() {
     let title = harness.query_all_by_label("Two resistors").find(|node| node.rect().bottom() <= bar_bottom).unwrap();
     assert!(title.rect().width() < 120.0);
     let report = harness.get_by_label("Report a bug");
-    assert!(report.rect().right() < harness.get_by_label(&format!("v{VERSION}")).rect().left());
+    assert!(report.rect().right() < harness.get_by_label(&format!("v{}", display_version())).rect().left());
     report.click();
-    harness.step();
-    assert!(
-        harness
-            .output()
-            .platform_output
-            .commands
-            .iter()
-            .any(|command| { matches!(command, egui::OutputCommand::OpenUrl(url) if url.url == BUG_REPORT_URL) })
-    );
+    harness.run();
+    assert!(matches!(harness.state().dialog, Dialog::Report(_)));
+    click(&mut harness, "Close");
 
     harness.set_size(egui::vec2(320.0, 520.0));
     harness.run();
@@ -875,6 +892,10 @@ fn preferences_change_the_palette_and_the_scale_and_the_about_box_opens() {
     assert!(matches!(harness.state().dialog, Dialog::None));
     assert_eq!(harness.state().preferences().scale_percent, 125);
     choose(&mut harness, "Help", "About PCBCraft");
+    harness.get_by_label(&format!("PCBCraft {}", display_version()));
+    if let Some(revision) = BUILD_SHA {
+        harness.get_by_label(&format!("Commit {revision}"));
+    }
     harness.get_by_label("Close").click();
     harness.run();
     assert!(harness.query_by_label("Close").is_none());
@@ -1882,9 +1903,16 @@ mod live_mcp {
         click(&mut harness, "Close");
 
         let connection = (port, token);
-        let commands = payload(tool(&mut harness, connection, "list_commands", json!({})));
+        // The whole live catalog, the largest one, stays readable by agents whose clients move a
+        // text result over 50,000 characters to a file they cannot open (#636).
+        let listed = tool(&mut harness, connection, "list_commands", json!({"detail": false}));
+        let size: usize = listed["content"].as_array().unwrap().iter().map(|part| part["text"].as_str().unwrap().chars().count()).sum();
+        assert!(size < 40_000, "compact list_commands without a filter returned {size} characters");
+        let commands = payload(listed);
         let ids: Vec<&str> = commands.as_array().unwrap().iter().filter_map(|command| command["id"].as_str()).collect();
-        assert_eq!(ids.len(), pcbcraft_engine::catalog().len() + window_commands::window_catalog().len() + crate::ui_automation::catalog().len());
+        let live_engine = pcbcraft_engine::catalog().iter().filter(|command| !pcbcraft_engine::headless_only(command.id)).count();
+        assert_eq!(ids.len(), live_engine + window_commands::window_catalog().len() + crate::ui_automation::catalog().len());
+        assert!(!ids.contains(&pcbcraft_engine::kicad_import::IMPORT));
         for id in [
             MOVE_SYMBOL,
             pcbcraft_engine::DELETE_WIRE,
@@ -2356,9 +2384,10 @@ mod live_mcp {
         harness.state_mut().open_preferences();
         harness.run();
         let blocked = tool(&mut harness, connection, "execute", json!({"command": "view.fit", "params": {"view": 0}}));
-        assert!(blocked["content"][0]["text"].as_str().unwrap().contains("Finish the current dialog"), "{blocked}");
+        let text = blocked["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("The Preferences dialog is open") && text.contains("`preferences:cancel`"), "{blocked}");
         let blocked = tool(&mut harness, connection, "execute", json!({"command": pcbcraft_engine::DELETE_ITEMS, "params": {}}));
-        assert!(blocked["content"][0]["text"].as_str().unwrap().contains("Finish the current dialog"), "{blocked}");
+        assert!(blocked["content"][0]["text"].as_str().unwrap().contains("The Preferences dialog is open"), "{blocked}");
         harness.state_mut().dialog = Dialog::None;
         harness.run();
         let mut after = payload(tool(&mut harness, connection, "inspect_editor", json!({})));
@@ -2550,19 +2579,12 @@ fn assert_equivalent_sessions(actual: &Session, expected: &Session) {
     assert_eq!(a, b);
 }
 
-/// File and folder choices stay visible on narrow windows without opening an OS picker.
+/// Save As choices stay visible on narrow windows without opening an OS picker.
 #[test]
-fn project_location_and_save_choices_fit_a_narrow_window() {
+fn project_save_choices_fit_a_narrow_window() {
     let mut harness = harness();
     harness.set_size(egui::vec2(320.0, 520.0));
     harness.run();
-    harness.state_mut().dialog = Dialog::OpenLocation;
-    harness.run();
-    for label in ["Project file or archive…", "Project folder…", "Cancel"] {
-        let rect = harness.get_by_label(label).rect();
-        assert!(rect.left() >= 0.0 && rect.right() <= 320.0);
-    }
-    click(&mut harness, "Cancel");
     harness.state_mut().dialog = Dialog::SaveEncoding;
     harness.run();
     for label in ["Project folder…", "Packed project (.pc)…", "Cancel"] {

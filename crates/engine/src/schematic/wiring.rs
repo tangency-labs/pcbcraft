@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, OnceLock},
+};
 
 use serde_json::{Value, json};
 
@@ -34,7 +37,7 @@ impl PinNumber {
     }
 }
 
-/// An exact terminal on a symbol. Coincident coordinates never establish a connection.
+/// An exact terminal on a symbol, including each member of a shared contact.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Terminal {
     pub(crate) symbol: u64,
@@ -190,6 +193,7 @@ pub struct Connectivity {
     junctions: Vec<Vec<u64>>,
     interfaces: Vec<Vec<WireEndpoint>>,
     by_terminal: BTreeMap<Terminal, usize>,
+    overview_interfaces: OnceLock<Arc<BTreeMap<WireEndpoint, usize>>>,
 }
 
 impl Connectivity {
@@ -229,12 +233,12 @@ impl Connectivity {
         json!({"nets": nets, "unconnected": self.unconnected.iter().copied().map(Terminal::inspect).collect::<Vec<_>>()})
     }
 
-    /// Walk explicit endpoint identities; crossings and coincident distinct points stay separate.
+    /// Walk endpoint identities and shared symbol contacts; ordinary overlapping geometry stays separate.
     pub(crate) fn build(symbols: &[SymbolPlacement], wires: &[Wire]) -> Self {
         Self::build_linked(symbols, wires, std::iter::empty())
     }
 
-    /// Include explicit hierarchy edges without merging names or coincident coordinates.
+    /// Include caller-supplied edges and the electrical contacts declared by symbol definitions.
     pub(crate) fn build_linked(symbols: &[SymbolPlacement], wires: &[Wire], links: impl IntoIterator<Item = [WireEndpoint; 2]>) -> Self {
         let mut adjacency = BTreeMap::<WireEndpoint, Vec<WireEndpoint>>::new();
         for wire in wires {
@@ -245,6 +249,19 @@ impl Connectivity {
         for [from, to] in links {
             adjacency.entry(from).or_default().push(to);
             adjacency.entry(to).or_default().push(from);
+        }
+        // A version-7 symbol declares a shared contact when several pin appearances occupy
+        // one local point in its unit. The contact joins them even without a wire.
+        for symbol in symbols.iter().filter(|symbol| symbol.definition.format_version >= 7) {
+            let mut by_point = BTreeMap::new();
+            for (pin, def) in symbol.terminals().into_iter().zip(symbol.unit_definition().pins()) {
+                let end = WireEndpoint::Terminal(pin);
+                let key = (def.offset.x_nm, def.offset.y_nm);
+                if let Some(first) = by_point.insert(key, end) {
+                    adjacency.entry(first).or_default().push(end);
+                    adjacency.entry(end).or_default().push(first);
+                }
+            }
         }
         // Repeated appearances of the same logical terminal are electrical aliases, including
         // shared supply pins. Unit IDs and coordinates never establish separate physical pins.
@@ -300,7 +317,7 @@ impl Connectivity {
             interfaces.push(ports.into_iter().collect());
         }
         let names = vec![Vec::new(); nets.len()];
-        Self { nets, names, display_names: Vec::new(), junctions, interfaces, unconnected, by_terminal }
+        Self { nets, names, display_names: Vec::new(), junctions, interfaces, unconnected, by_terminal, overview_interfaces: OnceLock::new() }
     }
 }
 
@@ -357,13 +374,15 @@ impl Connectivity {
         self.names.get(index).map_or(&[], Vec::as_slice)
     }
     /// Iterate transient members for read-only presentation without a second graph traversal.
-    pub(crate) fn endpoints(&self, index: usize) -> impl Iterator<Item = WireEndpoint> + '_ {
-        self.nets[index]
-            .iter()
+    pub fn endpoints(&self, index: usize) -> impl Iterator<Item = WireEndpoint> + '_ {
+        self.nets
+            .get(index)
+            .into_iter()
+            .flatten()
             .copied()
             .map(WireEndpoint::Terminal)
-            .chain(self.interfaces[index].iter().copied())
-            .chain(self.junctions[index].iter().copied().map(WireEndpoint::Junction))
+            .chain(self.interfaces.get(index).into_iter().flatten().copied())
+            .chain(self.junctions.get(index).into_iter().flatten().copied().map(WireEndpoint::Junction))
     }
     /// Find a group from any endpoint, including label-only and free-wire groups.
     pub fn net_index_for_endpoint(&self, endpoint: WireEndpoint) -> Option<usize> {
@@ -371,6 +390,21 @@ impl Connectivity {
             WireEndpoint::Terminal(pin) => self.net_index_for(pin),
             WireEndpoint::Junction(id) => self.junctions.iter().position(|group| group.contains(&id)),
             _ => self.interfaces.iter().position(|group| group.contains(&endpoint)),
+        }
+    }
+    /// Look up the overview's terminals, labels and sheet pins. Build the interface index once
+    /// from the cached graph and share it between overview collection and anchor resolution.
+    pub(crate) fn overview_net_index(&self, endpoint: WireEndpoint) -> Option<usize> {
+        match endpoint {
+            WireEndpoint::Terminal(pin) => self.net_index_for(pin),
+            WireEndpoint::Junction(_) => None,
+            _ => self
+                .overview_interfaces
+                .get_or_init(|| {
+                    Arc::new(self.interfaces.iter().enumerate().flat_map(|(row, group)| group.iter().map(move |&end| (end, row))).collect())
+                })
+                .get(&endpoint)
+                .copied(),
         }
     }
     /// Derive deterministic names without storing a second persistent net identity.
@@ -416,5 +450,6 @@ impl Connectivity {
         self.display_names = display_names;
         self.junctions = junctions;
         self.interfaces = interfaces;
+        self.overview_interfaces = OnceLock::new();
     }
 }

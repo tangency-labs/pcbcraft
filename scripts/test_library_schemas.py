@@ -79,6 +79,39 @@ class LibrarySchemaTests(unittest.TestCase):
                 checker.validate([], [source])
             checker.validate([path], [])
 
+    def test_lifecycle_assertions_are_discovered_and_validated(self):
+        assertion = {"format": "pcbcraft-lifecycle-assertion/1",
+                     "address": {"library": "lifecycle-demo", "id": "drawing-assessment", "revision": 1},
+                     "target": {"library": "lifecycle-demo", "kind": "symbol", "id": "resistor", "revision": 1},
+                     "scheme": {"library": "pcbcraft", "id": "lifecycle", "revision": 1},
+                     "state": "released", "reason": "Drawing review completed",
+                     "provenance": {"publisher": "Lifecycle demo"}}
+        validator = self.checks[checker.FORMATS[assertion["format"]]]
+        validator.validate(assertion)
+        validator.validate({"assertions": [assertion], "policies": [{"scheme": assertion["scheme"], "states": [
+            {"id": "released", "label": "Released", "disposition": "released"}]}]})
+        for change in [{"format": "pcbcraft-lifecycle-assertion/2"}, {"reason": None}, {"unexpected_field": True},
+                       {"state": "Released"}, {"address": {**assertion["address"], "revision": 0}}]:
+            with self.subTest(change=change):
+                self.assertFalse(validator.is_valid({**assertion, **change}))
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary)
+            path = source / "lifecycle-assertions" / "drawing-assessment.r1.json"
+            path.parent.mkdir()
+            path.write_text(json.dumps(assertion))
+            checker.validate([], [source])
+            path.write_text(json.dumps({**assertion, "unknown": 1}))
+            with self.assertRaisesRegex(ValueError, "drawing-assessment.r1.json"):
+                checker.validate([], [source])
+            path.write_text(json.dumps(self.category))
+            with self.assertRaisesRegex(ValueError, "does not belong in lifecycle-assertions/"):
+                checker.validate([], [source])
+
+    def test_every_published_schema_has_an_identifier(self):
+        for path in sorted((ROOT / "docs/schemas").glob("*.schema.json")):
+            with self.subTest(path=path.name):
+                self.assertIsInstance(checker.read_json(path).get("$id"), str)
+
     def test_symbol_binding_is_explicit_and_versioned(self):
         validator = self.checks[checker.FORMATS["pcbcraft-symbol/3"]]
         validator.validate(self.symbol)
@@ -104,6 +137,23 @@ class LibrarySchemaTests(unittest.TestCase):
             changed = copy.deepcopy(symbol)
             changed["units"] = [symbol["units"][0]] * count
             self.assertFalse(self.checks[checker.FORMATS["pcbcraft-symbol/4"]].is_valid(changed))
+
+    def test_exact_pin_positions_and_pinless_units_require_version_six(self):
+        exact = copy.deepcopy(self.symbol)
+        exact["format"] = "pcbcraft-symbol/6"
+        exact["units"][0]["pins"][0]["at_nm"] = [-15000001, 750000]
+        validator = self.checks["urn:pcbcraft:schema:symbol"]
+        validator.validate(exact)
+        legacy = copy.deepcopy(exact)
+        legacy["format"] = "pcbcraft-symbol/5"
+        self.assertFalse(validator.is_valid(legacy))
+        exact["units"][0]["pins"][0]["at_nm"] = [100000001, 0]
+        self.assertFalse(validator.is_valid(exact))
+        exact["units"][0]["pins"] = []
+        exact["terminals"] = []
+        validator.validate(exact)
+        exact["format"] = "pcbcraft-symbol/5"
+        self.assertFalse(validator.is_valid(exact))
 
     def test_alternate_pin_functions_are_versioned_and_bounded(self):
         symbol = checker.read_json(ROOT / "examples/native-parts/symbols/dual-amplifier.json")
@@ -174,6 +224,42 @@ class LibrarySchemaTests(unittest.TestCase):
             package["mapping"]["1"] = pads
             self.assertFalse(validator.is_valid(value))
 
+    def test_model_record_holds_geometry_by_hash_and_only_a_canonical_source_frame(self):
+        validator = self.checks[checker.FORMATS["pcbcraft-model/1"]]
+        model = {"format": "pcbcraft-model/1", "library": "parts-demo", "id": "sot-23", "revision": 1,
+                 "name": "SOT-23 body", "license": "CC0-1.0",
+                 "source": {"kind": "original", "reference": "pcbcraft", "locator": "tests"},
+                 "redistribution": "allowed",
+                 "geometry": {"kind": "step", "sha256": "0" * 63 + "a", "size_bytes": 1024}}
+        validator.validate(model)
+        framed = copy.deepcopy(model)
+        framed["source_frame"] = {"up_axis": "y", "origin_offset": {"x_nm": 0, "y_nm": 0, "z_nm": -350000}}
+        validator.validate(framed)
+        invalid = [
+            ("placement", {"x_nm": 0}), ("bounds", [0, 0, 0]), ("unit", "mm"), ("scale", 1),
+            ("redistribution", "maybe"), ("geometry", {"kind": "glb", "sha256": "0" * 64, "size_bytes": 1}),
+            ("geometry", {"kind": "step", "sha256": "A" * 64, "size_bytes": 1}),
+            ("geometry", {"kind": "step", "sha256": "0" * 64, "size_bytes": 0}),
+            ("geometry", {"kind": "step", "sha256": "0" * 64, "size_bytes": 64 * 1024 * 1024 + 1}),
+            ("source_frame", {}), ("source_frame", {"up_axis": "z"}),
+            ("source_frame", {"origin_offset": {"x_nm": 0, "y_nm": 0, "z_nm": 0}}),
+            ("source_frame", {"origin_offset": {"x_nm": 100000001, "y_nm": 0, "z_nm": 0}}),
+            ("source_frame", {"unit": "mm"}),
+        ]
+        for field, value in invalid:
+            with self.subTest(field=field, value=value):
+                changed = copy.deepcopy(model)
+                changed[field] = value
+                self.assertFalse(validator.is_valid(changed))
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary)
+            (source / "models").mkdir()
+            (source / "models" / "sot-23.r1.json").write_text(json.dumps(model))
+            checker.validate([], [source])
+            (source / "models" / "wrong-kind.json").write_text(json.dumps(self.category))
+            with self.assertRaisesRegex(ValueError, "does not belong in models/"):
+                checker.validate([], [source])
+
     def test_duplicate_keys_are_rejected_before_validation(self):
         with self.assertRaisesRegex(ValueError, "Duplicate JSON key"):
             json.loads('{"field":1,"field":2}', object_pairs_hook=checker.distinct_object)
@@ -190,10 +276,192 @@ class LibrarySchemaTests(unittest.TestCase):
         program = "const cases=JSON.parse(require('fs').readFileSync(0,'utf8'));for(const c of cases){if(new RegExp(c.pattern).test(c.text)!==c.expected)throw new Error(JSON.stringify(c));}"
         subprocess.run(["node", "-e", program], input=json.dumps(cases), text=True, check=True, capture_output=True)
 
+    def test_lifecycle_text_rules_match_runtime_and_cross_language_regex(self):
+        validator = self.checks["urn:pcbcraft:schema:lifecycle:1"]
+        assertion = {
+            "format": "pcbcraft-lifecycle-assertion/1",
+            "address": {"library": "lifecycle-demo", "id": "drawing-assessment", "revision": 1},
+            "target": {"library": "lifecycle-demo", "kind": "symbol", "id": "resistor", "revision": 1},
+            "scheme": {"library": "pcbcraft", "id": "lifecycle", "revision": 1},
+            "state": "draft",
+            "reason": "é" * 4096,
+            "provenance": {"publisher": "é" * 256},
+        }
+        validator.validate(assertion)
+        policy = {
+            "scheme": {"library": "pcbcraft", "id": "lifecycle", "revision": 1},
+            "states": [{"id": "draft", "label": "é" * 256, "disposition": "draft"}],
+        }
+        assessments = {"assertions": [assertion], "policies": [policy]}
+        validator.validate(assessments)
+        for bad_reason in ["", " ", " Drawing review", "Drawing review ", "Drawing review\n", "Drawing review\r\n", "\ufeffA", "A\ufeff", "Drawing\nreview", "Drawing\treview", "A\x00B", "é" * 4097]:
+            changed = copy.deepcopy(assertion)
+            changed["reason"] = bad_reason
+            self.assertFalse(validator.is_valid(changed), repr(bad_reason))
+        for bad_short in ["", " ", " Released", "Released ", "Released\n", "Released\r\n", "\ufeffA", "A\ufeff", "Re\nleased", "A\x7fB", "é" * 257]:
+            changed = copy.deepcopy(assertion)
+            changed["provenance"]["publisher"] = bad_short
+            self.assertFalse(validator.is_valid(changed), repr(bad_short))
+            changed_assessments = copy.deepcopy(assessments)
+            changed_assessments["policies"][0]["states"][0]["label"] = bad_short
+            self.assertFalse(validator.is_valid(changed_assessments), repr(bad_short))
+        for bad_id in ["lifecycle-demo\n", "lifecycle-demo\r\n", "a\n"]:
+            for section in ("address", "target", "scheme"):
+                for field in ("library", "id"):
+                    changed = copy.deepcopy(assertion)
+                    changed[section][field] = bad_id
+                    self.assertFalse(validator.is_valid(changed), f"{section}.{field}={bad_id!r}")
+        for bad_state in ["draft\n", "draft\r\n", "released\n"]:
+            changed = copy.deepcopy(assertion)
+            changed["state"] = bad_state
+            self.assertFalse(validator.is_valid(changed), f"state={bad_state!r}")
+            changed_assessments = copy.deepcopy(assessments)
+            changed_assessments["policies"][0]["states"][0]["id"] = bad_state
+            self.assertFalse(validator.is_valid(changed_assessments), f"policy.state.id={bad_state!r}")
+        if shutil.which("node"):
+            lifecycle = json.loads((ROOT / "docs/schemas/lifecycle-v1.schema.json").read_text())
+            pattern = lifecycle["$defs"]["singleLineText"]["pattern"]
+            native_id = lifecycle["$defs"]["nativeId"]["pattern"]
+            state_id = lifecycle["$defs"]["stateId"]["pattern"]
+            cases = [
+                {"pattern": pattern, "text": value, "expected": ok}
+                for value, ok in [
+                    ("A", True), ("Drawing review", True), ("é" * 4096, True),
+                    ("", False), (" ", False), (" A", False), ("A ", False),
+                    ("A\n", False), ("Drawing review\n", False), ("Drawing review\r\n", False),
+                    ("\ufeffA", False), ("A\ufeff", False),
+                    ("A\nB", False), ("A\tB", False), ("A\x00B", False), ("A\x7fB", False),
+                ]
+            ] + [
+                {"pattern": pat, "text": value, "expected": ok}
+                for pat in (native_id, state_id)
+                for value, ok in [
+                    ("a", True), ("lifecycle-demo", True),
+                    ("a\n", False), ("lifecycle-demo\n", False), ("lifecycle-demo\r\n", False),
+                ]
+            ]
+            program = "const cases=JSON.parse(require('fs').readFileSync(0,'utf8'));for(const c of cases){if(new RegExp(c.pattern).test(c.text)!==c.expected)throw new Error(JSON.stringify(c));}"
+            subprocess.run(["node", "-e", program], input=json.dumps(cases), text=True, check=True, capture_output=True)
+
     def test_missing_checker_dependency_has_an_installation_hint(self):
         result = subprocess.run([sys.executable, "-S", str(ROOT / "scripts/check-library-schemas.py")], capture_output=True, text=True)
         self.assertEqual(result.returncode, 1)
         self.assertIn('pip install "jsonschema>=4.18"', result.stderr)
+
+    def part5(self):
+        """A valid /5 record built from the original /1 example, with one of each metadata field."""
+        value = copy.deepcopy(self.part)
+        value["format"] = "pcbcraft-part/5"
+        value["description"] = "Precision thin-film resistor"
+        value["keywords"] = ["precision", "thin film"]
+        value["links"] = [{"label": "Datasheet", "url": "https://example.invalid/ds.pdf"}]
+        return value
+
+    def test_part5_accepts_metadata_with_and_without_ratings(self):
+        self.assertIn("pcbcraft-part/5", checker.FORMATS)
+        part = self.part5()
+        validator = self.checks[checker.FORMATS["pcbcraft-part/5"]]
+        validator.validate(part)
+        part["terminal_ratings"] = {"1": {"supply_min": {"type": "quantity", "value": "4.5", "unit": "V"}}}
+        validator.validate(part)
+        # A metadata-only part needs no symbol, but its packages then carry no terminal map.
+        del part["terminal_ratings"]
+        del part["symbol"]
+        for package in part["packages"].values():
+            package["mapping"] = {}
+            package.pop("unconnected_pads", None)
+        validator.validate(part)
+        # Ratings still require the exact symbol they belong to.
+        part["terminal_ratings"] = {"1": {"supply_max": {"type": "quantity", "value": "36", "unit": "V"}}}
+        self.assertFalse(validator.is_valid(part))
+
+    def test_current_part_accepts_omitted_ratings_and_metadata(self):
+        validator = self.checks[checker.FORMATS["pcbcraft-part/6"]]
+        part = self.part5()
+        part["format"] = "pcbcraft-part/6"
+        part["terminal_ratings"] = {"1": {"supply_min": {"type": "quantity", "value": "4.5", "unit": "V"}}}
+        validator.validate(part)
+        for field in ("description", "keywords", "links"):
+            del part[field]
+            validator.validate(part)
+        invalid = copy.deepcopy(part)
+        del invalid["symbol"]
+        self.assertFalse(validator.is_valid(invalid))
+        invalid["packages"] = {}
+        self.assertFalse(validator.is_valid(invalid))
+        del part["terminal_ratings"]
+        validator.validate(part)
+        del part["symbol"]
+        self.assertFalse(validator.is_valid(part))
+        part["packages"] = {}
+        validator.validate(part)
+        part["keywords"] = []
+        self.assertFalse(validator.is_valid(part))
+
+    def test_legacy_part_schemas_still_reject_all_metadata(self):
+        for version in (1, 2, 4):
+            old = copy.deepcopy(self.part5())
+            old["format"] = f"pcbcraft-part/{version}"
+            if version == 4:
+                old["terminal_ratings"] = {"1": {"supply_min": {"type": "quantity", "value": "4.5", "unit": "V"}}}
+            validator = self.checks[checker.FORMATS[old["format"]]]
+            self.assertFalse(validator.is_valid(old), f"format {version} accepted metadata")
+            for field in ("description", "keywords", "links"):
+                del old[field]
+            validator.validate(old)
+            schema = checker.read_json(ROOT / f"docs/schemas/part-v{version}.schema.json")
+            self.assertFalse(schema["additionalProperties"])
+            for field in ("description", "keywords", "links"):
+                self.assertNotIn(field, schema["properties"])
+
+    def test_part5_bounds_and_metadata_ownership(self):
+        part = self.part5()
+        validator = self.checks[checker.FORMATS["pcbcraft-part/5"]]
+        for field in ("description", "keywords", "links"):
+            alone = copy.deepcopy(part)
+            for other in ("description", "keywords", "links"):
+                if other != field:
+                    del alone[other]
+            validator.validate(alone)
+        empty = copy.deepcopy(part)
+        for field in ("description", "keywords", "links"):
+            del empty[field]
+        self.assertFalse(validator.is_valid(empty))
+        for field, value in [
+            ("description", None), ("description", ""), ("description", "x" * 513),
+            ("description", "line\nbreak"),
+            ("keywords", None), ("keywords", []), ("keywords", [""]),
+            ("keywords", ["x" * 65]), ("keywords", ["k" for _ in range(17)]),
+            ("links", None), ("links", []),
+            ("links", [{"label": "", "url": "https://example.invalid"}]),
+            ("links", [{"label": "x" * 65, "url": "https://example.invalid"}]),
+            ("links", [{"label": f"L{i}", "url": "https://example.invalid"} for i in range(9)]),
+            ("links", [{"label": "Datasheet", "url": "https://example.invalid", "fetched": True}]),
+        ]:
+            with self.subTest(field=field, value=value):
+                changed = copy.deepcopy(part)
+                changed[field] = value
+                self.assertFalse(validator.is_valid(changed))
+        valid = copy.deepcopy(part)
+        valid["description"] = "x" * 512
+        valid["keywords"] = [f"k{i}" for i in range(16)]
+        valid["links"] = [{"label": f"L{i}", "url": "https://example.invalid"} for i in range(8)]
+        validator.validate(valid)
+
+    def test_part5_link_urls_are_http_only_and_whitespace_free(self):
+        part = self.part5()
+        validator = self.checks[checker.FORMATS["pcbcraft-part/5"]]
+        for url in ["ftp://example.invalid/x", "file:///tmp/x", "//example.invalid/x", "http://",
+                    "https://?x", "https://example.invalid/a b", "https://exa mple.invalid",
+                    "HTTP://example.invalid", "example.invalid", "x" * 2049]:
+            with self.subTest(url=url):
+                changed = copy.deepcopy(part)
+                changed["links"] = [{"label": "Datasheet", "url": url}]
+                self.assertFalse(validator.is_valid(changed))
+        for url in ["http://example.invalid", "https://example.invalid/a?b=1#c"]:
+            changed = copy.deepcopy(part)
+            changed["links"] = [{"label": "Datasheet", "url": url}]
+            validator.validate(changed)
 
 
 if __name__ == "__main__":

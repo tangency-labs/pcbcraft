@@ -11,6 +11,13 @@ pub fn button(ui: &mut Ui, label: impl Into<WidgetText>) -> Response {
     response
 }
 
+/// Publish a stable identity alongside the shared button's display label and enabled state.
+pub fn named_button(ui: &mut Ui, enabled: bool, label: impl Into<WidgetText>, handle: impl Into<String>) -> Response {
+    let response = enabled_button(ui, enabled, label);
+    crate::automation::publish(ui, &response, handle);
+    response
+}
+
 /// Compact command action using shared button styling and native small-button sizing.
 pub fn small_button(ui: &mut Ui, label: impl Into<WidgetText>) -> Response {
     let label = label.into();
@@ -34,6 +41,31 @@ pub fn collapsing<R>(
     title: &str,
     default_open: bool,
     open: Option<bool>,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
+    collapsing_control(ui, id, title, default_open, open, None, add)
+}
+
+/// Give a shared disclosure a stable caller-owned name.
+pub fn named_collapsing<R>(
+    ui: &mut Ui,
+    id: impl egui::AsIdSalt,
+    title: &str,
+    default_open: bool,
+    open: Option<bool>,
+    handle: String,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
+    collapsing_control(ui, id, title, default_open, open, Some(handle), add)
+}
+
+fn collapsing_control<R>(
+    ui: &mut Ui,
+    id: impl egui::AsIdSalt,
+    title: &str,
+    default_open: bool,
+    open: Option<bool>,
+    handle: Option<String>,
     add: impl FnOnce(&mut Ui) -> R,
 ) -> Option<R> {
     let id = ui.make_persistent_id(id);
@@ -80,6 +112,9 @@ pub fn collapsing<R>(
     let accessible_action = format!("{logical_verb} {title}");
     let mut arrow_ui = ui.new_child(egui::UiBuilder::new().id_salt(id.with("disclosure")).max_rect(arrow));
     let disclosure = panel_disclosure_button(&mut arrow_ui, arrow, expanded, &accessible_action, &action);
+    if let Some(handle) = handle {
+        crate::automation::publish(&arrow_ui, &disclosure, handle);
+    }
     if response.clicked() || disclosure.clicked() {
         state.toggle(ui);
     }
@@ -105,9 +140,25 @@ fn panel_disclosure_button(ui: &mut Ui, rect: egui::Rect, open: bool, accessible
     response.on_hover_cursor(egui::CursorIcon::PointingHand).backing_on_hover_text(tooltip_label)
 }
 
+/// Shared bounded multiline text input with an accessible label; the caller owns validation.
+pub fn text_area(ui: &mut Ui, label: &str, id: egui::Id, value: &mut String, rows: usize, limit: usize) -> Response {
+    kit::text_area(ui, label, id, value, rows, limit)
+}
+
 /// Render an enabled or disabled command action without changing its command ownership.
 pub fn enabled_button(ui: &mut Ui, enabled: bool, label: impl Into<WidgetText>) -> Response {
     ui.add_enabled_ui(enabled, |ui| button(ui, label)).inner
+}
+
+/// A command button sized to its label and drawn with the toolkit's form styling, so it reads as
+/// a button in a modal body as it does in forms and panels. Disabled buttons stay visible.
+/// `handle` is its stable live MCP target, like [`named_button`]'s.
+pub fn form_button(ui: &mut Ui, enabled: bool, label: &str, handle: impl Into<String>) -> Response {
+    let t = crate::Tokens::get();
+    let text = ui.painter().layout_no_wrap(label.to_owned(), egui::TextStyle::Button.resolve(ui.style()), t.text).size().x;
+    let response = bounded_button(ui, label, label, text.ceil() + 2.0 * t.space_12, enabled);
+    crate::automation::publish(ui, &response, handle);
+    response
 }
 
 /// Width-bounded command field with full accessible text; long labels truncate visually.
@@ -142,8 +193,14 @@ pub fn action(label: &str, primary: bool) -> impl Widget + '_ {
 
 /// Render a shared checkbox while retaining native change, focus and accessibility responses.
 pub fn checkbox(ui: &mut Ui, value: &mut bool, label: impl AsRef<str>) -> Response {
-    let response = kit::checkbox(ui, label.as_ref(), value);
-    crate::automation::publish(ui, &response, format!("checkbox:{}", label.as_ref()));
+    let label = label.as_ref();
+    named_checkbox(ui, value, label, format!("checkbox:{label}"))
+}
+
+/// Give an otherwise repeated checkbox its caller-owned automation identity.
+pub fn named_checkbox(ui: &mut Ui, value: &mut bool, label: &str, handle: impl Into<String>) -> Response {
+    let response = kit::checkbox(ui, label, value);
+    crate::automation::publish(ui, &response, handle);
     response
 }
 
@@ -231,7 +288,11 @@ impl Choice {
     pub fn show_ui<R>(self, ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<Option<R>> {
         let width = self.width.unwrap_or(ui.spacing().combo_width).min(ui.available_width().max(0.0));
         let mut inner = None;
-        let draw = |ui: &mut Ui| kit::bounded_dropdown_menu(ui, self.id, &self.selected, width, |ui| inner = Some(add(ui)));
+        let draw = |ui: &mut Ui| {
+            let response = kit::bounded_dropdown_menu(ui, self.id, &self.selected, width, |ui| inner = Some(add(ui)));
+            crate::shell::keep_dropdown_above(ui, &response);
+            response
+        };
         let response = if let Some(label) = &self.label {
             ui.horizontal(|ui| {
                 let label = ui.label(label);
@@ -246,6 +307,12 @@ impl Choice {
         }
         egui::InnerResponse { inner, response }
     }
+}
+
+/// One-line form warning with the toolkit's shared warning glyph and colour, so the icon and
+/// the words carry the message together. `key` names the line for scenario tests.
+pub fn warning(ui: &mut Ui, key: &str, label: &str) -> Response {
+    kit::check_status_line(ui, key, label, kit::CheckStatus::Warning)
 }
 
 /// Determinate operation progress using the pinned toolkit's accessible meter and tokens.

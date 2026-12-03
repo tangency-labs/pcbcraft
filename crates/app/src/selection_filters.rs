@@ -19,6 +19,8 @@ pub(super) struct Filters {
     pub sheets: bool,
     pub labels: bool,
     pub no_connects: bool,
+    /// Free text notes on schematic sheets.
+    pub text: bool,
     pub footprints: bool,
     pub tracks: bool,
     pub vias: bool,
@@ -37,6 +39,7 @@ impl Default for Filters {
             sheets: true,
             labels: true,
             no_connects: true,
+            text: true,
             footprints: true,
             tracks: true,
             vias: true,
@@ -68,6 +71,9 @@ impl Filters {
             .retain(|id| project.is_some_and(|p| p.net_labels().iter().any(|label| label.object_id() == *id && self.allows_net_label(label.style))));
         if !self.no_connects {
             selection.no_connects.clear();
+        }
+        if !self.text {
+            selection.texts.clear();
         }
         if !self.symbols {
             selection.symbols.clear();
@@ -123,7 +129,7 @@ impl Filters {
                 row("no_connects", "No connects", self.no_connects),
                 planned("graphics", "Graphics"),
                 planned("images", "Images"),
-                planned("text", "Text"),
+                row("text", "Text", self.text),
                 row("sheets", "Sheets", self.sheets),
                 planned("rule_areas", "Rule areas"),
             ],
@@ -165,6 +171,7 @@ impl PcbApp {
                 (Workspace::Schematic, "sheets") => &mut next.sheets,
                 (Workspace::Schematic, "labels") => &mut next.labels,
                 (Workspace::Schematic, "no_connects") => &mut next.no_connects,
+                (Workspace::Schematic, "text") => &mut next.text,
                 (Workspace::Board, "footprints") => &mut next.footprints,
                 (Workspace::Board, "tracks") => &mut next.tracks,
                 (Workspace::Board, "vias") => &mut next.vias,
@@ -194,9 +201,7 @@ impl PcbApp {
                 view.schematic.selected_leg = None;
                 view.schematic.whole_wire_drag = false;
             }
-            if !next.sheets {
-                view.schematic.selected_sheet_symbol = None;
-            }
+            view.schematic.selected_hierarchy = view.schematic.selected_hierarchy.filter(|(kind, _)| kind.allowed(next));
             if !next.footprints {
                 view.board.selection.clear();
                 view.board.reference = Default::default();
@@ -248,7 +253,7 @@ impl PcbApp {
             pcbcraft_chrome::workspace::panels::card_width(canvas, false),
             |ui| {
                 ui.add_enabled_ui(enabled, |ui| {
-                    changed = pcbcraft_chrome::selection_filters::controls(ui, &mut rows);
+                    changed = pcbcraft_chrome::selection_filters::controls(ui, id.0, &mut rows);
                 });
             },
         );

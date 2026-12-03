@@ -86,7 +86,7 @@ fn return_corner(path: &[Point]) -> Option<Point> {
 }
 
 /// A strictly positive collinear overlap; perpendicular crossings and point contact are excluded.
-fn overlap(a: &[Point], b: &[Point]) -> Option<(Point, Point)> {
+pub(super) fn overlap(a: &[Point], b: &[Point]) -> Option<(Point, Point)> {
     if a[0].y_nm == a[1].y_nm && b[0].y_nm == b[1].y_nm && a[0].y_nm == b[0].y_nm {
         let lo = a[0].x_nm.min(a[1].x_nm).max(b[0].x_nm.min(b[1].x_nm));
         let hi = a[0].x_nm.max(a[1].x_nm).min(b[0].x_nm.max(b[1].x_nm));
@@ -238,7 +238,13 @@ impl Edit {
             .copied()
             .find(|pin| matches!(pin, WireEndpoint::NetLabel(_)) || self.project.power_terminals().any(|(end, _, _)| end == *pin));
         if named.is_none() && pins.len() > 1 {
-            return Err(CommandError::InvalidParams("wire drop meets coincident component pins".into()));
+            let WireEndpoint::Terminal(first) = pins[0] else {
+                return Err(CommandError::InvalidParams("wire drop meets coincident component pins".into()));
+            };
+            if pins.iter().any(|end| !matches!(end, WireEndpoint::Terminal(pin) if pin.symbol == first.symbol)) {
+                return Err(CommandError::InvalidParams("wire drop meets coincident component pins".into()));
+            }
+            return Ok(Some(preferred.filter(|end| pins.contains(end)).unwrap_or(pins[0])));
         }
         if let Some(preferred) = preferred
             && ((named.is_some() && self.project.endpoint_position(preferred) == Some(point)) || pins.contains(&preferred))
@@ -806,6 +812,9 @@ impl Project {
         if matches!(target, Anchor::Free(_)) {
             return Err(CommandError::InvalidParams("attachment requires a pin, endpoint or wire segment".into()));
         }
+        if target.is_bus_label(self) {
+            return Err(CommandError::InvalidParams(crate::net_labels::BUS_WIRE_ENDPOINT_REFUSAL.to_owned()));
+        }
         let point = target.position(self).ok_or_else(|| CommandError::NotFound("attachment target does not exist".into()))?;
         let attachments = self.wire_attachment_policy();
         if let Some(source) = self.endpoint_position(WireEndpoint::Junction(junction)) {
@@ -837,7 +846,8 @@ impl Project {
     /// Preview one symbol's move and optional orientation together. Rotation is in quarter
     /// turns (0..=3); mirroring reflects left-to-right before that rotation. None preserves
     /// either value. Disconnection leaves old routes in place. Invalid bounds, orientation or
-    /// contacts fail atomically, and an unchanged pose is a no-op.
+    /// contacts fail atomically, as does a move whose attached wires would follow their pins over
+    /// another net's label; an unchanged pose is a no-op.
     #[allow(clippy::too_many_arguments)]
     pub fn transformed_symbol(
         &self,
@@ -868,8 +878,9 @@ impl Project {
         }
         let mut edit = Edit::new(self, revision);
         edit.pose_symbol(index, to, rotation, mirrored)?;
-        let moved = edit.finish(auto_heal)?;
-        moved.healed(self, revision, auto_heal)
+        let moved = edit.finish(auto_heal)?.healed(self, revision, auto_heal)?;
+        moved.check_followed_wires(self, &BTreeSet::new())?;
+        Ok(moved)
     }
 }
 

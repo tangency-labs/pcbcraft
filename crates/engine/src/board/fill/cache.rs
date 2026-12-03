@@ -20,6 +20,7 @@ pub(crate) struct Cache {
     nets: Weak<crate::nets::Registry>,
     classes: Weak<crate::net_classes::Catalog>,
     slot: Slot,
+    generation: u64,
     memo: Arc<Memo>,
 }
 impl Cache {
@@ -47,6 +48,7 @@ impl Cache {
             self.nets = Arc::downgrade(&project.net_registry);
             self.classes = Arc::downgrade(&project.net_classes);
             self.slot = Arc::default();
+            self.generation = self.generation.wrapping_add(1);
         }
         self.slot.clone()
     }
@@ -78,6 +80,17 @@ impl BoardView<'_> {
     pub fn filled_zones(self) -> Option<Result<Arc<Fill>, String>> {
         let cache = self.project().board_fill.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         (!cache.suppressed && cache.matches(self.project())).then(|| cache.slot.get().cloned()).flatten()
+    }
+
+    /// Capture a successful fill and its slot generation together. The generation changes on
+    /// repour independently of authored revision, and is scoped to this project's fill cache.
+    pub fn completed_zone_fill(self) -> Option<(u64, Arc<Fill>)> {
+        let cache = self.project().board_fill.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.suppressed || !cache.matches(self.project()) {
+            return None;
+        }
+        let fill = cache.slot.get()?.as_ref().ok()?;
+        (fill.board == self.target).then(|| (cache.generation, fill.clone()))
     }
 
     /// Drain the same calculation synchronously for explicit headless checking/refill. UI
@@ -155,7 +168,7 @@ impl Session {
                 None => serde_json::json!({"state":"pending"}),
                 Some(Err(message)) => serde_json::json!({"state":"unavailable","message":message}),
                 Some(Ok(fill)) => {
-                    serde_json::json!({"state":"ready","zones":fill.zones.iter().map(|z|serde_json::json!({"id":z.id,"net":z.net,"layer":z.layer,"islands":z.islands.len(),"dropped":z.dropped})).collect::<Vec<_>>(),"problems":fill.problems})
+                    serde_json::json!({"state":"ready","zones":fill.zones.iter().map(|z|serde_json::json!({"id":z.id,"net":z.net,"layer":z.layer,"islands":z.islands.len(),"dropped":z.dropped,"removed":z.removed})).collect::<Vec<_>>(),"problems":fill.problems})
                 }
             }
         };

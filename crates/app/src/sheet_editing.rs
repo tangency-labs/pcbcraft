@@ -47,6 +47,8 @@ impl PcbApp {
     /// errors editable. Cancel is inert; stale forms close without changing project or history.
     pub(super) fn sheet_dialog(&mut self, ctx: &egui::Context, mut edit: Edit) {
         let deletion = edit.command == DELETE_SHEET;
+        let sheet = edit.sheet.map_or_else(|| "new".to_owned(), |sheet| sheet.id().to_string());
+        let scope = format!("sheet_edit:{}:{}:{sheet}", edit.source.view().0, edit.command);
         let title = match edit.command {
             CREATE_SHEET => "New Sheet",
             RENAME_SHEET => "Rename Sheet",
@@ -56,10 +58,11 @@ impl PcbApp {
         let closing = shell::dialog(ctx, "sheet_dialog", title, |ui| {
             if deletion {
                 ui.label(format!("Delete sheet “{}”?", edit.text));
-                ui.label("Its symbols, wires, associated board footprints and connections to parent pins will be removed. Child sheets become top-level sheets. Undo restores them.");
+                ui.label("This removes the sheet’s symbols, wires and connections to parent pins. For parts that lose their last placed symbol, footprints are removed now or, if already accepted, when you apply Update PCB. Child sheets become top-level sheets. You can undo the deletion.");
             } else {
                 let label = ui.label("Name");
                 let field = ui.add(egui::TextEdit::singleline(&mut edit.text).desired_width(f32::INFINITY)).labelled_by(label.id);
+                pcbcraft_chrome::automation::publish(ui, &field, format!("{scope}:name"));
                 if !edit.focused {
                     field.request_focus();
                     edit.focused = true;
@@ -70,8 +73,9 @@ impl PcbApp {
                 ui.label(shell::error(error.as_str()));
             }
             ui.horizontal(|ui| {
-                submit |= pcbcraft_chrome::controls::button(ui, if deletion { "Delete Sheet" } else { "OK" }).clicked();
-                cancel = pcbcraft_chrome::controls::button(ui, "Cancel").clicked();
+                submit |=
+                    pcbcraft_chrome::controls::named_button(ui, true, if deletion { "Delete Sheet" } else { "OK" }, format!("{scope}:ok")).clicked();
+                cancel = pcbcraft_chrome::controls::named_button(ui, true, "Cancel", format!("{scope}:cancel")).clicked();
             });
         });
         if submit {

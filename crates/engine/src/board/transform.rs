@@ -82,11 +82,7 @@ pub(crate) fn require_unlocked_placements<'a>(
         let footprint = placement.ok_or_else(|| CommandError::NotFound("unknown footprint ID".into()))?;
         if footprint.locked {
             let id = footprint.id;
-            let reference = project
-                .components
-                .get(&footprint.component)
-                .map(|part| part.reference())
-                .or_else(|| project.board.baseline.as_ref()?.components.get(&footprint.component).map(|part| part.reference.as_str()));
+            let reference = footprint.reference_on(project);
             locked.push(match reference {
                 Some(reference) => format!("{reference} (footprint-{id})"),
                 None => format!("footprint-{id}"),
@@ -100,12 +96,63 @@ pub(crate) fn require_unlocked_placements<'a>(
     }
 }
 
-/// Physical extent of pads, courtyards, fabrication graphics and non-plated holes.
-/// Round a half-nanometer hole radius outward to contain the entire opening.
-/// Silkscreen, including the reference text, is left out so labels never shift an alignment.
-/// Falls back to its origin when it has no geometry.
+/// Preserve the historical envelope for ordinary pads and use physical copper for polygon lands.
 fn bounds(footprint: &super::view::FootprintView<'_>) -> [i64; 4] {
-    let points = footprint.pads.iter().flat_map(|pad| std::iter::once(pad.center).chain(pad.copper.into_iter().flatten())).chain(
+    copper_bounds(footprint, false)
+}
+
+/// Measure physical copper for reference alignment. Round outwards relative to the footprint
+/// origin so integer translation cannot change how a fractional core coordinate rounds.
+fn contour_bounds(footprint: &super::view::FootprintView<'_>) -> [i64; 4] {
+    copper_bounds(footprint, true)
+}
+
+/// Measure the resolved polygon lands and, for reference alignment, the other copper contours.
+/// Use the physical contour bounds for analytic and polygon lands. Ordinary lands use their corners unless all contours are requested.
+fn copper_bounds(footprint: &super::view::FootprintView<'_>, all_contours: bool) -> [i64; 4] {
+    let origin = footprint.position;
+    let relative = |p: Point| Point { x_nm: p.x_nm - origin.x_nm, y_nm: p.y_nm - origin.y_nm };
+    let points = footprint.pads.iter().flat_map(|pad| {
+        let extrema = pad.copper_lands().flat_map(|land| {
+            if !all_contours && !land.shape.is_polygon() && land.analytic_material().is_none() && !land.shape.uses_analytic_material() {
+                return land.corners;
+            }
+            let contour = if land.analytic_material().is_some() || land.shape.uses_analytic_material() {
+                let [left, top, right, bottom] = land.contour().bounds();
+                return [
+                    Point { x_nm: left.floor() as i64, y_nm: top.floor() as i64 },
+                    Point { x_nm: right.ceil() as i64, y_nm: bottom.ceil() as i64 },
+                    land.center,
+                    land.center,
+                ];
+            } else {
+                super::geometry::Contour::pad(
+                    relative(land.center),
+                    land.corners.map(relative),
+                    land.shape.map_polygon(relative),
+                    land.corner_radius_nm,
+                    land.size_nm,
+                )
+            };
+
+            let [left, top, right, bottom] = contour.bounds();
+            let min = Point { x_nm: origin.x_nm + left.floor() as i64, y_nm: origin.y_nm + top.floor() as i64 };
+            let max = Point { x_nm: origin.x_nm + right.ceil() as i64, y_nm: origin.y_nm + bottom.ceil() as i64 };
+            [min, max, min, max]
+        });
+        // Offsets of layer overrides are deliberate. The pad origin may lie outside their copper.
+        let polygon =
+            pad.shape.is_polygon() || pad.copper_overrides().iter().any(|(_, land)| land.as_ref().is_some_and(|land| land.shape.is_polygon()));
+        (!polygon).then_some(pad.center).into_iter().chain(extrema)
+    });
+    bounds_with_pad_points(footprint, points)
+}
+
+/// Include courtyard and fabrication geometry and non-plated openings, but not silkscreen
+/// (including reference text). Round a half-nanometer hole radius outward to contain the
+/// entire opening. Fall back to the placement origin when nothing contributes points.
+fn bounds_with_pad_points(footprint: &super::view::FootprintView<'_>, pad_points: impl Iterator<Item = Point>) -> [i64; 4] {
+    let points = pad_points.chain(
         footprint
             .graphics
             .iter()
@@ -117,6 +164,7 @@ fn bounds(footprint: &super::view::FootprintView<'_>) -> [i64; 4] {
         let Point { x_nm, y_nm } = hole.center;
         [Point { x_nm: x_nm - r, y_nm: y_nm - r }, Point { x_nm: x_nm + r, y_nm: y_nm + r }]
     }));
+    let points = points.chain(footprint.mechanical_slots.iter().flat_map(|slot| slot.extents()));
     let start = [footprint.position.x_nm, footprint.position.y_nm, footprint.position.x_nm, footprint.position.y_nm];
     let mut first = true;
     points.fold(start, |b, p| {
@@ -126,14 +174,14 @@ fn bounds(footprint: &super::view::FootprintView<'_>) -> [i64; 4] {
 }
 
 /// Displacements that align or distribute `boxes` (min x, min y, max x, max y). Top is the
-/// smallest board Y. Centers align on the middle of the whole selection's bounds, rounding
-/// half-nanometer centers downward consistently across zero so repeating alignment is a no-op.
+/// smallest board Y. Use the reference bounds if given, otherwise use the selection's extent.
+/// Half-nanometer centers round downward consistently across zero so repetition is a no-op.
 /// Distribution requires at least three boxes, keeps the physical outermost items fixed and
 /// makes the gaps between neighbors' bounds equal to integer precision. An overlapping selection
 /// that cannot retain its outer anchors and original span in this order is refused.
-fn alignment(mode: AlignMode, boxes: &[[i64; 4]]) -> Result<Vec<(i64, i64)>, CommandError> {
-    let min = |i: usize| boxes.iter().map(|b| b[i]).min().unwrap_or(0);
-    let max = |i: usize| boxes.iter().map(|b| b[i]).max().unwrap_or(0);
+fn alignment(mode: AlignMode, boxes: &[[i64; 4]], reference: Option<[i64; 4]>) -> Result<Vec<(i64, i64)>, CommandError> {
+    let min = |i: usize| reference.map_or_else(|| boxes.iter().map(|b| b[i]).min().unwrap_or(0), |b| b[i]);
+    let max = |i: usize| reference.map_or_else(|| boxes.iter().map(|b| b[i]).max().unwrap_or(0), |b| b[i]);
     Ok(match mode {
         AlignMode::Left => boxes.iter().map(|b| (min(0) - b[0], 0)).collect(),
         AlignMode::Right => boxes.iter().map(|b| (max(2) - b[2], 0)).collect(),
@@ -256,27 +304,24 @@ impl Session {
         let mut next = project.clone();
         let board = Arc::make_mut(&mut next.board);
         for footprint in board.footprints.iter().filter(|f| ids.contains(&f.id)) {
-            if let (Some(library), Some(mapping)) = (&footprint.library, &footprint.mapping) {
-                board.assignments.entry(footprint.component).or_insert_with(|| super::assignment::Assignment {
-                    unconnected_pads: footprint.unconnected_pads.clone(),
-                    component: footprint.component,
-                    library: library.clone(),
-                    definition: footprint.definition.clone(),
-                    definition_revision: footprint.definition_revision,
-                    mapping: mapping.clone(),
-                });
+            if let Some(owner) = footprint.schematic_owner()
+                && let std::collections::btree_map::Entry::Vacant(slot) = board.assignments.entry(owner)
+                && let Some(assignment) = super::assignment::Assignment::from_placement(footprint)
+            {
+                slot.insert(assignment);
             }
         }
         board.footprints.retain(|f| !ids.contains(&f.id));
-        board.by_component = board.footprints.iter().enumerate().map(|(i, f)| (f.component, i)).collect();
+        board.reindex_footprints();
         self.change(next)?;
         Ok(())
     }
 
     /// Align by bounds, distribute by bounds with fixed outer anchors, or distribute origins
     /// along one axis at a positive `pitch_nm` (two or more footprints). Track ends on moved
-    /// pads follow them. A selected locked placement, invalid input, an out-of-range result or
-    /// a new short leaves the board unchanged. An accepted request that moves nothing creates no edit.
+    /// pads follow them. An explicit reference footprint anchors edge or center alignment without
+    /// moving, regardless of its lock flag. A locked mover, invalid input, an out-of-range result
+    /// or a new short leaves the board unchanged. An accepted request that moves nothing creates no edit.
     pub(crate) fn align_footprints(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
@@ -292,7 +337,7 @@ impl Session {
 /// The caller must validate carried copper and contacts before adopting it.
 pub(super) fn alignment_candidate(project: &Project, params: &Value) -> Result<Option<(Project, std::collections::BTreeSet<String>)>, CommandError> {
     let mode = params["mode"].as_str().and_then(AlignMode::parse).ok_or_else(|| CommandError::InvalidParams("unknown alignment mode".into()))?;
-    let ids: Vec<u64> = params["footprints"]
+    let mut ids: Vec<u64> = params["footprints"]
         .as_array()
         .into_iter()
         .flatten()
@@ -303,7 +348,25 @@ pub(super) fn alignment_candidate(project: &Project, params: &Value) -> Result<O
     if pitch_nm.is_some() && !mode.distributes() {
         return Err(CommandError::InvalidParams("pitch_nm requires distribute_x or distribute_y".into()));
     }
-    let needed = if pitch_nm.is_some() { 2 } else { mode.minimum() };
+    let reference = params["reference_footprint"].as_str();
+    if let Some(reference) = reference {
+        if mode.distributes() {
+            return Err(CommandError::InvalidParams("reference_footprint is only for edge or center alignment".into()));
+        }
+        let reference = crate::schematic::wiring::parse_id(reference, "footprint-")
+            .ok_or_else(|| CommandError::InvalidParams("reference_footprint must be a footprint ID".into()))?;
+        ids.retain(|id| *id != reference);
+        if ids.is_empty() {
+            return Err(CommandError::InvalidParams("select at least one footprint other than the reference".into()));
+        }
+    }
+    let needed = if reference.is_some() {
+        1
+    } else if pitch_nm.is_some() {
+        2
+    } else {
+        mode.minimum()
+    };
     if ids.len() < needed || ids.iter().collect::<std::collections::BTreeSet<_>>().len() != ids.len() {
         return Err(CommandError::InvalidParams(format!("{} needs at least {needed} different footprints", mode.name())));
     }
@@ -313,14 +376,21 @@ pub(super) fn alignment_candidate(project: &Project, params: &Value) -> Result<O
     let deltas = if let Some(pitch_nm) = pitch_nm {
         pitch_distribution(&project.board, &ids, mode, pitch_nm)?
     } else {
-        let wanted: std::collections::BTreeSet<String> = ids.iter().map(|id| format!("footprint-{id}")).collect();
-        let mut found: std::collections::BTreeMap<String, [i64; 4]> = view.footprints_for_ids(&wanted).map(|f| (f.id.clone(), bounds(&f))).collect();
+        let mut wanted: std::collections::BTreeSet<String> = ids.iter().map(|id| format!("footprint-{id}")).collect();
+        let mut found: std::collections::BTreeMap<String, [i64; 4]> = if let Some(reference) = reference {
+            wanted.insert(reference.to_owned());
+            view.footprints_for_ids(&wanted).map(|f| (f.id.clone(), contour_bounds(&f))).collect()
+        } else {
+            view.footprints_for_ids(&wanted).map(|f| (f.id.clone(), bounds(&f))).collect()
+        };
+        let reference =
+            reference.map(|id| found.remove(id).ok_or_else(|| CommandError::NotFound(format!("unknown reference footprint {id}")))).transpose()?;
         let boxes = ids
             .iter()
             .map(|id| found.remove(&format!("footprint-{id}")))
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| CommandError::NotFound("unknown footprint ID".into()))?;
-        alignment(mode, &boxes)?
+        alignment(mode, &boxes, reference)?
     };
     if deltas.iter().all(|delta| *delta == (0, 0)) {
         return Ok(None);

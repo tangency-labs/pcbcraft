@@ -14,7 +14,7 @@ fn a_startup_path_opens_the_project_without_a_picker() {
         let (_copy, project_json) = dual_led_copy();
         let path = if entry_point { project_json } else { project_json.parent().unwrap().to_owned() };
         let mut h = Harness::builder().with_size(egui::vec2(1000.0, 700.0)).build_eframe(|cc| PcbApp::new(cc).with_startup_project(path.clone()));
-        h.run();
+        h.step();
         finish_file(&mut h);
         assert_eq!(h.state().session.project().unwrap().name, "Dual LED · transistor flasher");
         assert!(!h.state().home, "the opened project replaces Home");
@@ -25,22 +25,158 @@ fn a_startup_path_opens_the_project_without_a_picker() {
     }
 }
 
+#[test]
+fn startup_live_mcp_serves_the_opened_project_and_the_dialog_revokes_it() {
+    use pcbcraft_mcp::{Backend, live::Remote};
+    use std::time::{Duration, Instant};
+
+    let (copy, project) = dual_led_copy();
+    let connection = copy.path().join("editor.json");
+    let mut h = Harness::builder().with_size(egui::vec2(1000.0, 700.0)).build_eframe(|cc| {
+        let mut app = PcbApp::new(cc).with_startup_project(project.clone());
+        app.set_startup_live_mcp(connection.clone());
+        app
+    });
+    h.step();
+    finish_file(&mut h);
+    assert!(h.state().session.project().is_some());
+    assert!(connection.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(connection.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    let mut remote = Remote::from_connection_file(&connection).unwrap();
+    let (send, replies) = std::sync::mpsc::channel();
+    std::thread::scope(|threads| {
+        threads.spawn(|| send.send(remote.call("project.inspect", json!({}))).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let project = loop {
+            h.step();
+            if let Ok(result) = replies.try_recv() {
+                break result.unwrap();
+            }
+            assert!(Instant::now() < deadline, "the live editor did not answer");
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        assert_eq!(project["project"], h.state().session.inspect()["project"]);
+    });
+
+    h.state_mut().dialog = Dialog::LocalMcp { error: None, copied: false };
+    // Lay out the dialog and process the click without waiting for the listener's repaints.
+    h.run_steps(2);
+    h.get_by_label("Disable connection").click();
+    h.step();
+    assert!(h.state().live_control.is_none());
+    assert!(!connection.exists());
+    assert!(remote.call("project.inspect", json!({})).is_err());
+}
+
+#[test]
+fn startup_live_mcp_preserves_an_existing_file_and_keeps_the_connection_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let connection = dir.path().join("editor.json");
+    std::fs::write(&connection, "existing file").unwrap();
+    let mut h = harness();
+    h.state_mut().set_startup_live_mcp(connection.clone());
+    h.run();
+    assert!(h.state().live_control.is_none());
+    assert_eq!(std::fs::read_to_string(connection).unwrap(), "existing file");
+    assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    assert!(h.state().message.as_deref().is_some_and(|message| message.contains("Could not start the local MCP connection")));
+    assert_eq!(h.state().startup_reports.len(), 1);
+}
+
+/// A board first shown after the schematic uses its own canvas to fit off-origin geometry.
+#[test]
+fn a_startup_project_fits_pcb_layout_when_first_shown() {
+    use pcbcraft_engine::{board::setup::LayerPurpose, schematic::Point};
+
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/dual-led.pc");
+    let mut session = pcbcraft_engine::Session::default();
+    session.open_snapshot(pcbcraft_storage::preview(&fixture).unwrap());
+    let project = session.project().unwrap();
+    let board = project.board_view(project.board_target().unwrap()).unwrap();
+    let layer = board.layers().iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let corners = [(0, 0), (120_000_000, 0), (120_000_000, 104_000_000), (0, 104_000_000)].map(|(x_nm, y_nm)| Point { x_nm, y_nm });
+    session
+        .apply(
+            pcbcraft_engine::ADD_DRAWING,
+            &json!({"layer":layer,"points":corners.map(|p| json!({"x_nm":p.x_nm,"y_nm":p.y_nm})),
+                "closed":true,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let archive = pcbcraft_engine::persistence::encode_packed(session.snapshot().unwrap()).unwrap();
+
+    for choice in ["PCB Layout", "Open PCB Layout beside current view"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("board.pc");
+        std::fs::write(&path, &archive).unwrap();
+        let mut h = Harness::builder().with_size(egui::vec2(1500., 900.)).build_eframe(|cc| PcbApp::new(cc).with_startup_project(path.clone()));
+        h.step();
+        finish_file(&mut h);
+        assert_eq!(h.state().views.active.workspace, Workspace::Schematic);
+        if choice != "PCB Layout" {
+            // A saved schematic arrangement can still be waiting for its first PCB paint.
+            let saved = serde_json::to_vec(&h.state().arrangement_snapshot().unwrap()).unwrap();
+            let app = h.state_mut();
+            app.views.restore_state(&serde_json::from_slice(&saved).unwrap(), &app.session).unwrap();
+            h.run();
+        }
+        click(&mut h, "Choose workspace");
+        click(&mut h, choice);
+        let views = &h.state().views;
+        let pcb = views.hosts[&views.main]
+            .layout
+            .visible_views()
+            .iter()
+            .filter_map(|id| views.view(*id))
+            .find(|view| view.workspace == Workspace::Board)
+            .unwrap();
+        let camera = &pcb.camera;
+        let rect = camera.painted_rect().unwrap();
+        for corner in corners {
+            let point = camera.screen(corner, rect);
+            assert!(rect.shrink(6.).contains(point), "{choice}: outline corner {point:?} is outside {rect:?}");
+        }
+        if choice == "PCB Layout" {
+            h.state_mut().views.active.camera.center_on(corners[0]);
+            let camera = h.state().views.active.camera.saved_state();
+            click(&mut h, "Choose workspace");
+            click(&mut h, "Schematic");
+            click(&mut h, "Choose workspace");
+            click(&mut h, "PCB Layout");
+            assert_eq!(h.state().views.active.camera.saved_state(), camera);
+        }
+        assert!(!h.state().files.dirty(&h.state().session));
+    }
+}
+
 /// A startup open of a path the loader refuses reports the ordinary open error in the status
 /// bar, keeps the app on Home with no project loaded, and leaves Home's actions working.
 #[test]
 fn a_failed_startup_open_keeps_home_usable() {
     let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join("gone");
-    let mut h = Harness::builder().with_size(egui::vec2(1000.0, 700.0)).build_eframe(|cc| PcbApp::new(cc).with_startup_project(missing.clone()));
-    h.run();
+    let connection = dir.path().join("editor.json");
+    let mut h = Harness::builder().with_size(egui::vec2(1000.0, 700.0)).build_eframe(|cc| {
+        let mut app = PcbApp::new(cc).with_startup_project(missing.clone());
+        app.set_startup_live_mcp(connection.clone());
+        app
+    });
+    h.step();
     finish_file(&mut h);
     assert!(h.state().home, "a failed startup open keeps Home");
     assert!(h.state().session.project().is_none());
+    assert!(h.state().live_control.is_none());
+    assert!(!connection.exists());
     assert!(!h.state().startup_open_pending, "the failed startup open consumed its terminal-report flag once");
     let message = h.state().message.clone().unwrap();
     assert!(message.contains("Could not open") && message.contains(&missing.display().to_string()), "status error: {message}");
-    // Home remains usable after the failure: its start card creates a project as ordinary.
-    click(&mut h, "New Schematic");
+    // Handle the click without requiring the editor to settle within the idle frame budget.
+    queue_click(&mut h, "New Schematic");
+    h.step();
     assert!(h.state().session.project().is_some());
     assert!(!h.state().home);
 }
@@ -105,7 +241,7 @@ fn parent_directory_and_unicode_archive_startup_paths_open() {
             assert_eq!(PcbApp::resolve_startup_path(path.clone()).as_os_str(), path.as_os_str());
         }
         let mut h = Harness::builder().with_size(egui::vec2(1000.0, 700.0)).build_eframe(|cc| PcbApp::new(cc).with_startup_project(path));
-        h.run();
+        h.step();
         finish_file(&mut h);
         assert_eq!(h.state().session.project().unwrap().name, "Dual LED · transistor flasher");
         assert!(!h.state().home);
@@ -134,7 +270,7 @@ fn windows_startup_roots_do_not_need_a_filesystem_lookup() {
 #[test]
 fn a_relative_startup_path_reaches_the_open_resolved() {
     let mut h = Harness::builder().with_size(egui::vec2(1000.0, 700.0)).build_eframe(|cc| PcbApp::new(cc).with_startup_project(".".into()));
-    h.run();
+    h.step();
     finish_file(&mut h);
     let message = h.state().message.clone().unwrap_or_default();
     assert!(!message.contains("Project file has no name"), "a relative startup path resolves before the open: {message}");
@@ -214,7 +350,7 @@ fn symlinked_folder_and_archive_startup_targets_open() {
         let link = root.parent().unwrap().join(if archive { "link.pc" } else { "link" });
         std::os::unix::fs::symlink(&target, &link).unwrap();
         let mut h = Harness::builder().with_size(egui::vec2(1000.0, 700.0)).build_eframe(|cc| PcbApp::new(cc).with_startup_project(link));
-        h.run();
+        h.step();
         finish_file(&mut h);
         assert!(h.state().message.is_none(), "{:?}", h.state().message);
         assert_eq!(h.state().session.project().unwrap().name, "Dual LED · transistor flasher");

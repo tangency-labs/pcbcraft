@@ -1,7 +1,7 @@
 //! View-local routing sizes and reusable numeric presets, independent of board setup profiles.
-use crate::{Dialog, PcbApp, ViewInput};
+use crate::{Dialog, PcbApp, ViewInput, editor_view::ViewId};
 use pcbcraft_chrome::{
-    controls, shell,
+    automation, controls, shell,
     units::{self, Unit},
     workspace,
 };
@@ -105,6 +105,14 @@ impl Size {
         }
     }
 
+    fn handle(self, view: ViewId) -> String {
+        let kind = match self {
+            Self::Width(_) => "width",
+            Self::Via(_) => "via",
+        };
+        format!("routing_size:{}:{kind}", view.0)
+    }
+
     /// Format paired values with the same unit and retain exact integers behind the display.
     fn label(self, unit: Unit) -> String {
         match self {
@@ -171,7 +179,12 @@ impl Edit {
 }
 
 /// Draw a themed ribbon dropdown and return a preset selection or a request for custom entry.
-fn picker(ui: &mut egui::Ui, title: &str, current: Size, presets: &Presets, unit: Unit, enabled: bool, compact: bool) -> Option<Option<Size>> {
+fn picker(ui: &mut egui::Ui, view: ViewId, current: Size, presets: &Presets, unit: Unit, enabled: bool, compact: bool) -> Option<Option<Size>> {
+    let title = match current {
+        Size::Width(_) => "Track / line width",
+        Size::Via(_) => "Via pad / drill",
+    };
+    let handle = current.handle(view);
     let mut action = None;
     workspace::ribbon_field(ui, title, compact, |ui| {
         ui.add_enabled_ui(enabled, |ui| {
@@ -180,16 +193,25 @@ fn picker(ui: &mut egui::Ui, title: &str, current: Size, presets: &Presets, unit
                 .width(ui.available_width())
                 .show_ui(ui, |ui| {
                     for size in presets.choices(current) {
-                        if ui.selectable_label(size == current, size.label(unit)).clicked() {
+                        let response = ui.selectable_label(size == current, size.label(unit));
+                        let name = match size {
+                            Size::Width(width) => format!("{handle}:preset:{width}"),
+                            Size::Via([pad, drill]) => format!("{handle}:preset:{pad}:{drill}"),
+                        };
+                        automation::publish(ui, &response, name);
+                        if response.clicked() {
                             action = Some(Some(size));
                         }
                     }
                     ui.separator();
-                    if controls::button(ui, "Custom…").clicked() {
+                    let custom = controls::button(ui, "Custom…");
+                    automation::publish(ui, &custom, format!("{handle}:custom"));
+                    if custom.clicked() {
                         action = Some(None);
                     }
                 })
                 .response;
+            automation::publish(ui, &response, &handle);
             response.accessible_name(title)
         })
         .inner
@@ -208,8 +230,9 @@ impl PcbApp {
         let unit = self.preferences.units;
         let width = Size::Width(self.views.active.board.tracks.width_nm);
         let via = Size::Via([self.views.active.board.tracks.via_diameter_nm, self.views.active.board.tracks.via_drill_nm]);
-        for (title, current) in [("Track / line width", width), ("Via pad / drill", via)] {
-            match picker(ui, title, current, &self.routing_presets, unit, enabled, compact) {
+        let view = self.views.active.id();
+        for current in [width, via] {
+            match picker(ui, view, current, &self.routing_presets, unit, enabled, compact) {
                 Some(Some(value)) => set_size(&mut self.views.active.board.tracks, value),
                 Some(None) => {
                     if let Some(source) = self.views.active.input(&self.session) {
@@ -225,10 +248,13 @@ impl PcbApp {
     /// Escape, backdrop dismissal and stale authority leave both its dimensions and presets alone.
     pub(super) fn routing_size_dialog(&mut self, ctx: &egui::Context, mut edit: Edit) {
         let via = matches!(edit.current, Size::Via(_));
+        let handle = edit.current.handle(edit.source.view());
         let (mut submit, mut cancel) = (false, false);
         let closing = shell::dialog(ctx, "routing_size", if via { "Custom Via Size" } else { "Custom Width" }, |ui| {
             let label = ui.label(if via { "Pad diameter" } else { "Width" });
             let response = ui.add(egui::TextEdit::singleline(&mut edit.first).desired_width(f32::INFINITY)).labelled_by(label.id);
+            let field = if via { "pad" } else { "value" };
+            automation::publish(ui, &response, format!("{handle}:{field}"));
             if !edit.focused {
                 response.request_focus();
                 edit.focused = true;
@@ -237,15 +263,21 @@ impl PcbApp {
             if via {
                 let label = ui.label("Drill diameter");
                 let response = ui.add(egui::TextEdit::singleline(&mut edit.second).desired_width(f32::INFINITY)).labelled_by(label.id);
+                automation::publish(ui, &response, format!("{handle}:drill"));
                 submit |= response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             }
-            ui.checkbox(&mut edit.save, "Save as preset");
+            let save = ui.checkbox(&mut edit.save, "Save as preset");
+            automation::publish(ui, &save, format!("{handle}:save_preset"));
             if let Some(error) = &edit.error {
                 ui.label(shell::error(error.as_str()));
             }
             ui.horizontal(|ui| {
-                submit |= controls::button(ui, "Use").clicked();
-                cancel = controls::button(ui, "Cancel").clicked();
+                let use_size = controls::button(ui, "Use");
+                let cancel_size = controls::button(ui, "Cancel");
+                automation::publish(ui, &use_size, format!("{handle}:use"));
+                automation::publish(ui, &cancel_size, format!("{handle}:cancel"));
+                submit |= use_size.clicked();
+                cancel = cancel_size.clicked();
             });
         });
         if closing || cancel {

@@ -122,7 +122,7 @@ fn creation_promotion_codec_and_history_are_atomic() {
     let encoded = encode_documents(p.clone()).unwrap();
     let board_path = p.board_document_path().unwrap();
     let doc: Value = serde_json::from_slice(&encoded[board_path.as_str()]).unwrap();
-    assert_eq!(doc["format"], "pcbcraft-board/20");
+    assert_eq!(doc["format"], crate::persistence::CURRENT_BOARD_FORMAT);
     assert_eq!(doc["zones"].as_array().unwrap().len(), 1);
     assert!(doc.get("fill").is_none());
     let reopened = decode_documents(&encoded).unwrap();
@@ -135,7 +135,7 @@ fn creation_promotion_codec_and_history_are_atomic() {
     edit(&mut s, DELETE_ZONES, json!({"zones":[id]})).unwrap();
     let remaining = encode_documents(s.snapshot().unwrap()).unwrap();
     let doc: Value = serde_json::from_slice(&remaining[board_path.as_str()]).unwrap();
-    assert_ne!(doc["format"], "pcbcraft-board/20");
+    assert_eq!(doc["format"], crate::persistence::CURRENT_BOARD_FORMAT);
     assert!(doc.get("zones").is_none());
 }
 
@@ -179,7 +179,7 @@ fn zones_preserve_placement_origins_in_both_creation_orders() {
         let docs = encode_documents(both.clone()).unwrap();
         let path = both.board_document_path().unwrap();
         let board: Value = serde_json::from_slice(&docs[path.as_str()]).unwrap();
-        assert_eq!(board["format"], "pcbcraft-board/21");
+        assert_eq!(board["format"], crate::persistence::CURRENT_BOARD_FORMAT);
         assert_eq!(board["zones"].as_array().unwrap().len(), 1);
         assert!(board["placement_origin"].is_object());
         assert_eq!(encode_documents(decode_documents(&docs).unwrap()).unwrap(), docs);
@@ -200,7 +200,7 @@ fn zones_preserve_placement_origins_in_both_creation_orders() {
         let zones_only = s.snapshot().unwrap();
         assert_eq!(zones_only.board.zones, vec![zone.clone()]);
         let encoded = encode_documents(zones_only).unwrap();
-        assert_eq!(serde_json::from_slice::<Value>(&encoded[path.as_str()]).unwrap()["format"], "pcbcraft-board/20");
+        assert_eq!(serde_json::from_slice::<Value>(&encoded[path.as_str()]).unwrap()["format"], crate::persistence::CURRENT_BOARD_FORMAT);
         s.apply("edit.undo", &Value::Null).unwrap();
         assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), docs);
         edit(&mut s, DELETE_ZONES, json!({"zones":[zone.id]})).unwrap();
@@ -208,7 +208,7 @@ fn zones_preserve_placement_origins_in_both_creation_orders() {
         assert_eq!(origin_only.board.placement_origin, origin);
         let encoded = encode_documents(origin_only).unwrap();
         let value: Value = serde_json::from_slice(&encoded[path.as_str()]).unwrap();
-        assert_eq!(value["format"], "pcbcraft-board/21");
+        assert_eq!(value["format"], crate::persistence::CURRENT_BOARD_FORMAT);
         assert!(value.get("zones").is_none());
         assert_eq!(encode_documents(decode_documents(&encoded).unwrap()).unwrap(), encoded);
         s.apply("edit.undo", &Value::Null).unwrap();
@@ -402,4 +402,25 @@ fn zone_count_and_codec_references_are_bounded() {
         changed.insert(path.clone(), serde_json::to_vec(&board).unwrap());
         assert!(decode_documents(&changed).is_err());
     }
+}
+
+/// Containment is exact: interior and edge points count, outside points and the notch of a
+/// concave outline do not. Cutouts and their edges are outside the zone.
+#[test]
+fn zone_outlines_contain_interior_and_edge_points_only() {
+    let p = |x: i64, y: i64| Point { x_nm: x, y_nm: y };
+    let zone = Zone {
+        id: Uuid::nil(),
+        layer: Uuid::nil(),
+        net: Uuid::nil(),
+        points: vec![p(0, 0), p(10, 0), p(10, 10), p(5, 5), p(0, 10)],
+        holes: vec![vec![p(3, 1), p(6, 1), p(6, 4), p(3, 4)]],
+        options: Options::default(),
+    };
+    for (at, inside) in [(p(2, 2), true), (p(5, 0), true), (p(10, 10), true), (p(5, 8), false), (p(11, 5), false), (p(-1, 0), false), (p(8, 6), true)]
+    {
+        assert_eq!(zone.contains(at), inside, "{at:?}");
+    }
+    assert!(!zone.contains(p(4, 2)), "cutout interior");
+    assert!(!zone.contains(p(3, 2)), "cutout edge");
 }

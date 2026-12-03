@@ -23,11 +23,8 @@ fn view_ribbon_buttons_have_consistent_sizes() {
             h.run();
             let button = h.get_by_label(fit).rect();
             assert_eq!(button.size(), expected);
-            let center = if workspace == Workspace::Board {
-                (button.center().x + h.get_by_label("View the board from below").rect().center().x) / 2.0
-            } else {
-                button.center().x
-            };
+            let last = if workspace == Workspace::Board { "View the board from below" } else { "Zoom to selection" };
+            let center = (button.center().x + h.get_by_label(last).rect().center().x) / 2.0;
             assert!((center - h.get_by_label("Navigate menu").rect().center().x).abs() <= 1.0);
         }
     }
@@ -203,10 +200,10 @@ fn pcb_tasks_are_grouped_on_separate_tabs() {
     for group in ["Place", "Route", "Clipboard", "Modify", "Board"] {
         h.get_by_label(&format!("{group} menu"));
     }
-    for tool in ["Assign and place component footprints", "Update PCB from schematic", "Board setup"] {
+    for tool in ["Assign and place component footprints", "Update PCB from schematic", "Board setup", "Configure fabrication outputs"] {
         assert!(!h.get_by_label(tool).accesskit_node().is_disabled());
     }
-    for tool in ["Run design rules check", "Measure distance", "Generate fabrication outputs", "View the board from below"] {
+    for tool in ["Run design rules check", "Measure distance", "View the board from below"] {
         assert!(h.query_by_label(tool).is_none(), "{tool} should have its own task tab");
     }
     click(&mut h, "Board setup");
@@ -248,7 +245,7 @@ fn pcb_tasks_are_grouped_on_separate_tabs() {
     h.key_press(Key::Escape);
     h.run();
     click(&mut h, "Manufacture");
-    h.get_by_label("Generate fabrication outputs");
+    h.get_by_label("Configure fabrication outputs");
     click(&mut h, "View");
     h.get_by_label("View the board from below");
     assert_eq!(h.state().session.inspect(), before);

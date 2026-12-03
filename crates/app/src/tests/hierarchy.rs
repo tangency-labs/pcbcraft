@@ -36,7 +36,7 @@ fn selection_filters_block_hierarchy_picks_and_hover_edits() {
     h.key_press(Key::E);
     h.run();
     assert!(matches!(h.state().dialog, Dialog::None));
-    assert!(h.state().views.active.schematic.selected_sheet_symbol.is_none());
+    assert!(h.state().views.active.schematic.selected_hierarchy.is_none());
     h.drag_at(origin);
     h.run();
     h.hover_at(origin + egui::vec2(30., 30.));
@@ -261,6 +261,57 @@ fn hierarchy_shortcuts_do_not_edit_an_old_component_selection() {
     assert_eq!(h.state().session.project().unwrap().symbols()[0].id(), symbol);
 }
 
+#[test]
+fn a_clicked_hierarchical_label_remains_selected_off_hover() {
+    let mut h = hierarchy_harness(1400.);
+    let revision = h.state().session.revision();
+    h.state_mut().run(engine::ADD_LABEL, &json!({"name":"Fan Power","direction":"output","x_nm":0,"y_nm":0,"expected_revision":revision}));
+    h.run();
+    let id = h.state().session.project().unwrap().hierarchical_labels()[0].id;
+    let grid = pcbcraft_engine::schematic::GRID_NM;
+    let text = screen(&h, Point { x_nm: 3 * grid, y_nm: 0 });
+    point_click(&mut h, text);
+    assert_eq!(h.state().views.active.schematic.selected_hierarchy, Some((crate::hierarchy::Kind::Label, id)));
+    let away = screen(&h, Point { x_nm: 0, y_nm: 4 * grid });
+    h.hover_at(away);
+    h.run();
+    h.key_press(Key::E);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::Hierarchy(_)));
+    name(&mut h, "Fan Supply");
+    assert_eq!(h.state().session.project().unwrap().hierarchical_labels()[0].name, "Fan Supply");
+    h.hover_at(away);
+    h.run();
+    h.key_press(Key::Delete);
+    h.run();
+    assert!(h.state().session.project().unwrap().hierarchical_labels().is_empty());
+    assert!(h.state().views.active.schematic.selected_hierarchy.is_none());
+}
+
+#[test]
+fn hierarchical_label_anchor_starts_wiring_and_ribbon_moves_the_selected_label() {
+    let mut h = hierarchy_harness(1400.);
+    let revision = h.state().session.revision();
+    h.state_mut().run(engine::ADD_LABEL, &json!({"name":"Fan Power","direction":"output","x_nm":0,"y_nm":0,"expected_revision":revision}));
+    h.run();
+    let label = h.state().session.project().unwrap().hierarchical_labels()[0].id;
+    let anchor = screen(&h, Point { x_nm: 0, y_nm: 0 });
+    point_click(&mut h, anchor);
+    assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::Wire { start: Some(_), .. })));
+    assert!(h.state().views.active.schematic.selected_hierarchy.is_none());
+    h.key_press(Key::Escape);
+    h.run();
+    h.key_press(Key::Escape);
+    h.run();
+    let text = screen(&h, Point { x_nm: 3 * pcbcraft_engine::schematic::GRID_NM, y_nm: 0 });
+    point_click(&mut h, text);
+    assert_eq!(h.state().views.active.schematic.selected_hierarchy, Some((crate::hierarchy::Kind::Label, label)));
+    click(&mut h, "Move selected object (M)");
+    assert!(
+        matches!(h.state().views.active.schematic.tool, Some(Tool::Hierarchy { kind: crate::hierarchy::Kind::Label, id: Some(id), .. }) if id == label)
+    );
+}
+
 /// Build original geometry through commands and clear floating panels for coordinate gestures.
 fn movable_sheet(width: f32) -> Harness<'static, PcbApp> {
     let mut h = hierarchy_harness(width);
@@ -422,4 +473,35 @@ fn resizing_sheet_previews_and_commits_attached_wire_geometry() {
     h.state_mut().run("edit.undo", &Value::Null);
     h.run();
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
+
+/// Press and release the primary button within one frame, as a quick native click arrives (the
+/// harness queue would split them over two frames), so egui hit-tests the layers as for a user.
+/// The Direction list of a reopened hierarchical label form opens above the form: picking a
+/// direction keeps the form open and the label is created with that direction.
+#[test]
+fn a_reopened_label_form_takes_its_direction_pick() {
+    let mut h = hierarchy_harness(1400.);
+    let direction = |h: &Harness<'_, PcbApp>| h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Direction").rect().center();
+    h.key_press(Key::H);
+    h.run();
+    click(&mut h, "Schematic canvas");
+    let at = direction(&h);
+    same_frame_click(&mut h, at);
+    h.key_press(Key::Escape);
+    h.run();
+    click(&mut h, "Cancel");
+    assert!(matches!(h.state().dialog, Dialog::None), "{:?}", h.state().dialog);
+    h.key_press(Key::H);
+    h.run();
+    click(&mut h, "Schematic canvas");
+    let at = direction(&h);
+    same_frame_click(&mut h, at);
+    let option = h.query_all_by_label("Bidirectional").last().unwrap().rect().center();
+    same_frame_click(&mut h, option);
+    assert!(matches!(h.state().dialog, Dialog::Hierarchy(_)), "the pick closed the form: {:?}", h.state().dialog);
+    name(&mut h, "ENABLE");
+    let project = h.state().views.active.snapshot(&h.state().session).unwrap();
+    let label = &project.hierarchical_labels()[0];
+    assert_eq!((label.name.as_str(), format!("{:?}", label.direction).as_str()), ("ENABLE", "Bidirectional"));
 }

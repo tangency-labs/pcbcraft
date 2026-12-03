@@ -5,7 +5,7 @@ use super::{
     definition::{CopperBinding, FootprintDefinition, RectPad},
     geometry::Contour,
     setup::{BoardSetup, Side},
-    view::{CopperLayers, rectangle_points},
+    view::CopperLayers,
 };
 use crate::{CommandError, schematic::Point};
 use serde::Serialize;
@@ -65,7 +65,6 @@ impl<'a> Land<'a> {
     /// Mask and paste describe nominal pad openings, not user artwork or process expansion.
     fn new(pad: &'a RectPad, placement: &Footprint, setup: Option<&BoardSetup>) -> Self {
         let center = placement.point(pad.center);
-        let corners = rectangle_points(placement, pad.center, pad.width_nm, pad.height_nm, pad.rotation);
         let mounting: &[Side] = if placement.bottom { &[Side::Back] } else { &[Side::Front] };
         let (mask_sides, paste_sides): (&[Side], &[Side]) = match pad.copper {
             CopperBinding::ComponentSide => (mounting, mounting),
@@ -77,7 +76,7 @@ impl<'a> Land<'a> {
             copper_layers: CopperLayers::resolve(setup, pad.copper, placement.bottom),
             mask_sides,
             paste_sides,
-            contour: Contour::pad(center, corners, pad.shape, pad.corner_radius_nm, (pad.width_nm, pad.height_nm)),
+            contour: pad.land().place_on(pad.center, placement).contour(),
         }
     }
 
@@ -172,6 +171,9 @@ pub(crate) fn compare<'a>(
     candidate: &'a FootprintDefinition,
     pad_filter: Option<&str>,
 ) -> Result<Delta<'a>, CommandError> {
+    if pinned.has_padstacks() || candidate.has_padstacks() {
+        return Err(CommandError::Unavailable("Footprint replacement review does not yet support layer-specific plated pads.".into()));
+    }
     let old: BTreeMap<_, _> = pinned.pads.iter().map(|pad| (pad.number.as_str(), pad)).collect();
     let new: BTreeMap<_, _> = candidate.pads.iter().map(|pad| (pad.number.as_str(), pad)).collect();
     let pad_numbers_changed = old.keys().ne(new.keys());
@@ -221,7 +223,7 @@ pub(crate) fn compare<'a>(
 /// Equal radii then give the same outline, including point and segment cores.
 fn same_outline(a: &Contour, b: &Contour) -> bool {
     let corners = |outline: &Contour| {
-        let mut points = outline.core.map(|point| (point.x_nm, point.y_nm));
+        let mut points: Vec<_> = outline.vertices().iter().map(|point| (point.x_nm, point.y_nm)).collect();
         points.sort_unstable();
         points
     };
@@ -239,7 +241,7 @@ fn describe(before: Option<&Land<'_>>, after: Option<&Land<'_>>) -> (Vec<Change>
     let moved = a.center != b.center;
     let resized = (a.width_nm, a.height_nm) != (b.width_nm, b.height_nm);
     let rotated = a.rotation != b.rotation;
-    let shape = (a.shape, a.corner_radius_nm) != (b.shape, b.corner_radius_nm);
+    let shape = (&a.shape, a.corner_radius_nm) != (&b.shape, b.corner_radius_nm);
     // Odd dimensions can move an integer edge by a nanometer even at an apparently
     // symmetric angle. The projected contour is also the one used for contact tests.
     let profile = !same_outline(&before.contour, &after.contour);

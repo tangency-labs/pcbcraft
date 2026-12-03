@@ -16,7 +16,9 @@ fn fixture() -> (PcbApp, tempfile::TempDir) {
         serde_json::from_slice(include_bytes!("../../../../../libraries/basic-components/footprints/header-1x02-254.json")).unwrap();
     for mut item in [symbol, Item::edit_footprint(&footprint).unwrap()] {
         item.library = "workshop".into();
-        let prepared = engine::prepare(Arc::new(item), &manifest, 0, None, false).unwrap();
+        // Keep the bundled revision as this workshop's published history (connector r4, header r3).
+        let latest = item.revision - 1;
+        let prepared = engine::prepare(Arc::new(item), &manifest, latest, None, true).unwrap();
         pcbcraft_storage::library::publishing::publish(&root, &prepared).unwrap();
     }
     let mut app = PcbApp::default();
@@ -158,6 +160,11 @@ fn publish_to_different_library_and_new_item_in_same_library_are_explicit_copies
         assert_eq!(copied.library, "team");
         assert_ne!(copied.id, item_id);
         assert!(!session.dirty());
+        // #618: the confirmation names the item, and the file is named after it, starting at r1.
+        assert_eq!(app.library_editors.notice.as_deref(), Some(format!("Saved {} to the library.", copied.name).as_str()));
+        let directory = if kind == 1 { "symbols" } else { "footprints" };
+        let file = format!("{}-r1.json", pcbcraft_engine::library::file_names::slug(&copied.name));
+        assert!(destination.join(directory).join(&file).is_file(), "{file} missing in {directory}");
         let original = app.session.libraries().source_items("workshop-source").iter().find(|item| item.key.id == item_id).unwrap();
         assert_eq!(original.inspect(), before);
         assert_eq!(original.key.revision, original_revision);
@@ -472,4 +479,40 @@ fn library_ribbon_new_item_and_publish_dialog_use_existing_workspace_host() {
         assert!(matches!(h.state().dialog, Dialog::None));
         assert!(h.state().library_editors.documents[&id].session.published().is_none());
     }
+}
+
+/// A publication that completes after a failed picker open replaces the shown open error, so
+/// the Footprint Editor shows the publication result instead of the older error (#727). Every
+/// completion except a cancellation marks its notice; a cancelled publication keeps the error.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn publication_result_replaces_a_shown_open_error_in_the_editor() {
+    use egui_kittest::{Harness, kittest::Queryable};
+    let open_error = "This is a published footprint, not an editable library item.";
+    let mut app = PcbApp::default();
+    app.library_editors.open(Item::new(Kind::Footprint).unwrap(), true).unwrap();
+    app.run_window_command(&egui::Context::default(), "app.set_workspace", &serde_json::json!({"workspace": "footprint_editor"})).unwrap();
+    let send = app.library_editors.files.stand_in();
+    app.library_editors.open_target = Some(app.views.active.id());
+    send.send(Err(open_error.into())).unwrap();
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    assert_eq!(h.state().message.as_deref(), Some(open_error));
+    assert!(h.query_by_label_contains("published footprint").is_some());
+
+    let publish = |h: &mut Harness<'_, PcbApp>, completion: Completion| {
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        h.state_mut().library_editors.publisher.pending = Some(receive);
+        send.send(Event::Finished(Ok(completion))).unwrap();
+        h.run();
+    };
+    publish(&mut h, Completion::Cancelled(None));
+    assert_eq!(h.state().message.as_deref(), Some(open_error));
+
+    let refused = "Could not publish r2: the library folder is read-only.";
+    publish(&mut h, Completion::NotWritten(refused.into()));
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().library_editors.notice(), Some(refused));
+    assert!(h.query_by_label_contains("Could not publish r2").is_some());
+    assert!(h.query_by_label_contains("published footprint").is_none());
 }

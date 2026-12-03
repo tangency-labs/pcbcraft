@@ -4,7 +4,7 @@ use egui_kittest::{
     Harness,
     kittest::{NodeT, Queryable},
 };
-use pcbcraft_engine::library::sources;
+use pcbcraft_engine::library::{parts::PartLink, sources};
 use std::sync::Arc;
 mod browser;
 mod project;
@@ -24,6 +24,446 @@ fn fixture(width: f32) -> Harness<'static, PcbApp> {
     h.key_press(egui::Key::ArrowLeft);
     h.run();
     h
+}
+
+/// Click the real desktop ribbon action, inspect a non-empty shared check report, then close it.
+/// The same capture must not change the project, Undo/Redo, library registration or source bytes.
+#[test]
+fn check_library_ribbon_displays_duplicate_pad_without_edits() {
+    use pcbcraft_engine::authoring::{Item, Kind, publishing};
+    use std::{
+        fs,
+        time::{Duration, Instant},
+    };
+    let root = tempfile::tempdir().unwrap();
+    let manifest = publishing::new_library("check-workshop", "Check workshop", "MIT OR Apache-2.0").unwrap();
+    fs::write(root.path().join("library.json"), &manifest).unwrap();
+    fs::create_dir(root.path().join("footprints")).unwrap();
+    let prepared = publishing::prepare(Arc::new(Item::new(Kind::Footprint).unwrap()), &manifest, 0, None, false).unwrap();
+    let (path, text) = prepared.documents().iter().next().unwrap();
+    let mut native: Value = serde_json::from_str(text).unwrap();
+    let pads = native["pads"].as_array_mut().unwrap();
+    let duplicate = pads[0].clone();
+    pads.push(duplicate);
+    let native = native.to_string();
+    fs::write(root.path().join(path), &native).unwrap();
+
+    let mut h = fixture(1800.);
+    let app = h.state_mut();
+    app.library_sources.registered.push(crate::native_sources::Registration {
+        source: "check-workshop".into(),
+        path: root.path().to_string_lossy().into_owned(),
+        name: "Check workshop".into(),
+        writable: false,
+    });
+    app.views.active.library.as_mut().unwrap().source = Some("check-workshop".into());
+    let snapshot = app.session.snapshot().unwrap();
+    let before = app.session.inspect();
+    let registered = app.library_sources.storage_text();
+    h.run();
+    click(&mut h, "Check the selected native folder for duplicate pads and package-map findings");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.query_by_label("Library findings: 1").is_none() {
+        assert!(Instant::now() < deadline, "missing desktop library report");
+        std::thread::sleep(Duration::from_millis(5));
+        h.run();
+    }
+    click(&mut h, "Close library report");
+    assert!(h.query_by_label("Library findings: 1").is_none());
+    assert!(Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
+    assert_eq!(h.state().session.inspect(), before);
+    assert_eq!(h.state().library_sources.storage_text(), registered);
+    assert_eq!(fs::read_to_string(root.path().join(path)).unwrap(), native);
+}
+
+/// Install a source with a renamed second revision (or only the first) and place its first
+/// revision; returns the placed instance's checkbox label and its original name.
+#[allow(clippy::unwrap_used)]
+fn place_reviewable_symbol(app: &mut PcbApp, renamed: bool) -> (String, String) {
+    use pcbcraft_engine::authoring::{
+        Item as Draft, Kind as DraftKind,
+        publishing::{new_library, prepare},
+    };
+    let manifest = new_library("review-demo", "Review demo", "MIT OR Apache-2.0").unwrap();
+    let first = prepare(Arc::new(Draft::new(DraftKind::Symbol).unwrap()), &manifest, 0, None, false).unwrap();
+    let mut documents = first.documents().clone();
+    if renamed {
+        let mut next = first.item().as_ref().clone();
+        next.name = "GUI renamed symbol".into();
+        let later = prepare(Arc::new(next), &manifest, 1, Some(1), false).unwrap();
+        documents.extend(later.documents().clone());
+    }
+    documents.insert("library.json".into(), manifest);
+    app.session.install_library_source("review-demo", Arc::new(sources::NativeSource::load(&documents).unwrap())).unwrap();
+    let item = first.item();
+    let symbol = app.session.libraries().symbol(&item.library, &item.id, item.revision).unwrap();
+    app.session
+        .apply(
+            pcbcraft_engine::PLACE_SYMBOL,
+            &json!({"library":symbol.library,"definition":symbol.id,
+        "definition_revision":symbol.revision(),"definition_digest":sources::symbol_digest(&symbol).unwrap(),
+        "x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}),
+        )
+        .unwrap();
+    let project = app.session.snapshot().unwrap();
+    let instance = project.components().next().unwrap();
+    (format!("{} ({})", instance.reference(), instance.id()), instance.definition.name.clone())
+}
+
+/// Open the actual desktop pane's list of available revisions without selecting anything.
+#[allow(clippy::unwrap_used)]
+fn adoption_review(renamed: bool) -> (Harness<'static, PcbApp>, String, String) {
+    let mut h = fixture(1800.);
+    let (label, name) = place_reviewable_symbol(h.state_mut(), renamed);
+    h.run();
+    click(&mut h, "Review library updates");
+    h.get_by_label("Available library revisions");
+    (h, label, name)
+}
+
+/// Open the actual desktop pane and complete a preview for one placed revision.
+#[allow(clippy::unwrap_used)]
+fn adoption_fixture() -> Harness<'static, PcbApp> {
+    let (mut h, label, _) = adoption_review(true);
+    let before = h.state().session.snapshot().unwrap();
+    click(&mut h, &label);
+    click(&mut h, "Preview selected updates");
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    h
+}
+
+/// The list state: one supported instance, nothing selected, and Preview unavailable.
+#[test]
+fn adoption_review_lists_instances_with_preview_disabled_until_selection() {
+    let (mut h, label, _) = adoption_review(true);
+    let before = h.state().session.snapshot().unwrap();
+    assert_eq!(h.get_by_label(&label).accesskit_node().toggled(), Some(egui::accesskit::Toggled::False));
+    assert!(h.get_by_label("Preview selected updates").accesskit_node().is_disabled());
+    assert!(h.query_by_label("Review selected updates").is_none());
+    click(&mut h, &label);
+    assert!(!h.get_by_label("Preview selected updates").accesskit_node().is_disabled());
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
+
+/// The filled preview names the exact pin change and each changed field before Apply.
+#[test]
+fn adoption_preview_shows_the_exact_changes_before_apply() {
+    let (mut h, label, name) = adoption_review(true);
+    let before = h.state().session.snapshot().unwrap();
+    click(&mut h, &label);
+    click(&mut h, "Preview selected updates");
+    h.get_by_label("Review selected updates");
+    h.get_by_label(&format!("name: {name} → GUI renamed symbol"));
+    assert!(!h.get_by_label("Apply reviewed updates").accesskit_node().is_disabled());
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
+
+/// A source with no newer revision gives an explicit empty state and no reviewable rows.
+#[test]
+fn adoption_review_states_when_no_supported_update_is_loaded() {
+    let (h, label, _) = adoption_review(false);
+    h.get_by_label("No supported updates from loaded sources.");
+    assert!(h.query_by_label(&label).is_none());
+    assert!(h.get_by_label("Preview selected updates").accesskit_node().is_disabled());
+}
+
+/// A folder operation replaces the review button with its refusal; nothing can be opened.
+/// The test ends in that state; release and recovery are covered by the interlock test.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn adoption_review_is_refused_during_a_folder_operation() {
+    let mut h = fixture(1800.);
+    place_reviewable_symbol(h.state_mut(), true);
+    let before = h.state().session.snapshot().unwrap();
+    let generation = h.state().session.libraries().generation();
+    let _held = h.state_mut().library_sources.hold_refresh_for_test("review-demo", generation);
+    h.run();
+    h.get_by_label("Finish the current library folder operation before reviewing or adopting revisions");
+    assert!(h.query_by_label("Review library updates").is_none());
+    assert!(h.query_by_label("Available library revisions").is_none());
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
+
+/// A remembered writable folder that no longer loads (here it was moved away) cannot be
+/// deleted, while Relocate and Remove stay available to find it again or forget it (#728).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn delete_library_is_disabled_when_a_writable_folder_fails_to_load() {
+    /// Copy the example library so the test can move it away.
+    fn copy(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                copy(&entry.path(), &to.join(entry.file_name()));
+            } else {
+                std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+            }
+        }
+    }
+    /// Run frames until the folder worker has reported.
+    fn settle(h: &mut Harness<'static, PcbApp>) {
+        let start = std::time::Instant::now();
+        while h.state().library_sources.busy() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            h.run();
+        }
+        h.run();
+    }
+    let mut h = fixture(1800.);
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("library");
+    copy(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/native-parts")), &folder);
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    let generation = app.session.libraries().generation();
+    app.library_sources.load_path("remembered".into(), folder.to_str().unwrap().into(), &ctx, generation).unwrap();
+    settle(&mut h);
+    let writable = |h: &Harness<'static, PcbApp>| h.state().library_sources.registered.iter().any(|r| r.source == "remembered" && r.writable);
+    assert!(writable(&h));
+    h.state_mut().views.active.library.as_mut().unwrap().source = Some("remembered".into());
+    h.run();
+    assert!(!h.get_by_label("Delete library folder").accesskit_node().is_disabled());
+    std::fs::rename(&folder, root.path().join("moved")).unwrap();
+    click(&mut h, "Refresh library");
+    settle(&mut h);
+    assert!(writable(&h), "the saved registration still says writable");
+    let reason = "Delete library: This folder did not load as a library. Use Relocate to choose its new folder, or Remove to take it off the list; no files are changed.";
+    assert!(h.get_by_label(reason).accesskit_node().is_disabled());
+    assert!(!h.get_by_label("Relocate library").accesskit_node().is_disabled());
+    assert!(!h.get_by_label("Remove library registration").accesskit_node().is_disabled());
+}
+
+/// A disabled Sources tool names why, after its own name, in its tooltip and accessible
+/// name (#728): a folder
+/// that did not load can only be removed, a library loaded without a folder has nothing to
+/// relocate or delete, a read-only folder cannot be deleted, and built-in libraries have
+/// no folder actions. Hovering the disabled Delete library shows the same text.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn disabled_source_actions_name_their_reason() {
+    let mut h = fixture(1800.);
+    let empty = tempfile::tempdir().unwrap();
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    let generation = app.session.libraries().generation();
+    app.library_sources.load_path("empty-folder".into(), empty.path().to_str().unwrap().into(), &ctx, generation).unwrap();
+    let start = std::time::Instant::now();
+    while h.state().library_sources.busy() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        h.run();
+    }
+    click(&mut h, "empty-folder");
+    let failed = "Delete library: This folder did not load as a library. Use Remove to take it off the list; no files are changed.";
+    assert!(h.get_by_label(failed).accesskit_node().is_disabled());
+    assert!(!h.get_by_label("Remove library registration").accesskit_node().is_disabled());
+    h.get_by_label(failed).hover();
+    h.run();
+    assert_eq!(h.query_all_by_label(failed).count(), 2, "the disabled tool shows its reason as a tooltip");
+    click(&mut h, "Native Parts Demo");
+    assert!(h.get_by_label("Delete library: Only libraries added from a folder can be deleted").accesskit_node().is_disabled());
+    assert!(h.get_by_label("Relocate: Only libraries added from a folder can be relocated").accesskit_node().is_disabled());
+    h.state_mut().library_sources.registered.push(crate::native_sources::Registration {
+        source: "example-parts".into(),
+        path: empty.path().to_str().unwrap().into(),
+        name: String::new(),
+        writable: false,
+    });
+    h.run();
+    assert!(h.get_by_label("Delete library: This library folder is read-only").accesskit_node().is_disabled());
+    assert!(!h.get_by_label("Relocate library").accesskit_node().is_disabled());
+    click(&mut h, "Built-in");
+    click(&mut h, "Basic components");
+    for tool in ["Refresh", "Relocate", "Remove", "Delete library"] {
+        assert!(h.get_by_label(&format!("{tool}: Built-in libraries are read-only")).accesskit_node().is_disabled());
+    }
+    click(&mut h, "Native Parts Demo");
+    let generation = h.state().session.libraries().generation();
+    let _held = h.state_mut().library_sources.hold_refresh_for_test("example-parts", generation);
+    h.run();
+    for tool in ["Refresh", "Relocate", "Remove", "Delete library"] {
+        assert!(h.get_by_label(&format!("{tool}: Wait for the current library operation to finish")).accesskit_node().is_disabled());
+    }
+}
+
+/// Check library names why it is disabled, and remains enabled for read-only or failed registered folders.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn check_library_disabled_reasons_match_folder_availability() {
+    let mut h = fixture(1800.);
+    let empty = tempfile::tempdir().unwrap();
+    let ctx = h.ctx.clone();
+    let generation = h.state().session.libraries().generation();
+    h.state_mut().library_sources.load_path("empty-folder".into(), empty.path().to_str().unwrap().into(), &ctx, generation).unwrap();
+    let start = std::time::Instant::now();
+    while h.state().library_sources.busy() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        h.run();
+    }
+    let folder_only = "Check library: Only libraries added from a folder can be checked";
+    let enabled = "Check the selected native folder for duplicate pads and package-map findings";
+    click(&mut h, "empty-folder");
+    assert!(h.get_by_label(folder_only).accesskit_node().is_disabled());
+    h.state_mut().library_sources.registered.push(crate::native_sources::Registration {
+        source: "empty-folder".into(),
+        path: empty.path().to_str().unwrap().into(),
+        name: String::new(),
+        writable: false,
+    });
+    h.run();
+    assert!(!h.get_by_label(enabled).accesskit_node().is_disabled(), "failed registered folders stay checkable");
+
+    click(&mut h, "Native Parts Demo");
+    assert!(h.get_by_label(folder_only).accesskit_node().is_disabled());
+    h.state_mut().library_sources.registered.push(crate::native_sources::Registration {
+        source: "example-parts".into(),
+        path: empty.path().to_str().unwrap().into(),
+        name: String::new(),
+        writable: false,
+    });
+    h.run();
+    assert!(!h.get_by_label(enabled).accesskit_node().is_disabled(), "read-only registered folders stay checkable");
+
+    click(&mut h, "Built-in");
+    click(&mut h, "Basic components");
+    assert!(h.get_by_label(folder_only).accesskit_node().is_disabled());
+
+    click(&mut h, "Native Parts Demo");
+    let generation = h.state().session.libraries().generation();
+    let _held = h.state_mut().library_sources.hold_refresh_for_test("example-parts", generation);
+    h.run();
+    assert!(h.get_by_label("Check library: Wait for the current library operation to finish").accesskit_node().is_disabled());
+}
+
+/// The review is keyboard operable: Space selects, Tab moves to Preview and Apply, Enter acts.
+#[test]
+fn adoption_review_is_keyboard_operable() {
+    let (mut h, label, _) = adoption_review(true);
+    h.get_by_label(&label).focus();
+    h.run();
+    h.key_press(egui::Key::Space);
+    h.run();
+    assert_eq!(h.get_by_label(&label).accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+    h.key_press(egui::Key::Tab);
+    h.run();
+    assert!(h.get_by_label("Preview selected updates").is_focused());
+    h.key_press(egui::Key::Enter);
+    h.run();
+    h.get_by_label("Review selected updates");
+    h.key_press(egui::Key::Tab);
+    h.run();
+    assert!(h.get_by_label("Apply reviewed updates").is_focused());
+    h.key_press(egui::Key::Enter);
+    h.run();
+    h.get_by_label("Library revisions adopted");
+    assert_eq!(h.state().session.project().unwrap().components().next().unwrap().definition.revision(), 2);
+}
+
+/// The ribbon's Libraries → Updates opens the same review from a schematic.
+#[test]
+fn ribbon_updates_opens_the_adoption_review() {
+    let mut h = crate::tests::harness();
+    h.set_size(egui::vec2(1800., 900.));
+    h.state_mut().run("project.new", &json!({}));
+    let (label, _) = place_reviewable_symbol(h.state_mut(), true);
+    h.run();
+    let before = h.state().session.snapshot().unwrap();
+    click(&mut h, "Libraries");
+    click(&mut h, "Review newer library revisions of placed parts");
+    h.get_by_label("Available library revisions");
+    h.get_by_label(&label);
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
+
+/// The desktop panel commits one edit and exposes the real project Undo action.
+#[test]
+fn review_library_updates_through_the_desktop_panel() {
+    let mut h = adoption_fixture();
+    let before = h.state().session.snapshot().unwrap();
+    click(&mut h, "Apply reviewed updates");
+    h.get_by_label("Library revisions adopted");
+    assert_eq!(h.state().session.project().unwrap().components().next().unwrap().definition.revision(), 2);
+    click(&mut h, "Undo adoption");
+    h.get_by_label("Review library updates");
+    assert!(h.query_by_label("Library revisions adopted").is_none());
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
+
+/// A later local edit keeps the revision, so Undo adoption waits until that edit is undone
+/// and then undoes the adoption rather than the newer edit.
+#[test]
+fn undo_adoption_never_undoes_a_later_local_edit() {
+    let mut h = adoption_fixture();
+    click(&mut h, "Apply reviewed updates");
+    h.get_by_label("Library revisions adopted");
+    let adopted = h.state().session.snapshot().unwrap();
+    let revision = h.state().session.revision();
+    // A personal color change records this kind of entry without changing the revision.
+    h.state_mut().session.record_local_edit("later local edit");
+    h.run();
+    assert_eq!(h.state().session.revision(), revision);
+    h.get_by_label("Library revisions adopted");
+    assert!(h.query_by_label("Undo adoption").is_none());
+    h.get_by_label("Undo the later edits first to undo this adoption.");
+    h.state_mut().run("edit.undo", &Value::Null);
+    h.run();
+    assert!(Arc::ptr_eq(&adopted, &h.state().session.snapshot().unwrap()));
+    assert_eq!(h.state().session.project().unwrap().components().next().unwrap().definition.revision(), 2);
+    click(&mut h, "Undo adoption");
+    h.get_by_label("Review library updates");
+    assert_eq!(h.state().session.project().unwrap().components().next().unwrap().definition.revision(), 1);
+}
+
+/// A pending refresh hides GUI Apply and rejects an otherwise valid live Apply without edits.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn pending_refresh_interlocks_desktop_and_live_adoption() {
+    let mut h = adoption_fixture();
+    let before = h.state().session.snapshot().unwrap();
+    let instance = before.components().next().unwrap().id();
+    let session = &mut h.state_mut().session;
+    let revision = session.revision();
+    let preview = session.execute(sources::PREVIEW_ADOPTION, &json!({"instances":[instance],"expected_revision":revision})).unwrap();
+    let generation = session.libraries().generation();
+    let finish = h.state_mut().library_sources.hold_refresh_for_test("review-demo", generation);
+    h.run();
+    h.get_by_label("Finish the current library folder operation before reviewing or adopting revisions");
+    assert!(h.query_by_label("Apply reviewed updates").is_none());
+    let ctx = h.ctx.clone();
+    let mut editor = crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx };
+    let request = json!({"method":"engine.execute","params":{"command":sources::APPLY_ADOPTION,
+        "params":{"instances":[instance],"expected_revision":revision,"preview":preview["preview"]},"inspect":false}});
+    let error = pcbcraft_mcp::live::call_editor(&mut editor, &request).unwrap_err();
+    assert!(error.message().contains("current library folder operation"));
+    assert_eq!(h.state().session.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    finish();
+    h.run();
+    // The generation did not change on cancellation; obtain fresh confirmation then apply.
+    click(&mut h, "Preview selected updates");
+    click(&mut h, "Apply reviewed updates");
+    h.get_by_label("Library revisions adopted");
+}
+
+/// An Undo through live control invalidates the originating pane's now-historical result.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn external_undo_clears_the_desktop_adoption_result() {
+    let mut h = adoption_fixture();
+    click(&mut h, "Apply reviewed updates");
+    h.get_by_label("Library revisions adopted");
+    let ctx = h.ctx.clone();
+    let mut editor = crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx };
+    let request = json!({"method":"engine.execute","params":{"command":"edit.undo","params":{},"inspect":false}});
+    pcbcraft_mcp::live::call_editor(&mut editor, &request).unwrap();
+    h.run();
+    assert!(h.query_by_label("Library revisions adopted").is_none());
+    assert!(h.query_by_label("Undo adoption").is_none());
+    h.get_by_label("Review library updates");
+    assert_eq!(h.state().session.project().unwrap().components().next().unwrap().definition.revision(), 1);
 }
 
 /// Expansion and selection are independent; nested and flat views address identical records.
@@ -185,6 +625,61 @@ fn review_orderable_preview_uses_selected_package() {
     missing.run();
     missing.get_by_label("Package missing is unavailable");
     assert_eq!(h.state().session.inspect(), before);
+}
+
+/// Reuse the native-parts example with engine-encoded format-5 metadata instead of editing
+/// JSON text by hand, so browser and preview see a real validated part record.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+fn metadata_documents() -> sources::Documents {
+    let mut documents = sources::Documents::from([
+        ("library.json".into(), include_str!("../../../../examples/native-parts/library.json").into()),
+        ("symbols/resistor.json".into(), include_str!("../../../../examples/native-parts/symbols/resistor.json").into()),
+        ("categories/resistor.json".into(), include_str!("../../../../examples/native-parts/categories/resistor.json").into()),
+        ("footprints/resistor.json".into(), include_str!("../../../../examples/native-parts/footprints/resistor-0603.json").into()),
+    ]);
+    let mut part: PartDefinition =
+        serde_json::from_str(include_str!("../../../../examples/native-parts/parts/resistor.json")).expect("example part fixture");
+    part.format = pcbcraft_engine::library::parts::METADATA_PART_FORMAT.into();
+    part.description = Some("Low ESR ceramic resistor".into());
+    part.keywords = vec!["low-esr".into(), "ceramic".into()];
+    part.links = vec![PartLink { label: "Datasheet".into(), url: "https://example.com/resistor.pdf".into() }];
+    documents.insert("parts/resistor.json".into(), part.encode().expect("valid metadata part"));
+    documents
+}
+
+/// The preview shows authored metadata with labeled links, and the browse filter uses the
+/// engine's search text while deliberately ignoring link labels and URLs.
+#[test]
+fn part_metadata_preview_and_browse_filter_use_engine_search_text() {
+    let mut app = PcbApp::default();
+    app.run("project.new", &json!({}));
+    let source = Arc::new(sources::NativeSource::load(&metadata_documents()).unwrap());
+    assert!(source.problems().is_empty(), "{:?}", source.problems());
+    app.session.install_library_source("metadata-parts", source).unwrap();
+    app.place_library_workspace(&egui::Context::default(), Placement::Here).unwrap();
+    let mut h = Harness::builder().with_size(egui::vec2(1800., 950.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id().0;
+    h.state_mut().run_window_command(&ctx, "app.library_browse", &json!({"view":view,"source":"metadata-parts","type":3,"item":"resistor"})).unwrap();
+    h.run();
+    h.get_by_label("Low ESR ceramic resistor");
+    h.get_by_label("low-esr, ceramic");
+    h.get_by_label("https://example.com/resistor.pdf");
+
+    let row = "Generic part parts-demo/resistor r1";
+    let state = h.state_mut().views.active.library.as_mut().unwrap();
+    state.query = "low-esr".into();
+    h.run();
+    assert!(h.query_all_by_label(row).next().is_some());
+    let state = h.state_mut().views.active.library.as_mut().unwrap();
+    state.query = "ceramic resistor".into();
+    h.run();
+    assert!(h.query_all_by_label(row).next().is_some());
+    let state = h.state_mut().views.active.library.as_mut().unwrap();
+    state.query = "example.com".into();
+    h.run();
+    assert!(h.query_all_by_label(row).next().is_none());
 }
 
 /// Invalid native files and quarantined revisions remain visible beside the selected source.
@@ -574,10 +1069,23 @@ fn workspace_names_order_and_consistent_tile_widths() {
         let mut h = fixture(width);
         let ctx = h.ctx.clone();
         let mut expected: Option<egui::Vec2> = None;
-        for key in ["schematic", "board", "library", "symbol_editor", "footprint_editor"] {
+        for key in ["schematic", "board", "library", "symbol_editor", "footprint_editor", "manufacturing"] {
             h.state_mut().enter_workspace(&ctx, key, Placement::Here).unwrap();
             h.run();
-            let size = h.get_by_label("Choose workspace").rect().size();
+            let tile = h.get_by_label("Choose workspace").rect();
+            let size = tile.size();
+            if key == "manufacturing" {
+                let title = h
+                    .output()
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.job.text == "Manufacturing" && tile.contains(text.pos) => Some(text),
+                        _ => None,
+                    })
+                    .expect("the workspace tile paints its Manufacturing label");
+                assert_eq!(title.galley.rows.len(), 1, "width={width}");
+            }
             if let Some(expected) = expected {
                 assert_eq!(size.x, expected.x, "{key}, width={width}");
                 if width < 600. {
@@ -613,4 +1121,125 @@ fn compact_panel_style_joins_library_columns() {
     h.run();
     assert_eq!(rects(&h), [row, browser, preview]);
     assert_eq!(h.state().session.inspect(), before);
+}
+
+/// Parts Library uses the shared project file lifecycle, including when no project is open.
+#[test]
+fn parts_library_file_menu_matches_the_project_state() {
+    for project_open in [false, true] {
+        let mut app = PcbApp::default();
+        app.preferences.theme = if project_open { crate::ThemeChoice::Dark } else { crate::ThemeChoice::Light };
+        if project_open {
+            app.run("project.new", &json!({"name":"Catalog project"}));
+        }
+        app.place_library_workspace(&egui::Context::default(), Placement::Here).unwrap();
+        let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_ui_state(|ui, app| app.frame(ui), app);
+        h.run();
+        h.get_by_label(if project_open { "Catalog project" } else { "Parts Library" });
+        click(&mut h, "File");
+        h.get_by_label("Open…");
+        h.get_by_label("Preferences…");
+        for label in ["Save As…", "Close Project"] {
+            assert_eq!(h.get_by_label(label).accesskit_node().is_disabled(), !project_open, "{label}");
+        }
+        h.key_press(egui::Key::Escape);
+        h.run();
+        h.key_press_modifiers(egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT), egui::Key::S);
+        h.run();
+        assert_eq!(matches!(h.state().dialog, Dialog::SaveEncoding), project_open);
+    }
+}
+
+/// Library notices sit in the painted status bar at the bottom of the window, not in the
+/// unpainted band under the ribbon, and the next Parts Library action replaces an old one
+/// so it no longer looks current (#614).
+#[test]
+fn library_notice_is_in_the_status_bar_and_replaced_by_the_next_action() {
+    let mut h = fixture(1400.);
+    h.state_mut().library_editors.notice = Some("Old library error".into());
+    h.run();
+    let notice = h.get_by_label("Old library error").rect();
+    assert!(notice.top() > 950. - 48., "notice drawn at {notice:?}, not in the bottom status bar");
+    click(&mut h, "Native Parts Demo");
+    click(&mut h, "Refresh library");
+    assert_eq!(h.state().library_editors.notice(), None);
+    assert!(h.query_by_label("Old library error").is_none());
+}
+
+/// Switching from the Symbol Editor to Parts Library is a successful action, so an older
+/// library error from the editor does not follow into Parts Library and look current there
+/// (#729). A refused switch keeps the notice and shows its own error.
+#[test]
+fn successful_workspace_switch_replaces_an_old_library_notice() {
+    let mut h = fixture(1400.);
+    let ctx = h.ctx.clone();
+    h.state_mut().enter_workspace(&ctx, "symbol_editor", pcbcraft_chrome::workspace::Placement::Here).unwrap();
+    h.state_mut().library_editors.notice = Some("Old library error".into());
+    h.run();
+    assert!(h.query_by_label("Old library error").is_some());
+
+    let index = |key: &str| crate::WORKSPACES.entries.iter().position(|entry| entry.id == key).unwrap();
+    // A refused switch: an open dialog blocks workspace navigation.
+    h.state_mut().dialog = crate::Dialog::LibraryClose(None);
+    h.state_mut().pick_workspace(
+        &ctx,
+        pcbcraft_chrome::workspace::WorkspacePick { index: index("schematic"), placement: pcbcraft_chrome::workspace::Placement::Here },
+    );
+    h.run();
+    assert_eq!(h.state().library_editors.notice(), Some("Old library error"));
+    assert!(h.state().message.is_some());
+    h.state_mut().dialog = crate::Dialog::None;
+
+    h.state_mut().pick_workspace(
+        &ctx,
+        pcbcraft_chrome::workspace::WorkspacePick { index: index("library"), placement: pcbcraft_chrome::workspace::Placement::Here },
+    );
+    h.run();
+    assert!(h.state().views.active.library.is_some(), "Parts Library is active");
+    assert_eq!(h.state().library_editors.notice(), None);
+    assert_eq!(h.state().message, None);
+    assert!(h.query_by_label("Old library error").is_none());
+}
+
+/// Delete part names why it is unavailable in its tooltip and enables only for an idle,
+/// writable, non-conflicting part selection in Browse with no open authoring tab (#707).
+#[cfg(any(unix, windows))]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn delete_part_tooltip_names_the_refusal() {
+    let (_temp, mut app, key) = crate::native_sources::items::tests::fixture();
+    assert_eq!(app.delete_part_refusal(true, true), None);
+    assert!(app.delete_part_refusal(false, true).unwrap().contains("Wait"));
+    assert!(app.delete_part_refusal(true, false).unwrap().contains("writable folder library"));
+    let record = app.session.libraries().item(&key).unwrap().part().unwrap();
+    let id =
+        app.library_editors.open_part(pcbcraft_engine::part_authoring::Record::Part((*record).clone()), true, Some("deletable-item".into())).unwrap();
+    assert!(app.delete_part_refusal(true, true).unwrap().contains("authoring tab"));
+    app.library_editors.close_part(id, false).unwrap();
+    assert_eq!(app.delete_part_refusal(true, true), None);
+    // Browse keeps its selection while an unrelated draft is shown in the pane.
+    app.views.active.library.as_mut().unwrap().part_document = Some(u64::MAX);
+    assert!(app.delete_part_refusal(true, true).unwrap().contains("in Browse"));
+    app.views.active.library.as_mut().unwrap().part_document = None;
+    assert_eq!(app.delete_part_refusal(true, true), None);
+    app.views.active.library.as_mut().unwrap().selected = None;
+    assert!(app.delete_part_refusal(true, true).unwrap().contains("symbols and footprints are kept"));
+}
+
+/// Sources and catalog shortcuts use the same successful navigation boundary as the
+/// workspace picker, so an older notice from the editor does not follow them.
+#[test]
+fn direct_library_navigation_replaces_an_old_library_notice() {
+    let mut h = fixture(1400.);
+    let ctx = h.ctx.clone();
+    h.state_mut().enter_workspace(&ctx, "symbol_editor", pcbcraft_chrome::workspace::Placement::Here).unwrap();
+    h.state_mut().library_editors.notice = Some("Old library notice".into());
+    h.run();
+    assert!(h.query_by_label("Old library notice").is_some());
+
+    h.state_mut().open_library_workspace(&ctx);
+    h.run();
+    assert!(h.state().views.active.library.is_some());
+    assert_eq!(h.state().library_editors.notice(), None);
+    assert!(h.query_by_label("Old library notice").is_none());
 }

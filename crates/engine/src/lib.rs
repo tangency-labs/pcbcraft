@@ -19,6 +19,7 @@ pub mod hierarchy;
 #[cfg(test)]
 mod identity_tests;
 pub mod instances;
+pub mod kicad_import;
 pub mod library;
 pub mod library_graphics;
 mod named_catalog;
@@ -39,6 +40,8 @@ pub mod schematic;
 pub mod schematic_pdf;
 pub mod selection;
 mod session_scope;
+pub mod sheet_split;
+pub mod sheet_text;
 pub mod sheets;
 pub mod wire;
 pub use board::assembly_profile::{ADOPT_ASSEMBLY_PROFILE, PREVIEW_ASSEMBLY_PROFILE, SET_ASSEMBLY_PROFILE};
@@ -46,13 +49,17 @@ pub use board::drawing::{ADD_DRAWING, DELETE_DRAWING, SET_DRAWING};
 pub use board::drc::CHECK_DESIGN;
 pub use board::fabrication::EXPORT_FABRICATION;
 pub use board::fill::{REFILL_ZONES, UNFILL_ZONES};
+pub use board::orientation::CHECK_ASSEMBLY;
 pub use board::origin::SET_PLACEMENT_ORIGIN;
+pub use board::output_recipe::SET_OUTPUT_RECIPE;
 pub use board::rules::SET_RULES;
+pub use board::test_points::SET_TEST_POINT;
 pub use board::track::{
-    ADD_TRACKS, ADD_VIA, DELETE_TRACKS, MOVE_TRACKS, RESHAPE_TRACKS, SET_COPPER_LOCKED, SET_TRACK_WIDTH, SET_VIA_SIZE, UNROUTE_CONNECTION,
+    ADD_TRACKS, ADD_VIA, DELETE_TRACKS, MERGE_TRACKS, MOVE_TRACKS, RESHAPE_TRACKS, SET_COPPER_LOCKED, SET_TRACK_WIDTH, SET_VIA_SIZE,
+    UNROUTE_CONNECTION,
 };
 pub use board::via_nets::SET_VIA_NET;
-pub use session_scope::SessionScope;
+pub use session_scope::{SessionScope, is_read_command};
 
 use board::{Board, FOOTPRINT_DEFINITION, Footprint, Pad};
 
@@ -79,9 +86,36 @@ const NET_STYLE: Param = Param {
     name: "style",
     kind: ParamKind::NetLabelStyle,
     required: true,
-    summary: "Local sheet label or global text label; power symbols use schematic.place_symbol.",
+    summary: "Local sheet label, global text label, or a sheet-local bus label such as D[0..7] naming members D0 to D7; power symbols use schematic.place_symbol.",
+};
+const PASTE_STYLE: Param = Param {
+    name: "style",
+    kind: ParamKind::PasteLabelStyle,
+    required: true,
+    summary: "Local sheet label or global text label for every pasted line.",
 };
 const NET_OBJECT: Param = Param { name: "id", kind: ParamKind::NetLabelId, required: true, summary: "Stable label ID from inspection." };
+const TEXT_OBJECT: Param = Param { name: "id", kind: ParamKind::SheetTextId, required: true, summary: "Stable text ID from inspection." };
+const TEXT_BODY: Param =
+    Param { name: "text", kind: ParamKind::Text, required: true, summary: "One line of 1–128 characters without control characters." };
+const TEXT_ROTATION: Param = Param {
+    name: "rotation",
+    kind: ParamKind::Rotation,
+    required: false,
+    summary: "Counterclockwise quarter-turn orientation; default 0, or the current one when editing.",
+};
+const TEXT_HEIGHT: Param = Param {
+    name: "height_nm",
+    kind: ParamKind::TextHeight,
+    required: false,
+    summary: "Letter height from 0.1 to 10 mm; default 1.27 mm, or the current one when editing.",
+};
+const TEXT_ALIGN: Param = Param {
+    name: "align",
+    kind: ParamKind::TextAlign,
+    required: false,
+    summary: "Which end of the line sits on the anchor: start, middle or end; default start, or the current one when editing.",
+};
 const NET_ROTATION: Param =
     Param { name: "rotation", kind: ParamKind::Rotation, required: false, summary: "Counterclockwise quarter-turn orientation, default 0." };
 
@@ -102,6 +136,8 @@ enum ParamKind {
     ExternalText,
     /// A netlist document's text, bounded before it is parsed.
     NetlistText,
+    /// A KiCad schematic file's text, bounded so every transport can carry it.
+    KicadSchematicText,
     ClipboardUnits,
     BoardSelection,
     SchematicPasteTargets,
@@ -111,6 +147,8 @@ enum ParamKind {
     ReferencePolicy,
     CreateBoard,
     PartMetadata,
+    /// Bulk component edit rows, one per `component-N`.
+    PartFieldEdits,
     OptionalNativeId,
     NativeReference,
     PartRequirements,
@@ -119,13 +157,27 @@ enum ParamKind {
     ReferenceText,
     TextLayout,
     NetLabelStyle,
+    PasteLabelStyle,
     NetLabelId,
+    /// A free text note on the addressed sheet, `text-N`.
+    SheetTextId,
+    /// Letter height of a free text note, in nanometres.
+    TextHeight,
+    /// Which part of a free text line sits on its anchor.
+    TextAlign,
     LibrarySource,
     LibraryDocuments,
+    CheckDocuments,
+    /// Project interpretation of an exact lifecycle scheme revision.
+    LifecyclePolicy,
     AuthoringItem,
     PinRemaps,
     RemapBaseRevision,
     PartDraft,
+    /// The lifecycle stage whose library check rules run.
+    CheckStage,
+    /// Library check severities keyed by rule ID.
+    CheckSeverities,
     LibraryQuery,
     LibraryKind,
     LibraryQuantity,
@@ -167,8 +219,10 @@ enum ParamKind {
     SilkscreenSettings,
     ZoneOptions,
     ZonePoints,
+    ZoneHoles,
     ZoneIds,
     DrawingPoints,
+    BoardDrawingText,
     DrawingId,
     TrackPath,
     PreviousRoute,
@@ -179,22 +233,49 @@ enum ParamKind {
     ArcTracks,
     TeardropEdits,
     TrackReplacements,
+    ViaMoves,
     AlignMode,
     FootprintPitch,
     BoardSide,
     RuleLength,
     BoardRules,
     PlacementOrigin,
+    TestPointTarget,
+    PlacedPadProperties,
+    PhysicalPadId,
+    TestPointPurpose,
+    TestPointSides,
     /// An assembly profile UUID from inspection.
     AssemblyProfileId,
     /// Immutable assembly profile content, or null to retire the addressed profile.
     AssemblyProfile,
     /// Positive content revision or null to clear a board adoption.
     AssemblyProfileRevision,
+    /// Stable non-nil UUID chosen when authoring an output recipe.
+    OutputRecipeId,
+    /// Complete authored output recipe content, or null to remove it.
+    OutputRecipeContent,
     ClassRules,
     ClassSet,
     ClassId,
     ClassTarget,
+    IntentVersion,
+    IntentTarget,
+    AuthoredIntent,
+    /// Requested current in exact amperes for the track-capacity analysis.
+    CurrentAmpere,
+    /// Load pads with currents for the voltage-drop analysis.
+    DropLoads,
+    /// Optional voltage-drop limit in exact volts.
+    DropLimitVolt,
+    /// Allowed temperature rise in exact kelvin for the track-capacity analysis.
+    TemperatureKelvin,
+    /// Sparse schematic wire appearance patch, or null to reset to theme defaults.
+    NetAppearance,
+    /// Distinct scoped nets in one batch edit.
+    NetPropertyTargets,
+    /// Sparse wire appearance and class membership changes for a batch.
+    NetPropertyChanges,
     ViaDiameter,
     ViaDrill,
     Closed,
@@ -222,11 +303,18 @@ enum ParamKind {
     /// A route posture spelling, such as `diagonal`.
     RoutePosture,
     RouteMode,
+    DragMode,
     RouteFixed,
     /// A route planner's probe budget.
     RouteBudget,
     /// A bounded text whose references are resolved.
     ParameterText,
+    /// Bounded CSV/TSV pin-table text for preview.
+    PinTableText,
+    /// Delimiter spelling for pin-table parsing.
+    PinTableDelimiter,
+    /// Optional column-index mapping for pin-table preview.
+    PinTableMapping,
 }
 
 impl ParamKind {
@@ -245,6 +333,8 @@ impl ParamKind {
             Self::NetlistText => {
                 json!({"type":"string","maxLength":netlist::compare::MAX_TEXT_BYTES,"description":"Netlist JSON text, at most 8 MiB when encoded as UTF-8."})
             }
+            Self::KicadSchematicText => json!({"type":"string","maxLength":kicad_import::MAX_TEXT_BYTES,
+                "description":"A .kicad_sch file's text, at most 8 MiB when encoded as UTF-8."}),
             Self::ClipboardUnits => json!({"type":"string","enum":["mm","mil"]}),
             Self::BoardSelection => json!({"type":"object","properties":{
                 "footprints":{"type":"array","maxItems":4096,"uniqueItems":true,"items":ParamKind::FootprintId.schema()},
@@ -265,6 +355,7 @@ impl ParamKind {
             Self::ReferencePolicy => json!({"type":"string","enum":["renumber","preserve"]}),
             Self::CreateBoard => json!({"type":"boolean"}),
             Self::PartMetadata => schematic::fields::metadata_schema(),
+            Self::PartFieldEdits => part_instances::fields::edits_schema(),
             Self::UnconnectedPads => {
                 json!({"type":"array","maxItems":board::definition::MAX_PADS,"uniqueItems":true,"items":{"type":"string","pattern":"^[A-Za-z0-9+_-]{1,8}$"}})
             }
@@ -279,9 +370,24 @@ impl ParamKind {
             Self::DefinitionRevision => json!({"type":"integer","minimum":1,"maximum":u32::MAX}),
             Self::LibraryDigest => json!({"type":"string","pattern":"^[0-9a-f]{64}$"}),
             Self::LibrarySource => json!({"type":"string","minLength":1,"maxLength":64}),
+            // Use an absolute end check in both ECMAScript and Python's JSON Schema validator.
+            Self::LifecyclePolicy => json!({"type":"object","additionalProperties":false,"required":["scheme","states"],"properties":{
+                "scheme":{"type":"object","additionalProperties":false,"required":["library","id","revision"],"properties":{"library":Self::LibrarySource.schema(),"id":Self::LibrarySource.schema(),"revision":Self::DefinitionRevision.schema()}},
+                "states":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","additionalProperties":false,"required":["id","label","disposition"],"properties":{"id":{"type":"string","minLength":1,"maxLength":256,"pattern":"^[a-z0-9]+(?:[a-z0-9-]*[a-z0-9])?(?![\\s\\S])"},"label":{"type":"string","minLength":1,"maxLength":256,"pattern":"^[^\\s\u{feff}\\x00-\\x1f\\x7f-\\x9f](?:[^\\x00-\\x1f\\x7f-\\x9f]*[^\\s\u{feff}\\x00-\\x1f\\x7f-\\x9f])?(?![\\s\\S])"},"disposition":{"enum":["draft","released","deprecated","obsolete"]}}}}}}),
             Self::LibraryDocuments => {
                 json!({"type":"object","maxProperties":library::sources::MAX_FILES,"additionalProperties":{"type":"string","maxLength":library::sources::MAX_FILE_BYTES}})
             }
+            Self::CheckDocuments => json!({
+                "type":"object",
+                "maxProperties":library::sources::MAX_FILES,
+                "if":{"minProperties":1},
+                "then":{"required":["library.json"]},
+                "propertyNames":{"anyOf":[{"const":"library.json"},{
+                    "pattern":r"^(symbols|footprints|categories|parts|manufacturer-parts|models|lifecycle-assertions)/[^./\\][^/\\]{0,122}\.json$",
+                    "not":{"pattern":r"[\u0000-\u001f\u007f-\u009f]"}
+                }]},
+                "additionalProperties":{"type":"string","maxLength":library::sources::MAX_FILE_BYTES}
+            }),
             Self::PartDraft => {
                 json!({"type":"object","description":"Bounded native reusable or manufacturer part draft record"})
             }
@@ -290,21 +396,42 @@ impl ParamKind {
             }
             Self::PinRemaps => authoring::remap::schema(),
             Self::RemapBaseRevision => authoring::remap::Scalar::BaseRevision.schema(),
+            Self::PinTableText => json!({"type":"string","maxLength":authoring::pin_table::MAX_BYTES}),
+            Self::PinTableDelimiter => authoring::pin_table::delimiter_schema(),
+            Self::PinTableMapping => authoring::pin_table::mapping_schema(),
             Self::LibraryQuery => json!({"type":"string","maxLength":128}),
-            Self::LibraryKind => json!({"type":"string","enum":["symbol","footprint","category","part","manufacturer_part"]}),
+            Self::LibraryKind => json!({"type":"string","enum":["symbol","footprint","category","part","manufacturer_part","model"]}),
+            Self::CheckStage => json!({"type":"string","enum":["edit","publish","place"]}),
+            Self::CheckSeverities => library::check::severity_schema(),
             Self::LibraryQuantity => {
                 json!({"type":"string","enum":["resistance","capacitance","inductance","voltage","current","power","frequency","time","length","temperature","ratio"]})
             }
             Self::ZoneOptions => board::zones::options_schema(),
             Self::ZonePoints => {
-                let mut schema = board::drawing::geometry_schema();
+                let mut schema = board::drawing::geometry_schema(board::drawing::MAX_POINTS);
                 schema["minItems"] = json!(3);
                 schema
             }
+            Self::ZoneHoles => json!({"type":"array","maxItems":board::zones::MAX_POINTS / 3,"items":Self::ZonePoints.schema()}),
             Self::ZoneIds => {
                 json!({"type":"array","minItems":1,"maxItems":board::zones::MAX_ZONES,"uniqueItems":true,"items":Self::DrawingId.schema()})
             }
-            Self::DrawingPoints => board::drawing::geometry_schema(),
+            Self::DrawingPoints => {
+                let mut schema = board::drawing::geometry_schema(board::drawing::MAX_FILLED_POINTS);
+                schema["minItems"] = json!(1);
+                schema
+            }
+            Self::BoardDrawingText => {
+                json!({"type":"object","additionalProperties":false,"required":["content","height_nm","width_nm","rotation_mdeg","horizontal","vertical","mirrored"],"properties":{
+                    "content":{"type":"string","minLength":1,"maxLength":128},
+                    "height_nm":{"type":"integer","minimum":100000,"maximum":10000000},
+                    "width_nm":{"type":"integer","minimum":100000,"maximum":10000000},
+                    "rotation_mdeg":{"type":"integer","minimum":0,"maximum":359999},
+                    "horizontal":{"enum":["start","middle","end"]},
+                    "vertical":{"enum":["top","middle","bottom"]},
+                    "mirrored":{"type":"boolean"}
+                }})
+            }
             Self::DrawingId => json!({"type":"string","format":"uuid"}),
             Self::TrackPath => board::track::path_schema(),
             Self::ArcTracks => board::arc::schema(),
@@ -315,6 +442,7 @@ impl ParamKind {
                 schema
             }
             Self::LayerChanges => board::track::layer_changes_schema(),
+            Self::ViaMoves => board::track::replacements::via_moves_schema(),
             Self::TrackReplacements => board::track::replacements::schema(),
             Self::TrackEnds => {
                 json!({"type":"array","minItems":1,"maxItems":board::track::MAX_TRACKS,"items":{"type":"object","properties":{"track":{"type":"string","format":"uuid"},"start":point_schema(),"end":point_schema()},"required":["track","start","end"],"additionalProperties":false}})
@@ -324,12 +452,31 @@ impl ParamKind {
             Self::BoardSide => json!({"type":"string","enum":["front","back"]}),
             Self::BoardRules => board::rules::schema(),
             Self::PlacementOrigin => board::origin::schema(),
+            Self::TestPointTarget => board::test_points::target_schema(),
+            Self::PlacedPadProperties => {
+                json!({"type":["object","null"],"description":"Complete footprint pad properties in native coordinates, or null to reset the placed pad"})
+            }
+            Self::PhysicalPadId => json!({"type":"string","pattern":"^[A-Za-z0-9_+\\-]{1,8}$"}),
+            Self::TestPointPurpose => json!({"type":"string","enum":["assembly","fabrication"]}),
+            Self::TestPointSides => json!({"enum":["top","bottom","both",null]}),
             Self::AssemblyProfileId => json!({"type":"string","format":"uuid"}),
+            Self::OutputRecipeId => non_nil_uuid_schema(),
+            Self::OutputRecipeContent => board::output_recipe::schema(),
             Self::AssemblyProfile => board::assembly_profile::schema(),
             Self::AssemblyProfileRevision => json!({"type":["integer","null"],"minimum":1,"maximum":u32::MAX}),
             Self::ClassRules => net_classes::rules_schema(),
             Self::ClassSet => net_classes::set_schema(),
             Self::ClassTarget => nets::class_target_schema(),
+            Self::IntentVersion => json!({"type":"integer","const":nets::intent::CONTRACT_VERSION}),
+            Self::IntentTarget => nets::intent::target_schema(),
+            Self::AuthoredIntent => nets::intent::intent_schema(),
+            Self::CurrentAmpere => board::power::current_schema(),
+            Self::DropLoads => board::power::loads_schema(),
+            Self::DropLimitVolt => board::power::drop_limit_schema(),
+            Self::TemperatureKelvin => board::power::temperature_schema(),
+            Self::NetAppearance => nets::appearance_param_schema(),
+            Self::NetPropertyTargets => nets::property_targets_schema(),
+            Self::NetPropertyChanges => nets::property_changes_schema(),
             Self::ClassId => json!({"type":"string","format":"uuid"}),
             Self::RuleLength => json!({"type":"integer","minimum":0,"maximum":MAX_CENTER_NM}),
             Self::ViaDiameter => json!({"type":"integer","minimum":board::track::MIN_VIA_DRILL_NM + 1,"maximum":board::track::MAX_VIA_DIAMETER_NM}),
@@ -340,7 +487,8 @@ impl ParamKind {
             }
             Self::Closed | Self::Locked => json!({"type":"boolean"}),
             Self::RoutePosture => board::route::posture_schema(),
-            Self::RouteMode => json!({"type":"string","enum":["walkaround","shove"]}),
+            Self::DragMode => json!({"type":"string","enum":["shove","shove_vias","walkaround","highlight"]}),
+            Self::RouteMode => json!({"type":"string","enum":["walkaround","shove","shove_vias","highlight"]}),
             Self::RouteFixed => board::route::fixed_schema(),
             Self::RouteBudget => board::route::budget_schema(),
             Self::SheetExtent => json!({"type":"integer","minimum":1,"maximum":2*MAX_CENTER_NM}),
@@ -374,10 +522,15 @@ impl ParamKind {
                 "symbols": {"type":"array", "maxItems":MAX_SYMBOLS, "uniqueItems":true, "items":Self::SymbolId.schema()},
                 "wires": {"type":"array", "maxItems":MAX_WIRES, "uniqueItems":true, "items":Self::WireId.schema()},
                 "net_labels": {"type":"array", "maxItems":net_labels::MAX_LABELS, "uniqueItems":true, "items":Self::NetLabelId.schema()},
+                "texts": {"type":"array", "maxItems":sheet_text::MAX_TEXTS, "uniqueItems":true, "items":Self::SheetTextId.schema()},
                 "no_connects": {"type":"array", "maxItems":no_connect::MAX_MARKERS, "uniqueItems":true, "items":Self::PartTerminal.schema()}
             }, "required":["symbols","wires"], "additionalProperties":false}),
-            Self::NetLabelStyle => json!({"type":"string","enum":["local","global"]}),
+            Self::NetLabelStyle => json!({"type":"string","enum":["local","global","bus"]}),
+            Self::PasteLabelStyle => json!({"type":"string","enum":["local","global"]}),
             Self::NetLabelId => json!({"type":"string","pattern":"^net-label-[1-9][0-9]*$"}),
+            Self::SheetTextId => json!({"type":"string","pattern":"^text-[1-9][0-9]*$"}),
+            Self::TextHeight => json!({"type":"integer","minimum":sheet_text::HEIGHT_RANGE_NM.start(),"maximum":sheet_text::HEIGHT_RANGE_NM.end()}),
+            Self::TextAlign => json!({"type":"string","enum":["start","middle","end"]}),
             Self::Name | Self::Text => json!({"type": "string"}),
             Self::BoardRotation => json!({"type":"integer", "minimum":0, "maximum":359}),
             Self::FootprintId => json!({"type":"string", "pattern":"^footprint-[1-9][0-9]*$"}),
@@ -391,7 +544,7 @@ impl ParamKind {
                 json!({"type":"string", "enum":std::iter::once(FOOTPRINT_DEFINITION).chain(board::definition::BASIC_COMPONENT_IDS).collect::<Vec<_>>()})
             }
             Self::FootprintMapping => {
-                json!({"type":"object","minProperties":1,"maxProperties":library::MAX_TERMINALS,"additionalProperties":{"oneOf":[{"type":"string","pattern":"^[A-Za-z0-9+_-]{1,8}$"},{"type":"array","minItems":1,"maxItems":board::MAX_COMMAND_PADS_PER_TERMINAL,"uniqueItems":true,"items":{"type":"string","pattern":"^[A-Za-z0-9+_-]{1,8}$"}}]}})
+                json!({"type":"object","maxProperties":library::MAX_TERMINALS,"additionalProperties":{"oneOf":[{"type":"string","pattern":"^[A-Za-z0-9+_-]{1,8}$"},{"type":"array","minItems":1,"maxItems":board::MAX_COMMAND_PADS_PER_TERMINAL,"uniqueItems":true,"items":{"type":"string","pattern":"^[A-Za-z0-9+_-]{1,8}$"}}]}})
             }
             Self::PadNumber => json!({"type":"integer", "enum":[1, 2]}),
             Self::PadAddress => board::track::pad_address_schema(),
@@ -474,6 +627,8 @@ impl ParamKind {
             Self::ExternalText => Err("must be UTF-8 text of at most 64 KiB"),
             Self::NetlistText if value.as_str().is_some_and(|s| s.len() <= netlist::compare::MAX_TEXT_BYTES) => Ok(()),
             Self::NetlistText => Err("must be UTF-8 text of at most 8 MiB"),
+            Self::KicadSchematicText if value.as_str().is_some_and(|s| s.len() <= kicad_import::MAX_TEXT_BYTES) => Ok(()),
+            Self::KicadSchematicText => Err("must be UTF-8 text of at most 8 MiB"),
             Self::ClipboardUnits => Err("must be mm or mil"),
             Self::BoardSelection if board::clipboard::BoardSelection::parse(value).is_some() => Ok(()),
             Self::SchematicPasteTargets
@@ -546,6 +701,7 @@ impl ParamKind {
                 .filter(|m| m.validate().is_ok())
                 .map(|_| ())
                 .ok_or("must contain valid component fields and attributes"),
+            Self::PartFieldEdits => part_instances::fields::validate_edits(value),
             Self::ReferenceText => serde_json::from_value::<Option<board::reference::Text>>(value.clone())
                 .ok()
                 .filter(|text| text.as_ref().is_none_or(|text| text.validate().is_ok()))
@@ -565,7 +721,9 @@ impl ParamKind {
             }
             Self::LibraryDigest => Err("must contain a lowercase SHA-256 content digest"),
             Self::LibrarySource if value.as_str().is_some_and(board::definition::valid_id) => Ok(()),
-            Self::LibraryDocuments if library::sources::valid_documents_value(value) => Ok(()),
+            Self::LifecyclePolicy if library::sources::lifecycle::Policy::from_value(value.clone()).is_ok() => Ok(()),
+            Self::LifecyclePolicy => Err("must contain a valid exact lifecycle scheme and state mapping"),
+            Self::LibraryDocuments | Self::CheckDocuments if library::sources::valid_documents_value(value) => Ok(()),
             Self::PartDraft
                 if serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() <= library::sources::MAX_FILE_BYTES)
                     && serde_json::from_value::<part_authoring::Record>(value.clone()).is_ok() =>
@@ -575,31 +733,56 @@ impl ParamKind {
             Self::PartDraft => Err("must contain a bounded native part or manufacturer record"),
             Self::AuthoringItem if serde_json::to_vec(value).is_ok_and(|bytes| authoring::Item::decode(&bytes).is_ok()) => Ok(()),
             Self::LibraryQuery if value.as_str().is_some_and(|s| s.len() <= 128) => Ok(()),
-            Self::LibraryKind if matches!(value.as_str(), Some("symbol" | "footprint" | "category" | "part" | "manufacturer_part")) => Ok(()),
+            Self::LibraryKind if matches!(value.as_str(), Some("symbol" | "footprint" | "category" | "part" | "manufacturer_part" | "model")) => {
+                Ok(())
+            }
+            Self::CheckStage if value.is_string() && serde_json::from_value::<library::check::Stage>(value.clone()).is_ok() => Ok(()),
+            Self::CheckStage => Err("must be edit, publish or place"),
+            Self::CheckSeverities
+                if value.as_object().is_some_and(|map| map.len() <= library::check::MAX_SEVERITY_OVERRIDES && map.values().all(Value::is_string))
+                    && serde_json::from_value::<std::collections::BTreeMap<String, library::check::Severity>>(value.clone()).is_ok() =>
+            {
+                Ok(())
+            }
+            Self::CheckSeverities => Err("must map at most 64 rule IDs to error, warning or info"),
             Self::LibraryQuantity if serde_json::from_value::<library::parts::Quantity>(value.clone()).is_ok() => Ok(()),
             Self::LibrarySource => Err("must be a portable source or library ID"),
-            Self::LibraryDocuments => Err("must contain bounded native path-to-text entries"),
+            Self::LibraryDocuments | Self::CheckDocuments => Err("must contain bounded native path-to-text entries"),
             Self::PinRemaps => authoring::remap::decode(value).map(|_| ()).map_err(|_| "must contain 1 to 128 explicit valid pin correspondences"),
             Self::RemapBaseRevision => authoring::remap::Scalar::BaseRevision
                 .parse(value)
                 .map(|_| ())
                 .map_err(|_| "must be a canonical decimal string from 1 through 4294967295"),
+            Self::PinTableText if value.as_str().is_some_and(|text| text.len() <= authoring::pin_table::MAX_BYTES) => Ok(()),
+            Self::PinTableText => Err("must be UTF-8 text of at most 262144 bytes"),
+            Self::PinTableDelimiter if value.as_str().and_then(authoring::pin_table::Delimiter::parse).is_some() => Ok(()),
+            Self::PinTableDelimiter => Err("must be auto, comma, tab or semicolon"),
+            Self::PinTableMapping => authoring::pin_table::validate_mapping_value(value).map(|_| ()),
             Self::AuthoringItem => Err("must contain a valid bounded native authoring item"),
             Self::LibraryQuery => Err("must contain at most 128 UTF-8 bytes"),
-            Self::LibraryKind => Err("must be symbol, footprint, category or part"),
+            Self::LibraryKind => Err("must be symbol, footprint, category, part, manufacturer_part or model"),
             Self::LibraryQuantity => Err("must name a supported physical quantity"),
             Self::DrawingPoints
-                if value.as_array().is_some_and(|v| (2..=256).contains(&v.len()) && v.iter().all(|p| Self::Point.validate(p).is_ok())) =>
+                if value.as_array().is_some_and(|v| {
+                    (1..=board::drawing::MAX_FILLED_POINTS).contains(&v.len()) && v.iter().all(|p| Self::Point.validate(p).is_ok())
+                }) =>
             {
                 Ok(())
             }
             Self::DrawingId if value.as_str().is_some_and(|v| uuid::Uuid::parse_str(v).is_ok_and(|id| !id.is_nil())) => Ok(()),
             Self::Closed | Self::Locked if value.is_boolean() => Ok(()),
-            Self::RouteMode => {
-                if matches!(value.as_str(), Some("walkaround" | "shove")) {
+            Self::DragMode => {
+                if matches!(value.as_str(), Some("shove" | "shove_vias" | "walkaround" | "highlight")) {
                     Ok(())
                 } else {
-                    Err("must be walkaround or shove")
+                    Err("must be shove, shove_vias, walkaround or highlight")
+                }
+            }
+            Self::RouteMode => {
+                if matches!(value.as_str(), Some("walkaround" | "shove" | "shove_vias" | "highlight")) {
+                    Ok(())
+                } else {
+                    Err("must be walkaround, shove, shove_vias or highlight")
                 }
             }
             Self::RouteFixed => {
@@ -654,6 +837,11 @@ impl ParamKind {
                     board::zones::validate_outline(&points).map_err(|_| "must contain 3–256 distinct vertices forming a simple bounded polygon")
                 })
             }
+            Self::ZoneHoles => value
+                .as_array()
+                .filter(|holes| holes.len() <= board::zones::MAX_POINTS / 3)
+                .ok_or("must contain bounded zone hole polygons")
+                .and_then(|holes| holes.iter().try_for_each(|ring| Self::ZonePoints.validate(ring))),
             Self::ZoneIds => value
                 .as_array()
                 .filter(|ids| {
@@ -682,9 +870,20 @@ impl ParamKind {
                 .map_err(|_| "must contain supported integer-nanometre class rules")
                 .and_then(|rules| net_classes::validate_rules(&rules).map_err(|_| "class dimensions are invalid or contradictory")),
             Self::ClassSet => net_classes::parse_set(value).map(|_| ()).map_err(|_| "must contain a bounded set of unique non-nil class UUIDs"),
+            Self::IntentVersion if value.as_u64() == Some(u64::from(nets::intent::CONTRACT_VERSION)) => Ok(()),
+            Self::IntentVersion => Err("requires authored electrical intent version 1"),
+            Self::IntentTarget => nets::intent::validate_target(value),
+            Self::AuthoredIntent => nets::intent::validate_intent(value),
+            Self::CurrentAmpere => board::power::validate_current(value),
+            Self::DropLoads => board::power::validate_loads(value),
+            Self::DropLimitVolt => board::power::validate_drop_limit(value),
+            Self::TemperatureKelvin => board::power::validate_temperature(value),
             Self::ClassTarget => nets::ClassTarget::parse(value)
                 .map(|_| ())
                 .map_err(|_| "must contain a scoped persistent net address or current typed derived anchor"),
+            Self::NetAppearance => nets::validate_appearance_patch(value),
+            Self::NetPropertyTargets => nets::validate_property_targets(value),
+            Self::NetPropertyChanges => nets::validate_property_changes(value),
             Self::ClassId => serde_json::from_value::<uuid::Uuid>(value.clone())
                 .ok()
                 .filter(|id| !id.is_nil())
@@ -694,6 +893,20 @@ impl ParamKind {
             Self::BoardRules => Err("must contain complete board rule values or null to reset"),
             Self::PlacementOrigin if board::origin::parse(value).is_ok() => Ok(()),
             Self::PlacementOrigin => Err("must be a board_zero, outline_lower_left or in-range point origin, or null to reset"),
+            Self::PlacedPadProperties if board::padstack::valid_properties(value) => Ok(()),
+            Self::PlacedPadProperties => Err("must contain valid pad properties or null"),
+            Self::PhysicalPadId if value.as_str().and_then(schematic::PinNumber::new).is_some() => Ok(()),
+            Self::PhysicalPadId => Err("must identify a physical pad"),
+            Self::TestPointTarget if board::test_points::valid_target(value) => Ok(()),
+            Self::TestPointTarget => Err("must identify one placed pad or via"),
+            Self::TestPointPurpose if serde_json::from_value::<board::test_points::Purpose>(value.clone()).is_ok() => Ok(()),
+            Self::TestPointPurpose => Err("must be assembly or fabrication"),
+            Self::TestPointSides if serde_json::from_value::<Option<board::test_points::Sides>>(value.clone()).is_ok() => Ok(()),
+            Self::TestPointSides => Err("must be top, bottom, both or null"),
+            Self::OutputRecipeId if serde_json::from_value::<uuid::Uuid>(value.clone()).is_ok_and(|id| !id.is_nil()) => Ok(()),
+            Self::OutputRecipeId => Err("must identify an output recipe by non-nil UUID"),
+            Self::OutputRecipeContent if board::output_recipe::valid_content(value) => Ok(()),
+            Self::OutputRecipeContent => Err("must be valid output recipe content or null"),
             Self::AssemblyProfileId if serde_json::from_value::<uuid::Uuid>(value.clone()).is_ok_and(|id| !id.is_nil()) => Ok(()),
             Self::AssemblyProfileId => Err("must identify an assembly profile by non-nil UUID"),
             Self::AssemblyProfile if board::assembly_profile::valid_profile(value) => Ok(()),
@@ -710,6 +923,9 @@ impl ParamKind {
             Self::RuleLength => Err("must be a length from 0 to the board coordinate range"),
             Self::BoardSide if matches!(value.as_str(), Some("front" | "back")) => Ok(()),
             Self::BoardSide => Err("must be front or back"),
+            Self::ViaMoves => {
+                board::track::replacements::via_moves(value).map(drop).map_err(|_| "must list distinct through vias and bounded positions")
+            }
             Self::TrackReplacements => {
                 board::track::replacements::parse(value).map(drop).map_err(|_| "must list unique track UUIDs with bounded replacement paths")
             }
@@ -741,7 +957,10 @@ impl ParamKind {
             Self::TrackWidth => Err("must be a track width from 10000 to 10000000 nanometers"),
             Self::TrackIds if value.as_array().is_some_and(|ids| ids.len() > board::track::MAX_TRACKS) => Err("must list at most 65536 IDs"),
             Self::TrackIds => Err("must contain unique non-nil track UUIDs"),
-            Self::DrawingPoints => Err("must contain 2–256 bounded vertices"),
+            Self::DrawingPoints => Err("must contain 1–2048 bounded vertices"),
+            Self::BoardDrawingText => {
+                serde_json::from_value::<board::drawing::Text>(value.clone()).map(|_| ()).map_err(|_| "must contain board text metrics")
+            }
             Self::DrawingId => Err("must identify a drawing or layer by non-nil UUID"),
             Self::Closed | Self::Locked => Err("must be a boolean"),
             Self::RoutePosture => Err("must be diagonal or orthogonal"),
@@ -808,7 +1027,11 @@ impl ParamKind {
             Self::PadNumber if matches!(value.as_u64(), Some(1 | 2)) => Ok(()),
             Self::PadAddress if board::track::pad_address(value).is_some() => Ok(()),
             Self::NetLabelStyle if serde_json::from_value::<net_labels::Style>(value.clone()).is_ok() => Ok(()),
+            Self::PasteLabelStyle if matches!(value.as_str(), Some("local" | "global")) => Ok(()),
             Self::NetLabelId if value.as_str().and_then(|id| schematic::wiring::parse_id(id, "net-label-")).is_some() => Ok(()),
+            Self::SheetTextId if value.as_str().and_then(|id| schematic::wiring::parse_id(id, "text-")).is_some() => Ok(()),
+            Self::TextHeight if value.as_i64().is_some_and(|n| sheet_text::HEIGHT_RANGE_NM.contains(&n)) => Ok(()),
+            Self::TextAlign if serde_json::from_value::<schematic::TextAlign>(value.clone()).is_ok() => Ok(()),
             Self::Name | Self::Text if value.is_string() => Ok(()),
             Self::SymbolId if value.as_str().and_then(schematic::parse_symbol_id).is_some() => Ok(()),
             Self::SymbolDefinition if value.as_str().is_some_and(board::definition::valid_id) => Ok(()),
@@ -853,8 +1076,12 @@ impl ParamKind {
             Self::ResolveExistingFootprints => Err("must be a boolean"),
             Self::PadNumber => Err("must be physical pad 1 or 2"),
             Self::PadAddress => Err("must give a footprint ID and a pad number on the addressed board"),
-            Self::NetLabelStyle => Err("must be local or global"),
+            Self::NetLabelStyle => Err("must be local, global or bus"),
+            Self::PasteLabelStyle => Err("must be local or global"),
             Self::NetLabelId => Err("must identify a named net label"),
+            Self::SheetTextId => Err("must identify a text note"),
+            Self::TextHeight => Err("must be a letter height from 100000 to 10000000 nanometers"),
+            Self::TextAlign => Err("must be start, middle or end"),
             Self::Name | Self::Text => Err("must be a string"),
             Self::SymbolId => Err("must identify a placed symbol"),
             Self::SymbolDefinition => Err("must identify a native symbol"),
@@ -872,6 +1099,11 @@ impl ParamKind {
             Self::Terminal => Err("must identify a symbol and one of its terminal numbers"),
         }
     }
+}
+
+/// Canonical RFC 4122 UUID schema that rejects the all-zero nil UUID.
+pub(crate) fn non_nil_uuid_schema() -> Value {
+    json!({"type":"string","format":"uuid","not":{"const":uuid::Uuid::nil()}})
 }
 
 /// Publish the strict bounded point representation used by free wire endpoints and bends.
@@ -924,15 +1156,27 @@ impl Command {
             params.insert("sheet".to_owned(), json!({"type":"string", "format":"uuid", "description":"Sheet UUID from inspection. Required when the project has multiple sheets; omission is compatible with one-sheet projects."}));
         }
         let required: Vec<&str> = self.params.iter().filter(|p| p.required).map(|p| p.name).collect();
+        let mut schema = json!({"type": "object", "properties": params, "required": required, "additionalProperties": false});
+        if self.id == sheet_split::SPLIT {
+            schema["dependentRequired"] = json!({"x_nm":["y_nm"], "y_nm":["x_nm"]});
+        }
+        if self.id == RESHAPE_TRACKS {
+            schema["if"] = json!({"required":["mode"]});
+            schema["then"] = json!({"properties":{"tracks":{"maxItems":board::track::MAX_PATH_POINTS}}});
+        }
         json!({
             "id": self.id,
             "title": self.title,
             "summary": self.summary,
-            "params": {"type": "object", "properties": params, "required": required, "additionalProperties": false},
+            "params": schema,
         })
     }
 }
 
+const INTENT_VERSION: Param =
+    Param { required: true, name: "version", summary: "Authored electrical intent contract version", kind: ParamKind::IntentVersion };
+const INTENT_TARGET: Param =
+    Param { required: true, name: "target", summary: "An existing scoped net or project-owned net class", kind: ParamKind::IntentTarget };
 const NAME: Param = Param { required: true, name: "name", summary: "The project's name", kind: ParamKind::Name };
 const NEW_NAME: Param = Param { required: false, name: "name", summary: "The project's name (default Untitled)", kind: ParamKind::Name };
 const NEW_BOARD_NAME: Param = Param { required: false, name: "name", summary: "The board's name (default Board)", kind: ParamKind::Name };
@@ -953,6 +1197,8 @@ pub const DRAW_WIRE: &str = "schematic.draw_wire";
 pub const DELETE_WIRE: &str = "schematic.delete_wire";
 /// Split a wire into two at a point on it, still connected through a new junction.
 pub const SLICE_WIRE: &str = "schematic.slice_wire";
+/// Connect two wires at one ordinary crossing through a new shared junction, keeping their routes.
+pub const JOIN_WIRES: &str = "schematic.join_wires";
 pub const MOVE_WIRE_SEGMENT: &str = "schematic.move_wire_segment";
 pub const MOVE_WIRE_CORNER: &str = "schematic.move_wire_corner";
 pub const MOVE_JUNCTION: &str = "schematic.move_junction";
@@ -980,6 +1226,7 @@ pub use board::assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT, PLACE_AS
 pub use board::transform::{ALIGN_FOOTPRINTS, ALIGN_MODES, AlignMode};
 pub use board::update::INITIALIZE_BASELINE as INITIALIZE_UPDATE_BASELINE;
 pub use board::update::{APPLY_UPDATE, CANCEL_UPDATE, PREVIEW_UPDATE};
+pub use library::sources::APPLY_FOOTPRINT_REVISION;
 /// Set a footprint's board-local position and counterclockwise whole-degree orientation atomically.
 pub const SET_FOOTPRINT_TRANSFORM: &str = "pcb.set_footprint_transform";
 /// Move a placed footprint's reference without moving its physical package.
@@ -1010,6 +1257,12 @@ const UPDATE_PLAN_TOKEN: Param = Param {
     summary: "Opaque token returned by the current session's board-update preview",
     kind: ParamKind::Text,
 };
+const LABEL_DRY_RUN: Param = Param {
+    required: false,
+    name: "dry_run",
+    summary: "Validate without editing; return every changed native document before and after, with provisional identities",
+    kind: ParamKind::Flag,
+};
 const AUTO_HEAL: Param = Param {
     required: false,
     name: "auto_heal",
@@ -1019,10 +1272,20 @@ const AUTO_HEAL: Param = Param {
 
 /// Move a group of symbols and wire routes as one revision and undo step.
 pub const MOVE_ITEMS: &str = "schematic.move_items";
+/// Reflect a group about its grid-snapped center as one revision and undo step.
+pub const MIRROR_ITEMS: &str = "schematic.mirror_items";
 /// Delete a group and its incident connections as one revision and undo step.
 pub const DELETE_ITEMS: &str = "schematic.delete_items";
 const ITEMS: Param = Param { required: true, name: "items", summary: "Symbol and wire IDs from project inspection", kind: ParamKind::Selection };
+const MIRROR_AXIS: Param =
+    Param { required: true, name: "axis", summary: "horizontal flips left and right; vertical flips top and bottom", kind: ParamKind::MirrorAxis };
 
+const APPEARANCE: Param = Param {
+    required: true,
+    name: "appearance",
+    summary: "Sparse drawing patch: omit a channel to keep its saved value, set color RGB and/or width_cp in hundredths of a point, or remove one channel with {\"clear\":[\"color\"]} or {\"clear\":[\"width_cp\"]}; null or {} resets to theme defaults",
+    kind: ParamKind::NetAppearance,
+};
 const WIRE: Param = Param { required: true, name: "wire", summary: "Wire ID from inspection", kind: ParamKind::WireId };
 const SYMBOL: Param = Param { required: true, name: "symbol", summary: "Placed symbol ID from project inspection", kind: ParamKind::SymbolId };
 const SYMBOL_X: Param =
@@ -1091,7 +1354,7 @@ const CATALOG: &[Command] = &[
         summary: "Convert 1–256 plain net-name lines into a portable fragment without editing the destination. Labels are electrical, with explicit scope and spacing.",
         params: &[
             EXPECTED_REVISION,
-            NET_STYLE,
+            PASTE_STYLE,
             Param { name: "text", required: true, kind: ParamKind::ExternalText, summary: "Plain net-name lines, one column" },
             Param { name: "spacing_nm", required: true, kind: ParamKind::Coordinate, summary: "Positive vertical label spacing in nanometers" },
             Param { name: "net_name_suffix", required: false, kind: ParamKind::Text, summary: "Suffix added to every prepared net name" },
@@ -1139,13 +1402,14 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::movement::MOVE_ITEMS,
         title: "Move PCB items",
-        summary: "Translate an explicit mixed board selection and attached pad ends in one atomic edit.",
+        summary: "Translate a mixed board selection atomically, optionally preserving direct pad, track and via contacts.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
             Param { name: "items", required: true, kind: ParamKind::BoardSelection, summary: "Physical object IDs" },
             Param { name: "dx_nm", required: true, kind: ParamKind::Displacement, summary: "Horizontal displacement in nanometers" },
             Param { name: "dy_nm", required: true, kind: ParamKind::Displacement, summary: "Vertical displacement in nanometers" },
+            board::movement::PRESERVE_CONTACTS,
         ],
     },
     Command {
@@ -1289,7 +1553,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: net_labels::ADD,
         title: "Place Net Label",
-        summary: "Place a local or global text label. Matching names connect by scope; a label on a pin or wire connects at its anchor. Undoable.",
+        summary: "Place a local, global or bus text label. Matching names connect by scope; a local or global label on a pin or wire connects at its anchor. A bus label such as D[0..7] names members D0 to D7, each joining that name's net on the same sheet. Undoable.",
         params: &[
             NET_NAME,
             NET_STYLE,
@@ -1302,6 +1566,7 @@ const CATALOG: &[Command] = &[
                 kind: ParamKind::TextLayout,
                 summary: "Optional net-name appearance; omission preserves existing text",
             },
+            LABEL_DRY_RUN,
             EXPECTED_REVISION,
         ],
     },
@@ -1329,15 +1594,38 @@ const CATALOG: &[Command] = &[
                 kind: ParamKind::TextLayout,
                 summary: "Optional net-name appearance; omission preserves existing text",
             },
+            LABEL_DRY_RUN,
             EXPECTED_REVISION,
+        ],
+    },
+    Command {
+        id: net_labels::bus::INSPECT,
+        title: "Inspect Bus Members",
+        summary: "List one bus label's member nets in range order on its sheet.",
+        params: &[
+            NET_OBJECT,
+            Param { name: "sheet", kind: ParamKind::SheetId, required: false, summary: "Sheet UUID; required when the project has multiple sheets." },
         ],
     },
     Command {
         id: net_labels::DELETE,
         title: "Delete Net Label",
         summary: "Remove a named anchor and its directly attached wires. Undoable.",
-        params: &[NET_OBJECT, EXPECTED_REVISION],
+        params: &[NET_OBJECT, LABEL_DRY_RUN, EXPECTED_REVISION],
     },
+    Command {
+        id: sheet_text::ADD,
+        title: "Place Text",
+        summary: "Place one line of free text on a sheet. Text has no electrical meaning. Undoable.",
+        params: &[TEXT_BODY, ANCHOR_X, ANCHOR_Y, TEXT_ROTATION, TEXT_HEIGHT, TEXT_ALIGN, EXPECTED_REVISION],
+    },
+    Command {
+        id: sheet_text::SET,
+        title: "Edit Text",
+        summary: "Edit a text note's text, appearance, rotation or position. Omitted appearance is kept. One undo step.",
+        params: &[TEXT_OBJECT, TEXT_BODY, ANCHOR_X, ANCHOR_Y, TEXT_ROTATION, TEXT_HEIGHT, TEXT_ALIGN, EXPECTED_REVISION],
+    },
+    Command { id: sheet_text::DELETE, title: "Delete Text", summary: "Remove a text note. Undoable.", params: &[TEXT_OBJECT, EXPECTED_REVISION] },
     Command {
         id: hierarchy::ADD_LABEL,
         title: "Add Hierarchical Label",
@@ -1368,6 +1656,15 @@ const CATALOG: &[Command] = &[
                 required: false,
                 summary: "Explicitly create the first PCB along with this project; defaults to schematic-only.",
             },
+        ],
+    },
+    Command {
+        id: kicad_import::IMPORT,
+        title: "Import KiCad Schematic",
+        summary: "Replace the open project with one converted from a self-contained KiCad 6-10 schematic (.kicad_sch text). Refuses, with reasons, anything that would change its connections; reports what it left out. Undoable. Headless sessions only.",
+        params: &[
+            NEW_NAME,
+            Param { name: "text", kind: ParamKind::KicadSchematicText, required: true, summary: "The schematic file's UTF-8 text, at most 8 MiB" },
         ],
     },
     Command {
@@ -1576,6 +1873,28 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: JOIN_WIRES,
+        title: "Join Crossing Wires",
+        summary: "Connect two wires where they cross through one new junction; both routes keep their geometry and other wires at nearby crossings stay separate. Refused before any edit when the wires do not cross at exactly one ordinary point (or at `at`), another wire or pin is there, or both nets carry different authored names. Returns the point, both wires and their nets; dry_run returns the same report without editing. Undoable.",
+        params: &[
+            WIRE,
+            Param { required: true, name: "other", summary: "The second wire ID from inspection", kind: ParamKind::WireId },
+            Param {
+                required: false,
+                name: "at",
+                summary: "The crossing to join, needed when the wires cross more than once",
+                kind: ParamKind::Point,
+            },
+            Param {
+                required: false,
+                name: "dry_run",
+                summary: "Check and describe the join without editing the project or history",
+                kind: ParamKind::Flag,
+            },
+            EXPECTED_REVISION,
+        ],
+    },
+    Command {
         id: BREAK_WIRE,
         title: "Break Wire",
         summary: "Detach the selected straight leg from neighboring legs, pins and shared junctions at either end. Already-free ends stay free and all geometry stays put. Undoable.",
@@ -1648,6 +1967,18 @@ const CATALOG: &[Command] = &[
         params: &[ITEMS, EXPECTED_REVISION],
     },
     Command {
+        id: wire::cleanup::PREVIEW,
+        title: "Preview Wire Cleanup",
+        summary: "Review rerouting the selected wires without editing: each rerouted wire with its route before and after, and the bend, crossing and length totals before and after. Endpoints, junctions and unselected wires stay fixed.",
+        params: &[ITEMS, Param { required: false, ..EXPECTED_REVISION }],
+    },
+    Command {
+        id: wire::cleanup::CLEAN_UP,
+        title: "Clean Up Selected Wires",
+        summary: "Reroute the selected wires between their unchanged endpoints as the preview reports: clear of symbols, labels and other wires' contacts, then the lowest weighted cost of crossings, bends and length. The netlist and unselected wires are unchanged. Undoable.",
+        params: &[ITEMS, EXPECTED_REVISION],
+    },
+    Command {
         id: ATTACH_JUNCTION,
         title: "Attach Junction",
         summary: "Move a free endpoint or junction onto a pin, junction or explicit wire/at target, connecting every attached route and healing overlaps. Undoable.",
@@ -1707,22 +2038,31 @@ const CATALOG: &[Command] = &[
         id: MIRROR_SYMBOL,
         title: "Mirror Symbol",
         summary: "Reflect a symbol about its center across the screen's horizontal or vertical axis, composing with its quarter-turn rotation. Attached wires follow its pins. Undoable.",
-        params: &[
-            SYMBOL,
-            Param {
-                required: true,
-                name: "axis",
-                summary: "horizontal flips left and right; vertical flips top and bottom",
-                kind: ParamKind::MirrorAxis,
-            },
-            EXPECTED_REVISION,
-        ],
+        params: &[SYMBOL, MIRROR_AXIS, EXPECTED_REVISION],
     },
     Command {
         id: DELETE_SYMBOL,
         title: "Delete Symbol",
         summary: "Remove a symbol, its incident wires and unused component. With an accepted baseline, retain its footprint pending review; otherwise remove it. Undoable.",
         params: &[SYMBOL, EXPECTED_REVISION],
+    },
+    Command {
+        id: annotation::APPLY,
+        title: "Apply schematic annotation",
+        summary: "Apply the latest reviewed annotation in one undo step. Refuses a stale or replaced token.",
+        params: &[Param { required: true, name: "token", summary: "Token returned by annotate.preview in this session", kind: ParamKind::Text }],
+    },
+    Command {
+        id: sheet_split::PREVIEW,
+        title: "Preview Split to New Sheet",
+        summary: "Review moving selected objects to a new child sheet without editing: the symbols, part instances, wires and labels that move with their IDs, the boundary nets that become ports, and global or power nets that need none.",
+        params: &[ITEMS, sheets::SHEET_NAME, Param { required: false, ..EXPECTED_REVISION }],
+    },
+    Command {
+        id: sheet_split::SPLIT,
+        title: "Move to New Sheet",
+        summary: "Move selected objects to a new child sheet as one undo step. Symbols, part instances, wires and labels keep their IDs; each boundary net from the preview becomes a hierarchical label and sheet pin, so the netlist is unchanged. The sheet symbol goes at x_nm, y_nm, or where the moved objects were.",
+        params: &[ITEMS, sheets::SHEET_NAME, Param { required: false, ..ANCHOR_X }, Param { required: false, ..ANCHOR_Y }, EXPECTED_REVISION],
     },
     Command {
         id: annotation::PREVIEW,
@@ -1875,11 +2215,29 @@ const CATALOG: &[Command] = &[
         summary: "Accept one current preview atomically, preserving unchanged footprint placement. Stale, replaced or foreign-session tokens are refused.",
         params: &[BOARD, EXPECTED_REVISION, UPDATE_PLAN_TOKEN],
     },
+    library::sources::FOOTPRINT_REVISION_COMMAND,
     Command {
         id: CANCEL_UPDATE,
         title: "Cancel Board Update Preview",
         summary: "Revoke the named runtime preview without changing design state or history.",
         params: &[UPDATE_PLAN_TOKEN],
+    },
+    Command {
+        id: board::padstack::SET_PAD_PROPERTIES,
+        title: "Set Pad Properties",
+        summary: "Set or reset one board-local pad's properties in one undoable edit.",
+        params: &[
+            BOARD,
+            Param { required: true, name: "footprint", summary: "Placed footprint ID", kind: ParamKind::FootprintId },
+            Param { required: true, name: "pad", summary: "Physical pad number", kind: ParamKind::PhysicalPadId },
+            Param {
+                required: true,
+                name: "properties",
+                summary: "Replacement pad geometry or null to inherit the pinned definition",
+                kind: ParamKind::PlacedPadProperties,
+            },
+            EXPECTED_REVISION,
+        ],
     },
     Command {
         id: SET_FOOTPRINT_TRANSFORM,
@@ -1965,6 +2323,12 @@ const CATALOG: &[Command] = &[
             EXPECTED_REVISION,
             AUTO_HEAL,
         ],
+    },
+    Command {
+        id: MIRROR_ITEMS,
+        title: "Mirror Selected Items",
+        summary: "Reflect symbols, named-net anchors and wire routes together across the screen's horizontal or vertical axis through the selection's center, snapped so grid points stay on the grid. Symbols compose the reflection with their rotation; attached wires follow their pins. One undoable edit.",
+        params: &[ITEMS, MIRROR_AXIS, EXPECTED_REVISION],
     },
     Command {
         id: DELETE_ITEMS,
@@ -2089,8 +2453,18 @@ const CATALOG: &[Command] = &[
     library::sources::COMMANDS[9],
     library::sources::COMMANDS[10],
     library::sources::COMMANDS[11],
+    library::sources::COMMANDS[12],
+    library::sources::COMMANDS[13],
+    library::sources::COMMANDS[14],
+    library::sources::COMMANDS[15],
+    library::sources::COMMANDS[16],
+    library::sources::lifecycle::COMMANDS[0],
+    library::sources::lifecycle::COMMANDS[1],
+    library::sources::lifecycle::COMMANDS[2],
     part_instances::commands::COMMANDS[0],
     part_instances::commands::COMMANDS[1],
+    part_instances::fields::COMMAND,
+    part_instances::table::COMMAND,
     Command {
         id: board::zones::ADD_ZONE,
         title: "Add Zone",
@@ -2100,6 +2474,7 @@ const CATALOG: &[Command] = &[
             EXPECTED_REVISION,
             Param { name: "layer", required: true, summary: "Copper layer UUID", kind: ParamKind::DrawingId },
             Param { name: "points", required: true, summary: "3–256 simple polygon vertices; closure is implicit", kind: ParamKind::ZonePoints },
+            Param { name: "holes", required: false, summary: "Separate enclosed polygons to leave free of zone copper", kind: ParamKind::ZoneHoles },
             Param { name: "net", required: false, summary: "Registered net UUID; choose net or target", kind: ParamKind::DrawingId },
             Param { name: "target", required: false, summary: "Scoped persistent net or current derived anchor", kind: ParamKind::ClassTarget },
             Param { name: "options", required: false, summary: "Complete zone settings; omitted uses defaults", kind: ParamKind::ZoneOptions },
@@ -2115,6 +2490,7 @@ const CATALOG: &[Command] = &[
             Param { name: "zone", required: true, summary: "Zone UUID from inspection", kind: ParamKind::DrawingId },
             Param { name: "layer", required: false, summary: "Copper layer UUID", kind: ParamKind::DrawingId },
             Param { name: "points", required: false, summary: "Replacement simple polygon vertices", kind: ParamKind::ZonePoints },
+            Param { name: "holes", required: false, summary: "Separate enclosed polygons to leave free of zone copper", kind: ParamKind::ZoneHoles },
             Param { name: "net", required: false, summary: "Registered net UUID", kind: ParamKind::DrawingId },
             Param { name: "target", required: false, summary: "Scoped persistent net or current derived anchor", kind: ParamKind::ClassTarget },
             Param { name: "options", required: false, summary: "Replace all zone settings; omitted retains settings", kind: ParamKind::ZoneOptions },
@@ -2146,6 +2522,13 @@ const CATALOG: &[Command] = &[
                 kind: ParamKind::TrackWidth,
             },
             Param { name: "closed", required: true, summary: "Join the last vertex to the first", kind: ParamKind::Closed },
+            Param { name: "filled", required: false, summary: "Solid fill for a closed silkscreen polygon", kind: ParamKind::Closed },
+            Param {
+                name: "text",
+                required: false,
+                summary: "Silkscreen text metrics with a single anchor in points",
+                kind: ParamKind::BoardDrawingText,
+            },
         ],
     },
     Command {
@@ -2164,6 +2547,13 @@ const CATALOG: &[Command] = &[
                 kind: ParamKind::TrackWidth,
             },
             Param { name: "closed", required: true, summary: "Join the last vertex to the first", kind: ParamKind::Closed },
+            Param { name: "filled", required: false, summary: "Solid fill for a closed silkscreen polygon", kind: ParamKind::Closed },
+            Param {
+                name: "text",
+                required: false,
+                summary: "Silkscreen text metrics with a single anchor in points",
+                kind: ParamKind::BoardDrawingText,
+            },
         ],
     },
     Command {
@@ -2179,7 +2569,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::arc::SET_ARCS,
         title: "Store Circular Tracks",
-        summary: "Replace exact circular copper records. Geometry consumers refuse boards containing arcs; no conductive validation is performed. One undo step; dry_run returns the full before/after lists without changes.",
+        summary: "Replace exact circular copper records without conductive validation. Connectivity, ratsnest, via inspection, clearance queries and DRC account for arcs. Copper preparation, route planning, transforms, clipboard and other PCB edits still refuse arc boards. Fabrication refuses arc boards for default exports and recipes that select copper layers. One undo step; dry_run returns the full before/after lists without changes.",
         params: &[
             Param { required: true, summary: "Board UUID from inspection; required even for a single board", ..BOARD },
             EXPECTED_REVISION,
@@ -2238,6 +2628,12 @@ const CATALOG: &[Command] = &[
                 required: false,
                 summary: "Allow displaced tracks to merge with their original net or copper island; defaults to preserving spacing",
                 kind: ParamKind::Flag,
+            },
+            Param {
+                name: "via_moves",
+                required: false,
+                summary: "Through via UUIDs and new centers; submit the matching endpoint replacements",
+                kind: ParamKind::ViaMoves,
             },
             Param {
                 name: "replacements",
@@ -2308,7 +2704,24 @@ const CATALOG: &[Command] = &[
         params: &[
             BOARD,
             EXPECTED_REVISION,
+            Param {
+                name: "mode",
+                required: false,
+                summary: "Use highlight, walkaround, shove or shove_vias for a connected drag of up to 256 segments on a board without authored zones",
+                kind: ParamKind::DragMode,
+            },
             Param { name: "tracks", required: true, summary: "Each track UUID with its new start and end", kind: ParamKind::TrackEnds },
+        ],
+    },
+    Command {
+        id: MERGE_TRACKS,
+        title: "Merge Tracks",
+        summary: "Merge addressed collinear segments that share a free end, and stacked duplicates, on the same layer and width, in one undo step. The lowest UUID survives with the merged ends. Locked segments and ends at a junction, via or pad stay unchanged. Returns the full diff; dry_run changes nothing.",
+        params: &[
+            Param { required: true, ..BOARD },
+            EXPECTED_REVISION,
+            Param { name: "tracks", required: true, summary: "Unique track segment UUIDs from board inspection", kind: ParamKind::TrackIds },
+            Param { name: "dry_run", required: false, summary: "Report the full diff without changing revision or history", kind: ParamKind::Flag },
         ],
     },
     Command {
@@ -2354,7 +2767,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: ALIGN_FOOTPRINTS,
         title: "Align Footprints",
-        summary: "Align footprints by bounds, distribute by equal gaps with fixed outer bounds, or set an exact origin-to-origin pitch along X or Y. Track ends follow moving pads. Edits that join two nets are refused. One undo step.",
+        summary: "Align footprints by bounds, optionally to a fixed reference footprint; distribute by equal gaps with fixed outer bounds or by exact origin pitch. Track ends follow moving pads. Edits that join two nets are refused. One undo step.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -2365,6 +2778,12 @@ const CATALOG: &[Command] = &[
                 name: "pitch_nm",
                 summary: "Positive origin spacing for distribute_x or distribute_y (two or more footprints), starting at the smallest axis coordinate. Ties follow footprint request order. Omit for equal gaps by bounds (three or more).",
                 kind: ParamKind::FootprintPitch,
+            },
+            Param {
+                required: false,
+                name: "reference_footprint",
+                summary: "Fixed footprint ID for edge or center alignment only. A locked reference is allowed and is never moved, even if listed in footprints. Select at least one other footprint.",
+                kind: ParamKind::FootprintId,
             },
         ],
     },
@@ -2395,6 +2814,21 @@ const CATALOG: &[Command] = &[
                 required: true,
                 summary: "{\"kind\":\"board_zero\"}, {\"kind\":\"outline_lower_left\"} or {\"kind\":\"point\",\"x_nm\":..,\"y_nm\":..} in board coordinates, or null",
                 kind: ParamKind::PlacementOrigin,
+            },
+        ],
+    },
+    Command {
+        id: SET_OUTPUT_RECIPE,
+        title: "Set Output Recipe",
+        summary: "Save or remove the addressed board output recipe in one undo step. Does not generate files.",
+        params: &[
+            Param { required: true, ..EXPECTED_REVISION },
+            Param { name: "recipe", required: true, summary: "Stable recipe UUID; a new UUID creates a recipe", kind: ParamKind::OutputRecipeId },
+            Param {
+                name: "content",
+                required: true,
+                summary: "Complete recipe configuration, or null to remove it",
+                kind: ParamKind::OutputRecipeContent,
             },
         ],
     },
@@ -2457,9 +2891,58 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: board::power::TRACK_CAPACITY,
+        title: "Analyze Track Capacity",
+        summary: "Check every routed track of one addressed net against a requested current and allowed temperature rise with the published IPC-2221 relationship, without editing. Vias, pads and zones are not checked and unknown copper thickness stays unknown.",
+        params: &[
+            BOARD,
+            Param {
+                name: "target",
+                required: true,
+                summary: "A scoped net target of this board, persistent or derived",
+                kind: ParamKind::ClassTarget,
+            },
+            Param { name: "current", required: true, summary: "Requested current the net's tracks must carry", kind: ParamKind::CurrentAmpere },
+            Param {
+                name: "temperature_rise",
+                required: true,
+                summary: "Allowed temperature rise for the capacity method",
+                kind: ParamKind::TemperatureKelvin,
+            },
+        ],
+    },
+    Command {
+        id: board::power::VOLTAGE_DROP,
+        title: "Analyze Voltage Drop",
+        summary: "Accumulate the DC drop from one source pad to load pads over the addressed net's routed tree, straight and arc tracks at true lengths and via barrels bounded by the published plating range, without editing. Unknown inputs, parallel copper and zone crossings are explicit statuses with reasons.",
+        params: &[
+            BOARD,
+            Param {
+                name: "target",
+                required: true,
+                summary: "A scoped net target of this board, persistent or derived",
+                kind: ParamKind::ClassTarget,
+            },
+            Param { name: "source", required: true, summary: "Pad the current enters the net through", kind: ParamKind::PadAddress },
+            Param { name: "loads", required: true, summary: "Load pads with the currents they draw", kind: ParamKind::DropLoads },
+            Param {
+                name: "temperature_rise",
+                required: true,
+                summary: "Allowed rise that scales copper resistivity",
+                kind: ParamKind::TemperatureKelvin,
+            },
+            Param {
+                name: "max_drop",
+                required: false,
+                summary: "Drop limit in volts; findings name optimistic-bound exceedances",
+                kind: ParamKind::DropLimitVolt,
+            },
+        ],
+    },
+    Command {
         id: board::route::PLAN_ROUTE,
         title: "Plan Route",
-        summary: "Plan one route on a copper layer with effective width, clearance and board-edge rules, without editing. To commit a fresh reached plan, submit the full route including any fixed prefix and layer changes, replacements, merge_same_net and expected_revision to pcb.add_tracks.",
+        summary: "Plan one route on a copper layer with effective width, clearance and board-edge rules, without editing. To commit a fresh reached plan, submit the full route including any fixed prefix and layer changes, replacements, via_moves, merge_same_net and expected_revision to pcb.add_tracks.",
         params: &[
             BOARD,
             Param {
@@ -2479,7 +2962,7 @@ const CATALOG: &[Command] = &[
             Param {
                 name: "mode",
                 required: false,
-                summary: "walkaround (default) or shove unlocked tracks; pads, vias and locks stay fixed",
+                summary: "walkaround (default) detours, highlight shows a blocked path at collisions, shove moves eligible tracks, and shove_vias also moves eligible through vias on boards without zones",
                 kind: ParamKind::RouteMode,
             },
             Param {
@@ -2505,7 +2988,7 @@ const CATALOG: &[Command] = &[
             Param {
                 name: "budget",
                 required: false,
-                summary: "Maximum planning probes (4,096 by default for walkaround, 65,536 for shove)",
+                summary: "Maximum planning probes (4,096 by default for walkaround, 65,536 for shove and shove_vias)",
                 kind: ParamKind::RouteBudget,
             },
             Param {
@@ -2519,7 +3002,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: REFILL_ZONES,
         title: "Pour Copper",
-        summary: "Recalculate source-owned copper zones without changing native files, dirty state or undo. Headless execution returns ready fill; a live editor may return pending while its worker calculates.",
+        summary: "Refill authored copper zones around straight and circular tracks. Headless execution returns the completed fill. A live editor may return pending while the worker runs. Refilling preserves native files, dirty state and undo history.",
         params: &[BOARD],
     },
     Command {
@@ -2591,10 +3074,24 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: CHECK_ASSEMBLY,
+        title: "Check Assembly Orientation",
+        summary: "Warn about each polarized package on the board that shows no pin 1 or polarity mark and states no zero orientation. Edits nothing; execute returns the findings.",
+        params: &[BOARD],
+    },
+    Command {
         id: EXPORT_FABRICATION,
         title: "Generate Fabrication Outputs",
-        summary: "Generate Gerber X2 copper, mask, paste, silkscreen and outline files and Excellon plated and, when present, non-plated drill files. Edits nothing; execute returns every file's name and text.",
-        params: &[BOARD],
+        summary: "Generate Gerber X2 and Excellon drill files from the supplied configuration or the default set, plus the Gerber X3 assembly layers the configuration selects. Returns each file's name and text without editing the project.",
+        params: &[
+            BOARD,
+            Param {
+                name: "configuration",
+                required: false,
+                summary: "Optional output recipe content selecting Gerber layers, drill, assembly layers, filename stem and origin for this run",
+                kind: ParamKind::OutputRecipeContent,
+            },
+        ],
     },
     Command {
         id: netlist::EXPORT_BOARD_NETLIST,
@@ -2608,6 +3105,18 @@ const CATALOG: &[Command] = &[
                 summary: "True returns the file name and findings without the file text",
                 kind: ParamKind::Flag,
             },
+        ],
+    },
+    Command {
+        id: SET_TEST_POINT,
+        title: "Set Test Point",
+        summary: "Mark a placed pad or via on the top, bottom, or both board faces for one test purpose, or clear that purpose, in one undo step.",
+        params: &[
+            Param { required: true, ..BOARD },
+            EXPECTED_REVISION,
+            Param { name: "target", required: true, summary: "One placed pad or via on the addressed board", kind: ParamKind::TestPointTarget },
+            Param { name: "purpose", required: true, summary: "Assembly or fabrication test", kind: ParamKind::TestPointPurpose },
+            Param { name: "sides", required: true, summary: "Top, bottom, both faces, or null to clear", kind: ParamKind::TestPointSides },
         ],
     },
     Command {
@@ -2746,6 +3255,29 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: nets::intent::SET,
+        title: "Set Authored Electrical Intent",
+        summary: "Replace the working-voltage requirement on one existing net or class in one undo step, or validate without changing it.",
+        params: &[
+            INTENT_VERSION,
+            EXPECTED_REVISION,
+            INTENT_TARGET,
+            Param {
+                name: "intent",
+                kind: ParamKind::AuthoredIntent,
+                required: true,
+                summary: "Complete replacement; omitted or null fields are unset",
+            },
+            Param { name: "dry_run", kind: ParamKind::Flag, required: false, summary: "Validate the same edit without publishing it" },
+        ],
+    },
+    Command {
+        id: nets::intent::INSPECT,
+        title: "Inspect Authored Electrical Intent",
+        summary: "Read the authored working voltage, its source, unverified status and review state on one net or class; unset is null.",
+        params: &[INTENT_VERSION, INTENT_TARGET],
+    },
+    Command {
         id: nets::SET_CLASSES,
         title: "Set Net Classes",
         summary: "Replace a net's complete class set, promoting an eligible derived target in the same undoable transaction. An empty set removes assignments.",
@@ -2774,6 +3306,58 @@ const CATALOG: &[Command] = &[
             kind: ParamKind::ClassTarget,
             required: false,
             summary: "Optional scoped target; omit to list current identities and eligible derived anchors",
+        }],
+    },
+    Command {
+        id: nets::SHEET_OVERVIEW,
+        title: "Inter-Sheet Net Overview",
+        summary: "List each net that reaches more than one sheet, with its pages and how it reaches each one: global label, power symbol, hierarchical label, sheet pin or shared part terminal. Edits nothing.",
+        params: &[Param {
+            name: "sheet",
+            kind: ParamKind::SheetId,
+            required: false,
+            summary: "Optional sheet UUID; list only nets that reach this sheet",
+        }],
+    },
+    Command {
+        id: nets::SET_APPEARANCE,
+        title: "Set Net Appearance",
+        summary: "Set one net's schematic wire color and drawn stroke width with stable identity, promotion, revision check and one undo step. Connectivity and PCB rules are unchanged.",
+        params: &[
+            EXPECTED_REVISION,
+            Param {
+                name: "target",
+                kind: ParamKind::ClassTarget,
+                required: true,
+                summary: "Scoped persistent or revision-derived target from net inspection",
+            },
+            APPEARANCE,
+        ],
+    },
+    Command {
+        id: nets::SET_PROPERTIES,
+        title: "Set Selected Net Properties",
+        summary: "Apply the same sparse wire appearance and class membership changes to several logical nets in one undo step.",
+        params: &[
+            EXPECTED_REVISION,
+            Param { name: "targets", kind: ParamKind::NetPropertyTargets, required: true, summary: "Distinct scoped net targets" },
+            Param {
+                name: "changes",
+                kind: ParamKind::NetPropertyChanges,
+                required: true,
+                summary: "Appearance and class assignments to change. Omitted fields keep their values on each net.",
+            },
+        ],
+    },
+    Command {
+        id: nets::INSPECT_APPEARANCE,
+        title: "Inspect Net Appearance",
+        summary: "Inspect a net's effective schematic drawing override without promoting identities or editing the project.",
+        params: &[Param {
+            name: "target",
+            kind: ParamKind::ClassTarget,
+            required: true,
+            summary: "Scoped persistent or revision-derived target from net inspection",
         }],
     },
     Command {
@@ -2835,6 +3419,20 @@ const CATALOG: &[Command] = &[
     Command { id: "edit.redo", title: "Redo", summary: "Redo the last undone change.", params: &[] },
 ];
 
+/// Whether `id` replaces the open project with another one, as New Project and imports do.
+/// Hosts protect unsaved work and ask for approval before such commands. The KiCad import is
+/// also [`headless_only`], so open editors refuse it before reaching those checks.
+pub fn replaces_project(id: &str) -> bool {
+    matches!(id, "project.new" | kicad_import::IMPORT)
+}
+
+/// Whether the synchronous command must stay out of live editor automation. Live hosts leave
+/// these commands out of discovery and refuse them before work. A dedicated desktop worker can
+/// still run a library check on an immutable capture.
+pub fn headless_only(id: &str) -> bool {
+    matches!(id, kicad_import::IMPORT | library::check::CHECK)
+}
+
 /// Every command there is.
 pub fn catalog() -> &'static [Command] {
     CATALOG
@@ -2850,11 +3448,20 @@ pub fn command(id: &str) -> Option<&'static Command> {
 pub enum CommandError {
     Unknown(String),
     InvalidParams(String),
+    /// A proposed copper edit violates clearance or would join incompatible nets.
+    CopperCollision {
+        blockers: std::collections::BTreeSet<String>,
+    },
     /// The command is real, but can't run in this state, like undo with nothing to undo.
     Unavailable(String),
     /// The edit was prepared against a revision different from `current`.
     StaleRevision {
         current: u64,
+    },
+    /// Annotation was reviewed at an older revision; include parts with changed designators, locks or placements.
+    StaleAnnotation {
+        current: u64,
+        part_instances: Vec<String>,
     },
     /// An id names nothing in the project; some lookups report an id not of the expected form
     /// this way too.
@@ -2879,9 +3486,9 @@ impl CommandError {
         use error_codes::ErrorCode;
         match self {
             Self::Unknown(_) => ErrorCode::UnknownCommand,
-            Self::InvalidParams(_) => ErrorCode::InvalidParams,
+            Self::InvalidParams(_) | Self::CopperCollision { .. } => ErrorCode::InvalidParams,
             Self::Unavailable(_) => ErrorCode::Unavailable,
-            Self::StaleRevision { .. } => ErrorCode::StaleRevision,
+            Self::StaleRevision { .. } | Self::StaleAnnotation { .. } => ErrorCode::StaleRevision,
             Self::NotFound(_) => ErrorCode::NotFound,
             Self::CapExceeded(_) => ErrorCode::CapExceeded,
             Self::VersionMismatch { .. } => ErrorCode::VersionMismatch,
@@ -2896,6 +3503,8 @@ impl CommandError {
             Self::StaleRevision { current } => json!({"current_revision": current}),
             Self::VersionMismatch { command, stated, current } => json!({"command": command, "stated_version": stated, "current_version": current}),
             Self::OutOfScope { command } => json!({"command": command, "scope": SessionScope::ReadOnly.as_str()}),
+            Self::StaleAnnotation { current, part_instances } => json!({"current_revision":current,"part_instances":part_instances}),
+            Self::CopperCollision { blockers } => json!({"blockers": blockers}),
             _ => json!({}),
         }
     }
@@ -2907,12 +3516,23 @@ impl std::fmt::Display for CommandError {
         match self {
             Self::Unknown(id) => write!(f, "unknown command `{id}`"),
             Self::InvalidParams(m) | Self::Unavailable(m) | Self::NotFound(m) | Self::CapExceeded(m) => f.write_str(m),
+            Self::CopperCollision { .. } => f.write_str("The compound route violates copper clearance or intended net membership."),
             Self::StaleRevision { current } => write!(f, "project changed, inspect the current revision ({current}) and retry"),
             Self::VersionMismatch { command, stated, current } => write!(
                 f,
                 "`{command}` was requested with command API version {stated}, but this session runs version {current}; refresh the command catalog"
             ),
             Self::OutOfScope { command } => write!(f, "`{command}` cannot run in a read-only session"),
+            Self::StaleAnnotation { current, part_instances } => {
+                write!(f, "annotation preview is stale at revision {current}; preview again")?;
+                if !part_instances.is_empty() {
+                    write!(f, "; changed part instances: {}", part_instances.iter().take(8).map(String::as_str).collect::<Vec<_>>().join(", "))?;
+                    if part_instances.len() > 8 {
+                        write!(f, " and {} more", part_instances.len() - 8)?;
+                    }
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -2955,6 +3575,8 @@ pub struct Project {
     board: Arc<Board>,
     /// Project-wide name resolution shared by all immutable sheet projections.
     named_graph: Arc<OnceLock<Connectivity>>,
+    /// Exact binary payloads addressed by their project asset paths.
+    asset_payloads: Arc<persistence::assets::Payloads>,
     /// Disposable technical graphics, keyed to immutable board and component allocations.
     board_graphics: Arc<std::sync::Mutex<board::view::GraphicsCache>>,
     /// One disposable fill slot, keyed by immutable board/electrical/rule input allocations.
@@ -2973,6 +3595,10 @@ pub struct Project {
     parameters: Arc<parameters::Parameters>,
     /// Immutable profile payloads are shared across project snapshots and history.
     assembly_profiles: Arc<board::assembly_profile::Catalog>,
+    /// Offline lifecycle assessments are authored independently of immutable definitions.
+    lifecycle: Arc<library::sources::lifecycle::Assessments>,
+    /// Authored fabrication selections, sorted by stable recipe ID and shared by Undo.
+    output_recipes: Arc<Vec<board::output_recipe::Recipe>>,
     /// Authored part groups, independent of membership.
     part_groups: Arc<part_groups::Catalog>,
     /// Explicit part-group memberships, sorted by part instance and group; stored with the instances.
@@ -2986,6 +3612,16 @@ impl Project {
     pub fn id(&self) -> uuid::Uuid {
         self.id
     }
+    /// Resolve a packaged asset from this immutable project snapshot.
+    pub fn asset_payload(&self, path: &str) -> Option<&[u8]> {
+        self.asset_payloads.get(path).map(AsRef::as_ref)
+    }
+
+    /// The exact lifecycle assertions and project policy adopted into this snapshot.
+    pub fn lifecycle(&self) -> &library::sources::lifecycle::Assessments {
+        &self.lifecycle
+    }
+
     /// The board's validated layer catalog and uniform rigid stackup, if explicitly initialized.
     /// Legacy projects retain an unspecified setup until a supported initialization is requested.
     pub fn board_setup(&self) -> Option<&board::setup::BoardSetup> {
@@ -3172,7 +3808,8 @@ impl Project {
                 if self.no_connect_ends.contains(&id) { value["no_connect"] = json!(true); }
                 value
             }).collect::<Vec<_>>(),
-            "net_labels": self.net_labels.iter().map(|label| label.inspect()).collect::<Vec<_>>(),
+            "net_labels": self.net_labels.iter().map(net_labels::Label::inspect).collect::<Vec<_>>(),
+            "texts": self.texts.iter().map(|text| text.inspect()).collect::<Vec<_>>(),
             "netlist": self.connectivity().inspect(),
             "sheet_symbols": self.subsheets.iter().map(|block| json!({"id":format!("sheet-symbol-{}",block.id), "child":block.child,"name":self.child_name(block),"at":block.at,"size":self.sheet_symbol_size(block),"pins":self.sheet_pins(block).map(|pin| json!({"endpoint":WireEndpoint::SheetPin(pin.label.id).inspect(),"name":pin.label.name,"direction":pin.label.direction,"at":pin.at})).collect::<Vec<_>>()})).collect::<Vec<_>>(),
             "hierarchical_labels":self.labels.iter().map(|label|json!({"id":format!("label-{}",label.id),"name":label.name,"direction":label.direction,"at":label.at,"endpoint":WireEndpoint::Label(label.id).inspect()})).collect::<Vec<_>>(),
@@ -3299,6 +3936,8 @@ pub struct Session {
     update_plan: Option<board::update::CachedPlan>,
     /// One runtime-only setup review, never retained by authored history snapshots.
     setup_preview: Option<board::setup::preview::CachedPreview>,
+    /// One runtime-only annotation review, retained across edits to diagnose stale proposals.
+    annotation_preview: Option<annotation::ReviewedPreview>,
     /// Isolated sheet transactions reconcile only after returning to the canonical project.
     defer_net_reconciliation: bool,
     /// Told about each new history root and committed edit; never part of the project.
@@ -3321,6 +3960,7 @@ impl Default for Session {
             history_root_revision: 0,
             update_plan: None,
             setup_preview: None,
+            annotation_preview: None,
             defer_net_reconciliation: false,
             observer: None,
         }
@@ -3359,6 +3999,7 @@ impl Session {
         self.clearance_cache = std::sync::Mutex::new(None);
         self.update_plan = None;
         self.setup_preview = None;
+        self.annotation_preview = None;
         let project = self.retain_allocation_watermark(project);
         let highest = project.highest_id();
         self.revision = self.revision.max(highest) + 1;
@@ -3367,11 +4008,30 @@ impl Session {
         self.undo.clear();
         self.redo.clear();
         self.local_history_step = None;
-        self.report_opened();
+        if let (Some(observer), Some(project)) = (&self.observer, &self.project) {
+            observer.replaced(project.clone());
+        }
     }
 
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Unload the current project, retiring its history and revision-bound work while retaining
+    /// the session's scope and library catalog. The host owns any save decision before calling.
+    pub fn close_project(&mut self) {
+        if self.project.take().is_none() {
+            return;
+        }
+        self.revision += 1;
+        self.history_root_revision = self.revision;
+        self.undo.clear();
+        self.redo.clear();
+        self.local_history_step = None;
+        self.clearance_cache = std::sync::Mutex::new(None);
+        self.update_plan = None;
+        self.setup_preview = None;
+        self.annotation_preview = None;
     }
 
     /// Adopt the name, storage layout and occurrence IDs of a completed save without an electrical
@@ -3454,6 +4114,13 @@ impl Session {
         self.history_root_revision
     }
 
+    /// Whether the next Undo restores an authored snapshot rather than a host-local edit.
+    /// Local edits do not change the revision, so a host offering Undo for one authored edit
+    /// checks both this and the revision.
+    pub fn next_undo_is_authored(&self) -> bool {
+        matches!(self.undo.last(), Some(HistoryEntry::Project(_)))
+    }
+
     /// Whether the command can run now, for greying out a menu item. Setup initialization
     /// requires an unconfigured board; populated boards require explicit pad-resolution consent
     /// at execution. Setup edits require existing setup. Sheet creation stops at the sheet limit
@@ -3477,16 +4144,24 @@ impl Session {
             | library::sources::LIST
             | library::sources::SEARCH
             | library::sources::RESOLVE_PART
+            | library::sources::READ_SYMBOL
             | library::sources::PARSE_QUANTITY
             | library::sources::PREPARE_PART_PUBLICATION
             | library::sources::PREPARE_PUBLICATION
-            | library::sources::PREVIEW_PIN_REMAP => true,
+            | library::sources::PREVIEW_PIN_REMAP
+            | library::sources::PREVIEW_PIN_TABLE
+            | library::check::CHECK
+            | library::sources::lifecycle::LOOKUP => true,
             "project.new" => true,
+            kicad_import::IMPORT => true,
             sheets::CREATE_SHEET => self.project.as_ref().is_some_and(|p| p.sheets.len() < sheets::MAX_SHEETS),
             sheets::DELETE_SHEET => self.project.as_ref().is_some_and(|p| p.sheets.len() > 1),
             net_labels::ADD
             | net_labels::SET
             | net_labels::DELETE
+            | sheet_text::ADD
+            | sheet_text::SET
+            | sheet_text::DELETE
             | hierarchy::CREATE_CHILD
             | hierarchy::PLACE_SHEET
             | hierarchy::RESIZE_SHEET
@@ -3505,8 +4180,12 @@ impl Session {
             | netlist::EXPORT_NETLIST
             | netlist::COMPARE_NETLIST
             | library::sources::AVAILABLE_REVISIONS
+            | library::sources::PREVIEW_ADOPTION
+            | library::sources::APPLY_ADOPTION
             | library::sources::WHERE_USED
             | library::sources::PREVIEW_FOOTPRINT_REVISION
+            | library::sources::lifecycle::ADOPT
+            | library::sources::lifecycle::INSPECT
             | pin_functions::SET
             | no_connect::SET
             | no_connect::CHECK
@@ -3517,6 +4196,13 @@ impl Session {
             | net_classes::RESOLVE
             | nets::SET_CLASSES
             | nets::INSPECT_CLASSES
+            | nets::intent::SET
+            | nets::intent::INSPECT
+            | nets::SHEET_OVERVIEW
+            | net_labels::bus::INSPECT
+            | nets::SET_APPEARANCE
+            | nets::SET_PROPERTIES
+            | nets::INSPECT_APPEARANCE
             | part_groups::CREATE
             | part_groups::UPDATE
             | part_groups::REMOVE
@@ -3531,6 +4217,8 @@ impl Session {
             | COMPLETE_PACKAGES
             | part_instances::PLACE_PART
             | part_instances::SET_PART
+            | part_instances::SET_FIELDS
+            | part_instances::INSPECT_FIELDS
             | CONNECT_PINS
             | MOVE_SYMBOL
             | ROTATE_SYMBOL
@@ -3538,14 +4226,21 @@ impl Session {
             | DELETE_SYMBOL
             | SET_SYMBOL_FIELDS
             | annotation::PREVIEW
+            | annotation::APPLY
+            | sheet_split::PREVIEW
+            | sheet_split::SPLIT
+            | wire::cleanup::PREVIEW
+            | wire::cleanup::CLEAN_UP
             | PLACE_FOOTPRINT
             | ASSIGN_FOOTPRINT
             | INITIALIZE_UPDATE_BASELINE
             | PREVIEW_UPDATE
             | APPLY_UPDATE
+            | APPLY_FOOTPRINT_REVISION
             | CANCEL_UPDATE
             | PLACE_ASSIGNED_FOOTPRINT
             | PLACE_ASSIGNED_FOOTPRINTS
+            | board::padstack::SET_PAD_PROPERTIES
             | SET_FOOTPRINT_TRANSFORM
             | SET_FOOTPRINT_REFERENCE_OFFSET
             | SET_FOOTPRINT_REFERENCE_TEXT
@@ -3555,6 +4250,7 @@ impl Session {
             | board::arc::SET_ARCS
             | board::teardrop::EDIT_TEARDROPS
             | SET_ASSEMBLY_PROFILE
+            | SET_OUTPUT_RECIPE
             | PREVIEW_ASSEMBLY_PROFILE
             | ADOPT_ASSEMBLY_PROFILE
             | SET_SILKSCREEN
@@ -3566,10 +4262,13 @@ impl Session {
             | DELETE_DRAWING
             | ALIGN_FOOTPRINTS
             | CHECK_DESIGN
+            | CHECK_ASSEMBLY
             | REFILL_ZONES
             | UNFILL_ZONES
             | board::fill::INSPECT_FILL
             | board::class_rules::ROUTE_RULES
+            | board::power::TRACK_CAPACITY
+            | board::power::VOLTAGE_DROP
             | board::route::PLAN_ROUTE
             | EXPORT_FABRICATION
             | netlist::EXPORT_BOARD_NETLIST
@@ -3577,15 +4276,18 @@ impl Session {
             | ADD_VIA
             | MOVE_TRACKS
             | RESHAPE_TRACKS
+            | MERGE_TRACKS
             | SET_TRACK_WIDTH
             | SET_VIA_NET
             | SET_VIA_SIZE
             | DELETE_TRACKS
             | UNROUTE_CONNECTION
             | SET_COPPER_LOCKED
+            | SET_TEST_POINT
             | DRAW_WIRE
             | DELETE_WIRE
             | SLICE_WIRE
+            | JOIN_WIRES
             | BREAK_WIRE
             | DELETE_WIRE_SEGMENT
             | MOVE_WIRE_SEGMENT
@@ -3594,6 +4296,7 @@ impl Session {
             | ATTACH_JUNCTION
             | HEAL_WIRES
             | MOVE_ITEMS
+            | MIRROR_ITEMS
             | clipboard::COPY
             | clipboard::CUT
             | clipboard::PASTE
@@ -3637,14 +4340,16 @@ impl Session {
     /// Each board's `placement_origin` reports the saved origin and the resolved one outputs
     /// use, or null when an outline-attached origin has no outline to attach to.
     /// Project inspection includes its UUID for qualified queries and pinned profiles;
-    /// each board lists its exact adopted revisions.
+    /// each board lists its exact adopted revisions. Authored recipes appear only when present.
+    /// The board's `footprint_outline` contains footprint-owned paths projected into board
+    /// coordinates. Editable board drawings and the assembled fabrication profile are separate.
     pub fn inspect(&self) -> Value {
         let project = self.project.as_ref().map(|p| {
             let mut inspected = json!({
                 "id": p.id(),
                 "name": p.name,
                 "assembly_profiles":p.assembly_profiles(),
-                "boards": p.boards().map(|board| json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "zones":p.inspect_zones(), "tracks":board.tracks().iter().map(board::track::Track::inspect).collect::<Vec<_>>(), "arcs":board.arc_tracks(), "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":board.inspect_vias(), "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()})).collect::<Vec<_>>(),
+                "boards": p.boards().map(|board| json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "footprint_outline":board.footprint_outline().collect::<Vec<_>>(), "zones":p.inspect_zones(), "pour_keepouts":board.pour_keepouts(), "tracks":board.tracks().iter().map(board::track::Track::inspect).collect::<Vec<_>>(), "arcs":board.arc_tracks(), "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":board.inspect_vias(), "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()})).collect::<Vec<_>>(),
                 "sheets": p.sheets().map(|sheet| json!({"id":sheet.target.sheet, "name":sheet.name, "parent":p.parent_sheet(sheet.target).map(|s|s.id()), "file":format!("sheets/{}.json",sheet.target.sheet), "page":p.for_sheet(sheet.target).and_then(|sheet|sheet.page()).map(sheets::page::Page::inspect), "schematic":p.for_sheet(sheet.target).map(|sheet|sheet.inspect_schematic())})).collect::<Vec<_>>(),
                 "netlist":p.electrical_connectivity().inspect(),
                 "components": p.components.values().map(|part| {
@@ -3658,6 +4363,7 @@ impl Session {
             });
             if !p.net_classes.definitions.is_empty() { inspected["net_classes"] = json!(p.net_classes()); }
             if !p.part_groups.groups.is_empty() { inspected["part_groups"] = json!(p.part_groups()); }
+            if !p.output_recipes().is_empty() { inspected["output_recipes"] = json!(p.output_recipes()); }
             if !p.net_registry.records.is_empty() {
                 inspected["net_registry"]=match p.inspect_net_registry() {
                     Ok(registry)=>registry,
@@ -3701,12 +4407,12 @@ impl Session {
     }
 
     /// Run a shared command. Document edits normally answer [`Self::inspect`]; circular
-    /// record replacement returns its full authored diff. Library
+    /// record replacement and track merging return their full authored diff. Library
     /// queries return catalog data and board-update preview returns its bounded
     /// review report. Queries never change authored project state or history.
     /// Fabrication queries generate their file data once, after shared command validation.
     /// Board copy and cut return clipboard text bounded by the shared clipboard limit.
-    /// Authorized symbol-field dry runs and annotation previews return proposals without
+    /// Authorized symbol-field dry runs, annotation previews and split previews return proposals without
     /// publishing edits. Failed commands leave the project intact. Scope refusals precede
     /// validation; otherwise a stale `expected_revision` is reported first unless the command
     /// returns a stale query outcome, as `pcb.plan_route` does.
@@ -3715,18 +4421,46 @@ impl Session {
         self.refuse_stale(id, params)?;
         if matches!(id, board::arc::SET_ARCS | board::teardrop::EDIT_TEARDROPS) {
             let before = self.revision;
-            let result = if id == board::arc::SET_ARCS { self.set_arc_tracks(params)? } else { self.edit_teardrops(params)? };
+            let result = match id {
+                board::arc::SET_ARCS => self.set_arc_tracks(params)?,
+                _ => self.edit_teardrops(params)?,
+            };
             if self.revision != before {
                 self.report_committed(id, params);
             }
             return Ok(result);
         }
-        if id == SET_SYMBOL_FIELDS && params["dry_run"].as_bool() == Some(true) {
-            return self.preview_symbol_fields(params);
+        if id == nets::intent::INSPECT {
+            self.validate_project_command(id, params)?;
+            return self.inspect_electrical_intent(params);
+        }
+        if id == nets::intent::SET {
+            return self.apply(id, params).map(|revision| json!({"revision":revision}));
+        }
+        if is_document_preview(id, params) {
+            return self.preview_edit(id, params);
+        }
+        if id == part_instances::SET_FIELDS {
+            return self.set_part_fields(params);
+        }
+        if id == part_instances::INSPECT_FIELDS {
+            self.validate_project_command(id, params)?;
+            return self.inspect_part_fields();
+        }
+        if id == JOIN_WIRES {
+            return self.join_wires(params);
         }
         if id == annotation::PREVIEW {
             self.validate_project_command(id, params)?;
             return self.preview_annotation(params);
+        }
+        if id == sheet_split::PREVIEW {
+            self.validate_project_command(id, params)?;
+            return self.preview_split(params);
+        }
+        if id == wire::cleanup::PREVIEW {
+            self.validate_project_command(id, params)?;
+            return self.preview_wire_cleanup(params);
         }
         if id == sheets::page::LIST_TEMPLATES {
             check_params(command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?, params)?;
@@ -3748,7 +4482,28 @@ impl Session {
             return Ok(json!({"clipboard":text,"revision":self.revision}));
         }
         if id.starts_with("library.") {
-            return self.library_command(id, params);
+            let before = self.revision;
+            let result = self.library_command(id, params)?;
+            if self.revision != before {
+                self.report_committed(id, params);
+            }
+            return Ok(result);
+        }
+        if id == library::sources::lifecycle::ADOPT {
+            let before = self.revision();
+            let result = self.adopt_lifecycle(params)?;
+            if self.revision() != before {
+                self.report_committed(id, params);
+            }
+            return Ok(result);
+        }
+        if id == library::sources::lifecycle::INSPECT {
+            return self.inspect_lifecycle(params);
+        }
+        if id == kicad_import::IMPORT {
+            let report = self.import_kicad(params)?;
+            self.report_committed(id, params);
+            return Ok(json!({"revision": self.revision, "report": report.to_json()}));
         }
         if id == COMPLETE_PACKAGES {
             return self.complete_packages(params);
@@ -3782,13 +4537,37 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.inspect_net_class_target(params);
         }
+        if id == net_labels::bus::INSPECT {
+            self.validate_project_command(id, params)?;
+            return self.inspect_bus_members(params);
+        }
+        if id == nets::SHEET_OVERVIEW {
+            self.validate_project_command(id, params)?;
+            return self.sheet_overview_query(params);
+        }
+        if id == nets::INSPECT_APPEARANCE {
+            self.validate_project_command(id, params)?;
+            return self.inspect_net_appearance(params);
+        }
         if id == board::class_rules::ROUTE_RULES {
             self.validate_project_command(id, params)?;
             return self.route_rule_query(params);
         }
+        if id == board::power::TRACK_CAPACITY {
+            self.validate_project_command(id, params)?;
+            return self.track_capacity_query(params);
+        }
+        if id == board::power::VOLTAGE_DROP {
+            self.validate_project_command(id, params)?;
+            return self.voltage_drop_query(params);
+        }
         if id == board::route::PLAN_ROUTE {
             self.validate_project_command(id, params)?;
             return self.route_plan_query(params);
+        }
+        if id == CHECK_ASSEMBLY {
+            self.validate_project_command(id, params)?;
+            return self.assembly_check(params);
         }
         if id == UNFILL_ZONES {
             return self.unfill_zones(params);
@@ -3822,6 +4601,9 @@ impl Session {
                 self.report_committed(id, params);
             }
             return Ok(json!({"revision":self.revision,"pin_function_change":report}));
+        }
+        if id == MERGE_TRACKS {
+            return self.merge_tracks(params);
         }
         if id == UNROUTE_CONNECTION {
             return self.unroute_connection(params);
@@ -3863,12 +4645,20 @@ impl Session {
             self.cut_board(params)?;
             return Ok(self.revision);
         }
-        if id == SET_SYMBOL_FIELDS && params["dry_run"].as_bool() == Some(true) {
-            self.preview_symbol_fields(params)?;
+        if is_document_preview(id, params) {
+            self.preview_edit(id, params)?;
             return Ok(self.revision);
         }
         if id == COMPLETE_PACKAGES {
             self.complete_packages(params)?;
+            return Ok(self.revision);
+        }
+        if id == part_instances::SET_FIELDS {
+            self.set_part_fields(params)?;
+            return Ok(self.revision);
+        }
+        if id == JOIN_WIRES {
+            self.join_wires(params)?;
             return Ok(self.revision);
         }
         let before = self.revision;
@@ -3879,15 +4669,29 @@ impl Session {
         Ok(revision)
     }
 
-    /// Tell the edit observer that `command` with `params` produced the current project.
+    /// Replace the open project with one imported from the KiCad schematic text in `params`, as
+    /// one undoable change. A refused or unreadable file leaves the session unchanged.
+    fn import_kicad(&mut self, params: &Value) -> Result<kicad_import::Report, CommandError> {
+        self.validate_project_command(kicad_import::IMPORT, params)?;
+        let name = if params.get("name").is_some() { name_param(params)? } else { UNTITLED.to_owned() };
+        let text = params["text"].as_str().ok_or_else(|| CommandError::InvalidParams("`text` must be a string".into()))?;
+        let imported = kicad_import::import(text, &name)?;
+        self.change(Project::clone(&imported.project))?;
+        Ok(imported.report)
+    }
+
+    /// Tell the edit observer that `command` with `params` produced the current project. An
+    /// import's source text is reported as its SHA-256 and length: the resulting project already
+    /// carries everything a journal needs, and the file itself stays out of recovery records.
     pub(crate) fn report_committed(&self, command: &str, params: &Value) {
         if let (Some(observer), Some(project)) = (&self.observer, &self.project) {
-            observer.committed(edits::CommittedEdit {
-                command: command.to_owned(),
-                params: params.clone(),
-                revision: self.revision,
-                project: project.clone(),
-            });
+            let mut params = params.clone();
+            if command == kicad_import::IMPORT
+                && let Some(text) = params.get("text").and_then(Value::as_str).map(str::to_owned)
+            {
+                params["text"] = json!({"sha256": format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(text.as_bytes())), "bytes": text.len()});
+            }
+            observer.committed(edits::CommittedEdit { command: command.to_owned(), params, revision: self.revision, project: project.clone() });
         }
     }
 
@@ -3917,6 +4721,14 @@ impl Session {
             self.library_command(id, params)?;
             return Ok(self.revision);
         }
+        if id == library::sources::lifecycle::ADOPT {
+            self.adopt_lifecycle(params)?;
+            return Ok(self.revision);
+        }
+        if id == library::sources::lifecycle::INSPECT {
+            self.inspect_lifecycle(params)?;
+            return Ok(self.revision);
+        }
         if sheets::scoped_command(id) {
             return self.apply_to_sheet(id, params);
         }
@@ -3924,14 +4736,30 @@ impl Session {
     }
 
     /// Check catalog parameters, board identity and availability without generating query data
-    /// or changing the session. Layer-group inspection reads only stackup metadata, so it can
-    /// run regardless of copper geometry. State-specific setup diagnostics remain with handlers.
+    /// or changing the session. Layer-group inspection and output-recipe edits read or store only
+    /// metadata, and the assembly check does not interpret stored copper arcs or teardrops (it
+    /// reads package definitions with their orientation statements, the board's silkscreen
+    /// settings, and placements with their references and positions). Track capacity reads the
+    /// arc-aware copper presentation, which accounts for circular arcs, so it also runs on arc
+    /// boards; design checking, zone refill, removal and status support circular tracks the
+    /// same way. All still refuse active teardrops. Fabrication checks its copper support in
+    /// the writer because a configured run can leave copper out.
     fn validate_project_command(&self, id: &str, params: &Value) -> Result<(), CommandError> {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
         check_params(command, params)?;
-        let check_copper_geometry = id.starts_with("pcb.") && id != INSPECT_LAYER_GROUPS;
+        let check_copper_geometry =
+            id.starts_with("pcb.") && !matches!(id, INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY | EXPORT_FABRICATION);
         if check_copper_geometry
-            && id != board::arc::SET_ARCS
+            && !matches!(
+                id,
+                board::arc::SET_ARCS
+                    | CHECK_DESIGN
+                    | REFILL_ZONES
+                    | UNFILL_ZONES
+                    | board::fill::INSPECT_FILL
+                    | board::power::TRACK_CAPACITY
+                    | board::power::VOLTAGE_DROP
+            )
             && let Some(project) = self.project().filter(|p| !p.board.arcs.is_empty())
         {
             project.resolve_board(params.get("board").and_then(Value::as_str))?;
@@ -3952,9 +4780,11 @@ impl Session {
             INITIALIZE_UPDATE_BASELINE
                 | PREVIEW_UPDATE
                 | APPLY_UPDATE
+                | APPLY_FOOTPRINT_REVISION
                 | PLACE_ASSIGNED_FOOTPRINT
                 | PLACE_ASSIGNED_FOOTPRINTS
                 | PLACE_FOOTPRINT
+                | board::padstack::SET_PAD_PROPERTIES
                 | SET_FOOTPRINT_TRANSFORM
                 | SET_FOOTPRINT_REFERENCE_OFFSET
                 | SET_FOOTPRINT_REFERENCE_TEXT
@@ -3977,10 +4807,13 @@ impl Session {
                 | DELETE_DRAWING
                 | ALIGN_FOOTPRINTS
                 | CHECK_DESIGN
+                | CHECK_ASSEMBLY
                 | REFILL_ZONES
                 | UNFILL_ZONES
                 | board::fill::INSPECT_FILL
                 | board::class_rules::ROUTE_RULES
+                | board::power::TRACK_CAPACITY
+                | board::power::VOLTAGE_DROP
                 | board::route::PLAN_ROUTE
                 | EXPORT_FABRICATION
                 | netlist::EXPORT_BOARD_NETLIST
@@ -3988,12 +4821,14 @@ impl Session {
                 | ADD_VIA
                 | MOVE_TRACKS
                 | RESHAPE_TRACKS
+                | MERGE_TRACKS
                 | SET_TRACK_WIDTH
                 | SET_VIA_NET
                 | SET_VIA_SIZE
                 | DELETE_TRACKS
                 | UNROUTE_CONNECTION
                 | SET_COPPER_LOCKED
+                | SET_TEST_POINT
         ) {
             self.open_project()?.resolve_board(params.get("board").and_then(Value::as_str))?;
         }
@@ -4035,6 +4870,13 @@ impl Session {
                 | net_classes::RESOLVE
                 | nets::SET_CLASSES
                 | nets::INSPECT_CLASSES
+                | nets::intent::SET
+                | nets::intent::INSPECT
+                | nets::SHEET_OVERVIEW
+                | net_labels::bus::INSPECT
+                | nets::SET_APPEARANCE
+                | nets::SET_PROPERTIES
+                | nets::INSPECT_APPEARANCE
                 | part_groups::CREATE
                 | part_groups::UPDATE
                 | part_groups::REMOVE
@@ -4049,6 +4891,8 @@ impl Session {
                 | COMPLETE_PACKAGES
                 | part_instances::PLACE_PART
                 | part_instances::SET_PART
+                | part_instances::SET_FIELDS
+                | part_instances::INSPECT_FIELDS
                 | CONNECT_PINS
                 | MOVE_SYMBOL
                 | ROTATE_SYMBOL
@@ -4056,14 +4900,21 @@ impl Session {
                 | DELETE_SYMBOL
                 | SET_SYMBOL_FIELDS
                 | annotation::PREVIEW
+                | annotation::APPLY
+                | sheet_split::PREVIEW
+                | sheet_split::SPLIT
+                | wire::cleanup::PREVIEW
+                | wire::cleanup::CLEAN_UP
                 | PLACE_FOOTPRINT
                 | ASSIGN_FOOTPRINT
                 | INITIALIZE_UPDATE_BASELINE
                 | PREVIEW_UPDATE
                 | APPLY_UPDATE
+                | APPLY_FOOTPRINT_REVISION
                 | CANCEL_UPDATE
                 | PLACE_ASSIGNED_FOOTPRINT
                 | PLACE_ASSIGNED_FOOTPRINTS
+                | board::padstack::SET_PAD_PROPERTIES
                 | SET_FOOTPRINT_TRANSFORM
                 | SET_FOOTPRINT_REFERENCE_OFFSET
                 | SET_FOOTPRINT_REFERENCE_TEXT
@@ -4076,6 +4927,7 @@ impl Session {
                 | DRAW_WIRE
                 | DELETE_WIRE
                 | SLICE_WIRE
+                | JOIN_WIRES
                 | BREAK_WIRE
                 | DELETE_WIRE_SEGMENT
                 | MOVE_WIRE_SEGMENT
@@ -4084,6 +4936,7 @@ impl Session {
                 | ATTACH_JUNCTION
                 | HEAL_WIRES
                 | MOVE_ITEMS
+                | MIRROR_ITEMS
                 | DELETE_ITEMS
                 | INITIALIZE_BOARD_SETUP
                 | SET_BOARD_SETUP
@@ -4102,35 +4955,42 @@ impl Session {
     fn apply_inner(&mut self, id: &str, params: &Value) -> Result<u64, CommandError> {
         self.validate_project_command(id, params)?;
         match id {
-            "project.new" => self.change(Project {
-                name: if params.get("name").is_some() { name_param(params)? } else { UNTITLED.to_owned() },
-                id: fresh_id()?,
-                numeric_id_high_water: Some(0),
-                sheets: Arc::new(vec![sheets::SchematicSheet {
-                    occurrence_id: Some(fresh_id()?),
-                    page: Some(sheets::page::Page::new_sheet()),
-                    ..sheets::SchematicSheet::empty(fresh_id()?, "Main".into())
-                }]),
-                sheet_index: 0,
-                components: Arc::default(),
-                pin_functions: Arc::default(),
-                units: Arc::default(),
-                schematic_packages: Arc::default(),
-                board: Arc::new(Board::for_new_project(params["create_board"].as_bool().unwrap_or(false))?),
-                named_graph: Arc::default(),
-                board_graphics: Arc::default(),
-                board_fill: Arc::default(),
-                upgraded_from: None,
-                layout: Some(persistence::layout::Layout::default()),
-                circuit_use: Some(fresh_id()?),
-                net_registry: Arc::default(),
-                net_classes: Arc::default(),
-                parameters: Arc::default(),
-                assembly_profiles: Arc::default(),
-                part_groups: Arc::default(),
-                part_group_memberships: Arc::default(),
-                prefer_compact_part_groups: false,
-            })?,
+            kicad_import::IMPORT => self.import_kicad(params).map(|_| ())?,
+            "project.new" => {
+                self.change(Project {
+                    name: if params.get("name").is_some() { name_param(params)? } else { UNTITLED.to_owned() },
+                    id: fresh_id()?,
+                    numeric_id_high_water: Some(0),
+                    sheets: Arc::new(vec![sheets::SchematicSheet {
+                        occurrence_id: Some(fresh_id()?),
+                        page: Some(sheets::page::Page::new_sheet()),
+                        ..sheets::SchematicSheet::empty(fresh_id()?, "Main".into())
+                    }]),
+                    sheet_index: 0,
+                    components: Arc::default(),
+                    pin_functions: Arc::default(),
+                    units: Arc::default(),
+                    schematic_packages: Arc::default(),
+                    board: Arc::new(Board::for_new_project(params["create_board"].as_bool().unwrap_or(false))?),
+                    named_graph: Arc::default(),
+                    asset_payloads: Arc::default(),
+                    board_graphics: Arc::default(),
+                    board_fill: Arc::default(),
+                    upgraded_from: None,
+                    layout: Some(persistence::layout::Layout::default()),
+                    circuit_use: Some(fresh_id()?),
+                    net_registry: Arc::default(),
+                    net_classes: Arc::default(),
+                    parameters: Arc::default(),
+                    assembly_profiles: Arc::default(),
+                    lifecycle: Arc::default(),
+                    output_recipes: Arc::default(),
+                    part_groups: Arc::default(),
+                    part_group_memberships: Arc::default(),
+                    prefer_compact_part_groups: false,
+                })?;
+                self.annotation_preview = None;
+            }
             "project.rename" => {
                 let name = name_param(params)?;
                 let mut project = self.open_project()?.clone();
@@ -4151,14 +5011,32 @@ impl Session {
             net_classes::INSPECT | net_classes::RESOLVE => {
                 self.net_class_query(id, params)?;
             }
+            nets::intent::SET => self.set_electrical_intent(params)?,
+            nets::intent::INSPECT => {
+                self.inspect_electrical_intent(params)?;
+            }
             nets::SET_CLASSES => self.set_net_classes(params)?,
             nets::INSPECT_CLASSES => {
                 self.inspect_net_class_target(params)?;
+            }
+            net_labels::bus::INSPECT => {
+                self.inspect_bus_members(params)?;
+            }
+            nets::SHEET_OVERVIEW => {
+                self.sheet_overview_query(params)?;
+            }
+            nets::SET_APPEARANCE => self.set_net_appearance(params)?,
+            nets::SET_PROPERTIES => self.set_net_properties(params)?,
+            nets::INSPECT_APPEARANCE => {
+                self.inspect_net_appearance(params)?;
             }
             part_groups::CREATE | part_groups::UPDATE | part_groups::REMOVE => self.edit_part_group(id, params)?,
             part_groups::SET_GROUPS => self.set_part_instance_groups(params)?,
             part_groups::INSPECT | part_groups::INSPECT_GROUPS => {
                 self.part_group_query(id, params)?;
+            }
+            part_instances::INSPECT_FIELDS => {
+                self.inspect_part_fields()?;
             }
             nets::PROMOTE => self.promote_net(params)?,
             nets::RESOLVE_AMBIGUITY => self.resolve_net_ambiguity(params)?,
@@ -4176,6 +5054,7 @@ impl Session {
                 self.compare_netlist(params)?;
             }
             net_labels::ADD | net_labels::SET | net_labels::DELETE => self.edit_net_label(id, params)?,
+            sheet_text::ADD | sheet_text::SET | sheet_text::DELETE => self.edit_text(id, params)?,
             hierarchy::CREATE_CHILD
             | hierarchy::PLACE_SHEET
             | hierarchy::RESIZE_SHEET
@@ -4230,6 +5109,7 @@ impl Session {
             DRAW_WIRE => self.draw_wire(params)?,
             DELETE_WIRE => self.delete_wire(params)?,
             SLICE_WIRE => self.slice_wire(params)?,
+            JOIN_WIRES => self.join_crossing(params)?,
             MOVE_WIRE_SEGMENT => self.move_wire_segment(params)?,
             MOVE_WIRE_CORNER => self.move_wire_corner(params)?,
             MOVE_JUNCTION => self.move_junction(params)?,
@@ -4253,6 +5133,7 @@ impl Session {
             clipboard::CUT => self.cut_schematic(params)?,
             clipboard::PASTE => self.paste_schematic(params)?,
             MOVE_ITEMS => self.move_items(params)?,
+            MIRROR_ITEMS => self.mirror_items(params)?,
             DELETE_ITEMS => self.delete_items(params)?,
             ROTATE_SYMBOL => self.rotate_symbol(params)?,
             MIRROR_SYMBOL => self.mirror_symbol(params)?,
@@ -4261,10 +5142,20 @@ impl Session {
             annotation::PREVIEW => {
                 self.preview_annotation(params)?;
             }
+            annotation::APPLY => self.apply_annotation(params)?,
+            sheet_split::PREVIEW => {
+                self.preview_split(params)?;
+            }
+            sheet_split::SPLIT => self.split_sheet(params)?,
+            wire::cleanup::PREVIEW => {
+                self.preview_wire_cleanup(params)?;
+            }
+            wire::cleanup::CLEAN_UP => self.clean_up_wires(params)?,
             ASSIGN_FOOTPRINT => self.assign_footprint(params)?,
             INITIALIZE_UPDATE_BASELINE => self.initialize_update_baseline(params)?,
             PREVIEW_UPDATE => self.preview_board_update(params)?,
             APPLY_UPDATE => self.apply_board_update(params)?,
+            APPLY_FOOTPRINT_REVISION => self.apply_footprint_revision(params)?,
             CANCEL_UPDATE => self.cancel_board_update(params)?,
             PLACE_ASSIGNED_FOOTPRINT => self.place_assigned_footprint(params)?,
             PLACE_ASSIGNED_FOOTPRINTS => {
@@ -4272,6 +5163,7 @@ impl Session {
                 self.change((*candidate).clone())?;
             }
             PLACE_FOOTPRINT => self.place_footprint(params)?,
+            board::padstack::SET_PAD_PROPERTIES => self.set_pad_properties(params)?,
             SET_FOOTPRINT_TRANSFORM => self.set_footprint_transform(params)?,
             SET_FOOTPRINT_REFERENCE_OFFSET => self.set_footprint_reference_offset(params)?,
             SET_FOOTPRINT_REFERENCE_TEXT => self.set_footprint_reference_text(params)?,
@@ -4286,6 +5178,7 @@ impl Session {
             SET_RULES => self.set_rules(params)?,
             SET_PLACEMENT_ORIGIN => self.set_placement_origin(params)?,
             SET_ASSEMBLY_PROFILE => self.set_assembly_profile(params)?,
+            SET_OUTPUT_RECIPE => self.set_output_recipe(params)?,
             ADOPT_ASSEMBLY_PROFILE => self.adopt_assembly_profile(params)?,
             PREVIEW_ASSEMBLY_PROFILE => return Err(CommandError::Unavailable("Use execute for an assembly profile preview.".into())),
             SET_SILKSCREEN => self.set_silkscreen(params)?,
@@ -4307,8 +5200,17 @@ impl Session {
             board::class_rules::ROUTE_RULES => {
                 self.route_rule_query(params)?;
             }
+            board::power::TRACK_CAPACITY => {
+                self.track_capacity_query(params)?;
+            }
+            board::power::VOLTAGE_DROP => {
+                self.voltage_drop_query(params)?;
+            }
             board::route::PLAN_ROUTE => {
                 self.route_plan_query(params)?;
+            }
+            CHECK_ASSEMBLY => {
+                self.assembly_check(params)?;
             }
             EXPORT_FABRICATION => {
                 self.export_fabrication(params)?;
@@ -4321,6 +5223,10 @@ impl Session {
                 }
             }
             SET_COPPER_LOCKED => self.set_copper_locked(params)?,
+            SET_TEST_POINT => self.set_test_point(params)?,
+            MERGE_TRACKS => {
+                self.merge_tracks(params)?;
+            }
             UNROUTE_CONNECTION => {
                 self.unroute_connection(params)?;
             }
@@ -4345,7 +5251,7 @@ impl Session {
     /// Exact wire contacts connect; a two-pin placement on a straight run inserts the part.
     /// Explicit native selections reject conflicting pinned content. Calls omitting all
     /// selection qualifiers retain the compatibility behavior of reusing saved definitions.
-    /// Version-5 symbols require current project storage before placement.
+    /// Placing a version-5 or later symbol adopts current project storage in the same undoable edit.
     fn place_symbol(&mut self, definition: Arc<SymbolDefinition>, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
@@ -4366,9 +5272,6 @@ impl Session {
             Some(saved) => saved.clone(),
             None => definition,
         };
-        if definition.format() == library::SYMBOL_FORMAT_V5 && !project.supports_pin_function_storage() {
-            return Err(CommandError::InvalidParams("Version-5 symbols require current project storage.".into()));
-        }
         let unit = params["unit"].as_str().unwrap_or(definition.unit_id()).to_owned();
         let unit_index = definition
             .units
@@ -4417,6 +5320,14 @@ impl Session {
         };
         let component_id = component.ordinal;
         let mut project = project.clone();
+        if definition.format_version >= 5 && !project.supports_pin_function_storage() {
+            if project.layout.is_none() || project.numeric_id_high_water.is_none() {
+                project = project.with_board_folders(project.layout_root().unwrap_or(".")).map_err(CommandError::InvalidParams)?;
+            }
+            if !project.has_sheet_occurrences() {
+                project = project.with_sheet_occurrences().map_err(CommandError::InvalidParams)?;
+            }
+        }
         Arc::make_mut(&mut project.components).insert(component_id, component);
         Arc::make_mut(&mut project.units).insert((component_id, unit.clone()), ordinal);
         Arc::make_mut(&mut project.sheet_mut().symbols).push(SymbolPlacement {
@@ -4525,15 +5436,20 @@ impl Session {
         Ok(())
     }
 
-    /// Validate the ordinary property transaction in a disposable session. Return complete
+    /// Validate a symbol-field or net-label transaction in a disposable session. Return complete
     /// proposed document changes without publishing state or history. Newly allocated net and
     /// capture identities are provisional; a later Apply allocates its own identities.
     /// Ordinary validation precedes encoding; native size limits can still refuse the preview.
-    fn preview_symbol_fields(&self, params: &Value) -> Result<Value, CommandError> {
+    /// An edit that publishes nothing changes no document, so it skips both project encodes.
+    fn preview_edit(&self, id: &str, params: &Value) -> Result<Value, CommandError> {
         let mut candidate = Self { project: self.project.clone(), revision: self.revision, ..Self::default() };
         let mut params = params.clone();
         params["dry_run"] = json!(false);
-        candidate.apply(SET_SYMBOL_FIELDS, &params)?;
+        candidate.apply(id, &params)?;
+        let unchanged = matches!((&candidate.project, &self.project), (Some(after), Some(before)) if Arc::ptr_eq(after, before));
+        if unchanged && candidate.revision == self.revision {
+            return Ok(json!({"revision":self.revision,"provisional":true,"changes":[]}));
+        }
         let before =
             persistence::encode_documents(self.snapshot().ok_or_else(|| CommandError::Unavailable("Create or open a project first.".into()))?)
                 .map_err(CommandError::InvalidParams)?;
@@ -4724,6 +5640,7 @@ impl Session {
     }
 
     /// Add one wire and undo step after validating both terminals against the current project.
+    /// The wire takes a route clear of other nets' pins and wires, or the edit is refused.
     fn connect_pins(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
@@ -4752,11 +5669,12 @@ impl Session {
         if project.wires.len() >= MAX_WIRES {
             return Err(CommandError::CapExceeded(format!("the schematic already has {MAX_WIRES} wires")));
         }
+        let bends = project.pin_route(terminals)?;
         let mut project = project.clone();
         Arc::make_mut(&mut project.sheet_mut().wires).push(Wire {
             ordinal: self.next_object_id()?,
             endpoints: terminals.map(WireEndpoint::Terminal),
-            bends: None,
+            bends,
         });
         project.sheet_mut().connectivity = Arc::default();
         self.change(project)?;
@@ -4814,6 +5732,15 @@ impl Session {
         Self::prepare_change_from_snapshot(self.project.as_ref(), self.defer_net_reconciliation, project, reconcile)
     }
 
+    /// Run the same transaction preparation on an immutable source, including on a worker.
+    fn prepare_snapshot_change(
+        source: Option<&Arc<Project>>,
+        defer_net_reconciliation: bool,
+        project: Project,
+    ) -> Result<(Project, u64), CommandError> {
+        Self::prepare_change_from_snapshot(source, defer_net_reconciliation, project, Project::reconcile_nets)
+    }
+
     /// Validate and reconcile a detached candidate against a captured immutable snapshot, so
     /// preparation can run off the editor thread without mutating session state.
     pub(crate) fn prepare_change_from_snapshot(
@@ -4823,12 +5750,29 @@ impl Session {
         reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
     ) -> Result<(Project, u64), CommandError> {
         #[cfg(test)]
+        annotation::tests::count_work(|work| work.preparations += 1);
+        #[cfg(test)]
         pin_functions::FULL_PREPARATIONS.set(pin_functions::FULL_PREPARATIONS.get() + 1);
+        if !previous.is_some_and(|old| Arc::ptr_eq(&old.sheets, &project.sheets)) {
+            for (index, sheet) in project.sheets.iter().enumerate() {
+                if previous.and_then(|old| old.sheets.get(index)).is_some_and(|old| Arc::ptr_eq(&old.symbols, &sheet.symbols)) {
+                    continue;
+                }
+                if let Some(symbol) = sheet.symbols.iter().find(|symbol| !symbol.pins_fit_sheet()) {
+                    return Err(CommandError::InvalidParams(format!("{} has a pin outside the schematic bounds", project.reference(symbol))));
+                }
+            }
+        }
         project.prepare_no_connect_metadata().map_err(CommandError::InvalidParams)?;
         if !previous.is_some_and(|previous| previous.shares_part_instances(&project)) {
             project.prune_part_group_memberships();
         }
         if let Some(previous) = previous.filter(|previous| previous.id == project.id) {
+            if !Arc::ptr_eq(&previous.board, &project.board)
+                && let Some(nets) = project.board.local_nets.without_deleted_objects(&project.board)
+            {
+                Arc::make_mut(&mut project.board).local_nets = Arc::new(nets);
+            }
             board::track::protect_locked(previous, &project)?;
             if !previous.board.arcs.is_empty() && previous.board.arcs == project.board.arcs && previous.board != project.board {
                 return Err(CommandError::Unavailable(board::arc::UNSUPPORTED.into()));
@@ -4870,6 +5814,8 @@ impl Session {
                 || (!Arc::ptr_eq(&old.components, &project.components)
                     && (old.components.len() != project.components.len()
                         || old.components.iter().any(|(id, part)| {
+                            #[cfg(test)]
+                            annotation::tests::count_work(|work| work.presentation_parts += 1);
                             project
                                 .components
                                 .get(id)
@@ -4884,6 +5830,8 @@ impl Session {
         if presentation_changed || project.requires_project_graph() || previous.is_some_and(|p| p.requires_project_graph()) {
             project.named_graph = Arc::default();
             for sheet in Arc::make_mut(&mut project.sheets) {
+                #[cfg(test)]
+                annotation::tests::count_work(|work| work.invalidated_sheets += 1);
                 sheet.connectivity = Arc::default();
             }
         }
@@ -4898,13 +5846,14 @@ impl Session {
         if !defer_net_reconciliation {
             reconcile(&mut project, previous.map(Arc::as_ref))?;
         }
-        // Copper and package maps can exhaust the native board document even before the
-        // record-count limits. Check the changed board before publishing snapshot or history.
+        // Copper, package maps and test-point marks can exhaust the native board document even
+        // before the record-count limits. Check the changed board before publishing snapshot or history.
         if previous.is_none_or(|previous| !Arc::ptr_eq(&previous.board, &project.board))
             && (!project.board.tracks.is_empty()
                 || !project.board.vias.is_empty()
                 || !project.board.assignments.is_empty()
-                || project.board.footprints().iter().any(|footprint| footprint.mapping.is_some()))
+                || project.board.footprints().iter().any(|footprint| footprint.mapping.is_some())
+                || project.board.has_test_points())
         {
             persistence::check_board_document_size(&project).map_err(CommandError::InvalidParams)?;
         } else {
@@ -4918,13 +5867,20 @@ impl Session {
     /// New edits clear redo and advance the revision past the highest ID allocated in the edit.
     fn change(&mut self, project: Project) -> Result<(), CommandError> {
         let (project, highest) = self.prepare_change(project)?;
-        let project = self.retain_allocation_watermark(Arc::new(project));
-        self.publish_change(project, highest);
+        self.publish_prepared_change(project, highest);
         Ok(())
     }
 
-    /// Publish a validated candidate through shared Undo/Redo and revision handling.
-    /// Callers skipping prepare_change must preserve topology, identities and allocation metadata.
+    /// Publish an already validated candidate. Metadata-only handlers use the same history
+    /// boundary after verifying their own payload; only topology edits prepare connectivity.
+    fn publish_prepared_change(&mut self, project: Project, highest: u64) {
+        let project = self.retain_allocation_watermark(Arc::new(project));
+        self.publish_change(project, highest);
+    }
+
+    /// Publish an already validated candidate through shared Undo/Redo and revision handling.
+    /// Deferred callers must recheck snapshot authority; callers skipping prepare_change must
+    /// preserve topology, identities and allocation metadata.
     fn publish_change(&mut self, project: Arc<Project>, highest: u64) {
         self.update_plan = None;
         self.setup_preview = None;
@@ -4990,6 +5946,12 @@ impl Session {
     }
 }
 
+/// Whether this call is an edit's dry run, answered with the proposed native document changes
+/// instead of a new revision: symbol fields and net labels with `dry_run: true`.
+pub fn is_document_preview(id: &str, params: &Value) -> bool {
+    matches!(id, SET_SYMBOL_FIELDS | net_labels::ADD | net_labels::SET | net_labels::DELETE) && params["dry_run"].as_bool() == Some(true)
+}
+
 /// Generate a persistent document or board-record ID and report unavailable system entropy.
 fn fresh_id() -> Result<uuid::Uuid, CommandError> {
     let mut bytes = [0; 16];
@@ -5037,6 +5999,14 @@ fn check_params(command: &Command, params: &Value) -> Result<(), CommandError> {
             value.is_object().then_some(()).ok_or_else(|| "Pin remap item must be an object.".into())
         } else if matches!(param.kind, ParamKind::PinRemaps) {
             authoring::remap::decode(value).map(|_| ())
+        } else if matches!(param.kind, ParamKind::PartMetadata) {
+            // Name the broken field rule rather than only saying the metadata is invalid.
+            param.kind.validate(value).map_err(|shape| {
+                serde_json::from_value::<schematic::fields::Metadata>(value.clone())
+                    .ok()
+                    .and_then(|metadata| metadata.validate().err())
+                    .unwrap_or_else(|| shape.to_owned())
+            })
         } else {
             param.kind.validate(value).map_err(str::to_owned)
         };
@@ -5550,6 +6520,8 @@ mod wiring_tests {
     }
 }
 
+#[cfg(test)]
+mod group_mirror_tests;
 #[cfg(test)]
 mod mirror_tests;
 #[cfg(test)]

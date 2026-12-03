@@ -27,7 +27,7 @@ fn checkbox(ui: &mut Ui, checked: &mut bool, mixed: bool, label: &str, accessibl
 
 /// Render an aligned master row and evenly spaced category columns. Narrow cards stack rows;
 /// unsupported categories retain their disabled state and All items applies only to supported ones.
-pub fn controls(ui: &mut Ui, filters: &mut [Filter<'_>]) -> bool {
+pub fn controls(ui: &mut Ui, view: u64, filters: &mut [Filter<'_>]) -> bool {
     let t = Tokens::get();
     let mut changed = false;
     let mut all = filters.iter().filter(|row| row.enabled).all(|row| row.checked);
@@ -37,7 +37,10 @@ pub fn controls(ui: &mut Ui, filters: &mut [Filter<'_>]) -> bool {
     let width = ui.available_width().min((ui.clip_rect().right() - ui.cursor().left()).max(1.0));
     ui.horizontal(|ui| {
         let toggle = checkbox(ui, &mut all, mixed, "All items", "All items", (width - 48.0 - ui.spacing().item_spacing.x).max(1.0));
-        let reset = ui.add_sized(vec2(48.0, t.control_height), |ui: &mut Ui| solidcraft_ui_kit::text_button(ui, "Reset", true)).clicked();
+        crate::automation::publish(ui, &toggle, format!("selection_filter:{view}:all"));
+        let reset = ui.add_sized(vec2(48.0, t.control_height), |ui: &mut Ui| solidcraft_ui_kit::text_button(ui, "Reset", true));
+        crate::automation::publish(ui, &reset, format!("selection_filter:{view}:reset"));
+        let reset = reset.clicked();
         if toggle.changed() || reset {
             for row in filters.iter_mut().filter(|row| row.enabled) {
                 row.checked = reset || all;
@@ -64,6 +67,7 @@ pub fn controls(ui: &mut Ui, filters: &mut [Filter<'_>]) -> bool {
                             .inner
                         })
                         .inner;
+                    crate::automation::publish_enabled(ui, &response, format!("selection_filter:{view}:{}", filter.key), filter.enabled);
                     changed |= response.changed();
                 }
             });

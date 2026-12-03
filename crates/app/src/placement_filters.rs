@@ -1,6 +1,6 @@
 //! Saved placement discovery settings and their shared Preferences form; no project policy.
 use crate::requirement_input::Draft;
-use pcbcraft_chrome::{controls, settings};
+use pcbcraft_chrome::{automation, controls, settings};
 use pcbcraft_engine::library::{
     filter::{Filter, Parameter},
     parts::Category,
@@ -128,21 +128,26 @@ impl Editor {
     pub(crate) fn show(&mut self, ui: &mut egui::Ui) {
         settings::section(ui, "Built-in libraries", |ui| {
             settings::row(ui, "Basic components", |ui| {
-                settings::checkbox(ui, "Enabled", "Include Basic components", &mut self.settings.basic_components);
+                let response = settings::checkbox(ui, "Enabled", "Include Basic components", &mut self.settings.basic_components);
+                automation::publish(ui, &response, "preferences:libraries:basic_components");
             });
             settings::row(ui, "Power", |ui| {
-                settings::checkbox(ui, "Enabled", "Include Power", &mut self.settings.power);
+                let response = settings::checkbox(ui, "Enabled", "Include Power", &mut self.settings.power);
+                automation::publish(ui, &response, "preferences:libraries:power");
             });
         });
         settings::section(ui, "Parts Catalog placement filters", |ui| {
             settings::row_with_keywords(ui, "Placement filters", &["specified", "MPN", "manufacturer", "voltage", "parameters"], |ui| {
-                settings::checkbox(ui, "Enabled", "Use placement filters", &mut self.settings.filter.enabled);
+                let response = settings::checkbox(ui, "Enabled", "Use placement filters", &mut self.settings.filter.enabled);
+                automation::publish(ui, &response, "catalog:filter:enabled");
             });
             settings::row(ui, "Manufacturer and MPN", |ui| {
-                settings::checkbox(ui, "Required", "Require manufacturer and MPN", &mut self.settings.filter.manufacturer);
+                let response = settings::checkbox(ui, "Required", "Require manufacturer and MPN", &mut self.settings.filter.manufacturer);
+                automation::publish(ui, &response, "catalog:filter:manufacturer");
             });
             settings::row(ui, "Footprint and pin map", |ui| {
-                settings::checkbox(ui, "Required", "Require footprint and pin map", &mut self.settings.filter.footprint);
+                let response = settings::checkbox(ui, "Required", "Require footprint and pin map", &mut self.settings.filter.footprint);
+                automation::publish(ui, &response, "catalog:filter:footprint");
             });
             let category_options: Vec<_> = std::iter::once((String::new(), "All categories".into()))
                 .chain(self.categories.iter().map(|c| (key(c), format!("{} · {}/{} r{}", c.name, c.library, c.id, c.revision))))
@@ -150,7 +155,7 @@ impl Editor {
             let options: Vec<_> = category_options.iter().map(|(id, name)| (id.as_str(), name.clone())).collect();
             let before = self.category.clone();
             settings::row(ui, "Category", |ui| {
-                choice(ui, "filter_category", &mut self.category, &options);
+                choice(ui, "catalog:filter:category", &mut self.category, &options);
             });
             if before != self.category {
                 self.settings.filter.category = self.categories.iter().find(|c| key(c) == self.category).cloned();
@@ -172,8 +177,11 @@ impl Editor {
                 let keywords: Vec<_> = category.fields.values().map(|f| f.name.as_str()).collect();
                 settings::row_with_keywords(ui, "Parameter", &keywords, |ui| {
                     ui.vertical(|ui| {
-                        choice(ui, "filter_field", &mut self.field, &choices);
-                        if controls::enabled_button(ui, !self.field.is_empty() && self.drafts.len() < 32, "Add parameter").clicked() {
+                        choice(ui, "catalog:filter:parameter", &mut self.field, &choices);
+                        let enabled = !self.field.is_empty() && self.drafts.len() < 32;
+                        let response = controls::enabled_button(ui, enabled, "Add parameter");
+                        automation::publish_enabled(ui, &response, "catalog:filter:add_parameter", enabled);
+                        if response.clicked() {
                             self.settings.filter.parameters.push(Parameter { field: self.field.clone(), requirement: None });
                             self.drafts.push(Draft::new(None));
                             self.field.clear();
@@ -182,12 +190,15 @@ impl Editor {
                 });
                 let mut remove = None;
                 for (i, (parameter, draft)) in self.settings.filter.parameters.iter().zip(&mut self.drafts).enumerate() {
-                    ui.push_id(i, |ui| {
+                    ui.push_id(&parameter.field, |ui| {
                         let name = &category.fields[&parameter.field].name;
+                        let scope = format!("catalog:filter:parameter:{}:{}", self.category, parameter.field);
                         settings::row(ui, name, |ui| {
                             ui.vertical(|ui| {
-                                draft.show_presence_controls(ui, name, "Present");
-                                if controls::button(ui, "Remove parameter").clicked() {
+                                draft.show_presence_controls(ui, name, "Present", &scope);
+                                let response = controls::button(ui, "Remove parameter");
+                                automation::publish(ui, &response, format!("{scope}:remove"));
+                                if response.clicked() {
                                     remove = Some(i);
                                 }
                             });
@@ -208,11 +219,14 @@ impl Editor {
 /// A Preferences row supplies the field label and search registration around the shared choice.
 fn choice(ui: &mut egui::Ui, id: &str, value: &mut String, options: &[(&str, String)]) {
     let selected = options.iter().find(|(key, _)| *key == value.as_str()).map(|(_, text)| text.as_str()).unwrap_or(value.as_str()).to_owned();
-    controls::Choice::from_id_salt(id).selected_text(selected).width(ui.available_width()).show_ui(ui, |ui| {
+    let response = controls::Choice::from_id_salt(id).selected_text(selected).width(ui.available_width()).show_ui(ui, |ui| {
         for (key, text) in options {
-            ui.selectable_value(value, (*key).into(), text);
+            let response = ui.selectable_value(value, (*key).into(), text);
+            let key = if key.is_empty() { "all" } else { key };
+            automation::publish(ui, &response, format!("{id}:{key}"));
         }
     });
+    automation::publish(ui, &response.response, id);
 }
 /// A dropdown key is explicit native identity, never a display-name inference.
 fn key(c: &Category) -> String {

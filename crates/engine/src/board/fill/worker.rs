@@ -31,6 +31,8 @@ struct WireFill {
     pads: Vec<((String, String), usize)>,
     tracks: BTreeMap<Uuid, usize>,
     vias: BTreeMap<Uuid, usize>,
+    #[serde(default)]
+    arcs: BTreeMap<Uuid, usize>,
     members: Vec<Vec<usize>>,
 }
 #[derive(Serialize, Deserialize)]
@@ -41,6 +43,7 @@ struct WireZone {
     layer: Uuid,
     islands: Vec<WireIsland>,
     dropped: usize,
+    removed: Vec<RemovedIsland>,
     clearance_nm: i64,
 }
 #[derive(Serialize, Deserialize)]
@@ -147,7 +150,7 @@ pub fn execute_reporting(request: &str, report: &mut dyn FnMut(usize)) -> String
             let view = project.board_view(request.target).ok_or("Unknown fill worker board.")?;
             let filled = view.fill_reporting(report)?;
             if let Some(rules) = request.diagnostics {
-                diagnostics = Some(super::diagnostics(view, &BoardGeometry::new(view), rules));
+                diagnostics = Some(super::diagnostics(view, &BoardGeometry::try_with_arcs(view)?, rules));
             }
             encode_fill(filled.as_ref())
         });
@@ -175,7 +178,15 @@ fn encode_fill(fill: &Fill) -> Result<WireFill, String> {
                     })
                 })
                 .collect::<Result<Vec<_>, String>>()?;
-            Ok(WireZone { id: zone.id, net: zone.net, layer: zone.layer, islands, dropped: zone.dropped, clearance_nm: zone.clearance_nm })
+            Ok(WireZone {
+                id: zone.id,
+                net: zone.net,
+                layer: zone.layer,
+                islands,
+                dropped: zone.dropped,
+                removed: zone.removed.clone(),
+                clearance_nm: zone.clearance_nm,
+            })
         })
         .collect::<Result<Vec<_>, String>>()?;
     Ok(WireFill {
@@ -185,6 +196,7 @@ fn encode_fill(fill: &Fill) -> Result<WireFill, String> {
         pads: fill.copper.pads.iter().map(|(key, value)| (key.clone(), *value)).collect(),
         tracks: fill.copper.tracks.clone(),
         vias: fill.copper.vias.clone(),
+        arcs: fill.copper.arcs.clone(),
         members: fill.members.clone(),
     })
 }
@@ -204,6 +216,15 @@ fn decode_fill(wire: WireFill, view: BoardView<'_>) -> Result<Fill, String> {
         {
             return Err("Invalid fill worker zone identity.".into());
         }
+        if zone.removed.len() != zone.dropped
+            || zone.removed.iter().any(|removed| {
+                !removed.area_nm2.is_finite()
+                    || removed.area_nm2 < 0.0
+                    || removed.bounds_nm.iter().any(|v| !v.is_finite() || v.abs() > pcbcraft_units::MAX_LENGTH_NM as f64)
+            })
+        {
+            return Err("Invalid fill worker island removal report.".into());
+        }
         let mut islands = Vec::new();
         for island in zone.islands {
             if island.mesh.vertices_nm.len() > 1_000_000
@@ -219,18 +240,34 @@ fn decode_fill(wire: WireFill, view: BoardView<'_>) -> Result<Fill, String> {
                 contacts: island.contacts,
             });
         }
-        zones.push(ZoneFill { id: zone.id, net: zone.net, layer: zone.layer, islands, dropped: zone.dropped, clearance_nm: zone.clearance_nm });
+        zones.push(ZoneFill {
+            id: zone.id,
+            net: zone.net,
+            layer: zone.layer,
+            islands,
+            dropped: zone.dropped,
+            removed: zone.removed,
+            clearance_nm: zone.clearance_nm,
+        });
     }
     if seen.len() != view.zones().iter().filter(|zone| view.zone_net_state(zone.net) == "active").count() {
         return Err("Fill worker omitted an active zone.".into());
     }
     if wire.tracks.keys().copied().collect::<BTreeSet<_>>() != view.tracks().iter().map(|track| track.id).collect()
         || wire.vias.keys().copied().collect::<BTreeSet<_>>() != view.vias().iter().map(|via| via.id).collect()
+        || wire.arcs.keys().copied().collect::<BTreeSet<_>>() != view.arc_tracks().iter().map(|arc| arc.id).collect()
     {
         return Err("Invalid fill worker copper addresses.".into());
     }
-    let copper = Copper { pads: wire.pads.into_iter().collect(), tracks: wire.tracks, vias: wire.vias };
-    if copper.pads.values().chain(copper.tracks.values()).chain(copper.vias.values()).any(|index| *index >= wire.members.len()) {
+    let copper = Copper { pads: wire.pads.into_iter().collect(), tracks: wire.tracks, vias: wire.vias, arcs: wire.arcs };
+    if copper
+        .pads
+        .values()
+        .chain(copper.tracks.values())
+        .chain(copper.vias.values())
+        .chain(copper.arcs.values())
+        .any(|index| *index >= wire.members.len())
+    {
         return Err("Invalid fill worker copper membership.".into());
     }
     Ok(Fill { board: wire.board, zones, problems: wire.problems, copper, members: wire.members })

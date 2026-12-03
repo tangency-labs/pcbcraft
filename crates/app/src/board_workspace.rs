@@ -34,6 +34,28 @@ impl PcbApp {
         self.run(pcbcraft_engine::ALIGN_FOOTPRINTS, &params);
     }
 
+    /// The focused view's selected track segments, without vias or stale ids, in board order.
+    /// Lazy, so the ribbon's enable check can stop at the second match.
+    fn selected_track_ids(&self) -> impl Iterator<Item = uuid::Uuid> + '_ {
+        let board = self.views.active.board.target.and_then(|target| self.session.project()?.board_view(target));
+        let tracks = board.map_or(&[][..], |board| board.tracks());
+        self.views.active.board.tracks.selected.iter().filter(move |id| tracks.binary_search_by_key(*id, |t| t.id).is_ok()).copied()
+    }
+
+    /// Merge the focused view's selected track segments through the shared `pcb.merge_tracks`
+    /// command. Like other canvas copper edits, it is validated by background copper preparation
+    /// and published as one undo step; refusals appear in the status bar.
+    pub(super) fn merge_selected_tracks(&mut self) {
+        let Some(source) = self.views.active.input(&self.session) else { return };
+        let Some(target) = self.views.active.board.target else { return };
+        let tracks: Vec<_> = self.selected_track_ids().collect();
+        if tracks.is_empty() {
+            return;
+        }
+        let params = serde_json::json!({"board": target.board, "tracks": tracks, "expected_revision": source.revision});
+        self.prepare_canvas_copper(crate::board_drawing::Command::new(source, pcbcraft_engine::MERGE_TRACKS, params));
+    }
+
     /// Present the requested document here, beside it, or directly in a native window. Target
     /// changes cancel old input and retain each workspace's camera without creating document edits.
     pub(super) fn open_workspace(&mut self, workspace: Workspace, placement: Placement, ctx: &egui::Context) {
@@ -50,6 +72,8 @@ impl PcbApp {
             if let Some(view) = self.views.view_mut(source) {
                 view.definition = None;
                 view.library = None;
+                view.manufacturing = None;
+                view.render = None;
                 view.release_input();
             }
             if let Some(project) = self.session.project() {
@@ -120,11 +144,9 @@ impl PcbApp {
         ];
         match workspace::ribbon_group(ui, "Place", &place) {
             Some(0) => {
-                let component = self
-                    .session
-                    .project()
-                    .and_then(|p| p.board_target().and_then(|target| p.board_view(target)))
-                    .and_then(|board| board.footprints().find(|f| self.views.active.board.selection.contains(&f.id)).map(|f| f.component));
+                let component = self.session.project().and_then(|p| p.board_target().and_then(|target| p.board_view(target))).and_then(|board| {
+                    board.footprints().find(|f| !f.component.is_empty() && self.views.active.board.selection.contains(&f.id)).map(|f| f.component)
+                });
                 self.begin_footprint_assignment(component);
             }
             Some(1) => self.begin_zone(),
@@ -208,6 +230,15 @@ impl PcbApp {
             active: false,
             menu_check: None,
         };
+        let merge = RibbonTool {
+            icon: ToolIcon::Track,
+            label: "Merge Tracks",
+            description: "Merge selected straight track segments",
+            shortcut: "",
+            enabled: idle && !editing && !self.views.active.board.tracks.committing() && self.selected_track_ids().nth(1).is_some(),
+            active: false,
+            menu_check: None,
+        };
         let count = self.views.active.board.selection.len();
         let aligns: Vec<RibbonTool> = ALIGNMENTS
             .iter()
@@ -221,13 +252,14 @@ impl PcbApp {
                 menu_check: None,
             })
             .collect();
-        let menu: Vec<_> = std::iter::once(delete).chain(aligns).collect();
+        let menu: Vec<_> = [delete, merge].into_iter().chain(aligns).collect();
         match workspace::ribbon_group_with_menu(ui, "Modify", &modify, &menu) {
             Some(0) => self.views.active.board.move_requested = true,
             Some(1) => self.views.active.board.rotate_requested = 90,
             Some(2) => self.views.active.board.flip_requested = true,
             Some(3) => self.delete_board_items(),
-            Some(index) if (4..4 + ALIGNMENTS.len()).contains(&index) => self.align_footprints(ALIGNMENTS[index - 4].1),
+            Some(4) => self.merge_selected_tracks(),
+            Some(index) if (5..5 + ALIGNMENTS.len()).contains(&index) => self.align_footprints(ALIGNMENTS[index - 5].1),
             _ => {}
         }
     }
@@ -277,12 +309,14 @@ impl PcbApp {
                 active: false,
                 menu_check: None,
             },
+            self.output_setup_tool(),
         ];
         match workspace::ribbon_group(ui, "Board", &tools) {
             Some(0) => self.message = self.begin_board_update(self.views.active.id()).err(),
             Some(1) => self.begin_board_setup(self.views.active.id()),
-            Some(2) => self.refill_zones(),
-            Some(3) => self.unfill_zones(),
+            Some(2) => self.refill_zones(ui.ctx()),
+            Some(3) => self.unfill_zones(ui.ctx()),
+            Some(4) => self.begin_output_setup(),
             _ => {}
         }
     }
@@ -315,13 +349,95 @@ impl PcbApp {
                 menu_check: None,
             },
         ];
-        let planned =
-            [planned(ToolIcon::Pair, "Pair", "Route differential pairs (planned)"), planned(ToolIcon::Tune, "Tune", "Tune track length (planned)")];
-        match workspace::ribbon_group_with_menu(ui, "Route", &tools, &planned) {
+        let menu = [
+            RibbonTool {
+                icon: ToolIcon::Settings,
+                label: "Router Settings",
+                description: "Interactive Router Settings",
+                shortcut: "",
+                enabled,
+                active: self.views.active.board.router_settings_open,
+                menu_check: Some(pcbcraft_chrome::menu::CheckKind::Toggle),
+            },
+            planned(ToolIcon::Pair, "Pair", "Route differential pairs (planned)"),
+            planned(ToolIcon::Tune, "Tune", "Tune track length (planned)"),
+        ];
+        match workspace::ribbon_group_with_menu(ui, "Route", &tools, &menu) {
             Some(0) => self.start_route(),
             Some(1) => self.start_via(),
+            Some(2) => {
+                let view = &mut self.views.active;
+                view.board.router_settings_open = !view.board.router_settings_open;
+                if !view.board.router_settings_open {
+                    view.panels[crate::workspace_panels::ROUTER].cancel_drag();
+                }
+            }
             _ => {}
         }
+    }
+
+    /// Draw live, view-local controls in the same movable shell as Layers and Properties.
+    /// An in-progress edit keeps its captured policy and may continue outside the card.
+    pub(super) fn router_settings_panel(&mut self, ui: &Ui, area: egui::Rect, dock: egui::Rect) -> egui::Rect {
+        use pcbcraft_chrome::{controls, settings, workspace::panels::Position};
+        use pcbcraft_engine::board::route::Mode;
+
+        let enabled = matches!(self.dialog, Dialog::None) && !self.files.busy() && !self.project_action_pending();
+        let view = &mut self.views.active;
+        if !view.board.router_settings_open {
+            return egui::Rect::NOTHING;
+        }
+        let id = egui::Id::unique(("router_settings", self.views.host, view.id()));
+        let state = &mut view.board;
+        let panel = &mut view.panels[crate::workspace_panels::ROUTER];
+        let width = workspace::panels::card_width(area, false);
+        if panel.position() == Position::Floating && panel.saved_state().at.is_none() {
+            panel.set_position(Position::Floating, Some([(area.width() - width) / 2.0, 20.0]));
+        }
+        let available = enabled && !state.editing_footprint() && state.tracks.can_change_policy();
+        let (original, original_merge) = state.tracks.policy();
+        let (mut mode, mut merge) = (original, original_merge);
+        let mut close = false;
+        let (rect, toggle) = panel.show(ui, id, "Router Settings", area, dock, state.router_settings_collapsed, width, |ui| {
+            ui.add_enabled_ui(available, |ui| {
+                let mut policy = if mode == Mode::ShoveVias { Mode::Shove } else { mode };
+                ui.label("Policy");
+                if settings::choice(
+                    ui,
+                    "Router policy",
+                    &mut policy,
+                    &[(Mode::Walkaround, "Walkaround"), (Mode::Shove, "Shove"), (Mode::Highlight, "Highlight collisions")],
+                ) {
+                    mode = policy;
+                }
+                if policy == Mode::Shove {
+                    let mut vias = mode == Mode::ShoveVias;
+                    if settings::checkbox(ui, "Shove through vias", "Shove through vias", &mut vias).changed() {
+                        mode = if vias { Mode::ShoveVias } else { Mode::Shove };
+                    }
+                    settings::checkbox(ui, "Merge same-net copper", "Merge same-net copper", &mut merge);
+                }
+            })
+            .response
+            .on_disabled_hover_text("Finish or cancel the current edit to change router policy.");
+            let dismiss = controls::button(ui, "Close");
+            dismiss.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Close Router Settings"));
+            close = dismiss.clicked();
+        });
+        if available {
+            if mode != original {
+                state.tracks.select_mode(mode);
+            }
+            if merge != original_merge {
+                state.tracks.select_same_net_merge(merge);
+            }
+        }
+        state.router_settings_collapsed ^= toggle;
+        if close {
+            state.router_settings_open = false;
+            panel.cancel_drag();
+        }
+        rect
     }
 
     /// Draw graphic paths on the active layer; routing and editing remain in Layout.
@@ -449,25 +565,26 @@ impl PcbApp {
         }
     }
 
-    /// Generate existing fabrication outputs from the focused physical board.
+    /// Expose setup and package review from the PCB Layout workspace.
     fn board_manufacture_tab(&mut self, ui: &mut Ui) {
-        let enabled = self.session.project().and_then(|project| project.board_target()).is_some();
-        let outputs = [RibbonTool {
-            icon: ToolIcon::Outputs,
-            label: "Outputs",
-            description: "Generate fabrication outputs",
+        let review = RibbonTool {
+            icon: ToolIcon::Factory,
+            label: "Manufacturing",
+            description: "Open the Manufacturing workspace",
             shortcut: "",
-            enabled: enabled && !self.fabrication_exports.busy(),
-            active: self.fabrication_exports.busy(),
+            enabled: true,
+            active: false,
             menu_check: None,
-        }];
-        if workspace::ribbon_group(ui, "Fabrication", &outputs).is_some() {
-            self.export_fabrication(ui.ctx());
+        };
+        match workspace::ribbon_group(ui, "Fabrication", &[self.output_setup_tool(), review]) {
+            Some(0) => self.begin_output_setup(),
+            Some(1) => self.message = self.enter_workspace(ui.ctx(), "manufacturing", Placement::Here).err(),
+            _ => {}
         }
     }
 
     /// The ribbon's active-layer chooser, sharing the Layers card's view-local handler. Hidden
-    /// layers stay choosable and say so; choosing one changes only this view's active layer.
+    /// layers stay choosable and say so. The adjacent color action edits the active layer's shared appearance.
     fn active_layer_field(&mut self, ui: &mut Ui, compact: bool) {
         let Some(board) = self.session.project().and_then(|project| self.views.active.board.target.and_then(|target| project.board_view(target)))
         else {
@@ -494,11 +611,22 @@ impl PcbApp {
             .collect();
         let mut selected =
             layers.iter().position(|layer| self.views.active.board.active_layer.as_deref() == Some(layer.id.to_string().as_str())).unwrap_or(0);
-        let changed = workspace::ribbon_field(ui, "Active layer", compact, |ui| workspace::layer_choice(ui, "Active layer", &mut selected, &options));
-        if changed.changed()
-            && let Some(layer) = layers.get(selected)
-        {
-            self.views.active.board.set_layer(&layer.id.to_string(), true, None);
+        let mut edit_color = false;
+        let changed = workspace::ribbon_field(ui, "Active layer", compact, |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                edit_color =
+                    pcbcraft_chrome::controls::enabled_button(ui, !options.is_empty(), "Color…").on_hover_text("Change active layer color").clicked();
+                workspace::layer_choice(ui, "Active layer", &mut selected, &options)
+            })
+            .inner
+        });
+        if let Some(layer) = layers.get(selected) {
+            if changed.changed() {
+                self.views.active.board.set_layer(&layer.id.to_string(), true, None);
+            }
+            if edit_color {
+                self.begin_layer_color(self.views.active.id(), layer.id.to_string());
+            }
         }
     }
 
@@ -509,23 +637,6 @@ impl PcbApp {
             .project()
             .and_then(|project| board.target.and_then(|target| project.board_view(target)))
             .is_some_and(|view| crate::board_tracks::can_route(view, board.active_layer.as_deref(), &board.hidden_layers))
-    }
-
-    /// Capture the focused board's complete ZIP on the editor loop. The native worker saves it
-    /// at the chosen path; the browser path requests one download.
-    /// Missing setup or outline and a busy export slot are reported without editing the project.
-    pub(super) fn export_fabrication(&mut self, ctx: &egui::Context) {
-        let Some(target) = self.views.active.board.target else { return };
-        self.file_notice = None;
-        let result = self
-            .session
-            .export_fabrication_archive(&serde_json::json!({"board": target.board}))
-            .map_err(|error| error.to_string())
-            .and_then(|archive| {
-                let name = pcbcraft_engine::board::fabrication::archive_name(self.session.project().map_or("board", |project| project.name.as_str()));
-                self.fabrication_exports.start(ctx, name, archive)
-            });
-        self.message = result.err();
     }
 
     /// Run the design rules check for the focused board view with the default rules, opening its
@@ -578,27 +689,30 @@ impl PcbApp {
         self.views.active.board.tracks.start();
     }
 
-    /// Paint any addressed board pane, with input granted only to its focused view. The renderer
+    /// Paint any addressed board pane, with input granted only to its focused view; pan and zoom
+    /// follow the pointer into either pane without focusing it. The renderer
     /// returns selection and transform intent; validation and dispatch follow after its borrow ends.
     /// All board panes use the shared grid display preference without changing their cameras.
     /// Rejected drawing creation restores its captured gesture so the user can correct it.
     /// An accepted zone creation renews its armed net choice for the next outline only.
     pub(super) fn board_pane(&mut self, ui: &mut Ui, id: ViewId) {
-        let enabled = ui.is_enabled()
+        let navigation_enabled = ui.is_enabled()
             && (crate::IN_BROWSER || ui.input(|input| input.focused))
             && !self.home
-            && self.views.active.id() == id
             && matches!(self.dialog, Dialog::None)
             && !self.project_action_pending();
+        let enabled = navigation_enabled && self.views.active.id() == id;
         let owner_enabled = enabled;
         let enabled = enabled && !egui::Popup::is_any_open(ui.ctx());
+        self.board_nudge(ui, id, enabled);
         if self.session.project().is_some_and(|project| project.board_target().is_none())
             && self.views.view(id).is_some_and(|view| !view.unavailable())
         {
             self.empty_board_pane(ui, id, enabled);
             return;
         }
-        let highlighted = self.views.board_highlight_for(id, &self.session);
+        let highlighted = self.views.board_paint_highlight(id, &self.session);
+        let highlighted_net = self.views.net_probe_for(id, &self.session).and_then(|probe| probe.board_membership);
         let label = if self.views.is_split() { format!("PCB canvas {}", id.0 + 1) } else { "PCB canvas".to_owned() };
         if self.board_move_ready(ui.ctx(), id, enabled)
             && let Some(widget) = self.views.view(id).map(|v| v.widget_id())
@@ -636,9 +750,11 @@ impl PcbApp {
                         &mut view.board,
                         source,
                         &highlighted,
+                        highlighted_net,
                         view.filters,
                         &self.board_appearance,
                         owner_enabled,
+                        navigation_enabled,
                         self.preferences.navigation,
                         self.preferences.grid_opacity(true),
                         self.preferences.board_grid_style,
@@ -650,7 +766,15 @@ impl PcbApp {
                 })
             })
             .inner;
-        if (pick.inspection.is_some()
+        if let Some(net) = pick.net_probe
+            && source.is_some_and(|source| self.views.active.accepts(source, &self.session))
+        {
+            self.message =
+                self.views.set_net_probe(id, &self.session, net.map(crate::net_highlight::Source::Board), self.preferences.selection_follow).err();
+            self.repaint_editors(ui.ctx());
+        }
+        if (pick.properties.is_some()
+            || pick.inspection.is_some()
             || pick.clipboard.is_some()
             || pick.error.is_some()
             || pick.items.is_some()
@@ -662,13 +786,18 @@ impl PcbApp {
             || pick.drawing_edit.is_some()
             || pick.track_edit.is_some()
             || pick.placement.is_some())
-            && (enabled || owner_enabled && (pick.clipboard.is_some() || pick.track_edit.is_some()))
+            && (enabled
+                || owner_enabled && (pick.properties.is_some() || pick.clipboard.is_some() || pick.track_edit.is_some() || pick.vertex_menu_edit))
             && source.is_some_and(|source| self.views.active.accepts(source, &self.session))
         {
             if let Some((source, error)) = pick.error
                 && self.views.active.accepts(source, &self.session)
             {
                 self.message = Some(error);
+            }
+            if let Some(target) = pick.properties {
+                self.open_board_properties(target);
+                self.repaint_editors(ui.ctx());
             }
             if let Some((pad, modifiers)) = pick.inspection {
                 self.inspect_pad(pad, modifiers);

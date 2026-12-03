@@ -3,9 +3,10 @@
 Read [VISION.md](VISION.md) first. PRs are written by agents; keep them small, and say what the user sees.
 
 Use the [documentation map](docs/README.md) to select the guides and contracts
-for the affected area. Keep task guides and the capability inventory consistent,
-mark proposals and historical plans clearly, and link canonical contracts
-instead of duplicating their rules. Add new documentation to the map.
+for the affected area. Update the relevant topic page and keep related
+descriptions consistent. Mark proposals and historical plans clearly, and
+link canonical contracts instead of duplicating their rules. Add a link from
+the relevant guide or the map when a new document needs a reading path.
 
 ## Claiming issues
 
@@ -33,6 +34,21 @@ ones. If permissions prevent labeling, report the remaining triage work instead
 of claiming the issue is fully classified. This is an agent workflow requirement,
 not a GitHub restriction on contributors who cannot apply labels.
 
+The [triage workflow](.github/workflows/triage-labels.yml) can fill in missing
+labels when an issue or PR is opened or reopened. Use a recognizable title
+prefix when it fits the work, such as `[Bug]:`, `[Feature]:`, `docs:`, or
+`[Question]:`. Name the affected area in plain language when it helps describe
+the work. For example, `[Bug]: KiCad import drops schematic paper size` matches
+`bug`, `area: interchange`, and `area: schematic`.
+
+When a PR completes an issue in this repository, use a closing reference such as
+`Fixes #675` in the PR description. For partial work, add a standalone line such
+as `Part of #83` or `Part of #86 and #70` so the issue stays open. The workflow
+inherits area labels from both forms. It keeps an existing classification.
+Otherwise, it uses a title prefix, an unambiguous classification from closing
+references, or one from partial references if the closing references provide
+none. Verify that the labels fit the scope of the PR.
+
 ## License and sources: the rule that can't be undone
 
 The project is MIT OR Apache-2.0, so code can move freely between the Craft apps.
@@ -46,6 +62,10 @@ The project is MIT OR Apache-2.0, so code can move freely between the Craft apps
 ## How it's built
 
 - One command set: anything a person can do, MCP can do through the same internal commands.
+- When adding or changing an interactive editor control, publish stable live MCP targets for the
+  control and its actionable choices in the same PR. Reuse the shared chrome adapters and verify
+  the workflow through `ui.handles` and named input. When adding an engine command intended for
+  live use, update and verify the live MCP allowlist too.
 - No file surgery: agents never hand-edit project files to get things done.
 - Same controls as KiCad. New ideas go on top of that base, not in place of it. Don't copy KiCad's icons or artwork.
 - Project files stay friendly to Git: a save with no changes gives zero diff, and moving one part changes only that part's lines.
@@ -83,7 +103,7 @@ Keep broader reorganizations in bounded changes that preserve existing behavior.
 Before implementing or restyling an interface, inspect the existing
 `crates/chrome` adapters and the pinned `solidcraft-ui-kit`, `solidcraft-look`,
 `solidcraft-theme` and `solidcraft-ui-registry` APIs. Read
-[the shared UI migration notes](docs/shared-ui-migration.md) and search the
+[the shared UI migration notes](docs/design/shared-ui-migration.md) and search the
 pinned toolkit's documentation and components for the required behavior. A
 similar control in another Craft app is a reason to check for a shared component.
 
@@ -140,7 +160,7 @@ Legacy defaults must be explicit compatibility behavior; reject unknown IDs and
 require a target when future projects contain multiple boards. Discuss the
 persisted board-list migration before changing the native format.
 
-Read [the multiboard and sheet instance design](docs/multiboard-and-sheet-instances.md)
+Read [the multiboard and sheet instance design](docs/design/multiboard-and-sheet-instances.md)
 and its linked instance, storage, assembly/output and net-identity contracts
 before work in those areas. They distinguish intended behavior from current
 capabilities and define the migration and acceptance cases for each slice.
@@ -206,8 +226,8 @@ In the PR description, name the failure paths reviewed and distinguish the ones 
 Before changing routing, ERC/DRC, geometry queries, connectivity, snapshot
 preparation/publication, live MCP edits, or performance-sensitive editor input/rendering paths,
 apply [the verification stopping rule](#keep-verification-bounded) and read
-[the performance-testing guide](docs/performance-testing.md) and its
-[coverage record](docs/performance-coverage.md). Select the saved command-generated
+[the performance-testing guide](docs/testing/performance-testing.md) and its
+[coverage record](docs/testing/performance-coverage.md). Select the saved command-generated
 fixtures and runners affected by the change: CPU replay for engine costs,
 native/browser rendered replay for editor/renderer or live MCP behavior, and
 process-resource collection for memory/allocation claims. Record a baseline

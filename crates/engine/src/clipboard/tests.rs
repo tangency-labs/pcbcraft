@@ -210,6 +210,34 @@ fn copied_package_assignments_keep_the_pinned_mapping() {
     assert_eq!(p.schematic_packages.definitions.len(), 1);
 }
 
+/// A package chosen by placing its footprint is reported like an assigned one, so Copy carries
+/// it too: the pasted part keeps the package and mapping in another project and on the board.
+#[test]
+fn copied_placed_footprints_keep_their_package() {
+    let mut source = fixture();
+    source.apply(crate::board::identity::CREATE_BOARD, &json!({"expected_revision":source.revision()})).unwrap();
+    let symbol = source.project().unwrap().symbols()[0].id();
+    source
+        .apply(
+            crate::PLACE_FOOTPRINT,
+            &json!({"symbol":symbol,"definition":"resistor-0805","pin_1_pad":2,"x_nm":0,"y_nm":0,"expected_revision":source.revision()}),
+        )
+        .unwrap();
+    assert!(source.project().unwrap().board.assignments.is_empty());
+    let items = Selection { symbols: BTreeSet::from([symbol]), ..Default::default() };
+    let text = Fragment::capture(source.project().unwrap(), &items).unwrap().to_text().unwrap();
+    let mut target = Session::default();
+    target.apply("project.new", &Value::Null).unwrap();
+    target.apply(PASTE, &json!({"text":text,"x_nm":0,"y_nm":0,"expected_revision":target.revision()})).unwrap();
+    let p = target.project().unwrap();
+    assert_eq!(p.schematic_packages.assignments.len(), 1);
+    let assignment = p.schematic_packages.assignments.values().next().unwrap();
+    assert_eq!(assignment.definition, "resistor-0805");
+    assert_eq!(assignment.mapping, BTreeMap::from([("1".into(), "2".into()), ("2".into(), "1".into())]));
+    source.apply(PASTE, &json!({"text":text,"x_nm":0,"y_nm":20*GRID_NM,"expected_revision":source.revision()})).unwrap();
+    assert_eq!(source.project().unwrap().footprint_assignments().len(), 2);
+}
+
 /// A clipboard cannot replace an existing pinned library identity/revision with different content.
 #[test]
 fn conflicting_definition_content_cannot_be_pasted() {
@@ -250,6 +278,42 @@ fn pasted_label_names_and_rotations_follow_the_options() {
     assert!(Arc::ptr_eq(&before, &source.snapshot().unwrap()));
 }
 
+/// The sheet format each sheet of a session's project is written with.
+fn sheet_formats(s: &Session) -> Vec<String> {
+    let documents = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    documents
+        .iter()
+        .filter(|(path, _)| path.starts_with("sheets/"))
+        .map(|(_, bytes)| serde_json::from_slice::<Value>(bytes).unwrap()["format"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// A copied bus label pastes into another project as a bus, and the destination sheet keeps its
+/// sheet format, because a bus label is an optional record. A net-name suffix cannot rename a
+/// bus, so that paste is refused whole with a message that names the bus, and nothing changes.
+#[test]
+fn bus_labels_copy_and_paste_but_refuse_a_suffix() {
+    let mut source = fixture();
+    source
+        .apply(crate::net_labels::ADD, &json!({"name":"D[0..7]","style":"bus","x_nm":0,"y_nm":-10*GRID_NM,"expected_revision":source.revision()}))
+        .unwrap();
+    let text = Fragment::capture(source.project().unwrap(), &all(&source)).unwrap().to_text().unwrap();
+    let mut destination = Session::default();
+    destination.apply("project.new", &json!({"name":"Clipboard destination"})).unwrap();
+    assert_eq!(sheet_formats(&destination), [persistence::CURRENT_SHEET_FORMAT]);
+    destination.apply(PASTE, &json!({"text":text,"x_nm":0,"y_nm":0,"expected_revision":destination.revision()})).unwrap();
+    let project = destination.project().unwrap();
+    let bus = project.net_labels().iter().find(|label| label.style == crate::net_labels::Style::Bus).unwrap();
+    assert_eq!(bus.name, "D[0..7]");
+    assert_eq!(sheet_formats(&destination), [persistence::CURRENT_SHEET_FORMAT]);
+
+    let before = destination.snapshot().unwrap();
+    let params = json!({"text":text,"x_nm":0,"y_nm":30*GRID_NM,"net_name_suffix":"_B","expected_revision":destination.revision()});
+    let error = destination.apply(PASTE, &params).unwrap_err().to_string();
+    assert!(error.contains("A net-name suffix cannot rename bus label D[0..7]; paste without a suffix, then rename the bus"), "{error}");
+    assert!(Arc::ptr_eq(&before, &destination.snapshot().unwrap()));
+}
+
 /// Native power names use component values, so suffix isolation must cover them as well as text labels.
 #[test]
 fn copied_power_symbols_receive_the_net_name_suffix() {
@@ -284,7 +348,7 @@ fn marked_paste_adopts_legacy_destination_before_validation() {
         }
         let copied = source.execute(COPY, &json!({"items":all(&source),"expected_revision":source.revision()})).unwrap();
         let legacy = persistence::decode(include_bytes!("../../../app/tests/fixtures/two-resistors.pc")).unwrap().with_board_folders(".").unwrap();
-        let docs = persistence::encode_documents(Arc::new(legacy.clone())).unwrap();
+        let docs = persistence::historical_documents(Arc::new(legacy.clone()), "pcbcraft-project/14");
         assert_eq!(serde_json::from_slice::<Value>(&docs["project.json"]).unwrap()["format"], "pcbcraft-project/14");
         let mut target = Session::default();
         target.open_snapshot(Arc::new(legacy));
@@ -294,7 +358,7 @@ fn marked_paste_adopts_legacy_destination_before_validation() {
         assert!(after.has_sheet_occurrences());
         assert_eq!(after.no_connect_count(), if kind == "both" { 2 } else { 1 });
         let saved = persistence::encode_documents(after.clone()).unwrap();
-        assert_eq!(serde_json::from_slice::<Value>(&saved["project.json"]).unwrap()["format"], "pcbcraft-project/23");
+        assert_eq!(serde_json::from_slice::<Value>(&saved["project.json"]).unwrap()["format"], crate::persistence::CURRENT_PROJECT_FORMAT);
         assert_eq!(persistence::encode_documents(persistence::decode_documents(&saved).unwrap()).unwrap(), saved);
         target.apply("edit.undo", &Value::Null).unwrap();
         crate::assert_same_content(&before, &target.snapshot().unwrap());

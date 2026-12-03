@@ -3,7 +3,10 @@ use super::{Footprint, definition};
 use crate::{CommandError, Project, Session, schematic::Point};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, btree_map::Entry},
+    sync::Arc,
+};
 
 /// Pin a physical package and explicit logical mapping without creating a placement.
 pub const ASSIGN_FOOTPRINT: &str = "pcb.assign_footprint";
@@ -44,6 +47,20 @@ pub(crate) struct Assignment {
 }
 
 impl Assignment {
+    /// Copy a placed footprint's pinned package and pad map. Marker-only legacy placements
+    /// have neither, and board-only placements have no component to assign.
+    pub(crate) fn from_placement(footprint: &Footprint) -> Option<Self> {
+        let (Some(library), Some(mapping)) = (&footprint.library, &footprint.mapping) else { return None };
+        Some(Self {
+            component: footprint.schematic_owner()?,
+            library: library.clone(),
+            definition: footprint.definition.clone(),
+            definition_revision: footprint.definition_revision,
+            mapping: mapping.clone(),
+            unconnected_pads: footprint.unconnected_pads.clone(),
+        })
+    }
+
     /// Address the exact pinned definition, never a current-library substitute.
     pub(crate) fn key(&self) -> definition::Key {
         (self.library.clone(), self.definition.clone(), self.definition_revision)
@@ -55,6 +72,7 @@ impl Assignment {
             unconnected_pads: self.unconnected_pads.clone(),
             id,
             component: self.component,
+            board_reference: None,
             library: Some(self.library.clone()),
             definition: self.definition.clone(),
             definition_revision: self.definition_revision,
@@ -67,6 +85,8 @@ impl Assignment {
             locked: false,
             reference_offset: None,
             reference_text: None,
+            test_points: Default::default(),
+            pad_overrides: Default::default(),
         }
     }
 
@@ -189,6 +209,16 @@ impl Project {
         component: &str,
         footprint: &definition::FootprintDefinition,
     ) -> Option<BTreeMap<String, crate::library::parts::PadIds>> {
+        self.default_footprint_choice(component, footprint).map(|(mapping, _)| mapping)
+    }
+
+    /// The suggestion of `default_footprint_mapping` with the unconnected pads it relies on: a
+    /// reused saved mapping keeps its saved list, and every other suggestion has none.
+    pub fn default_footprint_choice(
+        &self,
+        component: &str,
+        footprint: &definition::FootprintDefinition,
+    ) -> Option<(BTreeMap<String, crate::library::parts::PadIds>, Vec<String>)> {
         let id = component.strip_prefix("component-")?.parse::<u64>().ok()?;
         if component != format!("component-{id}") {
             return None;
@@ -207,8 +237,8 @@ impl Project {
                     .find(|placement| placement.component == id && placement.key().as_ref() == Some(&key))
                     .and_then(|placement| placement.mapping.as_ref().map(|mapping| (mapping, placement.unconnected_pads.as_slice())))
             });
-        if let Some((saved, _)) = saved.filter(|(mapping, unconnected)| mapping_covers(mapping, unconnected, symbol, footprint)) {
-            return Some(saved.clone());
+        if let Some((saved, unconnected)) = saved.filter(|(mapping, unconnected)| mapping_covers(mapping, unconnected, symbol, footprint)) {
+            return Some((saved.clone(), unconnected.to_vec()));
         }
         let defaults: Vec<MappingDefault> =
             serde_json::from_str(include_str!("../../../../libraries/basic-components/footprint-mapping-defaults.json")).ok()?;
@@ -220,10 +250,10 @@ impl Project {
                 && default.footprint.id == footprint.id
                 && default.footprint.revision == footprint.revision
         }) {
-            return mapping_covers(&default.mapping, &[], symbol, footprint).then_some(default.mapping);
+            return mapping_covers(&default.mapping, &[], symbol, footprint).then_some((default.mapping, Vec::new()));
         }
         let numbers = symbol.pins().iter().map(|pin| (pin.number.clone(), pin.number.clone().into())).collect();
-        mapping_covers(&numbers, &[], symbol, footprint).then_some(numbers)
+        mapping_covers(&numbers, &[], symbol, footprint).then_some((numbers, Vec::new()))
     }
 
     /// Publish source identities, pad numbers and provenance without copying full drawings into
@@ -232,11 +262,15 @@ impl Project {
         json!(
             self.footprint_catalog()
                 .iter()
-                .map(|d| json!({
-                    "library": d.library, "id": d.id, "revision": d.revision,
-                    "name": d.name, "pads": d.pads.iter().map(|pad| &pad.number).collect::<Vec<_>>(),
-                    "license": d.license, "source": d.source
-                }))
+                .map(|d| {
+                    let mut pads: Vec<&str> = d.pads.iter().map(|pad| pad.number.as_str()).collect();
+                    pads.sort_by(|a, b| crate::authoring::natural_cmp(a, b));
+                    json!({
+                        "library": d.library, "id": d.id, "revision": d.revision,
+                        "name": d.name, "pads": pads,
+                        "license": d.license, "source": d.source
+                    })
+                })
                 .collect::<Vec<_>>()
         )
     }
@@ -244,20 +278,21 @@ impl Project {
     /// Report explicit choices and physical legacy placements as assignments without migrating
     /// their saved bytes. Marker-only legacy placements remain outside the physical catalog.
     pub fn footprint_assignments(&self) -> Vec<Value> {
+        self.effective_package_assignments().values().map(|a| a.inspect(self)).collect()
+    }
+
+    /// Explicit choices by component, plus the package of each physical legacy placement
+    /// that has no explicit choice. Saved bytes are not migrated.
+    pub(crate) fn effective_package_assignments(&self) -> BTreeMap<u64, Assignment> {
         let mut assignments = self.package_assignments().clone();
-        for f in self.board.footprints() {
-            if let (Some(library), Some(mapping)) = (&f.library, &f.mapping) {
-                assignments.entry(f.component).or_insert_with(|| Assignment {
-                    unconnected_pads: f.unconnected_pads.clone(),
-                    component: f.component,
-                    library: library.clone(),
-                    definition: f.definition.clone(),
-                    definition_revision: f.definition_revision,
-                    mapping: mapping.clone(),
-                });
+        for footprint in self.board.footprints() {
+            if let Entry::Vacant(entry) = assignments.entry(footprint.component)
+                && let Some(assignment) = Assignment::from_placement(footprint)
+            {
+                entry.insert(assignment);
             }
         }
-        assignments.values().map(|a| a.inspect(self)).collect()
+        assignments
     }
 }
 
@@ -314,6 +349,7 @@ impl Session {
             return Err(CommandError::InvalidParams("Footprint conflicts with the project's pinned content at the same identity/revision.".into()));
         }
         let mut next = project.clone();
+        self.libraries.pin_reference_images(&mut next, &definition).map_err(CommandError::InvalidParams)?;
         if project.board_target().is_some() {
             Arc::make_mut(&mut next.board).definitions.insert(key, definition);
         } else {
@@ -335,6 +371,10 @@ impl Session {
                     .iter()
                     .any(|f| f.component == component && f.key() == Some(assignment.key()) && f.mapping.as_ref() == Some(&assignment.mapping)))
         {
+            if !Arc::ptr_eq(&next.asset_payloads, &project.asset_payloads) {
+                crate::persistence::encode_documents(Arc::new(next.clone())).map_err(CommandError::InvalidParams)?;
+                self.change(next)?;
+            }
             return Ok(());
         }
         if next.board_target().is_some() {
@@ -445,7 +485,7 @@ impl Session {
                 let points = footprint
                     .pads
                     .iter()
-                    .flat_map(|pad| pad.copper.into_iter().flatten().chain(std::iter::once(pad.center)))
+                    .flat_map(|pad| pad.copper_lands().flat_map(|land| land.corners).chain(std::iter::once(pad.center)))
                     .chain(footprint.graphics.iter().flat_map(|graphic| graphic.points.iter().copied()));
                 for point in points {
                     extent[0] = extent[0].max(point.x_nm.abs());

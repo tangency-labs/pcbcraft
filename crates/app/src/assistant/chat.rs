@@ -126,15 +126,16 @@ pub(crate) enum Verdict {
 /// Decide whether a live request from the chat runs at once or waits for the person. Reading
 /// always runs. Under Ask every command waits; under Edits project and view commands run while
 /// saving, replacing the project and closing windows wait; All runs everything. A command the
-/// person always allowed for this agent runs too. The editor's own refusals still apply after.
+/// person always allowed for this agent runs too, as does a headless-only command, which the
+/// editor refuses at once rather than after asking. The editor's own refusals still apply after.
 pub(crate) fn gate(mode: Mode, method: &str, command: Option<&str>, always: impl Fn(&str) -> bool) -> Verdict {
     let Some(command) = command.filter(|_| method == "engine.execute") else {
         return Verdict::Run;
     };
-    if matches!(command, "ui.inspect" | "ui.handles" | "ui.at" | "ui.project" | "ui.cancel") {
+    if matches!(command, "ui.inspect" | "ui.handles" | "ui.at" | "ui.project" | "ui.window" | "ui.screenshot" | "ui.cancel") {
         return Verdict::Run;
     }
-    if always(command) {
+    if always(command) || pcbcraft_engine::headless_only(command) {
         return Verdict::Run;
     }
     match mode {
@@ -147,7 +148,10 @@ pub(crate) fn gate(mode: Mode, method: &str, command: Option<&str>, always: impl
 
 /// Commands that touch files, replace the project or close a window: they ask even under Edits.
 fn asks_under_edits(command: &str) -> bool {
-    command.starts_with("file.") || command.starts_with("ui.") || matches!(command, "project.new" | "window.close" | "arrangement.delete")
+    command.starts_with("file.")
+        || command.starts_with("ui.")
+        || pcbcraft_engine::replaces_project(command)
+        || matches!(command, "window.close" | "arrangement.delete")
 }
 
 /// The chat: its backend, conversation, the agent's own options and pending approvals.
@@ -692,11 +696,11 @@ impl Chat {
 /// reads it with `--token-file`, so the credential never goes in the agent's session, arguments
 /// or environment. Only the user may read it: on Unix the folder is `0700` and the file `0600`;
 /// on Windows the file's inherited permissions are replaced by one entry for the user
-/// ([`restrict_to_user`]) while it is still empty, since the temporary folder may be shared.
+/// ([`crate::live_control::restrict_to_user`]) while it is still empty, since the temporary folder may be shared.
 /// Dropping the folder removes both.
 fn write_token_file(port: u16, secret: &str) -> std::io::Result<(tempfile::TempDir, std::path::PathBuf)> {
     #[cfg(windows)]
-    let restrict = restrict_to_user;
+    let restrict = crate::live_control::restrict_to_user;
     #[cfg(not(windows))]
     let restrict = |_: &std::path::Path| Ok(());
     write_token_file_with(port, secret, restrict)
@@ -730,47 +734,6 @@ fn write_token_file_with(
     file.write_all(b"\n")?;
     file.sync_all()?;
     Ok((dir, path))
-}
-
-/// How long `icacls` may take. It finishes at once, but on some computers security software
-/// leaves the new process suspended, and waiting without a limit would freeze the window.
-#[cfg(windows)]
-const ICACLS_LIMIT: Duration = Duration::from_secs(5);
-
-/// Windows: drop the file's inherited entries and grant only the current user full access, with
-/// the system's own `icacls` (by full path, so nothing on PATH stands in for it). As SolidCraft's
-/// token file does, but failing closed: an `icacls` that fails or doesn't finish in time leaves
-/// no token, since nothing is known about who else may read the temporary folder.
-#[cfg(windows)]
-fn restrict_to_user(path: &std::path::Path) -> std::io::Result<()> {
-    use std::{io::Error, os::windows::process::CommandExt};
-    let user = std::env::var("USERNAME").map_err(|_| Error::other("USERNAME is not set"))?;
-    let who = match std::env::var("USERDOMAIN").ok().filter(|domain| !domain.is_empty()) {
-        Some(domain) => format!("{domain}\\{user}"),
-        None => user,
-    };
-    let system = std::env::var_os("SystemRoot").ok_or_else(|| Error::other("SystemRoot is not set"))?;
-    let icacls = std::path::Path::new(&system).join("System32").join("icacls.exe");
-    let mut child = std::process::Command::new(icacls)
-        .arg(path)
-        .args(["/inheritance:r", "/grant:r", &format!("{who}:F")])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .creation_flags(0x0800_0000)
-        .spawn()?;
-    let start = std::time::Instant::now();
-    loop {
-        match child.try_wait()? {
-            Some(status) if status.success() => return Ok(()),
-            Some(_) => return Err(Error::other(format!("icacls could not restrict {}", path.display()))),
-            None if start.elapsed() >= ICACLS_LIMIT => {
-                let _ = child.kill();
-                return Err(Error::new(std::io::ErrorKind::TimedOut, "icacls did not finish in time"));
-            }
-            None => std::thread::sleep(Duration::from_millis(20)),
-        }
-    }
 }
 
 /// Remove the agent's working folder `dir` and anything the agent left in it. The agent and the
@@ -879,15 +842,29 @@ mod tests {
             assert_eq!(run(Mode::Edits, command), Verdict::Run, "{command}");
             assert_eq!(run(Mode::Ask, command), Verdict::Ask, "{command}");
         }
-        for command in
-            ["file.save", "project.new", "window.close", "arrangement.delete", "ui.click", "ui.key", "ui.text", "ui.drag", "ui.move", "ui.scroll"]
-        {
+        for command in [
+            "file.save",
+            "project.new",
+            "window.close",
+            "arrangement.delete",
+            "ui.click",
+            "ui.key",
+            "ui.text",
+            "ui.drag",
+            "ui.move",
+            "ui.scroll",
+            "ui.resize",
+        ] {
             assert_eq!(run(Mode::Edits, command), Verdict::Ask, "{command}");
             assert_eq!(run(Mode::All, command), Verdict::Run, "{command}");
         }
         assert_eq!(gate(Mode::Ask, "engine.execute", Some("file.save"), |command| command == "file.save"), Verdict::Run);
-        for command in ["ui.inspect", "ui.handles", "ui.at", "ui.project", "ui.cancel"] {
+        for command in ["ui.inspect", "ui.handles", "ui.at", "ui.project", "ui.window", "ui.screenshot", "ui.cancel"] {
             assert_eq!(run(Mode::Ask, command), Verdict::Run);
+        }
+        // The editor refuses a headless-only command at once; asking first would be for nothing.
+        for mode in [Mode::Ask, Mode::Edits] {
+            assert_eq!(run(mode, pcbcraft_engine::kicad_import::IMPORT), Verdict::Run);
         }
     }
 

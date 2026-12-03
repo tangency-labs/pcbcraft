@@ -16,20 +16,27 @@ use crate::{
 };
 
 mod archive;
+pub(crate) mod assets;
 pub use archive::ArchiveEncoder;
 mod documents;
 pub(crate) use documents::check_board_document_size;
+#[cfg(test)]
+pub(crate) use documents::historical_documents;
 pub mod layout;
 mod part_group_storage;
 pub use documents::{
-    Documents, DocumentsEncoder, ENTRY_POINT, MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, convert_legacy_documents, decode_documents,
+    CURRENT_BOARD_FORMAT, CURRENT_INSTANCES_FORMAT, CURRENT_PROJECT_FORMAT, CURRENT_SHEET_FORMAT, Documents, DocumentsEncoder, ENTRY_POINT,
+    MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, OLDEST_READABLE_PROJECT_FORMAT, convert_legacy_documents, decode_documents,
     encode_documents, is_document_path, migrate_board_layout, project_board_path, project_instances_path, project_layout_root,
     project_registered_board_id,
 };
 mod packed;
 mod power_migration;
-pub use packed::{PackedEncoder, PackedProject, decode_legacy_packed, decode_packed, encode_packed, encode_packed_documents};
+pub use packed::{
+    PackedEncoder, PackedProject, decode_legacy_packed, decode_packed, encode_deflated_packed_documents, encode_packed, encode_packed_documents,
+};
 pub use power_migration::migrate_power_markers;
+pub(crate) use power_migration::reject_duplicate_json_keys;
 
 /// Prepare an opened native project for current bundled addresses without touching source bytes.
 /// Raw codecs remain byte-preserving for journal validation and other migrations. Hosts retain
@@ -47,7 +54,7 @@ pub fn prepare_opened(project: Arc<Project>) -> Result<Arc<Project>, String> {
     Ok(adopt_paper(migrate_bundled_libraries(project)?))
 }
 
-/// Give every sheet without paper (decoded from before sheet/9) the smallest paper around its
+/// Give every sheet without paper the smallest paper around its
 /// drawing, centered on it. Nothing moves and no history is recorded. Returns the input `Arc`
 /// when every sheet already has paper.
 pub fn adopt_paper(project: Arc<Project>) -> Arc<Project> {
@@ -337,6 +344,7 @@ fn migrate_from_1(legacy: LegacyDocument) -> Result<Document2, String> {
                 unconnected_pads: Vec::new(),
                 id: record.id,
                 component: record.symbol,
+                board_reference: None,
                 definition: record.definition,
                 definition_revision: record.definition_revision,
                 pin_1_pad: record.pin_1_pad,
@@ -349,6 +357,8 @@ fn migrate_from_1(legacy: LegacyDocument) -> Result<Document2, String> {
                 locked: false,
                 reference_offset: None,
                 reference_text: None,
+                test_points: BTreeMap::new(),
+                pad_overrides: BTreeMap::new(),
             })
             .collect(),
     });
@@ -364,7 +374,7 @@ fn migrate_from_1(legacy: LegacyDocument) -> Result<Document2, String> {
 
 /// Optional geometry may be omitted, but an explicit null is malformed rather than absent.
 /// This keeps old format tags from accepting newer fields by spelling their value as null.
-fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
+pub(crate) fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
     T::deserialize(deserializer).map(Some)
 }
 
@@ -503,14 +513,23 @@ pub struct Encoder {
 impl Encoder {
     /// Begin incremental single-document encoding after rejecting unsupported document features.
     /// Metadata, text appearance, setup, physical definitions, silkscreen, outlines, layer
-    /// drawings, rotation, active footprint and designator locks, occurrence IDs, sheet paper,
-    /// net classes, and part groups require split documents or an archive; refuse loss.
+    /// drawings, rotation, active footprint and designator locks, test-point marks, occurrence IDs,
+    /// sheet paper, net classes, and part groups require split documents or an archive; refuse loss.
     pub fn new(project: Arc<Project>) -> Result<Self, String> {
+        if !project.asset_payloads.is_empty() {
+            return Err("Binary project assets require split documents or a packed archive.".into());
+        }
+        if project.board.has_test_points() {
+            return Err("legacy diagnostic encoding cannot represent test-point marks; use split documents".into());
+        }
         if project.components.values().any(|part| part.designator_locked) {
             return Err("Designator locks require split project format 51 or a packed archive.".into());
         }
         if !project.net_classes.definitions.is_empty() {
             return Err("Net classes require split documents or a packed archive.".into());
+        }
+        if project.net_registry.has_authored_intent() {
+            return Err("Authored electrical intent requires split documents or a packed archive.".into());
         }
         if !project.part_groups.groups.is_empty() {
             return Err("Part groups require split documents or a packed archive.".into());
@@ -537,6 +556,12 @@ impl Encoder {
         }
         if !project.labels.is_empty() || !project.subsheets.is_empty() || !project.net_labels.is_empty() {
             return Err("legacy single-file encoding cannot represent hierarchy; use split documents or a packed archive".into());
+        }
+        if !project.lifecycle.is_empty() {
+            return Err("Lifecycle assessments require split documents or a packed archive.".into());
+        }
+        if !project.output_recipes().is_empty() {
+            return Err("legacy single-file encoding cannot represent output recipes; use split documents or a packed archive".into());
         }
         if !project.schematic_packages.assignments.is_empty()
             || !project.board.assignments.is_empty()
@@ -568,7 +593,7 @@ impl Encoder {
         if project.has_sheet_occurrences() {
             return Err("legacy diagnostic encoding cannot represent sheet occurrence identities; use split documents or a packed archive".into());
         }
-        if !project.board.zones.is_empty() {
+        if !project.board.zones.is_empty() || !project.board.pour_keepouts.is_empty() {
             return Err("legacy diagnostic encoding cannot represent zone intent; use split documents".into());
         }
         if !project.parameters.is_empty() {
@@ -937,7 +962,7 @@ fn validate_with_hierarchy(
         };
         let field_layout = record.field_layout.unwrap_or_default();
         crate::schematic::fields::validate_layouts(&field_layout, &component.metadata)?;
-        symbols.push(SymbolPlacement {
+        let placement = SymbolPlacement {
             definition: component.definition.clone(),
             ordinal: record.id,
             component: record.component,
@@ -947,7 +972,11 @@ fn validate_with_hierarchy(
             field_layout,
             rotation,
             mirrored: record.mirrored.unwrap_or(false),
-        });
+        };
+        if !placement.pins_fit_sheet() {
+            return Err(format!("symbol {} has a pin outside the schematic bounds", record.id));
+        }
+        symbols.push(placement);
     }
     let placed_components: BTreeSet<_> = units.keys().map(|(component, _)| component).collect();
     if components.keys().any(|id| !placed_components.contains(id)) {
@@ -1030,16 +1059,18 @@ fn validate_with_hierarchy(
                 return Err("accepted board baseline belongs to another project".into());
             }
         }
-        if board.footprints.len() > layout.baseline.as_ref().map_or(components.len(), |baseline| baseline.components.len()) {
+        if board.footprints.iter().filter(|footprint| footprint.schematic_owner().is_some()).count()
+            > layout.baseline.as_ref().map_or(components.len(), |baseline| baseline.components.len())
+        {
             return Err("board has more footprints than schematic components".to_owned());
         }
         board.footprints.sort_unstable_by_key(|footprint| footprint.id);
         for footprint in board.footprints {
             validate_id(&mut ids, footprint.id)?;
-            if let Some(baseline) = &layout.baseline {
-                baseline.validate_footprint(&footprint)?;
-            } else {
-                match components.get(&footprint.component) {
+            if let Some(owner) = footprint.schematic_owner()
+                && layout.baseline.is_none()
+            {
+                match components.get(&owner) {
                     None => return Err("footprint points to a missing component".to_owned()),
                     Some(component) if component.metadata.attributes.exclude_from_board => {
                         return Err("a board footprint points to a component excluded from the board".into());
@@ -1053,7 +1084,7 @@ fn validate_with_hierarchy(
                     Some(_) => {}
                 }
             }
-            layout.append(footprint).map_err(str::to_owned)?;
+            layout.append_saved(footprint).map_err(str::to_owned)?;
         }
     }
 
@@ -1075,6 +1106,7 @@ fn validate_with_hierarchy(
             no_connect_ends: Arc::default(),
             page: None,
             parameters: Arc::default(),
+            texts: Arc::default(),
         }]),
         sheet_index: 0,
         name,
@@ -1084,6 +1116,7 @@ fn validate_with_hierarchy(
         schematic_packages: Arc::default(),
         board: Arc::new(layout),
         named_graph: Arc::default(),
+        asset_payloads: Arc::default(),
         board_graphics: Arc::default(),
         board_fill: Arc::default(),
         upgraded_from,
@@ -1093,6 +1126,8 @@ fn validate_with_hierarchy(
         net_classes: Arc::default(),
         parameters: Arc::default(),
         assembly_profiles: Arc::default(),
+        lifecycle: Arc::default(),
+        output_recipes: Arc::default(),
         part_groups: Arc::default(),
         part_group_memberships: Arc::default(),
         prefer_compact_part_groups: false,

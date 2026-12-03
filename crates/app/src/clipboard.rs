@@ -236,8 +236,8 @@ impl PcbApp {
     /// Hover requires the current pointer on the canvas background, excluding floating panels;
     /// the preceding frame's cached model point grants no targeting authority.
     fn schematic_clipboard_objects(&self, ctx: Option<&Context>) -> std::collections::BTreeSet<String> {
-        if let Some(id) = self.views.active.schematic.selected_sheet_symbol {
-            return [format!("sheet-symbol-{id}")].into();
+        if let Some((kind, id)) = self.views.active.schematic.selected_hierarchy {
+            return [kind.object_id(id)].into();
         }
         if !self.views.active.schematic.selection.is_empty() {
             return Default::default();
@@ -489,14 +489,16 @@ impl PcbApp {
             ui,
             &candidate,
             self.session.revision(),
+            self.views.active.id(),
             &mut self.views.active.camera,
             &mut self.views.active.schematic.overlap_cache,
             None,
             &selection,
             None,
             false,
-            block,
+            block.map(|id| (crate::hierarchy::Kind::Sheet, id)),
             &Default::default(),
+            None,
             &[],
             self.views.active.filters,
             false,
@@ -536,6 +538,7 @@ impl PcbApp {
             symbols: project.symbols().iter().map(|s| s.id()).collect(),
             wires: project.wires().iter().map(|w| w.id()).collect(),
             net_labels: project.net_labels().iter().map(|l| l.object_id()).collect(),
+            texts: project.texts().iter().map(|t| t.object_id()).collect(),
             ..Default::default()
         };
         let blocks: std::collections::BTreeSet<_> = project.sheet_symbols().iter().map(|s| s.id).collect();
@@ -550,13 +553,14 @@ impl PcbApp {
             symbols: project.symbols().iter().map(|s| s.id()).filter(|id| !before.symbols.contains(id)).collect(),
             wires: project.wires().iter().map(|w| w.id()).filter(|id| !before.wires.contains(id)).collect(),
             net_labels: project.net_labels().iter().map(|l| l.object_id()).filter(|id| !before.net_labels.contains(id)).collect(),
+            texts: project.texts().iter().map(|t| t.object_id()).filter(|id| !before.texts.contains(id)).collect(),
             ..Default::default()
         };
         let block = project.sheet_symbols().iter().find(|s| !blocks.contains(&s.id)).map(|s| s.id);
         let flat = selected.is_empty();
         self.select(selected);
         if flat {
-            self.views.active.schematic.selected_sheet_symbol = block;
+            self.views.active.schematic.selected_hierarchy = block.map(|id| (crate::hierarchy::Kind::Sheet, id));
         }
         self.message = None;
         Ok(())

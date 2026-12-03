@@ -1,5 +1,8 @@
 use super::*;
-use crate::{PcbApp, tests::click};
+use crate::{
+    PcbApp,
+    tests::{click, same_frame_click},
+};
 use egui::{Key, Modifiers};
 use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
@@ -760,6 +763,37 @@ fn native_part_catalog_and_requirements_use_shared_transactions() {
 }
 
 /// Original part fixtures are shared across catalog identity and native-selection workflows.
+/// A dropdown reopened in the part dialog after a click in the dialog opens above it and takes
+/// the pick: the Tolerance operator moves from At most to Range.
+#[test]
+fn a_reopened_tolerance_dropdown_takes_the_new_pick() {
+    let mut h = editor(1400.);
+    click(&mut h, "Cancel");
+    let documents = native_documents();
+    h.state_mut().session.execute(library::sources::LOAD, &json!({"source":"native-parts","documents":documents})).unwrap();
+    h.key_press(Key::A);
+    h.run();
+    click(&mut h, "Native Parts Demo");
+    click(&mut h, "Generic resistor");
+    click(&mut h, "Place");
+    click(&mut h, "Schematic canvas");
+    h.state_mut().begin_footprint_assignment(None);
+    h.run();
+    assert!(matches!(h.state().dialog, crate::Dialog::NativePart(_)));
+    let tolerance = h.get_by_role_and_label(egui::Role::ComboBox, "Tolerance").rect().center();
+    same_frame_click(&mut h, tolerance);
+    let at_most = h.get_by_label("At most").rect().center();
+    same_frame_click(&mut h, at_most);
+    let value = h.get_by_role_and_label(egui::Role::TextInput, "Tolerance value").rect().center();
+    same_frame_click(&mut h, value);
+    let tolerance = h.get_by_role_and_label(egui::Role::ComboBox, "Tolerance").rect().center();
+    same_frame_click(&mut h, tolerance);
+    let range = h.get_all_by_label("Range").last().unwrap().rect().center();
+    same_frame_click(&mut h, range);
+    assert!(matches!(h.state().dialog, crate::Dialog::NativePart(_)), "the pick closed the dialog: {:?}", h.state().dialog);
+    assert_eq!(h.get_by_role_and_label(egui::Role::ComboBox, "Tolerance").value().as_deref(), Some("Range"), "the pick was missed");
+}
+
 fn native_documents() -> library::sources::Documents {
     [
         ("library.json", include_str!("../../../../examples/native-parts/library.json")),
@@ -873,6 +907,55 @@ fn assignment_component_browser_routes_native_parts() {
     click(&mut h, &format!("{reference} · {value}"));
     assert!(matches!(h.state().dialog, crate::Dialog::NativePart(_)));
     h.get_by_role_and_label(egui::Role::ComboBox, "Package");
+    click(&mut h, "Cancel");
+}
+
+/// A refused manufacturer part names each unmet requirement in words, with values formatted as the
+/// form shows them, instead of printing the engine's structured findings.
+#[test]
+fn refused_manufacturer_part_names_unmet_requirements_in_words() {
+    let mut h = editor(1400.);
+    click(&mut h, "Cancel");
+    h.state_mut().session.execute(library::sources::LOAD, &json!({"source":"native-parts","documents":native_documents()})).unwrap();
+    h.key_press(Key::A);
+    h.run();
+    click(&mut h, "Native Parts Demo");
+    click(&mut h, "Generic resistor");
+    click(&mut h, "Place");
+    click(&mut h, "Schematic canvas");
+    let before = h.state().session.snapshot().unwrap();
+    h.state_mut().begin_footprint_assignment(None);
+    h.run();
+    assert!(matches!(h.state().dialog, crate::Dialog::NativePart(_)));
+    h.get_by_role_and_label(egui::Role::ComboBox, "Resistance").click();
+    h.run();
+    click(&mut h, "Range");
+    for (label, text) in [("Resistance minimum", "4.7k"), ("Resistance maximum", "5.1k")] {
+        h.get_by_role_and_label(egui::Role::TextInput, label).click();
+        h.run();
+        h.get_by_role_and_label(egui::Role::TextInput, label).type_text(text);
+        h.run();
+    }
+    h.get_by_role_and_label(egui::Role::ComboBox, "Manufacturer part").click();
+    h.run();
+    click(&mut h, "Illustrative Manufacturer · TEST-R100M-0603");
+    h.set_size(egui::vec2(1400.0, 440.0));
+    h.run();
+    click(&mut h, "Apply");
+    assert!(matches!(h.state().dialog, crate::Dialog::NativePart(_)));
+    if let Some(raw) = h.query_by_label_contains("does_not_meet") {
+        panic!("refusal shows structured findings: {:?}", raw.accesskit_node().value());
+    }
+    let refusal = h.query_by_label_contains("Resistance 100 mΩ does not meet 4.7 kΩ to 5.1 kΩ.").expect("unmet resistance in words");
+    assert!(refusal.rect().max.y <= h.get_by_label("Apply").rect().min.y, "refusal hidden at {:?}", refusal.rect());
+    h.get_by_role_and_label(egui::Role::ComboBox, "Package").scroll_to_me();
+    h.run();
+    h.get_by_role_and_label(egui::Role::ComboBox, "Package").click();
+    h.run();
+    click(&mut h, "Unassigned");
+    click(&mut h, "Apply");
+    assert!(h.query_by_label_contains("Selected package differs from the manufacturer's package.").is_some());
+    assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
     click(&mut h, "Cancel");
 }
 
@@ -1155,4 +1238,32 @@ fn library_preferences_search_finds_category_and_parameter_controls() {
     let parameter = &h.state().library_preferences.filter.parameters[0];
     assert_eq!(parameter.field, "pcbcraft:resistance");
     assert!(matches!(parameter.requirement, Some(library::parts::Requirement::AtLeast { .. })));
+}
+
+/// Catalog search uses the engine's canonical metadata text: descriptions and keywords match,
+/// while labeled reference links stay out of the cached search string.
+#[test]
+fn catalog_search_uses_engine_part_search_text() {
+    use pcbcraft_engine::library::parts::{METADATA_PART_FORMAT, PartDefinition, PartLink};
+    let mut docs = native_documents();
+    let mut part: PartDefinition = serde_json::from_str(&docs["parts/resistor.json"]).unwrap();
+    part.format = METADATA_PART_FORMAT.into();
+    part.description = Some("Precision low ESR resistor".into());
+    part.keywords = vec!["low-esr".into(), "precision".into()];
+    part.links = vec![PartLink { label: "Datasheet".into(), url: "https://example.com/ds.pdf".into() }];
+    docs.insert("parts/resistor.json".into(), part.encode().unwrap());
+    let mut catalog = library::sources::Catalog::default();
+    catalog.install("fixture", Arc::new(library::sources::NativeSource::load(&docs).unwrap())).unwrap();
+    let mut browser = PartsBrowser::default();
+    let rows = browser.catalog_results(&catalog);
+    let expected = "precision low esr resistor low-esr precision";
+    for query in ["low esr resistor", "low-esr", "precision"] {
+        let matches = browser.query_results(&rows, query);
+        assert_eq!(matches.len(), 1, "query={query:?}");
+        let entry = &matches[0];
+        assert_eq!(entry.1.as_ref().unwrap().definition.search_text(), expected);
+    }
+    for query in ["datasheet", "example.com"] {
+        assert!(browser.query_results(&rows, query).is_empty(), "query={query:?}");
+    }
 }

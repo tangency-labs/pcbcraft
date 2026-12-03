@@ -20,7 +20,8 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 /// The command API compatibility version. Raise it only by an explicit decision that a published
-/// change breaks existing callers; it never falls.
+/// change breaks existing callers; backward-compatible catalog additions change
+/// [`catalog_revision`] instead, and the version never falls.
 pub const COMMAND_API_VERSION: u32 = 1;
 
 /// The optional protocol features this build offers, so a client can check before relying on
@@ -207,7 +208,9 @@ const LOWER_BOUNDS: &[&str] = &["minimum", "exclusiveMinimum", "minLength", "min
 const UPPER_BOUNDS: &[&str] = &["maximum", "exclusiveMaximum", "maxLength", "maxItems", "maxProperties"];
 /// Keywords compared only as a whole: any change under one is breaking, because whether it accepts
 /// more or less depends on the schema around it (`not` inverts, `dependentRequired` and the other
-/// dependency maps tie parameters together, `$ref` points elsewhere).
+/// dependency maps tie parameters together, `$ref` points elsewhere). The sole exception is an
+/// added `if`/`then` pair (no `else`) whose guard excludes all old inputs (see
+/// `is_new_variant_if_then` and [`compare`]).
 const WHOLE: &[&str] = &["not", "allOf", "$ref", "if", "then", "else", "patternProperties", "dependentRequired", "dependentSchemas", "dependencies"];
 /// Restrictions: dropping one accepts more; adding or changing one may refuse a valid call.
 const RESTRICTIONS: &[&str] = &["pattern", "format", "const", "multipleOf"];
@@ -244,15 +247,22 @@ const RESTRICTIONS: &[&str] = &["pattern", "format", "const", "multipleOf"];
 /// - `uniqueItems`: dropped or set false is compatible, otherwise breaking.
 /// - `pattern`, `format`, `const`, `multipleOf`: dropped is compatible; added or changed is
 ///   breaking.
-/// - `items`, `additionalProperties`: a schema or `true`/`false`; loosened (from `false`, or to
+/// - `items`, `additionalProperties`, `propertyNames`: a schema or `true`/`false`; loosened (from `false`, or to
 ///   accept anything) is compatible, tightened breaking, schemas compared in turn.
 /// - `anyOf`: alternatives appended is compatible, removed breaking; common ones are compared.
 /// - `oneOf`: any change is breaking, because a value that matched one alternative may then
 ///   match two, and `oneOf` refuses it; common alternatives are still compared for the path.
 /// - `prefixItems`: compared item by item; a changed length is breaking.
 /// - `examples`: an annotation, so compatible.
-/// - `not`, `allOf`, `$ref`, `if`/`then`/`else`, `patternProperties`, `dependentRequired`,
-///   `dependentSchemas`, `dependencies`: compared as a whole; any change is breaking.
+/// - `if`/`then`/`else`: adding `if` and `then` together with no `else` is compatible for an
+///   object schema if the guard requires a name excluded by the old closed schema or restricts
+///   an old required enum property to new values. Other changes are breaking.
+/// - `allOf`: adding it is compatible when every entry is an `if`/`then` pair (no `else`) whose
+///   guard is disjoint from the old schema by the same rule as a top-level `if`/`then`, so an
+///   operation-specific condition can join a schema that already has one. Other changes are
+///   breaking.
+/// - `not`, `$ref`, `patternProperties`, `dependentRequired`, `dependentSchemas`,
+///   `dependencies`: compared as a whole; any change is breaking.
 /// - any other keyword: any change is breaking, because the classifier cannot tell.
 ///
 /// Outside the parameter schema (for example `scope`), any change is breaking. A command only in
@@ -337,12 +347,103 @@ fn schema(walk: &mut Walk, path: &str, old: &Value, new: &Value) {
         return;
     };
     let closed = old_object.get("additionalProperties") == Some(&Value::Bool(false)) && !old_object.contains_key("patternProperties");
+    let compatible_if_then = is_disjoint_if_then(old_object, new_object, closed);
+    let compatible_all_of = is_disjoint_all_of(old_object, new_object, closed);
     for key in old_object.keys().chain(new_object.keys()).collect::<BTreeSet<_>>() {
         let (before, after) = (old_object.get(key), new_object.get(key));
         if before != after {
-            keyword(walk, &format!("{path}.{key}"), key, before, after, closed);
+            if (compatible_if_then && matches!(key.as_str(), "if" | "then")) || (compatible_all_of && key == "allOf") {
+                walk.push(false, &format!("{path}.{key}"), format!("changed from {} to {}", shown(before), shown(after)));
+            } else {
+                keyword(walk, &format!("{path}.{key}"), key, before, after, closed);
+            }
         }
     }
+}
+
+/// Compare JSON values under JSON Schema equality, including numerically equal values nested
+/// within arrays and objects.
+fn json_schema_equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(_), Value::Number(_)) => number_order(a, b) == Some(std::cmp::Ordering::Equal),
+        (Value::Array(left), Value::Array(right)) => left.len() == right.len() && left.iter().zip(right).all(|(a, b)| json_schema_equal(a, b)),
+        (Value::Object(left), Value::Object(right)) => {
+            left.len() == right.len() && left.iter().all(|(key, value)| right.get(key).is_some_and(|other| json_schema_equal(value, other)))
+        }
+        _ => a == b,
+    }
+}
+
+/// A new `if`/`then` without `else` is compatible when its object guard cannot
+/// match any old input, including a required property the old schema disallows.
+fn is_disjoint_if_then(old: &Map<String, Value>, new: &Map<String, Value>, closed: bool) -> bool {
+    if old.contains_key("if") || old.contains_key("then") || old.contains_key("else") || new.contains_key("else") {
+        return false;
+    }
+    let (Some(Value::Object(if_obj)), Some(_)) = (new.get("if"), new.get("then")) else {
+        return false;
+    };
+    is_disjoint_guard(old, if_obj, closed)
+}
+
+/// A new `allOf` is compatible when the old schema had none and each entry is an `if`/`then`
+/// pair without `else` whose guard [`is_disjoint_guard`] cannot match any old input.
+fn is_disjoint_all_of(old: &Map<String, Value>, new: &Map<String, Value>, closed: bool) -> bool {
+    if old.contains_key("allOf") {
+        return false;
+    }
+    let Some(entries) = new.get("allOf").and_then(Value::as_array).filter(|entries| !entries.is_empty()) else {
+        return false;
+    };
+    entries.iter().all(|entry| {
+        let Some(entry) = entry.as_object() else { return false };
+        let Some(if_obj) = entry.get("if").and_then(Value::as_object) else { return false };
+        entry.len() == 2 && entry.contains_key("then") && is_disjoint_guard(old, if_obj, closed)
+    })
+}
+
+/// Whether the object guard `if_obj` cannot match any input the old object schema accepted:
+/// it requires a name the old closed schema refused, or restricts an old required enum property
+/// to values outside that enum.
+fn is_disjoint_guard(old: &Map<String, Value>, if_obj: &Map<String, Value>, closed: bool) -> bool {
+    if old.get("type").and_then(Value::as_str) != Some("object") {
+        return false;
+    }
+    let Some(old_props) = old.get("properties").and_then(Value::as_object) else {
+        return false;
+    };
+    if closed
+        && if_obj
+            .get("required")
+            .and_then(Value::as_array)
+            .is_some_and(|names| names.iter().filter_map(Value::as_str).any(|name| !old_props.contains_key(name)))
+    {
+        return true;
+    }
+    let Some(old_required) = old.get("required").and_then(Value::as_array) else {
+        return false;
+    };
+    let Some(if_props) = if_obj.get("properties").and_then(Value::as_object) else {
+        return false;
+    };
+    if_props.iter().any(|(prop, cond)| {
+        if !old_required.iter().any(|name| name.as_str() == Some(prop.as_str())) {
+            return false;
+        }
+        let Some(old_enum) = old_props.get(prop).and_then(|s| s.get("enum")).and_then(Value::as_array) else {
+            return false;
+        };
+        let Some(cond_obj) = cond.as_object() else {
+            return false;
+        };
+        if let Some(const_val) = cond_obj.get("const") {
+            return !old_enum.iter().any(|member| json_schema_equal(member, const_val));
+        }
+        if let Some(cond_enum) = cond_obj.get("enum").and_then(Value::as_array) {
+            return cond_enum.iter().all(|v| !old_enum.iter().any(|member| json_schema_equal(member, v)));
+        }
+        false
+    })
 }
 
 /// Classify one keyword that differs between two schemas; see [`compare`] for the rules.
@@ -384,7 +485,7 @@ fn keyword(walk: &mut Walk, path: &str, key: &str, before: Option<&Value>, after
         restriction if RESTRICTIONS.contains(&restriction) => walk.push(after.is_some(), path, change),
         "default" => walk.push(true, path, change),
         "examples" => walk.push(false, path, change),
-        "items" | "additionalProperties" => match (before, after) {
+        "items" | "additionalProperties" | "propertyNames" => match (before, after) {
             (Some(old @ Value::Object(_)), Some(new @ Value::Object(_))) => schema(walk, path, old, new),
             _ => {
                 let loosened = before == Some(&Value::Bool(false)) || (accepts_all(after) && !before.is_some_and(has_default));
@@ -680,16 +781,12 @@ fn validate_snapshot(snapshot: &Value, label: &str) -> Result<u32, String> {
     Ok(version)
 }
 
-/// The snapshot section for `described` commands: one line per command, sorted by id, mapping
-/// the id to its [`contract_of`], so a change shows as a one-line diff.
+/// Format the sorted command contracts for pasting into the snapshot. Indent nested fields
+/// separately so changes to different parameters can merge within the same command.
 pub fn snapshot_section(described: &[Value]) -> String {
-    let entries: BTreeMap<&str, String> =
-        described.iter().map(|command| (command["id"].as_str().unwrap_or_default(), contract_of(command).to_string())).collect();
-    if entries.is_empty() {
-        return "{}".to_owned();
-    }
-    let lines: Vec<String> = entries.iter().map(|(id, contract)| format!("    {}: {contract}", Value::String((*id).to_owned()))).collect();
-    format!("{{\n{}\n  }}", lines.join(",\n"))
+    let entries: BTreeMap<&str, Value> = described.iter().map(|command| (command["id"].as_str().unwrap_or_default(), contract_of(command))).collect();
+    let snapshot = Value::Object(entries.into_iter().map(|(id, contract)| (id.to_owned(), contract)).collect());
+    format!("{snapshot:#}").replace('\n', "\n  ")
 }
 
 #[cfg(test)]

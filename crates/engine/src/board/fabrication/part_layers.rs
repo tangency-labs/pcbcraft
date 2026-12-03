@@ -1,6 +1,6 @@
 //! Gerber X3 assembly objects, separate from the bare-board fabrication files.
 
-use super::{Aperture, ApertureFunction, Fabrication, Gerber, Output, file_part, xy};
+use super::{Aperture, ApertureFunction, DrillChart, Fabrication, Gerber, Output, Resolved, file_part, xy};
 use crate::{
     board::{
         Footprint,
@@ -23,21 +23,45 @@ const PIN_FLASH_NM: i64 = 100_000;
 const KEY_PIN_FLASH_NM: i64 = 360_000;
 
 impl BoardView<'_> {
-    /// Render Gerber X3 assembly layers for the placed parts in this snapshot, top first.
-    /// Requires a resolved origin, a copper stack, and unique references across both sides.
-    /// Rotation is omitted until the library-to-IPC zero is known; empty sides have no file.
-    /// Pinned footprint definitions contribute numbered lands and closed assembly outlines.
-    /// This is independent of bare-board fabrication and does not apply assembly variants.
+    /// Render Gerber X3 assembly layers from this snapshot, top first, measured from the board's
+    /// placement origin and named after the project, omitting placements
+    /// that are board-only or whose part instance is marked do not populate. Historical placements with
+    /// no current part retain their accepted reference; the baseline has no population flag.
+    /// Requires a resolved origin, a copper stack, and unique references across both sides,
+    /// including omitted placements. Empty sides have no file. Rotation is omitted until the
+    /// library-to-IPC zero is known. Pinned footprints supply numbered lands and closed outlines.
+    /// This does not select a named assembly variant or change bare-board fabrication.
     pub fn gerber_part_layers(self) -> Result<Fabrication, String> {
+        let origin = self.placement_origin()?;
+        self.part_layers_in(origin, file_part(&self.project().name), None, false)
+    }
+
+    /// Render the assembly layers of this snapshot in one resolved export frame under one file
+    /// stem, with the behavior [`Self::gerber_part_layers`] describes. A coordinated export
+    /// passes the `.SameCoordinates` identity of its bare-board files so the package review reads
+    /// every member as registered; `None` writes a standalone render without one. With
+    /// `require_definitions`, a placed, populated component without a resolved footprint
+    /// definition refuses the whole set by reference instead of getting a main flash alone.
+    /// Returns why one file set cannot be written, such as a reused reference, and then
+    /// generates nothing.
+    pub(super) fn part_layers_in(
+        self,
+        origin: Resolved,
+        base: String,
+        same_coordinates: Option<&str>,
+        require_definitions: bool,
+    ) -> Result<Fabrication, String> {
         let setup = self.setup().ok_or("Initialize the board setup before generating Gerber assembly layers.")?;
         let copper_count = setup.copper_stack().count();
-        let origin = self.placement_origin()?;
         let frame = origin.frame();
         let project = self.project();
         let mut writers = [Gerber::new(frame), Gerber::new(frame)];
         let mut references = BTreeMap::new();
         let known_smd = basic_components("resistor-0402");
         for placement in project.board.footprints() {
+            if placement.schematic_owner().is_none() {
+                continue;
+            }
             let part = project.components.get(&placement.component);
             let historical = project.board.baseline.as_ref().and_then(|board| board.components.get(&placement.component));
             let (reference, value) = if let Some(part) = part {
@@ -50,7 +74,15 @@ impl BoardView<'_> {
             if let Some(first) = references.insert(reference, placement.id) {
                 return Err(format!("Duplicate Gerber reference {reference:?} on placements footprint-{first} and footprint-{}.", placement.id));
             }
+            if part.is_some_and(|part| part.metadata.attributes.do_not_populate) {
+                continue;
+            }
             let definition = project.board.definition_for(placement);
+            if require_definitions && definition.is_none() {
+                return Err(format!(
+                    "Component {reference} is placed without a footprint definition, so its Gerber X3 assembly layer cannot be generated."
+                ));
+            }
             let (package, manufacturer) = package_metadata(placement, part.and_then(|part| part.part.as_ref()));
             let at = frame.to_output(self.assembly_centroid(placement));
             // Ucamco rev. 2026.05 §5.6.16 defines an IPC-7351B zero, not the library zero.
@@ -81,7 +113,6 @@ impl BoardView<'_> {
                 part_outlines(writer, placement, definition, reference);
             }
         }
-        let base = file_part(&project.name);
         // Ucamco Gerber rev. 2026.05 §5.6.3 and §6.9: physical outer copper layer numbers.
         let files = writers
             .into_iter()
@@ -89,16 +120,18 @@ impl BoardView<'_> {
             .filter(|(writer, _)| !writer.body.is_empty())
             .map(|(writer, (layer, side, label))| Output {
                 name: format!("{base}-Assembly_{label}.gbr"),
-                contents: writer.finish_in_frame(&format!("Component,L{layer},{side}"), "Positive", None),
+                contents: writer.finish_in_frame(&format!("Component,L{layer},{side}"), "Positive", same_coordinates),
             })
             .collect();
-        Ok(Fabrication { origin, files })
+        // Assembly layers carry no drill files and no board edge, so they have no drill tools
+        // and no outline view.
+        Ok(Fabrication { origin, files, drill_chart: DrillChart::default(), outline: None })
     }
 
     /// The Gerber export does not select a vendor profile. Use an explicit centroid from
     /// the board's adopted revisions only when their supplied centroids agree.
     fn assembly_centroid(self, placement: &Footprint) -> Point {
-        let origin = Point { x_nm: placement.x_nm, y_nm: placement.y_nm };
+        let origin = placement.reference_point();
         let mut centroids = self
             .assembly_profiles()
             .iter()

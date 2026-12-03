@@ -1,7 +1,11 @@
 //! Native library-item documents own validation and history independently of projects.
+pub mod ball_grid;
 #[cfg(test)]
 mod basics_tests;
+pub mod courtyard;
 mod operations;
+pub mod pin_edit;
+pub mod pin_table;
 pub mod publishing;
 #[cfg(test)]
 mod publishing_tests;
@@ -11,19 +15,51 @@ use crate::{
     library,
     schematic::{ElectricalType, Point, Shape, SymbolDefinition, TextAlign},
 };
-pub use operations::next_number;
+pub use ball_grid::{JEDEC_SKIP_LETTERS, generate_identifiers, natural_cmp, natural_sort, row_label};
+pub use operations::{next_number, number_in_use};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
 
 /// Maximum editor document size, including metadata and stable primitive identities.
 pub const MAX_BYTES: usize = 1 << 20;
+const MAX_SYMBOL_OBJECTS: usize = 512;
+const MAX_EXACT_SYMBOL_OBJECTS: usize = library::MAX_TERMINALS + library::MAX_SHAPES;
+/// Maximum primitives in one footprint drawing; no document kind accepts more, so it also bounds object-ID lists.
+pub const MAX_FOOTPRINT_OBJECTS: usize = footprint::MAX_PADS + footprint::MAX_ARTWORK + 256;
+const _: () = assert!(MAX_FOOTPRINT_OBJECTS >= MAX_EXACT_SYMBOL_OBJECTS && MAX_EXACT_SYMBOL_OBJECTS >= MAX_SYMBOL_OBJECTS);
 const FORMAT: &str = "pcbcraft-library-item/1";
 const MULTI_UNIT_FORMAT: &str = "pcbcraft-library-item/2";
 const NPTH_FORMAT: &str = "pcbcraft-library-item/3";
 const SLOT_FORMAT: &str = "pcbcraft-library-item/4";
 const PIN_FUNCTION_FORMAT: &str = "pcbcraft-library-item/5";
+const EXACT_SYMBOL_FORMAT: &str = "pcbcraft-library-item/6";
+const SHARED_CONTACT_FORMAT: &str = "pcbcraft-library-item/7";
+const WIDE_SYMBOL_FORMAT: &str = "pcbcraft-library-item/8";
+const PADSTACK_ITEM_FORMAT: &str = "pcbcraft-library-item/9";
+const USER_ARTWORK_ITEM_FORMAT: &str = "pcbcraft-library-item/10";
 const HISTORY: usize = 64;
+
+/// Explain why a chosen file that failed to decode as an editor item cannot be opened. The
+/// document's `format` names what was chosen instead: a library manifest, a published definition
+/// or another PCBcraft file each get a plain next step; other input keeps the decoder's detail.
+fn not_an_item(bytes: &[u8], error: &str) -> String {
+    let format = serde_json::from_slice::<serde_json::Value>(bytes).ok().and_then(|value| value["format"].as_str().map(str::to_owned));
+    match format.as_deref() {
+        Some(format) if format.starts_with("pcbcraft-library-item/") => format!("This library item could not be read: {error}"),
+        Some(format) if format.starts_with("pcbcraft-library/") => {
+            "This is a library manifest (library.json), not a library item. Add its folder in Parts Library with Add library to browse its items.".into()
+        }
+        Some(format) if format.starts_with("pcbcraft-footprint/") => {
+            "This is a published footprint, not an editable library item. To edit it, add its library in Parts Library, select the footprint and choose Edit, or Edit copy if the library is read-only.".into()
+        }
+        Some(format) if format.starts_with("pcbcraft-symbol/") => {
+            "This is a published symbol, not an editable library item. To edit it, add its library in Parts Library, select the symbol and choose Edit, or Edit copy if the library is read-only.".into()
+        }
+        Some(format) if format.starts_with("pcbcraft-") && format.len() <= 64 && format.bytes().all(|b| b.is_ascii_graphic()) => format!("This is a {format} file, not an editable library item (.pcitem.json)."),
+        _ => format!("This file is not a PCBcraft library item (.pcitem.json): {error}"),
+    }
+}
 
 /// A definition editor is distinct from schematic-sheet and board-placement editors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,7 +217,7 @@ impl Primitive {
                 pad.center = at(pad.center)?;
                 Self::Pad { pad }
             }
-            Self::NonPlatedHole { hole } => Self::NonPlatedHole { hole: footprint::CircularNpth { center: at(hole.center)?, ..*hole } },
+            Self::NonPlatedHole { hole } => Self::NonPlatedHole { hole: footprint::CircularNpth { center: at(hole.center)?, ..hole.clone() } },
             Self::Outline { graphic } => {
                 let mut graphic = graphic.clone();
                 graphic.center = at(graphic.center)?;
@@ -228,6 +264,35 @@ pub struct Item {
     pub reference_offset: Option<Point>,
     /// Read-only provenance from a forked footprint, independent of its editable source summary.
     pub original_source: Option<footprint::Source>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub user_layers: Vec<crate::board::user_artwork::Layer>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layer_artwork: Vec<crate::board::user_artwork::Artwork>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<crate::board::user_artwork::Field>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+    pub process: Option<crate::board::pad_process::Process>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outline_cutouts: Vec<Vec<Point>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outline_segments: Vec<Vec<Point>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mechanical_slots: Vec<crate::board::slot::MechanicalSlot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Footprint-local physical pad groups. Omission defaults to no declared groups.
+    pub net_ties: Vec<crate::board::pad_groups::Group>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Footprint-local internal jumper groups. Omission defaults to no declared jumpers.
+    pub jumper_groups: Vec<crate::board::pad_groups::Group>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rule_areas: Vec<crate::board::footprint_rule_area::RuleArea>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assets: Vec<crate::board::footprint_assets::Asset>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub imported_body_models: Vec<crate::board::footprint_assets::BodyModel>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reference_images: Vec<crate::board::footprint_assets::ReferenceImage>,
+
     allocation: Allocation,
     #[serde(deserialize_with = "unique_objects")]
     pub objects: BTreeMap<u64, Primitive>,
@@ -256,7 +321,7 @@ fn unique_objects<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<B
             let mut objects = BTreeMap::new();
             while let Some(key) = map.next_key::<String>()? {
                 let id = key.parse::<u64>().map_err(A::Error::custom)?;
-                if id == 0 || id.to_string() != key || objects.len() >= 512 || objects.contains_key(&id) {
+                if id == 0 || id.to_string() != key || objects.len() >= MAX_FOOTPRINT_OBJECTS || objects.contains_key(&id) {
                     return Err(A::Error::custom("Duplicate, noncanonical or excessive primitive ID."));
                 }
                 objects.insert(id, map.next_value()?);
@@ -294,6 +359,42 @@ fn unique_units<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<BTr
     deserializer.deserialize_map(Units)
 }
 
+/// Default JEDEC skip-letter flag for ball-grid array numbering.
+fn default_true() -> bool {
+    true
+}
+
+/// Numbering policy for electrical primitives created by [`Action::Array`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ArrayNumbering {
+    /// Increment trailing digits while keeping any existing prefix (`next_number`).
+    Sequential,
+    /// Ball-grid array numbering: row letters (`A..Z`, then `AA..`) and 1-based column numbers.
+    BallGrid {
+        /// Omit JEDEC skip letters (`I`, `O`, `Q`, `S`, `X`, `Z`) from row labels.
+        #[serde(default = "default_true")]
+        skip_jedec: bool,
+    },
+}
+
+/// Readable summary of one authoring transaction, returned for both dry-run previews and applied edits.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangeRecord {
+    pub operation: String,
+    pub dry_run: bool,
+    pub changed: bool,
+    pub summary: String,
+    pub before_revision: u64,
+    pub after_revision: u64,
+    pub before_object_count: usize,
+    pub after_object_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added_pads: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub renamed_pads: Vec<String>,
+}
+
 /// Validated transactions shared by forms, canvas tools and live MCP.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
@@ -316,6 +417,10 @@ pub enum Action {
     ReplaceMany {
         primitives: BTreeMap<u64, Primitive>,
     },
+    /// Change, add and remove symbol pins in any unit as one transaction, keeping terminal numbers.
+    EditPins {
+        changes: Vec<pin_edit::PinChange>,
+    },
     /// Renumber explicitly selected logical pins simultaneously, including shared unit appearances.
     RemapPins {
         pins: Vec<remap::PinRemap>,
@@ -326,6 +431,10 @@ pub enum Action {
     Transform {
         objects: Vec<u64>,
         transform: crate::library_graphics::Transform,
+    },
+    /// Rebase the drawing and its footprint-local geometry at the given anchor.
+    SetOrigin {
+        at: Point,
     },
     Duplicate {
         objects: Vec<u64>,
@@ -341,6 +450,8 @@ pub enum Action {
         rows: u16,
         column_step: Point,
         row_step: Point,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        numbering: Option<ArrayNumbering>,
     },
     Metadata {
         name: String,
@@ -352,6 +463,54 @@ pub enum Action {
         symbol_settings: Option<SymbolSettings>,
         #[serde(default)]
         footprint_reference: Option<FootprintReferenceSettings>,
+    },
+    /// Replace the footprint-local layer catalog and its artwork in one undoable edit.
+    SetUserArtwork {
+        user_layers: Vec<crate::board::user_artwork::Layer>,
+        layer_artwork: Vec<crate::board::user_artwork::Artwork>,
+    },
+    /// Replace the Board Outline cutouts and optionally its open paths.
+    SetFootprintOutline {
+        outline_cutouts: Vec<Vec<Point>>,
+        #[serde(default)]
+        outline_segments: Option<Vec<Vec<Point>>>,
+    },
+    /// Replace the named footprint fields, keeping artwork bindings valid.
+    SetFootprintFields {
+        fields: Vec<crate::board::user_artwork::Field>,
+    },
+    /// Set or clear the footprint default for pad zone connections.
+    SetFootprintProcess {
+        process: Option<crate::board::pad_process::Process>,
+    },
+    /// Replace linked assets and their reference placements together.
+    SetFootprintAssets {
+        assets: Vec<crate::board::footprint_assets::Asset>,
+        imported_body_models: Vec<crate::board::footprint_assets::BodyModel>,
+        reference_images: Vec<crate::board::footprint_assets::ReferenceImage>,
+    },
+    /// Replace the named electrical pad groups in the footprint.
+    SetFootprintPadGroups {
+        net_ties: Vec<crate::board::pad_groups::Group>,
+        jumper_groups: Vec<crate::board::pad_groups::Group>,
+    },
+    /// Replace the footprint-owned copper exclusion areas.
+    SetFootprintRuleAreas {
+        rule_areas: Vec<crate::board::footprint_rule_area::RuleArea>,
+    },
+    /// Replace the finished non-plated slots on the footprint.
+    SetMechanicalSlots {
+        mechanical_slots: Vec<crate::board::slot::MechanicalSlot>,
+    },
+    /// Generate a closed courtyard polygon enclosing pads and optional body graphics.
+    GenerateCourtyard {
+        clearance_nm: i64,
+        #[serde(default)]
+        source: courtyard::CourtyardSource,
+        #[serde(default = "courtyard::default_stroke_nm")]
+        stroke_nm: i64,
+        #[serde(default = "courtyard::default_replace_existing")]
+        replace_existing: bool,
     },
     Undo,
     Redo,
@@ -400,6 +559,19 @@ impl Item {
             reference_font: None,
             reference_offset: None,
             original_source: None,
+            user_layers: Vec::new(),
+            layer_artwork: Vec::new(),
+            fields: Vec::new(),
+            process: None,
+            outline_cutouts: Vec::new(),
+            outline_segments: Vec::new(),
+            mechanical_slots: Vec::new(),
+            net_ties: Vec::new(),
+            jumper_groups: Vec::new(),
+            rule_areas: Vec::new(),
+            assets: Vec::new(),
+            imported_body_models: Vec::new(),
+            reference_images: Vec::new(),
             allocation: Allocation { object: 3, revision: 1 },
             objects: BTreeMap::new(),
         };
@@ -444,6 +616,10 @@ impl Item {
                             corner_radius_nm: 125_000,
                             drill_nm: None,
                             plated_slot: None,
+                            machining: Vec::new(),
+                            opposite_copper: None,
+                            pad_stack: None,
+                            process: None,
                         },
                     },
                 );
@@ -541,8 +717,12 @@ impl Item {
         if !item.other_units.is_empty() {
             item.format = MULTI_UNIT_FORMAT.into();
         }
-        if definition.format() == library::SYMBOL_FORMAT_V5 {
-            item.format = PIN_FUNCTION_FORMAT.into();
+        match definition.format() {
+            library::SYMBOL_FORMAT_V8 => item.format = WIDE_SYMBOL_FORMAT.into(),
+            library::SYMBOL_FORMAT_V7 => item.format = SHARED_CONTACT_FORMAT.into(),
+            library::SYMBOL_FORMAT_V6 => item.format = EXACT_SYMBOL_FORMAT.into(),
+            library::SYMBOL_FORMAT_V5 => item.format = PIN_FUNCTION_FORMAT.into(),
+            _ => {}
         }
         if !fork {
             item.library = definition.library.clone();
@@ -568,19 +748,37 @@ impl Item {
 
     /// Reconstruct geometry before choosing fork or published metadata. Intermediate copy labels
     /// cannot invalidate an otherwise editable published definition at its source-text limit.
+    /// Refuses a definition with an orientation statement, which the editor cannot keep yet.
     fn read_footprint(definition: &footprint::FootprintDefinition) -> Result<Self, String> {
+        // The editor cannot carry an orientation statement yet; refuse rather than drop it.
+        if definition.orientation.is_some() {
+            return Err("This footprint states an assembly orientation, which the editor cannot keep yet.".into());
+        }
         let mut item = Self::new(Kind::Footprint)?;
         item.objects.clear();
         item.license = definition.license.clone();
         item.reference_font = definition.reference.clone();
         item.reference_offset = definition.reference_offset;
         item.original_source = Some(definition.source.clone());
+        item.user_layers.clone_from(&definition.user_layers);
+        item.layer_artwork.clone_from(&definition.layer_artwork);
+        item.fields.clone_from(&definition.fields);
+        item.process = definition.process;
+        item.outline_cutouts.clone_from(&definition.outline_cutouts);
+        item.outline_segments.clone_from(&definition.outline_segments);
+        item.mechanical_slots.clone_from(&definition.mechanical_slots);
+        item.net_ties.clone_from(&definition.net_ties);
+        item.jumper_groups.clone_from(&definition.jumper_groups);
+        item.rule_areas.clone_from(&definition.rule_areas);
+        item.assets.clone_from(&definition.assets);
+        item.imported_body_models.clone_from(&definition.imported_body_models);
+        item.reference_images.clone_from(&definition.reference_images);
         for primitive in definition
             .pads
             .iter()
             .cloned()
             .map(|pad| Primitive::Pad { pad })
-            .chain(definition.non_plated_holes.iter().copied().map(|hole| Primitive::NonPlatedHole { hole }))
+            .chain(definition.non_plated_holes.iter().cloned().map(|hole| Primitive::NonPlatedHole { hole }))
             .chain(definition.graphics.iter().cloned().map(|graphic| Primitive::Outline { graphic }))
             .chain(definition.artwork.iter().cloned().map(|artwork| Primitive::Artwork { artwork }))
             .chain(definition.silkscreen.iter().cloned().map(|path| Primitive::Silkscreen { path }))
@@ -600,8 +798,33 @@ impl Item {
         }
     }
 
-    /// Select the lowest editor format preserving all hole primitives, including mixed drafts.
+    /// Select the lowest editor format preserving all hole and pad-stack primitives in the draft.
+    /// Choose the authoring format that can retain the complete definition, including analytic lands and pad groups.
     fn footprint_format(&self) -> &'static str {
+        if !self.user_layers.is_empty()
+            || !self.layer_artwork.is_empty()
+            || !self.fields.is_empty()
+            || self.process.is_some()
+            || self.objects.values().any(|object| match object {
+                Primitive::Pad { pad } => pad.process.is_some() || pad.has_concave_polygon() || pad.has_analytic_lands() || !pad.machining.is_empty(),
+                Primitive::NonPlatedHole { hole } => !hole.machining.is_empty(),
+                _ => false,
+            })
+            || !self.outline_cutouts.is_empty()
+            || !self.outline_segments.is_empty()
+            || !self.mechanical_slots.is_empty()
+            || !self.net_ties.is_empty()
+            || !self.jumper_groups.is_empty()
+            || !self.rule_areas.is_empty()
+            || !self.assets.is_empty()
+            || !self.imported_body_models.is_empty()
+            || !self.reference_images.is_empty()
+        {
+            return USER_ARTWORK_ITEM_FORMAT;
+        }
+        if self.objects.values().any(|object| matches!(object, Primitive::Pad { pad } if pad.pad_stack.is_some() || pad.opposite_copper.is_some())) {
+            return PADSTACK_ITEM_FORMAT;
+        }
         let mut format = FORMAT;
         for object in self.objects.values() {
             match object {
@@ -631,7 +854,7 @@ impl Item {
     pub fn native(&self) -> Result<Value, String> {
         self.native_mode(false)
     }
-    /// Include inactive drawings when choosing the lazy editor and symbol formats.
+    /// Check whether the draft requires the alternate-function editor format, including inactive units.
     fn has_alternate_functions(&self) -> bool {
         self.objects
             .values()
@@ -639,7 +862,8 @@ impl Item {
             .any(|p| matches!(p, Primitive::Pin { alternates, .. } if !alternates.is_empty()))
     }
 
-    /// Derive draft/native data through one validator path, preserving unsupported-kind rejection.
+    /// Validate draft and native definitions through the same path. Newly authored symbols
+    /// and footprints use their current native formats regardless of optional records.
     fn native_mode(&self, draft: bool) -> Result<Value, String> {
         let at = |point: Point| json!([point.x_nm, point.y_nm]);
         if self.kind == Kind::Symbol {
@@ -658,7 +882,10 @@ impl Item {
                 for object in objects.values() {
                     drawing.extend(match object {
                         Primitive::Pin { number, name, electrical_type, alternates, at: point, appearance } => {
-                            let mut terminal = json!({"id":number,"name":name,"electrical_type":electrical_type});
+                            let mut terminal = json!({"id":number,"electrical_type":electrical_type});
+                            if let Some(name) = name {
+                                terminal["name"] = json!(name);
+                            }
                             if !alternates.is_empty() {
                                 terminal["alternates"] = json!(alternates);
                             }
@@ -690,7 +917,13 @@ impl Item {
                 units.push(json!({"id":id,"drawing":drawing,"pins":pins}));
             }
             let terminals: Vec<_> = terminal_order.iter().map(|id| &terminal_map[id]).collect();
-            let mut value = json!({"format":if self.format == PIN_FUNCTION_FORMAT { library::SYMBOL_FORMAT_V5 } else if !self.other_units.is_empty() { library::SYMBOL_FORMAT_V4 } else if self.category.is_some() { library::SYMBOL_FORMAT_V3 } else if self.behavior.is_some() || self.defaults.is_some() { library::SYMBOL_FORMAT_V2 } else { library::SYMBOL_FORMAT },"library":self.library,"id":self.id,"revision":self.revision,"name":self.name,
+            let format = match self.format.as_str() {
+                WIDE_SYMBOL_FORMAT => library::SYMBOL_FORMAT_V8,
+                SHARED_CONTACT_FORMAT => library::SYMBOL_FORMAT_V7,
+                EXACT_SYMBOL_FORMAT => library::SYMBOL_FORMAT_V6,
+                _ => library::SYMBOL_FORMAT_V5,
+            };
+            let mut value = json!({"format":format,"library":self.library,"id":self.id,"revision":self.revision,"name":self.name,
                 "reference_prefix":self.reference_prefix,"default_value":self.default_value,"terminals":terminals,"units":units});
             if let Some(behavior) = &self.behavior {
                 value["behavior"] = json!(behavior);
@@ -717,14 +950,43 @@ impl Item {
                 match object {
                     Primitive::Artwork { artwork: a } => artwork.push(a.clone()),
                     Primitive::Pad { pad } => pads.push(pad.clone()),
-                    Primitive::NonPlatedHole { hole } => non_plated_holes.push(*hole),
+                    Primitive::NonPlatedHole { hole } => non_plated_holes.push(hole.clone()),
                     Primitive::Outline { graphic } => graphics.push(graphic.clone()),
                     Primitive::Silkscreen { path } => silkscreen.push(path.clone()),
                     _ => return Err("A footprint cannot contain schematic primitives.".into()),
                 }
             }
+            let format = if !self.user_layers.is_empty()
+                || !self.layer_artwork.is_empty()
+                || !self.fields.is_empty()
+                || self.process.is_some()
+                || pads.iter().any(|pad| pad.process.is_some() || pad.has_concave_polygon() || pad.has_analytic_lands() || !pad.machining.is_empty())
+                || non_plated_holes.iter().any(|hole| !hole.machining.is_empty())
+                || !self.outline_cutouts.is_empty()
+                || !self.outline_segments.is_empty()
+                || !self.mechanical_slots.is_empty()
+                || !self.net_ties.is_empty()
+                || !self.jumper_groups.is_empty()
+                || !self.rule_areas.is_empty()
+                || !self.assets.is_empty()
+                || !self.imported_body_models.is_empty()
+                || !self.reference_images.is_empty()
+            {
+                footprint::USER_ARTWORK_FORMAT
+            } else if pads.iter().any(footprint::RectPad::has_polygon) {
+                footprint::POLYGON_PAD_FORMAT
+            } else if pads.iter().any(|pad| pad.pad_stack.is_some()) {
+                for pad in &mut pads {
+                    pad.adopt_legacy_stack();
+                }
+                footprint::LAYER_PADSTACK_FORMAT
+            } else if pads.iter().any(|pad| pad.opposite_copper.is_some()) {
+                footprint::PADSTACK_FORMAT
+            } else {
+                footprint::CURRENT_FORMAT
+            };
             let definition = footprint::FootprintDefinition {
-                format: footprint::FootprintDefinition::format_for(!non_plated_holes.is_empty(), &pads).into(),
+                format: format.into(),
                 library: self.library.clone(),
                 id: self.id.clone(),
                 revision: self.revision,
@@ -733,11 +995,25 @@ impl Item {
                 source: footprint::Source { kind: "native-editor".into(), reference: self.source.clone(), locator: self.id.clone() },
                 pads,
                 non_plated_holes,
+                mechanical_slots: self.mechanical_slots.clone(),
+                net_ties: self.net_ties.clone(),
+                jumper_groups: self.jumper_groups.clone(),
+                rule_areas: self.rule_areas.clone(),
+                assets: self.assets.clone(),
+                imported_body_models: self.imported_body_models.clone(),
+                reference_images: self.reference_images.clone(),
+                user_layers: self.user_layers.clone(),
+                layer_artwork: self.layer_artwork.clone(),
+                fields: self.fields.clone(),
+                process: self.process,
+                outline_cutouts: self.outline_cutouts.clone(),
+                outline_segments: self.outline_segments.clone(),
                 graphics,
                 artwork,
                 silkscreen,
                 reference: self.reference_font.clone(),
                 reference_offset: self.reference_offset,
+                orientation: None,
             };
             if draft {
                 definition.validate_draft()?;
@@ -748,14 +1024,52 @@ impl Item {
         }
     }
 
+    /// Maximum primitives permitted in each drawing for this document kind and format.
+    pub(super) fn max_objects(&self) -> usize {
+        match self.kind {
+            Kind::Symbol if matches!(self.format.as_str(), EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT) => {
+                MAX_EXACT_SYMBOL_OBJECTS
+            }
+            Kind::Symbol => MAX_SYMBOL_OBJECTS,
+            Kind::Footprint => MAX_FOOTPRINT_OBJECTS,
+        }
+    }
     /// Bound the editor envelope as well as the derived native geometry and electrical metadata.
     pub fn validate(&self) -> Result<(), String> {
         let all_objects: Vec<_> = self.objects.iter().chain(self.other_units.values().flat_map(|objects| objects.iter())).collect();
         let unique: std::collections::BTreeSet<_> = all_objects.iter().map(|(id, _)| *id).collect();
-        if !matches!(self.format.as_str(), FORMAT | MULTI_UNIT_FORMAT | NPTH_FORMAT | SLOT_FORMAT | PIN_FUNCTION_FORMAT)
-            || (self.kind == Kind::Footprint && self.format != self.footprint_format())
-            || (self.kind == Kind::Symbol && matches!(self.format.as_str(), NPTH_FORMAT | SLOT_FORMAT))
-            || (self.format != PIN_FUNCTION_FORMAT && self.has_alternate_functions())
+        let limit = self.max_objects();
+        if !matches!(
+            self.format.as_str(),
+            FORMAT
+                | MULTI_UNIT_FORMAT
+                | NPTH_FORMAT
+                | SLOT_FORMAT
+                | PIN_FUNCTION_FORMAT
+                | EXACT_SYMBOL_FORMAT
+                | SHARED_CONTACT_FORMAT
+                | WIDE_SYMBOL_FORMAT
+                | PADSTACK_ITEM_FORMAT
+                | USER_ARTWORK_ITEM_FORMAT
+        ) || (self.kind == Kind::Footprint && self.format != self.footprint_format())
+            || (self.kind == Kind::Symbol
+                && matches!(self.format.as_str(), NPTH_FORMAT | SLOT_FORMAT | PADSTACK_ITEM_FORMAT | USER_ARTWORK_ITEM_FORMAT))
+            || (self.kind != Kind::Footprint
+                && (!self.user_layers.is_empty()
+                    || !self.layer_artwork.is_empty()
+                    || !self.fields.is_empty()
+                    || self.process.is_some()
+                    || !self.outline_cutouts.is_empty()
+                    || !self.outline_segments.is_empty()
+                    || !self.mechanical_slots.is_empty()
+                    || !self.net_ties.is_empty()
+                    || !self.jumper_groups.is_empty()
+                    || !self.rule_areas.is_empty()
+                    || !self.assets.is_empty()
+                    || !self.imported_body_models.is_empty()
+                    || !self.reference_images.is_empty()))
+            || (!matches!(self.format.as_str(), PIN_FUNCTION_FORMAT | EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT)
+                && self.has_alternate_functions())
             || (!self.other_units.is_empty() && (self.format == FORMAT || self.kind != Kind::Symbol))
             || (!self.unit_order.is_empty()
                 && (self.unit_order.len() != self.other_units.len() + 1
@@ -765,8 +1079,8 @@ impl Item {
             || self.other_units.len() >= 32
             || unique.len() != all_objects.len()
             || all_objects.iter().any(|(id, _)| **id == 0 || **id > self.allocation.object)
-            || self.other_units.values().any(|objects| objects.len() > 512)
-            || self.objects.len() > 512
+            || self.other_units.values().any(|objects| objects.len() > limit)
+            || self.objects.len() > limit
             || self.objects.contains_key(&0)
             || self.objects.keys().any(|id| *id > self.allocation.object)
             || self.revision > self.allocation.revision
@@ -800,6 +1114,13 @@ impl Item {
         Ok(item)
     }
 
+    /// Decode a library item file a person chose to open. Failures say what kind of file was
+    /// chosen and how to continue (#615); [`Self::decode`] keeps the decoder's own text for
+    /// MCP and other callers that pass item data rather than a file.
+    pub fn decode_file(bytes: &[u8]) -> Result<Self, String> {
+        Self::decode(bytes).map_err(|error| not_an_item(bytes, &error))
+    }
+
     /// Encode deterministic bytes with stable object IDs and recorded provenance.
     pub fn encode(&self) -> Result<Vec<u8>, String> {
         self.validate()?;
@@ -814,10 +1135,20 @@ impl Item {
         Ok(bytes)
     }
 
-    /// Export the existing standalone native schema. Editor identities, primitive IDs and
+    /// Refuse project-owned payload references at a boundary that writes only a definition.
+    fn require_standalone_assets(&self) -> Result<(), String> {
+        if self.assets.iter().any(|asset| asset.storage == crate::board::footprint_assets::Storage::Packaged) {
+            return Err("Standalone library definitions cannot carry packaged footprint assets. Keep them in the project archive.".into());
+        }
+        Ok(())
+    }
+
+    /// Export a new standalone native definition. Editor identities, primitive IDs and
     /// symbol provenance remain in the editable item; export never confirms an editor save.
+    /// Packaged assets require a project archive with their payloads.
     pub fn export_native(&self) -> Result<Value, String> {
         self.encode()?;
+        self.require_standalone_assets()?;
         let mut value = self.native()?;
         if self.kind == Kind::Symbol {
             value.as_object_mut().ok_or("Invalid native symbol.")?.remove("library");
@@ -886,27 +1217,94 @@ impl Session {
         self.saved = Some(snapshot);
     }
 
+    /// Validate and preview one transaction without mutating data, revision, history or allocation counters.
+    pub fn preview(&self, expected_revision: u64, action: Action) -> Result<ChangeRecord, String> {
+        self.plan(expected_revision, action, true).map(|(_, record)| record)
+    }
+
+    /// Apply one transaction and return its readable change record.
+    /// Rejections preserve data, history and allocation counters.
+    pub fn execute_change(&mut self, expected_revision: u64, action: Action) -> Result<ChangeRecord, String> {
+        let (planned, record) = self.plan(expected_revision, action, false)?;
+        match planned {
+            Planned::NoChange => return Ok(record),
+            Planned::Undo(previous, revision) => {
+                self.undo.pop();
+                self.redo.push(std::mem::replace(&mut self.item, previous));
+                self.revision = revision;
+            }
+            Planned::Redo(next, revision) => {
+                self.redo.pop();
+                self.undo.push(std::mem::replace(&mut self.item, next));
+                self.revision = revision;
+            }
+            Planned::Edit { next, next_id, next_content_revision, revision } => {
+                self.undo.push(std::mem::replace(&mut self.item, next));
+                self.redo.clear();
+                if self.undo.len() > HISTORY {
+                    self.undo.remove(0);
+                }
+                self.next_id = next_id;
+                self.next_content_revision = next_content_revision;
+                self.revision = revision;
+            }
+        }
+        Ok(record)
+    }
+
     /// Apply one transaction. Rejections preserve data, history and allocation counters.
     pub fn execute(&mut self, expected_revision: u64, action: Action) -> Result<u64, String> {
+        self.execute_change(expected_revision, action).map(|record| record.after_revision)
+    }
+
+    /// Validate a candidate transaction against the current snapshot and build its change record.
+    fn plan(&self, expected_revision: u64, action: Action, dry_run: bool) -> Result<(Planned, ChangeRecord), String> {
         if expected_revision != self.revision {
             return Err("Library document changed; inspect it before editing.".into());
         }
+        let operation = action_name(&action).to_owned();
         let revision = self.revision.checked_add(1).ok_or("Runtime revision limit reached.")?;
         let allocation = Allocation { object: self.next_id - 1, revision: self.next_content_revision - 1 };
+        let before_count = self.item.objects.len();
         match action {
             Action::Undo => {
                 let previous = restored(self.undo.last().ok_or("Nothing to undo.")?, allocation)?;
-                self.undo.pop();
-                self.redo.push(std::mem::replace(&mut self.item, previous));
+                let after_count = previous.objects.len();
+                let record = ChangeRecord {
+                    operation,
+                    dry_run,
+                    changed: true,
+                    summary: format!("Undo to revision {revision}: {before_count} -> {after_count} primitives."),
+                    before_revision: self.revision,
+                    after_revision: revision,
+                    before_object_count: before_count,
+                    after_object_count: after_count,
+                    added_pads: Vec::new(),
+                    renamed_pads: Vec::new(),
+                };
+                Ok((Planned::Undo(previous, revision), record))
             }
             Action::Redo => {
                 let next = restored(self.redo.last().ok_or("Nothing to redo.")?, allocation)?;
-                self.redo.pop();
-                self.undo.push(std::mem::replace(&mut self.item, next));
+                let after_count = next.objects.len();
+                let record = ChangeRecord {
+                    operation,
+                    dry_run,
+                    changed: true,
+                    summary: format!("Redo to revision {revision}: {before_count} -> {after_count} primitives."),
+                    before_revision: self.revision,
+                    after_revision: revision,
+                    before_object_count: before_count,
+                    after_object_count: after_count,
+                    added_pads: Vec::new(),
+                    renamed_pads: Vec::new(),
+                };
+                Ok((Planned::Redo(next, revision), record))
             }
             action => {
                 let mut next = (*self.item).clone();
                 let mut cursor = self.next_id;
+                let mut ball_grid_spec: Option<(u16, u16)> = None;
                 match action {
                     Action::SelectUnit { unit } => {
                         let objects = next.other_units.remove(&unit).ok_or("Unknown symbol unit.")?;
@@ -916,7 +1314,7 @@ impl Session {
                         if next.kind != Kind::Symbol || !footprint::valid_id(&unit) || unit == next.unit || next.other_units.contains_key(&unit) {
                             return Err("A new symbol unit needs an unused portable identity.".into());
                         }
-                        if next.format != PIN_FUNCTION_FORMAT {
+                        if !matches!(next.format.as_str(), PIN_FUNCTION_FORMAT | EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT) {
                             next.format = MULTI_UNIT_FORMAT.into();
                         }
                         if next.unit_order.is_empty() {
@@ -934,11 +1332,13 @@ impl Session {
                         *slot = primitive;
                     }
                     Action::ReplaceMany { primitives } => {
-                        if primitives.is_empty() || primitives.len() > 512 || primitives.keys().any(|id| !next.objects.contains_key(id)) {
+                        let limit = next.max_objects();
+                        if primitives.is_empty() || primitives.len() > limit || primitives.keys().any(|id| !next.objects.contains_key(id)) {
                             return Err("Unknown or empty primitive replacement batch.".into());
                         }
                         next.objects.extend(primitives);
                     }
+                    Action::EditPins { changes } => pin_edit::apply(&mut next, changes, &mut cursor)?,
                     Action::RemapPins { pins } => remap::apply(&mut next, &pins)?,
                     Action::Delete { objects } => {
                         if objects.is_empty() {
@@ -956,32 +1356,44 @@ impl Session {
                             next.objects.insert(id, primitive.transformed(transform)?);
                         }
                     }
+                    Action::SetOrigin { at } => next.set_origin(at)?,
                     Action::Duplicate { objects, offset } => {
                         let originals = operations::selected(&next, &objects)?;
                         operations::paste(&mut next, &originals, offset, &mut cursor)?;
                     }
                     Action::Paste { primitives, offset } => operations::paste(&mut next, &primitives, offset, &mut cursor)?,
-                    Action::Array { objects, columns, rows, column_step, row_step } => {
-                        let originals = operations::selected(&next, &objects)?;
-                        let count = usize::from(columns) * usize::from(rows);
-                        if columns == 0
-                            || rows == 0
-                            || count > 512
-                            || next.objects.len().saturating_add(count.saturating_sub(1).saturating_mul(originals.len())) > 512
-                        {
-                            return Err("Array exceeds the definition's 512 primitive limit.".into());
-                        }
-                        for row in 0..rows {
-                            for column in 0..columns {
-                                if row == 0 && column == 0 {
-                                    continue;
+                    Action::Array { objects, columns, rows, column_step, row_step, numbering } => {
+                        if let Some(ArrayNumbering::BallGrid { skip_jedec }) = numbering {
+                            operations::ball_grid_array(
+                                &mut next,
+                                &objects,
+                                operations::BallGridSpec { columns, rows, column_step, row_step, skip_jedec },
+                                &mut cursor,
+                            )?;
+                            ball_grid_spec = Some((rows, columns));
+                        } else {
+                            let originals = operations::selected(&next, &objects)?;
+                            let limit = next.max_objects();
+                            let count = usize::from(columns) * usize::from(rows);
+                            if columns == 0
+                                || rows == 0
+                                || count > limit
+                                || next.objects.len().saturating_add(count.saturating_sub(1).saturating_mul(originals.len())) > limit
+                            {
+                                return Err(format!("Array exceeds the definition's {limit} primitive limit."));
+                            }
+                            for row in 0..rows {
+                                for column in 0..columns {
+                                    if row == 0 && column == 0 {
+                                        continue;
+                                    }
+                                    let axis = |a: i64, b: i64| {
+                                        i64::try_from(i128::from(a) * i128::from(column) + i128::from(b) * i128::from(row))
+                                            .map_err(|_| "Array offset overflow.")
+                                    };
+                                    let offset = Point { x_nm: axis(column_step.x_nm, row_step.x_nm)?, y_nm: axis(column_step.y_nm, row_step.y_nm)? };
+                                    operations::paste(&mut next, &originals, offset, &mut cursor)?;
                                 }
-                                let axis = |a: i64, b: i64| {
-                                    i64::try_from(i128::from(a) * i128::from(column) + i128::from(b) * i128::from(row))
-                                        .map_err(|_| "Array offset overflow.")
-                                };
-                                let offset = Point { x_nm: axis(column_step.x_nm, row_step.x_nm)?, y_nm: axis(column_step.y_nm, row_step.y_nm)? };
-                                operations::paste(&mut next, &originals, offset, &mut cursor)?;
                             }
                         }
                     }
@@ -1014,13 +1426,91 @@ impl Session {
                             }
                         }
                     }
+                    Action::SetUserArtwork { user_layers, layer_artwork } => {
+                        if next.kind != Kind::Footprint {
+                            return Err("User artwork requires a footprint document.".into());
+                        }
+                        next.user_layers = user_layers;
+                        next.layer_artwork = layer_artwork;
+                    }
+                    Action::SetFootprintOutline { outline_cutouts, outline_segments } => {
+                        if next.kind != Kind::Footprint {
+                            return Err("Board Outline cutouts require a footprint document.".into());
+                        }
+                        next.outline_cutouts = outline_cutouts;
+                        if let Some(segments) = outline_segments {
+                            next.outline_segments = segments;
+                        }
+                    }
+                    Action::SetFootprintFields { fields } => {
+                        if next.kind != Kind::Footprint {
+                            return Err("Named fields require a footprint document.".into());
+                        }
+                        next.fields = fields;
+                    }
+                    Action::SetFootprintProcess { process } => {
+                        if next.kind != Kind::Footprint {
+                            return Err("Pad process settings require a footprint document.".into());
+                        }
+                        next.process = process;
+                    }
+                    Action::SetFootprintAssets { assets, imported_body_models, reference_images } => {
+                        if next.kind != Kind::Footprint {
+                            return Err("Reference assets require a footprint document.".into());
+                        }
+                        next.assets = assets;
+                        next.imported_body_models = imported_body_models;
+                        next.reference_images = reference_images;
+                    }
+                    Action::SetFootprintPadGroups { net_ties, jumper_groups } => {
+                        if next.kind != Kind::Footprint {
+                            return Err("Pad groups belong to a footprint.".into());
+                        }
+                        next.net_ties = net_ties;
+                        next.jumper_groups = jumper_groups;
+                    }
+                    Action::SetFootprintRuleAreas { rule_areas } => {
+                        if next.kind != Kind::Footprint {
+                            return Err("Footprint rule areas require a footprint document.".into());
+                        }
+                        next.rule_areas = rule_areas;
+                    }
+                    Action::SetMechanicalSlots { mechanical_slots } => {
+                        if next.kind != Kind::Footprint {
+                            return Err("Mechanical slots require a footprint document.".into());
+                        }
+                        next.mechanical_slots = mechanical_slots;
+                    }
+                    Action::GenerateCourtyard { clearance_nm, source, stroke_nm, replace_existing } => {
+                        if next.kind != Kind::Footprint {
+                            return Err("Courtyard generation is only available for footprint definitions.".into());
+                        }
+                        let primitive = courtyard::generate(&next, clearance_nm, source, stroke_nm)?;
+                        if replace_existing {
+                            next.objects.retain(|_, existing| !courtyard::is_courtyard_primitive(existing));
+                        }
+                        next.objects.insert(cursor, primitive);
+                        cursor = cursor.checked_add(1).ok_or("Primitive ID limit reached.")?;
+                    }
                     Action::Undo | Action::Redo => return Err("History operation cannot be nested.".into()),
                 }
                 if next.kind == Kind::Footprint {
                     next.format = next.footprint_format().into();
                 }
                 if next == *self.item {
-                    return Ok(self.revision);
+                    let record = ChangeRecord {
+                        operation,
+                        dry_run,
+                        changed: false,
+                        summary: "No changes.".into(),
+                        before_revision: self.revision,
+                        after_revision: self.revision,
+                        before_object_count: before_count,
+                        after_object_count: before_count,
+                        added_pads: Vec::new(),
+                        renamed_pads: Vec::new(),
+                    };
+                    return Ok((Planned::NoChange, record));
                 }
                 let metadata: BTreeMap<_, _> = next
                     .objects
@@ -1041,29 +1531,196 @@ impl Session {
                         alternates.clone_from(shared_alternates);
                     }
                 }
-                if next.format != PIN_FUNCTION_FORMAT && next.has_alternate_functions() {
+                if !matches!(next.format.as_str(), PIN_FUNCTION_FORMAT | EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT | WIDE_SYMBOL_FORMAT)
+                    && next.has_alternate_functions()
+                {
                     next.format = PIN_FUNCTION_FORMAT.into();
                 }
                 next.revision = self.next_content_revision;
                 next.allocation = Allocation { object: cursor - 1, revision: self.next_content_revision };
                 next.validate()?;
-                let next_content_revision = self.next_content_revision.checked_add(1).ok_or("Content revision limit reached.")?;
-                let next_id = cursor;
-                self.undo.push(std::mem::replace(&mut self.item, Arc::new(next)));
-                self.redo.clear();
-                if self.undo.len() > HISTORY {
-                    self.undo.remove(0);
+                // Every action that adds courtyard artwork, changes a primitive into courtyard
+                // artwork, or changes a courtyard's stroke must satisfy the minimum courtyard
+                // stroke; geometry-only edits preserve a stroke that was valid when saved. Any
+                // added or changed closed courtyard polyline must also stay a simple polygon.
+                // This runs after the bounds check above, so the polygon arithmetic only sees
+                // bounded coordinates. Unchanged outlines are not rechecked, so a loaded
+                // definition stays editable.
+                for (id, primitive) in &next.objects {
+                    let previous = self.item.objects.get(id);
+                    if previous != Some(primitive) {
+                        if let Primitive::Artwork { artwork } = primitive
+                            && courtyard::is_courtyard_primitive(primitive)
+                        {
+                            let preserved_stroke = matches!(
+                                previous,
+                                Some(prev @ Primitive::Artwork { artwork: prev_art })
+                                    if courtyard::is_courtyard_primitive(prev)
+                                        && prev_art.graphic.stroke_nm == artwork.graphic.stroke_nm
+                            );
+                            if !preserved_stroke {
+                                courtyard::validate_stroke(artwork.graphic.stroke_nm)?;
+                            }
+                        }
+                        if let Some((points, _)) = courtyard::courtyard_polygon(primitive) {
+                            courtyard::validate_polygon(points)?;
+                        }
+                    }
                 }
-                self.next_id = next_id;
-                self.next_content_revision = next_content_revision;
+                let next_content_revision = self.next_content_revision.checked_add(1).ok_or("Content revision limit reached.")?;
+                let record = summarize_change(&self.item, &next, operation, dry_run, self.revision, revision, ball_grid_spec);
+                Ok((Planned::Edit { next: Arc::new(next), next_id: cursor, next_content_revision, revision }, record))
             }
         }
-        self.revision = revision;
-        Ok(revision)
     }
     /// Report document and primitive identities used by the GUI and live tools.
     pub fn inspect(&self) -> Value {
         json!({"revision":self.revision,"dirty":self.dirty(),"published":self.published,"publication_dirty":self.publication_dirty(),"saved_content_revision":self.saved.as_ref().map(|item|item.revision),"can_undo":!self.undo.is_empty(),"can_redo":!self.redo.is_empty(),"item":self.item.as_ref()})
+    }
+}
+
+/// Validated state transition ready to commit or discard after a dry-run preview.
+enum Planned {
+    NoChange,
+    Undo(Arc<Item>, u64),
+    Redo(Arc<Item>, u64),
+    Edit { next: Arc<Item>, next_id: u64, next_content_revision: u32, revision: u64 },
+}
+
+/// Stable snake-case operation name matching the serialized [`Action`] tag.
+impl Item {
+    fn set_origin(&mut self, at: Point) -> Result<(), String> {
+        let zero = Point { x_nm: 0, y_nm: 0 };
+        if at == zero {
+            return Ok(());
+        }
+        let offset =
+            Point { x_nm: at.x_nm.checked_neg().ok_or("X coordinate overflow.")?, y_nm: at.y_nm.checked_neg().ok_or("Y coordinate overflow.")? };
+        let transform = crate::library_graphics::Transform { pivot: zero, offset, quarter_turns: 0, mirror_x: false, mirror_y: false };
+        for primitive in self.objects.values_mut() {
+            *primitive = primitive.transformed(transform)?;
+        }
+        if self.kind != Kind::Footprint {
+            return Ok(());
+        }
+        if self.reference_font.is_some() {
+            self.reference_offset = Some(transform.point(self.reference_offset.unwrap_or(crate::board::DEFAULT_REFERENCE_OFFSET))?);
+        }
+        for at in self.outline_cutouts.iter_mut().chain(&mut self.outline_segments).flatten() {
+            *at = transform.point(*at)?;
+        }
+        for area in &mut self.rule_areas {
+            for at in area.boundary.iter_mut().chain(area.holes.iter_mut().flatten()) {
+                *at = transform.point(*at)?;
+            }
+        }
+        for slot in &mut self.mechanical_slots {
+            slot.center = transform.point(slot.center)?;
+        }
+        for item in &mut self.layer_artwork {
+            item.translate(transform)?;
+        }
+        for at in self.fields.iter_mut().filter_map(|field| field.at.as_mut()) {
+            *at = transform.point(*at)?;
+        }
+        for image in &mut self.reference_images {
+            image.center = transform.point(image.center)?;
+        }
+        for model in &mut self.imported_body_models {
+            use crate::library::parts::PointNm;
+            let current = model.offset.unwrap_or(PointNm { x_nm: 0, y_nm: 0, z_nm: 0 });
+            let moved = transform.point(Point { x_nm: current.x_nm, y_nm: current.y_nm })?;
+            model.offset = Some(PointNm { x_nm: moved.x_nm, y_nm: moved.y_nm, ..current });
+        }
+        Ok(())
+    }
+}
+
+/// Supply the stable operation identifier recorded in a change result.
+fn action_name(action: &Action) -> &'static str {
+    match action {
+        Action::SelectUnit { .. } => "select_unit",
+        Action::AddUnit { .. } => "add_unit",
+        Action::Insert { .. } => "insert",
+        Action::Replace { .. } => "replace",
+        Action::ReplaceMany { .. } => "replace_many",
+        Action::EditPins { .. } => "edit_pins",
+        Action::RemapPins { .. } => "remap_pins",
+        Action::Delete { .. } => "delete",
+        Action::Transform { .. } => "transform",
+        Action::SetOrigin { .. } => "set_origin",
+        Action::Duplicate { .. } => "duplicate",
+        Action::Paste { .. } => "paste",
+        Action::Array { .. } => "array",
+        Action::Metadata { .. } => "metadata",
+        Action::SetUserArtwork { .. } => "set_user_artwork",
+        Action::SetFootprintOutline { .. } => "set_footprint_outline",
+        Action::SetFootprintFields { .. } => "set_footprint_fields",
+        Action::SetFootprintProcess { .. } => "set_footprint_process",
+        Action::SetFootprintAssets { .. } => "set_footprint_assets",
+        Action::SetFootprintPadGroups { .. } => "set_footprint_pad_groups",
+        Action::SetFootprintRuleAreas { .. } => "set_footprint_rule_areas",
+        Action::SetMechanicalSlots { .. } => "set_mechanical_slots",
+        Action::GenerateCourtyard { .. } => "generate_courtyard",
+        Action::Undo => "undo",
+        Action::Redo => "redo",
+    }
+}
+
+/// Build a readable summary of the pad and primitive differences between `before` and `after`.
+fn summarize_change(
+    before: &Item,
+    after: &Item,
+    operation: String,
+    dry_run: bool,
+    before_revision: u64,
+    after_revision: u64,
+    ball_grid_spec: Option<(u16, u16)>,
+) -> ChangeRecord {
+    let mut added_pads = Vec::new();
+    let mut renamed: Vec<(String, String)> = Vec::new();
+    for (id, primitive) in &after.objects {
+        if let Primitive::Pad { pad } = primitive {
+            match before.objects.get(id) {
+                None => added_pads.push(pad.number.clone()),
+                Some(Primitive::Pad { pad: old }) if old.number != pad.number => {
+                    renamed.push((old.number.clone(), pad.number.clone()));
+                }
+                _ => {}
+            }
+        }
+    }
+    ball_grid::natural_sort(&mut added_pads);
+    renamed.sort_by(|a, b| ball_grid::natural_cmp(&a.1, &b.1));
+    let renamed_pads: Vec<String> = renamed.into_iter().map(|(old, new)| format!("{old} -> {new}")).collect();
+    let summary = if let Some((rows, columns)) = ball_grid_spec {
+        let mut all_pads: Vec<&str> =
+            after.objects.values().filter_map(|p| if let Primitive::Pad { pad } = p { Some(pad.number.as_str()) } else { None }).collect();
+        all_pads.sort_by(|a, b| ball_grid::natural_cmp(a, b));
+        let span = match (all_pads.first(), all_pads.last()) {
+            (Some(first), Some(last)) => format!(" ({first}..{last})"),
+            _ => String::new(),
+        };
+        format!(
+            "Ball-grid array {rows}x{columns}: {} pads{span}, {} added, {} renamed.",
+            usize::from(rows) * usize::from(columns),
+            added_pads.len(),
+            renamed_pads.len(),
+        )
+    } else {
+        format!("{operation}: {} -> {} primitives.", before.objects.len(), after.objects.len())
+    };
+    ChangeRecord {
+        operation,
+        dry_run,
+        changed: true,
+        summary,
+        before_revision,
+        after_revision,
+        before_object_count: before.objects.len(),
+        after_object_count: after.objects.len(),
+        added_pads,
+        renamed_pads,
     }
 }
 
@@ -1098,6 +1755,143 @@ fn bounded_text(mut text: String, limit: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Rotate and reflect offset vectors without translating them or tying their angle to the base land.
+    #[test]
+    fn set_origin_rebases_primitives_and_footprint_owned_geometry_together() {
+        use crate::board::{
+            slot::MechanicalSlot,
+            user_artwork::{Artwork, Dimension, DimensionNote, LayerRef, LocalSide, TechnicalPurpose},
+        };
+        let point = |x_nm, y_nm| Point { x_nm, y_nm };
+        let mut item = Item::new(Kind::Footprint).unwrap();
+        item.outline_segments.push(vec![point(2_000_000, 4_000_000), point(5_000_000, 4_000_000)]);
+        item.mechanical_slots.push(MechanicalSlot {
+            center: point(5_000_000, 6_000_000),
+            width_nm: 500_000,
+            length_nm: 1_500_000,
+            rotation_mdeg: 45_000,
+            mounting_mask: false,
+            opposite_mask: false,
+        });
+        item.layer_artwork.push(Artwork::Dimension(Box::new(DimensionNote {
+            layer: LayerRef::Technical { purpose: TechnicalPurpose::Fabrication, side: LocalSide::Mounting },
+            dimension: Dimension::Aligned { from: point(2_000_000, 4_000_000), to: point(5_000_000, 4_000_000), offset_nm: 1_000_000 },
+            style: None,
+            units: None,
+            precision: None,
+            prefix: None,
+            suffix: None,
+            override_text: None,
+            label_at: Some(point(4_000_000, 3_000_000)),
+        })));
+        item.format = item.footprint_format().into();
+        let mut session = Session::new(item, true).unwrap();
+        let before = session.snapshot();
+        let (id, primitive) = before.objects.iter().next().unwrap();
+        session.execute(0, Action::SetOrigin { at: point(2_000_000, 4_000_000) }).unwrap();
+        let after = session.snapshot();
+        let anchor = primitive.anchor();
+        assert_eq!(after.objects[id].anchor(), point(anchor.x_nm - 2_000_000, anchor.y_nm - 4_000_000));
+        assert_eq!(after.outline_segments[0], vec![point(0, 0), point(3_000_000, 0)]);
+        assert_eq!(after.mechanical_slots[0].center, point(3_000_000, 2_000_000));
+        let Artwork::Dimension(note) = &after.layer_artwork[0] else { panic!("missing dimension") };
+        assert_eq!(note.dimension, Dimension::Aligned { from: point(0, 0), to: point(3_000_000, 0), offset_nm: 1_000_000 });
+        assert_eq!(note.label_at, Some(point(2_000_000, -1_000_000)));
+        session.execute(session.revision(), Action::Undo).unwrap();
+        let restored = session.snapshot();
+        assert_eq!(restored.outline_segments, before.outline_segments);
+        assert_eq!(restored.mechanical_slots, before.mechanical_slots);
+        assert_eq!(restored.layer_artwork, before.layer_artwork);
+    }
+
+    #[test]
+    fn pad_stack_features_follow_authoring_transform() {
+        use crate::board::padstack::{CopperOverride, CopperSelector, LayerFeature, OffsetLand, PadStack};
+        use crate::library_graphics::Transform;
+
+        let mut pad = footprint::basic_components("header-1x02-254").unwrap().pads[0].clone();
+        let feature = LayerFeature::Shape {
+            land: OffsetLand {
+                geometry: crate::board::padstack::LandGeometry { rotation: 25, ..pad.land() },
+                offset: Point { x_nm: 90_000, y_nm: -40_000 },
+            },
+        };
+        pad.pad_stack = Some(Box::new(PadStack {
+            copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: feature.clone() }],
+            mounting_mask: Some(feature.clone()),
+            opposite_mask: Some(LayerFeature::Omitted),
+            mounting_paste: Some(feature.clone()),
+            opposite_paste: Some(feature),
+        }));
+        let transform = Transform {
+            pivot: Point { x_nm: -120_000, y_nm: 80_000 },
+            offset: Point { x_nm: 20_000, y_nm: -15_000 },
+            quarter_turns: 1,
+            mirror_x: true,
+            mirror_y: false,
+        };
+        let center = transform.point(pad.center).unwrap();
+        let Primitive::Pad { pad } = (Primitive::Pad { pad }).transformed(transform).unwrap() else { panic!("expected pad") };
+        assert_eq!(pad.center, center);
+        let stack = pad.pad_stack.unwrap();
+        assert_eq!(stack.opposite_mask, Some(LayerFeature::Omitted));
+        for feature in [Some(stack.copper[0].feature.clone()), stack.mounting_mask, stack.mounting_paste, stack.opposite_paste] {
+            let Some(LayerFeature::Shape { land }) = feature else { panic!("expected transformed land") };
+            assert_eq!(land.offset, Point { x_nm: 40_000, y_nm: -90_000 });
+            assert_eq!(land.geometry.rotation, 245);
+        }
+    }
+
+    /// Migrate legacy-only pads in a mixed draft, but reject both representations on one pad.
+    #[test]
+    fn pad_stack_export_rejects_conflicting_geometry() {
+        use crate::board::padstack::{LayerFeature, PadStack};
+
+        let definition = footprint::basic_components("header-1x02-254").unwrap();
+        let mut draft = Item::from_footprint(&definition).unwrap();
+        let Primitive::Pad { pad: legacy } = draft.objects.get_mut(&1).unwrap() else { panic!("expected pad") };
+        legacy.opposite_copper = Some(crate::board::padstack::LandGeometry { width_nm: legacy.width_nm + 30_000, ..legacy.land() });
+        let Primitive::Pad { pad: current } = draft.objects.get_mut(&2).unwrap() else { panic!("expected pad") };
+        let stack = PadStack { mounting_mask: Some(LayerFeature::Omitted), ..PadStack::default() };
+        current.pad_stack = Some(Box::new(stack.clone()));
+        let exported = draft.native().unwrap();
+        assert_eq!(exported["format"], footprint::LAYER_PADSTACK_FORMAT);
+        assert_eq!(exported["pads"][0]["pad_stack"]["copper"][0]["layer"]["side"], "opposite");
+        assert_eq!(exported["pads"][1]["pad_stack"]["mounting_mask"]["kind"], "omitted");
+
+        let Primitive::Pad { pad: conflicting } = draft.objects.get_mut(&1).unwrap() else { panic!("expected pad") };
+        conflicting.pad_stack = Some(Box::new(stack));
+        assert!(draft.native().is_err());
+    }
+
+    /// Opening the wrong PCBcraft file names what it is and the next step instead of the parser's
+    /// missing-field text (#615); unrelated or damaged input keeps the parser detail.
+    #[test]
+    fn decoding_another_file_kind_explains_what_was_chosen() {
+        let decode = |value: serde_json::Value| Item::decode_file(&serde_json::to_vec(&value).unwrap()).unwrap_err();
+        let manifest = decode(serde_json::json!({"format":"pcbcraft-library/1","id":"mcu","name":"MCU","license":"MIT"}));
+        assert!(manifest.starts_with("This is a library manifest (library.json)"), "{manifest}");
+        let published = footprint::basic_components("resistor-0402").unwrap();
+        let native = serde_json::to_value(&*published).unwrap();
+        assert!(native["format"].as_str().unwrap().starts_with("pcbcraft-footprint/"));
+        let footprint = decode(native);
+        assert!(footprint.starts_with("This is a published footprint"), "{footprint}");
+        // Read-only sources offer Edit copy instead of Edit, so both messages name it.
+        assert!(footprint.ends_with("choose Edit, or Edit copy if the library is read-only."), "{footprint}");
+        let symbol = decode(serde_json::json!({"format":"pcbcraft-symbol/8","id":"r"}));
+        assert!(symbol.starts_with("This is a published symbol"), "{symbol}");
+        assert!(symbol.ends_with("choose Edit, or Edit copy if the library is read-only."), "{symbol}");
+        assert_eq!(
+            decode(serde_json::json!({"format":"pcbcraft-part/2"})),
+            "This is a pcbcraft-part/2 file, not an editable library item (.pcitem.json)."
+        );
+        let long = format!("pcbcraft-{}", "x".repeat(100));
+        assert!(decode(serde_json::json!({ "format": long })).starts_with("This file is not a PCBcraft library item (.pcitem.json): "));
+        assert!(decode(serde_json::json!({"hello":1})).starts_with("This file is not a PCBcraft library item (.pcitem.json): "));
+        let damaged = decode(serde_json::json!({"format":"pcbcraft-library-item/8"}));
+        assert!(damaged.starts_with("This library item could not be read: missing field"), "{damaged}");
+    }
+
     /// Stable IDs and source preservation survive geometry edits, undo, redo and reopening.
     #[test]
     fn footprint_authoring_preserves_source_and_history() {

@@ -101,13 +101,27 @@ pub fn migrate_power_markers(mut documents: Documents) -> Result<Documents, Stri
         }
         encoded.insert(path.clone(), serde_json::to_vec_pretty(&sheet).map_err(|e| e.to_string())?);
     }
+    // This compatibility step can run while opening a legacy folder. Its existing board and
+    // instance paths stay authoritative until the save worker chooses a migration destination.
+    let mut entry: Value = serde_json::from_slice(&documents[ENTRY_POINT]).map_err(|e| e.to_string())?;
+    let migrated_entry: Value = serde_json::from_slice(&encoded[ENTRY_POINT]).map_err(|e| e.to_string())?;
+    entry["components"] = migrated_entry["components"].clone();
+    if entry.get("numeric_id_high_water").is_some() {
+        entry["numeric_id_high_water"] = migrated_entry["numeric_id_high_water"].clone();
+    }
+    documents.insert(ENTRY_POINT.into(), serde_json::to_vec_pretty(&entry).map_err(|e| e.to_string())?);
     for (path, bytes) in encoded {
-        if path == ENTRY_POINT || changed_sheets.contains(&path) || !documents.contains_key(&path) {
+        if changed_sheets.contains(&path) || (path.starts_with("library/symbols/") && !documents.contains_key(&path)) {
             documents.insert(path, bytes);
         }
     }
     decode_documents(&documents).map_err(|e| format!("After power-marker migration: {e}"))?;
     Ok(documents)
+}
+
+/// Reject repeated JSON object keys at any depth before a `Value`-based parser can overwrite them.
+pub(crate) fn reject_duplicate_json_keys(text: &str) -> Result<(), String> {
+    serde_json::from_str::<UniqueValue>(text).map(|_| ()).map_err(|error| error.to_string())
 }
 
 /// A JSON tree that refuses duplicate object keys at every depth before any sheet rewrite.

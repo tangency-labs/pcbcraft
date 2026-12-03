@@ -333,7 +333,7 @@ async fn contacts(query: &ClearanceQuery, tracks: &BTreeMap<usize, Track>, membe
             contacts.insert(other.name.clone());
             let on_source = |t: f64| (t, Point { x_nm: (a.x_nm as f64 + t * dx).round() as i64, y_nm: (a.y_nm as f64 + t * dy).round() as i64 });
             let touches = |(_, p): &(f64, Point)| other.contour.touches(&Contour::capsule(*p, *p, object.contour.radius));
-            let core = other.contour.core.as_slice();
+            let core = other.contour.vertices();
             if let [c, d, end, start] = core
                 && c == start
                 && d == end
@@ -349,6 +349,22 @@ async fn contacts(query: &ClearanceQuery, tracks: &BTreeMap<usize, Track>, membe
                         return Ok(None);
                     }
                     protected_spans.push([bracket[0].1, bracket[1].1]);
+                }
+                continue;
+            }
+            if other.contour.compact_core().is_none() && other.contour.arc_geometry().is_none() {
+                let Some(stations) = polygon_contact_stations(a, b, other.at, &other.contour, object.contour.radius) else {
+                    return Ok(None);
+                };
+                for (t, point) in stations {
+                    anchors.push(Anchor { order: position as f64 + t, point, protected: true });
+                }
+                if stations[0].1 != stations[1].1 {
+                    protected += 1;
+                    if protected > MAX_CONTACTS {
+                        return Ok(None);
+                    }
+                    protected_spans.push([stations[0].1, stations[1].1]);
                 }
                 continue;
             }
@@ -371,6 +387,35 @@ async fn contacts(query: &ClearanceQuery, tracks: &BTreeMap<usize, Track>, membe
     anchors.sort_by(|a, b| a.order.total_cmp(&b.order).then(b.protected.cmp(&a.protected)));
     anchors.dedup_by(|a, b| a.point == b.point);
     Ok(Some(Chain { members, anchors, contacts, protected_spans }))
+}
+
+/// Use a touching lattice station when available. If the contact falls between two stations,
+/// keep the intervening span so the exact pad contact survives a proposed route edit.
+fn polygon_contact_stations(a: Point, b: Point, at: Point, polygon: &Contour, radius: f64) -> Option<[(f64, Point); 2]> {
+    let dx = i128::from(b.x_nm - a.x_nm);
+    let dy = i128::from(b.y_nm - a.y_nm);
+    let span = dx * dx + dy * dy;
+    let projection = |p: Point| {
+        let dot = i128::from(p.x_nm - a.x_nm) * dx + i128::from(p.y_nm - a.y_nm) * dy;
+        (dot.clamp(0, span), span)
+    };
+    polygon
+        .vertices()
+        .iter()
+        .copied()
+        .chain([at, a, b])
+        .map(projection)
+        .chain(polygon.edges().filter_map(|(c, d)| interior_crossing(a, b, c, d)))
+        .filter_map(|(n, d)| {
+            let stations = bracket_crossing(a, b, n, d);
+            for station in stations {
+                if polygon.touches(&Contour::capsule(station.1, station.1, radius)) {
+                    return Some([station; 2]);
+                }
+            }
+            polygon.touches(&Contour::capsule(stations[0].1, stations[1].1, radius)).then_some(stations)
+        })
+        .min_by(|a, b| (a[0].1 != a[1].1).cmp(&(b[0].1 != b[1].1)).then(a[0].0.total_cmp(&b[0].0)))
 }
 
 /// Find a proper centerline crossing using integer predicates even for off-angle segments.
@@ -516,6 +561,11 @@ impl Chains {
 /// Reject overlapping legs and close returns on an open copper run. Ordinary
 /// bends share their local copper, while distant legs must keep centerline spacing.
 pub(crate) async fn legal_stroke(points: &[Point], return_spacing: f64) -> bool {
+    legal_stroke_with_spacing(points, |_, _| return_spacing).await
+}
+
+/// Validate a stroke whose minimum centerline spacing depends on the two leg indices.
+pub(crate) async fn legal_stroke_with_spacing(points: &[Point], return_spacing: impl Fn(usize, usize) -> f64) -> bool {
     if points.windows(3).any(|p| backtracks(p[0], p[1], p[2])) {
         return false;
     }
@@ -534,7 +584,7 @@ pub(crate) async fn legal_stroke(points: &[Point], return_spacing: f64) -> bool 
                 || on_leg(points[a + 1], points[b], points[b + 1])
                 || on_leg(points[b], points[a], points[a + 1])
                 || on_leg(points[b + 1], points[a], points[a + 1]);
-            if contact || (gap < return_spacing && !cone.corner) {
+            if contact || (!cone.corner && gap < return_spacing(a, b)) {
                 return false;
             }
         }
@@ -706,5 +756,26 @@ mod tests {
                 assert_eq!(cone.as_ref().unwrap().corner, expected, "{sequence:?}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod polygon_contact_tests {
+    use super::*;
+
+    /// A coprime diagonal has no interior lattice station, so preserve its span through the pad.
+    #[test]
+    fn off_grid_polygon_contact_protects_a_span_on_the_source() {
+        let p = |x_nm, y_nm| Point { x_nm, y_nm };
+        let (a, b) = (p(0, 0), p(101, 47));
+        let pad = Contour::polygon([p(48, 20), p(55, 20), p(55, 27), p(48, 27)].into(), 0);
+        let stations = polygon_contact_stations(a, b, p(51, 23), &pad, 1.).unwrap();
+        assert_eq!(stations, [(0., a), (1., b)]);
+        assert!(stations.iter().all(|(_, station)| on_leg(*station, a, b)));
+
+        let (a, b) = (p(0, 0), p(100, 50));
+        let stations = polygon_contact_stations(a, b, p(51, 23), &pad, 1.).unwrap();
+        assert_eq!(stations[0], stations[1]);
+        assert!(on_leg(stations[0].1, a, b));
     }
 }
