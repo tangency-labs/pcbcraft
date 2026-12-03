@@ -1739,14 +1739,15 @@ mod live {
     /// take. Parked views of a collapsed split are not listed; they return when it reopens.
     /// Report inline text editing, dialogs and file operations that can hold live commands.
     pub(crate) fn inspect_editor(app: &PcbApp) -> Value {
-        inspect_editor_with_remap(app, None, !matches!(app.dialog, Dialog::None))
+        inspect_editor_with_remap(app, None)
     }
 
-    /// Use the normal reply emitter with a proposed capture/dialog state, or current capture
-    /// when none is supplied. Preview preserves the other inspected fields; Apply can edit them.
-    /// `dialog` names the open dialog (kind, title, window, dismiss target) and is null when
-    /// `dialog_open` is false or no dialog is open yet.
-    pub(crate) fn inspect_editor_with_remap(app: &PcbApp, pin_remap: Option<Value>, dialog_open: bool) -> Value {
+    /// Inspect a proposed pin remap capture with the dialog that will own it after preview.
+    /// Without a proposed capture, report the current review and dialog instead.
+    pub(crate) fn inspect_editor_with_remap(app: &PcbApp, pin_remap: Option<Value>) -> Value {
+        let dialog_open = pin_remap.is_some() || !matches!(app.dialog, Dialog::None);
+        #[cfg(not(target_arch = "wasm32"))]
+        let dialog = if pin_remap.is_some() { Some(crate::dialog_report::DialogReport::pin_remap(app.views.main)) } else { app.dialog_report() };
         let windows: Vec<Value> = app
             .views
             .hosts
@@ -1858,11 +1859,10 @@ mod live {
             "library_preferences": app.library_preferences,
         });
         // Added outside the literal above, which is near serde_json's macro recursion limit.
-        // A proposed open dialog with no dialog in the app (pin remap preview) reports null.
         // The dialog report is desktop-only, like live control; the browser build reports null.
         #[cfg(not(target_arch = "wasm32"))]
         {
-            inspection["dialog"] = if dialog_open { app.dialog_report().map_or(Value::Null, |report| report.to_json()) } else { Value::Null };
+            inspection["dialog"] = dialog.map_or(Value::Null, |report| report.to_json());
         }
         #[cfg(target_arch = "wasm32")]
         {

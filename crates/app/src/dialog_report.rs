@@ -22,7 +22,19 @@ pub(crate) struct DialogReport {
     pub(crate) dismiss: Option<&'static str>,
 }
 
+type Description = (&'static str, Option<&'static str>, Option<&'static str>);
+const PIN_REMAP: Description = ("library_pin_remap", Some("Remap symbol pins"), None);
+
 impl DialogReport {
+    fn new((kind, title, dismiss): Description, window: HostId) -> Self {
+        Self { kind, title, window: window.0, dismiss }
+    }
+
+    /// The pin remap form is drawn in the main window, including after a live preview.
+    pub(crate) fn pin_remap(main_window: HostId) -> Self {
+        Self::new(PIN_REMAP, main_window)
+    }
+
     /// The `{kind, title?, window, dismiss?}` object; absent title and dismiss are omitted.
     pub(crate) fn to_json(&self) -> Value {
         let mut object = Map::new();
@@ -90,7 +102,7 @@ impl Blocker {
 
 /// Kind, title and dismiss target of an open dialog, or `None` when no dialog is open.
 /// The match is exhaustive so that a new dialog cannot ship without a stable kind.
-fn describe(dialog: &Dialog) -> Option<(&'static str, Option<&'static str>, Option<&'static str>)> {
+fn describe(dialog: &Dialog) -> Option<Description> {
     Some(match dialog {
         Dialog::None => return None,
         Dialog::NoConnects(_) => ("no_connect_check", Some("No-connect check"), None),
@@ -143,7 +155,7 @@ fn describe(dialog: &Dialog) -> Option<(&'static str, Option<&'static str>, Opti
         Dialog::LibraryProperties(..) => ("library_properties", Some("Library Properties"), None),
         Dialog::LibraryArray(_) => ("library_array", Some("Create Array"), None),
         Dialog::LibraryCourtyard(_) => ("library_courtyard", Some("Generate Courtyard"), None),
-        Dialog::LibraryPinRemap(_) => ("library_pin_remap", Some("Remap symbol pins"), None),
+        Dialog::LibraryPinRemap(_) => PIN_REMAP,
         Dialog::LibraryPinTable(_) => ("library_pin_table", Some("Pin table preview"), None),
         Dialog::LibraryPinList(_) => ("library_pin_list", Some("Pin table"), Some("library_pin_list:cancel")),
         Dialog::LibraryPublish(_) => ("library_publish", None, None),
@@ -168,8 +180,7 @@ fn describe(dialog: &Dialog) -> Option<(&'static str, Option<&'static str>, Opti
 impl PcbApp {
     /// The open dialog, or `None` when no dialog is open.
     pub(crate) fn dialog_report(&self) -> Option<DialogReport> {
-        let (kind, title, dismiss) = describe(&self.dialog)?;
-        Some(DialogReport { kind, title, window: self.dialog_host().0, dismiss })
+        Some(DialogReport::new(describe(&self.dialog)?, self.dialog_host()))
     }
 
     /// What holds live commands: an open dialog (unless `dialog_exempt`, for a command that acts
