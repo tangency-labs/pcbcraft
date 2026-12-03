@@ -520,7 +520,7 @@ fn different_zone_nets_are_refused_until_one_is_chosen() {
 /// in for this project and board scope, since `pcb.add_via` has no `net` parameter.
 fn assert_target_hint(s: &Session, error: &str) {
     let project = s.project().unwrap();
-    let scope = serde_json::to_string(&project.net_scope()).unwrap();
+    let scope = serde_json::to_value(project.net_scope()).unwrap().to_string();
     assert!(error.contains("pass `target` to `pcb.add_via` as {\"kind\":\"persistent\""), "{error}");
     assert!(error.contains(&format!("\"project\":\"{}\"", project.id)), "{error}");
     assert!(error.contains(&format!("\"scope\":{scope}")), "{error}");
