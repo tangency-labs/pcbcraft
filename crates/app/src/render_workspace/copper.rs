@@ -85,6 +85,7 @@ pub(super) fn visit(
         return Ok(());
     }
     let footprints: Vec<_> = board.footprints().collect();
+    let slots = slot_cutters(&footprints)?;
     let drills = round_drills(board, &footprints);
     let max_drill = drills.iter().map(|(_, diameter)| *diameter).max().unwrap_or_default();
     let recesses: Vec<_> = board.machined_recesses().collect();
@@ -102,19 +103,23 @@ pub(super) fn visit(
     let recess_drills =
         |face: Face| by_depth.get(&face_depth(face, thickness_nm)).map_or((&drills, max_drill), |(holes, extent)| (holes.as_ref(), *extent));
 
+    let subtract_face_openings = |copper: &mut Regions, face: Face| -> Result<()> {
+        let (holes, extent) = recess_drills(face);
+        subtract_drills(copper, holes, extent)?;
+        subtract_slots(copper, &slots)
+    };
+
     for track in board.tracks().iter().filter(|_| visibility.tracks) {
         let Some(face) = faces.get(&track.layer).copied() else { continue };
         let mut copper = Regions::rounded_core(&[board1_xy(track.start), board1_xy(track.end)], track.width_nm as f64 * 0.5)?;
-        let (holes, extent) = recess_drills(face);
-        subtract_drills(&mut copper, holes, extent)?;
+        subtract_face_openings(&mut copper, face)?;
         visit_face(&copper.display_mesh(CHORD_NM)?, face, &mut emit);
     }
 
     for track in board.arc_tracks().iter().filter(|_| visibility.tracks) {
         let Some(face) = faces.get(&track.layer).copied() else { continue };
         let mut copper = arc_region(track)?;
-        let (holes, extent) = recess_drills(face);
-        subtract_drills(&mut copper, holes, extent)?;
+        subtract_face_openings(&mut copper, face)?;
         visit_face(&copper.display_mesh(CHORD_NM)?, face, &mut emit);
     }
 
@@ -138,18 +143,7 @@ pub(super) fn visit(
                 }
                 let mut copper = land.contour().planar_region(board1_xy, 0)?;
                 subtract_drills(&mut copper, &drills, max_drill)?;
-                if let Some(bounds) = copper.bounds_nm() {
-                    for slot in pad.plated_slot.iter().chain(&footprint.mechanical_slots) {
-                        let ends = slot.cap_centres().map(board1_xy);
-                        let radius = slot.width_nm() as f64 * 0.5;
-                        if (0..2).all(|axis| {
-                            ends[0][axis].min(ends[1][axis]) as f64 - radius <= bounds[axis + 2]
-                                && ends[0][axis].max(ends[1][axis]) as f64 + radius >= bounds[axis]
-                        }) {
-                            copper = copper.boolean(&Regions::rounded_core(&ends, radius)?, Operation::Difference)?;
-                        }
-                    }
-                }
+                subtract_slots(&mut copper, &slots)?;
                 if recesses.is_empty() {
                     let mesh = copper.display_mesh(CHORD_NM)?;
                     for &face in faces {
@@ -187,8 +181,7 @@ pub(super) fn visit(
         if !recesses.is_empty() {
             for &face in &via_faces {
                 let mut copper = Regions::circle(at, via.diameter_nm)?;
-                let (holes, extent) = recess_drills(face);
-                subtract_drills(&mut copper, holes, extent)?;
+                subtract_face_openings(&mut copper, face)?;
                 visit_face(&copper.display_mesh(CHORD_NM)?, face, &mut emit);
             }
             continue;
@@ -198,9 +191,9 @@ pub(super) fn visit(
         let envelope = [at[0] as f64 - radius, at[1] as f64 - radius, at[0] as f64 + radius, at[1] as f64 + radius];
         let overlaps = nearby_drills(&drills, envelope, max_drill)
             .any(|(point, diameter)| (*point, *diameter) != (at, via.drill_nm) && overlaps_circle(envelope, *point, *diameter));
-        let mesh = if overlaps {
+        let mesh = if overlaps || slots.iter().any(|(bounds, _)| overlap_bounds(envelope, *bounds)) {
             let mut copper = Regions::circle(at, via.diameter_nm)?;
-            subtract_drills(&mut copper, &drills, max_drill)?;
+            subtract_face_openings(&mut copper, front)?;
             copper.display_mesh(CHORD_NM)?
         } else {
             let mesh = match meshes.entry(dims) {
@@ -303,6 +296,36 @@ pub(super) fn subtract_drills(copper: &mut Regions, drills: &BTreeSet<([i64; 2],
     Ok(())
 }
 
+type SlotCutter = ([f64; 4], Regions);
+
+/// Build each through-slot profile once, using the same placed openings as the substrate.
+fn slot_cutters(footprints: &[FootprintView<'_>]) -> Result<Vec<SlotCutter>> {
+    let slots = footprints
+        .iter()
+        .flat_map(|footprint| footprint.pads.iter().filter_map(|pad| pad.plated_slot).chain(footprint.mechanical_slots.iter().copied()));
+    let mut cutters = Vec::new();
+    for slot in slots {
+        let profile = Regions::rounded_core(&slot.cap_centres().map(board1_xy), slot.width_nm() as f64 * 0.5)?;
+        if let Some(bounds) = profile.bounds_nm() {
+            cutters.push((bounds, profile));
+        }
+    }
+    Ok(cutters)
+}
+
+fn overlap_bounds(a: [f64; 4], b: [f64; 4]) -> bool {
+    a[0] <= b[2] && a[2] >= b[0] && a[1] <= b[3] && a[3] >= b[1]
+}
+
+/// Clip only where a board-wide slot can intersect the copper envelope.
+fn subtract_slots(copper: &mut Regions, slots: &[SlotCutter]) -> Result<()> {
+    let Some(bounds) = copper.bounds_nm() else { return Ok(()) };
+    for (_, profile) in slots.iter().filter(|(slot, _)| overlap_bounds(bounds, *slot)) {
+        *copper = copper.boolean(profile, Operation::Difference)?;
+    }
+    Ok(())
+}
+
 /// Place a copper face at its display depth with consistent outer-face winding.
 fn visit_face(mesh: &DisplayMesh, face: Face, emit: &mut impl FnMut(Option<uuid::Uuid>, [Vec3; 3])) {
     for &[a, b, c] in &mesh.triangles {
@@ -320,6 +343,47 @@ fn visit_face(mesh: &DisplayMesh, face: Face, emit: &mut impl FnMut(Option<uuid:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every copper category leaves a slot owned by a different footprint open.
+    #[test]
+    fn mechanical_slots_clip_intersecting_copper_across_the_board() {
+        use pcbcraft_engine::kicad_import;
+        let schematic = "(kicad_sch (version 20231120) (lib_symbols))";
+        let source = r#"(kicad_pcb (version 20260206)
+            (gr_rect (start 0 0) (end 30 20) (layer "Edge.Cuts"))
+            (footprint "Original:Slots" (layer "F.Cu") (at 0 0) (attr board_only) (property "Reference" "H1")
+              (pad "" np_thru_hole oval (at 5 10) (size 1.2 0.5) (drill oval 1.2 0.5) (layers "*.Cu"))
+              (pad "" np_thru_hole oval (at 10 9) (size 1.2 0.5) (drill oval 1.2 0.5) (layers "*.Cu"))
+              (pad "" np_thru_hole oval (at 15 10) (size 1.2 0.5) (drill oval 1.2 0.5) (layers "*.Cu"))
+              (pad "" np_thru_hole oval (at 20 10) (size 1.2 0.5) (drill oval 1.2 0.5) (layers "*.Cu")))
+            (footprint "Original:Land" (layer "F.Cu") (at 15 10) (attr board_only) (property "Reference" "TP1")
+              (pad "1" smd rect (at 0 0) (size 2 2) (layers "F.Cu")))
+            (segment (start 3 10) (end 7 10) (width 0.2) (layer "F.Cu") (net 0))
+            (arc (start 9 10) (mid 10 9) (end 11 10) (width 0.2) (layer "F.Cu") (net 0))
+            (via (at 20 10) (size 0.9) (drill 0.3) (layers "F.Cu" "B.Cu") (net 0))
+            (via (at 24 10) (size 0.9) (drill 0.3) (layers "F.Cu" "B.Cu") (net 0)))"#;
+        let project = kicad_import::board::import(kicad_import::import(schematic, "Slot render").unwrap(), source).unwrap().project;
+        let board = project.boards().next().unwrap();
+        let mut triangles = Vec::new();
+        visit(board, 1_600_000, RASTER_OFFSET_MM, u128::MAX, Visibility::ALL, |layer, triangle| triangles.push((layer, triangle))).unwrap();
+        let stack = layers(board);
+        let front = stack.iter().find(|layer| layer.side == Some(Side::Front)).unwrap().id;
+        let back = stack.iter().find(|layer| layer.side == Some(Side::Back)).unwrap().id;
+        let covers = |layer, x: f64, y: f64| {
+            triangles.iter().filter(|(id, _)| *id == Some(layer)).any(|(_, [a, b, c])| {
+                let cross = |p: &Vec3, q: &Vec3| (q.x - p.x) * (-y - p.y) - (q.y - p.y) * (x - p.x);
+                let sides = [cross(a, b), cross(b, c), cross(c, a)];
+                sides.iter().all(|&side| side >= 0.) || sides.iter().all(|&side| side <= 0.)
+            })
+        };
+        for (cut, intact) in [([5., 10.], [6.5, 10.]), ([10., 9.], [10.8, 9.4]), ([15., 10.], [15., 10.65]), ([20., 10.21], [20., 10.38])] {
+            assert!(!covers(front, cut[0], cut[1]), "slot covered at {cut:?}");
+            assert!(covers(front, intact[0], intact[1]), "copper missing at {intact:?}");
+        }
+        assert!(!covers(back, 20., 10.21));
+        assert!(covers(back, 20., 10.38));
+        assert!(covers(front, 24., 10.21), "disjoint same-size via still uses its full land");
+    }
 
     #[test]
     fn installed_recess_uses_the_cross_section_at_each_copper_depth() {
