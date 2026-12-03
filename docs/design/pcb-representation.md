@@ -271,10 +271,12 @@ an impedance interval only when it has a supported error model. The shared
 engine comparison takes that interval and the requested band in ohms, both
 closed. It returns **keep** if the whole interval fits, **change** if the two
 are disjoint, or **too close to call** otherwise. Just touching from outside
-is not enough for either verdict. Missing or unsupported estimates stay
-separate from the three outcomes; do not substitute the point estimate or a
-default error allowance. This comparison does not certify reference copper or
-manufactured boards and does not authorize a route edit.
+is not enough for either verdict. If the method cannot supply an interval,
+report why and omit the decision; **too close to call** means that a supplied
+interval contains both in-band and out-of-band values. Do not turn a point
+estimate into a zero-width error interval or assume a default allowance. This
+comparison does not certify reference copper or manufactured boards and does
+not authorize a route edit.
 
 After review, accepted width and pair spacing feed the shared net/class routing
 rules. Minimum clearance and fabrication limits remain separate constraints:

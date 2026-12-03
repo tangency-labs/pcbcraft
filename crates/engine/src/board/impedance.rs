@@ -4,6 +4,7 @@
 //! uncertainty interval. This module does not assume a method or an error budget.
 
 /// A nonempty closed interval in ohms with finite, strictly positive endpoints.
+/// This type validates interval shape only; it does not establish model accuracy.
 /// Equal endpoints represent a point, not missing data or an unqualified estimate.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ImpedanceInterval {
