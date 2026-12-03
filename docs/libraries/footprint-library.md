@@ -288,7 +288,7 @@ project and apply across its PCB views, independently of application theme and
 zoom. An edit prepared against an older revision is refused.
 
 The initial style is 1.0 mm text height, 0.15 mm stroke width and 0.25 mm clearance
-from copper. These are chosen defaults informed by
+from solder-mask openings. These are chosen defaults informed by
 [JLCPCB's ordering instructions](https://jlcpcb.com/help/article/instructions-for-ordering)
 (1 mm text and 0.15 mm lines) and its
 [character design guidance](https://jlcpcb.com/blog/character-design-specifications)
@@ -341,11 +341,10 @@ editing of those objects.
 Passive footprints use two short silk lines outside the pads, LEDs a cathode
 bar, and SOT-23 a clipped body outline and an external triangular pad-1 marker.
 The earlier 0.08 mm hollow polarity boxes are absent from these revisions.
-Before projection, the engine clips centerlines against copper exclusion bounds
-expanded by clearance plus half the ink width. Curved and rotated lands use
-conservative enclosing bounds. This maintains the requested copper clearance;
-solder-mask apertures and manufacturing export remain separate work. Pad numbers
-and net labels are editor annotations, independent of the printed silk settings.
+Layout, 3D preview, and Gerber export preserve the complete silkscreen strokes.
+Run Board DRC to review spacing between the ink and solder-mask openings on
+each face before exporting. Pad numbers and net labels are editor annotations,
+independent of the printed silk settings.
 
 The command `pcb.set_silkscreen` takes an optional board UUID, `expected_revision`
 and a `settings` object with integer `text_height_nm`, `stroke_width_nm` and

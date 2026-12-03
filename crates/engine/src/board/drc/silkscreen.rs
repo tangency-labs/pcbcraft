@@ -4,7 +4,7 @@ use super::{BoardView, Contour, Findings, Kind, Point, Violation};
 use crate::board::{
     clearance::index::Tree,
     definition::GraphicPurpose,
-    fabrication::{DEFAULT_SILK_NM, OUTLINE_NM},
+    fabrication::{DEFAULT_SILK_NM, OUTLINE_NM, aperture_copper_faces},
     setup::{Layer, LayerPurpose, Side},
     view::FootprintView,
 };
@@ -26,7 +26,7 @@ struct Ink {
 pub(super) struct Capture {
     layers: Vec<Layer>,
     copper: [Option<Uuid>; 2],
-    mask: [bool; 2],
+    unresolved_pad: Option<Point>,
     openings: [Vec<Shape>; 2],
     ink: Vec<Ink>,
     errors: Vec<Violation>,
@@ -52,14 +52,12 @@ fn artwork(shapes: &mut Vec<Contour>, points: &[Point], closed: bool, filled: bo
 }
 
 impl Capture {
-    /// Capture the copper faces used when an opening inherits the pad land.
+    /// Match the default fabrication package, which includes both mask faces even
+    /// when the board has no authored mask layer IDs.
     pub(super) fn new(view: BoardView<'_>) -> Self {
         let layers = view.layers();
-        let sided_layer = |side, purpose| layers.iter().find(|layer| layer.side == Some(side) && layer.purpose == purpose).map(|layer| layer.id);
-        let sides = [Side::Front, Side::Back];
-        let copper = sides.map(|side| sided_layer(side, LayerPurpose::Copper));
-        let mask = sides.map(|side| sided_layer(side, LayerPurpose::Mask).is_some());
-        Self { layers, copper, mask, openings: [Vec::new(), Vec::new()], ink: Vec::new(), errors: Vec::new() }
+        let copper = view.setup().map_or([None; 2], aperture_copper_faces);
+        Self { layers, copper, unresolved_pad: None, openings: [Vec::new(), Vec::new()], ink: Vec::new(), errors: Vec::new() }
     }
 
     /// Append one placed footprint's pad apertures, explicit mask artwork, and full legend.
@@ -71,15 +69,18 @@ impl Capture {
         if !strokes.is_empty() {
             self.ink.push(Ink { item: Arc::from(footprint.id.as_str()), side: usize::from(footprint.bottom), strokes });
         }
-        for pad in &footprint.pads {
+        for pad in footprint.pads.iter().filter(|pad| pad.copper.is_some()) {
+            if self.copper[0].is_none() {
+                self.unresolved_pad.get_or_insert(pad.center);
+                continue;
+            }
             if let Some(error) = pad.aperture_error() {
                 self.errors.push(unavailable(error, pad.center, vec![format!("{}:{}", footprint.id, pad.number)]));
+                continue;
             }
             for side in [Side::Front, Side::Back] {
                 let index = face(side);
-                if self.mask[index]
-                    && let Some(land) = pad.solder_mask_opening(side, self.copper[index])
-                {
+                if let Some(land) = pad.solder_mask_opening(side, self.copper[index]) {
                     self.openings[index].push(Shape { item: Arc::from(format!("{}:{}", footprint.id, pad.number)), contour: land.contour() });
                 }
             }
@@ -95,15 +96,13 @@ impl Capture {
             Self::openings(&mut self.openings[face(side)], &footprint.id, shapes);
         }
         let board = &view.project().board;
-        let raw = crate::schematic::wiring::parse_id(&footprint.id, "footprint-")
-            .and_then(|id| board.footprints.binary_search_by_key(&id, |footprint| footprint.id).ok())
-            .and_then(|index| board.footprints.get(index));
+        let raw = view.placement(&footprint.id);
         if let Some((raw, definition)) = raw.and_then(|raw| Some((raw, board.definition_for(raw)?))) {
             for (index, slot) in definition.mechanical_slots.iter().enumerate() {
                 let Some(placed) = slot.resolve(raw.point(slot.center), raw.rotation, raw.bottom) else { continue };
                 let [a, b] = placed.cap_centres();
                 for (side, enabled) in [(usize::from(raw.bottom), slot.mounting_mask), (usize::from(!raw.bottom), slot.opposite_mask)] {
-                    if enabled && self.mask[side] {
+                    if enabled {
                         self.openings[side].push(Shape {
                             item: Arc::from(format!("{}:slot:{}", footprint.id, index + 1)),
                             contour: Contour::capsule(a, b, placed.width_nm() as f64 / 2.),
@@ -147,6 +146,9 @@ impl Capture {
             }
         }
         if !self.ink.is_empty() {
+            if let Some(at) = self.unresolved_pad {
+                found.push(unavailable("initialize the board setup to resolve pad mask openings", at, Vec::new()));
+            }
             for error in self.errors {
                 found.push(error);
             }
@@ -242,7 +244,7 @@ mod tests {
     use serde_json::json;
 
     /// Compare the expanded circular opening by actual distance, respect omitted and opposite
-    /// mask faces, and report one finding for a polyline that visits the same opening twice.
+    /// mask faces, and compare default plots and DRC with and without an authored mask layer.
     #[test]
     fn plotted_solder_mask_openings_drive_both_drc_paths() {
         let schematic = r#"(kicad_sch (version 20231120)
@@ -253,7 +255,8 @@ mod tests {
           (gr_rect (start 0 0) (end 25 25) (layer "Edge.Cuts"))
           (footprint "Test:Mask" (at 10 10) (layer "F.Cu") (attr board_only) (property "Reference" "R2")
             (pad "1" smd circle (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask") (solder_mask_margin 0.2))
-            (pad "2" smd circle (at 4 0) (size 1 1) (layers "F.Cu"))))"#;
+            (pad "2" smd circle (at 4 0) (size 1 1) (layers "F.Cu"))
+            (pad "3" smd circle (at 8 0) (size 1 1) (layers "F.Cu" "F.Mask"))))"#;
         let imported = kicad_import::board::import(kicad_import::import(schematic, "Legend clearance").unwrap(), board).unwrap();
         let mut session = Session::default();
         session.open_snapshot(imported.project);
@@ -272,12 +275,54 @@ mod tests {
         add(Side::Front, &[[10_750_000, 10_750_000], [10_800_000, 10_800_000]]);
         add(Side::Back, &[[10_900_000, 9_900_000], [10_900_000, 10_100_000]]);
         add(Side::Front, &[[14_300_000, 9_900_000], [14_300_000, 10_100_000]]);
+        add(Side::Front, &[[18_650_000, 9_900_000], [18_650_000, 10_100_000]]);
+        let top_mask = |session: &Session| {
+            session
+                .project()
+                .unwrap()
+                .boards()
+                .next()
+                .unwrap()
+                .fabrication_outputs()
+                .unwrap()
+                .into_iter()
+                .find(|file| file.name.ends_with("-Mask_Top.gbr"))
+                .unwrap()
+                .contents
+        };
+        let expected_mask = top_mask(&session);
+        assert_eq!(expected_mask.matches("D03*").count(), 2, "only the pad openings are plotted");
         let result = session.check_design(&json!({})).unwrap();
         let found: Vec<_> = result["violations"].as_array().unwrap().iter().filter(|v| v["kind"] == "silkscreen_clearance").collect();
-        assert_eq!(found.len(), 1, "{result}");
+        assert_eq!(found.len(), 2, "{result}");
         assert!(found[0]["message"].as_str().unwrap().contains("0.150 mm, required 0.250 mm"));
+        assert!(found[1]["message"].as_str().unwrap().contains("0.100 mm, required 0.250 mm"));
+
+        let board = session.project().unwrap().boards().next().unwrap();
+        let target = board.target.board;
+        let mut setup = serde_json::to_value(board.setup().unwrap()).unwrap();
+        setup["layers"].as_array_mut().unwrap().retain(|layer| layer["purpose"] != "mask" || layer["side"] != "front");
+        // Exercise a persisted catalog without the optional layer. Interactive setup edits
+        // cannot remove an occupied board's existing manufacturing surfaces.
+        let mut project = session.snapshot().unwrap();
+        let native = Arc::make_mut(&mut Arc::make_mut(&mut project).board);
+        native.setup = Some(serde_json::from_value(setup).unwrap());
+        session.open_snapshot(project);
+
+        assert_eq!(top_mask(&session), expected_mask, "default plots synthesize the same top mask");
+        assert_eq!(session.check_design(&json!({})).unwrap(), result, "the opening is checked without an authored layer");
         let mut job = session.design_check_job(&json!({})).unwrap();
         while !job.step(1) {}
         assert_eq!(json!(job.take_report().unwrap()), result);
+
+        let configuration = json!({
+            "board": target, "name": "Legend only", "file_stem": "legend", "units": "mm",
+            "gerber_layers": [silk(Side::Front)], "drill": false,
+        });
+        let configured =
+            session.execute(crate::board::fabrication::EXPORT_FABRICATION, &json!({"board":target,"configuration":configuration})).unwrap();
+        let files = configured["fabrication"]["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1);
+        assert!(files[0]["name"].as_str().unwrap().ends_with("-Silkscreen_Top.gbr"));
     }
 }

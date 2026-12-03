@@ -780,6 +780,13 @@ pub fn supports_gerber_layer(layer: &Layer) -> bool {
     )
 }
 
+/// Copper used to derive mask and paste apertures on the two outside faces.
+pub(super) fn aperture_copper_faces(setup: &super::setup::BoardSetup) -> [Option<Uuid>; 2] {
+    let mut copper = setup.copper_stack().map(|layer| layer.layer);
+    let front = copper.next();
+    [front, copper.last()]
+}
+
 /// A validated request against one board, or the legacy set of fabrication outputs.
 #[derive(Clone, Copy, Default)]
 struct Selection<'a>(Option<&'a Content>);
@@ -986,8 +993,7 @@ impl BoardView<'_> {
         }
 
         let copper_count = files.len();
-        let front = order.first().copied();
-        let back = order.last().copied().filter(|_| order.len() > 1);
+        let [front, back] = aperture_copper_faces(setup);
         for (side, label, layer) in [("Top", "Mask_Top", front), ("Bot", "Mask_Bottom", back)] {
             let surface = if side == "Top" { Side::Front } else { Side::Back };
             if !selection.purpose(&layers, LayerPurpose::Mask, Some(surface)) {
