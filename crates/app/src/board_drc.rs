@@ -22,7 +22,12 @@ struct Ran {
     report: Report,
 }
 
-/// Per-view DRC state: whether the card is open, the last result and the focused finding.
+/// Shown when paging or focusing is refused because the displayed result no longer describes
+/// the board.
+pub(super) const OUT_OF_DATE: &str = "This check is out of date. Run it again to inspect its findings.";
+
+/// Per-view DRC state: whether the card is open, the last result and the focused finding, by
+/// its global position in the canonical finding order.
 #[derive(Debug)]
 pub(super) struct Drc {
     pub(super) open: bool,
@@ -65,6 +70,10 @@ pub(super) enum Action {
         index: usize,
     },
     Rerun,
+    /// List the page of the displayed result that starts at this global finding position.
+    Page {
+        offset: usize,
+    },
 }
 
 /// A short human label for each finding kind.
@@ -96,9 +105,29 @@ fn label(kind: Kind) -> &'static str {
 }
 
 impl Drc {
-    /// Capture read-only checker work without preparing geometry on the interactive path.
+    /// Capture read-only checker work for the first page without preparing geometry on the
+    /// interactive path.
     pub(super) fn run(&mut self, session: &pcbcraft_engine::Session, target: BoardTarget) -> Result<(), String> {
-        let job = session.design_check_job(&serde_json::json!({"board":target.board})).map_err(|e| e.to_string())?;
+        self.request(session, target, 0)
+    }
+
+    /// List another page of the displayed result by running the same check job from `offset`.
+    /// The result must still describe `target` at the session's current revision, so the new
+    /// page comes from the same board and rules and keeps the same totals; an out-of-date or
+    /// missing result is refused with [`OUT_OF_DATE`] and nothing is queued. A board edit while
+    /// the page is checked discards it like any other check.
+    pub(super) fn turn_page(&mut self, session: &pcbcraft_engine::Session, target: BoardTarget, offset: usize) -> Result<(), String> {
+        let current = self.result.as_ref().is_some_and(|ran| !ran.outdated && ran.source.target() == target && ran.source.is_current(session));
+        if !current {
+            return Err(OUT_OF_DATE.into());
+        }
+        self.request(session, target, offset)
+    }
+
+    /// Queue a check of `target` listing the page at `offset`, replacing any outstanding request
+    /// for this view. The displayed result stays until the new one completes.
+    fn request(&mut self, session: &pcbcraft_engine::Session, target: BoardTarget, offset: usize) -> Result<(), String> {
+        let job = session.design_check_job(&serde_json::json!({"board":target.board,"offset":offset})).map_err(|e| e.to_string())?;
         self.generation = self.generation.wrapping_add(1);
         self.queue.submit(jobs::Request { id: self.generation, job });
         self.waiting = true;
@@ -150,6 +179,12 @@ impl Drc {
         self.queue.busy() || changed
     }
 
+    /// The displayed report, for tests that compare the card with the engine's pages.
+    #[cfg(test)]
+    pub(super) fn report(&self) -> Option<&Report> {
+        self.result.as_ref().map(|ran| &ran.report)
+    }
+
     /// Whether Escape should cancel an outstanding check in the focused view.
     pub(super) fn pending(&self) -> bool {
         self.waiting
@@ -176,30 +211,39 @@ impl Drc {
         }
     }
 
-    /// Marker positions for this board while the card is open, with the focused finding
-    /// flagged. A closed card draws no markers.
+    /// Marker positions of the listed page for this board while the card is open, with the
+    /// focused finding flagged. A closed card draws no markers.
     pub(super) fn markers(&self, board: Option<BoardTarget>) -> Vec<(Point, bool)> {
         self.result
             .as_ref()
             .filter(|ran| self.open && !ran.outdated && Some(ran.source.target()) == board)
-            .map(|ran| ran.report.violations.iter().enumerate().map(|(index, violation)| (violation.at, self.focus == Some(index))).collect())
+            .map(|ran| {
+                let offset = ran.report.offset;
+                ran.report.violations.iter().enumerate().map(|(row, violation)| (violation.at, self.focus == Some(offset + row))).collect()
+            })
             .unwrap_or_default()
     }
 
-    /// Borrow the current finding addresses by index, without allocating a copy on activation.
+    /// Borrow the current finding addresses by global finding position, without allocating a
+    /// copy on activation. A position outside the listed page, or a result that is out of date
+    /// or for another board, gives `None`.
     pub(super) fn finding_items(&self, session: &pcbcraft_engine::Session, board: BoardTarget, index: usize) -> Option<&[String]> {
         let ran = self.result.as_ref()?;
         if ran.outdated || ran.source.target() != board || !ran.source.is_current(session) {
             return None;
         }
-        Some(&ran.report.violations.get(index)?.items)
+        Some(&ran.report.violations.get(index.checked_sub(ran.report.offset)?)?.items)
     }
 
     /// Float the results card inside `area`. Current findings can be focused; stale ones remain
-    /// readable without navigating to obsolete objects. Run again requests a fresh check. Each
-    /// listed finding publishes the live target `board_drc:{view}:finding:{index}`, where `view`
-    /// is the owning view and `index` the row's position in the displayed report; a stale row's
-    /// target is disabled.
+    /// readable without navigating to obsolete objects. Run again requests a fresh check from the
+    /// first page. Each listed finding publishes the live target
+    /// `board_drc:{view}:finding:{index}`, where `view` is the owning view and `index` the
+    /// finding's global position in the canonical order (page offset plus row), so a target
+    /// names the same finding on every page; a stale row's target is disabled. When the findings
+    /// span more than one page, a wrapping row shows the listed range and total with Previous
+    /// and Next page buttons, published as `board_drc:{view}:page:previous` and `:next`; they are
+    /// disabled at the ends, while a check is running and when the result is out of date.
     pub(super) fn show(&mut self, ui: &Ui, area: Rect, revision: u64, unit: units::Unit, view: crate::ViewId) -> Action {
         if !self.open {
             self.rect = Rect::NOTHING;
@@ -255,8 +299,36 @@ impl Drc {
                 units::label(report.rules.edge_clearance_nm, unit),
                 units::label(report.rules.min_annular_ring_nm, unit),
             )));
-            egui::ScrollArea::vertical().id_salt("board_drc_list").max_height(320.).show(ui, |ui| {
-                for (index, violation) in report.violations.iter().enumerate() {
+            if report.offset > 0 || report.next_offset.is_some() {
+                let pageable = current && !self.waiting;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(page_range(report));
+                    let previous = pcbcraft_chrome::controls::named_button(
+                        ui,
+                        pageable && report.offset > 0,
+                        "Previous page",
+                        format!("board_drc:{}:page:previous", view.0),
+                    );
+                    if previous.clicked() {
+                        action = Action::Page { offset: report.offset.saturating_sub(report.limit) };
+                    }
+                    let next = pcbcraft_chrome::controls::named_button(
+                        ui,
+                        pageable && report.next_offset.is_some(),
+                        "Next page",
+                        format!("board_drc:{}:page:next", view.0),
+                    );
+                    if next.clicked()
+                        && let Some(offset) = report.next_offset
+                    {
+                        action = Action::Page { offset };
+                    }
+                });
+            }
+            // Each page keeps its own scroll position, so a new page starts at its first row.
+            egui::ScrollArea::vertical().id_salt(("board_drc_list", report.offset)).max_height(320.).show(ui, |ui| {
+                for (position, violation) in report.violations.iter().enumerate() {
+                    let index = report.offset + position;
                     let text = format!("{} · {}", label(violation.kind), violation.message);
                     let row = ui.add_enabled(current, egui::Button::selectable(self.focus == Some(index), text));
                     automation::publish(ui, &row, format!("board_drc:{}:finding:{index}", view.0));
@@ -264,9 +336,6 @@ impl Drc {
                         self.focus = Some(index);
                         action = Action::Focus { at: violation.at, board: ran.source.target(), index };
                     }
-                }
-                if report.next_offset.is_some() {
-                    ui.label(shell::dim(format!("Showing the first {} of {} findings", report.violations.len(), report.total)));
                 }
             });
         });
@@ -280,6 +349,15 @@ impl Drc {
             self.rect = Rect::NOTHING;
         }
         action
+    }
+}
+
+/// The listed range and total of a paged report, such as "1001–2000 of 2500 findings", counted
+/// from one. A page past the last finding names only the total.
+fn page_range(report: &Report) -> String {
+    match report.violations.len() {
+        0 => format!("{} findings", report.total),
+        listed => format!("{}–{} of {} findings", report.offset + 1, report.offset + listed, report.total),
     }
 }
 
@@ -316,7 +394,8 @@ impl crate::PcbApp {
     /// canvas tool owns the view the selection is left to that tool and only the camera moves.
     /// Peer views keep their cameras. A result that is out of date, addresses another board or
     /// was replaced is refused with a status message, leaving the camera and selection alone.
-    /// The project, its revision and history never change.
+    /// `index` is the finding's global position in the canonical order; a position outside the
+    /// listed page is refused the same way. The project, its revision and history never change.
     pub(super) fn focus_drc_finding(&mut self, at: Point, board: BoardTarget, index: usize) {
         let source = self.views.active.id();
         let resolved = match (
@@ -326,7 +405,7 @@ impl crate::PcbApp {
         ) {
             (true, Some(view), Some(items)) => finding_selection(items, view),
             _ => {
-                self.message = Some("This check is out of date. Run it again to inspect the finding.".into());
+                self.message = Some(OUT_OF_DATE.into());
                 return;
             }
         };

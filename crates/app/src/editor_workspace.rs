@@ -1673,6 +1673,7 @@ impl PcbApp {
                     self.repaint_editors(ui.ctx());
                 }
                 crate::board_drc::Action::Rerun => self.run_drc(),
+                crate::board_drc::Action::Page { offset } => self.page_drc(offset),
                 crate::board_drc::Action::None => {}
             }
             covered.push(self.views.active.board.drc.rect);
