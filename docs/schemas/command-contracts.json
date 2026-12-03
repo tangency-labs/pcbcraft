@@ -11552,6 +11552,29 @@
         "type": "object"
       }
     },
+    "pcb.voltage_drop_context": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "track": {
+            "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
+            "type": "string"
+          }
+        },
+        "required": [
+          "board",
+          "track"
+        ],
+        "type": "object"
+      }
+    },
     "project.adopt_lifecycle": {
       "params": {
         "additionalProperties": false,
@@ -17849,6 +17872,46 @@
         },
         "required": [
           "view"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "view.locate_track": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "maximum": 9223372036854775807,
+            "minimum": 0,
+            "multipleOf": 1,
+            "type": "integer"
+          },
+          "history_root_revision": {
+            "maximum": 9223372036854775807,
+            "minimum": 0,
+            "multipleOf": 1,
+            "type": "integer"
+          },
+          "track": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "view",
+          "board",
+          "track",
+          "expected_revision",
+          "history_root_revision"
         ],
         "type": "object"
       },

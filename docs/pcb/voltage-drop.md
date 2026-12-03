@@ -14,6 +14,30 @@ never presented as authored intent. Authored declarations from
 currents from a later SPICE integration will join as further input modes
 through the same provenance field.
 
+## Check a routed net in PCB Layout
+
+Select one editable straight track and open **Analyze → Checks → Voltage Drop**.
+The card takes the board and network from the selection. Choose the source and
+load pads from that network and enter the currents for the operating condition
+being checked. A pad on the network is a candidate, not proof that it sources
+or draws current. Board copper thickness is read from setup, not entered again.
+
+Use existing design or manufacturer information for the operating conditions.
+A component rating is not a load current, and a total supply current does not
+specify how it divides among branches. A trial temperature rise is an explicit
+resistivity assumption, not a thermal prediction. The voltage budget is
+optional; without one the check does not make a pass/fail judgment.
+
+Start with the per-load results. If a budget is given, an interval that crosses
+it is inconclusive; no optimistic-bound finding alone is not a pass. Choose a
+listed straight track to center and select it, edit **Properties → Width**, then
+run the same conditions again. Track contributions describe the listed solver
+edges, not the improvement a particular load is guaranteed to see. Run DRC
+separately for geometric constraints. The layout workflow refuses target nets
+with authored zones, placed net ties, or analytic/custom pad contours that the
+resistive junction model cannot localize. The explicit query below retains its
+existing behavior and limitations.
+
 ## Method
 
 Copper resistance follows `R = ρ(T) · L / (w · t)` per segment, with
@@ -56,12 +80,30 @@ under both plating bounds. The model's boundaries are explicit, never silent:
 - **Pad and pin barrels are not modeled**; vias are.
 - A layer whose finished copper thickness or stackup distance is unspecified
   leaves the net's drops `unknown` with that reason, never a guessed value.
-- A net with more than 4096 copper objects refuses: the contact walk is
-  quadratic, and the cap keeps any single request well under a second.
+- A net with more than 4096 copper objects refuses. This bounds the pairwise
+  contact walk on the target net, not the cost of preparing the whole board.
 
 ## Commands
 
-The request takes an addressed board, one scoped net target — persistent or
+In a live editor, start with `inspect_editor` and read the addressed Layout
+view's `board.target.board`, `board.selected_straight_track`, and
+`history_root_revision`. `pcb.voltage_drop_context` accepts the explicit board
+UUID and `track` UUID and returns the current revision, the scoped `net.target`,
+and pads with exact addresses and readable designators. It is a read-only
+lookup, also available headless, and does not choose a source, load, or current.
+Pass those addresses unchanged to `pcb.analyze_voltage_drop`. Gather any
+operating inputs from the design and available references before asking for
+missing information.
+
+To locate a listed straight `object` in Layout, call `view.locate_track` with
+the view ID, `board`, `track`, the report's `expected_revision`, and the pane's
+`history_root_revision`. It selects and centers this track without changing
+the project or certifying the report. Use the existing width command for an
+explicit edit, then refresh the context if the board revision changed before
+reusing the same analysis conditions. Do not reuse source/load bindings if the
+network or pin mapping changed.
+
+The analysis request takes an addressed board, one scoped net target — persistent or
 derived — a source pad, one to sixty-four load pads with their currents, the
 allowed temperature rise, and an optional `max_drop` limit in volts.
 

@@ -31,6 +31,9 @@ pub(crate) const REPORT_VERSION: u8 = 1;
 /// Analyze the DC voltage drop of one addressed net from a source pad to load pads.
 pub const VOLTAGE_DROP: &str = "pcb.analyze_voltage_drop";
 
+/// Discover one straight track's current net target and candidate role pads.
+pub const VOLTAGE_DROP_CONTEXT: &str = "pcb.voltage_drop_context";
+
 /// Version of the voltage-drop report contract.
 pub(crate) const DROP_REPORT_VERSION: u8 = 1;
 
@@ -684,6 +687,7 @@ fn pad_name(params: &Value, name: &str) -> Result<String, CommandError> {
     Ok(format!("{}:{}", input["footprint"].as_str().unwrap_or_default(), input["pad"].as_str().unwrap_or_default()))
 }
 
+mod context;
 pub(crate) mod voltage_drop;
 
 #[cfg(test)]

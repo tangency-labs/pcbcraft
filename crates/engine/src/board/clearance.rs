@@ -932,6 +932,13 @@ impl BoardGeometry {
         self.items.get(node).is_some_and(|item| self.tie_clearance.bridges.contains_key(&item.name))
     }
 
+    /// Whether this membership owns a pad in a geometrically proven placed tie.
+    /// This captures direct pad ties with no bridge artwork too. Each validated
+    /// bridge's member nets come from the same pad map, not the logical islands.
+    pub(super) fn participates_in_net_tie(&self, membership: usize) -> bool {
+        self.tie_clearance.pads.values().any(|&(_, net)| net == Some(membership))
+    }
+
     /// Enumerate exact unauthorized bridge contacts independently of requested spacing.
     /// Keys use authored object addresses, so a later snapshot can identify an existing pair.
     pub(super) fn unauthorized_tie_contacts(&self) -> BTreeSet<(&str, &str)> {

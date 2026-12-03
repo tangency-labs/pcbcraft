@@ -286,6 +286,9 @@ pub(super) struct Land {
     pub(super) corners: [Point; 4],
     pub(super) layers: Vec<Uuid>,
     pub(super) net: Option<String>,
+    /// The pad's own accepted or board-authored membership, only on real lands. A
+    /// barrel-only projection still connects copper but does not name a role pad.
+    pub(super) role_membership: Option<usize>,
     pub(super) plated_slot: Option<super::slot::ResolvedPlatedSlot>,
     /// Physical layer group within one electrical pad.
     group: usize,
@@ -479,13 +482,15 @@ fn split_lands(id: &str, pad: super::view::PadView) -> impl Iterator<Item = Land
     }
     let key = (id.to_owned(), pad.number);
     let net = pad.net;
+    let membership = pad.net_membership;
     let center = pad.center;
     let plated_slot = pad.plated_slot;
-    let make = move |key, net, group, land: super::view::PadLand, layers, asymmetric_drill| Land {
+    let make = move |key, net, role_membership, group, land: super::view::PadLand, layers, asymmetric_drill| Land {
         key,
         corners: land.corners,
         layers,
         net,
+        role_membership,
         plated_slot,
         group,
         asymmetric_drill,
@@ -497,17 +502,17 @@ fn split_lands(id: &str, pad: super::view::PadView) -> impl Iterator<Item = Land
     };
     let secondary_key = (!entries.is_empty()).then(|| key.clone());
     let secondary_net = (!entries.is_empty()).then(|| net.clone()).flatten();
-    let primary = base.filter(|_| !layers.is_empty()).map(|land| make(key, net, 0, land, layers, drill));
+    let primary = base.filter(|_| !layers.is_empty()).map(|land| make(key, net, membership, 0, land, layers, drill));
     primary.into_iter().chain(entries.into_iter().enumerate().filter_map(move |(index, (layer, land))| {
         let key = secondary_key.as_ref()?.clone();
         if let Some(land) = land {
-            return Some(make(key, secondary_net.clone(), index + 1, land, vec![layer], drill));
+            return Some(make(key, secondary_net.clone(), membership, index + 1, land, vec![layer], drill));
         }
         let (_, diameter) = drill?;
         let barrel =
             super::padstack::LandGeometry { width_nm: diameter, height_nm: diameter, rotation: 0, shape: PadShape::Circle, corner_radius_nm: 0 }
                 .place(center, &|point| point);
-        Some(make(key, secondary_net.clone(), index + 1, barrel, vec![layer], None))
+        Some(make(key, secondary_net.clone(), None, index + 1, barrel, vec![layer], None))
     }))
 }
 
