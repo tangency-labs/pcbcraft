@@ -47,8 +47,12 @@ Importing the same source files again gives the same project: the IDs the
 import creates for the project, sheets, board, layers, fields and records
 without a KiCad UUID are derived from the source content, so a second import
 into a fresh destination writes the same folder names, file names and bytes.
-Any change to the source files changes all of those derived IDs. IDs created
-by later edits stay random.
+A change to a schematic source file changes all of those derived IDs. A change
+only to the board source file changes the board-derived IDs and leaves the
+project, sheet and schematic IDs unchanged. The guarantee covers imports into a
+fresh destination: importing into an open session keeps that session's ID
+allocation watermark, so IDs are never reused after Undo. IDs created by later
+edits stay random.
 
 Ordinary symbol pins that touch in the KiCad schematic keep their electrical
 connection in PCBcraft. The import preserves their original positions and draws
