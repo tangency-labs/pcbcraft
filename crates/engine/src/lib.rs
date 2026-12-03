@@ -221,6 +221,10 @@ enum ParamKind {
     ZonePoints,
     ZoneHoles,
     ZoneIds,
+    /// A board box `{min_x_nm, min_y_nm, max_x_nm, max_y_nm}` that selects fill islands.
+    FillRegion,
+    /// The most fill boundary vertices one zone fill inspection returns.
+    FillPointLimit,
     DrawingPoints,
     BoardDrawingText,
     DrawingId,
@@ -416,6 +420,11 @@ impl ParamKind {
             Self::ZoneIds => {
                 json!({"type":"array","minItems":1,"maxItems":board::zones::MAX_ZONES,"uniqueItems":true,"items":Self::DrawingId.schema()})
             }
+            Self::FillRegion => {
+                let coordinate = Self::Coordinate.schema();
+                json!({"type":"object","properties":{"min_x_nm":coordinate,"min_y_nm":coordinate,"max_x_nm":coordinate,"max_y_nm":coordinate},"required":["min_x_nm","min_y_nm","max_x_nm","max_y_nm"],"additionalProperties":false})
+            }
+            Self::FillPointLimit => json!({"type":"integer","minimum":1,"maximum":board::fill::inspect::MAX_POINTS}),
             Self::DrawingPoints => {
                 let mut schema = board::drawing::geometry_schema(board::drawing::MAX_FILLED_POINTS);
                 schema["minItems"] = json!(1);
@@ -852,6 +861,9 @@ impl ParamKind {
                 })
                 .map(|_| ())
                 .ok_or("must contain 1–256 unique non-nil zone UUIDs"),
+            Self::FillRegion => board::fill::inspect::parse_region(value).map(|_| ()),
+            Self::FillPointLimit if value.as_u64().is_some_and(|n| (1..=board::fill::inspect::MAX_POINTS as u64).contains(&n)) => Ok(()),
+            Self::FillPointLimit => Err("must be a whole number of boundary vertices from 1 to 65536"),
             Self::ArcTracks => {
                 if !value.as_array().is_some_and(|arcs| arcs.len() <= board::arc::MAX_ARCS) {
                     return Err("must contain at most 4096 exact circular arc records");
@@ -3014,8 +3026,29 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::fill::INSPECT_FILL,
         title: "Inspect Zone Fill",
-        summary: "Inspect pending, ready, unfilled or unavailable fill for the current board source without starting calculation or editing.",
-        params: &[BOARD],
+        summary: "Inspect pending, ready, unfilled or unavailable fill for the current board source without starting calculation or editing. With geometry, a ready result also returns the retained fill boundaries in nanometres, optionally filtered by zone and region and bounded by max_points.",
+        params: &[
+            BOARD,
+            Param {
+                name: "geometry",
+                required: false,
+                summary: "Also return each zone's retained fill boundaries (outer loops and holes, lines and exact arcs) in nanometres; default false",
+                kind: ParamKind::Flag,
+            },
+            Param { name: "zones", required: false, summary: "With geometry, return only these zone UUIDs on the board", kind: ParamKind::ZoneIds },
+            Param {
+                name: "region",
+                required: false,
+                summary: "With geometry, return only fill islands whose bounds touch this box; islands are returned whole, not clipped",
+                kind: ParamKind::FillRegion,
+            },
+            Param {
+                name: "max_points",
+                required: false,
+                summary: "With geometry, the most boundary vertices to return, 1–65536 (default 16384); whole islands past the limit are omitted and truncated is true",
+                kind: ParamKind::FillPointLimit,
+            },
+        ],
     },
     Command {
         id: CHECK_DESIGN,
@@ -4578,8 +4611,7 @@ impl Session {
         }
         if id == board::fill::INSPECT_FILL {
             self.validate_project_command(id, params)?;
-            let target = self.open_project()?.resolve_board(params.get("board").and_then(Value::as_str))?;
-            return self.zone_fill_status(target);
+            return self.inspect_zone_fill(params);
         }
         if matches!(id, net_classes::INSPECT | net_classes::RESOLVE) {
             self.validate_project_command(id, params)?;
@@ -5194,8 +5226,7 @@ impl Session {
                 self.refill_zones(params)?;
             }
             board::fill::INSPECT_FILL => {
-                let target = self.open_project()?.resolve_board(params.get("board").and_then(Value::as_str))?;
-                self.zone_fill_status(target)?;
+                self.inspect_zone_fill(params)?;
             }
             board::class_rules::ROUTE_RULES => {
                 self.route_rule_query(params)?;

@@ -137,7 +137,7 @@ fn higher_priority_foreign_fill_reserves_the_larger_zone_clearance() {
 }
 
 /// Add authored intent through production commands to the accepted physical fixture.
-fn fixture(connection: Connection, min_area: u64) -> Session {
+pub(super) fn fixture(connection: Connection, min_area: u64) -> Session {
     let mut s = routed_fixture();
     super::super::drc::tests::outline(&mut s);
     let pad = {
@@ -952,7 +952,7 @@ fn complex_clearance_does_not_send_all_the_planes_holes_through_the_boolean_budg
 
 /// Two Board Outline rectangles of equal size, one around every fixture footprint and one empty,
 /// under one zone of a pad's net. The zone fills one island on each.
-fn two_islands(remove_unconnected_islands: bool) -> Session {
+pub(super) fn two_islands(remove_unconnected_islands: bool) -> Session {
     let mut s = routed_fixture();
     super::super::drc::tests::outline(&mut s);
     let outline = view(&s).layers().into_iter().find(|layer| layer.purpose == super::super::setup::LayerPurpose::Outline).unwrap().id;

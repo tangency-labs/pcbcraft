@@ -159,20 +159,28 @@ impl Session {
     }
     /// Inspect current source-derived fill state without waiting, calculating or editing.
     pub fn zone_fill_status(&self, target: BoardTarget) -> Result<serde_json::Value, CommandError> {
+        self.zone_fill_report(target).map(|(report, _)| report)
+    }
+
+    /// Build the fill status report together with the ready fill it describes, read once from
+    /// the cache so a caller that adds detail uses the same result the counts came from. The
+    /// fill is `None` unless the state is `ready`. Refuses an unknown board.
+    pub(super) fn zone_fill_report(&self, target: BoardTarget) -> Result<(serde_json::Value, Option<Arc<Fill>>), CommandError> {
         let project = self.open_project()?;
         let view = project.board_view(target).ok_or_else(|| CommandError::InvalidParams("Unknown board.".into()))?;
-        let fill = if !view.zone_fill_enabled() {
-            serde_json::json!({"state":"unfilled"})
+        let (fill, ready) = if !view.zone_fill_enabled() {
+            (serde_json::json!({"state":"unfilled"}), None)
         } else {
             match view.filled_zones() {
-                None => serde_json::json!({"state":"pending"}),
-                Some(Err(message)) => serde_json::json!({"state":"unavailable","message":message}),
+                None => (serde_json::json!({"state":"pending"}), None),
+                Some(Err(message)) => (serde_json::json!({"state":"unavailable","message":message}), None),
                 Some(Ok(fill)) => {
-                    serde_json::json!({"state":"ready","zones":fill.zones.iter().map(|z|serde_json::json!({"id":z.id,"net":z.net,"layer":z.layer,"islands":z.islands.len(),"dropped":z.dropped,"removed":z.removed})).collect::<Vec<_>>(),"problems":fill.problems})
+                    let report = serde_json::json!({"state":"ready","zones":fill.zones.iter().map(|z|serde_json::json!({"id":z.id,"net":z.net,"layer":z.layer,"islands":z.islands.len(),"dropped":z.dropped,"removed":z.removed})).collect::<Vec<_>>(),"problems":fill.problems});
+                    (report, Some(fill))
                 }
             }
         };
-        Ok(serde_json::json!({"revision":self.revision(),"zone_fill":{"board":target,"result":fill}}))
+        Ok((serde_json::json!({"revision":self.revision(),"zone_fill":{"board":target,"result":fill}}), ready))
     }
 
     /// Headless refill drains the same captured job as GUI/worker hosts. It replaces only a
