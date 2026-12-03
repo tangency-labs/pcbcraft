@@ -26,6 +26,7 @@ slots (Ucamco XNC 2021.11 §§3.6–3.12): the tool for the slot's finished widt
 then `G00` to one end, `M15`, `G01` to the other end, `M16` and `G05` to return
 to drill mode. Plated slots use the width after plating, like plated holes. A slot
 whose length equals its width has one cap centre and is written as an ordinary
-drill hit; a slot whose two distinct cap centres round to the same 0.001 mm output
-point is refused. Curved or
-general rout paths are not written.
+drill hit. Export stops instead of writing a slot whose width rounds to zero, a
+longer slot whose cap centres fall on the same board grid point (possible at
+rotations other than quarter turns), or one whose distinct cap centres round to
+the same 0.001 mm output point. Curved or general rout paths are not written.
