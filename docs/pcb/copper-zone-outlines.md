@@ -125,7 +125,11 @@ zone can absorb an enclosed clearance cut when it covers the cut's full envelope
 Any cut that may extend beyond the expanded material still goes through the
 normal Boolean path. A fill that exceeds
 the applicable geometry budget reports unavailable material. The pad count alone
-does not determine that budget.
+does not determine that budget. A failed fill names the zone and says what the
+geometry kernel refused: a result with more boundary segments than one profile
+may hold, or a boundary loop that does not close, with the gap's size and
+position in millimetres. A combined clearance cut that leaves such a gap is
+retried one cut at a time before the fill is reported unavailable.
 
 Native calculation uses the bounded snapshot worker pool. Browser fill and
 analytic zone checking use disposable same-build Web Workers, with cancellation,
