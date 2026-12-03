@@ -7,7 +7,7 @@
 //! its own or the board default, so boards without one keep their package unchanged.
 use super::{DRILL_DECIMALS, mm};
 use crate::board::{origin::Frame, view::BoardView};
-use std::fmt::Write as _;
+use std::{collections::BTreeMap, fmt::Write as _};
 
 /// The file-name suffix after the package's file stem.
 pub(super) const SUFFIX: &str = "-Via-Protection.csv";
@@ -15,28 +15,39 @@ pub(super) const SUFFIX: &str = "-Via-Protection.csv";
 pub(super) const HEADER: &str = "x_mm,y_mm,drill_mm,diameter_mm,protection,ipc_4761_type";
 
 /// Write one row per via whose effective protection is stated, sorted by protection and then
-/// by board position and ID so repeated exports are identical. Returns `None` when no via has
-/// a stated protection.
-pub(super) fn schedule(view: BoardView<'_>, frame: Frame) -> Option<String> {
+/// by board position and ID so repeated exports are identical. Returns `Ok(None)` when no via
+/// has a stated protection.
+///
+/// # Errors
+/// Refuses the schedule when two listed vias write the same position at the 0.001 mm output
+/// resolution, naming both vias: a fabricator could not tell their rows apart and the package
+/// review would reject the second row, so no row is dropped silently.
+pub(super) fn schedule(view: BoardView<'_>, frame: Frame) -> Result<Option<String>, String> {
     let mut rows: Vec<_> =
         view.vias().iter().filter_map(|via| view.via_protection(via).map(|protection| (protection, via.at.x_nm, via.at.y_nm, via.id, via))).collect();
     if rows.is_empty() {
-        return None;
+        return Ok(None);
     }
     rows.sort_by_key(|(protection, x, y, id, _)| (*protection, *x, *y, *id));
+    let mut written = BTreeMap::new();
     let mut csv = format!("{HEADER}\n");
     for (protection, .., via) in rows {
         let at = frame.to_output(via.at);
+        let (x, y) = (mm(at.x_nm, DRILL_DECIMALS), mm(at.y_nm, DRILL_DECIMALS));
+        if let Some(other) = written.insert((x.clone(), y.clone()), via.id) {
+            return Err(format!(
+                "Vias {other} and {} both write position {x},{y} mm in the via protection schedule; move one of them apart.",
+                via.id
+            ));
+        }
         let _ = writeln!(
             csv,
-            "{},{},{},{},{},{}",
-            mm(at.x_nm, DRILL_DECIMALS),
-            mm(at.y_nm, DRILL_DECIMALS),
+            "{x},{y},{},{},{},{}",
             mm(via.drill_nm, DRILL_DECIMALS),
             mm(via.diameter_nm, DRILL_DECIMALS),
             protection.as_str(),
             protection.ipc_4761()
         );
     }
-    Some(csv)
+    Ok(Some(csv))
 }

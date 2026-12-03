@@ -1105,7 +1105,7 @@ impl BoardView<'_> {
                     files.push(Output { name: format!("{base}{suffix}"), contents });
                 }
             }
-            if let Some(contents) = via_schedule::schedule(self, frame) {
+            if let Some(contents) = via_schedule::schedule(self, frame)? {
                 files.push(Output { name: format!("{base}{}", via_schedule::SUFFIX), contents });
             }
         }

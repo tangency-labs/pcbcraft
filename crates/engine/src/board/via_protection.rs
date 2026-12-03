@@ -81,7 +81,7 @@ impl ViaProtection {
             Self::TentedTop | Self::TentedBottom => "Ia",
             Self::Tented => "Ib",
             Self::Plugged => "IVb",
-            Self::Filled => "VIb",
+            Self::Filled => "VI",
             Self::FilledCapped => "VII",
         }
     }

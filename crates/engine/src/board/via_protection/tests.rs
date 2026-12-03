@@ -224,7 +224,7 @@ fn fabrication_lists_filled_vias_and_review_checks_them() {
     let files = outputs(&session);
     assert_eq!(
         file(&files, "-Via-Protection.csv").unwrap(),
-        "x_mm,y_mm,drill_mm,diameter_mm,protection,ipc_4761_type\n0.000,-20.000,0.300,0.600,filled,VIb\n"
+        "x_mm,y_mm,drill_mm,diameter_mm,protection,ipc_4761_type\n0.000,-20.000,0.300,0.600,filled,VI\n"
     );
     Package::read(&zip(&files).unwrap()).unwrap();
 
@@ -234,7 +234,7 @@ fn fabrication_lists_filled_vias_and_review_checks_them() {
     assert!(Package::read(&zip(&moved).unwrap()).unwrap_err().contains("absent from"));
     let mut mislabelled = files.clone();
     let schedule = mislabelled.iter_mut().find(|output| output.name.ends_with("-Via-Protection.csv")).unwrap();
-    schedule.contents = schedule.contents.replace("VIb", "VII");
+    schedule.contents = schedule.contents.replace(",VI\n", ",VII\n");
     assert!(Package::read(&zip(&mislabelled).unwrap()).is_err());
 }
 
@@ -251,4 +251,49 @@ fn clipboard_copies_drop_protection() {
     assert!(!text.contains("plugged"));
     let tampered = text.replacen("\"at\":", "\"protection\":\"plugged\",\"at\":", 1);
     assert!(BoardFragment::from_text(&tampered).is_err());
+}
+
+/// Cut refuses a via with its own protection, which the clipboard cannot carry, without changing
+/// the board; Copy still drops it. A via that only follows the board default can be cut, because
+/// pasting it back on the board restores the same effective protection.
+#[test]
+fn cut_refuses_vias_with_their_own_protection() {
+    use crate::board::clipboard::{COPY, CUT};
+    let (mut session, via) = fixture();
+    set(&mut session, json!({"vias":[via],"protection":"plugged"})).unwrap();
+    let before = session.snapshot().unwrap();
+    let revision = session.revision();
+    let request = json!({"items":{"vias":[via]},"expected_revision":revision});
+    assert!(session.execute(CUT, &request).unwrap_err().to_string().contains("via protection"));
+    assert!(session.apply(CUT, &request).unwrap_err().to_string().contains("via protection"));
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    assert_eq!(session.revision(), revision);
+    let copied = session.execute(COPY, &request).unwrap();
+    assert!(!copied["clipboard"].as_str().unwrap().contains("plugged"));
+
+    set(&mut session, json!({"vias":[via],"protection":null})).unwrap();
+    set(&mut session, json!({"board_default":true,"protection":"plugged"})).unwrap();
+    session.execute(CUT, &json!({"items":{"vias":[via]},"expected_revision":session.revision()})).unwrap();
+    assert!(view(&session).vias().is_empty());
+}
+
+/// Two protected vias that round to the same schedule position refuse the fabrication output
+/// with both via IDs rather than writing a schedule the package review would reject.
+#[test]
+fn fabrication_refuses_vias_sharing_a_schedule_position() {
+    let (mut session, first) = fixture();
+    outline(&mut session);
+    let revision = session.revision();
+    session
+        .apply(
+            ADD_VIA,
+            &json!({"at":{"x_nm":400,"y_nm":VIA_Y_NM},"via_diameter_nm":600_000,"via_drill_nm":300_000,
+            "expected_revision":revision}),
+        )
+        .unwrap();
+    let second = view(&session).vias().iter().find(|via| via.id != first).unwrap().id;
+    set(&mut session, json!({"board_default":true,"protection":"filled"})).unwrap();
+    let error = view(&session).fabrication_outputs().unwrap_err();
+    assert!(error.contains(&first.to_string()) && error.contains(&second.to_string()), "{error}");
+    assert!(error.contains("0.000,-20.000"), "{error}");
 }
