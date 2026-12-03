@@ -220,6 +220,24 @@ impl Directory {
         return fs::OpenOptions::new().write(true).create_new(true).open(self.path.join(name));
     }
 
+    /// Create a new regular document through this captured folder, refusing an existing leaf
+    /// or link rather than replacing or following it. Unlike [`Self::create`], ordinary
+    /// permissions apply (subject to the process umask), so other tools can read the document.
+    pub(super) fn create_document(&self, name: &str) -> io::Result<File> {
+        component(name)?;
+        #[cfg(unix)]
+        return rustix::fs::openat(
+            self.file.as_ref(),
+            name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o666),
+        )
+        .map(File::from)
+        .map_err(io::Error::from);
+        #[cfg(not(unix))]
+        return fs::OpenOptions::new().write(true).create_new(true).open(self.path.join(name));
+    }
+
     /// Atomically rename a leaf between captured parents. A final symlink is replaced, never followed.
     pub(super) fn rename(&self, name: &str, destination: &Self, new_name: &str) -> io::Result<()> {
         component(name)?;
