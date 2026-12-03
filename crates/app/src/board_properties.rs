@@ -47,6 +47,7 @@ impl Edit {
     }
 
     /// The form's Cancel target, which `editor.inspect` reports as the dialog's dismiss.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn dismiss_target(&self) -> String {
         format!("{}:cancel", self.handle())
     }

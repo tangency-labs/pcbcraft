@@ -92,6 +92,7 @@ impl Draft {
     /// The control that closes the dialog without staging, which `editor.inspect` reports as
     /// its dismiss: `pin_table:<document>:cancel`, or `pin_table:<document>:discard` while the
     /// discard question replaces the footer. Both are disabled while a file loads.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn dismiss_target(&self) -> String {
         let action = if self.discard_prompt == DiscardPrompt::Hidden { "cancel" } else { "discard" };
         format!("pin_table:{}:{action}", self.document)

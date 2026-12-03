@@ -495,6 +495,7 @@ impl Edit {
 
     /// The dialog's Cancel target, which `editor.inspect` reports as its dismiss. Cancelling a
     /// color opened from the Rules dialog returns to that dialog.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn dismiss_target(&self) -> String {
         format!("{}:cancel", self.scope())
     }
