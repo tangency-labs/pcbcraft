@@ -1,0 +1,228 @@
+//! Command-authored transition acceptance on one board, with an independent analytic ring area.
+use super::*;
+use crate::board::{fill::UNFILL_ZONES, setup::LayerPurpose, track::tests::view};
+
+const PROFILE: Uuid = Uuid::from_u128(0x2731);
+const SIGNAL_AT: (i64, i64) = (15_000_000, 10_000_000);
+const RETURN_AT: (i64, i64) = (15_000_000, 11_500_000);
+const ALTERNATE_AT: (i64, i64) = (21_000_000, 12_000_000);
+
+struct Fixture {
+    session: Session,
+    layers: [Uuid; 4],
+    nets: [Uuid; 2],
+    signal: Uuid,
+    ret: Uuid,
+}
+
+/// Use only the shared editable commands to create accepted routing and copper.
+fn edit(session: &mut Session, command: &str, mut params: Value) -> Value {
+    params["expected_revision"] = json!(session.revision());
+    session.execute(command, &params).unwrap_or_else(|error| panic!("{command}: {error:?}"))
+}
+
+fn point((x_nm, y_nm): (i64, i64)) -> Value {
+    json!({"x_nm":x_nm,"y_nm":y_nm})
+}
+
+fn rectangle(x0: i64, y0: i64, x1: i64, y1: i64) -> [Value; 4] {
+    [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(point)
+}
+
+/// Create front/back routed SMD endpoints and an independent reference anchor. The second return via
+/// preserves graph connectivity when only the nominated return via loses one local contact.
+fn fixture() -> Fixture {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    let board = view(&session).target.board;
+    edit(&mut session, "pcb.initialize_board_setup", json!({"board":board,"copper_layers":4}));
+    let layers: [Uuid; 4] = view(&session).setup().unwrap().copper_stack().map(|copper| copper.layer).collect::<Vec<_>>().try_into().unwrap();
+    let mut symbols = Vec::new();
+    for (i, (x, y, name)) in [(5_000_000, 10_000_000, "SIG"), (25_000_000, 10_000_000, "SIG"), (7_000_000, 12_000_000, "GND")].into_iter().enumerate()
+    {
+        edit(&mut session, "schematic.place_symbol", json!({"definition":"resistor","x_nm":0,"y_nm":i*12_700_000}));
+        let symbol = &session.project().unwrap().symbols()[i];
+        let id = symbol.id();
+        let terminal = symbol.terminals().into_iter().find(|terminal| terminal.number() == "1").unwrap();
+        let at = session.project().unwrap().terminal_position(terminal).unwrap();
+        let component = symbol.component_id();
+        let (definition, x_nm) =
+            if i == 2 { ("header-1x02-254", x - 1_270_000) } else { ("resistor-0402", if i == 1 { x + 525_000 } else { x - 525_000 }) };
+        edit(
+            &mut session,
+            "pcb.place_footprint",
+            json!({"board":board,"symbol":id,"definition":definition,"mapping":{"1":"2","2":"1"},"x_nm":x_nm,"y_nm":y}),
+        );
+        if i == 1 {
+            let placement = view(&session).footprints().find(|placement| placement.component == component).unwrap().id;
+            edit(
+                &mut session,
+                "pcb.set_footprint_transform",
+                json!({"board":board,"footprint":placement,"x_nm":x_nm,"y_nm":y,"rotation":0,"side":"back"}),
+            );
+        }
+        edit(&mut session, "schematic.place_net_label", json!({"style":"local","name":name,"x_nm":at.x_nm,"y_nm":at.y_nm}));
+        symbols.push(id);
+    }
+    for symbol in [&symbols[0], &symbols[2]] {
+        edit(&mut session, "nets.promote", json!({"anchor":{"symbol":symbol,"terminal":"1"}}));
+    }
+    edit(&mut session, "pcb.initialize_update_baseline", json!({"board":board}));
+    let project = session.project().unwrap();
+    let nets = [0, 2].map(|i| {
+        let component = project.symbols()[i].component;
+        project.net_registry.records.iter().find(|record| record.anchors().any(|anchor| anchor.object == component)).unwrap().id
+    });
+    let target = json!({"kind":"persistent","project":project.id,"scope":project.net_scope(),"net":nets[1]});
+    let outline = view(&session).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    edit(&mut session, "pcb.add_drawing", json!({"board":board,"layer":outline,"points":rectangle(0,0,30_000_000,20_000_000),"closed":true}));
+    edit(
+        &mut session,
+        "pcb.add_tracks",
+        json!({"board":board,"layer":layers[0],"width_nm":250_000,
+        "points":[point((5_000_000,10_000_000)),point(SIGNAL_AT),point((25_000_000,10_000_000))],"layer_changes":[{"at":1,"layer":layers[3]}],
+        "via_diameter_nm":600_000,"via_drill_nm":300_000}),
+    );
+    for (layer, points) in
+        [(layers[1], rectangle(4_000_000, 9_000_000, 23_000_000, 13_000_000)), (layers[2], rectangle(12_000_000, 7_000_000, 27_000_000, 13_000_000))]
+    {
+        edit(
+            &mut session,
+            "pcb.add_zone",
+            json!({"board":board,"layer":layer,"target":target,"points":points,"options":{
+            "connection":"solid","priority":0,"thermal_gap_nm":300_000,"spoke_width_nm":300_000,"min_island_area_nm2":0,"remove_unconnected_islands":false}}),
+        );
+    }
+    for at in [RETURN_AT, ALTERNATE_AT] {
+        edit(&mut session, "pcb.add_via", json!({"board":board,"at":point(at),"target":target,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    }
+    let setup = view(&session).setup().unwrap().clone();
+    edit(
+        &mut session,
+        "pcb.set_board_setup",
+        json!({"board":board,"setup":setup,"reference_intent":{"profiles":[{"id":PROFILE,"name":"Two legs","signals":[
+            {"signal_layer":layers[0],"below":{"layer":layers[1],"net":nets[1]}},{"signal_layer":layers[3],"above":{"layer":layers[2],"net":nets[1]}}
+        ]}]}}),
+    );
+    let vias = view(&session).vias();
+    let named = |(x_nm, y_nm)| vias.iter().find(|via| via.at.x_nm == x_nm && via.at.y_nm == y_nm).unwrap().id;
+    let (signal, ret) = (named(SIGNAL_AT), named(RETURN_AT));
+    Fixture { session, layers, nets, signal, ret }
+}
+
+impl Fixture {
+    fn request(&self) -> Value {
+        json!({"board":view(&self.session).target.board,"expected_revision":self.session.revision(),"signal_via":self.signal,"return_via":self.ret,"profile":PROFILE})
+    }
+
+    /// Use the exact revision captured by both engine and external command adapters.
+    fn run(&mut self) -> Value {
+        let params = self.request();
+        self.session.execute(CHECK, &params).unwrap()["reference_transition"].clone()
+    }
+
+    fn refill(&mut self) {
+        let board = view(&self.session).target.board;
+        self.session.execute("pcb.refill_zones", &json!({"board":board})).unwrap();
+    }
+}
+
+/// A full-leg bore deficit must coexist with two direct positive contacts, followed by exact
+/// single-via separation despite transitive connectivity and then same-revision unfill.
+#[test]
+fn separate_direct_witness_from_full_projection_and_global_connectivity() {
+    let mut fixture = fixture();
+    fixture.refill();
+    let ready = fixture.run();
+    assert_eq!(ready["topology"]["status"], "identified", "{ready:#}");
+    assert_eq!(ready["return_contact"]["status"], "direct_both", "{ready:#}");
+    assert!(ready["fill_generation"].is_u64());
+    let legs = ready["legs"].as_array().unwrap();
+    assert_eq!(legs.len(), 2);
+    let expected_ring = std::f64::consts::PI * (300_000_f64.powi(2) - 150_000_f64.powi(2));
+    for (i, layer) in [fixture.layers[0], fixture.layers[3]].into_iter().enumerate() {
+        assert_eq!(legs[i]["signal_layer"], json!(layer));
+        let row = &legs[i]["references"][0];
+        assert_eq!(row["geometry"]["state"], "uncovered", "{row:#}");
+        assert!(
+            row["geometry"]["findings"].as_array().unwrap().iter().any(|f| f["kind"] == "drill_opening" && f["object"] == json!(fixture.signal)),
+            "{row:#}"
+        );
+        let side = &ready["return_contact"]["sides"][i];
+        assert_eq!(side["reference"], row["reference"]);
+        assert_eq!(side["track"], legs[i]["track"]);
+        assert_eq!(side["piece"]["island"], 0);
+        assert_eq!(side["piece"]["piece"], 0);
+        assert_eq!(side["contact"]["status"], "positive_area");
+        assert!((side["contact"]["area_nm2"].as_f64().unwrap() / expected_ring - 1.0).abs() < 1e-5, "{side:#}");
+    }
+    let target = view(&fixture.session).target;
+    let ret = fixture.ret;
+    edit(&mut fixture.session, "pcb.move_tracks", json!({"board":target.board,"vias":[ret],"dx_nm":-4_000_000,"dy_nm":0}));
+    fixture.refill();
+    let moved = fixture.run();
+    assert_eq!(moved["return_contact"]["status"], "not_bridged", "{moved:#}");
+    assert_eq!(moved["return_contact"]["sides"][0]["contact"]["status"], "positive_area");
+    let gap = moved["return_contact"]["sides"][1]["contact"]["gap_nm"].as_f64().unwrap();
+    assert!((gap - 700_000.).abs() < 2.0, "{moved:#}");
+    let (_, FillObservation::Ready { fill, .. }) = view(&fixture.session).observe_zone_fill() else { panic!("expected ready fill") };
+    let l3_zone = fill.zones.iter().position(|zone| zone.layer == fixture.layers[2]).unwrap();
+    assert_eq!(
+        fill.copper.vias[&fixture.ret],
+        fill.island_component(l3_zone, 0)
+            .and_then(|component| match component {
+                crate::board::fill::IslandComponent::Copper(id) => Some(id),
+                _ => None,
+            })
+            .unwrap(),
+        "alternate keeps the fill graph connected even after the nominee loses direct contact"
+    );
+    fixture.session.execute("edit.undo", &json!({})).unwrap();
+    fixture.refill();
+    assert_eq!(fixture.run()["return_contact"]["status"], "direct_both");
+    let revision = fixture.session.revision();
+    let mut old = fixture.session.reference_transition_job(&fixture.request()).unwrap();
+    assert!(!old.step());
+    fixture.session.execute(UNFILL_ZONES, &json!({"board":target.board})).unwrap();
+    assert_eq!(fixture.session.revision(), revision);
+    assert!(!old.source().is_current(&fixture.session));
+    assert!(old.step() && old.take_report().is_none());
+    let unfilled = fixture.run();
+    assert_eq!(unfilled["return_contact"]["status"], "unavailable", "{unfilled:#}");
+    assert!(unfilled["fill_generation"].is_null());
+    assert_eq!(unfilled["legs"][0]["references"][0]["status"], "unavailable");
+    fixture.refill();
+    assert_eq!(fixture.run()["return_contact"]["status"], "direct_both");
+}
+
+/// Different-net and branched transitions never imply a stitch, while omitting a nominee
+/// still permits both legs to be checked. Manual keys cannot hide an additional branch.
+#[test]
+fn unsupported_return_models_and_extra_local_leg_do_not_pass() {
+    let mut fixture = fixture();
+    fixture.refill();
+    let board = view(&fixture.session).target.board;
+    let mut params = fixture.request();
+    params.as_object_mut().unwrap().remove("return_via");
+    let reply = fixture.session.execute(CHECK, &params).unwrap()["reference_transition"].clone();
+    assert_eq!(reply["return_contact"]["status"], "not_checked", "{reply:#}");
+    assert_eq!(reply["legs"].as_array().unwrap().len(), 2);
+    let (first, last) = (reply["legs"][0]["track"].as_str().unwrap(), reply["legs"][1]["track"].as_str().unwrap());
+    params.as_object_mut().unwrap().remove("profile");
+    params["references"] = json!({(first):{"below":{"layer":fixture.layers[1],"net":fixture.nets[1]}},
+        (last):{"above":{"layer":fixture.layers[2],"net":fixture.nets[0]}}});
+    let unequal = fixture.session.execute(CHECK, &params).unwrap()["reference_transition"].clone();
+    assert_eq!(unequal["return_contact"]["code"], "different_reference_nets", "{unequal:#}");
+    assert_eq!(unequal["legs"].as_array().unwrap().len(), 2);
+    edit(
+        &mut fixture.session,
+        "pcb.add_tracks",
+        json!({"board":board,"layer":fixture.layers[0],"width_nm":250_000,
+        "points":[point(SIGNAL_AT),point((15_000_000,7_500_000))]}),
+    );
+    fixture.refill();
+    params["expected_revision"] = json!(fixture.session.revision());
+    let branch = fixture.session.execute(CHECK, &params).unwrap()["reference_transition"].clone();
+    assert_eq!(branch["topology"]["status"], "unsupported", "{branch:#}");
+    assert!(branch["topology"]["reason"].as_str().unwrap().contains("More than two"), "{branch:#}");
+}

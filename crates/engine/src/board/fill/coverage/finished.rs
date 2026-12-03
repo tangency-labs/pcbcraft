@@ -8,6 +8,8 @@ use crate::board::{
 };
 use std::{cell::OnceCell, collections::BTreeMap, sync::Arc};
 
+pub(in crate::board) mod transition;
+
 /// Share the current fill's preparation, or prepare/capture the same ordinary geometry on the
 /// worker for an unzoned layer. A browser-decoded fill can have material but no preparation.
 pub(in crate::board) fn prepare(

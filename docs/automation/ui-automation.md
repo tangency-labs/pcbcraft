@@ -129,6 +129,13 @@ and `reference_copper:net:next` when their corresponding controls are shown. Und
 Then use `reference_copper:check`. Current result locations use
 `reference_copper:locate:LAYER_ID:ROW`, where `ROW` starts at zero in that
 layer's report. A stale fill removes result locations without editing copper.
+For a via transition, optionally nominate the selected return via with
+`reference_copper:transition:return:nominate:VIA_ID`, then select the signal via.
+Choose `reference_copper:transition:profile:PROFILE_ID` under
+`reference_copper:transition:profile` and use `reference_copper:check`.
+`reference_copper:transition:return:clear` removes only the disposable nomination.
+The contact row locations use
+`reference_copper:transition:return:locate:TRACK_ID:SIDE:LAYER_ID`.
 See [reference planes](../pcb/reference-planes.md) for the shared commands.
 
 Board Defaults fields use `board_rules:VIEW_ID:BOARD_ID:PROPERTY`, with

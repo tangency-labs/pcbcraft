@@ -23,6 +23,8 @@ use uuid::Uuid;
 #[cfg(test)]
 mod tests;
 
+pub mod transition;
+
 pub use super::reference_intent::ReferenceSide as Side;
 
 /// Check geometric evidence for a straight track against a saved profile or explicit references.

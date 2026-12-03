@@ -328,8 +328,8 @@ impl PendingRemoteCheck {
     fn invalidated(&self, valid: bool, revision: u64) -> Failure {
         let message = match (self.kind, valid) {
             (ReadCheck::Design, _) => "Design check canceled or request expired",
-            (ReadCheck::ReferenceCopper, true) => "Reference copper evidence or project changed; check again",
-            (ReadCheck::ReferenceCopper, false) => "Reference copper check canceled or request expired",
+            (ReadCheck::ReferenceCopper | ReadCheck::ReferenceTransition, true) => "Reference copper evidence or project changed; check again",
+            (ReadCheck::ReferenceCopper | ReadCheck::ReferenceTransition, false) => "Reference copper check canceled or request expired",
         };
         obsolete(valid, message, revision)
     }
@@ -339,6 +339,7 @@ impl PendingRemoteCheck {
 enum ReadCheck {
     Design,
     ReferenceCopper,
+    ReferenceTransition,
 }
 
 impl ReadCheck {
@@ -350,6 +351,7 @@ impl ReadCheck {
         match body["params"]["command"].as_str()? {
             CHECK_DESIGN => Some(Self::Design),
             reference_check::CHECK => Some(Self::ReferenceCopper),
+            reference_check::transition::CHECK => Some(Self::ReferenceTransition),
             _ => None,
         }
     }
@@ -359,6 +361,7 @@ impl ReadCheck {
         match self {
             Self::Design => CHECK_DESIGN,
             Self::ReferenceCopper => reference_check::CHECK,
+            Self::ReferenceTransition => reference_check::transition::CHECK,
         }
     }
 
@@ -367,6 +370,7 @@ impl ReadCheck {
         match self {
             Self::Design => "Design check",
             Self::ReferenceCopper => "Reference copper check",
+            Self::ReferenceTransition => "Reference transition check",
         }
     }
 
@@ -378,6 +382,7 @@ impl ReadCheck {
                 session.design_check_job(params).map(|job| RemoteCheckJob::Design(Box::new(job)))
             }
             Self::ReferenceCopper => session.reference_check_job(params).map(|job| RemoteCheckJob::ReferenceCopper(Box::new(job))),
+            Self::ReferenceTransition => session.reference_transition_job(params).map(|job| RemoteCheckJob::ReferenceTransition(Box::new(job))),
         }
     }
 }
@@ -385,6 +390,7 @@ impl ReadCheck {
 enum RemoteCheckJob {
     Design(Box<CheckJob>),
     ReferenceCopper(Box<reference_check::Job>),
+    ReferenceTransition(Box<reference_check::transition::Job>),
 }
 
 impl crate::board_drc::jobs::Work for RemoteCheckJob {
@@ -394,6 +400,7 @@ impl crate::board_drc::jobs::Work for RemoteCheckJob {
         match self {
             Self::Design(job) => job.source(),
             Self::ReferenceCopper(job) => job.source(),
+            Self::ReferenceTransition(job) => job.source(),
         }
     }
 
@@ -401,6 +408,7 @@ impl crate::board_drc::jobs::Work for RemoteCheckJob {
         match self {
             Self::Design(job) => job.progress(),
             Self::ReferenceCopper(job) => job.progress(),
+            Self::ReferenceTransition(job) => job.progress(),
         }
     }
 
@@ -409,6 +417,7 @@ impl crate::board_drc::jobs::Work for RemoteCheckJob {
         match self {
             Self::Design(job) => crate::board_drc::jobs::Work::step(&mut **job, budget),
             Self::ReferenceCopper(job) => crate::board_drc::jobs::Work::step(&mut **job, budget),
+            Self::ReferenceTransition(job) => job.step(),
         }
     }
 
@@ -417,6 +426,7 @@ impl crate::board_drc::jobs::Work for RemoteCheckJob {
         Ok(match self {
             Self::Design(job) => job.take_report().map(|report| json!({"revision":job.source().revision(),"design_check":report})),
             Self::ReferenceCopper(job) => job.take_report().map(|report| report.reply(job.source())),
+            Self::ReferenceTransition(job) => job.take_report().map(|report| report.reply(job.source())),
         })
     }
 
@@ -425,6 +435,7 @@ impl crate::board_drc::jobs::Work for RemoteCheckJob {
         match self {
             Self::Design(_) => None,
             Self::ReferenceCopper(job) => Some(job.cancellation()),
+            Self::ReferenceTransition(job) => Some(job.cancellation()),
         }
     }
 }
@@ -672,6 +683,7 @@ impl PcbApp {
             let busy = match self.remote_check.pending.as_ref().map_or(kind, |pending| pending.kind) {
                 ReadCheck::Design => "A design check is already running; retry after it completes",
                 ReadCheck::ReferenceCopper => "A reference copper check is already running; retry after it completes",
+                ReadCheck::ReferenceTransition => "A reference transition check is already running; retry after it completes",
             };
             request.answer(Err(Failure::new(ErrorCode::Busy, busy)));
             return;
@@ -716,7 +728,7 @@ impl PcbApp {
             } else if !completion.source.is_current(&self.session) {
                 let message = match pending.kind {
                     ReadCheck::Design => "Project changed during design check; retry against the current revision",
-                    ReadCheck::ReferenceCopper => "Reference copper evidence or project changed; check again",
+                    ReadCheck::ReferenceCopper | ReadCheck::ReferenceTransition => "Reference copper evidence or project changed; check again",
                 };
                 Err(obsolete(true, message, self.session.revision()))
             } else {
@@ -1629,6 +1641,52 @@ mod checker_tests {
             assert_eq!(reply.try_recv().unwrap()["result"], expected);
             assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
         }
+    }
+
+    /// A transition runs through the live discovery and worker gate even when its selected via
+    /// has no supported leg pair. A same-revision unfill retires an in-flight exact-source reply.
+    #[test]
+    fn deferred_reference_transition_matches_headless_and_rejects_revoked_fill() {
+        use pcbcraft_engine::{ADD_VIA, REFILL_ZONES, UNFILL_ZONES, board::reference_check::transition::CHECK};
+        let (mut app, ctx, original) = reference_fixture();
+        let board = original["board"].clone();
+        app.session
+            .execute(
+                ADD_VIA,
+                &json!({"board":board,"at":{"x_nm":2_000_000,"y_nm":2_000_000},
+            "via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":app.session.revision()}),
+            )
+            .unwrap();
+        app.session.execute(REFILL_ZONES, &json!({"board":board})).unwrap();
+        let snapshot = app.session.snapshot().unwrap();
+        let signal = snapshot.boards().next().unwrap().vias()[0].id;
+        let revision = app.session.revision();
+        let params = json!({"board":board,"signal_via":signal,"profile":original["profile"],"expected_revision":revision});
+        let expected = app.session.execute(CHECK, &params).unwrap();
+        assert_eq!(expected["reference_transition"]["topology"]["status"], "unsupported");
+        let catalog = pcbcraft_mcp::live::call_editor(&mut LiveEditor { app: &mut app, ctx: &ctx }, &json!({"method":"engine.commands"})).unwrap();
+        assert!(catalog.as_array().unwrap().iter().any(|entry| entry["id"] == CHECK));
+        let submit = |app: &mut PcbApp| {
+            let current = app.live_control.as_ref().unwrap().current();
+            let (request, reply) = Request::local(
+                json!({"method":"engine.execute","params":{"command":CHECK,"inspect":false,"params":params}}),
+                Instant::now() + Duration::from_secs(10),
+                current,
+            );
+            app.start_remote_check(&ctx, request, false);
+            assert!(app.remote_check.queue.busy());
+            reply
+        };
+        let reply = submit(&mut app);
+        drain(&mut app, &ctx);
+        assert_eq!(reply.try_recv().unwrap()["result"], expected);
+        let reply = submit(&mut app);
+        app.session.execute(UNFILL_ZONES, &json!({"board":board})).unwrap();
+        drain(&mut app, &ctx);
+        let stale = reply.try_recv().unwrap();
+        assert_eq!(stale["code"], "stale_revision", "{stale}");
+        assert_eq!(stale["details"]["current_revision"], revision);
+        assert!(Arc::ptr_eq(&snapshot, &app.session.snapshot().unwrap()));
     }
 
     /// Deferred MCP reports preserve the existing response shape and never block a later edit.

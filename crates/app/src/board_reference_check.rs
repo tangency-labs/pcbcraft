@@ -1,6 +1,6 @@
 //! View-local reference-copper checks. The native bounded queue owns calculation; cards never pour copper.
 use crate::{
-    board_drc::jobs::{Queue, Request},
+    board_drc::jobs::{Queue, Request, Work},
     board_net_choice::ReferencePicker,
 };
 use egui::{Rect, Ui};
@@ -12,13 +12,14 @@ use pcbcraft_engine::{
             IslandComponent,
             coverage::{FillBasis, FindingKind, Method as GeometryMethod, NetBasis, State as CoverageState},
         },
-        reference_check::{Evidence, Job, Method, Report, Side},
-        reference_intent::{ManualReferenceNet, ReferenceNetBasis},
+        reference_check::{self, Evidence, Method, ResultRow, Side, transition},
+        reference_intent::{ManualReferenceNet, ReferenceNetBasis, ReferenceProfile, ReferenceTarget},
         view::{BoardTarget, BoardView},
-        work::Source,
+        work::{Progress, Source},
     },
 };
 use serde_json::{Value, json};
+use std::sync::{Arc, atomic::AtomicBool};
 use uuid::Uuid;
 
 /// Conservative region to reveal, never a claim about the point at its center.
@@ -29,7 +30,14 @@ pub(super) struct Location {
     pub zone: Option<Uuid>,
 }
 
-/// A disposable selection is not a saved signal requirement.
+/// Existing Layout copper selection, not a separate picker or saved signal assignment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Selection {
+    Track { id: Uuid, layer: Uuid },
+    Via(Uuid),
+}
+
+/// A disposable track comparison is not a saved signal requirement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Choice {
     Profile(Uuid),
@@ -62,6 +70,102 @@ impl Choice {
     }
 }
 
+/// The exact input that owns a completion and its location, including all disposable controls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Submission {
+    Track { track: Uuid, choice: Choice, method: Method },
+    Transition { signal_via: Uuid, profile: Uuid, return_via: Option<Uuid> },
+}
+
+impl Submission {
+    /// Use the same revision-checked engine capture as native MCP. Neither check starts a pour.
+    fn job(self, session: &Session, board: BoardTarget) -> Result<CardJob, pcbcraft_engine::CommandError> {
+        match self {
+            Self::Track { track, choice, method } => {
+                session.reference_check_job(&choice.request(session, board, track, method)).map(|job| CardJob::Track(Box::new(job)))
+            }
+            Self::Transition { signal_via, profile, return_via } => {
+                let mut params = json!({"board":board.board,"signal_via":signal_via,"profile":profile,"expected_revision":session.revision()});
+                if let Some(via) = return_via {
+                    params["return_via"] = json!(via);
+                }
+                session.reference_transition_job(&params).map(|job| CardJob::Transition(Box::new(job)))
+            }
+        }
+    }
+
+    /// Match both the canvas selection and every relevant card control before reusing evidence.
+    fn matches(self, state: &State, selection: Option<Selection>) -> bool {
+        match self {
+            Self::Track { track, choice, method } => {
+                matches!(selection, Some(Selection::Track { id, .. }) if id == track)
+                    && method == state.method
+                    && choice.matches(state.profile, state.manual_layer, state.manual_net.as_ref().map(ManualReferenceNet::id))
+            }
+            Self::Transition { signal_via, profile, return_via } => {
+                selection == Some(Selection::Via(signal_via)) && state.transition_profile == Some(profile) && state.return_via == return_via
+            }
+        }
+    }
+}
+
+/// Both typed engine jobs occupy the same bounded per-view worker slot.
+enum CardJob {
+    Track(Box<reference_check::Job>),
+    Transition(Box<transition::Job>),
+}
+
+/// The card consumes native typed evidence, not its wire representation.
+#[derive(Debug)]
+enum CardReport {
+    Track(reference_check::Report),
+    Transition(transition::Report),
+}
+
+impl Work for CardJob {
+    type Output = CardReport;
+
+    /// Target, opening, revision and any observed fill determine publication authority.
+    fn source(&self) -> &Source {
+        match self {
+            Self::Track(job) => job.source(),
+            Self::Transition(job) => job.source(),
+        }
+    }
+
+    /// The queue reports progress from the active engine variant only.
+    fn progress(&self) -> Progress {
+        match self {
+            Self::Track(job) => job.progress(),
+            Self::Transition(job) => job.progress(),
+        }
+    }
+
+    /// Geometry work and its bounds live in the engine, never in a painted frame.
+    fn step(&mut self, _budget: usize) -> bool {
+        match self {
+            Self::Track(job) => job.step(),
+            Self::Transition(job) => job.step(),
+        }
+    }
+
+    /// Forward a completed typed report (or cancellation) for source-checked publication.
+    fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
+        Ok(match self {
+            Self::Track(job) => job.take_report().map(CardReport::Track),
+            Self::Transition(job) => job.take_report().map(CardReport::Transition),
+        })
+    }
+
+    /// Give the worker cancellation to sample between geometry operations.
+    fn cancellation(&self) -> Option<Arc<AtomicBool>> {
+        Some(match self {
+            Self::Track(job) => job.cancellation(),
+            Self::Transition(job) => job.cancellation(),
+        })
+    }
+}
+
 /// Searchable presentation cached by electrical input, independent of PCB-only edits.
 #[derive(Debug)]
 struct NetLabels {
@@ -76,18 +180,20 @@ pub(super) struct State {
     pub rect: Rect,
     collapsed: bool,
     profile: Option<Uuid>,
+    transition_profile: Option<Uuid>,
+    return_via: Option<Uuid>,
     manual_layer: Option<Uuid>,
     manual_net: Option<ManualReferenceNet>,
     owner: Option<(BoardTarget, u64)>,
     /// Labels are presentation only; never recalculate the net graph on every painted frame.
     nets: Option<NetLabels>,
     method: Method,
-    submitted: Option<(Choice, Method)>,
+    submitted: Option<Submission>,
     net_picker: ReferencePicker,
-    queue: Queue<Job>,
+    queue: Queue<CardJob>,
     generation: u64,
     waiting: bool,
-    result: Option<(Source, Report)>,
+    result: Option<(Source, CardReport)>,
     notice: Option<String>,
     focused: Option<Location>,
 }
@@ -100,6 +206,8 @@ impl Default for State {
             rect: Rect::NOTHING,
             collapsed: false,
             profile: None,
+            transition_profile: None,
+            return_via: None,
             manual_layer: None,
             manual_net: None,
             owner: None,
@@ -157,12 +265,12 @@ impl State {
     }
 
     /// Capture one request from the current board/view instead of retaining a mutable draft.
-    fn run(&mut self, session: &Session, board: BoardTarget, track: Uuid, choice: Choice) {
+    fn run(&mut self, session: &Session, board: BoardTarget, submitted: Submission) {
         self.focused = None;
         self.result = None;
         self.notice = None;
-        self.submitted = Some((choice, self.method));
-        match session.reference_check_job(&choice.request(session, board, track, self.method)) {
+        self.submitted = Some(submitted);
+        match submitted.job(session, board) {
             Ok(job) => {
                 self.generation = self.generation.wrapping_add(1);
                 self.queue.submit(Request { id: self.generation, job });
@@ -181,31 +289,30 @@ impl State {
         self.focused = None;
     }
 
-    /// A range overlay is available only for the same source, track and chosen requirement.
-    pub(super) fn location(&self, session: &Session, board: BoardTarget, track: Option<Uuid>) -> Option<Location> {
-        let (source, report) = self.result.as_ref()?;
-        (self.open
-            && source.target() == board
-            && source.is_current(session)
-            && Some(report.track) == track
-            && self.submitted.is_some_and(|(choice, method)| {
-                method == self.method && choice.matches(self.profile, self.manual_layer, self.manual_net.as_ref().map(ManualReferenceNet::id))
-            }))
-        .then_some(self.focused)
-        .flatten()
+    /// Reveal only the location owned by this selection, this exact check and its current source.
+    pub(super) fn location(&self, session: &Session, board: BoardTarget, selection: Option<Selection>) -> Option<Location> {
+        let (source, _) = self.result.as_ref()?;
+        (self.open && source.target() == board && source.is_current(session) && self.matches_submission(selection)).then_some(self.focused).flatten()
+    }
+
+    /// Share input validity between result visibility and the canvas location.
+    fn matches_submission(&self, selection: Option<Selection>) -> bool {
+        self.submitted.is_some_and(|submitted| submitted.matches(self, selection))
     }
 
     /// Temporary choices are scoped to one board/opening and cannot survive new split lineage.
-    fn retain_selection(&mut self, session: &Session, board: BoardView<'_>) {
+    fn retain_selection(&mut self, session: &Session, board: BoardView<'_>, selection: Option<Selection>) {
         let owner = (board.target, session.history_root_revision());
         if self.owner != Some(owner) {
             self.owner = Some(owner);
             self.profile = None;
+            self.transition_profile = None;
+            self.return_via = None;
             self.method = Method::ZoneFill;
             self.manual_layer = None;
             self.manual_net = None;
             self.net_picker.reset();
-        } else if self.manual_net.as_mut().is_some_and(|net| !net.retain(board)) {
+        } else if matches!(selection, Some(Selection::Track { .. })) && self.manual_net.as_mut().is_some_and(|net| !net.retain(board)) {
             self.manual_net = None;
             self.net_picker.reset();
             self.notice = Some("The expected net changed electrically. Choose it again before checking.".into());
@@ -234,95 +341,116 @@ impl State {
         self.net_picker.reset();
     }
 
-    /// Draw a read-only result and return the chosen extent, never a guessed point.
-    pub(super) fn show(&mut self, ui: &Ui, area: Rect, session: &Session, board: BoardView<'_>, track: Option<Uuid>) -> Option<Location> {
+    /// Collect track controls only for a straight track. Preserve the existing profile/manual and
+    /// method choices without constructing any via availability graph.
+    fn track_controls(&mut self, ui: &mut Ui, board: BoardView<'_>, track: Uuid, track_layer: Uuid) -> Option<Submission> {
+        let selectable = board.reference_intent().profiles().iter().filter(|p| p.signal(track_layer).is_some());
+        if selectable.clone().next().is_some() || self.profile.is_some() {
+            choose_profile(ui, "reference_copper:profile", Some("Choose layer and net"), selectable, &mut self.profile);
+        }
+        let choice = if let Some(id) = self.profile {
+            if !board.reference_intent().profile(id).is_some_and(|p| p.signal(track_layer).is_some()) {
+                ui.label(shell::dim("The chosen profile does not apply to this layer. Choose layer and net or another profile."));
+                return None;
+            }
+            Choice::Profile(id)
+        } else {
+            let setup = board.setup()?;
+            let layers: Vec<_> = setup.copper_stack().filter_map(|stratum| setup.layers().iter().find(|layer| layer.id == stratum.layer)).collect();
+            let signal = layers.iter().position(|layer| layer.id == track_layer)?;
+            ui.label(shell::dim("Manual comparison, not an assigned signal requirement."));
+            let layer_choice = layers.iter().enumerate().find(|(index, layer)| *index != signal && Some(layer.id) == self.manual_layer);
+            pick(
+                ui,
+                "reference_copper:layer",
+                layer_choice.map_or("Choose reference layer…", |(_, layer)| layer.name.as_str()),
+                layers.iter().enumerate().filter(|(index, _)| *index != signal).map(|(_, layer)| (layer.id, layer.name.as_str())),
+                &mut self.manual_layer,
+            );
+            self.refresh_nets(board);
+            let nets = self.nets.as_ref().map_or(&[][..], |nets| nets.labels.as_slice());
+            let selected = self.manual_net.as_ref().map(ManualReferenceNet::id);
+            let net_label = if nets.is_empty() { "No registered nets on this board" } else { "Choose expected net…" };
+            let label = selected.and_then(|id| net_name(nets, id)).unwrap_or(net_label);
+            if let Some(net) = self.net_picker.show(ui, nets, selected, label) {
+                self.manual_net = ManualReferenceNet::choose(board, net);
+                self.notice = None;
+            }
+            let (index, layer) = layers.iter().enumerate().find(|(index, layer)| *index != signal && Some(layer.id) == self.manual_layer)?;
+            Choice::Manual { layer: layer.id, net: self.manual_net.as_ref()?.id(), above: index < signal }
+        };
+        choose_method(ui, &mut self.method);
+        Some(Submission::Track { track, choice, method: self.method })
+    }
+
+    /// The current Layout selection is the only nomination source. Checking never searches for a
+    /// nearby via or infers a profile from routing; eligibility and physical proof belong to the job.
+    fn transition_controls(&mut self, ui: &mut Ui, board: BoardView<'_>, signal_via: Uuid) -> Option<Submission> {
+        ui.label("Via transition");
+        let profiles = board.reference_intent().profiles();
+        if profiles.is_empty() {
+            ui.label(shell::dim("Save a reference profile in Board Setup before checking a via transition."));
+        } else {
+            choose_profile(ui, "reference_copper:transition:profile", None, profiles.iter(), &mut self.transition_profile);
+        }
+        if let Some(via) = self.return_via {
+            ui.label(shell::dim(format!("Nominated return via: {via}")));
+            if controls::named_button(ui, true, "Clear return via", "reference_copper:transition:return:clear").clicked() {
+                self.return_via = None;
+                self.notice = None;
+            }
+        } else {
+            ui.label(shell::dim("Optional: select and nominate a return via, then select the signal via."));
+        }
+        if controls::named_button(
+            ui,
+            self.return_via != Some(signal_via),
+            "Nominate selected via as return",
+            format!("reference_copper:transition:return:nominate:{signal_via}"),
+        )
+        .clicked()
+        {
+            self.return_via = Some(signal_via);
+            self.notice = None;
+        }
+        if let Some(via) = self.return_via {
+            if via == signal_via {
+                ui.label(shell::dim("Select a different via for the signal transition."));
+                return None;
+            }
+            if board.vias().binary_search_by_key(&via, |v| v.id).is_err() {
+                ui.label(shell::dim("The nominated via is gone. Clear it or nominate an existing via."));
+                return None;
+            }
+        }
+        let profile = self.transition_profile.filter(|id| board.reference_intent().profile(*id).is_some())?;
+        Some(Submission::Transition { signal_via, profile, return_via: self.return_via })
+    }
+
+    /// Draw both checks in the same card/queue and return only a current, chosen witness range.
+    pub(super) fn show(&mut self, ui: &Ui, area: Rect, session: &Session, board: BoardView<'_>, selection: Option<Selection>) -> Option<Location> {
         if !self.open {
             self.rect = Rect::NOTHING;
             return None;
         }
-        let track_layer = track.and_then(|id| board.tracks().binary_search_by_key(&id, |t| t.id).ok()).map(|index| board.tracks()[index].layer);
-        self.retain_selection(session, board);
-        let layers: Vec<_> = board
-            .setup()
-            .into_iter()
-            .flat_map(|setup| setup.copper_stack())
-            .filter_map(|stratum| board.setup()?.layers().iter().find(|layer| layer.id == stratum.layer))
-            .collect();
-        let signal_index = track_layer.and_then(|id| layers.iter().position(|layer| layer.id == id));
-        let selectable = board.reference_intent().profiles().iter().filter(|p| track_layer.is_some_and(|layer| p.signal(layer).is_some()));
-        let selected = self.profile.and_then(|id| selectable.clone().find(|p| p.id == id));
+        self.retain_selection(session, board, selection);
         let mut run = None;
         let mut cancel = false;
         let mut close = false;
         let mut focus = None;
-        let width = 320.;
-        let (rect, collapse) = workspace::floating_card_width(
-            ui,
-            ui.scope_id().with("reference_copper"),
-            "Reference copper",
-            area,
-            self.collapsed,
-            true,
-            width,
-            |ui| {
+        let (rect, collapse) =
+            workspace::floating_card_width(ui, ui.scope_id().with("reference_copper"), "Reference copper", area, self.collapsed, true, 320., |ui| {
                 properties::inspector_body(ui);
-                if selectable.clone().next().is_some() || self.profile.is_some() {
-                    let trigger = controls::Choice::from_id_salt("reference_profile")
-                        .selected_text(selected.map_or("Choose layer and net", |p| p.name.as_str()))
-                        .width(ui.available_width())
-                        .show_ui(ui, |ui| {
-                            let option = ui.selectable_value(&mut self.profile, None, "Choose layer and net");
-                            automation::publish(ui, &option, "reference_copper:profile:manual");
-                            for p in selectable {
-                                let option = ui.selectable_value(&mut self.profile, Some(p.id), &p.name);
-                                automation::publish(ui, &option, format!("reference_copper:profile:{}", p.id));
-                            }
-                        })
-                        .response;
-                    automation::publish(ui, &trigger, "reference_copper:profile");
-                }
-                let choice = if track.is_none() {
-                    ui.label(shell::dim("Select one straight track in Layout."));
-                    None
-                } else if let Some(id) = self.profile {
-                    if !board.reference_intent().profile(id).is_some_and(|p| p.signals.iter().any(|row| Some(row.signal_layer) == track_layer)) {
-                        ui.label(shell::dim("The chosen profile does not apply to this layer. Choose layer and net or another profile."));
-                        None
-                    } else {
-                        Some(Choice::Profile(id))
+                let (ready, check_label) = match selection {
+                    Some(Selection::Track { id, layer }) => (self.track_controls(ui, board, id, layer), "Check reference copper"),
+                    Some(Selection::Via(via)) => (self.transition_controls(ui, board, via), "Check via transition"),
+                    None => {
+                        ui.label(shell::dim("Select one straight track or via in Layout."));
+                        (None, "Check reference copper")
                     }
-                } else if let Some(signal) = signal_index {
-                    ui.label(shell::dim("Manual comparison, not an assigned signal requirement."));
-                    let layer_choice = layers.iter().enumerate().find(|(index, layer)| *index != signal && Some(layer.id) == self.manual_layer);
-                    pick(
-                        ui,
-                        "reference_copper:layer",
-                        layer_choice.map_or("Choose reference layer…", |(_, layer)| layer.name.as_str()),
-                        layers.iter().enumerate().filter(|(index, _)| *index != signal).map(|(_, layer)| (layer.id, layer.name.as_str())),
-                        &mut self.manual_layer,
-                    );
-                    self.refresh_nets(board);
-                    let nets = self.nets.as_ref().map_or(&[][..], |nets| nets.labels.as_slice());
-                    let selected = self.manual_net.as_ref().map(ManualReferenceNet::id);
-                    let net_label = if nets.is_empty() { "No registered nets on this board" } else { "Choose expected net…" };
-                    let label = selected.and_then(|id| net_name(nets, id)).unwrap_or(net_label);
-                    if let Some(net) = self.net_picker.show(ui, nets, selected, label) {
-                        self.manual_net = ManualReferenceNet::choose(board, net);
-                        self.notice = None;
-                    }
-                    layers.iter().enumerate().find(|(index, layer)| *index != signal && Some(layer.id) == self.manual_layer).and_then(
-                        |(index, layer)| self.manual_net.as_ref().map(|net| Choice::Manual { layer: layer.id, net: net.id(), above: index < signal }),
-                    )
-                } else {
-                    None
                 };
-                if choice.is_some() {
-                    choose_method(ui, &mut self.method);
-                }
-                let submitted = choice.map(|choice| (choice, self.method));
-                let ready = track.zip(choice);
                 ui.horizontal(|ui| {
-                    if controls::named_button(ui, ready.is_some() && !self.waiting, "Check reference copper", "reference_copper:check").clicked() {
+                    if controls::named_button(ui, ready.is_some() && !self.waiting, check_label, "reference_copper:check").clicked() {
                         run = ready;
                     }
                     if self.waiting && controls::named_button(ui, true, "Cancel", "reference_copper:cancel").clicked() {
@@ -337,102 +465,44 @@ impl State {
                 } else if let Some(notice) = &self.notice {
                     ui.label(shell::dim(notice));
                 }
-                if track.is_some()
-                    && self.result.as_ref().is_some_and(|(source, report)| {
-                        source.target() == board.target && source.is_current(session) && Some(report.track) == track && self.submitted == submitted
-                    })
-                {
-                    self.refresh_nets(board);
-                }
-                let Some((source, report)) = &self.result else { return };
-                let current = source.target() == board.target && source.is_current(session);
-                if !current {
+                let Some((source, _)) = &self.result else { return };
+                if source.target() != board.target || !source.is_current(session) {
                     ui.label(shell::dim("The board or fill changed. Check again before using the result."));
                     return;
                 }
-                if Some(report.track) != track || self.submitted != submitted {
+                if !self.matches_submission(selection) {
                     ui.label(shell::dim("Selection changed. Check again before using the result."));
                     return;
                 }
-                ui.label(shell::dim(match self.method {
-                    Method::ZoneFill => "Zone-fill coverage only; not an electrical return-path check.",
-                    Method::FinishedMaterial => "Modeled finished copper only; not an electrical return-path check.",
-                }));
-                let layers = board.layers();
-                let nets = self.nets.as_ref().map_or(&[][..], |nets| nets.labels.as_slice());
-                let display_net = |net| net_name(nets, net).map_or_else(|| net.to_string(), str::to_owned);
-                egui::ScrollArea::vertical().max_height(280.).id_salt("reference_copper_findings").show(ui, |ui| {
-                    for row in &report.references {
-                        let side = match row.side {
-                            Side::Above => "Above",
-                            Side::Below => "Below",
-                        };
-                        let layer =
-                            layers.iter().find(|layer| layer.id == row.reference.layer).map_or("Reference layer", |layer| layer.name.as_str());
-                        ui.label(format!("{side} · {layer}"));
-                        ui.label(shell::dim(format!("Expected net: {}", display_net(row.reference.net))));
-                        match &row.evidence {
-                            Evidence::Pending { reason } | Evidence::Unavailable { reason } => {
-                                ui.label(reason);
+                if matches!(selection, Some(Selection::Track { .. })) {
+                    self.refresh_nets(board);
+                }
+                let Some((_, report)) = self.result.as_ref() else { return };
+                let display_net = |net| {
+                    self.nets
+                        .as_ref()
+                        .filter(|nets| nets.basis.is_current(board))
+                        .and_then(|nets| net_name(&nets.labels, net))
+                        .map_or_else(|| net.to_string(), str::to_owned)
+                };
+                match report {
+                    CardReport::Track(report) => {
+                        ui.label(shell::dim(match self.method {
+                            Method::ZoneFill => "Zone-fill coverage only; not an electrical return-path check.",
+                            Method::FinishedMaterial => "Modeled finished copper only; not an electrical return-path check.",
+                        }));
+                        findings_scroll(ui, |ui| {
+                            for row in &report.references {
+                                show_reference(ui, board, row, "reference_copper", &display_net, &mut focus);
                             }
-                            Evidence::Evaluated { geometry } => {
-                                let finished = geometry.method == GeometryMethod::ProjectedTrackCapsuleFinishedMaterial;
-                                let label = match (geometry.state, geometry.method) {
-                                    (CoverageState::Covered, GeometryMethod::ProjectedTrackCapsuleFinishedMaterial) =>
-                                        "Covered by the requested net's modeled finished copper",
-                                    (CoverageState::Covered, _) => "Covered by the requested net's zone fill",
-                                    (CoverageState::Uncovered, GeometryMethod::ProjectedTrackCapsuleNoAuthoredZones) =>
-                                        "No authored zones on this reference layer. Draw a zone or review plane generation in Board Setup.",
-                                    (CoverageState::Uncovered, GeometryMethod::ProjectedTrackCapsuleFinishedMaterial) =>
-                                        "Expected finished copper is not proven under part of the track",
-                                    (CoverageState::Uncovered, _) => "Requested net's zone fill is missing under part of the track",
-                                    (CoverageState::Incomplete, _) => "Coverage work limit reached; no verdict",
-                                };
-                                ui.label(label);
-                                if let Some(basis) = geometry.net_basis {
-                                    ui.label(shell::dim(match basis {
-                                        NetBasis::AcceptedBoard => "Net assignments: accepted board connectivity",
-                                        NetBasis::LegacyLiveSchematic => "Net assignments: live schematic (no accepted board update)",
-                                    }));
-                                }
-                                if let Some(basis) = geometry.fill_basis {
-                                    ui.label(shell::dim(match basis {
-                                        FillBasis::NotRequiredNoAuthoredZones => "No zones authored on this layer; no fill consulted",
-                                        FillBasis::Ready => "Uses current retained zone fill",
-                                    }));
-                                }
-                                if !geometry.matching.is_empty() {
-                                    let floating = geometry.matching.iter().filter(|group| matches!(group.component, IslandComponent::Floating(_))).count();
-                                    ui.label(shell::dim(format!(
-                                        "Matching groups shown: {} touching modeled pad/track/via/arc copper, {floating} zone-only. No return anchor is proven.",
-                                        geometry.matching.len() - floating
-                                    )));
-                                }
-                                for (index, finding) in geometry.findings.iter().enumerate() {
-                                    let (label, zone) = match &finding.kind {
-                                        FindingKind::MissingExpected if finished => ("Show missing-copper range".into(), None),
-                                        FindingKind::MissingExpected => ("Show missing-fill range".into(), None),
-                                        FindingKind::WrongNet { net, zone } => (format!("Reveal {} zone", display_net(*net)), Some(*zone)),
-                                        FindingKind::NoZoneFill => ("Show no-fill range".into(), None),
-                                        FindingKind::OutsideStock => ("Show range outside board stock".into(), None),
-                                        FindingKind::DrillOpening { object } => (format!("Show drill opening · {object}"), None),
-                                        FindingKind::WrongNetCopper { net, .. } => (format!("Show {} copper", display_net(*net)), None),
-                                        FindingKind::UnresolvedCopper { .. } => ("Show copper with unresolved net".into(), None),
-                                    };
-                                    let handle = format!("reference_copper:locate:{}:{index}", row.reference.layer);
-                                    if controls::named_button(ui, true, label, handle).clicked() {
-                                        focus = Some(Location { bounds_nm: finding.bounds_nm, layer: row.reference.layer, zone });
-                                    }
-                                }
-                                if geometry.evidence_truncated {
-                                    ui.label(shell::dim("Some findings or matching groups were omitted."));
-                                }
-                            }
-                        }
+                        });
                     }
-                });
-            },
-        );
+                    CardReport::Transition(report) => {
+                        ui.label(shell::dim("Local copper evidence only; not an electrical return-path or signal-integrity check."));
+                        findings_scroll(ui, |ui| show_transition(ui, board, report, &display_net, &mut focus));
+                    }
+                }
+            });
         self.rect = rect;
         if cancel {
             self.cancel();
@@ -445,20 +515,208 @@ impl State {
             self.close();
             return None;
         }
-        if let Some((track, choice)) = run {
-            self.run(session, board.target, track, choice);
+        if let Some(submitted) = run {
+            self.run(session, board.target, submitted);
+            return None;
         }
         if focus.is_some() {
             self.focused = focus;
-        } else if self.result.as_ref().is_some_and(|(_, report)| Some(report.track) != track)
-            || self.submitted.is_some_and(|(choice, method)| {
-                method != self.method || !choice.matches(self.profile, self.manual_layer, self.manual_net.as_ref().map(ManualReferenceNet::id))
-            })
-        {
+        } else if !self.matches_submission(selection) {
             self.focused = None;
         }
         focus
     }
+}
+
+/// Both report kinds share the same bounded findings surface.
+fn findings_scroll(ui: &mut Ui, rows: impl FnOnce(&mut Ui)) {
+    egui::ScrollArea::vertical().max_height(280.).id_salt("reference_copper_findings").show(ui, rows);
+}
+
+/// Resolve only the addressed reference layer, never an inferred neighbor.
+fn layer_name(board: BoardView<'_>, id: Uuid) -> &str {
+    board.setup().and_then(|setup| setup.layers().iter().find(|layer| layer.id == id)).map_or("Reference layer", |layer| layer.name.as_str())
+}
+
+/// Render one projected track comparison and its exact engine findings, independent of whether
+/// the track was selected directly or is a transition leg.
+fn show_reference(
+    ui: &mut Ui,
+    board: BoardView<'_>,
+    row: &ResultRow,
+    prefix: &str,
+    display_net: &impl Fn(Uuid) -> String,
+    focus: &mut Option<Location>,
+) {
+    let side = match row.side {
+        Side::Above => "Above",
+        Side::Below => "Below",
+    };
+    ui.label(format!("{side} · {}", layer_name(board, row.reference.layer)));
+    ui.label(shell::dim(format!("Expected net: {}", display_net(row.reference.net))));
+    match &row.evidence {
+        Evidence::Pending { reason } | Evidence::Unavailable { reason } => {
+            ui.label(reason);
+        }
+        Evidence::Evaluated { geometry } => {
+            let finished = geometry.method == GeometryMethod::ProjectedTrackCapsuleFinishedMaterial;
+            let label = match (geometry.state, geometry.method) {
+                (CoverageState::Covered, GeometryMethod::ProjectedTrackCapsuleFinishedMaterial) => {
+                    "Covered by the requested net's modeled finished copper"
+                }
+                (CoverageState::Covered, _) => "Covered by the requested net's zone fill",
+                (CoverageState::Uncovered, GeometryMethod::ProjectedTrackCapsuleNoAuthoredZones) => {
+                    "No authored zones on this reference layer. Draw a zone or review plane generation in Board Setup."
+                }
+                (CoverageState::Uncovered, GeometryMethod::ProjectedTrackCapsuleFinishedMaterial) => {
+                    "Expected finished copper is not proven under part of the track"
+                }
+                (CoverageState::Uncovered, _) => "Requested net's zone fill is missing under part of the track",
+                (CoverageState::Incomplete, _) => "Coverage work limit reached; no verdict",
+            };
+            ui.label(label);
+            if let Some(basis) = geometry.net_basis {
+                ui.label(shell::dim(match basis {
+                    NetBasis::AcceptedBoard => "Net assignments: accepted board connectivity",
+                    NetBasis::LegacyLiveSchematic => "Net assignments: live schematic (no accepted board update)",
+                }));
+            }
+            if let Some(basis) = geometry.fill_basis {
+                ui.label(shell::dim(match basis {
+                    FillBasis::NotRequiredNoAuthoredZones => "No zones authored on this layer; no fill consulted",
+                    FillBasis::Ready => "Uses current retained zone fill",
+                }));
+            }
+            if !geometry.matching.is_empty() {
+                let floating = geometry.matching.iter().filter(|group| matches!(group.component, IslandComponent::Floating(_))).count();
+                ui.label(shell::dim(format!(
+                    "Matching groups shown: {} touching modeled pad/track/via/arc copper, {floating} zone-only. No return anchor is proven.",
+                    geometry.matching.len() - floating
+                )));
+            }
+            for (index, finding) in geometry.findings.iter().enumerate() {
+                let (label, zone) = match &finding.kind {
+                    FindingKind::MissingExpected if finished => ("Show missing-copper range".into(), None),
+                    FindingKind::MissingExpected => ("Show missing-fill range".into(), None),
+                    FindingKind::WrongNet { net, zone } => (format!("Reveal {} zone", display_net(*net)), Some(*zone)),
+                    FindingKind::NoZoneFill => ("Show no-fill range".into(), None),
+                    FindingKind::OutsideStock => ("Show range outside board stock".into(), None),
+                    FindingKind::DrillOpening { object } => (format!("Show drill opening · {object}"), None),
+                    FindingKind::WrongNetCopper { net, .. } => (format!("Show {} copper", display_net(*net)), None),
+                    FindingKind::UnresolvedCopper { .. } => ("Show copper with unresolved net".into(), None),
+                };
+                let handle = format!("{prefix}:locate:{}:{index}", row.reference.layer);
+                if controls::named_button(ui, true, label, handle).clicked() {
+                    *focus = Some(Location { bounds_nm: finding.bounds_nm, layer: row.reference.layer, zone });
+                }
+            }
+            if geometry.evidence_truncated {
+                ui.label(shell::dim("Some findings or matching groups were omitted."));
+            }
+        }
+    }
+}
+
+/// Present topology, local contact and each leg separately: none proves a complete return path.
+fn show_transition(
+    ui: &mut Ui,
+    board: BoardView<'_>,
+    report: &transition::Report,
+    display_net: &impl Fn(Uuid) -> String,
+    focus: &mut Option<Location>,
+) {
+    match &report.topology {
+        transition::Topology::Identified { signal_net, net_basis: transition::SignalNetBasis::AcceptedBoardModeledGroup } => {
+            ui.label("Two-layer signal transition identified");
+            ui.label(shell::dim(format!("Signal net: {} (accepted board copper group; terminal continuity not checked)", display_net(*signal_net))));
+        }
+        transition::Topology::Unsupported { reason } | transition::Topology::Unavailable { reason } => {
+            ui.label(reason);
+        }
+    }
+    use transition::ReturnContact;
+    let sides = match &report.return_contact {
+        ReturnContact::NotChecked => {
+            ui.label(shell::dim("Return-via contact not checked."));
+            None
+        }
+        ReturnContact::Unsupported { reason, .. } | ReturnContact::Unavailable { reason } => {
+            ui.label(reason);
+            None
+        }
+        ReturnContact::DirectBoth { sides } => {
+            ui.label("Nominated via directly contacts both local reference pieces.");
+            Some(sides)
+        }
+        ReturnContact::NotBridged { sides } => {
+            ui.label("Nominated via is separated from at least one local reference piece.");
+            Some(sides)
+        }
+        ReturnContact::Unproven { sides } => {
+            ui.label("Direct contact with both local reference pieces was not proven.");
+            Some(sides)
+        }
+    };
+    if let Some(sides) = sides {
+        for side in sides {
+            show_contact(ui, board, side, focus);
+        }
+    }
+    for leg in &report.legs {
+        ui.separator();
+        ui.label(format!("Signal leg · {}", layer_name(board, leg.signal_layer)));
+        if let Some(reason) = &leg.reason {
+            ui.label(reason);
+        }
+        let prefix = format!("reference_copper:transition:leg:{}", leg.track);
+        for row in &leg.references {
+            show_reference(ui, board, row, &prefix, display_net, focus);
+        }
+    }
+}
+
+/// The positive-area marker uses the actual contact bounds. Without contact, locate only the
+/// selected piece's local projection witness, not a hypothesized gap, point or current path.
+fn show_contact(ui: &mut Ui, board: BoardView<'_>, side: &transition::ContactSide, focus: &mut Option<Location>) {
+    let ReferenceTarget { layer, .. } = side.reference;
+    let (status, label, bounds_nm) = match &side.contact {
+        transition::Contact::PositiveArea { bounds_nm, .. } => ("Positive-area contact", "Show direct contact", *bounds_nm),
+        transition::Contact::Separated { .. } => ("Separated", "Show local reference copper", side.piece.projection_bounds_nm),
+        transition::Contact::Unproven => ("Contact unproven", "Show local reference copper", side.piece.projection_bounds_nm),
+    };
+    ui.label(shell::dim(format!("{} · {status}", layer_name(board, layer))));
+    let handle = format!("reference_copper:transition:return:locate:{}:{}:{layer}", side.track, side.side.as_str());
+    if controls::named_button(ui, true, label, handle).clicked() {
+        *focus = Some(Location { bounds_nm, layer, zone: Some(side.piece.zone) });
+    }
+}
+
+/// Reuse the bounded, board-local profile menu. Transitions require a saved profile, whereas
+/// straight tracks may explicitly switch back to a manual layer/net comparison.
+fn choose_profile<'a>(
+    ui: &mut Ui,
+    handle: &str,
+    manual: Option<&str>,
+    options: impl Iterator<Item = &'a ReferenceProfile> + Clone,
+    current: &mut Option<Uuid>,
+) {
+    let label =
+        current.and_then(|id| options.clone().find(|p| p.id == id)).map_or_else(|| manual.unwrap_or("Choose saved profile…"), |p| p.name.as_str());
+    let trigger = controls::Choice::from_id_salt(handle)
+        .selected_text(label)
+        .width(ui.available_width())
+        .show_ui(ui, |ui| {
+            if let Some(label) = manual {
+                let option = ui.selectable_value(current, None, label);
+                automation::publish(ui, &option, format!("{handle}:manual"));
+            }
+            for p in options {
+                let option = ui.selectable_value(current, Some(p.id), &p.name);
+                automation::publish(ui, &option, format!("{handle}:{}", p.id));
+            }
+        })
+        .response;
+    automation::publish(ui, &trigger, handle);
 }
 
 /// One explicit method choice changes only the next check, never the board or profile.

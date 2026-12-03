@@ -1220,7 +1220,8 @@ fn named_reference_copper_check_locates_and_rejects_a_stale_fill() {
     click_handle(&mut h, &locate);
     let state = h.state();
     let target = state.views.active.board.target.unwrap();
-    let region = state.views.active.board.reference_check.location(&state.session, target, Some(track)).unwrap();
+    let selection = Some(crate::board_reference_check::Selection::Track { id: track, layer: serde_json::from_value(back).unwrap() });
+    let region = state.views.active.board.reference_check.location(&state.session, target, selection).unwrap();
     assert_eq!(json!(region.layer), front);
     assert!(!state.views.active.board.hidden_layers.contains(front.as_str().unwrap()));
     assert!(region.bounds_nm[0] < region.bounds_nm[2]);
@@ -1233,7 +1234,7 @@ fn named_reference_copper_check_locates_and_rejects_a_stale_fill() {
     click_handle(&mut h, "reference_copper:method");
     click_handle(&mut h, "reference_copper:method:finished_material");
     let state = h.state();
-    assert!(state.views.active.board.reference_check.location(&state.session, target, Some(track)).is_none());
+    assert!(state.views.active.board.reference_check.location(&state.session, target, selection).is_none());
     assert!(command(&mut h, "ui.at", json!({"window":0,"handle":locate})).is_err());
     let mut finished_request = request.clone();
     finished_request["method"] = json!("finished_material");
@@ -1250,7 +1251,7 @@ fn named_reference_copper_check_locates_and_rejects_a_stale_fill() {
     }
     click_handle(&mut h, &locate);
     let state = h.state();
-    let marker = state.views.active.board.reference_check.location(&state.session, target, Some(track)).unwrap();
+    let marker = state.views.active.board.reference_check.location(&state.session, target, selection).unwrap();
     assert_eq!(json!(marker.bounds_nm), geometry["findings"][0]["bounds_nm"]);
     assert_eq!(state.session.revision(), revision);
     assert_eq!(encode_documents(state.session.snapshot().unwrap()).unwrap(), before);
@@ -1258,7 +1259,7 @@ fn named_reference_copper_check_locates_and_rejects_a_stale_fill() {
     click_handle(&mut h, "reference_copper:method:zone_fill");
     execute(&mut h, UNFILL_ZONES, json!({"board":board}));
     let state = h.state();
-    assert!(state.views.active.board.reference_check.location(&state.session, target, Some(track)).is_none());
+    assert!(state.views.active.board.reference_check.location(&state.session, target, selection).is_none());
     h.run();
     assert!(command(&mut h, "ui.at", json!({"window":0,"handle":locate})).is_err());
     let unfilled = execute(&mut h, CHECK, request.clone());
@@ -1283,6 +1284,210 @@ fn named_reference_copper_check_locates_and_rejects_a_stale_fill() {
         std::thread::yield_now();
     }
     assert!(command(&mut h, "ui.at", json!({"window":0,"handle":locate})).is_err());
+}
+
+/// Build the four-layer transition through authored commands, including an accepted signal-net
+/// route and two retained reference zones. The nominated via is not on either signal leg.
+fn transition_fixture(session: &mut pcbcraft_engine::Session) -> (uuid::Uuid, uuid::Uuid, uuid::Uuid, uuid::Uuid) {
+    use pcbcraft_engine::{
+        ADD_DRAWING, ADD_TRACKS, ADD_VIA, INITIALIZE_BOARD_SETUP, INITIALIZE_UPDATE_BASELINE, PLACE_FOOTPRINT, PLACE_SYMBOL, REFILL_ZONES,
+        SET_BOARD_SETUP, SET_FOOTPRINT_TRANSFORM, board::zones::ADD_ZONE, net_labels, nets,
+    };
+    let edit = |session: &mut pcbcraft_engine::Session, id, mut params: Value| {
+        if id != REFILL_ZONES {
+            params["expected_revision"] = json!(session.revision());
+        }
+        session.execute(id, &params).unwrap_or_else(|error| panic!("{id}: {error}"))
+    };
+    let point = |x_nm, y_nm| json!({"x_nm":x_nm,"y_nm":y_nm});
+    let rectangle = |x0, y0, x1, y1| [point(x0, y0), point(x1, y0), point(x1, y1), point(x0, y1)];
+    let project = session.inspect()["project"].clone();
+    let board = &project["boards"][0]["id"];
+    let sheet = &project["sheets"][0]["id"];
+    let scope = json!({"kind":"board","id":board});
+    edit(session, INITIALIZE_BOARD_SETUP, json!({"board":board,"copper_layers":4}));
+    let setup = session.inspect()["project"]["board"]["setup"].clone();
+    let layers: Vec<_> =
+        setup["stackup"]["strata"].as_array().unwrap().iter().filter(|row| row["kind"] == "copper").map(|row| &row["layer"]).collect();
+    let [front, plane_a, plane_b, back] = layers.as_slice() else { panic!("four copper layers expected") };
+    let outline = &setup["layers"].as_array().unwrap().iter().find(|row| row["purpose"] == "outline").unwrap()["id"];
+    edit(session, ADD_DRAWING, json!({"board":board,"layer":outline,"points":rectangle(0, 0, 30_000_000, 20_000_000),"closed":true}));
+    for (index, (x, y, pth)) in
+        [(5_000_000, 10_000_000, false), (25_000_000, 10_000_000, false), (7_000_000, 12_000_000, true)].into_iter().enumerate()
+    {
+        edit(session, PLACE_SYMBOL, json!({"sheet":sheet,"definition":"resistor","x_nm":0,"y_nm":index as i64 * 12_700_000}));
+        let current = session.inspect();
+        let reference = format!("R{}", index + 1);
+        let symbol = current["project"]["schematic"]["symbols"].as_array().unwrap().iter().find(|symbol| symbol["reference"] == reference).unwrap();
+        let center_x = x + if index == 1 {
+            525_000
+        } else if pth {
+            -1_270_000
+        } else {
+            -525_000
+        };
+        edit(
+            session,
+            PLACE_FOOTPRINT,
+            json!({"board":board,"sheet":sheet,"symbol":symbol["id"],"definition":if pth { "header-1x02-254" } else { "resistor-0402" },"mapping":{"1":"2","2":"1"},"x_nm":center_x,"y_nm":y}),
+        );
+        if index == 1 {
+            let placed = session.inspect();
+            let footprint =
+                placed["project"]["board"]["footprints"].as_array().unwrap().iter().find(|fp| fp["component"] == symbol["component_id"]).unwrap();
+            edit(
+                session,
+                SET_FOOTPRINT_TRANSFORM,
+                json!({"board":board,"footprint":footprint["id"],"x_nm":center_x,"y_nm":y,"rotation":0,"side":"back"}),
+            );
+        }
+        let pin = symbol["pins"].as_array().unwrap().iter().find(|pin| pin["number"] == "1").unwrap();
+        edit(
+            session,
+            net_labels::ADD,
+            json!({"sheet":sheet,"style":"local","name":if pth { "GND" } else { "SIG" },"x_nm":pin["x_nm"],"y_nm":pin["y_nm"]}),
+        );
+        if index != 0 {
+            edit(session, nets::PROMOTE, json!({"board":board,"sheet":sheet,"anchor":{"symbol":symbol["id"],"terminal":"1"}}));
+        }
+    }
+    let net_state = session.inspect();
+    let gnd = &net_state["project"]["net_registry"]["nets"].as_array().unwrap().iter().find(|net| net["name"] == "GND").unwrap()["id"];
+    edit(session, INITIALIZE_UPDATE_BASELINE, json!({"board":board}));
+    let signal_at = point(15_000_000, 10_000_000);
+    let nominee_at = point(15_000_000, 11_500_000);
+    edit(
+        session,
+        ADD_TRACKS,
+        json!({"board":board,"layer":front,"points":[point(5_000_000,10_000_000),signal_at,point(25_000_000,10_000_000)],"width_nm":250_000,"layer_changes":[{"at":1,"layer":back}],"via_diameter_nm":600_000,"via_drill_nm":300_000}),
+    );
+    for (layer, points) in
+        [(plane_a, rectangle(4_000_000, 9_000_000, 23_000_000, 13_000_000)), (plane_b, rectangle(12_000_000, 7_000_000, 27_000_000, 13_000_000))]
+    {
+        edit(
+            session,
+            ADD_ZONE,
+            json!({"board":board,"layer":layer,"net":gnd,"points":points,"options":{"connection":"solid","priority":0,"thermal_gap_nm":300_000,"spoke_width_nm":300_000,"min_island_area_nm2":0,"remove_unconnected_islands":false}}),
+        );
+    }
+    let net_target = json!({"kind":"persistent","project":project["id"],"scope":scope,"net":gnd});
+    edit(session, ADD_VIA, json!({"board":board,"at":nominee_at,"target":net_target,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    let profile = uuid::Uuid::from_u128(1);
+    edit(
+        session,
+        SET_BOARD_SETUP,
+        json!({"board":board,"setup":setup,"reference_intent":{"profiles":[{"id":profile,"name":"Signal references","signals":[{"signal_layer":front,"below":{"layer":plane_a,"net":gnd}},{"signal_layer":back,"above":{"layer":plane_b,"net":gnd}}]}]}}),
+    );
+    edit(session, REFILL_ZONES, json!({"board":board}));
+    let state = session.inspect();
+    let via_at = |at| {
+        serde_json::from_value(state["project"]["boards"][0]["vias"].as_array().unwrap().iter().find(|via| via["at"] == at).unwrap()["id"].clone())
+            .unwrap()
+    };
+    (serde_json::from_value(board.clone()).unwrap(), profile, via_at(signal_at), via_at(nominee_at))
+}
+
+/// Named native input selects a saved profile and explicit return via, locates engine evidence,
+/// preserves edit selection, and revokes its marker on a different selection or the same-revision unfill.
+#[test]
+fn named_reference_transition_uses_the_selected_vias_and_current_fill() {
+    use pcbcraft_engine::{UNFILL_ZONES, board::reference_check::transition::CHECK, persistence::encode_documents, schematic::Point};
+
+    let mut h = crate::tests::harness();
+    h.set_size(egui::vec2(1600., 1050.));
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    assert!(h.state().message.is_none());
+    let (board, profile, signal, nominee) = transition_fixture(&mut h.state_mut().session);
+    let revision = h.state().session.revision();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let request = json!({"board":board,"signal_via":signal,"return_via":nominee,"profile":profile,"expected_revision":revision});
+    let expected = h.state_mut().session.execute(CHECK, &request).unwrap();
+    let contact = &expected["reference_transition"]["return_contact"];
+    assert_eq!(contact["status"], "direct_both", "{expected}");
+    let side = &contact["sides"][0];
+    let layer = side["reference"]["layer"].as_str().unwrap();
+    let locate = format!("reference_copper:transition:return:locate:{}:{}:{layer}", side["track"].as_str().unwrap(), side["side"].as_str().unwrap());
+
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id().0;
+    h.state_mut().run_window_command(&ctx, "view.set_workspace", &json!({"view":view,"workspace":"board"})).unwrap();
+    h.state_mut().browser.open = false;
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.run();
+    let camera = &mut h.state_mut().views.active.camera;
+    camera.center_on(Point { x_nm: 15_000_000, y_nm: 10_000_000 });
+    camera.set_zoom(1.);
+    h.state_mut().views.active.board.set_layer(layer, false, Some(false));
+    h.run();
+    click_handle(&mut h, "tab:Analyze");
+    click_handle(&mut h, "toolbar:Checks:Reference copper");
+    // Opening Layout can switch document tabs; project through the now-visible board view.
+    let view = h.state().views.active.id().0;
+    let select = |h: &mut Harness<'_, PcbApp>, y_nm, via| {
+        let projected = project(h, view, 15_000_000, y_nm).unwrap();
+        assert_eq!(projected["uncovered"], true, "{projected}");
+        command(h, "ui.click", json!({"window":0,"layout":projected["layout"],"target":{"x":projected["x"],"y":projected["y"]}})).unwrap();
+        assert_eq!(finish(h)["state"], "completed");
+        h.run();
+        assert_eq!(h.state().views.active.board.tracks.selected, [via].into());
+    };
+    select(&mut h, 11_500_000, nominee);
+    let nominate = format!("reference_copper:transition:return:nominate:{nominee}");
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"reference_copper:transition:"})).unwrap();
+    assert!(handles["handles"].as_array().unwrap().iter().any(|entry| entry["name"] == nominate && entry["enabled"] == true), "{handles}");
+    click_handle(&mut h, &nominate);
+    select(&mut h, 10_000_000, signal);
+    let picker = "reference_copper:transition:profile";
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"reference_copper:check"})).unwrap_err().contains("disabled"));
+    click_handle(&mut h, picker);
+    click_handle(&mut h, &format!("{picker}:{profile}"));
+    let check_and_locate = |h: &mut Harness<'_, PcbApp>| {
+        click_handle(h, "reference_copper:check");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while command(h, "ui.at", json!({"window":0,"handle":locate})).is_err() {
+            assert!(Instant::now() < deadline, "Transition result did not expose expected contact location");
+            tick(h);
+            std::thread::yield_now();
+        }
+        click_handle(h, &locate);
+    };
+    check_and_locate(&mut h);
+    let location = |h: &Harness<'_, PcbApp>| {
+        let state = h.state();
+        let view = &state.views.active;
+        let target = view.board.target.unwrap();
+        let board = state.session.project().unwrap().board_view(target).unwrap();
+        view.board.reference_check.location(&state.session, target, PcbApp::reference_check_selection(&view.board, board))
+    };
+    let marker = location(&h).unwrap();
+    assert_eq!(json!(marker.bounds_nm), side["contact"]["bounds_nm"]);
+    assert_eq!(json!(marker.zone), side["piece"]["zone"]);
+    assert_eq!(marker.layer.to_string(), layer);
+    let view = &h.state().views.active;
+    assert!(!view.board.hidden_layers.contains(layer));
+    assert!(view.camera.shows(crate::board_canvas::reference_range_rect(&view.camera, egui::Rect::ZERO, marker.bounds_nm)));
+    assert_eq!(view.board.tracks.selected, [signal].into());
+
+    click_handle(&mut h, "reference_copper:transition:return:clear");
+    assert!(location(&h).is_none());
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":locate})).is_err());
+    select(&mut h, 11_500_000, nominee);
+    click_handle(&mut h, &nominate);
+    select(&mut h, 10_000_000, signal);
+    check_and_locate(&mut h);
+    assert!(location(&h).is_some());
+    select(&mut h, 11_500_000, nominee);
+    assert!(location(&h).is_none());
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":locate})).is_err());
+    select(&mut h, 10_000_000, signal);
+    check_and_locate(&mut h);
+    h.state_mut().session.execute(UNFILL_ZONES, &json!({"board":board})).unwrap();
+    assert!(location(&h).is_none());
+    h.run();
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":locate})).is_err());
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
 /// All prefix matches are actionable, and a real split invalidates even a still-active UUID.

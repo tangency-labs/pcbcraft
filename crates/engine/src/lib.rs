@@ -219,6 +219,7 @@ enum ParamKind {
     ReferenceIntent,
     ReviewReferenceBindings,
     ReferenceSides,
+    TransitionReferences,
     ReferenceCopperMethod,
     SilkscreenSettings,
     ZoneOptions,
@@ -512,6 +513,11 @@ impl ParamKind {
             Self::ReferenceIntent => board::reference_intent::ReferenceIntent::schema(),
             Self::ReviewReferenceBindings => board::reference_intent::ReferenceBinding::review_schema(),
             Self::ReferenceSides => board::reference_check::references_schema(),
+            Self::TransitionReferences => json!({
+                "type":"object", "minProperties":2, "maxProperties":2,
+                "propertyNames":{"format":"uuid","not":{"const":"00000000-0000-0000-0000-000000000000"}},
+                "additionalProperties":board::reference_check::references_schema(),
+            }),
             Self::ReferenceCopperMethod => json!({"type":"string","enum":["zone_fill","finished_material"],"default":"zone_fill"}),
             Self::SilkscreenSettings => json!({"type":"object","properties": {
                 "text_height_nm":{"type":"integer","minimum":1,"maximum":10_000_000},
@@ -1007,6 +1013,8 @@ impl ParamKind {
                 .map_err(|_| "must list distinct valid reference binding selectors"),
             Self::ReferenceSides if value.is_object() => Ok(()),
             Self::ReferenceSides => Err("must contain an above or below layer/net pair"),
+            Self::TransitionReferences if value.as_object().is_some_and(|rows| rows.len() == 2) => Ok(()),
+            Self::TransitionReferences => Err("must give reference sides for exactly two track UUID keys"),
             Self::ReferenceCopperMethod => match value.as_str() {
                 Some("zone_fill" | "finished_material") => Ok(()),
                 _ => Err("must be `zone_fill` or `finished_material`"),
@@ -1177,7 +1185,7 @@ impl Command {
         if self.id == sheet_split::SPLIT {
             schema["dependentRequired"] = json!({"x_nm":["y_nm"], "y_nm":["x_nm"]});
         }
-        if self.id == board::reference_check::CHECK {
+        if matches!(self.id, board::reference_check::CHECK | board::reference_check::transition::CHECK) {
             schema["oneOf"] = json!([{"required":["profile"]},{"required":["references"]}]);
         }
         if self.id == RESHAPE_TRACKS {
@@ -2533,6 +2541,34 @@ const CATALOG: &[Command] = &[
                 required: false,
                 summary: "Zone fill only (default), or modeled finished-layer copper including routed material. Neither qualifies an electrical return path.",
                 kind: ParamKind::ReferenceCopperMethod,
+            },
+            EXPECTED_REVISION,
+        ],
+    },
+    Command {
+        id: board::reference_check::transition::CHECK,
+        title: "Check Reference Transition",
+        summary: "Resolve both straight legs at one through via and check their reference copper. An optional nominated return via is checked for direct modeled contact, not impedance or signal integrity.",
+        params: &[
+            Param { required: true, ..BOARD },
+            Param { name: "signal_via", required: true, summary: "Selected signal through-via UUID on this board", kind: ParamKind::DrawingId },
+            Param {
+                name: "profile",
+                required: false,
+                summary: "One saved board reference profile for both legs; choose exactly one of profile or references",
+                kind: ParamKind::DrawingId,
+            },
+            Param {
+                name: "references",
+                required: false,
+                summary: "Explicit above/below layer-net sides per actual leg track UUID; choose exactly one of profile or references",
+                kind: ParamKind::TransitionReferences,
+            },
+            Param {
+                name: "return_via",
+                required: false,
+                summary: "Optional distinct return through-via UUID; omission leaves its contact unchecked",
+                kind: ParamKind::DrawingId,
             },
             EXPECTED_REVISION,
         ],
@@ -4370,6 +4406,7 @@ impl Session {
             | UNFILL_ZONES
             | board::fill::INSPECT_FILL
             | board::reference_check::CHECK
+            | board::reference_check::transition::CHECK
             | board::plane_zone::PREVIEW_PLANE_ZONE
             | board::plane_zone::APPLY_PLANE_ZONE
             | board::class_rules::ROUTE_RULES
@@ -4685,6 +4722,9 @@ impl Session {
         if id == board::reference_check::CHECK {
             return self.check_reference_copper(params);
         }
+        if id == board::reference_check::transition::CHECK {
+            return self.check_reference_transition(params);
+        }
         if id == board::plane_zone::PREVIEW_PLANE_ZONE {
             self.validate_project_command(id, params)?;
             return self.preview_plane_zone(params);
@@ -4871,7 +4911,15 @@ impl Session {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
         check_params(command, params)?;
         let check_copper_geometry = id.starts_with("pcb.")
-            && !matches!(id, INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY | EXPORT_FABRICATION | board::reference_check::CHECK);
+            && !matches!(
+                id,
+                INSPECT_LAYER_GROUPS
+                    | SET_OUTPUT_RECIPE
+                    | CHECK_ASSEMBLY
+                    | EXPORT_FABRICATION
+                    | board::reference_check::CHECK
+                    | board::reference_check::transition::CHECK
+            );
         if check_copper_geometry
             && !matches!(
                 id,
@@ -4935,6 +4983,7 @@ impl Session {
                 | UNFILL_ZONES
                 | board::fill::INSPECT_FILL
                 | board::reference_check::CHECK
+                | board::reference_check::transition::CHECK
                 | board::plane_zone::PREVIEW_PLANE_ZONE
                 | board::plane_zone::APPLY_PLANE_ZONE
                 | board::class_rules::ROUTE_RULES
@@ -5310,6 +5359,9 @@ impl Session {
             SET_SILKSCREEN => self.set_silkscreen(params)?,
             board::reference_check::CHECK => {
                 self.reference_check_job(params)?;
+            }
+            board::reference_check::transition::CHECK => {
+                self.reference_transition_job(params)?;
             }
             board::plane_zone::PREVIEW_PLANE_ZONE => {
                 self.preview_plane_zone(params)?;

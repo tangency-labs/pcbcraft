@@ -42,13 +42,14 @@ impl PcbApp {
         self.views.active.board.tracks.selected.iter().filter(move |id| tracks.binary_search_by_key(*id, |t| t.id).is_ok()).copied()
     }
 
-    /// The single straight track eligible for a reference check. Card actions and canvas
-    /// evidence share this gate so a gesture or a mixed/stale selection cannot keep a finding live.
+    /// Use the existing single-copper selection for the card and its canvas evidence. A gesture
+    /// or mixed/stale selection cannot submit a check or keep a finding live.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn reference_check_track(
+    pub(super) fn reference_check_selection(
         state: &crate::editor_view::BoardState,
         board: pcbcraft_engine::board::view::BoardView<'_>,
-    ) -> Option<uuid::Uuid> {
+    ) -> Option<crate::board_reference_check::Selection> {
+        use crate::board_reference_check::Selection;
         if !state.reference_check.open
             || state.tracks.selected.len() != 1
             || !state.selection.is_empty()
@@ -60,7 +61,11 @@ impl PcbApp {
             return None;
         }
         let id = *state.tracks.selected.first()?;
-        board.tracks().binary_search_by_key(&id, |track| track.id).ok().map(|_| id)
+        if let Ok(index) = board.tracks().binary_search_by_key(&id, |track| track.id) {
+            Some(Selection::Track { id, layer: board.tracks()[index].layer })
+        } else {
+            board.vias().binary_search_by_key(&id, |via| via.id).ok().map(|_| Selection::Via(id))
+        }
     }
 
     /// Merge the focused view's selected track segments through the shared `pcb.merge_tracks`
@@ -560,7 +565,7 @@ impl PcbApp {
             RibbonTool {
                 icon: ToolIcon::Drc,
                 label: "Reference copper",
-                description: "Find gaps in the selected track's reference zone fill",
+                description: "Check the selected track's reference copper or a selected via transition",
                 shortcut: "",
                 enabled,
                 active: self.views.active.board.reference_check.open,
@@ -787,7 +792,7 @@ impl PcbApp {
             reference: view
                 .board
                 .reference_check
-                .location(&self.session, project.target, Self::reference_check_track(&view.board, project))
+                .location(&self.session, project.target, Self::reference_check_selection(&view.board, project))
                 .filter(|location| !view.board.hidden_layers.contains(&location.layer.to_string())),
         };
         let pick = ui

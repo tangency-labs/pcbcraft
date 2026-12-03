@@ -234,6 +234,7 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                         | pcbcraft_engine::UNFILL_ZONES
                         | pcbcraft_engine::board::fill::INSPECT_FILL
                         | pcbcraft_engine::board::reference_check::CHECK
+                        | pcbcraft_engine::board::reference_check::transition::CHECK
                         | pcbcraft_engine::board::plane_zone::PREVIEW_PLANE_ZONE
                         | pcbcraft_engine::board::plane_zone::APPLY_PLANE_ZONE
                         | pcbcraft_engine::EXPORT_FABRICATION

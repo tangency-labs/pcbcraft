@@ -88,6 +88,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::route::PLAN_ROUTE
             | board::fill::INSPECT_FILL
             | board::reference_check::CHECK
+            | board::reference_check::transition::CHECK
             | board::plane_zone::PREVIEW_PLANE_ZONE
             | CHECK_DESIGN
             | CHECK_ASSEMBLY
