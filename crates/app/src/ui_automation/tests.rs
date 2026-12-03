@@ -230,7 +230,7 @@ fn an_open_dialog_is_named_by_inspection_and_the_live_refusal() {
     click_handle(&mut h, dialog["dismiss"].as_str().unwrap());
     assert!(inspected_dialog(&h).is_null());
     assert_eq!(h.state().session.revision(), revision);
-    command(&mut h, "project.rename", json!({"name": "Renamed", "expected_revision": revision})).unwrap();
+    command(&mut h, "project.rename", json!({"name": "Renamed"})).unwrap();
     assert_eq!(h.state().session.revision(), revision + 1);
 }
 
