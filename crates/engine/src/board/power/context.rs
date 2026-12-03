@@ -60,6 +60,20 @@ impl Session {
             ));
         }
         failed_pad_copper.require_complete(membership)?;
+        // The resistance graph models intact copper. Reuse the projected openings
+        // and their layer spans; an overlap can remove copper without severing it.
+        if geometry.items.iter().any(|item| item.mechanical)
+            && geometry
+                .items
+                .iter()
+                .enumerate()
+                .any(|(index, item)| item.intended_nets.contains(&membership) && geometry.mechanical_violation(index, 0))
+        {
+            return Err(CommandError::Unavailable(
+                "The selected net touches a non-plated opening (drill, slot, or recess) on a copper layer. This voltage-drop context assumes intact copper."
+                    .into(),
+            ));
+        }
         // The solver tests the actual region for contact, but its straight-track
         // split location uses gap_midpoint, which returns only the region anchor.
         if geometry

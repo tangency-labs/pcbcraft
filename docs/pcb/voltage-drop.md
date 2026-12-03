@@ -40,10 +40,11 @@ with authored zones, placed net ties, or unsupported pad copper. This includes
 pad copper that failed to compile and analytic pad outlines whose track
 junctions the resistive model cannot locate. The workflow also refuses a board
 when the shared post-machining checks find an unsupported recess, such as one
-that can disconnect a pad from its plated barrel. These checks do not establish
-that a recess leaves nearby tracks intact. Check any machined area near the
-route separately before relying on a result. The explicit query below retains
-its existing behavior and limitations.
+that can disconnect a pad from its plated barrel. It also refuses a target net
+whose modeled copper touches a projected non-plated drill, slot, or recess on
+any of its copper layers: the solver assumes intact copper and cannot estimate
+partial material removal. This check is not a substitute for DRC or fabrication
+review. The explicit query below retains its existing behavior and limitations.
 
 ## Method
 

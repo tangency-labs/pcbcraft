@@ -931,6 +931,69 @@ mod command {
             }
         }
 
+        /// The pilot clears the entire route, but a front counterbore removes the full
+        /// thickness of a remote segment on the selected net. Its back-side counterpart
+        /// and an equally deep but distant front cut do not affect the route.
+        #[test]
+        fn voltage_drop_context_rejects_mechanical_contact_on_the_target_net() {
+            use crate::{
+                board::{
+                    definition::{CircularNpth, USER_ARTWORK_FORMAT},
+                    drc::{Kind, Rules},
+                    post_machining::Operation,
+                    power::VOLTAGE_DROP_CONTEXT,
+                    user_artwork::LocalSide,
+                },
+                schematic::Point,
+            };
+            use std::sync::Arc;
+
+            let (mut session, source, load, target, _) = routed_path();
+            let board = view(&session).target.board;
+            let tracks = view(&session).tracks();
+            let crossed = tracks.iter().find(|track| track.start.y_nm == track.end.y_nm).unwrap();
+            let selected = tracks.iter().find(|track| track.id != crossed.id).unwrap().id;
+            let params = json!({"board":board,"track":selected});
+            let crossed_id = crossed.id.to_string();
+            // All three placements share the definition. A quarter-point keeps
+            // every repeated opening away from the two vertical end segments.
+            let center = Point { x_nm: (3 * crossed.start.x_nm + crossed.end.x_nm) / 4, y_nm: crossed.start.y_nm + 330_000 };
+            let original = session.snapshot().unwrap();
+            let baseline = session.execute(VOLTAGE_DROP_CONTEXT, &params).unwrap();
+            for (side, offset, cut) in [(LocalSide::Mounting, 0, true), (LocalSide::Opposite, 0, false), (LocalSide::Mounting, -2_000_000, false)] {
+                let mut snapshot = original.clone();
+                let physical = Arc::make_mut(&mut Arc::make_mut(&mut snapshot).board);
+                let placed = &physical.footprints()[0];
+                let key = placed.key().unwrap();
+                assert_eq!((placed.rotation, placed.bottom), (0, false));
+                let local = Point { x_nm: center.x_nm - placed.x_nm, y_nm: center.y_nm + offset - placed.y_nm };
+                let definition = Arc::make_mut(physical.definitions.get_mut(&key).unwrap());
+                definition.format = USER_ARTWORK_FORMAT.into();
+                definition.non_plated_holes.push(CircularNpth {
+                    center: local,
+                    diameter_nm: 400_000,
+                    machining: vec![Operation::Counterbore { side, diameter_nm: 1_000_000, depth_nm: 300_000 }],
+                });
+                session.open_snapshot(snapshot);
+                view(&session).require_post_machining_support().unwrap();
+                let design = view(&session).check_design(Rules { clearance_nm: 0, ..Rules::default() });
+                assert_eq!(design.violations.iter().any(|v| v.kind == Kind::Clearance && v.items.contains(&crossed_id)), cut);
+                let before = session.snapshot().unwrap();
+                let revision = session.revision();
+                let context = session.execute(VOLTAGE_DROP_CONTEXT, &params);
+                if cut {
+                    let error = context.expect_err("must refuse a remote segment cut by a non-plated recess");
+                    assert!(matches!(error, crate::CommandError::Unavailable(ref reason) if reason.contains("non-plated opening")), "{error}");
+                } else {
+                    assert_eq!(context.unwrap()["voltage_drop_context"], baseline["voltage_drop_context"]);
+                }
+                let standalone = drop_query(&mut session, &target, &source, &[(load.clone(), "0.5")]).unwrap();
+                assert_eq!(standalone["voltage_drop"]["status"], "calculated");
+                assert_eq!(session.revision(), revision);
+                assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+            }
+        }
+
         /// The outer pad centers of the chosen net, for building routes.
         fn outer_centers(session: &crate::Session) -> (usize, crate::schematic::Point, crate::schematic::Point) {
             let (membership, pads, _) = net_pads(session);
