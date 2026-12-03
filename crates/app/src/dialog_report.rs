@@ -92,6 +92,9 @@ impl Blocker {
     }
 }
 
+/// A dialog's stable kind, optional title and optional dismiss target.
+type Description = (&'static str, Option<&'static str>, Option<Cow<'static, str>>);
+
 /// Kind, title and dismiss target of an open dialog, or `None` when no dialog is open.
 /// The match is exhaustive so that a new dialog cannot ship without a stable kind.
 ///
@@ -100,7 +103,7 @@ impl Blocker {
 /// than close: `copper_pour` cancels the running pour (derived fill only, no project edit),
 /// `board_color` and `agent` return to the Rules or Preferences dialog they were opened from,
 /// and `library_pin_table` names Discard while its discard question replaces the footer.
-fn describe(dialog: &Dialog) -> Option<(&'static str, Option<&'static str>, Option<Cow<'static, str>>)> {
+fn describe(dialog: &Dialog) -> Option<Description> {
     Some(match dialog {
         Dialog::None => return None,
         Dialog::NoConnects(_) => ("no_connect_check", Some("No-connect check"), fixed(dialog_target!("no_connect_check", "close"))),
