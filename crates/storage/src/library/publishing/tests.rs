@@ -255,3 +255,21 @@ fn create_uses_an_empty_chosen_folder_and_refuses_an_occupied_one() {
     // A second library cannot be created in the folder the first one now fills.
     assert!(create(&empty, &manifest).is_err());
 }
+
+/// A chosen empty folder whose parent may be written and entered but not listed still becomes
+/// the library: nothing new is added to the parent, so it is not opened (#728 review).
+#[cfg(unix)]
+#[test]
+fn create_in_an_empty_folder_does_not_need_a_readable_parent() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().join("drop-box");
+    let chosen = parent.join("MCU");
+    std::fs::create_dir_all(&chosen).unwrap();
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o300)).unwrap();
+    let manifest = new_library("mcu", "MCU", "MIT OR Apache-2.0").unwrap();
+    let result = create(&chosen, &manifest);
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    result.unwrap();
+    assert!(chosen.join("library.json").is_file());
+}
