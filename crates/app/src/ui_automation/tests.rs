@@ -1284,6 +1284,9 @@ fn named_reference_copper_check_locates_and_rejects_a_stale_fill() {
         std::thread::yield_now();
     }
     assert!(command(&mut h, "ui.at", json!({"window":0,"handle":locate})).is_err());
+    h.get_by_label("Manual comparison — no schematic rule checked.");
+    h.get_by_label("Zone fill only. Finished openings and return connections are not checked.");
+    h.get_by_label("Retained zone fill spans the whole projection.");
     let group = &result["reference_copper"]["references"][0]["geometry"]["matching"][0];
     let kind = if group["component"].get("copper").is_some() { "copper" } else { "zone-only" };
     let wire_kind = if kind == "copper" { "copper" } else { "floating" };
@@ -1476,6 +1479,9 @@ fn named_reference_transition_uses_the_selected_vias_and_current_fill() {
         click_handle(h, &locate);
     };
     check_and_locate(&mut h);
+    h.get_by_label("Two straight end contacts found in ordinary routed copper.");
+    h.get_by_label("Filled-zone branches and full signal topology were not checked.");
+    h.get_by_label("Net-assignment source: accepted board. Terminal continuity was not checked.");
     let location = |h: &Harness<'_, PcbApp>| {
         let state = h.state();
         let view = &state.views.active;

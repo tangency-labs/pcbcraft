@@ -14,13 +14,22 @@ mod tests;
 /// Compare the straight legs of a selected through via and optionally test a nominated return via.
 pub const CHECK: &str = "pcb.check_reference_transition";
 
-/// Supported two-leg geometry is independent of coverage and nominated return contact.
+/// Local signal-leg identification is independent of coverage and nominated return contact.
 #[derive(Debug, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum Topology {
-    Identified { signal_net: Uuid, net_basis: SignalNetBasis },
+    Identified { signal_net: Uuid, net_basis: SignalNetBasis, scope: TopologyScope },
     Unsupported { reason: String },
     Unavailable { reason: String },
+}
+
+/// Which copper the check considered when identifying the two signal legs.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TopologyScope {
+    /// Two straight end legs in the ordinary copper model; filled-zone branches and complete
+    /// signal topology are not evaluated.
+    OrdinaryRoutedCopperOnly,
 }
 
 /// Net identity is inferred from the accepted-board material group, not a terminal continuity test.
@@ -251,7 +260,11 @@ impl Job {
         match self.stage {
             0 => match self.discover_legs() {
                 Ok(prepared) => {
-                    report.topology = Topology::Identified { signal_net: prepared.signal_net, net_basis: SignalNetBasis::AcceptedBoardModeledGroup };
+                    report.topology = Topology::Identified {
+                        signal_net: prepared.signal_net,
+                        net_basis: SignalNetBasis::AcceptedBoardModeledGroup,
+                        scope: TopologyScope::OrdinaryRoutedCopperOnly,
+                    };
                     self.prepared = Some(prepared);
                 }
                 Err(error) => {

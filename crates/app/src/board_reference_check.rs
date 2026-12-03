@@ -622,16 +622,21 @@ impl State {
                 };
                 match report {
                     CardReport::Track(report) => {
-                        ui.label(shell::dim(match self.method {
-                            Method::ZoneFill => "Zone-fill coverage only; not an electrical return-path check.",
-                            Method::FinishedMaterial => "Modeled finished copper only; not an electrical return-path check.",
-                        }));
+                        ui.label(if report.profile.is_some() {
+                            "Selected board profile — no schematic rule checked."
+                        } else {
+                            "Manual comparison — no schematic rule checked."
+                        });
+                        ui.label(match self.method {
+                            Method::ZoneFill => "Zone fill only. Finished openings and return connections are not checked.",
+                            Method::FinishedMaterial => "Modeled finished copper only. Return connections are not checked.",
+                        });
                         if let Some(shared) = shared_zone_component(&report.references) {
-                            ui.label(shell::dim(if shared {
-                                "Both sides are covered by the same modeled fill group."
+                            ui.label(if shared {
+                                "Same modeled fill group on both sides. Finished connectivity is not verified."
                             } else {
-                                "The sides are covered by different modeled fill groups."
-                            }));
+                                "Different modeled fill groups. Finished connectivity is not verified."
+                            });
                         }
                         findings_scroll(ui, |ui| {
                             for row in &report.references {
@@ -723,9 +728,9 @@ fn show_reference(
             let finished = geometry.method == GeometryMethod::ProjectedTrackCapsuleFinishedMaterial;
             let label = match (geometry.state, geometry.method) {
                 (CoverageState::Covered, GeometryMethod::ProjectedTrackCapsuleFinishedMaterial) => {
-                    "Covered by the requested net's modeled finished copper"
+                    "Modeled finished copper spans the whole projection."
                 }
-                (CoverageState::Covered, _) => "Covered by the requested net's zone fill",
+                (CoverageState::Covered, _) => "Retained zone fill spans the whole projection.",
                 (CoverageState::Uncovered, GeometryMethod::ProjectedTrackCapsuleNoAuthoredZones) => {
                     "No authored zones on this reference layer. Draw a zone or review plane generation in Board Setup."
                 }
@@ -738,8 +743,8 @@ fn show_reference(
             ui.label(label);
             if let Some(basis) = geometry.net_basis {
                 ui.label(shell::dim(match basis {
-                    NetBasis::AcceptedBoard => "Net assignments: accepted board connectivity",
-                    NetBasis::LegacyLiveSchematic => "Net assignments: live schematic (no accepted board update)",
+                    NetBasis::AcceptedBoard => "Net-assignment source: accepted board",
+                    NetBasis::LegacyLiveSchematic => "Net-assignment source: live schematic (no accepted board update)",
                 }));
             }
             if let Some(basis) = geometry.fill_basis {
@@ -750,7 +755,7 @@ fn show_reference(
             }
             for (index, finding) in geometry.findings.iter().enumerate() {
                 let (label, zone) = match &finding.kind {
-                    FindingKind::MissingExpected if finished => ("Show missing-copper range".into(), None),
+                    FindingKind::MissingExpected if finished => ("Show expected-copper deficit".into(), None),
                     FindingKind::MissingExpected => ("Show missing-fill range".into(), None),
                     FindingKind::WrongNet { net, zone } => (format!("Reveal {} zone", display_net(*net)), Some(*zone)),
                     FindingKind::NoZoneFill => ("Show no-fill range".into(), None),
@@ -782,8 +787,10 @@ fn show_matching_groups(ui: &mut Ui, layer: Uuid, prefix: &str, geometry: &Cover
     controls::named_collapsing(ui, &handle, &title, false, None, handle.clone(), |ui| {
         for group in &geometry.matching {
             let (kind, id, detail) = match group.component {
-                IslandComponent::Copper(id) => ("copper", id, "touches modeled pad, track, via or arc copper"),
-                IslandComponent::Floating(id) => ("zone-only", id, "no modeled pad, track, via or arc copper"),
+                IslandComponent::Copper(id) => {
+                    ("copper", id, "Fill model includes pad, track, via or arc copper; finished connectivity is not verified.")
+                }
+                IslandComponent::Floating(id) => ("zone-only", id, "Fill model includes zones only; finished connectivity is not verified."),
             };
             let button = format!("Show {kind} group {id}");
             if controls::named_button(ui, true, button, format!("{handle}:{kind}:{id}")).on_hover_text(detail).clicked() {
@@ -803,9 +810,15 @@ fn show_transition(
     focus: &mut Option<Location>,
 ) {
     match &report.topology {
-        transition::Topology::Identified { signal_net, net_basis: transition::SignalNetBasis::AcceptedBoardModeledGroup } => {
-            ui.label("Two-layer signal transition identified");
-            ui.label(shell::dim(format!("Signal net: {} (accepted board copper group; terminal continuity not checked)", display_net(*signal_net))));
+        transition::Topology::Identified {
+            signal_net,
+            net_basis: transition::SignalNetBasis::AcceptedBoardModeledGroup,
+            scope: transition::TopologyScope::OrdinaryRoutedCopperOnly,
+        } => {
+            ui.label("Two straight end contacts found in ordinary routed copper.");
+            ui.label("Filled-zone branches and full signal topology were not checked.");
+            ui.label(shell::dim(format!("Signal net (schematic name or UUID): {}", display_net(*signal_net))));
+            ui.label(shell::dim("Net-assignment source: accepted board. Terminal continuity was not checked."));
         }
         transition::Topology::Unsupported { reason } | transition::Topology::Unavailable { reason } => {
             ui.label(reason);

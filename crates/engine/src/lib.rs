@@ -2548,7 +2548,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::reference_check::transition::CHECK,
         title: "Check Reference Transition",
-        summary: "Resolve both straight legs at one through via and check their reference copper. An optional nominated return via is checked for direct modeled contact, not impedance or signal integrity.",
+        summary: "Identify two straight end contacts in ordinary routed copper at one through via; filled-zone branches are not checked. Compare each leg's reference copper and optionally check a nominated return via for local modeled contact.",
         params: &[
             Param { required: true, ..BOARD },
             Param { name: "signal_via", required: true, summary: "Selected signal through-via UUID on this board", kind: ParamKind::DrawingId },

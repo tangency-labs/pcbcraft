@@ -83,9 +83,10 @@ impl<'a> LocalMaterial<'a> {
         Ok(Self { view, geometry, stock, plated, plated_owners, recesses, canceled })
     }
 
-    /// Discover the actual local contact set before applying any caller reference choices.
+    /// Discover local contacts in the ordinary copper model before applying caller reference choices.
     /// More than two identities, two on one layer, non-end attachments and unsupported adjacent
-    /// copper are not an admitted two-leg topology. All track contact uses the drilled annulus.
+    /// copper prevent identifying the two legs. Track contact uses the drilled annulus. Retained
+    /// zones are not checked here, so this does not rule out filled-zone branches.
     pub(in crate::board) fn signal_legs(&self, via: &Via) -> Result<Legs<'a>, Failure> {
         let mut budget = Budget::new(MAX_PROOF_BOOLEANS, Some(self.canceled));
         let via_node = self.via_node(via)?;

@@ -107,8 +107,8 @@ pub struct ZoneFill {
     pub clearance_nm: i64,
 }
 
-/// One physical component of the completed fill graph. IDs are local to this result,
-/// not stable model identities and not a statement about a high-frequency return path.
+/// A modeled group in the completed fill graph. IDs are local to this result and give neither
+/// stable identity nor proof of finished copper continuity or an electrical return path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IslandComponent {

@@ -195,6 +195,49 @@ fn separate_direct_witness_from_full_projection_and_global_connectivity() {
     assert_eq!(fixture.run()["return_contact"]["status"], "direct_both");
 }
 
+/// A real same-net branch through a retained pour is outside the signal-leg identification scope.
+/// The command must still preserve the ordinary legs and independent nominated return contacts.
+#[test]
+fn filled_signal_branch_does_not_expand_topology_scope() {
+    let mut fixture = fixture();
+    let board = view(&fixture.session).target.board;
+    let project = fixture.session.project().unwrap();
+    let sig = fixture.nets[0];
+    let target = json!({"kind":"persistent","project":project.id,"scope":project.net_scope(),"net":sig});
+    let remote = (10_000_000, 8_000_000);
+    edit(
+        &mut fixture.session,
+        "pcb.add_via",
+        json!({"board":board,"at":point(remote),"target":target,"via_diameter_nm":600_000,"via_drill_nm":300_000}),
+    );
+    let remote = view(&fixture.session).vias().iter().find(|via| (via.at.x_nm, via.at.y_nm) == remote).unwrap().id;
+    let remote_has_pad = |session: &Session| {
+        let via = view(session).inspect_vias().into_iter().find(|row| row["id"] == json!(remote)).unwrap();
+        via["connected_to_pad"].as_bool().unwrap()
+    };
+    fixture.refill();
+    assert!(!remote_has_pad(&fixture.session));
+    let before = fixture.run();
+    assert_eq!(
+        before["topology"],
+        json!({"status":"identified","signal_net":sig,"net_basis":"accepted_board_modeled_group","scope":"ordinary_routed_copper_only"})
+    );
+    assert_eq!(before["return_contact"]["status"], "direct_both", "{before:#}");
+
+    edit(
+        &mut fixture.session,
+        "pcb.add_zone",
+        json!({"board":board,"layer":fixture.layers[0],"target":target,"points":rectangle(9_000_000,7_500_000,15_400_000,10_400_000),"options":{
+            "connection":"solid","priority":0,"thermal_gap_nm":300_000,"spoke_width_nm":300_000,"min_island_area_nm2":0,"remove_unconnected_islands":false}}),
+    );
+    fixture.refill();
+    assert!(remote_has_pad(&fixture.session), "the added pour must connect the remote SIG via to a pad");
+    let after = fixture.run();
+    assert_eq!(after["topology"], before["topology"]);
+    assert_eq!(after["legs"], before["legs"]);
+    assert_eq!(after["return_contact"], before["return_contact"]);
+}
+
 /// At the exact L3 stock-side boundary and 1 nm outside it, input geometry may touch or
 /// separate but must not prove positive-area contact through Boolean snap tolerance.
 #[test]
