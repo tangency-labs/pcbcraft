@@ -304,6 +304,54 @@ fn what_would_change_connections_refuses_the_whole_file() {
     assert!(refused(&place("T:R", "R1", 0.0, 0.0, 45, "")).contains("quarter turn"));
 }
 
+/// Every diagonal wire piece is named in one refusal, in file order (#834).
+#[test]
+fn every_diagonal_wire_is_named_in_file_order() {
+    let refused = |items: &str| match import(&file(items), "x") {
+        Err(CommandError::InvalidParams(message)) => message,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+    // Listed out of coordinate order, so file order is what the message must follow; the
+    // second wire's diagonal piece follows a straight one.
+    let items =
+        [wire(&[(20.32, 5.08), (22.86, 7.62)]), wire(&[(0.0, 10.16), (2.54, 10.16), (5.08, 12.7)]), wire(&[(10.16, 0.0), (7.62, 2.54)])].concat();
+    let message = refused(&items);
+    let lines: Vec<&str> = message.lines().filter(|line| line.contains("diagonal")).collect();
+    assert_eq!(
+        lines,
+        ["- a wire at (20.32 mm, 5.08 mm) is diagonal", "- a wire at (2.54 mm, 10.16 mm) is diagonal", "- a wire at (10.16 mm, 0.00 mm) is diagonal",],
+        "{message}"
+    );
+}
+
+/// More diagonal pieces than a refusal names: the first 20 are named, the rest counted (#834).
+#[test]
+fn diagonal_wires_past_the_refusal_cap_are_counted() {
+    let items: String = (0..25).map(|i| wire(&[(2.54 * i as f64, 0.0), (2.54 * i as f64 + 2.54, 2.54)])).collect();
+    let message = match import(&file(&items), "x") {
+        Err(CommandError::InvalidParams(message)) => message,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+    let named: Vec<&str> = message.lines().filter(|line| line.contains("diagonal")).collect();
+    assert_eq!(named.len(), 20, "{message}");
+    assert_eq!(named[0], "- a wire at (0.00 mm, 0.00 mm) is diagonal");
+    assert_eq!(named[19], "- a wire at (48.26 mm, 0.00 mm) is diagonal");
+    assert_eq!(message.lines().last(), Some("- and 5 more"), "{message}");
+}
+
+/// A diagonal wire is refused together with the file's other reasons, such as a bus (#834).
+#[test]
+fn diagonal_wires_are_refused_with_other_reasons() {
+    let items = ["(bus (pts (xy 0 20) (xy 5 20)))".to_owned(), wire(&[(0.0, 0.0), (2.54, 2.54)])].concat();
+    let message = match import(&file(&items), "x") {
+        Err(CommandError::InvalidParams(message)) => message,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+    assert!(message.contains("buses"), "{message}");
+    assert!(message.contains("- a wire at (0.00 mm, 0.00 mm) is diagonal"), "{message}");
+    assert!(!message.contains("more"), "{message}");
+}
+
 /// Preserve the direct contact both on its own and when a wire branches from it.
 #[test]
 fn touching_pins_stay_connected_after_save_and_reopen() {
