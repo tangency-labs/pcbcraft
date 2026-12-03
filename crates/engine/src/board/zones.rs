@@ -295,9 +295,11 @@ impl ZoneValidation {
     }
 }
 impl Project {
-    /// Report historical net state instead of silently redirecting a zone after a merge or split.
+    /// Report the exact canonical net state without following merge or split successors.
     pub fn zone_net_state(&self, net: Uuid) -> &'static str {
-        match self.net_registry.record(net).map(|r| &r.state) {
+        let records = &self.net_registry.records;
+        let state = records.binary_search_by_key(&net, |record| record.id).ok().map(|index| &records[index].state);
+        match state {
             Some(State::Active {}) => "active",
             Some(State::Ambiguous { .. }) => "ambiguous",
             Some(State::Retired { .. }) => "retired",

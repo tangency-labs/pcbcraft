@@ -1574,6 +1574,33 @@ mod checker_tests {
         eprintln!("reference check smoke: admission={admission:?} max_poll={poll:?} elapsed={elapsed:?} stale_retirement={retirement:?}");
     }
 
+    /// A named profile and a disposable target with the same pairs use the same native worker
+    /// and headless geometry. The disposable response must not imply a saved signal binding.
+    #[test]
+    fn deferred_manual_reference_uses_the_same_geometry_as_headless() {
+        use pcbcraft_engine::board::reference_check;
+        let (mut app, ctx, original) = reference_fixture();
+        let profile = app.session.execute(reference_check::CHECK, &original).unwrap();
+        let reference = &profile["reference_copper"]["references"][0];
+        let side = reference["side"].as_str().unwrap();
+        let params = json!({"board":original["board"],"track":original["track"],"expected_revision":original["expected_revision"],
+            "references":{(side):reference["reference"]}});
+        let before = app.session.snapshot().unwrap();
+        let expected = app.session.execute(reference_check::CHECK, &params).unwrap();
+        assert!(expected["reference_copper"].get("profile").is_none());
+        assert_eq!(expected["reference_copper"]["references"], profile["reference_copper"]["references"]);
+        let current = app.live_control.as_ref().unwrap().current();
+        let (request, reply) = Request::local(
+            json!({"method":"engine.execute","params":{"command":reference_check::CHECK,"inspect":false,"params":params}}),
+            Instant::now() + Duration::from_secs(10),
+            current,
+        );
+        app.start_remote_check(&ctx, request, false);
+        drain(&mut app, &ctx);
+        assert_eq!(reply.try_recv().unwrap()["result"], expected);
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+    }
+
     /// Deferred MCP reports preserve the existing response shape and never block a later edit.
     /// Revoked endpoints, deadlines and changed snapshots produce errors rather than stale passes.
     #[test]

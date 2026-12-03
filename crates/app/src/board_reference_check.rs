@@ -13,9 +13,56 @@ use pcbcraft_engine::{
         view::{BoardTarget, BoardView},
         work::Source,
     },
-    schematic::Point,
 };
+use serde_json::{Value, json};
 use uuid::Uuid;
+
+/// Conservative region to reveal, never a claim about the point at its center.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Location {
+    pub bounds_nm: [f64; 4],
+    pub layer: Uuid,
+    pub zone: Option<Uuid>,
+}
+
+/// A disposable selection is not a saved signal requirement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Choice {
+    Profile(Uuid),
+    Manual { layer: Uuid, net: Uuid, above: bool },
+}
+
+impl Choice {
+    /// Both entries submit the same engine command, requiring exactly one source.
+    fn request(self, session: &Session, board: BoardTarget, track: Uuid) -> Value {
+        let mut params = json!({"board":board.board,"track":track,"expected_revision":session.revision()});
+        match self {
+            Self::Profile(profile) => params["profile"] = json!(profile),
+            Self::Manual { layer, net, above } => {
+                params["references"] = json!({});
+                params["references"][if above { "above" } else { "below" }] = json!({"layer":layer,"net":net});
+            }
+        }
+        params
+    }
+
+    /// Compare the actual disposable controls before drawing a retained finding.
+    fn matches(self, profile: Option<Uuid>, layer: Option<Uuid>, net: Option<Uuid>) -> bool {
+        match self {
+            Self::Profile(id) => profile == Some(id),
+            Self::Manual { layer: id, net: expected, .. } => profile.is_none() && layer == Some(id) && net == Some(expected),
+        }
+    }
+}
+
+/// Searchable net labels captured once for the board's current authored revision.
+#[derive(Debug)]
+struct NetLabels {
+    board: BoardTarget,
+    opening: u64,
+    revision: u64,
+    labels: Vec<(Uuid, String)>,
+}
 
 /// Native Layout card: choice, running job and the authority of its last completed result.
 #[derive(Debug)]
@@ -24,12 +71,18 @@ pub(super) struct State {
     pub rect: Rect,
     collapsed: bool,
     profile: Option<Uuid>,
+    manual_layer: Option<Uuid>,
+    manual_net: Option<Uuid>,
+    /// Labels are presentation only; never recalculate the net graph on every painted frame.
+    nets: Option<NetLabels>,
+    submitted: Option<Choice>,
+    net_search: String,
     queue: Queue<Job>,
     generation: u64,
     waiting: bool,
     result: Option<(Source, Report)>,
     notice: Option<String>,
-    focused: Option<Point>,
+    focused: Option<Location>,
 }
 
 impl Default for State {
@@ -40,6 +93,11 @@ impl Default for State {
             rect: Rect::NOTHING,
             collapsed: false,
             profile: None,
+            manual_layer: None,
+            manual_net: None,
+            nets: None,
+            submitted: None,
+            net_search: String::new(),
             queue: Queue::default(),
             generation: 0,
             waiting: false,
@@ -90,13 +148,12 @@ impl State {
     }
 
     /// Capture one request from the current board/view instead of retaining a mutable draft.
-    fn run(&mut self, session: &Session, board: BoardTarget, track: Uuid, profile: Uuid) {
+    fn run(&mut self, session: &Session, board: BoardTarget, track: Uuid, choice: Choice) {
         self.focused = None;
         self.result = None;
         self.notice = None;
-        match session
-            .reference_check_job(&serde_json::json!({"board":board.board,"track":track,"profile":profile,"expected_revision":session.revision()}))
-        {
+        self.submitted = Some(choice);
+        match session.reference_check_job(&choice.request(session, board, track)) {
             Ok(job) => {
                 self.generation = self.generation.wrapping_add(1);
                 self.queue.submit(Request { id: self.generation, job });
@@ -114,25 +171,77 @@ impl State {
         self.focused = None;
     }
 
-    /// Active view markers are derived from a current result, never from old geometry or a label.
-    pub(super) fn marker(&self, session: &Session, board: BoardTarget) -> Option<Point> {
-        let (source, _) = self.result.as_ref()?;
-        (self.open && source.target() == board && source.is_current(session)).then_some(self.focused).flatten()
+    /// A range overlay is available only for the same source, track and chosen requirement.
+    pub(super) fn location(&self, session: &Session, board: BoardTarget, track: Option<Uuid>) -> Option<Location> {
+        let (source, report) = self.result.as_ref()?;
+        (self.open
+            && source.target() == board
+            && source.is_current(session)
+            && Some(report.track) == track
+            && self.submitted.is_some_and(|choice| choice.matches(self.profile, self.manual_layer, self.manual_net)))
+        .then_some(self.focused)
+        .flatten()
     }
 
-    /// Draw an ordinary results card and return a current location to center on, without editing.
-    pub(super) fn show(&mut self, ui: &Ui, area: Rect, session: &Session, board: BoardView<'_>, track: Option<Uuid>) -> Option<Point> {
+    /// Refresh readable net choices once per source; retain exact IDs and disambiguate duplicate names.
+    fn refresh_nets(&mut self, session: &Session, board: BoardView<'_>) {
+        let stamp = (board.target, session.history_root_revision(), session.revision());
+        if self.nets.as_ref().is_some_and(|previous| (previous.board, previous.opening, previous.revision) == stamp) {
+            return;
+        }
+        if self.nets.as_ref().is_some_and(|previous| (previous.board, previous.opening) != (stamp.0, stamp.1)) {
+            self.profile = None;
+            self.manual_layer = None;
+            self.manual_net = None;
+            self.net_search.clear();
+        }
+        let names = board
+            .inspect_zone_nets()
+            .ok()
+            .map(|registry| {
+                let rows = crate::board_net_choice::net_choices(&registry);
+                let mut counts = std::collections::BTreeMap::new();
+                for row in &rows {
+                    *counts.entry(&row.label).or_insert(0usize) += 1;
+                }
+                rows.iter()
+                    .filter_map(|row| {
+                        let id = row.id?;
+                        let label = if counts.get(&row.label).copied().unwrap_or_default() > 1 {
+                            format!("{} · {id}", row.label)
+                        } else {
+                            row.label.clone()
+                        };
+                        Some((id, label))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.nets = Some(NetLabels { board: stamp.0, opening: stamp.1, revision: stamp.2, labels: names });
+    }
+
+    /// Draw a read-only result and return the chosen extent, never a guessed point.
+    pub(super) fn show(&mut self, ui: &Ui, area: Rect, session: &Session, board: BoardView<'_>, track: Option<Uuid>) -> Option<Location> {
         if !self.open {
             self.rect = Rect::NOTHING;
             return None;
         }
         let track_layer = track.and_then(|id| board.tracks().binary_search_by_key(&id, |t| t.id).ok()).map(|index| board.tracks()[index].layer);
-        let profiles = board.reference_intent().profiles();
-        let selected = self.profile.and_then(|id| profiles.iter().find(|p| p.id == id));
+        self.refresh_nets(session, board);
+        let layers: Vec<_> = board
+            .setup()
+            .into_iter()
+            .flat_map(|setup| setup.copper_stack())
+            .filter_map(|stratum| board.setup()?.layers().iter().find(|layer| layer.id == stratum.layer))
+            .collect();
+        let signal_index = track_layer.and_then(|id| layers.iter().position(|layer| layer.id == id));
+        let selectable = board.reference_intent().profiles().iter().filter(|p| track_layer.is_some_and(|layer| p.signal(layer).is_some()));
+        let selected = self.profile.and_then(|id| selectable.clone().find(|p| p.id == id));
         let mut run = None;
+        let mut cancel = false;
         let mut close = false;
         let mut focus = None;
-        let width = if area.width() < 600. { area.width() } else { 320. };
+        let width = 320.;
         let (rect, collapse) = workspace::floating_card_width(
             ui,
             ui.scope_id().with("reference_copper"),
@@ -143,14 +252,14 @@ impl State {
             width,
             |ui| {
                 properties::inspector_body(ui);
-                if profiles.is_empty() {
-                    ui.label("Add a reference profile in Board Setup → Reference planes.");
-                } else {
+                if selectable.clone().next().is_some() || self.profile.is_some() {
                     let trigger = controls::Choice::from_id_salt("reference_profile")
-                        .selected_text(selected.map_or("Choose a reference profile", |p| p.name.as_str()))
+                        .selected_text(selected.map_or("Choose layer and net", |p| p.name.as_str()))
                         .width(ui.available_width())
                         .show_ui(ui, |ui| {
-                            for p in profiles {
+                            let option = ui.selectable_value(&mut self.profile, None, "Choose layer and net");
+                            automation::publish(ui, &option, "reference_copper:profile:manual");
+                            for p in selectable {
                                 let option = ui.selectable_value(&mut self.profile, Some(p.id), &p.name);
                                 automation::publish(ui, &option, format!("reference_copper:profile:{}", p.id));
                             }
@@ -158,19 +267,49 @@ impl State {
                         .response;
                     automation::publish(ui, &trigger, "reference_copper:profile");
                 }
-                let mapping = self.profile.and_then(|id| profiles.iter().find(|p| p.id == id));
-                let ready = mapping.zip(track).filter(|(p, _)| track_layer.is_some_and(|layer| p.signal(layer).is_some()));
-                if track.is_none() {
+                let nets = self.nets.as_ref().map_or(&[][..], |nets| nets.labels.as_slice());
+                let net_name = |net: Uuid| nets.iter().find(|(id, _)| *id == net).map_or_else(|| net.to_string(), |(_, name)| name.clone());
+                let choice = if track.is_none() {
                     ui.label(shell::dim("Select one straight track in Layout."));
-                } else if mapping.is_some() && ready.is_none() {
-                    ui.label(shell::dim("The profile has no references for this signal layer."));
-                }
+                    None
+                } else if let Some(id) = self.profile {
+                    if !board.reference_intent().profile(id).is_some_and(|p| p.signals.iter().any(|row| Some(row.signal_layer) == track_layer)) {
+                        ui.label(shell::dim("The chosen profile does not apply to this layer. Choose layer and net or another profile."));
+                        None
+                    } else {
+                        Some(Choice::Profile(id))
+                    }
+                } else if let Some(signal) = signal_index {
+                    ui.label(shell::dim("Manual comparison, not an assigned signal requirement."));
+                    let layer_choice = layers.iter().enumerate().find(|(index, layer)| *index != signal && Some(layer.id) == self.manual_layer);
+                    pick(
+                        ui,
+                        "reference_copper:layer",
+                        layer_choice.map_or("Choose reference layer…", |(_, layer)| layer.name.as_str()),
+                        layers.iter().enumerate().filter(|(index, _)| *index != signal).map(|(_, layer)| (layer.id, layer.name.as_str())),
+                        &mut self.manual_layer,
+                    );
+                    let net_choice = self.manual_net.map(net_name);
+                    pick_net(ui, net_choice.as_deref().unwrap_or("Choose expected net…"), nets, &mut self.net_search, &mut self.manual_net);
+                    layers.iter().enumerate().find(|(index, layer)| *index != signal && Some(layer.id) == self.manual_layer).and_then(
+                        |(index, layer)| {
+                            self.manual_net.filter(|id| nets.iter().any(|(net, _)| net == id)).map(|net| Choice::Manual {
+                                layer: layer.id,
+                                net,
+                                above: index < signal,
+                            })
+                        },
+                    )
+                } else {
+                    None
+                };
+                let ready = track.zip(choice);
                 ui.horizontal(|ui| {
                     if controls::named_button(ui, ready.is_some() && !self.waiting, "Check reference copper", "reference_copper:check").clicked() {
-                        run = ready.map(|(profile, track)| (track, profile.id));
+                        run = ready;
                     }
                     if self.waiting && controls::named_button(ui, true, "Cancel", "reference_copper:cancel").clicked() {
-                        self.cancel();
+                        cancel = true;
                     }
                     if controls::named_button(ui, true, "Close", "reference_copper:close").clicked() {
                         close = true;
@@ -187,8 +326,8 @@ impl State {
                     ui.label(shell::dim("The board or fill changed. Check again before using the result."));
                     return;
                 }
-                if Some(report.track) != track || Some(report.profile) != self.profile {
-                    ui.label(shell::dim("Selection changed. Check this track and profile to show its result."));
+                if Some(report.track) != track || self.submitted != choice {
+                    ui.label(shell::dim("Selection changed. Check again before using the result."));
                     return;
                 }
                 ui.label(shell::dim("Zone-fill coverage only; not a high-frequency return-path check."));
@@ -202,14 +341,16 @@ impl State {
                         let layer =
                             layers.iter().find(|layer| layer.id == row.reference.layer).map_or("Reference layer", |layer| layer.name.as_str());
                         ui.label(format!("{side} · {layer}"));
-                        ui.label(shell::dim(format!("Expected net: {}", row.reference.net)));
+                        ui.label(shell::dim(format!("Expected net: {}", net_name(row.reference.net))));
                         match &row.evidence {
-                            Evidence::Unavailable { reason } => {
+                            Evidence::Pending { reason } | Evidence::Unavailable { reason } => {
                                 ui.label(reason);
                             }
                             Evidence::Evaluated { geometry } => {
                                 let label = match geometry.state {
                                     CoverageState::Covered => "Covered by the requested net's zone fill",
+                                    CoverageState::Uncovered if matches!(geometry.method, pcbcraft_engine::board::fill::coverage::Method::ProjectedTrackCapsuleNoAuthoredZones) =>
+                                        "No authored zones on this reference layer. Draw a zone or review plane generation in Board Setup.",
                                     CoverageState::Uncovered => "Requested net's zone fill is missing under part of the track",
                                     CoverageState::Incomplete => "Coverage work limit reached; no verdict",
                                 };
@@ -222,17 +363,14 @@ impl State {
                                     )));
                                 }
                                 for (index, finding) in geometry.findings.iter().enumerate() {
-                                    let (label, detail) = match &finding.kind {
-                                        FindingKind::MissingExpected => ("Locate missing reference fill", None),
-                                        FindingKind::WrongNet { net, zone } => ("Locate other-net zone fill", Some(format!("Actual net: {net}\nZone: {zone}"))),
-                                        FindingKind::NoZoneFill => ("Locate absence of zone fill", None),
+                                    let (label, zone) = match &finding.kind {
+                                        FindingKind::MissingExpected => ("Show missing-fill range".to_owned(), None),
+                                        FindingKind::WrongNet { net, zone } => (format!("Reveal {} zone", net_name(*net)), Some(*zone)),
+                                        FindingKind::NoZoneFill => ("Show no-fill range".to_owned(), None),
                                     };
                                     let handle = format!("reference_copper:locate:{}:{index}", row.reference.layer);
-                                    let response = controls::named_button(ui, true, label, handle);
-                                    let response = if let Some(detail) = detail { response.on_hover_text(detail) } else { response };
-                                    if response.clicked() {
-                                        let [x0, y0, x1, y1] = finding.bounds_nm;
-                                        focus = Some(Point { x_nm: ((x0 + x1) * 0.5).round() as i64, y_nm: ((y0 + y1) * 0.5).round() as i64 });
+                                    if controls::named_button(ui, true, label, handle).clicked() {
+                                        focus = Some(Location { bounds_nm: finding.bounds_nm, layer: row.reference.layer, zone });
                                     }
                                 }
                                 if geometry.evidence_truncated {
@@ -245,6 +383,9 @@ impl State {
             },
         );
         self.rect = rect;
+        if cancel {
+            self.cancel();
+        }
         if collapse {
             self.collapsed = !self.collapsed;
         }
@@ -252,14 +393,57 @@ impl State {
             self.close();
             return None;
         }
-        if let Some((track, profile)) = run {
-            self.run(session, board.target, track, profile);
+        if let Some((track, choice)) = run {
+            self.run(session, board.target, track, choice);
         }
         if focus.is_some() {
             self.focused = focus;
-        } else if self.result.as_ref().is_some_and(|(_, report)| Some(report.track) != track || Some(report.profile) != self.profile) {
+        } else if self.result.as_ref().is_some_and(|(_, report)| Some(report.track) != track)
+            || self.submitted.is_some_and(|choice| !choice.matches(self.profile, self.manual_layer, self.manual_net))
+        {
             self.focused = None;
         }
         focus
     }
+}
+
+/// Reuse the native picker row and publish the exact UUID choice, independent of its visible label.
+fn pick<'a>(ui: &mut Ui, handle: &str, label: &str, options: impl IntoIterator<Item = (Uuid, &'a str)>, current: &mut Option<Uuid>) {
+    let response = controls::Choice::from_id_salt(handle)
+        .selected_text(label)
+        .width(ui.available_width())
+        .show_ui(ui, |ui| {
+            for (id, name) in options {
+                let option = ui.selectable_value(current, Some(id), name);
+                automation::publish(ui, &option, format!("{handle}:{id}"));
+            }
+        })
+        .response;
+    automation::publish(ui, &response, handle);
+}
+
+/// Keep the number of painted net rows bounded, including for a board with many named nets.
+fn pick_net(ui: &mut Ui, label: &str, nets: &[(Uuid, String)], search: &mut String, current: &mut Option<Uuid>) {
+    let response = controls::Choice::from_id_salt("reference_copper:net")
+        .selected_text(label)
+        .width(ui.available_width())
+        .show_ui(ui, |ui| {
+            if nets.len() > 12 {
+                properties::named_text(ui, "Find net", search, "reference_copper:net:search");
+            }
+            let query = if nets.len() > 12 { search.trim().to_lowercase() } else { String::new() };
+            let mut matching = nets.iter().filter(|(_, name)| query.is_empty() || name.to_lowercase().contains(&query)).peekable();
+            if matching.peek().is_none() {
+                ui.label(shell::dim(if nets.is_empty() { "No registered nets on this board." } else { "No matching nets." }));
+            }
+            for (id, name) in matching.by_ref().take(12) {
+                let option = ui.selectable_value(current, Some(*id), name);
+                automation::publish(ui, &option, format!("reference_copper:net:{id}"));
+            }
+            if matching.next().is_some() {
+                ui.label(shell::dim("More matches. Refine the net name."));
+            }
+        })
+        .response;
+    automation::publish(ui, &response, "reference_copper:net");
 }

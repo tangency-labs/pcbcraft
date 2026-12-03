@@ -42,6 +42,27 @@ impl PcbApp {
         self.views.active.board.tracks.selected.iter().filter(move |id| tracks.binary_search_by_key(*id, |t| t.id).is_ok()).copied()
     }
 
+    /// The single straight track eligible for a reference check. Card actions and canvas
+    /// evidence share this gate so a gesture or a mixed/stale selection cannot keep a finding live.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn reference_check_track(
+        state: &crate::editor_view::BoardState,
+        board: pcbcraft_engine::board::view::BoardView<'_>,
+    ) -> Option<uuid::Uuid> {
+        if !state.reference_check.open
+            || state.tracks.selected.len() != 1
+            || !state.selection.is_empty()
+            || state.reference.selected.is_some()
+            || state.zones.any_selected()
+            || state.drawing.any_selected()
+            || crate::board_clipboard::busy(state)
+        {
+            return None;
+        }
+        let id = *state.tracks.selected.first()?;
+        board.tracks().binary_search_by_key(&id, |track| track.id).ok().map(|_| id)
+    }
+
     /// Merge the focused view's selected track segments through the shared `pcb.merge_tracks`
     /// command. Like other canvas copper edits, it is validated by background copper preparation
     /// and published as one undo step; refusals appear in the status bar.
@@ -717,6 +738,7 @@ impl PcbApp {
     /// All board panes use the shared grid display preference without changing their cameras.
     /// Rejected drawing creation restores its captured gesture so the user can correct it.
     /// An accepted zone creation renews its armed net choice for the next outline only.
+    /// Only the current reference result for this view can supply a range to the canvas.
     pub(super) fn board_pane(&mut self, ui: &mut Ui, id: ViewId) {
         let navigation_enabled = ui.is_enabled()
             && (crate::IN_BROWSER || ui.input(|input| input.focused))
@@ -759,11 +781,14 @@ impl PcbApp {
             return;
         };
         let markers = view.board.drc.markers(view.board.target);
-        #[cfg(not(target_arch = "wasm32"))]
-        let markers = {
-            let mut markers = markers;
-            markers.extend(view.board.reference_check.marker(&self.session, project.target).map(|point| (point, true)));
-            markers
+        let overlays = crate::board_canvas::Overlays {
+            drc: &markers,
+            #[cfg(not(target_arch = "wasm32"))]
+            reference: view
+                .board
+                .reference_check
+                .location(&self.session, project.target, Self::reference_check_track(&view.board, project))
+                .filter(|location| !view.board.hidden_layers.contains(&location.layer.to_string())),
         };
         let pick = ui
             .push_id(view.widget_id(), |ui| {
@@ -788,7 +813,7 @@ impl PcbApp {
                         self.preferences.board_grid_style,
                         &label,
                         &view.inspection,
-                        &markers,
+                        overlays,
                         self.preferences.units,
                     )
                 })

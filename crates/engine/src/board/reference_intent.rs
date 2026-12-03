@@ -7,7 +7,10 @@ use super::{
     setup::{self, BoardSetup},
     view::BoardView,
 };
-use crate::nets::{Registry, State};
+use crate::nets::{
+    Registry, State,
+    intent::{split_counts, splits_in},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -61,6 +64,100 @@ impl ReferenceProfile {
     /// Find a mapping by exact signal layer ID; no fallback to adjacent layers or board defaults.
     pub fn signal(&self, layer: Uuid) -> Option<&SignalReferences> {
         self.signals.iter().find(|row| row.signal_layer == layer)
+    }
+}
+
+/// A reference layer's direction in physical copper order.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReferenceSide {
+    Above,
+    Below,
+}
+
+impl ReferenceSide {
+    /// The reference must be strictly on this side of the signal, not on the same layer.
+    pub(super) fn includes(self, signal_position: usize, reference_position: usize) -> bool {
+        match self {
+            Self::Above => reference_position < signal_position,
+            Self::Below => reference_position > signal_position,
+        }
+    }
+
+    /// Stable direction spelling used by authoring and inspection.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Above => "above",
+            Self::Below => "below",
+        }
+    }
+}
+
+/// Address one authored reference binding, not every use of its net.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ReferenceBinding {
+    PlaneDefault { layer: Uuid },
+    ProfileSide { profile: Uuid, signal_layer: Uuid, side: ReferenceSide },
+}
+
+impl ReferenceBinding {
+    /// Bound selector and native baseline rows by the maximum possible authored bindings.
+    const MAX_BINDINGS: usize = setup::MAX_COPPER + ReferenceIntent::MAX_PROFILES * (2 * setup::MAX_COPPER - 2);
+
+    /// Describe the optional Setup Preview/Apply selector list; the engine derives lineage itself.
+    pub(crate) fn review_schema() -> Value {
+        let id = crate::non_nil_uuid_schema();
+        json!({"type":"array","maxItems":Self::MAX_BINDINGS,"uniqueItems":true,
+            "description":"Explicitly reaffirm the current net lineage of these unchanged saved reference bindings. New or changed bindings attest their selected active net automatically. Omit to preserve the prior review of every unchanged binding.",
+            "items":{"oneOf":[
+                {"type":"object","additionalProperties":false,"required":["kind","layer"],"properties":{"kind":{"const":"plane_default"},"layer":id}},
+                {"type":"object","additionalProperties":false,"required":["kind","profile","signal_layer","side"],"properties":{
+                    "kind":{"const":"profile_side"},"profile":id,"signal_layer":id,"side":{"enum":["above","below"]}}}
+            ]}
+        })
+    }
+
+    /// Validate and canonicalize the selector list without consulting a live board.
+    pub(crate) fn parse_reviews(value: &Value) -> Result<Vec<Self>, String> {
+        let values =
+            value.as_array().filter(|values| values.len() <= Self::MAX_BINDINGS).ok_or("Expected a bounded list of reference bindings to review.")?;
+        let mut bindings = values.iter().map(Self::deserialize).collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())?;
+        if bindings.iter().any(|binding| match *binding {
+            Self::PlaneDefault { layer } => layer.is_nil(),
+            Self::ProfileSide { profile, signal_layer, .. } => profile.is_nil() || signal_layer.is_nil(),
+        }) {
+            return Err("Reference binding IDs must be non-nil.".into());
+        }
+        bindings.sort_unstable();
+        if bindings.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err("A reference binding may only be reaffirmed once per request.".into());
+        }
+        Ok(bindings)
+    }
+}
+
+/// Current authority of one saved reference choice. `Split` requires explicit review even if
+/// the UUID still resolves to an active branch; inactive nets must be replaced or cleared.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReferenceBindingState {
+    Ready,
+    Split,
+    Ambiguous,
+    Retired,
+    Missing,
+}
+
+impl ReferenceBindingState {
+    /// Stable single-word reason for tools and command diagnostics.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Split => "split",
+            Self::Ambiguous => "ambiguous",
+            Self::Retired => "retired",
+            Self::Missing => "missing",
+        }
     }
 }
 
@@ -160,6 +257,34 @@ impl ReferenceIntent {
         self.profiles.binary_search_by_key(&id, |row| row.id).ok().map(|i| &self.profiles[i])
     }
 
+    /// Return the exact target of a board-local binding, without resolving or substituting nets.
+    pub fn binding_target(&self, binding: ReferenceBinding) -> Option<ReferenceTarget> {
+        match binding {
+            ReferenceBinding::PlaneDefault { layer } => self.plane_default(layer).map(|net| ReferenceTarget { layer, net }),
+            ReferenceBinding::ProfileSide { profile, signal_layer, side } => {
+                let mapping = self.profile(profile)?.signal(signal_layer)?;
+                match side {
+                    ReferenceSide::Above => mapping.above,
+                    ReferenceSide::Below => mapping.below,
+                }
+            }
+        }
+    }
+
+    /// Enumerate authored binding addresses and targets, in the same order as their native keys.
+    fn bindings(&self) -> impl Iterator<Item = (ReferenceBinding, ReferenceTarget)> + '_ {
+        self.plane_defaults
+            .iter()
+            .map(|&PlaneDefault { layer, net }| (ReferenceBinding::PlaneDefault { layer }, ReferenceTarget { layer, net }))
+            .chain(self.profiles.iter().flat_map(|profile| {
+                profile.signals.iter().flat_map(|mapping| {
+                    [(ReferenceSide::Above, mapping.above), (ReferenceSide::Below, mapping.below)].into_iter().filter_map(|(side, target)| {
+                        Some((ReferenceBinding::ProfileSide { profile: profile.id, signal_layer: mapping.signal_layer, side }, target?))
+                    })
+                })
+            }))
+    }
+
     /// Check exact layer membership and physical side against the candidate stack. Read/save
     /// pass no prior intent and permit reserved historical nets; edits pass prior intent and
     /// permit inactive identities only in the exact same default or profile/signal/side binding.
@@ -181,12 +306,14 @@ impl ReferenceIntent {
                 let context = || format!("reference profile {} for signal layer {}", profile.id, row.signal_layer);
                 let signal = position(row.signal_layer).map_err(|e| format!("{}: {e}", context()))?;
                 let old = before.and_then(|profile| profile.signal(row.signal_layer));
-                for (target, retained, above) in [(row.above, old.and_then(|old| old.above), true), (row.below, old.and_then(|old| old.below), false)]
-                {
+                for (target, retained, direction) in [
+                    (row.above, old.and_then(|old| old.above), ReferenceSide::Above),
+                    (row.below, old.and_then(|old| old.below), ReferenceSide::Below),
+                ] {
                     let Some(target) = target else { continue };
-                    let side = if above { "above" } else { "below" };
+                    let side = direction.as_str();
                     let reference = position(target.layer).map_err(|e| format!("{} ({side}): {e}", context()))?;
-                    if reference == signal || (reference < signal) != above {
+                    if !direction.includes(signal, reference) {
                         return Err(format!("{}: reference layer {} must be {side} its signal layer", context(), target.layer));
                     }
                     let unchanged = previous.is_none() || Some(target) == retained;
@@ -218,11 +345,143 @@ impl ReferenceIntent {
     }
 }
 
-/// Require exact canonical identity, never follow a renamed label, ambiguity branch, or successor.
+/// Native-only record that attests the current registry lineage at an exact binding. An absent
+/// row means zero known split branches, so unsplit/pre-follow-up documents remain readable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReviewedLineage {
+    binding: ReferenceBinding,
+    splits_seen: u32,
+}
+
+/// The board snapshot owns last-reviewed lineage next to the editable choices. Only the latter
+/// are exposed to Setup editors; updates attest from the addressed registry, not caller claims.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "StoredIntentRecords")]
+pub(crate) struct StoredReferenceIntent {
+    intent: ReferenceIntent,
+    reviewed_lineage: Vec<ReviewedLineage>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredIntentRecords {
+    #[serde(default)]
+    plane_defaults: Vec<PlaneDefault>,
+    #[serde(default)]
+    profiles: Vec<ReferenceProfile>,
+    #[serde(default)]
+    reviewed_lineage: Vec<ReviewedLineage>,
+}
+
+impl TryFrom<StoredIntentRecords> for StoredReferenceIntent {
+    type Error = String;
+
+    /// Canonicalize the saved rows; their registry bounds are checked after loading the board.
+    fn try_from(records: StoredIntentRecords) -> Result<Self, String> {
+        let intent = ReferenceIntent::new(records.plane_defaults, records.profiles)?;
+        let mut reviewed_lineage = records.reviewed_lineage;
+        if reviewed_lineage.len() > ReferenceBinding::MAX_BINDINGS || reviewed_lineage.iter().any(|row| row.splits_seen == 0) {
+            return Err("Saved reference lineage must have only bounded, nonzero rows.".into());
+        }
+        reviewed_lineage.sort_unstable_by_key(|row| row.binding);
+        if reviewed_lineage.windows(2).any(|pair| pair[0].binding == pair[1].binding) {
+            return Err("Saved reference lineage has duplicate binding rows.".into());
+        }
+        Ok(Self { intent, reviewed_lineage })
+    }
+}
+
+impl StoredReferenceIntent {
+    /// Return the authoring DTO, without stored lineage attestations.
+    pub(crate) fn intent(&self) -> &ReferenceIntent {
+        &self.intent
+    }
+
+    /// A native format gate is only required by a nonempty authoring DTO.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.intent.is_empty()
+    }
+
+    /// Canonical sparse attestations for per-row native encoding.
+    pub(crate) fn reviewed_lineage(&self) -> &[ReviewedLineage] {
+        &self.reviewed_lineage
+    }
+
+    /// Validate stored authority without promoting historical identities or synthesizing reviews.
+    pub(crate) fn validate(&self, setup: Option<&BoardSetup>, registry: &Registry) -> Result<(), String> {
+        self.intent.validate(setup, registry, None)?;
+        if !self.reviewed_lineage.is_empty() {
+            let counts = split_counts(&registry.records);
+            for row in &self.reviewed_lineage {
+                let target = self.intent.binding_target(row.binding).ok_or("Saved reference lineage names an absent binding.")?;
+                if row.splits_seen > counts.get(&target.net).copied().unwrap_or_default() {
+                    return Err(format!("Saved reference lineage for net {} records more splits than the local registry.", target.net));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Prepare an atomic Setup edit. Only changed sites or explicitly reaffirmed sites take a
+    /// new baseline. Unchanged historical selections remain readable but cannot be reaffirmed.
+    pub(super) fn edit(
+        &self,
+        intent: &ReferenceIntent,
+        reviews: &[ReferenceBinding],
+        setup: &BoardSetup,
+        registry: &Registry,
+    ) -> Result<Self, String> {
+        intent.validate(Some(setup), registry, Some(&self.intent))?;
+        for binding in reviews {
+            let target = intent
+                .binding_target(*binding)
+                .filter(|target| self.intent.binding_target(*binding) == Some(*target))
+                .ok_or_else(|| format!("Only an unchanged saved reference binding can be reaffirmed: {binding:?}."))?;
+            validate_net(registry, target.net, false)?;
+        }
+        let counts = split_counts(&registry.records);
+        let reviewed_lineage = intent
+            .bindings()
+            .filter_map(|(binding, target)| {
+                let reaffirm = reviews.binary_search(&binding).is_ok();
+                let unchanged = self.intent.binding_target(binding) == Some(target);
+                let splits_seen =
+                    if unchanged && !reaffirm { self.splits_seen(binding) } else { counts.get(&target.net).copied().unwrap_or_default() };
+                (splits_seen != 0).then_some(ReviewedLineage { binding, splits_seen })
+            })
+            .collect();
+        Ok(Self { intent: intent.clone(), reviewed_lineage })
+    }
+
+    /// Find a single attestation in canonical row order; missing rows have a zero baseline.
+    fn splits_seen(&self, binding: ReferenceBinding) -> u32 {
+        self.reviewed_lineage.binary_search_by_key(&binding, |row| row.binding).ok().map_or(0, |i| self.reviewed_lineage[i].splits_seen)
+    }
+
+    /// Evaluate a binding against a caller-provided lineage lookup. Inactive states take
+    /// precedence; neither a split nor a historical state can silently choose another net.
+    fn state(&self, binding: ReferenceBinding, registry: &Registry, splits: impl FnOnce(Uuid) -> u32) -> Option<ReferenceBindingState> {
+        let target = self.intent.binding_target(binding)?;
+        Some(match net_state(registry, target.net) {
+            Some(State::Active {}) if splits(target.net) > self.splits_seen(binding) => ReferenceBindingState::Split,
+            Some(State::Active {}) => ReferenceBindingState::Ready,
+            Some(State::Ambiguous { .. }) => ReferenceBindingState::Ambiguous,
+            Some(State::Retired { .. }) => ReferenceBindingState::Retired,
+            None => ReferenceBindingState::Missing,
+        })
+    }
+}
+
+/// Read only canonical registry identity; never follow an ambiguity branch or successor.
+fn net_state(registry: &Registry, net: Uuid) -> Option<&State> {
+    registry.records.binary_search_by_key(&net, |record| record.id).ok().map(|i| &registry.records[i].state)
+}
+
+/// Require exact registered identity, and current authority when authoring or reaffirming a binding.
 fn validate_net(registry: &Registry, net: Uuid, allow_historical: bool) -> Result<(), String> {
-    let record = registry.records.binary_search_by_key(&net, |record| record.id).ok().map(|i| &registry.records[i]);
-    match record {
-        Some(record) if allow_historical || matches!(record.state, State::Active {}) => Ok(()),
+    match net_state(registry, net) {
+        Some(state) if allow_historical || matches!(state, State::Active {}) => Ok(()),
         Some(_) => Err(format!("net {net} needs review; select an active registered net for a new or changed binding")),
         None => Err(format!("net {net} is not registered on this board")),
     }
@@ -231,6 +490,23 @@ fn validate_net(registry: &Registry, net: Uuid, allow_historical: bool) -> Resul
 impl<'a> BoardView<'a> {
     /// Borrow authored intent for this board, without inferring connections or promoting a net.
     pub fn reference_intent(self) -> &'a ReferenceIntent {
-        &self.project().board.reference_intent
+        self.project().board.reference_intent.intent()
+    }
+
+    /// Check the exact saved binding against the current registry; `None` means no such binding.
+    pub fn reference_binding_state(self, binding: ReferenceBinding) -> Option<ReferenceBindingState> {
+        let project = self.project();
+        project.board.reference_intent.state(binding, &project.net_registry, |net| splits_in(&project.net_registry.records, net))
+    }
+
+    /// Capture all non-ready binding states in one registry pass for authoring forms.
+    pub fn reference_bindings_needing_review(self) -> impl Iterator<Item = (ReferenceBinding, ReferenceBindingState)> + 'a {
+        let project = self.project();
+        let stored = &project.board.reference_intent;
+        let counts = if stored.is_empty() { BTreeMap::new() } else { split_counts(&project.net_registry.records) };
+        stored.intent.bindings().filter_map(move |(binding, _)| {
+            let state = stored.state(binding, &project.net_registry, |net| counts.get(&net).copied().unwrap_or_default())?;
+            (state != ReferenceBindingState::Ready).then_some((binding, state))
+        })
     }
 }

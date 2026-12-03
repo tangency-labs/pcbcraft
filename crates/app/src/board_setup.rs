@@ -501,10 +501,8 @@ impl PcbApp {
                     value["stackup"]["layer_groups"] = json!([]);
                 }
                 let mut params = json!({"setup":value,"silkscreen":silkscreen});
-                if command == pcbcraft_engine::SET_BOARD_SETUP
-                    && let Some(reference) = edit.reference.replacement()?
-                {
-                    params["reference_intent"] = json!(reference);
+                if command == pcbcraft_engine::SET_BOARD_SETUP {
+                    edit.reference.write_params(&mut params)?;
                 }
                 Ok(params)
             });

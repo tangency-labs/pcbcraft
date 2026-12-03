@@ -1562,6 +1562,7 @@ impl PcbApp {
     /// uses an overlaid breadcrumb without tab clearance, except for the boardless introduction
     /// that owns its context and scroll area. Shared project panels address the focused view.
     /// Their anchors follow the panel placement preference. Each definition pane owns its Browser and Properties.
+    /// A deliberate reference range reveal frames the reporting pane after laying out its cards.
     pub(super) fn editor_workspace(&mut self, ui: &mut Ui, workspace: Rect) {
         let has_auxiliary = self
             .views
@@ -1651,6 +1652,8 @@ impl PcbApp {
         } else {
             Rect::NOTHING
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut reference_focus = None;
         if board && let Some((panels, _)) = board_panel {
             use crate::workspace_panels::{FILTERS, ROUTER, follow, on_side};
             use pcbcraft_chrome::workspace::panels::Position;
@@ -1673,11 +1676,11 @@ impl PcbApp {
             covered.push(self.views.active.board.drc.rect);
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(board) = self.views.active.board.target.and_then(|target| self.session.project()?.board_view(target)) {
-                let track = (self.views.active.board.tracks.selected.len() == 1 && self.views.active.board.selection.is_empty())
-                    .then(|| self.selected_track_ids().next())
-                    .flatten();
-                if let Some(at) = self.views.active.board.reference_check.show(ui, drc_area, &self.session, board, track) {
-                    self.views.active.camera.center_on(at);
+                let track = Self::reference_check_track(&self.views.active.board, board);
+                if let Some(location) = self.views.active.board.reference_check.show(ui, drc_area, &self.session, board, track) {
+                    // Reveal just this layer; neither zone nor track gains or loses edit selection.
+                    self.views.active.board.set_layer(&location.layer.to_string(), true, Some(true));
+                    reference_focus = Some((self.views.active.id(), location.bounds_nm));
                     self.repaint_editors(ui.ctx());
                 }
                 covered.push(self.views.active.board.reference_check.rect);
@@ -1789,6 +1792,14 @@ impl PcbApp {
                     }
                     if matches!(self.dialog, Dialog::None) {
                         self.views.reveal_for(id, &self.session, self.preferences.selection_follow, &self.board_appearance);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let Some((owner, bounds_nm)) = reference_focus
+                        && owner == id
+                        && let Some(view) = self.views.view_mut(id)
+                    {
+                        let bounds = crate::board_canvas::reference_range_rect(&view.camera, Rect::ZERO, bounds_nm);
+                        view.camera.frame_bounds(bounds);
                     }
                     self.board_pane(ui, id);
                 } else if self.views.active.id() == id {

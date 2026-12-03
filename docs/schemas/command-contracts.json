@@ -4519,6 +4519,18 @@
     "pcb.check_reference_copper": {
       "params": {
         "additionalProperties": false,
+        "oneOf": [
+          {
+            "required": [
+              "profile"
+            ]
+          },
+          {
+            "required": [
+              "references"
+            ]
+          }
+        ],
         "properties": {
           "board": {
             "format": "uuid",
@@ -4532,6 +4544,72 @@
             "format": "uuid",
             "type": "string"
           },
+          "references": {
+            "additionalProperties": false,
+            "anyOf": [
+              {
+                "required": [
+                  "above"
+                ]
+              },
+              {
+                "required": [
+                  "below"
+                ]
+              }
+            ],
+            "properties": {
+              "above": {
+                "additionalProperties": false,
+                "properties": {
+                  "layer": {
+                    "format": "uuid",
+                    "not": {
+                      "const": "00000000-0000-0000-0000-000000000000"
+                    },
+                    "type": "string"
+                  },
+                  "net": {
+                    "format": "uuid",
+                    "not": {
+                      "const": "00000000-0000-0000-0000-000000000000"
+                    },
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "layer",
+                  "net"
+                ],
+                "type": "object"
+              },
+              "below": {
+                "additionalProperties": false,
+                "properties": {
+                  "layer": {
+                    "format": "uuid",
+                    "not": {
+                      "const": "00000000-0000-0000-0000-000000000000"
+                    },
+                    "type": "string"
+                  },
+                  "net": {
+                    "format": "uuid",
+                    "not": {
+                      "const": "00000000-0000-0000-0000-000000000000"
+                    },
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "layer",
+                  "net"
+                ],
+                "type": "object"
+              }
+            },
+            "type": "object"
+          },
           "track": {
             "format": "uuid",
             "type": "string"
@@ -4540,7 +4618,6 @@
         "required": [
           "board",
           "track",
-          "profile",
           "expected_revision"
         ],
         "type": "object"
@@ -8039,6 +8116,70 @@
           "resolve_existing_footprints": {
             "type": "boolean"
           },
+          "review_reference_bindings": {
+            "items": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "plane_default"
+                    },
+                    "layer": {
+                      "format": "uuid",
+                      "not": {
+                        "const": "00000000-0000-0000-0000-000000000000"
+                      },
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "layer"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "profile_side"
+                    },
+                    "profile": {
+                      "format": "uuid",
+                      "not": {
+                        "const": "00000000-0000-0000-0000-000000000000"
+                      },
+                      "type": "string"
+                    },
+                    "side": {
+                      "enum": [
+                        "above",
+                        "below"
+                      ]
+                    },
+                    "signal_layer": {
+                      "format": "uuid",
+                      "not": {
+                        "const": "00000000-0000-0000-0000-000000000000"
+                      },
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "profile",
+                    "signal_layer",
+                    "side"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "maxItems": 16192,
+            "type": "array",
+            "uniqueItems": true
+          },
           "setup": {
             "additionalProperties": false,
             "properties": {
@@ -9646,6 +9787,70 @@
           },
           "resolve_existing_footprints": {
             "type": "boolean"
+          },
+          "review_reference_bindings": {
+            "items": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "plane_default"
+                    },
+                    "layer": {
+                      "format": "uuid",
+                      "not": {
+                        "const": "00000000-0000-0000-0000-000000000000"
+                      },
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "layer"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "profile_side"
+                    },
+                    "profile": {
+                      "format": "uuid",
+                      "not": {
+                        "const": "00000000-0000-0000-0000-000000000000"
+                      },
+                      "type": "string"
+                    },
+                    "side": {
+                      "enum": [
+                        "above",
+                        "below"
+                      ]
+                    },
+                    "signal_layer": {
+                      "format": "uuid",
+                      "not": {
+                        "const": "00000000-0000-0000-0000-000000000000"
+                      },
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "profile",
+                    "signal_layer",
+                    "side"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "maxItems": 16192,
+            "type": "array",
+            "uniqueItems": true
           },
           "setup": {
             "additionalProperties": false,

@@ -34,6 +34,9 @@ pub struct SetupChanges {
     /// Complete replacement when intent changes; `{}` means clear, omission means unchanged.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reference_intent: Option<crate::board::reference_intent::ReferenceIntent>,
+    /// Unchanged binding targets whose current net lineage this candidate explicitly reaffirms.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub review_reference_bindings: Vec<crate::board::reference_intent::ReferenceBinding>,
 }
 
 /// A surviving copper layer whose one-based physical position changes.
@@ -144,7 +147,7 @@ impl Session {
         }
         if &preview.request != request {
             return Err(CommandError::InvalidParams(
-                "board setup preview does not match the candidate, consent, silkscreen settings or reference intent".into(),
+                "board setup preview does not match the candidate, consent, silkscreen settings, reference intent or reaffirmed bindings".into(),
             ));
         }
         Ok(())
@@ -230,7 +233,8 @@ fn changes(
         affected_objects: Vec::new(),
         affected_groups: before.stackup.layer_groups.iter().filter(|group| !after.stackup.layer_groups.contains(group)).cloned().collect(),
         pruned_group_memberships,
-        reference_intent: request.reference_intent.as_ref().filter(|intent| *intent != project.board.reference_intent.as_ref()).cloned(),
+        reference_intent: request.reference_intent.as_ref().filter(|intent| *intent != project.board.reference_intent.intent()).cloned(),
+        review_reference_bindings: request.review_reference_bindings.clone(),
     };
     let mut budget = ReportSize::new(MAX_CHANGES_BYTES);
     serde_json::to_writer(&mut budget, &report).map_err(report_budget)?;

@@ -1,6 +1,7 @@
 //! Reviewed creation of an ordinary editable zone from a board's explicit plane default.
 //! Neither preview nor apply calculates fill or adds another geometry or ownership record.
 use super::{
+    reference_intent::{ReferenceBinding, ReferenceBindingState},
     view::{BoardTarget, BoardView},
     zones::{self, Options, Zone, ZoneDraft},
 };
@@ -84,17 +85,34 @@ impl PlaneZonePlan {
             .reference_intent()
             .plane_default(layer)
             .ok_or_else(|| CommandError::InvalidParams("Assign a plane default net to this copper layer in Board Setup first.".into()))?;
-        let state = view.zone_net_state(net);
-        if state != "active" {
-            return Err(CommandError::InvalidParams(format!("Plane default net {net} is {state}. Choose an active net in Board Setup.")));
+        match view.reference_binding_state(ReferenceBinding::PlaneDefault { layer }) {
+            Some(ReferenceBindingState::Ready) => {}
+            Some(ReferenceBindingState::Split) => {
+                return Err(CommandError::InvalidParams(format!(
+                    "Plane default net {net} split. Reaffirm the current net or choose a different active net in Board Setup."
+                )));
+            }
+            state => {
+                let state = state.map_or("missing", ReferenceBindingState::as_str);
+                return Err(CommandError::InvalidParams(format!("Plane default net {net} is {state}. Choose an active net in Board Setup.")));
+            }
         }
         options.validate().map_err(CommandError::InvalidParams)?;
-        let mut conflicts = view
-            .zones()
-            .iter()
-            .filter(|zone| zone.layer == layer && zone.net != net && zone.options.priority <= options.priority)
-            .map(|zone| (zone.id, zone.options.priority))
-            .collect::<Vec<_>>();
+        let mut preserved_foreign_zones = Vec::new();
+        let mut conflicts = Vec::new();
+        for zone in view.zones().iter().filter(|zone| zone.layer == layer && zone.net != net) {
+            let state = view.zone_net_state(zone.net);
+            if state != "active" {
+                return Err(CommandError::InvalidParams(format!(
+                    "Different-net zone {} on this layer has an unresolved net {} ({state}). Review the zone's net in Properties before generating a full-board zone; no zone was changed.",
+                    zone.id, zone.net
+                )));
+            }
+            if zone.options.priority <= options.priority {
+                conflicts.push((zone.id, zone.options.priority));
+            }
+            preserved_foreign_zones.push(PreservedZone { zone: zone.id, net: zone.net, priority: zone.options.priority });
+        }
         if !conflicts.is_empty() {
             conflicts.sort_unstable();
             let ids = conflicts.iter().map(|(zone, priority)| format!("{zone} (priority {priority})")).collect::<Vec<_>>().join(", ");
@@ -111,12 +129,6 @@ impl PlaneZonePlan {
             Point { x_nm: left, y_nm: bottom },
         ];
         zones::validate_outline(&points).map_err(CommandError::InvalidParams)?;
-        let preserved_foreign_zones = view
-            .zones()
-            .iter()
-            .filter(|zone| zone.layer == layer && zone.net != net)
-            .map(|zone| PreservedZone { zone: zone.id, net: zone.net, priority: zone.options.priority })
-            .collect();
         let plan = Self { layer, net, points, options, existing_zone: None, preserved_foreign_zones };
         let coincident = view.zones().iter().filter(|zone| plan.same_envelope(zone));
         let existing_zone = coincident.clone().filter(|zone| zone.options == plan.options).map(|zone| zone.id).min();

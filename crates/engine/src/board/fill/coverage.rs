@@ -23,6 +23,8 @@ const MAX_COMPONENTS: usize = 32;
 pub enum Method {
     /// Analytic full-width straight track with round end caps against current zone-fill only.
     ProjectedTrackCapsuleZoneFill,
+    /// The same projection on a layer with no authored zones; no fill generation is needed.
+    ProjectedTrackCapsuleNoAuthoredZones,
 }
 
 /// Whether the complete projected track is supported by matching-net zone fill.
@@ -93,19 +95,7 @@ pub fn analyze_cancellable(
     canceled: Option<&AtomicBool>,
 ) -> Result<Coverage, String> {
     let mut budget = Budget { remaining_islands: MAX_SCANNED_ISLANDS, remaining_booleans: MAX_BOOLEANS, canceled };
-    budget.sample().map_err(Stop::message)?;
-    track.validate()?;
-    let contour = Contour::segment(track.start, track.end, track.width_nm).map_err(|e| e.to_string())?;
-    let projected = super::region(&contour, 0).map_err(|error| format!("Could not project the straight track capsule: {error}"))?;
-    let bounds = bounds(&projected).map_err(Stop::message)?;
-    let mut report = Coverage {
-        method: Method::ProjectedTrackCapsuleZoneFill,
-        state: State::Incomplete,
-        projected_bounds_nm: bounds,
-        findings: Vec::new(),
-        matching: Vec::new(),
-        evidence_truncated: false,
-    };
+    let (projected, mut report) = project(track, &budget, Method::ProjectedTrackCapsuleZoneFill)?;
     match evaluate(fill, reference_layer, expected_net, &projected, &mut budget, &mut report) {
         Ok(()) => Ok(report),
         Err(Stop::WorkLimit) => {
@@ -120,6 +110,31 @@ pub fn analyze_cancellable(
         }
         Err(error) => Err(error.message()),
     }
+}
+
+/// Classify the full projection as lacking zone fill. Only call this after the addressed
+/// snapshot proves there are no authored zones on the selected layer, not after a failed pour.
+pub(crate) fn analyze_no_authored_zones(track: &Track, canceled: &AtomicBool) -> Result<Coverage, String> {
+    let budget = Budget { remaining_islands: 0, remaining_booleans: 0, canceled: Some(canceled) };
+    let (projected, mut report) = project(track, &budget, Method::ProjectedTrackCapsuleNoAuthoredZones)?;
+    for kind in [FindingKind::MissingExpected, FindingKind::NoZoneFill] {
+        append_findings(&mut report, &budget, kind, &projected).map_err(Stop::message)?;
+    }
+    report.state = State::Uncovered;
+    Ok(report)
+}
+
+/// Both evidence paths project the same validated, full-width analytic capsule.
+fn project(track: &Track, budget: &Budget<'_>, method: Method) -> Result<(Regions, Coverage), String> {
+    budget.sample().map_err(Stop::message)?;
+    track.validate()?;
+    let contour = Contour::segment(track.start, track.end, track.width_nm).map_err(|e| e.to_string())?;
+    let projected = super::region(&contour, 0).map_err(|error| format!("Could not project the straight track capsule: {error}"))?;
+    let projected_bounds_nm = bounds(&projected).map_err(Stop::message)?;
+    Ok((
+        projected,
+        Coverage { method, state: State::Incomplete, projected_bounds_nm, findings: Vec::new(), matching: Vec::new(), evidence_truncated: false },
+    ))
 }
 
 enum Stop {

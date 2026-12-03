@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use super::{
     materials::{self, Construction, Material},
-    reference_intent::ReferenceIntent,
+    reference_intent::{ReferenceBinding, ReferenceIntent},
     silkscreen::Settings,
 };
 use crate::{CommandError, Session, fresh_id};
@@ -754,6 +754,7 @@ struct SetupRequest {
     resolve_existing_footprints: bool,
     silkscreen: Option<Settings>,
     reference_intent: Option<ReferenceIntent>,
+    review_reference_bindings: Vec<ReferenceBinding>,
 }
 
 impl SetupRequest {
@@ -766,6 +767,12 @@ impl SetupRequest {
             resolve_existing_footprints: params["resolve_existing_footprints"].as_bool() == Some(true),
             silkscreen: parse_optional(params, "silkscreen")?,
             reference_intent: parse_optional(params, "reference_intent")?,
+            review_reference_bindings: params
+                .get("review_reference_bindings")
+                .map(ReferenceBinding::parse_reviews)
+                .transpose()
+                .map_err(CommandError::InvalidParams)?
+                .unwrap_or_default(),
         };
         Ok((request, pruned))
     }
@@ -844,7 +851,7 @@ impl Session {
     /// Build the same candidate for Preview and Apply, checking setup-specific constraints.
     /// Shared edit preparation checks cross-project invariants before any publication.
     fn board_setup_candidate(&self, project: &crate::Project, request: &SetupRequest) -> Result<Option<crate::Project>, CommandError> {
-        let SetupRequest { setup, resolve_existing_footprints, silkscreen, reference_intent } = request;
+        let SetupRequest { setup, resolve_existing_footprints, silkscreen, reference_intent, review_reference_bindings } = request;
         let before = project.board.setup.as_ref().ok_or_else(|| CommandError::Unavailable("initialize board setup first".to_owned()))?;
         if before.stackup.id != setup.stackup.id {
             return Err(CommandError::InvalidParams("editing board setup must retain its stackup profile ID".to_owned()));
@@ -869,22 +876,27 @@ impl Session {
             super::padstack::validate_topology_change(&project.board, before, setup).map_err(CommandError::InvalidParams)?;
             super::footprint_rule_area::validate_topology_change(&project.board, before, setup).map_err(CommandError::InvalidParams)?;
         }
-        let prior_intent = project.board.reference_intent.as_ref();
-        let intent = reference_intent.as_ref().unwrap_or(prior_intent);
-        let intent_changed = intent != prior_intent;
-        if before != setup || intent_changed {
-            intent.validate(Some(setup), &project.net_registry, intent_changed.then_some(prior_intent)).map_err(CommandError::InvalidParams)?;
-        }
+        let prior_intent = &project.board.reference_intent;
+        let intent = reference_intent.as_ref().unwrap_or_else(|| prior_intent.intent());
+        let revised_intent = if intent != prior_intent.intent() || !review_reference_bindings.is_empty() {
+            Some(prior_intent.edit(intent, review_reference_bindings, setup, &project.net_registry).map_err(CommandError::InvalidParams)?)
+                .filter(|next| next != prior_intent.as_ref())
+        } else {
+            if before != setup {
+                intent.validate(Some(setup), &project.net_registry, None).map_err(CommandError::InvalidParams)?;
+            }
+            None
+        };
         let silk_changed = silkscreen.is_some_and(|settings| project.board.silkscreen.unwrap_or_default() != settings);
-        if before != setup || silk_changed || intent_changed {
+        if before != setup || silk_changed || revised_intent.is_some() {
             let mut project = project.clone();
             let board = Arc::make_mut(&mut project.board);
             board.setup = Some(setup.clone());
             if silk_changed {
                 board.silkscreen = *silkscreen;
             }
-            if intent_changed {
-                board.reference_intent = Arc::new(intent.clone());
+            if let Some(intent) = revised_intent {
+                board.reference_intent = Arc::new(intent);
             }
             if let Some(mut data) = project.board.drawings.clone() {
                 data.validate(&project).map_err(CommandError::InvalidParams)?;

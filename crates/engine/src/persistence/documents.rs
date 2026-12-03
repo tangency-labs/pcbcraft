@@ -402,7 +402,7 @@ impl From<&crate::wire::GeneratedLeg> for GeneratedLegRecord<'static> {
 struct BoardDocument {
     format: String,
     #[serde(default, deserialize_with = "present")]
-    reference_intent: Option<crate::board::reference_intent::ReferenceIntent>,
+    reference_intent: Option<crate::board::reference_intent::StoredReferenceIntent>,
     #[serde(default, deserialize_with = "present")]
     local_nets: Option<Vec<crate::board::local_nets::Row>>,
     #[serde(default, deserialize_with = "present")]
@@ -1885,7 +1885,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     crate::board::footprint_rule_area::validate_board(&project_data.board).map_err(|e| format!("board.json: {e}"))?;
     crate::board::zones::validate(project_data).map_err(|e| format!("board.json: {e}"))?;
     if let Some(intent) = board.reference_intent {
-        intent.validate(project_data.board.setup.as_ref(), &project_data.net_registry, None).map_err(|e| format!("board.json: {e}"))?;
+        intent.validate(project_data.board.setup.as_ref(), &project_data.net_registry).map_err(|e| format!("board.json: {e}"))?;
         Arc::make_mut(&mut project_data.board).reference_intent = Arc::new(intent);
     }
     validate_watermark(&project)?;
@@ -3276,7 +3276,7 @@ impl BoardChecks {
             0 => {
                 self.zones.check_count(project)?;
                 crate::board::zones::validate_pour_keepouts(project)?;
-                board.reference_intent.validate(board.setup.as_ref(), &project.net_registry, None)?;
+                board.reference_intent.validate(board.setup.as_ref(), &project.net_registry)?;
                 self.copper_order = board.setup.as_ref().map(crate::board::padstack::copper_order);
                 self.advance();
             }
@@ -3495,7 +3495,7 @@ impl BoardRows {
             11 => self.optional_rows(bytes, b"  \"local_nets\": [\n", board.local_nets.rows())?,
             12 => {
                 if board.reference_intent.is_empty() {
-                    self.phase = 16;
+                    self.phase = 17;
                 } else {
                     bytes.write_all(b"  \"reference_intent\": {\n").map_err(|error| error.to_string())?;
                     self.advance();
@@ -3504,15 +3504,25 @@ impl BoardRows {
             13 => self.optional_rows_with_end(
                 bytes,
                 b"    \"plane_defaults\": [\n",
-                if board.reference_intent.profiles().is_empty() { b"    ]\n" } else { b"    ],\n" },
-                board.reference_intent.plane_defaults(),
+                if board.reference_intent.intent().profiles().is_empty() && board.reference_intent.reviewed_lineage().is_empty() {
+                    b"    ]\n"
+                } else {
+                    b"    ],\n"
+                },
+                board.reference_intent.intent().plane_defaults(),
             )?,
-            14 => self.optional_rows_with_end(bytes, b"    \"profiles\": [\n", b"    ]\n", board.reference_intent.profiles())?,
-            15 => {
+            14 => self.optional_rows_with_end(
+                bytes,
+                b"    \"profiles\": [\n",
+                if board.reference_intent.reviewed_lineage().is_empty() { b"    ]\n" } else { b"    ],\n" },
+                board.reference_intent.intent().profiles(),
+            )?,
+            15 => self.optional_rows_with_end(bytes, b"    \"reviewed_lineage\": [\n", b"    ]\n", board.reference_intent.reviewed_lineage())?,
+            16 => {
                 bytes.write_all(b"  },\n").map_err(|error| error.to_string())?;
                 self.advance();
             }
-            16 => {
+            17 => {
                 let open: &[u8] = if board.assignments.is_empty() { b"  \"footprints\": [\n" } else { b"  \"assignments\": [\n" };
                 bytes.write_all(open).map_err(|error| error.to_string())?;
                 return Ok(true);

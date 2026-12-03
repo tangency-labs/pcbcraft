@@ -1,0 +1,289 @@
+//! Exercise the same capture and worker paths used by the headless and live commands.
+use super::*;
+use crate::{
+    ADD_DRAWING, ADD_TRACKS, CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_SYMBOL, SET_BOARD_SETUP,
+    board::{
+        arc::SET_ARCS,
+        fill::UNFILL_ZONES,
+        setup::LayerPurpose,
+        track::tests::view,
+        zones::{ADD_ZONE, Connection, Options},
+    },
+    persistence::encode_documents,
+};
+
+const PROFILE: Uuid = Uuid::from_u128(0x2301);
+
+/// Build three independent active nets and a straight track on physical L2 through commands.
+fn fixture() -> (Session, [Uuid; 4], [Uuid; 3]) {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    edit(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":4}));
+    for x in 0..6 {
+        edit(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":x*25_400_000,"y_nm":0}));
+    }
+    let pins = pins(&s);
+    for (a, b) in [(0, 1), (2, 3), (4, 5)] {
+        edit(&mut s, CONNECT_PINS, json!({"from":pins[a],"to":pins[b]}));
+    }
+    let layers: [Uuid; 4] = view(&s).setup().unwrap().copper_stack().map(|copper| copper.layer).collect::<Vec<_>>().try_into().unwrap();
+    let project = s.project().unwrap();
+    let nets = [0, 2, 4].map(|i| {
+        let component = project.symbols()[i].component;
+        project.net_registry.records.iter().find(|record| record.anchors().any(|anchor| anchor.object == component)).unwrap().id
+    });
+    edit(&mut s, ADD_TRACKS, json!({"layer":layers[1],"width_nm":250_000,"points":[{"x_nm":0,"y_nm":0},{"x_nm":4_000_000,"y_nm":0}]}));
+    (s, layers, nets)
+}
+
+/// Use resolved allocation identities rather than guessing symbol IDs across revisions.
+fn pins(s: &Session) -> Vec<Value> {
+    s.project().unwrap().symbols().iter().map(|symbol| json!({"symbol":symbol.id(),"terminal":"1"})).collect()
+}
+
+/// Use the same revision guard for each setup edit as GUI and MCP.
+fn edit(s: &mut Session, command: &str, mut params: Value) {
+    params["expected_revision"] = json!(s.revision());
+    s.execute(command, &params).unwrap();
+}
+
+/// One closed rectangle suffices for both stock and the authored reference zone.
+fn rectangle() -> [Value; 4] {
+    [[-1_000_000, -1_000_000], [5_000_000, -1_000_000], [5_000_000, 3_000_000], [-1_000_000, 3_000_000]]
+        .map(|[x_nm, y_nm]| json!({"x_nm":x_nm,"y_nm":y_nm}))
+}
+
+/// Add ordinary stock without starting derived work.
+fn add_stock(s: &mut Session) {
+    let layer = view(s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    edit(s, ADD_DRAWING, json!({"layer":layer,"points":rectangle(),"closed":true}));
+}
+
+/// Add an ordinary solid zone with a current registered net, never a synthetic fill result.
+fn add_zone(s: &mut Session, layer: Uuid, net: Uuid) {
+    let project = s.project().unwrap();
+    let target = json!({"kind":"persistent","project":project.id,"scope":project.net_scope(),"net":net});
+    let options = Options { connection: Connection::Solid, ..Options::default() };
+    edit(s, ADD_ZONE, json!({"layer":layer,"target":target,"points":rectangle(),"options":options}));
+}
+
+/// Base is always an explicit board, straight track, and current authored revision.
+fn request(s: &Session) -> Value {
+    let board = view(s);
+    json!({"board":board.target.board,"track":board.tracks()[0].id,"expected_revision":s.revision()})
+}
+
+/// Request transient targets without reading or changing Board Setup.
+fn manual(s: &Session, references: Value) -> Value {
+    let mut params = request(s);
+    params["references"] = references;
+    params
+}
+
+/// Check the whole capsule and both logical witnesses, not merely an uncovered status.
+fn assert_known_empty(row: &Value) {
+    assert_eq!(row["status"], "evaluated", "{row}");
+    let geometry = &row["geometry"];
+    assert_eq!(geometry["method"], "projected_track_capsule_no_authored_zones");
+    assert_eq!(geometry["state"], "uncovered");
+    // Kernel millimetre conversion may round the envelope outwards by one nanometre.
+    let bounds: [f64; 4] = serde_json::from_value(geometry["projected_bounds_nm"].clone()).unwrap();
+    for (actual, expected) in bounds.into_iter().zip([-125_000., -125_000., 4_125_000., 125_000.]) {
+        assert!((actual - expected).abs() <= 1., "{bounds:?}");
+    }
+    assert_eq!(geometry["matching"], json!([]));
+    assert_eq!(geometry["findings"].as_array().unwrap().len(), 2);
+    for (index, kind) in ["missing_expected", "no_zone_fill"].into_iter().enumerate() {
+        assert_eq!(geometry["findings"][index]["kind"], kind);
+        assert_eq!(geometry["findings"][index]["bounds_nm"], geometry["projected_bounds_nm"]);
+    }
+}
+
+/// Empty selected L1 has determinate evidence despite pending zones elsewhere. Leaving the
+/// cache untouched includes the no-zones-at-all case and same-revision explicit unfill.
+#[test]
+fn empty_layer_does_not_need_or_schedule_fill() {
+    let (mut s, layers, nets) = fixture();
+    let target = view(&s).target;
+    let refs = json!({"above":{"layer":layers[0],"net":nets[0]}});
+    let status = |s: &Session| s.zone_fill_status(target).unwrap()["zone_fill"]["result"]["state"].clone();
+    for expect in ["pending", "pending", "unfilled"] {
+        let before = s.snapshot().unwrap();
+        let params = manual(&s, refs.clone());
+        assert_eq!(status(&s), expect);
+        let result = s.execute(CHECK, &params).unwrap();
+        let report = &result["reference_copper"];
+        assert!(report.get("profile").is_none());
+        assert!(report["fill_generation"].is_null());
+        assert_known_empty(&report["references"][0]);
+        assert_eq!(status(&s), expect);
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+        assert_eq!(s.revision(), params["expected_revision"].as_u64().unwrap());
+        if expect == "pending" && view(&s).zones().is_empty() {
+            add_zone(&mut s, layers[3], nets[1]);
+        } else if expect == "pending" {
+            s.execute(UNFILL_ZONES, &json!({"board":target.board})).unwrap();
+        }
+    }
+}
+
+/// Capture a real automatic fill slot, leave it pending, and complete the same slot between
+/// check capture and work. The earlier result must be explicitly historical; a new check sees
+/// Ready at the same revision and the known-empty side never mistakes Pending for a gap.
+#[test]
+fn same_slot_pending_to_ready_is_a_historical_observation() {
+    let (mut s, layers, nets) = fixture();
+    add_stock(&mut s);
+    add_zone(&mut s, layers[3], nets[0]);
+    let setup = view(&s).setup().unwrap().clone();
+    let refs = json!({"above":{"layer":layers[0],"net":nets[1]},"below":{"layer":layers[3],"net":nets[0]}});
+    let mut mapping = refs.clone();
+    mapping["signal_layer"] = json!(layers[1]);
+    edit(&mut s, SET_BOARD_SETUP, json!({"setup":setup,"reference_intent":{"profiles":[{"id":PROFILE,"name":"Two sides","signals":[mapping]}]}}));
+    let target = view(&s).target;
+    let mut params = request(&s);
+    params["profile"] = json!(PROFILE);
+    let mut fill = s.prepare_zone_fill(target, false).unwrap();
+    assert!(!fill.is_ready());
+    let mut captured = s.reference_check_job(&params).unwrap();
+    assert_eq!(captured.progress().total, 2);
+    let pending = s.execute(CHECK, &params).unwrap();
+    assert_eq!(pending["reference_copper"]["profile"], json!(PROFILE));
+    assert_known_empty(&pending["reference_copper"]["references"][0]);
+    let row = &pending["reference_copper"]["references"][1];
+    assert_eq!(row["status"], "pending");
+    assert!(row["reason"].as_str().unwrap().contains("when this check began"));
+    assert!(row.get("geometry").is_none());
+    assert!(pending["reference_copper"]["fill_generation"].is_null());
+    assert!(!fill.is_ready());
+
+    assert!(!captured.step());
+    assert!(fill.step(1));
+    assert!(fill.take_result().unwrap().is_some());
+    assert!(fill.is_ready() && fill.source().is_current(&s) && captured.source().is_current(&s));
+    assert!(captured.step());
+    assert_eq!(captured.take_report().unwrap().reply(captured.source()), pending);
+    let ready = s.execute(CHECK, &params).unwrap();
+    let report = &ready["reference_copper"];
+    assert_eq!(ready["revision"], pending["revision"]);
+    assert_eq!(ready["history_root_revision"], pending["history_root_revision"]);
+    assert!(report["fill_generation"].is_u64());
+    assert_known_empty(&report["references"][0]);
+    let row = &report["references"][1];
+    assert_eq!(row["reference"], refs["below"]);
+    assert_eq!(row["geometry"]["state"], "covered", "{row}");
+
+    let mut ready_job = s.reference_check_job(&params).unwrap();
+    s.execute(UNFILL_ZONES, &json!({"board":target.board})).unwrap();
+    assert!(!ready_job.source().is_current(&s));
+    assert!(ready_job.step());
+    assert!(ready_job.take_report().is_none());
+
+    // Retire the saved below-side UUID without losing its authored identity or affecting L1.
+    let (pins, setup) = (pins(&s), view(&s).setup().unwrap().clone());
+    edit(&mut s, CONNECT_PINS, json!({"from":pins[1],"to":pins[4]}));
+    let mut params = request(&s);
+    params["profile"] = json!(PROFILE);
+    let retired = s.execute(CHECK, &params).unwrap();
+    assert_eq!(view(&s).setup().unwrap(), &setup);
+    assert_known_empty(&retired["reference_copper"]["references"][0]);
+    let row = &retired["reference_copper"]["references"][1];
+    assert_eq!(row["reference"], refs["below"]);
+    assert_eq!(row["status"], "unavailable");
+    assert!(row["reason"].as_str().unwrap().contains("saved reference binding is retired"), "{row}");
+    assert!(row.get("geometry").is_none());
+}
+
+/// An authored layer cannot be interpreted as empty after a failed real fill or net retirement.
+#[test]
+fn failed_fill_and_unresolved_authored_zone_are_not_modeled_absences() {
+    let (mut s, layers, nets) = fixture();
+    add_zone(&mut s, layers[3], nets[0]);
+    let refs = json!({"above":{"layer":layers[0],"net":nets[2]},"below":{"layer":layers[3],"net":nets[2]}});
+    // No Board Outline was authored: exercise the actual fill failure, not a stubbed slot.
+    let mut fill = s.prepare_zone_fill(view(&s).target, false).unwrap();
+    assert!(fill.step(1));
+    let reason = fill.take_result().unwrap_err();
+    let params = manual(&s, refs.clone());
+    let failed = s.execute(CHECK, &params).unwrap();
+    assert_known_empty(&failed["reference_copper"]["references"][0]);
+    let row = &failed["reference_copper"]["references"][1];
+    assert_eq!(row["status"], "unavailable");
+    assert_eq!(row["reason"], reason);
+    assert!(row.get("geometry").is_none());
+
+    let pins = pins(&s);
+    edit(&mut s, CONNECT_PINS, json!({"from":pins[1],"to":pins[2]}));
+    assert_eq!(view(&s).zone_net_state(nets[0]), "retired");
+    assert_eq!(view(&s).zone_net_state(nets[2]), "active");
+    let params = manual(&s, refs);
+    let unresolved = s.execute(CHECK, &params).unwrap();
+    assert_known_empty(&unresolved["reference_copper"]["references"][0]);
+    let row = &unresolved["reference_copper"]["references"][1];
+    assert_eq!(row["status"], "unavailable");
+    assert!(row["reason"].as_str().unwrap().contains("authored zone"));
+    assert!(row.get("geometry").is_none());
+    assert!(view(&s).filled_zones().is_none());
+    let params = manual(&s, json!({"above":{"layer":layers[0],"net":nets[0]}}));
+    assert!(matches!(s.execute(CHECK, &params), Err(CommandError::InvalidParams(reason)) if reason.contains("retired")));
+}
+
+/// Reject an invalid explicit source without changing saved bytes, undo, or revision. A
+/// straight track remains checkable even when unrelated modeled copper includes an arc.
+#[test]
+fn manual_conformance_and_straight_track_selection() {
+    let (mut s, layers, nets) = fixture();
+    let arc = Uuid::from_u128(0x2302);
+    let target = view(&s).target;
+    edit(
+        &mut s,
+        SET_ARCS,
+        json!({"board":target.board,"arcs":[{"id":arc,"layer":layers[0],"width_nm":250_000,
+        "center":{"x_nm":0,"y_nm":0},"start":{"x_nm":5_000_000,"y_nm":0},"end":{"x_nm":0,"y_nm":5_000_000},"direction":"clockwise"}]}),
+    );
+    let snapshot = s.snapshot().unwrap();
+    let before = encode_documents(snapshot.clone()).unwrap();
+    let valid = json!({"above":{"layer":layers[0],"net":nets[0]},"below":{"layer":layers[3],"net":nets[1]}});
+    let manual_params = manual(&s, valid);
+    let result = s.execute(CHECK, &manual_params).unwrap();
+    assert!(result["reference_copper"].get("profile").is_none());
+    for (index, side) in ["above", "below"].into_iter().enumerate() {
+        let row = &result["reference_copper"]["references"][index];
+        assert_eq!(row["side"], side);
+        assert_eq!(row["reference"], manual_params["references"][side]);
+        assert_known_empty(row);
+    }
+    let mut wrong_track = manual_params.clone();
+    wrong_track["track"] = json!(arc);
+    assert!(matches!(s.execute(CHECK, &wrong_track), Err(CommandError::NotFound(_))));
+    let mut both = manual_params.clone();
+    both["profile"] = json!(PROFILE);
+    let neither = request(&s);
+    assert!(matches!(s.execute(CHECK, &both), Err(CommandError::InvalidParams(_))));
+    assert!(matches!(s.execute(CHECK, &neither), Err(CommandError::InvalidParams(_))));
+    let technical = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    for invalid in [
+        json!({}),
+        json!(null),
+        json!({"above": null}),
+        json!({"above":{"layer":layers[0],"net":nets[0]},"left":{"layer":layers[3],"net":nets[1]}}),
+        json!({"above":{"layer":layers[0]}}),
+        json!({"above":{"layer":layers[0],"net":nets[0],"extra":true}}),
+        json!({"above":{"layer":layers[1],"net":nets[0]}}),
+        json!({"above":{"layer":layers[3],"net":nets[0]}}),
+        json!({"above":{"layer":technical,"net":nets[0]}}),
+        json!({"above":{"layer":Uuid::nil(),"net":nets[0]}}),
+        json!({"above":{"layer":Uuid::from_u128(0x2303),"net":nets[0]}}),
+        json!({"above":{"layer":layers[0],"net":Uuid::from_u128(0x2304)}}),
+        json!({"above":{"layer":layers[0],"net":Uuid::nil()}}),
+    ] {
+        let params = manual(&s, invalid);
+        assert!(matches!(s.execute(CHECK, &params), Err(CommandError::InvalidParams(_))), "{params}");
+    }
+    let mut stale = manual_params.clone();
+    stale["expected_revision"] = json!(s.revision() - 1);
+    assert!(matches!(s.execute(CHECK, &stale), Err(CommandError::StaleRevision { .. })));
+    assert_eq!(s.revision(), manual_params["expected_revision"].as_u64().unwrap());
+    assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+}

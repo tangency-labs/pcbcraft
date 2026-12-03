@@ -8,7 +8,7 @@ use pcbcraft_units::quantity::{Quantity, decimal};
 use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{fmt, marker::PhantomData, sync::Arc};
+use std::{collections::BTreeMap, fmt, marker::PhantomData, sync::Arc};
 use uuid::Uuid;
 
 /// Replace the authored working voltage on one existing net or net-class record.
@@ -66,10 +66,26 @@ fn splits_of(project: &Project, net: Uuid) -> u32 {
     splits_in(&project.net_registry.records, net)
 }
 
-/// Count the records whose lineage names this net, for a registry that is not yet installed.
-fn splits_in(records: &[Record], net: Uuid) -> u32 {
+/// Count the records whose immutable lineage names this net, including historical descendants.
+pub(crate) fn splits_in(records: &[Record], net: Uuid) -> u32 {
     let count = records.iter().filter(|record| record.lineage.iter().any(|source| source.net == Some(net))).count();
     u32::try_from(count).unwrap_or(u32::MAX)
+}
+
+/// Count the same branches for bulk consumers in a single registry pass. More than one source
+/// entry in a child can name the same net; that child counts only once, whatever its state.
+pub(crate) fn split_counts(records: &[Record]) -> BTreeMap<Uuid, u32> {
+    let mut counts = BTreeMap::new();
+    for (index, record) in records.iter().enumerate() {
+        for net in record.lineage.iter().filter_map(|source| source.net) {
+            let (last, count) = counts.entry(net).or_insert((None, 0));
+            if *last != Some(index) {
+                *last = Some(index);
+                *count += 1;
+            }
+        }
+    }
+    counts.into_iter().map(|(net, (_, count))| (net, count)).collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]

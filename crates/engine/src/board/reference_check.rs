@@ -1,16 +1,17 @@
 //! Board-local reference geometry queries. Capturing a job never starts or waits for a pour.
 use super::{
     fill::{
-        Fill, ProblemKind,
+        Fill, FillObservation, ProblemKind,
         coverage::{self, Coverage},
     },
-    reference_intent::ReferenceTarget,
+    reference_intent::{ReferenceBinding, ReferenceBindingState, ReferenceTarget},
+    setup,
     track::Track,
-    view::BoardTarget,
+    view::{BoardTarget, BoardView},
     work::{Progress, Source},
 };
 use crate::{CommandError, Session};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::{
     Arc,
@@ -18,26 +19,31 @@ use std::sync::{
 };
 use uuid::Uuid;
 
-/// Check current zone-fill evidence for an addressed straight track and board-local profile.
+#[cfg(test)]
+mod tests;
+
+pub use super::reference_intent::ReferenceSide as Side;
+
+/// Check zone-fill evidence for a straight track against a saved profile or explicit references.
 pub const CHECK: &str = "pcb.check_reference_copper";
 
-/// Position of the chosen reference in the physical stack, measured from the signal layer.
-#[derive(Clone, Copy, Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Side {
-    Above,
-    Below,
-}
-
-/// Each reference reports its own state. An absent or invalid source never appears as a gap.
+/// One layer's coverage, unavailable evidence, or a historical observation of unfinished fill.
 #[derive(Debug, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum Evidence {
-    Evaluated { geometry: Coverage },
-    Unavailable { reason: String },
+    Evaluated {
+        geometry: Coverage,
+    },
+    Unavailable {
+        reason: String,
+    },
+    /// Fill-dependent evidence could not be evaluated because no current pour had completed at capture.
+    Pending {
+        reason: String,
+    },
 }
 
-/// Result for one explicit layer/net reference, preserving the profile's selected side.
+/// Result for one explicit layer/net reference, preserving its selected physical side.
 #[derive(Debug, Serialize)]
 pub struct ResultRow {
     pub side: Side,
@@ -46,13 +52,15 @@ pub struct ResultRow {
     pub evidence: Evidence,
 }
 
-/// Geometric results from one authored source and one derived generation, not return-path signoff.
+/// Geometric results from one authored source and at most one fill generation, not return-path signoff.
 #[derive(Debug, Serialize)]
 pub struct Report {
     pub board: BoardTarget,
     pub track: Uuid,
     pub signal_layer: Uuid,
-    pub profile: Uuid,
+    /// Absent for a manual comparison, which never creates or uses a saved reference binding.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<Uuid>,
     pub fill_generation: Option<u64>,
     pub references: Vec<ResultRow>,
 }
@@ -64,22 +72,161 @@ impl Report {
     }
 }
 
+/// At most two layer/net targets for this invocation. A missing side is never inferred.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Sides {
+    #[serde(default, deserialize_with = "setup::present")]
+    above: Option<ReferenceTarget>,
+    #[serde(default, deserialize_with = "setup::present")]
+    below: Option<ReferenceTarget>,
+}
+
+impl Sides {
+    /// Preserve physical-side order and visit only explicitly chosen targets.
+    fn iter(&self) -> impl Iterator<Item = (Side, ReferenceTarget)> {
+        [(Side::Above, self.above), (Side::Below, self.below)].into_iter().filter_map(|(side, target)| target.map(|target| (side, target)))
+    }
+
+    /// A manual comparison is explicit and never reads saved mappings or follows net lineage.
+    fn validate_manual(&self, view: BoardView<'_>, signal_layer: Uuid) -> Result<(), CommandError> {
+        if self.above.is_none() && self.below.is_none() {
+            return Err(CommandError::InvalidParams("`references` needs at least one of `above` or `below`.".into()));
+        }
+        let setup = view.setup().ok_or_else(|| CommandError::Unavailable("A configured copper stack is required for a reference check.".into()))?;
+        let position = |layer| {
+            setup
+                .copper_stack()
+                .position(|copper| copper.layer == layer)
+                .ok_or_else(|| CommandError::InvalidParams(format!("Layer {layer} is not in the board's current copper stack.")))
+        };
+        let signal = position(signal_layer)?;
+        for (side, target) in self.iter() {
+            if !side.includes(signal, position(target.layer)?) {
+                return Err(CommandError::InvalidParams(format!(
+                    "Reference layer {} must be {} the track's signal layer.",
+                    target.layer,
+                    side.as_str()
+                )));
+            }
+            let state = view.zone_net_state(target.net);
+            if state != "active" {
+                return Err(CommandError::InvalidParams(format!(
+                    "Reference net {} is {state}; select an active registered net on this board.",
+                    target.net
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Advertise the explicit, nonempty pair selector independently of the command's outer XOR.
+pub(crate) fn references_schema() -> Value {
+    let id = crate::non_nil_uuid_schema();
+    let target = json!({"type":"object","additionalProperties":false,"required":["layer","net"],"properties":{"layer":id,"net":id}});
+    json!({"type":"object","additionalProperties":false,"anyOf":[{"required":["above"]},{"required":["below"]}],"properties":{"above":target,"below":target}})
+}
+
+/// Capture one and only one selection source; approval to inspect an old profile is not approval
+/// to reuse its historical net UUID in a new manual comparison.
+fn selection(params: &Value, view: BoardView<'_>, signal_layer: Uuid) -> Result<(Option<Uuid>, Sides), CommandError> {
+    match (params.get("profile"), params.get("references")) {
+        (Some(_), None) => {
+            let profile = uuid(params, "profile")?;
+            let mapping = view
+                .reference_intent()
+                .profile(profile)
+                .ok_or_else(|| CommandError::NotFound("Unknown board-local reference profile.".into()))?
+                .signal(signal_layer)
+                .ok_or_else(|| CommandError::Unavailable("The selected profile does not define references for the track's layer.".into()))?;
+            Ok((Some(profile), Sides { above: mapping.above, below: mapping.below }))
+        }
+        (None, Some(references)) => {
+            let sides: Sides =
+                serde_json::from_value(references.clone()).map_err(|error| CommandError::InvalidParams(format!("`references`: {error}")))?;
+            sides.validate_manual(view, signal_layer)?;
+            Ok((None, sides))
+        }
+        _ => Err(CommandError::InvalidParams("Provide exactly one of `profile` or `references`.".into())),
+    }
+}
+
+/// What the authored snapshot can establish before inspecting any derived slot.
+enum LayerBasis {
+    NoAuthoredZones,
+    NeedsFill,
+    Unresolved(String),
+}
+
+/// Resolve saved binding state before coverage. A retired or ambiguous authored zone is not
+/// an empty layer, even if the fill worker omitted it or hasn't started yet.
+fn layer_basis(view: BoardView<'_>, profile: Option<Uuid>, signal_layer: Uuid, side: Side, reference: ReferenceTarget) -> LayerBasis {
+    if let Some(profile) = profile {
+        let state = view.reference_binding_state(ReferenceBinding::ProfileSide { profile, signal_layer, side });
+        if state != Some(ReferenceBindingState::Ready) {
+            let state = state.map_or("missing", |state| state.as_str());
+            return LayerBasis::Unresolved(format!("The saved reference binding is {state}; review its identity in Board Setup."));
+        }
+    }
+    let mut zones = view.zones().iter().filter(|zone| zone.layer == reference.layer);
+    let Some(first) = zones.next() else { return LayerBasis::NoAuthoredZones };
+    if std::iter::once(first).chain(zones).any(|zone| view.zone_net_state(zone.net) != "active") {
+        LayerBasis::Unresolved("An authored zone on the reference layer has an unresolved net; review the zone before interpreting coverage.".into())
+    } else {
+        LayerBasis::NeedsFill
+    }
+}
+
+/// Closed, immutable input to one worker row. No reference re-reads the cache mid-job.
+enum Basis {
+    NoAuthoredZones,
+    CurrentFill(Arc<Fill>),
+    Observation(Evidence),
+}
+
+/// Classify one fill-dependent reference against the single captured slot observation.
+fn capture_from_fill(view: BoardView<'_>, layer: Uuid, observation: &FillObservation) -> Basis {
+    match observation {
+        FillObservation::Ready { fill, .. } => {
+            let zones = view.zones();
+            if fill.problems.iter().any(|problem| {
+                matches!(problem.kind, ProblemKind::NetUnavailable | ProblemKind::Unavailable)
+                    && zones.binary_search_by_key(&problem.zone, |zone| zone.id).ok().is_none_or(|index| zones[index].layer == layer)
+            }) {
+                Basis::Observation(Evidence::Unavailable {
+                    reason: "Current fill has an unresolved zone on the reference layer; review the zone before interpreting coverage.".into(),
+                })
+            } else {
+                Basis::CurrentFill(fill.clone())
+            }
+        }
+        FillObservation::Pending => Basis::Observation(Evidence::Pending {
+            reason: "No current pour had finished when this check began. Pour copper or check again after the current pour finishes.".into(),
+        }),
+        FillObservation::Suppressed => {
+            Basis::Observation(Evidence::Unavailable { reason: "Copper pours are removed. Pour copper and check again.".into() })
+        }
+        FillObservation::Failed(reason) => Basis::Observation(Evidence::Unavailable { reason: reason.clone() }),
+    }
+}
+
 /// A captured, bounded query over a track and at most two references. Only its host publishes.
 pub struct Job {
     source: Source,
     track: Track,
-    profile: Uuid,
-    fill: Option<(u64, Arc<Fill>)>,
-    why_unavailable: Option<String>,
-    pending: std::vec::IntoIter<(Side, ReferenceTarget, Option<String>)>,
+    profile: Option<Uuid>,
+    fill_generation: Option<u64>,
+    pending: std::vec::IntoIter<(Side, ReferenceTarget, Basis)>,
     rows: Vec<ResultRow>,
     total: usize,
     canceled: Arc<AtomicBool>,
 }
 
 impl Session {
-    /// Validate explicit project-local identities and capture only the already completed fill.
-    /// A same-revision unfill or repour invalidates this job's source before publication.
+    /// Validate exact board-local identities and capture only already available evidence.
+    /// Explicit same-revision unfill/repour revokes the job. Ordinary completion of an existing
+    /// slot does not change the source, and pending reports describe only their capture instant.
     pub fn reference_check_job(&self, params: &Value) -> Result<Job, CommandError> {
         self.authorize_command(CHECK)?;
         self.refuse_stale(CHECK, params)?;
@@ -95,48 +242,27 @@ impl Session {
             .and_then(|index| tracks.get(index))
             .cloned()
             .ok_or_else(|| CommandError::NotFound("Choose an existing straight track on the addressed board.".into()))?;
-        let profile = uuid(params, "profile")?;
-        let mapping = view
-            .reference_intent()
-            .profile(profile)
-            .ok_or_else(|| CommandError::NotFound("Unknown board-local reference profile.".into()))?
-            .signal(track.layer)
-            .ok_or_else(|| CommandError::Unavailable("The selected profile does not define references for the track's layer.".into()))?;
-        // Take authority before looking up a completed slot. A concurrent change can't tag older
-        // evidence as current because publication rechecks this authority.
-        let fill_authority = snapshot.fill_authority();
-        let fill = view.completed_zone_fill();
-        let why_unavailable = fill.is_none().then(|| {
-            if !view.zone_fill_enabled() {
-                "Copper pours are removed. Pour copper and check again.".to_owned()
-            } else {
-                match view.filled_zones() {
-                    Some(Err(reason)) => reason,
-                    _ => "No completed current fill. Pour copper or wait for the current pour, then check again.".to_owned(),
-                }
-            }
-        });
-        let pending: Vec<_> = [(Side::Above, &mapping.above), (Side::Below, &mapping.below)]
-            .into_iter()
-            .filter_map(|(side, reference)| {
-                reference.as_ref().map(|reference| {
-                    let state = view.zone_net_state(reference.net);
-                    let problem = if state != "active" {
-                        Some(format!("The expected reference net is {state}; review its identity in Board Setup."))
-                    } else if fill.as_ref().is_some_and(|(_, fill)| {
-                        fill.problems.iter().any(|problem| {
-                            matches!(problem.kind, ProblemKind::NetUnavailable | ProblemKind::Unavailable)
-                                && view.zones().iter().find(|zone| zone.id == problem.zone).is_none_or(|zone| zone.layer == reference.layer)
-                        })
-                    }) {
-                        Some("Current fill has an unresolved zone on the reference layer; review the zone before interpreting coverage.".into())
-                    } else {
-                        None
-                    };
-                    (side, *reference, problem)
-                })
+        let (profile, sides) = selection(params, view, track.layer)?;
+        let mut fill = None;
+        let pending: Vec<_> = sides
+            .iter()
+            .map(|(side, reference)| {
+                let basis = match layer_basis(view, profile, track.layer, side, reference) {
+                    LayerBasis::NoAuthoredZones => Basis::NoAuthoredZones,
+                    LayerBasis::Unresolved(reason) => Basis::Observation(Evidence::Unavailable { reason }),
+                    LayerBasis::NeedsFill => {
+                        let (_, observation) = fill.get_or_insert_with(|| view.observe_zone_fill());
+                        capture_from_fill(view, reference.layer, observation)
+                    }
+                };
+                (side, reference, basis)
             })
             .collect();
+        let (fill_authority, fill_generation) = match fill {
+            Some((authority, FillObservation::Ready { generation, .. })) => (authority, Some(generation)),
+            Some((authority, _)) => (authority, None),
+            None => (snapshot.fill_authority(), None),
+        };
         let effective = view.effective_rules();
         let total = pending.len();
         Ok(Job {
@@ -151,8 +277,7 @@ impl Session {
             },
             track,
             profile,
-            fill,
-            why_unavailable,
+            fill_generation,
             pending: pending.into_iter(),
             rows: Vec::with_capacity(total),
             total,
@@ -193,16 +318,13 @@ impl Job {
         if self.canceled.load(Ordering::Acquire) || !self.source.fill_current() {
             return true;
         }
-        let Some((side, reference, problem)) = self.pending.next() else { return true };
-        let evidence = if let Some(reason) = problem.or_else(|| self.why_unavailable.clone()) {
-            Evidence::Unavailable { reason }
-        } else if let Some((_, fill)) = &self.fill {
-            match coverage::analyze_cancellable(fill, &self.track, reference.layer, reference.net, Some(&self.canceled)) {
-                Ok(geometry) => Evidence::Evaluated { geometry },
-                Err(reason) => Evidence::Unavailable { reason },
+        let Some((side, reference, basis)) = self.pending.next() else { return true };
+        let evidence = match basis {
+            Basis::Observation(evidence) => evidence,
+            Basis::NoAuthoredZones => geometry_evidence(coverage::analyze_no_authored_zones(&self.track, &self.canceled)),
+            Basis::CurrentFill(fill) => {
+                geometry_evidence(coverage::analyze_cancellable(&fill, &self.track, reference.layer, reference.net, Some(&self.canceled)))
             }
-        } else {
-            Evidence::Unavailable { reason: "No current fill was captured.".into() }
         };
         self.rows.push(ResultRow { side, reference, evidence });
         self.pending.len() == 0
@@ -216,10 +338,18 @@ impl Job {
                 track: self.track.id,
                 signal_layer: self.track.layer,
                 profile: self.profile,
-                fill_generation: self.fill.as_ref().map(|(generation, _)| *generation),
+                fill_generation: self.fill_generation,
                 references: std::mem::take(&mut self.rows),
             }
         })
+    }
+}
+
+/// Geometry refusals can never masquerade as an empty difference or passing result.
+fn geometry_evidence(result: Result<Coverage, String>) -> Evidence {
+    match result {
+        Ok(geometry) => Evidence::Evaluated { geometry },
+        Err(reason) => Evidence::Unavailable { reason },
     }
 }
 

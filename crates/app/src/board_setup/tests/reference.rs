@@ -261,3 +261,68 @@ fn named_plane_review_is_read_only_and_creation_matches_the_command() {
     rpc(&mut h, "edit.undo", json!({})).unwrap();
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
+
+/// Named controls stage only the binding chosen by the user, and the modal's normal Apply
+/// makes one shared edit. Reopening, plain Apply, and Cancel do not reaffirm a split net.
+#[test]
+fn named_split_reaffirmation_is_explicit_per_binding() {
+    use pcbcraft_engine::board::reference_intent::{ReferenceBinding, ReferenceBindingState, ReferenceSide};
+
+    let (mut h, f) = fixture(1600.);
+    let profile = Uuid::from_u128(71);
+    let default = ReferenceBinding::PlaneDefault { layer: f.layers[1] };
+    let below = ReferenceBinding::ProfileSide { profile, signal_layer: f.layers[0], side: ReferenceSide::Below };
+    let binding_states = |h: &Harness<'_, PcbApp>| {
+        let board = h.state().session.project().unwrap().boards().next().unwrap();
+        (board.reference_binding_state(default).unwrap(), board.reference_binding_state(below).unwrap())
+    };
+    let app = h.state_mut();
+    let project = app.session.project().unwrap();
+    let old_wire = project.wires()[0].id();
+    let from: Vec<_> = project.symbols().iter().take(2).map(|symbol| json!({"symbol":symbol.id(),"terminal":"1"})).collect();
+    let setup = project.board_setup().unwrap().clone();
+    let run = |app: &mut PcbApp, command, mut params: Value| {
+        params["expected_revision"] = json!(app.session.revision());
+        app.run(command, &params);
+        assert_eq!(app.message, None, "{command}");
+    };
+    for (index, pin) in from.into_iter().enumerate() {
+        run(app, PLACE_RESISTOR, json!({"x_nm":index as i64 * 25_400_000,"y_nm":-25_400_000}));
+        let branch = app.session.project().unwrap().symbols().last().unwrap().id();
+        run(app, CONNECT_PINS, json!({"from":pin,"to":{"symbol":branch,"terminal":"1"}}));
+    }
+    run(
+        app,
+        SET_BOARD_SETUP,
+        json!({"board":f.board,"setup":setup,"reference_intent":{
+        "plane_defaults":[{"layer":f.layers[1],"net":f.ground}],"profiles":[{"id":profile,"name":"Return",
+        "signals":[{"signal_layer":f.layers[0],"below":{"layer":f.layers[1],"net":f.ground}}]}]}}),
+    );
+    assert_eq!(binding_states(&h), (ReferenceBindingState::Ready, ReferenceBindingState::Ready));
+    run(h.state_mut(), pcbcraft_engine::DELETE_WIRE, json!({"wire":old_wire}));
+    h.run();
+    let split = (ReferenceBindingState::Split, ReferenceBindingState::Split);
+    assert_eq!(binding_states(&h), split);
+    let revision = h.state().session.revision();
+    let split_bytes = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let reaffirm = format!("{REF}:default:{}:reaffirm", f.layers[1]);
+    open(&mut h);
+    select(&mut h, &format!("{REF}:default:layer"), f.layers[1]);
+    named(&mut h, "button:Apply board setup");
+    assert_eq!(h.state().session.revision(), revision);
+    open(&mut h);
+    select(&mut h, &format!("{REF}:default:layer"), f.layers[1]);
+    named(&mut h, &reaffirm);
+    assert_eq!(h.state().session.revision(), revision);
+    named(&mut h, "button:Cancel");
+    assert_eq!(binding_states(&h), split);
+    open(&mut h);
+    select(&mut h, &format!("{REF}:default:layer"), f.layers[1]);
+    named(&mut h, &reaffirm);
+    named(&mut h, "button:Apply board setup");
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert_eq!(binding_states(&h), (ReferenceBindingState::Ready, ReferenceBindingState::Split));
+    rpc(&mut h, "edit.undo", json!({})).unwrap();
+    assert_eq!(binding_states(&h), split);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), split_bytes);
+}

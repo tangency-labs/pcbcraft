@@ -8,6 +8,15 @@ use std::sync::{
 
 pub(super) type Slot = Arc<OnceLock<Result<Arc<Fill>, String>>>;
 
+/// One nonblocking look at the current source's slot. Pending describes only this observation;
+/// a worker can complete the same slot later without replacing its authored source.
+pub(crate) enum Observation {
+    Suppressed,
+    Pending,
+    Failed(String),
+    Ready { generation: u64, fill: Arc<Fill> },
+}
+
 /// Weak allocation identities prevent ABA while allowing old project history to be released.
 #[derive(Debug, Default)]
 pub(crate) struct Cache {
@@ -34,6 +43,11 @@ impl Cache {
             && self.nets.as_ptr() == Arc::as_ptr(&project.net_registry)
             && self.classes.as_ptr() == Arc::as_ptr(&project.net_classes)
     }
+    /// Borrow the matching slot's completed result; never start work or wait for it.
+    fn current_result(&self, project: &Project) -> Option<&Result<Arc<Fill>, String>> {
+        if self.suppressed || !self.matches(project) { None } else { self.slot.get() }
+    }
+
     /// Capture a slot while holding only the short cache lock; calculation runs after release.
     fn slot(&mut self, project: &Project, refresh: bool) -> Slot {
         if refresh {
@@ -79,17 +93,31 @@ impl BoardView<'_> {
     /// or wait on a worker. Failed/unavailable fill cannot provide conductive connectivity.
     pub fn filled_zones(self) -> Option<Result<Arc<Fill>, String>> {
         let cache = self.project().board_fill.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        (!cache.suppressed && cache.matches(self.project())).then(|| cache.slot.get().cloned()).flatten()
+        cache.current_result(self.project()).cloned()
+    }
+
+    /// Observe fill and explicit pour/unfill authority together without starting a calculation.
+    /// The read of the slot is the observation point for concurrent fill completion.
+    pub(crate) fn observe_zone_fill(self) -> (Arc<()>, Observation) {
+        let cache = self.project().board_fill.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let observation = if cache.suppressed {
+            Observation::Suppressed
+        } else {
+            match cache.current_result(self.project()) {
+                None => Observation::Pending,
+                Some(Err(reason)) => Observation::Failed(reason.clone()),
+                Some(Ok(fill)) if fill.board == self.target => Observation::Ready { generation: cache.generation, fill: fill.clone() },
+                Some(Ok(_)) => Observation::Failed("Completed fill belongs to a different board.".into()),
+            }
+        };
+        (cache.authority.clone(), observation)
     }
 
     /// Capture a successful fill and its slot generation together. The generation changes on
     /// repour independently of authored revision, and is scoped to this project's fill cache.
     pub fn completed_zone_fill(self) -> Option<(u64, Arc<Fill>)> {
         let cache = self.project().board_fill.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if cache.suppressed || !cache.matches(self.project()) {
-            return None;
-        }
-        let fill = cache.slot.get()?.as_ref().ok()?;
+        let fill = cache.current_result(self.project())?.as_ref().ok()?;
         (fill.board == self.target).then(|| (cache.generation, fill.clone()))
     }
 

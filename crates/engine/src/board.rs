@@ -486,8 +486,8 @@ pub(crate) struct Board {
     pub(crate) outline: Option<outline::Outline>,
     pub(crate) drawings: Option<drawing::Drawings>,
     pub(crate) setup: Option<setup::BoardSetup>,
-    /// Board-specific defaults and profiles are not part of the portable physical stackup.
-    pub(crate) reference_intent: Arc<reference_intent::ReferenceIntent>,
+    /// Board-specific defaults, profiles and their last-reviewed sources are not part of the physical stackup.
+    pub(crate) reference_intent: Arc<reference_intent::StoredReferenceIntent>,
     pub(crate) silkscreen: Option<silkscreen::Settings>,
     pub(crate) rules: Option<rules::Settings>,
     /// The named origin outputs are measured from; absent boards use board zero.

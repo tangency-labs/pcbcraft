@@ -378,13 +378,23 @@ are unchanged. Without intent, the writer selects the previous format as before.
   for each selected side. Above means toward the front in the physical copper
   order; below means toward the back. The layers must belong to the board's
   copper stack. Adjacency and specific copper roles are not required.
+- `reviewed_lineage` optionally stores `{ "binding": selector, "splits_seen": n }`
+  for bindings reviewed after a net split. Selectors are
+  `{ "kind": "plane_default", "layer": UUID }` or
+  `{ "kind": "profile_side", "profile": UUID, "signal_layer": UUID, "side": "above" | "below" }`.
+  Rows sort by kind (defaults first), then by their UUID keys and side (above
+  first). A row requires an existing binding and a positive count no greater
+  than the number of registry records whose immutable lineage names its net.
+  A missing row means zero. The engine derives this field; it is not part of
+  authoring or inspection of the `reference_intent` choices.
 
 The writer omits empty arrays and absent sides. The reader rejects explicit
 nulls and unknown fields. References use exact UUIDs from the board's persistent
 net registry, not names or snapshot-local net numbers. Retired and ambiguous
 UUIDs remain readable without following successors; a new or changed binding
-requires an active net. Profiles are selected explicitly, and neither fill nor
-geometric coverage results are stored in this field.
+requires an active net. If a split preserves the net UUID but adds a lineage
+branch, the binding needs explicit review before use. Profiles are selected
+explicitly, and neither fill nor geometric coverage results are stored.
 
 Boards with board-owned copper net assignments use `pcbcraft-board/66`. The
 `local_nets` array declares a positive numeric net ID and its display name, then

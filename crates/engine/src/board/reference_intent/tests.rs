@@ -180,7 +180,7 @@ fn historical_nets_remain_readable_but_are_not_reselectable() {
     let reopened = decode_documents(&data).unwrap();
     assert_eq!(reopened.board.reference_intent, retired.board.reference_intent);
     assert_eq!(encode_documents(reopened).unwrap(), data);
-    let mut intent = json!(retired.board.reference_intent);
+    let mut intent = json!(retired.board.reference_intent.intent());
     intent["profiles"][0]["name"] = json!("Renamed, same historical bindings");
     edit(&mut s, SET_BOARD_SETUP, json!({"setup":setup,"reference_intent":intent}));
     let renamed = s.snapshot().unwrap();
@@ -240,4 +240,123 @@ fn version_gate_preserves_local_nets_and_refuses_invalid_native_fields() {
     let trimmed = encode_documents(s.snapshot().unwrap()).unwrap();
     let board: Value = serde_json::from_slice(&trimmed[&path]).unwrap();
     assert_eq!(board, local);
+}
+
+/// A split with four terminals preserves one active UUID, but every old choice loses its
+/// attestation independently. Only the reviewed binding becomes ready; Undo and reopen keep
+/// that difference, and a newly selected child is reviewed without redirecting any other use.
+#[test]
+fn surviving_uuid_requires_explicit_per_binding_reaffirmation() {
+    use crate::board::plane_zone::{APPLY_PLANE_ZONE, PREVIEW_PLANE_ZONE};
+    use ReferenceBindingState::{Ready, Split};
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    edit(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":4}));
+    for x in 0..4 {
+        edit(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":x*25_400_000,"y_nm":0}));
+    }
+    let pins = pins(&s);
+    edit(&mut s, CONNECT_PINS, json!({"from":pins[0],"to":pins[1]}));
+    let net = s.project().unwrap().net_registry.records[0].id;
+    edit(&mut s, CONNECT_PINS, json!({"from":pins[1],"to":pins[2]}));
+    let middle = s.project().unwrap().wires().last().unwrap().id();
+    edit(&mut s, CONNECT_PINS, json!({"from":pins[2],"to":pins[3]}));
+
+    let project = s.project().unwrap();
+    let board = project.board_target().unwrap().board;
+    let setup = project.board_setup().unwrap();
+    let layers: Vec<_> = setup.copper_stack().map(|row| row.layer).collect();
+    let outline = setup.layers().iter().find(|layer| layer.purpose == setup::LayerPurpose::Outline).unwrap().id;
+    let setup = json!(setup);
+    let points = [[0, 0], [5_000_000, 0], [5_000_000, 5_000_000], [0, 5_000_000]].map(|[x, y]| json!({"x_nm":x,"y_nm":y}));
+    edit(&mut s, crate::ADD_DRAWING, json!({"board":board,"layer":outline,"points":points,"closed":true}));
+    let profile = Uuid::from_u128(55);
+    let default = ReferenceBinding::PlaneDefault { layer: layers[1] };
+    let below = ReferenceBinding::ProfileSide { profile, signal_layer: layers[0], side: ReferenceSide::Below };
+    let intent = json!({"plane_defaults":[{"layer":layers[1],"net":net}],"profiles":[{"id":profile,"name":"L2 return",
+        "signals":[{"signal_layer":layers[0],"below":{"layer":layers[1],"net":net}}]}]});
+    edit(&mut s, SET_BOARD_SETUP, json!({"board":board,"setup":setup,"reference_intent":intent}));
+    let board_path = s.project().unwrap().board_document_path().unwrap();
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let pair = |project: &crate::Project| {
+        let view = project.boards().next().unwrap();
+        (view.reference_binding_state(default).unwrap(), view.reference_binding_state(below).unwrap())
+    };
+    let generation_args = |s: &Session| json!({"board":board,"layer":layers[1],"expected_revision":s.revision()});
+    assert_eq!(pair(s.project().unwrap()), (Ready, Ready));
+    let ready_args = generation_args(&s);
+    let ready = s.execute(PREVIEW_PLANE_ZONE, &ready_args).unwrap();
+
+    edit(&mut s, DELETE_WIRE, json!({"wire":middle}));
+    let split = s.snapshot().unwrap();
+    assert_eq!(split.zone_net_state(net), "active");
+    let child = split.net_registry.records.iter().find(|record| record.lineage.iter().any(|source| source.net == Some(net))).unwrap().id;
+    assert_eq!(split.zone_net_state(child), "active");
+    assert_eq!(pair(&split), (Split, Split));
+    let split_bytes = encode_documents(split.clone()).unwrap();
+    assert_eq!(split_bytes[&board_path], before[&board_path], "an electrical edit does not rewrite board intent");
+    let reopened = decode_documents(&split_bytes).unwrap();
+    assert_eq!(pair(&reopened), (Split, Split));
+    assert_eq!(encode_documents(reopened).unwrap(), split_bytes);
+
+    let mut args = generation_args(&s);
+    let refuse = s.execute(PREVIEW_PLANE_ZONE, &args).unwrap_err().to_string();
+    assert!(refuse.contains("split") && refuse.contains("Reaffirm"));
+    args["acceptance"] = ready["acceptance"].clone();
+    assert_eq!(s.execute(APPLY_PLANE_ZONE, &args).unwrap_err().to_string(), refuse);
+    assert!(Arc::ptr_eq(&s.snapshot().unwrap(), &split));
+    edit(&mut s, SET_BOARD_SETUP, json!({"board":board,"setup":setup,"reference_intent":intent}));
+    assert!(Arc::ptr_eq(&s.snapshot().unwrap(), &split), "a whole-form resend is not an acknowledgement");
+    let mut renamed = intent.clone();
+    renamed["profiles"][0]["name"] = json!("L2 return renamed");
+    edit(&mut s, SET_BOARD_SETUP, json!({"board":board,"setup":setup,"reference_intent":renamed}));
+    assert_eq!(pair(s.project().unwrap()), (Split, Split), "untargeted editing does not reset review");
+    s.apply("edit.undo", &Value::Null).unwrap();
+
+    let mut confirm = json!({"board":board,"setup":setup,"review_reference_bindings":[default]});
+    edit(&mut s, PREVIEW_BOARD_SETUP, confirm.clone());
+    let review = s.board_setup_preview().unwrap();
+    assert!(review.can_apply);
+    assert_eq!(review.changes.review_reference_bindings, [default]);
+    assert_eq!(review.changes.reference_intent, None);
+    confirm["plan_token"] = json!(review.plan_token);
+    let mut tampered = confirm.clone();
+    tampered["review_reference_bindings"] = json!([below]);
+    tampered["expected_revision"] = json!(s.revision());
+    assert!(s.apply(SET_BOARD_SETUP, &tampered).unwrap_err().to_string().contains("does not match"));
+    edit(&mut s, SET_BOARD_SETUP, confirm);
+    assert_eq!(pair(s.project().unwrap()), (Ready, Split));
+    let args = generation_args(&s);
+    assert_eq!(s.execute(PREVIEW_PLANE_ZONE, &args).unwrap()["plan"]["net"], json!(net));
+    let acknowledged = encode_documents(s.snapshot().unwrap()).unwrap();
+    let native: Value = serde_json::from_slice(&acknowledged[&board_path]).unwrap();
+    assert_eq!(native["reference_intent"]["reviewed_lineage"], json!([{"binding":default,"splits_seen":1}]));
+    let reopened = decode_documents(&acknowledged).unwrap();
+    assert_eq!(pair(&reopened), (Ready, Split));
+    assert_eq!(encode_documents(reopened).unwrap(), acknowledged);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(pair(s.project().unwrap()), (Split, Split));
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), split_bytes);
+    s.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(pair(s.project().unwrap()), (Ready, Split));
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), acknowledged);
+    let revision = s.revision();
+    edit(&mut s, SET_BOARD_SETUP, json!({"board":board,"setup":setup,"review_reference_bindings":[default]}));
+    assert_eq!(s.revision(), revision);
+
+    let mut rebound = intent;
+    rebound["profiles"][0]["signals"][0]["below"]["net"] = json!(child);
+    edit(&mut s, SET_BOARD_SETUP, json!({"board":board,"setup":setup,"reference_intent":rebound}));
+    let view = s.project().unwrap().boards().next().unwrap();
+    assert_eq!(view.reference_intent().binding_target(below).unwrap().net, child);
+    assert_eq!(pair(s.project().unwrap()), (Ready, Ready));
+    assert_eq!(view.reference_intent().plane_default(layers[1]), Some(net));
+    assert!(view.zones().is_empty());
+
+    let mut malformed = acknowledged;
+    let mut invalid = native;
+    invalid["reference_intent"]["reviewed_lineage"][0]["splits_seen"] = json!(2);
+    malformed.insert(board_path, serde_json::to_vec(&invalid).unwrap());
+    assert!(decode_documents(&malformed).unwrap_err().contains("more splits than the local registry"));
 }

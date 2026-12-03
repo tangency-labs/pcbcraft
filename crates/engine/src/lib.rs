@@ -217,6 +217,8 @@ enum ParamKind {
     Selection,
     BoardSetup,
     ReferenceIntent,
+    ReviewReferenceBindings,
+    ReferenceSides,
     SilkscreenSettings,
     ZoneOptions,
     ZonePoints,
@@ -507,6 +509,8 @@ impl ParamKind {
             Self::ParameterText => json!({"type":"string", "maxLength":parameters::MAX_TEXT_LEN}),
             Self::BoardSetup => board::setup::BoardSetup::schema(),
             Self::ReferenceIntent => board::reference_intent::ReferenceIntent::schema(),
+            Self::ReviewReferenceBindings => board::reference_intent::ReferenceBinding::review_schema(),
+            Self::ReferenceSides => board::reference_check::references_schema(),
             Self::SilkscreenSettings => json!({"type":"object","properties": {
                 "text_height_nm":{"type":"integer","minimum":1,"maximum":10_000_000},
                 "stroke_width_nm":{"type":"integer","minimum":1,"maximum":5_000_000},
@@ -996,6 +1000,11 @@ impl ParamKind {
                 Ok(())
             }
             Self::BoardSetup | Self::ReferenceIntent | Self::SilkscreenSettings if value.is_object() => Ok(()),
+            Self::ReviewReferenceBindings => board::reference_intent::ReferenceBinding::parse_reviews(value)
+                .map(|_| ())
+                .map_err(|_| "must list distinct valid reference binding selectors"),
+            Self::ReferenceSides if value.is_object() => Ok(()),
+            Self::ReferenceSides => Err("must contain an above or below layer/net pair"),
             Self::CopperLayers if value.as_u64().is_some_and(|n| (2..=64).contains(&n) && n.is_multiple_of(2)) => Ok(()),
             Self::AutoHeal | Self::Disconnect | Self::KeepConnected if value.is_boolean() => Ok(()),
             Self::Junctions
@@ -1161,6 +1170,9 @@ impl Command {
         let mut schema = json!({"type": "object", "properties": params, "required": required, "additionalProperties": false});
         if self.id == sheet_split::SPLIT {
             schema["dependentRequired"] = json!({"x_nm":["y_nm"], "y_nm":["x_nm"]});
+        }
+        if self.id == board::reference_check::CHECK {
+            schema["oneOf"] = json!([{"required":["profile"]},{"required":["references"]}]);
         }
         if self.id == RESHAPE_TRACKS {
             schema["if"] = json!({"required":["mode"]});
@@ -2402,6 +2414,12 @@ const CATALOG: &[Command] = &[
                 summary: "Board-local plane defaults and signal reference profiles. Omitted preserves intent; empty object clears it.",
                 kind: ParamKind::ReferenceIntent,
             },
+            Param {
+                name: "review_reference_bindings",
+                required: false,
+                summary: "Explicitly reaffirm only these existing reference bindings after reviewing their current net branches",
+                kind: ParamKind::ReviewReferenceBindings,
+            },
             EXPECTED_REVISION,
         ],
     },
@@ -2430,6 +2448,12 @@ const CATALOG: &[Command] = &[
                 required: false,
                 summary: "Board-local plane defaults and signal reference profiles. Omitted preserves intent; empty object clears it.",
                 kind: ParamKind::ReferenceIntent,
+            },
+            Param {
+                name: "review_reference_bindings",
+                required: false,
+                summary: "Explicitly reaffirm only these existing reference bindings after reviewing their current net branches",
+                kind: ParamKind::ReviewReferenceBindings,
             },
             EXPECTED_REVISION,
         ],
@@ -2482,15 +2506,21 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::reference_check::CHECK,
         title: "Check Reference Copper",
-        summary: "Check one straight track using an explicit board-local profile and current completed zone fill. Does not pour, edit, or qualify high-frequency return.",
+        summary: "Check one straight track against a saved profile or explicit layer/net pairs. Does not pour, edit, or qualify high-frequency return.",
         params: &[
             Param { required: true, ..BOARD },
             Param { name: "track", required: true, summary: "Straight track UUID on the addressed board", kind: ParamKind::DrawingId },
             Param {
                 name: "profile",
-                required: true,
-                summary: "Board-local reference profile UUID from board inspection",
+                required: false,
+                summary: "Board-local reference profile UUID; choose exactly one of profile or references",
                 kind: ParamKind::DrawingId,
+            },
+            Param {
+                name: "references",
+                required: false,
+                summary: "Explicit above and/or below layer/net pairs for this check only; choose exactly one of profile or references",
+                kind: ParamKind::ReferenceSides,
             },
             EXPECTED_REVISION,
         ],
@@ -4413,7 +4443,7 @@ impl Session {
                 "id": p.id(),
                 "name": p.name,
                 "assembly_profiles":p.assembly_profiles(),
-                "boards": p.boards().map(|board| json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "footprint_outline":board.footprint_outline().collect::<Vec<_>>(), "zones":p.inspect_zones(), "reference_intent":board.reference_intent(), "pour_keepouts":board.pour_keepouts(), "tracks":board.tracks().iter().map(board::track::Track::inspect).collect::<Vec<_>>(), "arcs":board.arc_tracks(), "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":board.inspect_vias(), "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()})).collect::<Vec<_>>(),
+                "boards": p.boards().map(|board| json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "footprint_outline":board.footprint_outline().collect::<Vec<_>>(), "zones":p.inspect_zones(), "reference_intent":board.reference_intent(), "reference_bindings_needing_review":board.reference_bindings_needing_review().map(|(binding,state)| json!({"binding":binding,"state":state.as_str()})).collect::<Vec<_>>(), "pour_keepouts":board.pour_keepouts(), "tracks":board.tracks().iter().map(board::track::Track::inspect).collect::<Vec<_>>(), "arcs":board.arc_tracks(), "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":board.inspect_vias(), "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()})).collect::<Vec<_>>(),
                 "sheets": p.sheets().map(|sheet| json!({"id":sheet.target.sheet, "name":sheet.name, "parent":p.parent_sheet(sheet.target).map(|s|s.id()), "file":format!("sheets/{}.json",sheet.target.sheet), "page":p.for_sheet(sheet.target).and_then(|sheet|sheet.page()).map(sheets::page::Page::inspect), "schematic":p.for_sheet(sheet.target).map(|sheet|sheet.inspect_schematic())})).collect::<Vec<_>>(),
                 "netlist":p.electrical_connectivity().inspect(),
                 "components": p.components.values().map(|part| {
@@ -4822,13 +4852,14 @@ impl Session {
     /// settings, and placements with their references and positions). Track capacity reads the
     /// arc-aware copper presentation, which accounts for circular arcs, so it also runs on arc
     /// boards; design checking, zone refill, removal and status support circular tracks the
-    /// same way. All still refuse active teardrops. Fabrication checks its copper support in
-    /// the writer because a configured run can leave copper out.
+    /// same way. Those geometry operations still refuse active teardrops. Reference inspection
+    /// observes completed fill or a known empty layer, without interpreting unrelated copper.
+    /// Fabrication checks its copper support in the writer because a configured run can leave copper out.
     fn validate_project_command(&self, id: &str, params: &Value) -> Result<(), CommandError> {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
         check_params(command, params)?;
-        let check_copper_geometry =
-            id.starts_with("pcb.") && !matches!(id, INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY | EXPORT_FABRICATION);
+        let check_copper_geometry = id.starts_with("pcb.")
+            && !matches!(id, INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY | EXPORT_FABRICATION | board::reference_check::CHECK);
         if check_copper_geometry
             && !matches!(
                 id,

@@ -3,12 +3,14 @@ use super::{Candidate, Context, Edit, PcbApp, Ui, form, json, properties, units}
 use pcbcraft_chrome::{automation, controls, shell};
 use pcbcraft_engine::board::{
     plane_zone::{APPLY_PLANE_ZONE, PREVIEW_PLANE_ZONE, PlaneZoneReview},
-    reference_intent::{PlaneDefault, ReferenceIntent, ReferenceProfile, ReferenceTarget, SignalReferences},
+    reference_intent::{
+        PlaneDefault, ReferenceBinding, ReferenceBindingState, ReferenceIntent, ReferenceProfile, ReferenceSide, ReferenceTarget, SignalReferences,
+    },
     view::BoardView,
     zones::Connection,
 };
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 const HANDLE: &str = "board_setup:reference";
@@ -89,6 +91,7 @@ enum Tab {
 struct BoardChoices {
     nets: Result<Choices, String>,
     saved_defaults: Choices,
+    needs_review: BTreeMap<ReferenceBinding, (ReferenceTarget, ReferenceBindingState)>,
 }
 
 impl BoardChoices {
@@ -105,6 +108,10 @@ impl BoardChoices {
                     })
                     .collect()
             }),
+            needs_review: board
+                .reference_bindings_needing_review()
+                .filter_map(|(binding, state)| Some((binding, (intent.binding_target(binding)?, state))))
+                .collect(),
             saved_defaults: board
                 .setup()
                 .into_iter()
@@ -126,6 +133,7 @@ pub(super) struct Draft {
     defaults: BTreeMap<Uuid, Uuid>,
     profiles: Vec<ProfileDraft>,
     choices: Option<BoardChoices>,
+    reaffirmed: BTreeSet<ReferenceBinding>,
     tab: Tab,
     default_layer: Option<Uuid>,
     profile: Option<Uuid>,
@@ -150,9 +158,73 @@ impl Draft {
         Ok((candidate != self.original).then_some(candidate))
     }
 
+    /// Include only deliberately staged, unchanged saved targets in the engine request. Changed
+    /// targets are validated and attested by the engine as new bindings, not reaffirmations.
+    pub(super) fn write_params(&self, params: &mut Value) -> Result<(), String> {
+        let replacement = self.replacement()?;
+        let candidate = replacement.as_ref().unwrap_or(&self.original);
+        let reaffirmed: Vec<_> = self
+            .reaffirmed
+            .iter()
+            .filter(|&&binding| candidate.binding_target(binding).is_some_and(|target| self.original.binding_target(binding) == Some(target)))
+            .collect();
+        if !reaffirmed.is_empty() {
+            params["review_reference_bindings"] = json!(reaffirmed);
+        }
+        if let Some(replacement) = replacement {
+            params["reference_intent"] = json!(replacement);
+        }
+        Ok(())
+    }
+
+    /// Read one complete profile side, without requiring other draft rows to be complete.
+    fn profile_target(profiles: &[ProfileDraft], profile: Uuid, signal_layer: Uuid, side: ReferenceSide) -> Option<ReferenceTarget> {
+        let row = profiles.iter().find(|row| row.id == profile)?.signals.get(&signal_layer)?;
+        let target = match side {
+            ReferenceSide::Above => row.above,
+            ReferenceSide::Below => row.below,
+        }?;
+        Some(ReferenceTarget { layer: target.layer, net: target.net? })
+    }
+
+    /// Show review at the exact draft target that needs it. Changes to the selection never
+    /// carry an earlier affirmation to another target, even when they reuse a UUID elsewhere.
+    fn binding_review(
+        ui: &mut Ui,
+        choices: &BoardChoices,
+        reaffirmed: &mut BTreeSet<ReferenceBinding>,
+        binding: ReferenceBinding,
+        draft_target: Option<ReferenceTarget>,
+        (label, key): (&str, &str),
+    ) {
+        let Some(&(target, state)) = choices.needs_review.get(&binding) else { return };
+        if draft_target != Some(target) {
+            reaffirmed.remove(&binding);
+            return;
+        }
+        let net = choices.nets.as_ref().ok().and_then(|nets| choice_label(nets, target.net)).map_or_else(|| target.net.to_string(), str::to_owned);
+        if state == ReferenceBindingState::Split {
+            ui.label(format!("{label} net {net} split. Confirm that the current branch is still the intended reference, or choose another net."));
+            let pending = reaffirmed.contains(&binding);
+            if controls::named_button(ui, true, if pending { "Undo pending reaffirmation" } else { "Reaffirm current net" }, key).clicked() {
+                if pending {
+                    reaffirmed.remove(&binding);
+                } else {
+                    reaffirmed.insert(binding);
+                }
+            }
+            if pending {
+                ui.label("Reaffirmation pending. Apply board setup to save it.");
+            }
+        } else {
+            ui.label(format!("{label} net {net} is {}. Choose an active net or clear the binding.", state.as_str()));
+        }
+    }
+
     /// Even a same-form edit clears the prior review; revision authority is never extended.
     pub(super) fn context_changed(&mut self) {
         self.choices = None;
+        self.reaffirmed.clear();
         self.invalidate_review();
     }
 
@@ -188,8 +260,8 @@ impl Edit {
             self.reference.choices.get_or_insert_with(|| BoardChoices::capture(board));
         }
         let draft = &mut self.reference;
-        let Some(BoardChoices { nets, saved_defaults }) = &draft.choices else { return None };
-        let nets = match nets {
+        let Some(choices) = &draft.choices else { return None };
+        let nets = match &choices.nets {
             Ok(nets) => {
                 if nets.is_empty() && draft.tab != Tab::Generate {
                     ui.label("No active registered nets. A net can be registered with nets.promote or by assigning it to an ordinary copper zone.");
@@ -215,6 +287,18 @@ impl Edit {
             Tab::Defaults => {
                 let layers = copper_choices(&self.candidate);
                 defaults(ui, &layers, nets, &mut draft.default_layer, &mut draft.defaults);
+                if let Some(layer) = draft.default_layer {
+                    let binding = ReferenceBinding::PlaneDefault { layer };
+                    let target = draft.defaults.get(&layer).copied().map(|net| ReferenceTarget { layer, net });
+                    Draft::binding_review(
+                        ui,
+                        choices,
+                        &mut draft.reaffirmed,
+                        binding,
+                        target,
+                        ("Default", &format!("{HANDLE}:default:{layer}:reaffirm")),
+                    );
+                }
                 None
             }
             Tab::Profiles => {
@@ -222,9 +306,23 @@ impl Edit {
                 if let Err(error) = profiles(ui, &layers, nets, &mut draft.profiles, &mut draft.profile, &mut draft.signal_layer) {
                     self.error = Some(error);
                 }
+                if let (Some(profile), Some(signal_layer)) = (draft.profile, draft.signal_layer) {
+                    for (side, label) in [(ReferenceSide::Above, "Above"), (ReferenceSide::Below, "Below")] {
+                        let binding = ReferenceBinding::ProfileSide { profile, signal_layer, side };
+                        let target = Draft::profile_target(&draft.profiles, profile, signal_layer, side);
+                        Draft::binding_review(
+                            ui,
+                            choices,
+                            &mut draft.reaffirmed,
+                            binding,
+                            target,
+                            (label, &format!("{HANDLE}:profile:{profile}:{signal_layer}:{}:reaffirm", side.as_str())),
+                        );
+                    }
+                }
                 None
             }
-            Tab::Generate => draft.generation.show(ui, saved_defaults, &draft.original, nets, self.unit, self.profile_ticket.is_none()),
+            Tab::Generate => draft.generation.show(ui, choices, &draft.original, nets, self.unit, self.profile_ticket.is_none()),
         })
         .inner
     }
@@ -422,12 +520,13 @@ impl Generation {
     fn show(
         &mut self,
         ui: &mut Ui,
-        saved: &[(Uuid, String)],
+        choices: &BoardChoices,
         intent: &ReferenceIntent,
         nets: &[(Uuid, String)],
         unit: units::Unit,
         available: bool,
     ) -> Option<Action> {
+        let saved = &choices.saved_defaults;
         ui.label("Use a saved plane default to review a whole-board zone. Unapplied changes in Board setup are not used.");
         form::card(ui, |ui| {
             if saved.is_empty() {
@@ -442,13 +541,22 @@ impl Generation {
                 self.review = None;
                 self.notice = None;
             }
+            let needs_review = self.layer.is_some_and(|layer| choices.needs_review.contains_key(&ReferenceBinding::PlaneDefault { layer }));
             if let Some(net) = self.layer.and_then(|layer| intent.plane_default(layer)) {
-                let label = choice_label(nets, net).map_or_else(|| format!("Net needs review · {net}"), str::to_owned);
+                let label = choice_label(nets, net).map_or_else(|| net.to_string(), str::to_owned);
                 form::field(ui, "Saved default net", |ui| ui.label(label));
             }
+            if needs_review {
+                ui.label("The saved default needs review. Update or reaffirm it under Plane defaults, then apply Board setup.");
+            }
             let mut action = None;
-            if controls::named_button(ui, available && self.layer.is_some(), "Preview whole-board zone", format!("{HANDLE}:generate:preview"))
-                .clicked()
+            if controls::named_button(
+                ui,
+                available && self.layer.is_some() && !needs_review,
+                "Preview whole-board zone",
+                format!("{HANDLE}:generate:preview"),
+            )
+            .clicked()
             {
                 action = Some(Action::Preview);
             }

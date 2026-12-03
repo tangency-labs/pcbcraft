@@ -272,3 +272,65 @@ fn same_layer_priority_conflicts_refuse_and_higher_priority_is_preserved() {
     assert!(!is_inside([12_100_000, 11_000_000])); // Its ordinary inter-net clearance.
     assert!(is_inside([13_000_000, 11_000_000]));
 }
+
+/// An unresolved same-layer foreign zone is not preserved, regardless of relative priority.
+/// A retired ordinary zone on another layer is outside this review and stays authored.
+#[test]
+fn retired_foreign_zone_refuses_both_preview_and_apply() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+    drawing(&mut s, &STOCK, true);
+    let [layer, other] = copper_layers(&s).try_into().unwrap();
+    let mut pins = Vec::new();
+    for x in 0..6 {
+        s.apply(crate::PLACE_RESISTOR, &json!({"x_nm":x*25_400_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+        pins.push(json!({"symbol":s.project().unwrap().symbols().last().unwrap().id(),"terminal":"1"}));
+    }
+    let connect = |s: &mut Session, a: usize, b: usize| {
+        s.apply(crate::CONNECT_PINS, &json!({"from":pins[a],"to":pins[b],"expected_revision":s.revision()})).unwrap();
+    };
+    connect(&mut s, 0, 1);
+    let net = s.project().unwrap().net_registry.records[0].id;
+    connect(&mut s, 2, 3);
+    let foreign = s.project().unwrap().net_registry.records.iter().find(|record| record.id != net).unwrap().id;
+    connect(&mut s, 4, 5);
+    let (board, setup) = (view(&s).target.board, view(&s).setup().unwrap().clone());
+    s.apply(
+        SET_BOARD_SETUP,
+        &json!({"board":board,"expected_revision":s.revision(),"setup":setup,
+        "reference_intent":{"plane_defaults":[{"layer":layer,"net":net},{"layer":other,"net":net}]}}),
+    )
+    .unwrap();
+
+    let points = CUTOUT.map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    let ordinary = Options { priority: 10, ..Options::default() };
+    s.apply(zones::ADD_ZONE, &json!({"expected_revision":s.revision(),"layer":layer,"net":foreign,"points":points,"options":ordinary})).unwrap();
+    let authored = view(&s).zones().to_vec();
+    let args = params(&s, layer, Options::default());
+    let review = preview(&mut s, &args);
+    assert_eq!(review.plan.preserved_foreign_zones, [PreservedZone { zone: authored[0].id, net: foreign, priority: 10 }]);
+
+    connect(&mut s, 3, 4);
+    assert_eq!(view(&s).zone_net_state(foreign), "retired");
+    let old = &authored[0];
+    for priority in [0, 10, 11] {
+        let mut args = params(&s, layer, Options { priority, ..Options::default() });
+        let diagnostic = refuses(&mut s, PREVIEW_PLANE_ZONE, &args).to_string();
+        assert!(diagnostic.contains(&old.id.to_string()) && diagnostic.contains(&foreign.to_string()));
+        assert!(diagnostic.contains("retired") && diagnostic.contains("Properties"));
+        args["acceptance"] = json!(review.acceptance);
+        assert_eq!(refuses(&mut s, APPLY_PLANE_ZONE, &args).to_string(), diagnostic);
+        assert_eq!(view(&s).zones(), authored);
+    }
+    let args = params(&s, other, Options::default());
+    let review_other = preview(&mut s, &args);
+    assert!(review_other.plan.preserved_foreign_zones.is_empty());
+    assert!(accept(&mut s, args, &review_other).created);
+    assert!(view(&s).zones().contains(old));
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(view(&s).zones(), authored);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    let args = params(&s, layer, Options::default());
+    assert_eq!(preview(&mut s, &args).plan.preserved_foreign_zones, review.plan.preserved_foreign_zones);
+}

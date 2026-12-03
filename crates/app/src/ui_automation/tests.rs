@@ -1161,7 +1161,7 @@ fn named_board_actions_refill_zones() {
 #[test]
 fn named_reference_copper_check_locates_and_rejects_a_stale_fill() {
     use pcbcraft_engine::{
-        ADD_TRACKS, REFILL_ZONES, SET_BOARD_SETUP, UNFILL_ZONES,
+        ADD_TRACKS, REFILL_ZONES, UNFILL_ZONES,
         board::{reference_check::CHECK, zones::SET_ZONE},
         persistence::encode_documents,
     };
@@ -1173,20 +1173,12 @@ fn named_reference_copper_check_locates_and_rejects_a_stale_fill() {
     let net = inspected["project"]["boards"][0]["zones"][0]["net"].clone();
     let setup = inspected["project"]["board"]["setup"].clone();
     let back = setup["stackup"]["strata"].as_array().unwrap().last().unwrap()["layer"].clone();
-    let profile = uuid::Uuid::from_u128(101);
     let execute = |h: &mut Harness<'_, PcbApp>, id, mut params: Value| {
         if !matches!(id, REFILL_ZONES | UNFILL_ZONES) {
             params["expected_revision"] = json!(h.state().session.revision());
         }
         h.state_mut().session.execute(id, &params).unwrap()
     };
-    execute(
-        &mut h,
-        SET_BOARD_SETUP,
-        json!({"board":board,"setup":setup,"reference_intent":{"profiles":[{
-            "id":profile,"name":"Front reference","signals":[{"signal_layer":back,"above":{"layer":front,"net":net}}]
-        }]}}),
-    );
     // Shrink only the front zone; leave the back track clear of board edges and pads.
     let zone = inspected["project"]["boards"][0]["zones"][0]["id"].clone();
     let points = [[0, -4000000], [14000000, -4000000], [14000000, 6000000], [0, 6000000]].map(|[x_nm, y_nm]| json!({"x_nm":x_nm,"y_nm":y_nm}));
@@ -1198,20 +1190,25 @@ fn named_reference_copper_check_locates_and_rejects_a_stale_fill() {
     );
     execute(&mut h, REFILL_ZONES, json!({"board":board}));
     let track: uuid::Uuid = serde_json::from_value(h.state().session.inspect()["project"]["boards"][0]["tracks"][0]["id"].clone()).unwrap();
-    let report = execute(&mut h, CHECK, json!({"board":board,"track":track,"profile":profile}));
+    let request = json!({"board":board,"track":track,"references":{"above":{"layer":front,"net":net}}});
+    let report = execute(&mut h, CHECK, request.clone());
+    assert!(report["reference_copper"].get("profile").is_none());
     let geometry = &report["reference_copper"]["references"][0]["geometry"];
     assert_eq!(geometry["state"], "uncovered", "{report}");
     let revision = h.state().session.revision();
     let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     h.state_mut().views.active.board.tracks.selected = [track].into();
+    h.state_mut().views.active.board.set_layer(front.as_str().unwrap(), false, Some(false));
     let ctx = h.ctx.clone();
     h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
     h.state_mut().automation.observing = true;
     h.run();
     click_handle(&mut h, "tab:Analyze");
     click_handle(&mut h, "toolbar:Checks:Reference copper");
-    click_handle(&mut h, "reference_copper:profile");
-    click_handle(&mut h, &format!("reference_copper:profile:{profile}"));
+    click_handle(&mut h, "reference_copper:layer");
+    click_handle(&mut h, &format!("reference_copper:layer:{}", front.as_str().unwrap()));
+    click_handle(&mut h, "reference_copper:net");
+    click_handle(&mut h, &format!("reference_copper:net:{}", net.as_str().unwrap()));
     click_handle(&mut h, "reference_copper:check");
     let locate = format!("reference_copper:locate:{}:0", front.as_str().unwrap());
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -1223,16 +1220,40 @@ fn named_reference_copper_check_locates_and_rejects_a_stale_fill() {
     click_handle(&mut h, &locate);
     let state = h.state();
     let target = state.views.active.board.target.unwrap();
-    assert!(state.views.active.board.reference_check.marker(&state.session, target).is_some());
+    let region = state.views.active.board.reference_check.location(&state.session, target, Some(track)).unwrap();
+    assert_eq!(json!(region.layer), front);
+    assert!(!state.views.active.board.hidden_layers.contains(front.as_str().unwrap()));
+    assert!(region.bounds_nm[0] < region.bounds_nm[2]);
+    let camera = &state.views.active.camera;
+    assert!(camera.shows(crate::board_canvas::reference_range_rect(camera, egui::Rect::ZERO, region.bounds_nm)));
+    assert_eq!(state.views.active.board.tracks.selected, [track].into());
     execute(&mut h, UNFILL_ZONES, json!({"board":board}));
     let state = h.state();
-    assert!(state.views.active.board.reference_check.marker(&state.session, target).is_none());
+    assert!(state.views.active.board.reference_check.location(&state.session, target, Some(track)).is_none());
     h.run();
     assert!(command(&mut h, "ui.at", json!({"window":0,"handle":locate})).is_err());
-    let unfilled = execute(&mut h, CHECK, json!({"board":board,"track":track,"profile":profile}));
+    let unfilled = execute(&mut h, CHECK, request.clone());
     assert_eq!(unfilled["reference_copper"]["references"][0]["status"], "unavailable");
     assert_eq!(h.state().session.revision(), revision);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+
+    // Repair the authored zone, not the requirement or the track. The next named click
+    // reuses the visible layer/net selection instead of asking for input again.
+    let repaired =
+        [[-6000000, -4000000], [14000000, -4000000], [14000000, 6000000], [-6000000, 6000000]].map(|[x_nm, y_nm]| json!({"x_nm":x_nm,"y_nm":y_nm}));
+    execute(&mut h, SET_ZONE, json!({"board":board,"zone":zone,"points":repaired}));
+    execute(&mut h, REFILL_ZONES, json!({"board":board}));
+    h.run();
+    let result = execute(&mut h, CHECK, request);
+    assert_eq!(result["reference_copper"]["references"][0]["geometry"]["state"], "covered", "{result}");
+    click_handle(&mut h, "reference_copper:check");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.state().views.active.board.reference_check.pending() {
+        assert!(Instant::now() < deadline, "Reference repair check did not finish");
+        tick(&mut h);
+        std::thread::yield_now();
+    }
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":locate})).is_err());
 }
 
 /// The same page and draft actions work through the rail and compact Board Setup chooser.

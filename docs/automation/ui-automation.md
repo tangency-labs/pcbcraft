@@ -114,10 +114,15 @@ For reference planes, open `board_setup:page:reference_planes`. The three
 `board_setup:reference:tab:KEY` choices are `defaults`, `profiles`, and
 `generate`. In Generate, the `board_setup:reference:generate:layer` chooser
 lists saved defaults; `preview`, `discard`, and `create` use that same
-prefix. In Layout, open `tab:Analyze` and `toolbar:Checks:Reference copper`.
-After selecting one straight track on the canvas, choose the
-`reference_copper:profile:PROFILE_ID` under `reference_copper:profile`, then
-`reference_copper:check`. Current result locations use
+prefix. Review a split binding with `board_setup:reference:default:LAYER_ID:reaffirm`
+or `board_setup:reference:profile:PROFILE_ID:SIGNAL_LAYER_ID:SIDE:reaffirm`
+(`SIDE` is `above` or `below`), then apply Board Setup. In Layout, open
+`tab:Analyze` and `toolbar:Checks:Reference copper`.
+After selecting one straight track on the canvas, choose
+`reference_copper:layer:LAYER_ID` and `reference_copper:net:NET_ID` under
+`reference_copper:layer` and `reference_copper:net`, or choose
+`reference_copper:profile:PROFILE_ID` under `reference_copper:profile`. Then
+use `reference_copper:check`. Current result locations use
 `reference_copper:locate:LAYER_ID:ROW`, where `ROW` starts at zero in that
 layer's report. A stale fill removes result locations without editing copper.
 See [reference planes](../pcb/reference-planes.md) for the shared commands.
