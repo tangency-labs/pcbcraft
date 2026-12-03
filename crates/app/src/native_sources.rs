@@ -168,12 +168,20 @@ impl Sources {
         Ok(())
     }
 
-    /// Open a desktop picker inside the worker. Cancel preserves registration, catalog and prior status.
+    /// Open a desktop picker inside the worker, or read `folder` without one when a live client
+    /// names it. Cancel preserves registration, catalog and prior status.
     /// With `offer_create` (a new Add library, not Relocate), an empty folder completes like a
     /// cancelled picker and is kept in [`Self::create_here`] so the host can offer
     /// **Create a library here**; picking a folder never writes files.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn pick_folder(&mut self, source: String, ctx: &egui::Context, generation: u64, offer_create: bool) -> Result<(), String> {
+    pub(super) fn pick_folder(
+        &mut self,
+        source: String,
+        ctx: &egui::Context,
+        generation: u64,
+        offer_create: bool,
+        folder: Option<std::path::PathBuf>,
+    ) -> Result<(), String> {
         if self.job.is_some() || self.mutation.is_some() {
             return Err("A library read is already running".into());
         }
@@ -186,7 +194,7 @@ impl Sources {
         std::thread::Builder::new()
             .name("pcbcraft-library-picker".into())
             .spawn(move || {
-                let result = match rfd::FileDialog::new().set_title("Native PCBcraft library folder").pick_folder() {
+                let result = match folder.or_else(|| rfd::FileDialog::new().set_title("Native PCBcraft library folder").pick_folder()) {
                     Some(path) => read_picked(&path, offer_create, &picked_name, &empty_path),
                     None => Ok(None),
                 };
@@ -259,10 +267,21 @@ impl Sources {
     }
 
     /// A request slot spans browser selection and reads; removing it invalidates completion.
-    /// The browser has no folder to write into, so `offer_create` is ignored.
+    /// The browser has no folder to write into, so `offer_create` is ignored, and it cannot name
+    /// a folder path, so `folder` is refused.
     #[cfg(target_arch = "wasm32")]
-    pub(super) fn pick_folder(&mut self, source: String, ctx: &egui::Context, generation: u64, offer_create: bool) -> Result<(), String> {
+    pub(super) fn pick_folder(
+        &mut self,
+        source: String,
+        ctx: &egui::Context,
+        generation: u64,
+        offer_create: bool,
+        folder: Option<std::path::PathBuf>,
+    ) -> Result<(), String> {
         let _ = offer_create;
+        if folder.is_some() {
+            return Err("A library folder path needs the desktop app".into());
+        }
         if self.job.is_some() || self.mutation.is_some() {
             return Err("A library read is already running".into());
         }

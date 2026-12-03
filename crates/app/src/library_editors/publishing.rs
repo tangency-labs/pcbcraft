@@ -603,6 +603,23 @@ impl PcbApp {
         }
     }
 
+    /// Create a library in the absolute folder `path` without a picker, exactly as if it had been
+    /// chosen in the New library folder picker: an empty folder becomes the library, an occupied
+    /// one is refused with nothing written. `name` defaults to the folder name, `library_id`
+    /// follows the name as the form does, and `license` defaults to the form's license.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn create_native_library_at(&mut self, ctx: &Context, path: std::path::PathBuf, params: &Value) -> Result<(), String> {
+        let name = match params["name"].as_str() {
+            Some(name) => name.to_owned(),
+            None => path.file_name().and_then(|name| name.to_str()).ok_or("Name the library or choose a folder with a UTF-8 name.")?.to_owned(),
+        };
+        let id = params["library_id"].as_str().map_or_else(|| collection_id(&name), str::to_owned);
+        let license = params["license"].as_str().map_or_else(|| NewLibrary::default().license, str::to_owned);
+        let manifest = engine::new_library(&id, &name, &license)?;
+        let folder = path.to_str().ok_or("Choose a UTF-8 folder path of at most 4096 bytes.")?.to_owned();
+        self.create_native_library(ctx, manifest, Some(folder), None)
+    }
+
     /// Start one create worker after validating capacity. Without a `folder` the worker asks for
     /// one; with a folder already chosen through Add library it writes there directly. An empty
     /// folder becomes the library, an occupied one is refused with nothing written, and

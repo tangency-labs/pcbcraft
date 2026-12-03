@@ -667,7 +667,7 @@ mod live {
         WindowCommand {
             id: "app.library_source",
             title: "Manage Library Source",
-            summary: "Run Library workspace source management. Add/relocate/export use native pickers; Delete requires the same folder/count confirmation as the GUI. No project edits.",
+            summary: "Run Library workspace source management. New/add/relocate open native pickers unless path names the folder; export uses a native picker; Delete requires the same folder/count confirmation as the GUI. No project edits.",
             params: &[
                 VIEW,
                 Param {
@@ -677,6 +677,25 @@ mod live {
                     kind: Kind::Choice(&["new", "add", "refresh", "relocate", "remove", "delete", "export"]),
                 },
                 Param { name: "source", summary: "Registration ID, defaults to selected source", required: false, kind: Kind::Name },
+                Param {
+                    name: "path",
+                    summary: "Desktop only: absolute library folder for new, add or relocate, used instead of the picker. New, as the folder picker, makes an empty folder the library and refuses an occupied one",
+                    required: false,
+                    kind: Kind::Path,
+                },
+                Param { name: "name", summary: "New with path: library name; defaults to the folder name", required: false, kind: Kind::Name },
+                Param {
+                    name: "library_id",
+                    summary: "New with path: library ID; defaults to one derived from the name as the form does",
+                    required: false,
+                    kind: Kind::Name,
+                },
+                Param {
+                    name: "license",
+                    summary: "New with path: SPDX license; defaults to the form's MIT OR Apache-2.0",
+                    required: false,
+                    kind: Kind::Name,
+                },
             ],
         },
         WindowCommand {
