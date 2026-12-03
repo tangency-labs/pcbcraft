@@ -4406,7 +4406,8 @@ impl Session {
         inspection
     }
 
-    /// Run a shared command. Document edits normally answer [`Self::inspect`]; circular
+    /// Run a shared command. Document edits normally answer [`Self::inspect`]; footprint moves
+    /// that drag attached track ends add a bounded `dragged_tracks` report to it. Circular
     /// record replacement and track merging return their full authored diff. Library
     /// queries return catalog data and board-update preview returns its bounded
     /// review report. Queries never change authored project state or history.
@@ -4608,6 +4609,12 @@ impl Session {
         if id == UNROUTE_CONNECTION {
             return self.unroute_connection(params);
         }
+        if reports_dragged_tracks(id, params) {
+            let dragged = self.move_footprints(id, params)?;
+            let mut inspection = self.inspect();
+            inspection["dragged_tracks"] = dragged.report();
+            return Ok(inspection);
+        }
         self.apply(id, params)?;
         if id == no_connect::CHECK {
             return self.no_connect_report();
@@ -4622,6 +4629,33 @@ impl Session {
             return Ok(json!({"revision":self.revision,"design_check":self.check_design(params)?}));
         }
         Ok(self.inspect())
+    }
+
+    /// Run a command as [`Self::execute`] would, but answer without the project inspection, for
+    /// clients that asked for none. Footprint moves (see [`reports_dragged_tracks`]) answer
+    /// `{"revision","dragged_tracks"}`; every other command answers `{"revision"}` from
+    /// [`Self::apply`]. Scope and stale-revision refusals come first, as in `execute`.
+    pub fn execute_without_inspection(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
+        if !reports_dragged_tracks(id, params) {
+            return self.apply(id, params).map(|revision| json!({"revision":revision}));
+        }
+        self.authorize_command(id)?;
+        self.refuse_stale(id, params)?;
+        let dragged = self.move_footprints(id, params)?;
+        Ok(json!({"revision":self.revision,"dragged_tracks":dragged.report()}))
+    }
+
+    /// Validate and run a footprint move, telling the edit observer about a committed edit, and
+    /// return the tracks its pads dragged. Callers check scope and revision first. A no-op move
+    /// reports no tracks and is not reported to the observer.
+    fn move_footprints(&mut self, id: &str, params: &Value) -> Result<board::track::DraggedTracks, CommandError> {
+        self.validate_project_command(id, params)?;
+        let before = self.revision;
+        let dragged = if id == SET_FOOTPRINT_TRANSFORM { self.set_footprint_transform(params)? } else { self.align_footprints(params)? };
+        if self.revision != before {
+            self.report_committed(id, params);
+        }
+        Ok(dragged)
     }
 
     /// Run the shared command without building an inspection snapshot. Returns the current
@@ -5164,7 +5198,9 @@ impl Session {
             }
             PLACE_FOOTPRINT => self.place_footprint(params)?,
             board::padstack::SET_PAD_PROPERTIES => self.set_pad_properties(params)?,
-            SET_FOOTPRINT_TRANSFORM => self.set_footprint_transform(params)?,
+            SET_FOOTPRINT_TRANSFORM => {
+                self.set_footprint_transform(params)?;
+            }
             SET_FOOTPRINT_REFERENCE_OFFSET => self.set_footprint_reference_offset(params)?,
             SET_FOOTPRINT_REFERENCE_TEXT => self.set_footprint_reference_text(params)?,
             DELETE_FOOTPRINTS => self.delete_footprints(params)?,
@@ -5185,7 +5221,9 @@ impl Session {
             board::zones::ADD_ZONE | board::zones::SET_ZONE | board::zones::DELETE_ZONES => self.edit_zone(id, params)?,
             ADD_DRAWING | SET_DRAWING | DELETE_DRAWING => self.edit_board_drawing(id, params)?,
             ALIGN_FOOTPRINTS if board::track::preparation::can_prepare_copper_edit(id, params) => self.edit_tracks(id, params)?,
-            ALIGN_FOOTPRINTS => self.align_footprints(params)?,
+            ALIGN_FOOTPRINTS => {
+                self.align_footprints(params)?;
+            }
             CHECK_DESIGN => self.validate_design_check(params)?,
             UNFILL_ZONES => {
                 self.unfill_zones(params)?;
@@ -5950,6 +5988,13 @@ impl Session {
 /// instead of a new revision: symbol fields and net labels with `dry_run: true`.
 pub fn is_document_preview(id: &str, params: &Value) -> bool {
     matches!(id, SET_SYMBOL_FIELDS | net_labels::ADD | net_labels::SET | net_labels::DELETE) && params["dry_run"].as_bool() == Some(true)
+}
+
+/// Whether `id` with `params` is a footprint move whose result names the tracks it drags:
+/// `pcb.set_footprint_transform`, and `pcb.align_footprints` except set-pitch distribution,
+/// which runs through the prepared copper path and answers like other copper edits.
+pub fn reports_dragged_tracks(id: &str, params: &Value) -> bool {
+    id == SET_FOOTPRINT_TRANSFORM || (id == ALIGN_FOOTPRINTS && !board::track::preparation::can_prepare_copper_edit(id, params))
 }
 
 /// Generate a persistent document or board-record ID and report unavailable system entropy.

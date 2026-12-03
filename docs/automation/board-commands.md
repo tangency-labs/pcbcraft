@@ -174,6 +174,34 @@ Standalone via net intent uses `pcb.add_via` with optional `target`, or
 revision-checked GUI transactions. See [via net assignments](../pcb/via-net-assignments.md)
 for target qualification, inspection and unresolved-state behavior.
 
+## Footprint moves and dragged tracks
+
+`pcb.set_footprint_transform` and `pcb.align_footprints` carry the ends of tracks
+that sit on a moved pad on the track's layer; the rest of each track stretches
+(see [align to a reference footprint](../pcb/align-to-reference-footprint.md)).
+Their result names those tracks in `dragged_tracks`, taken from the same pass
+that moves them:
+
+```json
+{"revision": 12, "dragged_tracks": {
+  "board": "<board uuid>", "count": 1, "truncated": false,
+  "tracks": [{"id": "<track uuid>", "layer": "<layer uuid>", "width_nm": 250000, "locked": false,
+              "start": {"x_nm": 1000000, "y_nm": 1000000}, "end": {"x_nm": 0, "y_nm": 2000000}}]}}
+```
+
+Each entry has the shape of a track in the board inspection, with its committed
+ends, in track-ID order. Identity, layer and width never change; tracks carry no
+net of their own, so the net comes from board connectivity. `count` is the total
+number of dragged tracks. The list stops at 256 entries (`truncated: true` when
+more moved); read the board back for the rest. A move that drags nothing, or an
+unchanged transform that makes no edit, reports `count: 0` and an empty list.
+
+With the default `inspect: true`, `dragged_tracks` is added beside the project
+inspection. With `inspect: false` the result is only `revision` and
+`dragged_tracks`. Undo restores the tracks with the footprints in one step.
+Set-pitch distribution (`pitch_nm`) runs as a prepared copper edit and does not
+report its dragged tracks yet, and neither does `pcb.move_items`.
+
 ## Route planning and connected drags
 
 `pcb.plan_route` reads the current board and returns points, a planning outcome,

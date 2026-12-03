@@ -1,5 +1,5 @@
 //! Atomic board placement edits shared by the GUI and MCP.
-use super::{Board, Footprint};
+use super::{Board, Footprint, track::DraggedTracks};
 use crate::{
     CommandError, Project, Session,
     schematic::{MAX_CENTER_NM, Point},
@@ -321,15 +321,17 @@ impl Session {
     /// along one axis at a positive `pitch_nm` (two or more footprints). Track ends on moved
     /// pads follow them. An explicit reference footprint anchors edge or center alignment without
     /// moving, regardless of its lock flag. A locked mover, invalid input, an out-of-range result
-    /// or a new short leaves the board unchanged. An accepted request that moves nothing creates no edit.
-    pub(crate) fn align_footprints(&mut self, params: &Value) -> Result<(), CommandError> {
+    /// or a new short leaves the board unchanged. An accepted request that moves nothing creates no edit
+    /// and reports no dragged tracks; otherwise the tracks whose ends followed are returned.
+    pub(crate) fn align_footprints(&mut self, params: &Value) -> Result<DraggedTracks, CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
-        if let Some((mut next, moved)) = alignment_candidate(project, params)? {
-            super::track::carry_copper(project, &mut next, &moved)?;
-            self.change(next)?;
-        }
-        Ok(())
+        let Some((mut next, moved)) = alignment_candidate(project, params)? else {
+            return Ok(DraggedTracks { board: project.board_target().map(|target| target.board), tracks: Vec::new() });
+        };
+        let dragged = super::track::carry_copper(project, &mut next, &moved)?;
+        self.change(next)?;
+        Ok(dragged)
     }
 }
 
@@ -419,8 +421,9 @@ impl Session {
     /// `side` (front or back) places the footprint on that side; omitted keeps its side. Track
     /// ends on its pads follow them (see `track::carry_copper`). Refuse a changed transform if
     /// the placement is locked or moved pads or tracks would join two nets. Mapping, component identity and schematic
-    /// geometry are retained; unchanged input creates no history.
-    pub(crate) fn set_footprint_transform(&mut self, params: &Value) -> Result<(), CommandError> {
+    /// geometry are retained; unchanged input creates no history. Returns the tracks whose ends
+    /// followed the pads, empty when nothing moved or no track end sat on a moved pad.
+    pub(crate) fn set_footprint_transform(&mut self, params: &Value) -> Result<DraggedTracks, CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
         let id = params["footprint"].as_str().and_then(|id| crate::schematic::wiring::parse_id(id, "footprint-"));
@@ -444,14 +447,14 @@ impl Session {
             return Err(CommandError::InvalidParams("invalid footprint transform".to_owned()));
         }
         if (current.x_nm, current.y_nm, current.rotation, current.bottom) == (footprint.x_nm, footprint.y_nm, footprint.rotation, footprint.bottom) {
-            return Ok(());
+            return Ok(DraggedTracks { board: project.board_target().map(|target| target.board), tracks: Vec::new() });
         }
         require_unlocked_placements(project, [Some(current)])?;
         let mut next = project.clone();
         Arc::make_mut(&mut next.board).footprints[index] = footprint;
-        super::track::carry_copper(project, &mut next, &std::collections::BTreeSet::from([format!("footprint-{}", current.id)]))?;
+        let dragged = super::track::carry_copper(project, &mut next, &std::collections::BTreeSet::from([format!("footprint-{}", current.id)]))?;
         self.change(next)?;
-        Ok(())
+        Ok(dragged)
     }
 }
 
