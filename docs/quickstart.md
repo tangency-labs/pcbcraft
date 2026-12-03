@@ -702,9 +702,11 @@ Run **Analyze → DRC** to check the board. The check shows its current stage wh
 pan and zoom remain available. **Cancel check**, **Esc** or leaving the view stops
 unfinished work; **Run again** replaces it with a check of the current revision.
 Edits and project reopening invalidate unfinished reports. Click a current finding
-to center its marker; if it names pads or footprints, their parts are also
-highlighted in open PCB and schematic views. Run the check again before navigating
-from an out-of-date result.
+to select its footprints, tracks, vias, zones or board graphics and frame them in
+that view; a finding without such objects centers its marker instead. Other views
+keep their cameras, and reported parts are highlighted in open schematic views.
+Selecting a finding never edits the project. An out-of-date result does not
+navigate; run the check again first.
 
 Pad clearance is measured against the
 resolved circular, oval, rounded-rectangle or rectangular copper contour, including
