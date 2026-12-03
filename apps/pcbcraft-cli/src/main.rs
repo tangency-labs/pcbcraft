@@ -463,21 +463,24 @@ mod tests {
         if path.is_dir() { files(path) } else { std::collections::BTreeMap::from([(path.to_owned(), std::fs::read(path).unwrap())]) }
     }
 
-    /// Opening the checked-in project adds paper to its sheet in memory; saving it without edits
-    /// leaves every file byte-identical, since that upgrade alone is not an edit.
+    /// A current-format project whose sheet has no paper gets paper when opened; saving it
+    /// without edits leaves every file byte-identical, since that opening upgrade alone is not
+    /// an edit. (The checked-in fixture itself is an older format, which any save upgrades.)
     #[test]
     fn headless_save_of_an_unedited_opened_project_changes_no_bytes() {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
-        let entry = source_project(&root);
-        let before = files(&root.join("source"));
-        let opened = load_project(&entry, SessionScope::Edit).unwrap();
-        let (read, _) = pcbcraft_storage::in_place::open(&entry).unwrap();
-        assert!(!Arc::ptr_eq(&prepare_opened(Arc::clone(&read)).unwrap(), &read), "the fixture should need an opening upgrade");
-        let mut session = headless(SessionScope::Edit, Some(entry.as_path()), Some(opened));
+        // Write the fixture's sheet, read without the opening upgrades, in the current format.
+        let (unprepared, _) = pcbcraft_storage::in_place::open(&source_project(&root)).unwrap();
+        let path = root.join("project");
+        pcbcraft_storage::conversion::create(Arc::clone(&unprepared), &path, Encoding::Json).unwrap();
+        let (read, _) = pcbcraft_storage::in_place::open(&path).unwrap();
+        assert!(!Arc::ptr_eq(&prepare_opened(Arc::clone(&read)).unwrap(), &read), "the project should need an opening upgrade");
+        let before = files(&path);
+        let mut session = headless(SessionScope::Edit, Some(path.as_path()), Some(load_project(&path, SessionScope::Edit).unwrap()));
         let written = save(&mut session);
         assert_ne!(written["isError"], true, "{written}");
-        assert_eq!(files(&root.join("source")), before);
+        assert_eq!(files(&path), before);
     }
 
     /// An editable session opened with `--project` writes its edits back with `file.save`; the
