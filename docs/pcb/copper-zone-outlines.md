@@ -249,10 +249,12 @@ Zones come in fill order (higher priority first, then UUID) and islands in
 retained order. Selected islands are returned whole until the next one would
 exceed `max_points`; that island and every later selected island are omitted.
 `geometry` reports `max_points`, the returned `points`, `truncated` and
-`omitted_islands`, so a truncated reply is the same prefix every time. Narrow
-`zones` or `region`, or raise `max_points`, to read the rest. An island with more
-than 65,536 vertices is always omitted, even when the filters select it alone, so
-its geometry cannot be read through this command.
+`omitted_islands`, so a truncated reply is the same prefix every time. Narrowing
+`zones` or `region`, or raising `max_points`, often returns more, but not always:
+an island inside a hole of another island of the same zone is selected only
+together with it, and an island with more than 65,536 vertices never fits. Such
+islands can stay unreadable through this command even at the largest budget;
+`omitted_islands` counts them.
 
 ## Holes in a zone outline
 
