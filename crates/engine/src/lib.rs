@@ -1670,7 +1670,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: board::identity::CREATE_BOARD,
         title: "Create Board",
-        summary: "Create the first physical board, optionally adopting validated setup and silkscreen drafts in the same undoable edit.",
+        summary: "Create the first physical board, optionally adopting validated setup and silkscreen drafts in the same undoable edit. Without setup the board has no copper layers: the reply's next field names pcb.initialize_board_setup, needed before tracks, zones or placement.",
         params: &[
             NEW_BOARD_NAME,
             Param {
@@ -4412,6 +4412,8 @@ impl Session {
     /// review report. Queries never change authored project state or history.
     /// Fabrication queries generate their file data once, after shared command validation.
     /// Board copy and cut return clipboard text bounded by the shared clipboard limit.
+    /// Board creation adds a `next` field naming `pcb.initialize_board_setup` while the new
+    /// board has no setup.
     /// Authorized symbol-field dry runs, annotation previews and split previews return proposals without
     /// publishing edits. Failed commands leave the project intact. Scope refusals precede
     /// validation; otherwise a stale `expected_revision` is reported first unless the command
@@ -4609,6 +4611,13 @@ impl Session {
             return self.unroute_connection(params);
         }
         self.apply(id, params)?;
+        if id == board::identity::CREATE_BOARD {
+            let mut result = self.inspect();
+            if let Some(next) = self.create_board_next() {
+                result["next"] = next;
+            }
+            return Ok(result);
+        }
         if id == no_connect::CHECK {
             return self.no_connect_report();
         }

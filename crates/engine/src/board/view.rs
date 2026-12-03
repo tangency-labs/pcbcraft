@@ -497,11 +497,12 @@ impl<'a> BoardView<'a> {
     }
 
     /// Clone an existing setup or build a disposable initial draft with the requested copper
-    /// count and retained drawing-layer IDs. New IDs may fail to allocate; no document changes.
+    /// count and retained technical-layer IDs, including the virtual Board Outline's. New IDs may
+    /// fail to allocate; no document changes.
     pub fn setup_draft(self, copper_layers: u64) -> Result<super::setup::BoardSetup, crate::CommandError> {
         match self.setup() {
             Some(setup) => Ok(setup.clone()),
-            None => super::setup::BoardSetup::initial(&self.project.board, copper_layers),
+            None => super::setup::BoardSetup::initial(self, copper_layers),
         }
     }
 
