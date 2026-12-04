@@ -22,6 +22,7 @@ use std::{
 mod corridor;
 mod joints;
 mod local;
+mod sweep;
 use crate::board::clearance::{RouteFragments, RouteObstacles};
 pub(super) use joints::drag;
 

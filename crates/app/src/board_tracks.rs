@@ -119,6 +119,16 @@ struct MoveDraft {
     drag: bool,
 }
 
+/// One completed solve supplies all the copper drawn together while the next request runs.
+#[derive(Clone, Debug, Default)]
+struct DragPreview {
+    generation: Option<u64>,
+    paths: Vec<Replacement>,
+    tracks: Vec<Replacement>,
+    vias: Vec<ViaMove>,
+    blockers: BTreeSet<String>,
+}
+
 /// A keyboard or held-pointer segment drag owns the captured policy and proposed ends.
 #[derive(Clone, Debug)]
 struct SegmentDrag {
@@ -134,9 +144,7 @@ struct SegmentDrag {
     boundary: Option<DragBoundary>,
     drop: Option<DragDrop>,
     stop: Option<ClearanceStop>,
-    pointer_preview: Option<((i64, i64), Vec<Replacement>)>,
-    previous_tracks: Vec<Replacement>,
-    previous_vias: Vec<ViaMove>,
+    preview: DragPreview,
     pickup: Point,
     path_error: Option<String>,
     anchor: Point,
@@ -149,25 +157,28 @@ impl SegmentDrag {
         self.geometry.paths_at(offset, self.slide, self.pickup)
     }
 
-    /// Keep one running shove preview alive as the pointer moves. Show the current
-    /// pointer immediately, then validate its latest position when that job finishes.
-    /// A release preempts the preview and validates its own captured coordinates.
-    fn continue_shove_preview(&mut self, offset: (i64, i64), pending: bool) -> bool {
-        if !self.placing
-            && matches!(self.mode, Mode::Shove | Mode::ShoveVias)
-            && self.stop.is_none()
-            && pending
-            && !self.paths.is_empty()
-            && offset != self.offset
-            && offset != (0, 0)
-        {
-            if self.pointer_preview.as_ref().is_none_or(|(previous, _)| *previous != offset) {
-                self.pointer_preview = self.paths_at(offset).ok().map(|paths| (offset, paths));
-            }
-            return self.pointer_preview.is_some();
+    fn shoving(&self) -> bool {
+        matches!(self.mode, Mode::Shove | Mode::ShoveVias)
+    }
+
+    fn show_prepared_shove(&mut self, preparation: &preparation::Preparation) {
+        let Some(generation) = preparation.ready_generation() else { return };
+        if self.paths.is_empty() || self.preview.generation == Some(generation) {
+            return;
         }
-        self.pointer_preview = None;
-        false
+        let (tracks, vias) = preparation.drag_displacements();
+        let landing = preparation.shove_landing();
+        self.last_clear = landing.map_or(self.offset, |landing| landing.offset);
+        let paths = landing.map_or(self.paths.as_slice(), |landing| &landing.paths);
+        // The solver may have bent the grabbed span itself as well as its neighbors.
+        let solved: std::collections::BTreeMap<_, _> = tracks.iter().map(|path| (path.track, path)).collect();
+        self.preview = DragPreview {
+            generation: Some(generation),
+            paths: paths.iter().map(|path| solved.get(&path.track).copied().unwrap_or(path).clone()).collect(),
+            tracks: tracks.to_vec(),
+            vias: vias.to_vec(),
+            blockers: preparation.collisions.clone(),
+        };
     }
 
     fn drop_offset(&mut self, wanted: (i64, i64), ready: bool, refused: bool) -> (i64, i64) {
@@ -372,6 +383,11 @@ impl State {
                 .or_else(|| (self.planning.validation_current() && !self.preparation.collisions.is_empty()).then_some(&self.preparation.collisions))
         } else if let Some(stop) = self.segment.as_ref().and_then(|drag| drag.stop.as_ref()).filter(|s| !s.blockers.is_empty()) {
             Some(&stop.blockers)
+        } else if let Some(drag) = &self.segment
+            && drag.shoving()
+            && self.preparation.refusal().is_none()
+        {
+            (!drag.preview.blockers.is_empty()).then_some(&drag.preview.blockers)
         } else if self.segment.is_some() && !self.preparation.collisions.is_empty() {
             Some(&self.preparation.collisions)
         } else {
@@ -390,10 +406,9 @@ impl State {
     /// route keeps its captured displacements until its single copper edit is published.
     pub(super) fn displacements(&self) -> (&[Replacement], &[ViaMove]) {
         if let Some(drag) = &self.segment
-            && (!self.preparation.ready() || drag.drop.is_some())
-            && !drag.paths.is_empty()
+            && (drag.shoving() || (!self.preparation.ready() || drag.drop.is_some()) && !drag.paths.is_empty())
         {
-            return (&drag.previous_tracks, &drag.previous_vias);
+            return (&drag.preview.tracks, &drag.preview.vias);
         }
         if self.segment.is_some() || !self.committed_paths.is_empty() {
             return self.preparation.drag_displacements();
@@ -412,12 +427,8 @@ impl State {
             Some(drag) => match (&drag.stop, &drag.drop) {
                 (Some(stop), _) => &stop.paths,
                 (_, Some(drop)) => &drop.preview,
-                _ => drag
-                    .pointer_preview
-                    .as_ref()
-                    .map(|(_, paths)| paths.as_slice())
-                    .or_else(|| self.preparation.shove_landing().map(|s| s.paths.as_slice()))
-                    .unwrap_or(&drag.paths),
+                _ if drag.shoving() => &drag.preview.paths,
+                _ => &drag.paths,
             },
             None => &self.committed_paths,
         }
@@ -436,7 +447,9 @@ impl State {
     /// A held drag is ready to release once a frame has displayed the validated candidate.
     #[cfg(feature = "performance-harness")]
     pub(super) fn held_drag_previewed(&self) -> bool {
-        self.segment.as_ref().is_some_and(|drag| drag.held) && self.preparation.ready()
+        self.preparation.ready_generation().is_some_and(|generation| {
+            self.segment.as_ref().is_some_and(|drag| drag.held && (!drag.shoving() || drag.preview.generation == Some(generation)))
+        })
     }
     /// Retain an explicit ribbon width across pickups until board/default-rule replacement.
     pub(super) fn select_width(&mut self, width: i64) {
@@ -1412,9 +1425,7 @@ pub(super) fn interact(
                     let width = tracks.iter().filter(|t| state.selected.contains(&t.id)).map(|t| t.width_nm).min().unwrap_or(DEFAULT_WIDTH_NM);
                     ClearanceStop::new(width)
                 }),
-                pointer_preview: None,
-                previous_tracks: Vec::new(),
-                previous_vias: Vec::new(),
+                preview: DragPreview::default(),
                 pickup: camera.unsnapped(origin, rect),
                 path_error: None,
                 anchor: grid_target(origin, camera, rect, !slide && state.drag_policy != DragPolicy::Free && !ui.input(|i| i.modifiers.ctrl)),
@@ -1450,14 +1461,13 @@ pub(super) fn interact(
             return out;
         }
         let drop_requested = !segment.placing && (released || !segment.held && response.clicked_by(primary));
-        let shove = matches!(segment.mode, Mode::Shove | Mode::ShoveVias);
-        if (offset != segment.offset || drop_requested) && state.preparation.ready() && !segment.placing {
+        let shove = segment.shoving();
+        if shove {
+            segment.show_prepared_shove(&state.preparation);
+        } else if (offset != segment.offset || drop_requested) && state.preparation.ready() && !segment.placing {
             let (paths, vias) = state.preparation.drag_displacements();
-            segment.previous_tracks = paths.iter().filter(|r| !segment.paths.iter().any(|path| path.track == r.track)).cloned().collect();
-            segment.previous_vias = vias.to_vec();
-            if shove {
-                segment.last_clear = state.preparation.shove_landing().map_or(segment.offset, |landing| landing.offset);
-            }
+            segment.preview.tracks = paths.iter().filter(|r| !segment.paths.iter().any(|path| path.track == r.track)).cloned().collect();
+            segment.preview.vias = vias.to_vec();
         }
         if drop_requested {
             if segment.stop.is_none() && !segment.free && !shove {
@@ -1468,7 +1478,16 @@ pub(super) fn interact(
             segment.held = false;
             segment.placing = true;
         }
-        if segment.continue_shove_preview(offset, !state.preparation.ready() && state.preparation.refusal().is_none()) {
+        // Let one solve finish during motion. The next frame samples the current
+        // pointer, while release always validates its own captured position.
+        if shove
+            && !segment.placing
+            && !segment.paths.is_empty()
+            && offset != segment.offset
+            && offset != (0, 0)
+            && !state.preparation.ready()
+            && state.preparation.refusal().is_none()
+        {
             return out;
         }
         let no_change = segment.paths.is_empty() && segment.path_error.is_none();
@@ -1532,6 +1551,10 @@ pub(super) fn interact(
         if commit || changed {
             if segment.paths.is_empty() {
                 state.preparation.cancel();
+                if shove && segment.path_error.is_none() {
+                    segment.preview = DragPreview::default();
+                    segment.last_clear = (0, 0);
+                }
                 if changed && segment.stop.is_some() {
                     ui.ctx().request_repaint();
                 }
@@ -1556,8 +1579,7 @@ pub(super) fn interact(
                 }
                 let edit = Command::new(segment.source, pcbcraft_engine::RESHAPE_TRACKS, params);
                 if commit {
-                    state.committed_paths =
-                        state.preparation.shove_landing().map(|landing| landing.paths.clone()).unwrap_or_else(|| std::mem::take(&mut segment.paths));
+                    state.committed_paths = if shove { std::mem::take(&mut segment.preview.paths) } else { std::mem::take(&mut segment.paths) };
                     out.command = Some(edit);
                 } else {
                     let sizes = (state.width_nm, state.via_diameter_nm, state.via_drill_nm);

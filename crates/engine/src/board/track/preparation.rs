@@ -509,7 +509,8 @@ impl CopperEditJob {
                 Err(std::sync::TryLockError::Poisoned(_)) => return Err(CommandError::Unavailable("Drag obstacle preparation failed.".into())),
             };
             let Some(query) = query else { return Ok(false) };
-            self.drag = Some(crate::board::route::Search::drag(query, param(&self.params, "tracks")?, param(&self.params, "mode")?));
+            self.drag =
+                Some(crate::board::route::Search::drag(query, param(&self.params, "tracks")?, param(&self.params, "mode")?, self.cursor.is_some()));
         }
         let Some(plan) = self.drag.as_mut().and_then(|s| s.step(budget.min(8))) else { return Ok(false) };
         self.drag = None;

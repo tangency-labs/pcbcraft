@@ -223,8 +223,10 @@ edit before changing its policy.
   it can replace a dragged leg with a path between the same proposed endpoints.
 - **Shove** displaces eligible unlocked tracks. **Shove through vias** also lets
   the gesture displace eligible through vias and carry their attached ends.
-  If fixed copper prevents the full move, the obstacle highlights and the
-  preview stops at a verified position. Release there to place the displayed bend.
+  The grabbed track, its connected legs and the copper they push update together
+  when the solver finds a clear position. They hold that shape while it checks
+  the next pointer position. If fixed copper limits the move, the obstacle
+  highlights. Release there to place the displayed bend.
 
 Release a held drag on the canvas or click to finish a **D** drag. PCBcraft
 validates the release position even if the pointer moves while the mouse button is
@@ -270,8 +272,14 @@ selection does not determine the push. A nearby trace can move in turn. Fixed
 contacts and clearance still govern the result, and Shove tries its ordinary
 walkaround displacements when a local slide cannot clear the channel. If a
 fixed pad, via or locked trace blocks the grabbed span, Shove can bend that
-span around it and push neighboring tracks along the detour. The proposed
-endpoints still need room for their copper and clearance.
+span around it and push neighboring tracks along the detour. When a return can
+meet the new lane directly, Shove checks that shorter connection before keeping
+an extra corner. The proposed endpoints still need room for their copper and
+clearance.
+
+During a slide or pivot, a single pointer movement can carry a span past another
+same-layer track. Shove checks whether that track cleared the area swept by the
+span. If it still blocks the move, the solver searches for a nearer landing.
 
 Each candidate runs from the same head to the requested target and shares the
 original pickup, fixed gesture copper and probe budget. A previously displayed

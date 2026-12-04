@@ -315,6 +315,7 @@ pub(in crate::board::route) async fn drag(
     query: &ClearanceQuery,
     ends: Vec<Ends>,
     mode: Mode,
+    cursor_drag: bool,
     budget: usize,
     progress: Arc<AtomicUsize>,
 ) -> Result<Plan, CommandError> {
@@ -456,7 +457,7 @@ pub(in crate::board::route) async fn drag(
         && plan.blocker.as_ref().is_some_and(|blocker| {
             search.query.objects().iter().enumerate().any(|(i, object)| object.name == *blocker && !search.movable.contains(&i))
         })
-        && let Some((detour, replacement)) = detour_drag(&search, query, &request, first, &first_points, active_leg, &originals).await?
+        && let Some((detour, replacement)) = detour_drag(&mut search, query, &request, first, &first_points, active_leg, &originals).await?
     {
         requested.retain(|path| path.track != first.track);
         requested.push(replacement);
@@ -465,6 +466,9 @@ pub(in crate::board::route) async fn drag(
     if plan.outcome == Outcome::Reached {
         motion.finish(&mut plan);
         plan.replacements.extend(requested);
+        if cursor_drag && let Some(blocker) = super::sweep::obstruction(query, tracks, &ends, &moved, &plan.replacements, &search.pickup).await? {
+            return Err(CommandError::CopperCollision { blockers: BTreeSet::from([blocker]) });
+        }
     }
     Ok(plan)
 }
@@ -472,7 +476,7 @@ pub(in crate::board::route) async fn drag(
 /// Find a detour on the fixed-only projection, then run the normal cascade
 /// against the original movable copper. The requested ends stay in place.
 async fn detour_drag(
-    search: &Search<'_>,
+    search: &mut Search<'_>,
     query: &ClearanceQuery,
     request: &Request,
     source: &Ends,
@@ -494,8 +498,84 @@ async fn detour_drag(
     if points.len() > crate::board::track::MAX_PATH_POINTS || !chains::legal_stroke(&points, request.width_nm as f64 + clearance).await {
         return Ok(None);
     }
+    if let Some(stitched) = stitch_detour(original, &guide.points, active)
+        && chains::legal_stroke(&stitched, request.width_nm as f64 + clearance).await
+        && let Some(candidate) = solve_stitched_drag(search, request, original.len() - 2, &stitched).await?
+    {
+        return Ok(Some((candidate, Replacement { track: source.track, points: stitched })));
+    }
     let plan = search.solve_guides(request, std::iter::once(Approach::Drag(guide.points))).await?;
     Ok((plan.outcome == Outcome::Reached).then_some((plan, Replacement { track: source.track, points })))
+}
+
+/// A detour can bypass a requested shoulder if its adjacent inner leg meets
+/// the original return before that shoulder. Keep the ends of the source path
+/// and the attained lane fixed, changing at most the two joins to that lane.
+fn stitch_detour(original: &[Point], guide: &[Point], active: usize) -> Option<Vec<Point>> {
+    if guide.len() < 4 {
+        return None;
+    }
+    let end = guide.len() - 1;
+    let front = active.checked_sub(1).and_then(|i| seam_intersection(original[i], guide[0], [guide[1], guide[2]]));
+    let back = original.get(active + 2).and_then(|&fixed| seam_intersection(fixed, guide[end], [guide[end - 1], guide[end - 2]]));
+    if front.is_none() && back.is_none() {
+        return None;
+    }
+    let mut points = original[..active].to_vec();
+    points.extend(front);
+    let first_kept = if front.is_some() { 2 } else { 0 };
+    let past_kept = if back.is_some() { end - 1 } else { end + 1 };
+    points.extend_from_slice(&guide[first_kept..past_kept]);
+    points.extend(back);
+    points.extend(&original[active + 2..]);
+    points.dedup();
+    Some(points)
+}
+
+/// Intersect the preserved return and the attained lane on the nanometre
+/// lattice. A shortcut may trim the return and extend the lane toward it.
+fn seam_intersection(fixed: Point, shoulder: Point, [near, inner]: [Point; 2]) -> Option<Point> {
+    let join = local::intersection([fixed, shoulder], [near, inner])?;
+    let dot = |a: Point, b: Point, c: Point, d: Point| {
+        i128::from(b.x_nm - a.x_nm) * i128::from(d.x_nm - c.x_nm) + i128::from(b.y_nm - a.y_nm) * i128::from(d.y_nm - c.y_nm)
+    };
+    (join != shoulder && dot(fixed, shoulder, fixed, join) >= 0 && dot(fixed, shoulder, join, shoulder) > 0 && dot(near, inner, join, near) >= 0)
+        .then_some(join)
+}
+
+/// Check the shortened stroke with the same fixed obstacles and cascade. Its
+/// primary legs replace the existing reservation, and the other tracks keep
+/// their inputs. Give the optional trial at most 512 probes and at most a
+/// quarter of the remaining shared work so the original detour can still run.
+async fn solve_stitched_drag(
+    search: &mut Search<'_>,
+    request: &Request,
+    primary_fixed: usize,
+    points: &[Point],
+) -> Result<Option<Plan>, CommandError> {
+    let used = search.progress.load(Ordering::Relaxed);
+    let remaining = search.budget.saturating_sub(used);
+    if remaining < 512 {
+        return Ok(None);
+    }
+    let mut route = request.clone();
+    route.fixed.drain(..primary_fixed);
+    route.head = points[0];
+    route.target = *points.last().expect("stitched drag has two ends");
+    let fixed = search.fixed.split_off(primary_fixed);
+    let mut old_fixed = std::mem::replace(&mut search.fixed, fixed);
+    let old_directions = search.drag_directions.take();
+    search.drag_directions = old_directions.as_ref().map(|directions| directions[primary_fixed..].to_vec());
+    let old_budget = search.budget;
+    search.budget = used + (remaining / 4).min(512);
+    // An exact drag guide uses neither the incoming path overlay nor a new walk.
+    let result = search.solve_guides(&route, std::iter::once(Approach::Drag(points.to_vec()))).await;
+    search.budget = old_budget;
+    search.drag_directions = old_directions;
+    old_fixed.append(&mut search.fixed);
+    search.fixed = old_fixed;
+    let plan = result?;
+    Ok((plan.outcome == Outcome::Reached).then_some(plan))
 }
 
 /// Represent the motion of a pivoted or translated non-primary drag leg.
@@ -611,5 +691,64 @@ fn fixed_drag_plan(replacements: Vec<Replacement>, probes: usize) -> Plan {
         blocker: None,
         collisions: Default::default(),
         probes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::task::{Context, Poll, Waker};
+
+    /// A fixed via blocks the optional return shortcut. The fallback must keep
+    /// both the primary return and the follower reservation in their old order.
+    #[test]
+    fn blocked_stitch_restores_fixed_copper_and_motion() {
+        let mut session = crate::Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        session.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+        let at = |x_nm, y_nm| Point { x_nm, y_nm };
+        let via = at(36_000_000, 30_000_000);
+        session.apply(crate::ADD_VIA, &json!({"at":via,"expected_revision":session.revision()})).unwrap();
+        let board = crate::board::track::tests::view(&session);
+        let layer = crate::board::track::tests::copper_layers(&session)[0];
+        let query = session.clearance_query_with_rules(board.target, &json!({})).unwrap();
+        let request = Request {
+            head: at(30_000_000, 31_000_000),
+            target: at(42_000_000, 31_000_000),
+            origin: None,
+            layer,
+            width_nm: 250_000,
+            posture: Posture::Diagonal,
+            flipped: false,
+            previous: Vec::new(),
+            fixed: vec![
+                FixedCopper::Segment { start: at(30_000_000, 30_000_000), end: at(30_000_000, 31_000_000), layer, width_nm: 250_000 },
+                FixedCopper::Segment { start: at(42_000_000, 31_000_000), end: at(43_000_000, 32_000_000), layer, width_nm: 250_000 },
+            ],
+            mode: Mode::Shove,
+            merge_same_net: false,
+        };
+        let mut scenario = std::pin::pin!(async {
+            let chains = chains::capture(&query).await.unwrap();
+            let pickup = Pickup { source: None, nets: Vec::new(), islands: BTreeSet::new() };
+            let progress = Arc::new(AtomicUsize::new(0));
+            let mut search = Search::prepare(&query, &chains, &request, 10_000, progress, pickup, &BTreeSet::new()).await.unwrap();
+            let fixed = search.fixed.clone();
+            let motion = vec![(at(0, 0), at(0, 1)), (at(1, 0), at(1, 1)), (at(2, 0), at(2, 1))];
+            search.drag_directions = Some(motion.clone());
+
+            let stitched = [at(30_000_000, 30_000_000), at(41_000_000, 30_000_000), request.target];
+            assert!(solve_stitched_drag(&mut search, &request, 1, &stitched).await.unwrap().is_none());
+            assert_eq!(search.fixed, fixed);
+            assert_eq!(search.drag_directions, Some(motion));
+            assert_eq!(search.budget, 10_000);
+        });
+        let mut context = Context::from_waker(Waker::noop());
+        for _ in 0..10_000 {
+            if let Poll::Ready(()) = scenario.as_mut().poll(&mut context) {
+                return;
+            }
+        }
+        panic!("blocked shortcut did not finish");
     }
 }

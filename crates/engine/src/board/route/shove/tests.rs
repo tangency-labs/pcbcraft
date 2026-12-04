@@ -1206,6 +1206,111 @@ fn connected_drag_pushes_a_neighbor() {
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), after);
 }
 
+/// A single pointer sample may land beyond a rail with clearance on both
+/// ends of the motion. The cursor must retain the rail on the far side of
+/// the grabbed trace and may still push it while searching for a landing.
+#[test]
+fn shove_cursor_keeps_crossed_rails_ahead_of_the_dragged_span() {
+    for mode in ["shove", "shove_vias"] {
+        check_fast_shove(mode, false, false);
+        check_fast_shove(mode, true, false);
+        check_fast_shove(mode, false, true);
+    }
+}
+
+/// Compare the same fast move against an unlocked, locked and other-layer
+/// rail. A recent clear hover does not replace the gesture's source copper.
+fn check_fast_shove(mode: &str, locked: bool, other_layer: bool) {
+    use crate::board::{
+        movement::TrackDrag,
+        track::{Ends, preparation::ShoveCursor},
+    };
+    let mut s = board();
+    let grabbed = add(&mut s, vec![p(25, 20), p(75, 20)], 250_000)[0];
+    let rail = [p(0, 10), p(10, 0), p(90, 0), p(100, 10)];
+    let layers = copper_layers(&s);
+    s.apply(ADD_TRACKS, &json!({"layer":layers[usize::from(other_layer)],"width_nm":250_000,"points":rail,"expected_revision":s.revision()}))
+        .unwrap();
+    let source_rail = view(&s).tracks().iter().find(|track| track.start == rail[1] && track.end == rail[2]).unwrap().id;
+    if locked {
+        s.apply(SET_COPPER_LOCKED, &json!({"board":view(&s).target.board,"tracks":[source_rail],"locked":true,"expected_revision":s.revision()}))
+            .unwrap();
+    }
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let geometry = Arc::new(TrackDrag::capture(view(&s), &BTreeSet::from([grabbed]), grabbed).unwrap());
+    let target = (0, -4_000_000);
+    let pickup = p(50, 20);
+    let paths = geometry.paths_at(target, true, pickup).unwrap();
+    let rows: Vec<_> = paths.iter().map(|path| Ends { track: path.track, start: path.points[0], end: path.points[1], bends: Vec::new() }).collect();
+    let context = s.copper_preparation(view(&s).target).unwrap();
+    let revision = s.revision();
+    let mut previous_clear = (0, -1_000_000);
+    if !locked && !other_layer {
+        let preceding = ShoveCursor { geometry: geometry.clone(), pickup, target: (0, -1_800_000), slide: true, previous_clear, pixel_nm: 10_000 };
+        let preview = json!({"tracks":[{"track":grabbed,"start":p(25,2),"end":p(75,2)}],"mode":mode,"expected_revision":revision});
+        let mut job = s.prepare_shove_cursor_with(&context, &preview, preceding).unwrap();
+        while !job.step(64) {}
+        let prepared = job.take_result().unwrap().unwrap();
+        assert!(prepared.shove_landing().is_none());
+        assert!(prepared.drag_replacements().iter().any(|path| path.track == source_rail));
+        previous_clear = (0, -1_800_000);
+    }
+    let cursor = ShoveCursor { geometry, pickup, target, slide: true, previous_clear, pixel_nm: 10_000 };
+    let params = json!({"tracks":rows,"mode":mode,"expected_revision":revision});
+    let mut exact = s.prepare_copper_edit_with(&context, crate::RESHAPE_TRACKS, &params).unwrap();
+    while !exact.step(64) {}
+    assert!(exact.take_result().unwrap().unwrap().drag_replacements().is_empty());
+    let mut job = s.prepare_shove_cursor_with(&context, &params, cursor).unwrap();
+    while !job.step(64) {}
+    let prepared = job.take_result().unwrap().unwrap();
+    if other_layer {
+        assert!(prepared.shove_landing().is_none());
+        assert!(prepared.drag_replacements().is_empty());
+    } else {
+        let landing = prepared.shove_landing().expect("crossing a same-layer rail cannot keep the unreachable landing");
+        assert!(landing.offset.1 > target.1);
+        assert_eq!(prepared.drag_replacements().iter().any(|path| path.track == source_rail), !locked);
+    }
+    s.commit_copper_edit(prepared).unwrap();
+    assert_eq!(s.revision(), revision + 1);
+    let saved = view(&s);
+    let placed = saved.tracks().iter().find(|track| track.id == grabbed).unwrap();
+    let placed_rail = saved.tracks().iter().find(|track| track.id == source_rail).unwrap();
+    if other_layer {
+        assert_eq!(placed.start, p(25, -20));
+        assert_eq!([placed_rail.start, placed_rail.end], [rail[1], rail[2]]);
+    } else {
+        assert!(placed.start.y_nm > placed_rail.start.y_nm);
+    }
+    assert!(!query(&s).exhaustive_pairs().decisions.iter().any(|d| d.clearance_violation || d.conflicting_nets));
+    let after = encode_documents(s.snapshot().unwrap()).unwrap();
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    s.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), after);
+}
+
+/// A drag away from an existing tight gap can keep its requested offset.
+#[test]
+fn shove_cursor_can_drag_away_from_existing_clearance() {
+    use crate::board::{movement::TrackDrag, track::preparation::ShoveCursor};
+    let mut s = board();
+    let grabbed = add(&mut s, vec![p(25, 4), p(75, 4)], 250_000)[0];
+    add(&mut s, vec![p(0, 0), p(100, 0)], 250_000);
+    assert!(query(&s).exhaustive_pairs().decisions.iter().any(|d| d.clearance_violation));
+    let geometry = Arc::new(TrackDrag::capture(view(&s), &BTreeSet::from([grabbed]), grabbed).unwrap());
+    let cursor = ShoveCursor { geometry, pickup: p(50, 4), slide: true, target: (0, 300_000), previous_clear: (0, 0), pixel_nm: 10_000 };
+    let context = s.copper_preparation(view(&s).target).unwrap();
+    let params = json!({"tracks":[{"track":grabbed,"start":p(25,7),"end":p(75,7)}],"mode":"shove","expected_revision":s.revision()});
+    let mut job = s.prepare_shove_cursor_with(&context, &params, cursor).unwrap();
+    while !job.step(64) {}
+    let prepared = job.take_result().unwrap().unwrap();
+    assert!(prepared.shove_landing().is_none());
+    assert!(prepared.drag_replacements().is_empty());
+    s.commit_copper_edit(prepared).unwrap();
+    assert!(!query(&s).exhaustive_pairs().decisions.iter().any(|d| d.clearance_violation || d.conflicting_nets));
+}
+
 /// A parallel run can slide into the available clearance when a percentage of
 /// pointer travel would overshoot it. The exact solution keeps both returns attached.
 #[test]

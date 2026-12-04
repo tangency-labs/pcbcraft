@@ -544,3 +544,63 @@ fn local_drag_keeps_a_compound_selection_and_reroutes_its_boundary() {
     assert_eq!(paths[2].points.last(), paths[0].points.first());
     assert!(paths[2].points.windows(2).all(|pair| Posture::Diagonal.allows(pair[0], pair[1])));
 }
+
+/// A horizontal drag beside a fixed obstacle must not preserve a temporary
+/// return shoulder when the attained lane joins the original fixed via directly.
+#[test]
+fn local_drag_shove_trims_a_fixed_via_return_dip() {
+    use crate::board::track::preparation::ShoveCursor;
+
+    let (mut s, layer) = fixture();
+    let (via, left, right, terminal) = (p(30_000_000, 30_000_000), p(30_109_708, 30_109_708), p(32_962_037, 30_109_708), p(33_792_037, 30_939_708));
+    edit(&mut s, ADD_TRACKS, json!({"layer":layer,"width_nm":250_000,"points":[via,left,right,terminal]}));
+    for at in [via, terminal] {
+        edit(&mut s, ADD_VIA, json!({"at":at,"via_diameter_nm":800_000,"via_drill_nm":400_000}));
+    }
+    let (rail_from, rail_to) = (p(30_825_000, 30_680_000), p(32_500_000, 30_680_000));
+    edit(&mut s, ADD_TRACKS, json!({"layer":layer,"width_nm":250_000,"points":[rail_from,rail_to]}));
+    let board = view(&s);
+    let id = |start, end| board.tracks().iter().find(|t| [t.start, t.end] == [start, end]).unwrap().id;
+    let (primary, rail, target) = (id(left, right), id(rail_from, rail_to), board.target);
+    edit(&mut s, SET_COPPER_LOCKED, json!({"board":target.board,"tracks":[rail],"locked":true}));
+
+    let board = view(&s);
+    let geometry = Arc::new(TrackDrag::capture(board, &BTreeSet::from([primary]), primary).unwrap());
+    let pickup = p(31_650_000, left.y_nm);
+    let offset = (0, 220_000);
+    let paths = geometry.paths_at(offset, false, pickup).unwrap();
+    let shoulder = p(left.x_nm + 220_000, left.y_nm + 220_000);
+    assert!(paths[0].points.contains(&shoulder));
+    let revision = s.revision();
+    let bytes = crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    let context = s.copper_preparation(target).unwrap();
+    let cursor = ShoveCursor { geometry, pickup, slide: false, target: offset, previous_clear: (0, 0), pixel_nm: 10_000 };
+    let params = json!({"board":target.board,"mode":"shove","tracks":reshape_rows(&paths),"expected_revision":revision});
+    let mut job = s.prepare_shove_cursor_with(&context, &params, cursor).unwrap();
+    for _ in 0..10_000 {
+        if job.step(256) {
+            break;
+        }
+    }
+    let prepared = job.take_result().expect("interactive Shove should reach the stitched lane").expect("Shove preparation finished");
+    assert!(prepared.shove_landing().is_none(), "the requested offset should pass without cursor retreat");
+    let reshaped = prepared.drag_replacements().iter().find(|path| path.track == primary).expect("prepared primary return");
+    assert!(!reshaped.points.contains(&shoulder), "the preview should omit the return dip");
+    assert_eq!(s.revision(), revision);
+    s.commit_copper_edit(prepared).unwrap();
+    assert_eq!(s.revision(), revision + 1);
+
+    let board = view(&s);
+    let copper = board.copper().unwrap();
+    let island = copper.tracks[&primary];
+    for at in [via, terminal] {
+        let contact = board.vias().iter().find(|via| via.at == at).expect("fixed via");
+        assert_eq!(copper.vias[&contact.id], island);
+    }
+    assert_eq!(board.tracks().iter().find(|track| track.id == rail).map(|track| [track.start, track.end]), Some([rail_from, rail_to]));
+    assert!(!board.tracks().iter().any(|track| [track.start, track.end].contains(&shoulder)), "the blocked-via return's shoulder should be gone");
+    let query = s.clearance_query_with_rules(target, &json!({})).unwrap();
+    assert!(!query.exhaustive_pairs().decisions.iter().any(|d| d.clearance_violation || d.conflicting_nets));
+    edit(&mut s, "edit.undo", json!({}));
+    assert_eq!(crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
+}

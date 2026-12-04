@@ -121,7 +121,7 @@ fn translate(original: &[Point], first: usize, last: usize, offset: Point) -> Op
 }
 
 /// Compute an exact lattice intersection in widened integer coordinates.
-fn intersection([a, b]: [Point; 2], [c, d]: [Point; 2]) -> Option<Point> {
+pub(super) fn intersection([a, b]: [Point; 2], [c, d]: [Point; 2]) -> Option<Point> {
     let (u, v) = (direction(a, b), direction(c, d));
     let cross = |(x, y), (i, j)| x * j - y * i;
     let denominator = cross(u, v);

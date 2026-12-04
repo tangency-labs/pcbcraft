@@ -3847,13 +3847,20 @@ fn shove_drag_previews_connected_ends_and_publishes_the_neighbor() {
         assert!(paths.iter().any(|path| path.track == rail), "missing dragged rail: {:?}", h.state().views.active.board.tracks.preparation_status());
         assert_eq!(before, encode_documents(h.state().session.snapshot().unwrap()).unwrap());
         if cancel {
+            let previous = h.state().views.active.board.tracks.displayed_drag_paths().to_vec();
             h.hover_at(at(&h, p(target.x_nm + 1_270_000, target.y_nm)));
             h.step();
             let preview = &h.state().views.active.board.tracks;
-            assert!(preview.replacements().iter().any(|r| r.track == rail), "the pushed rail stays displayed during the next solve");
-            let grabbed = preview.displayed_drag_paths().iter().find(|e| e.track == segment).unwrap();
-            assert_eq!(grabbed.points[0], p(joint.x_nm, target.y_nm), "the attached vertical leg keeps its direction");
+            assert_eq!(preview.replacements(), paths, "the pushed rail stays displayed during the next solve");
+            assert_eq!(preview.displayed_drag_paths(), previous, "its grabbed track and follower must stay in the same solved pose");
+            h.run_steps(200);
+            let grabbed = h.state().views.active.board.tracks.displayed_drag_paths().iter().find(|e| e.track == segment).unwrap();
+            assert_eq!(grabbed.points[0], p(joint.x_nm, target.y_nm));
             assert_eq!(grabbed.points.last().unwrap().x_nm, 7_620_000 + 1_270_000);
+            h.hover_at(at(&h, pickup));
+            h.step();
+            let preview = &h.state().views.active.board.tracks;
+            assert!(preview.displayed_drag_paths().is_empty() && preview.replacements().is_empty(), "returning to pickup restores both tracks");
             h.key_press(Key::Escape);
             h.run();
             assert!(h.state().views.active.board.tracks.replacements().is_empty());
@@ -3901,13 +3908,16 @@ fn moving_pointer_keeps_shove_work_alive_and_places_the_release() {
         h.hover_at(at(&h, p(x, target.y_nm)));
         h.step();
         let preview = &h.state().views.active.board.tracks;
-        let grabbed = preview.displayed_drag_paths().iter().find(|path| path.track == segment).unwrap();
-        assert_eq!(grabbed.points[0], p(joint.x_nm, target.y_nm));
-        assert_eq!(grabbed.points.last().unwrap().x_nm, 7_620_000 + x - target.x_nm);
-        if preview.replacements().iter().any(|path| path.track == rail) {
+        let rail_moved = preview.replacements().iter().any(|path| path.track == rail);
+        if let Some(grabbed) = preview.displayed_drag_paths().iter().find(|path| path.track == segment) {
+            assert!(rail_moved, "the grabbed segment crossed into clearance before the rail moved");
+            assert_eq!(grabbed.points[0], p(joint.x_nm, target.y_nm));
+            let far_x = grabbed.points.last().unwrap().x_nm;
+            assert!([7_620_000, 8_890_000].contains(&far_x));
             pushed = true;
             break;
         }
+        assert!(!rail_moved, "the rail moved before the grabbed track");
     }
     assert!(pushed, "the rail should move before the pointer stops");
     assert_eq!(h.state().session.revision(), revision);

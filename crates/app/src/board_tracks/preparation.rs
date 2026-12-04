@@ -117,6 +117,10 @@ impl Preparation {
     pub(super) fn ready(&self) -> bool {
         self.ready.is_some() && self.wanted.is_some()
     }
+    /// Identifies a completed preview so the canvas can adopt its copper once.
+    pub(super) fn ready_generation(&self) -> Option<u64> {
+        self.ready().then_some(self.generation)
+    }
     /// The current proposed geometry failed validation and cannot be placed.
     pub(super) fn refusal(&self) -> Option<&str> {
         self.notice.as_deref().filter(|_| self.failed)
