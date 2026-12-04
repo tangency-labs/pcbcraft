@@ -129,6 +129,23 @@ keeps it; **Close** or Escape discards it. A project open that finishes while th
 draft and updates the generated details, and a held project action such as a delayed close waits until the
 form is closed. Neither action changes the open project.
 
+On the desktop, the **Search commands** control at the right end of the ribbon, **File → Search
+Commands…** or **Ctrl+K** (also in the Parts Library and the definition editors) expands the
+control in place into a field that finds any command by its name or ID, with the matches directly
+below it. **Fit** stays beside the control in the schematic and PCB editors at every window width;
+the Net Inspector toggle is on **View → Panels**. It lists exactly what
+`list_commands` offers an AI assistant over the [live connection](mcp.md), view and window
+commands included. Type part of a name, move through the matches with **Up** and **Down**, then
+press **Enter** or click a match to run it; **Shift+Enter** runs it and keeps the box open, and
+**Tab** fills in the match's ID. **Esc** or a click outside closes the box without running
+anything, also when Enter arrives in the same frame. A
+command runs as it would through the live connection: it shares the window's Undo, and when it
+is refused (for example **New Project** while the open project has unsaved changes) the box
+stays open and says why. The window fills in what its own controls would: the current project
+revision, the focused view and sheet, and the wire auto-heal preference. A match marked
+**{ }** needs other values, typed as JSON after its ID: **Enter** on **Rename Project** fills
+in `project.rename {`, and typing `"name": "Amplifier"}` then **Enter** renames the project.
+
 [![Preferences on the Appearance page, showing theme, schematic canvas and interface scale controls.](book/images/preferences.png)](book/images/preferences.png)
 
 The PCB canvas starts with its grid hidden; **Appearance → PCB grid** chooses
