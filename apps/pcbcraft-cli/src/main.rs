@@ -325,7 +325,8 @@ mod tests {
         assert!(listed.as_array().unwrap().iter().any(|command| command["id"] == pcbcraft_mcp::SAVE_AS), "{listed}");
         assert!(!listed.as_array().unwrap().iter().any(|command| command["id"] == "file.save"), "{listed}");
         let described = pcbcraft_mcp::call_tool(&mut session, "describe_command", &serde_json::json!({"command": "file.save_as"}));
-        assert_eq!(described["structuredContent"], serde_json::json!({"scope": "edit"}), "{described}");
+        assert_eq!(described["structuredContent"]["scope"], "edit", "{described}");
+        assert_eq!(described["structuredContent"]["command"]["id"], pcbcraft_mcp::SAVE_AS, "{described}");
 
         let renamed = pcbcraft_mcp::call_tool(
             &mut session,
