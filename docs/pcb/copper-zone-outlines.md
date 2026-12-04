@@ -74,8 +74,13 @@ file and project revision unchanged.
 Fill runs automatically after committed board or electrical edits. **Layout →
 Board → Pour copper** explicitly recalculates it. Circular tracks participate
 as curved copper on their own layer. The status bar shows active
-work or a calculation failure, while zone Properties shows whether current fill
-is ready. Pending or failed fill contributes no copper; a previous revision's
+work or a calculation failure. Zone Properties shows **Filled copper** when the
+current pour retains copper for the selected zone, or **No retained copper** when
+the pour completed but nothing remains in that zone. It also shows how many islands
+the current fill removed from that zone, even if some copper remains. These are
+zone-local results, not a statement about all copper on the layer. **Unfilled**
+means pours were explicitly removed. Pending or
+failed fill contributes no copper; a previous revision's
 material is never displayed as current. A closed Board Outline is required. **Layout → Board → Remove pours** removes
 the actual derived copper while retaining zone outlines, so affected airwires
 return. It stays unfilled across edits and DRC until **Pour copper** is used again.
@@ -101,9 +106,11 @@ area and bounds. Retired or ambiguous
 net identities produce no conductive fill and remain explicit findings.
 
 Connectivity and airwires use actual retained islands, so disconnected pieces of
-one zone do not become electrically joined merely by sharing its UUID. DRC uses
-the same analytic material; stricter diagnostic thresholds check that material
-without silently refilling it under different rules. Display triangles have no
+one zone do not become electrically joined merely by sharing its UUID. In each
+DRC report, zone diagnostics, shorts and unrouted connections use the same fill
+observation. A concurrent pour or removal does not change the copper used for
+part of the report. Stricter diagnostic thresholds check that material without
+silently refilling it under different rules. Display triangles have no
 electrical authority. An explicitly net-assigned via connects wherever its land
 touches retained fill on a layer it spans. Advanced pour and thermal policies are
 tracked in [#304](https://github.com/tangency-labs/pcbcraft/issues/304).
@@ -240,7 +247,10 @@ use the authored records. Fill and preview are derived in memory.
 A board allows 256 zones and 8,192 total vertices, with 3–256 distinct bounded
 vertices per zone. Closure is implicit, area must be nonzero and edges must not
 self-intersect or touch. Priority is 0–1000. Clearance overrides, thermal gaps
-and spoke widths are 10 µm–10 mm, and minimum island area is 0–1 m². Layer UUIDs
+and spoke widths are 10 µm–10 mm, and minimum island area is 0–1 m². The area
+field uses mm² and accepts only values that convert to whole nm² (up to twelve
+decimal places in mm², ignoring trailing zeros). Priority accepts only whole numbers.
+Neither field rounds to the nearest supported value. Layer UUIDs
 must name copper on the owning board, and net UUIDs must exist in its registry.
 Zone clipboard copying and duplication remain outside this slice; a selection
 containing zones is refused as a whole rather than copying or cutting a subset.

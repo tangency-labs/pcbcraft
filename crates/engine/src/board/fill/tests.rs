@@ -54,6 +54,7 @@ fn headless_refill_and_status_are_revision_checked_derived_results() {
 #[test]
 fn browser_worker_uses_the_native_source_codec_and_rejects_foreign_results() {
     let s = fixture(Connection::Solid, 0);
+    let native = compute(view(&s)).unwrap();
     let mut job = s.prepare_zone_fill(view(&s).target, false).unwrap();
     let request = job.worker_request().unwrap();
     let mut completed = Vec::new();
@@ -61,6 +62,11 @@ fn browser_worker_uses_the_native_source_codec_and_rejects_foreign_results() {
     assert_eq!(completed, vec![1]);
     let filled = job.accept_worker_response(&response).unwrap().unwrap();
     assert!(view(&s).ratsnest_with_copper(&filled.copper).unwrap().lines.len() < 3);
+    assert_eq!(filled.island_components, native.island_components);
+    assert!(filled.island_components.iter().flatten().any(|component| matches!(component, IslandComponent::Copper(_))));
+    let mut invalid: serde_json::Value = serde_json::from_str(&response).unwrap();
+    invalid["result"]["Ok"]["zones"][0]["islands"][0]["component"] = json!({"copper": 1_000_000});
+    assert!(job.accept_worker_response(&invalid.to_string()).unwrap_err().contains("island component"));
     let mut wrong: serde_json::Value = serde_json::from_str(&response).unwrap();
     wrong["source"] = json!("another immutable source");
     let mut job = s.prepare_zone_fill(view(&s).target, true).unwrap();
@@ -338,8 +344,8 @@ fn cancellation_and_replaced_sources_never_publish_partial_or_current_copper() {
     let new = s.prepare_zone_fill(target, false).unwrap();
     assert!(!old.source().is_current(&s));
     assert!(new.source().is_current(&s));
+    // The replaced slot no longer owns this work: don't even return obsolete local material.
     assert!(old.step(1));
-    // A captured slot displaced by another source no longer yields even an obsolete fill.
     assert!(old.take_result().unwrap().is_none());
     assert!(view(&s).filled_zones().is_none());
 }
@@ -846,6 +852,67 @@ fn assigned_via_only_net_joins_its_zone_and_survives_report_worker_transport() {
     assert_eq!(crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
 }
 
+/// A via in an authored void must not join the plane, even with the same assigned net
+/// and a coincident zone envelope. Preserve another same-net via as a positive control.
+#[test]
+fn through_via_inside_explicit_void_is_not_joined_to_the_plane() {
+    let mut s = fixture(Connection::Solid, 0);
+    let v = view(&s);
+    let board = v.target;
+    let zone = v.zones()[0].clone();
+    let accepted = v.ratsnest().unwrap().lines[0].from.clone();
+    let key = (accepted.footprint, accepted.pad.number.as_str().to_owned());
+    let target = v.net_class_target_for_copper(&format!("{}:{}", key.0, key.1)).unwrap().unwrap();
+    let at = |x_nm, y_nm| Point { x_nm, y_nm };
+    let void = [at(11_000_000, 19_000_000), at(13_000_000, 19_000_000), at(13_000_000, 21_000_000), at(11_000_000, 21_000_000)];
+    s.execute(super::super::zones::SET_ZONE, &json!({"board":board.board,"zone":zone.id,"holes":[void],"expected_revision":s.revision()})).unwrap();
+    let inside = at(12_000_000, 20_000_000);
+    let outside = at(18_000_000, 20_000_000);
+    for point in [inside, outside] {
+        s.execute(crate::ADD_VIA, &json!({"board":board.board,"at":point,"target":target,"expected_revision":s.revision()})).unwrap();
+    }
+    s.execute(
+        crate::net_labels::ADD,
+        &json!({"name":"Foreign via control","style":"global","x_nm":-90_000_000,"y_nm":0,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let registry = s.project().unwrap().inspect_net_registry().unwrap();
+    let foreign_net = &registry["nets"].as_array().unwrap().iter().find(|row| row["name"] == "Foreign via control").unwrap()["anchor"];
+    let foreign = at(18_000_000, 26_000_000);
+    s.execute(
+        crate::ADD_VIA,
+        &json!({"board":board.board,"at":foreign,"target":{"kind":"derived","anchor":foreign_net},"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let bytes = crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    assert!(view(&s).filled_zones().is_none());
+    let mut job = s.prepare_zone_fill(board, false).unwrap();
+    job.cancellation().store(true, Ordering::Release);
+    assert!(job.step(1) && job.take_result().unwrap().is_none());
+    assert!(view(&s).filled_zones().is_none());
+    s.execute(REFILL_ZONES, &json!({"board":board.board})).unwrap();
+    let v = view(&s);
+    let fill = v.filled_zones().unwrap().unwrap();
+    let via = |point| v.vias().iter().find(|via| via.at == point).unwrap();
+    let root = |point| fill.copper.vias[&via(point).id];
+    assert_eq!(root(outside), fill.copper.pads[&key]);
+    assert_ne!(root(inside), root(outside));
+    assert_ne!(root(foreign), root(outside));
+    let keepout =
+        region(&Contour::capsule(foreign, foreign, via(foreign).diameter_nm as f64 / 2.0), v.effective_rules().values.clearance_nm).unwrap();
+    let outside_hit = Regions::circle([outside.x_nm + 200_000, outside.y_nm], 60_000).unwrap();
+    let bore_void = Regions::circle([inside.x_nm, inside.y_nm], 1_600_000).unwrap();
+    let islands = &fill.zones.iter().find(|filled| filled.id == zone.id).unwrap().islands;
+    assert!(islands.iter().any(|island| !clip(&island.region, &outside_hit, Operation::Intersection).unwrap().is_empty()));
+    for island in islands {
+        assert!(clip(&island.region, &bore_void, Operation::Intersection).unwrap().is_empty());
+        assert!(clip(&island.region, &keepout, Operation::Intersection).unwrap().is_empty());
+    }
+    s.execute(UNFILL_ZONES, &json!({"board":board.board})).unwrap();
+    assert!(view(&s).filled_zones().is_none());
+    assert_eq!(crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
+}
+
 /// The shared route command replaces tracks atomically. Refill uses the resulting copper
 /// and keeps an explicitly assigned plane via connected throughout the authored history.
 #[test]
@@ -1022,6 +1089,14 @@ fn complex_clearance_does_not_send_all_the_planes_holes_through_the_boolean_budg
 
     let material = Cuts::new(cuts).subtract(stock, None).unwrap();
     assert_eq!(material.region_count(), 2);
+    // The independently assembled large face must preserve its preparation mode through
+    // the same worker codec the browser Fill and DRC consume.
+    for original in material.islands() {
+        let mut wire = Vec::new();
+        original.write_exact_worker(&mut wire).unwrap();
+        let decoded = Regions::from_exact_worker_bytes(&wire).unwrap();
+        assert!(original.has_same_worker_profile(&decoded));
+    }
     for point in [[550_000, 550_000], [16_150_000, 8_000_000], [16_800_000, 7_800_000], [15_600_000, 5_000_000]] {
         assert_eq!(material.contains(point).unwrap(), Some(false));
     }

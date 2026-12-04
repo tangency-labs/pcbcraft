@@ -15,6 +15,15 @@ pub(crate) struct SlotStamp {
     slot: Weak<OnceLock<Result<Arc<Fill>, String>>>,
 }
 
+/// One nonblocking look at the current source's slot. Pending describes only this observation;
+/// a worker can complete the same slot later without replacing its authored source.
+pub(crate) enum Observation {
+    Suppressed,
+    Pending,
+    Failed(String),
+    Ready { stamp: SlotStamp, fill: Arc<Fill> },
+}
+
 /// All per-check fill authority and work originate from one cache observation. A missing
 /// worker means pours were suppressed or no authored zones need fill, never a failed lookup.
 pub(in crate::board) struct CheckerFill {
@@ -116,6 +125,23 @@ impl BoardView<'_> {
     pub fn filled_zones(self) -> Option<Result<Arc<Fill>, String>> {
         let cache = self.project().board_fill.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         cache.current_result(self.project()).cloned()
+    }
+
+    /// Observe fill and explicit pour/unfill authority together without starting a calculation.
+    /// The read of the slot is the observation point for concurrent fill completion.
+    pub(crate) fn observe_zone_fill(self) -> (Arc<()>, Observation) {
+        let cache = self.project().board_fill.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let observation = if cache.suppressed {
+            Observation::Suppressed
+        } else {
+            match cache.current_result(self.project()) {
+                None => Observation::Pending,
+                Some(Err(reason)) => Observation::Failed(reason.clone()),
+                Some(Ok(fill)) if fill.board == self.target => Observation::Ready { stamp: cache.stamp(), fill: fill.clone() },
+                Some(Ok(_)) => Observation::Failed("Completed fill belongs to a different board.".into()),
+            }
+        };
+        (cache.authority.clone(), observation)
     }
 
     /// Capture a successful fill and its slot generation together. The generation changes on

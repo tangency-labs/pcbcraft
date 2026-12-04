@@ -319,6 +319,8 @@ pub(super) struct Land {
     /// Physical layer group within one electrical pad.
     group: usize,
     pub(super) asymmetric_drill: Option<(Point, i64)>,
+    /// Connectivity proxy for an explicitly omitted land, not positive planar copper.
+    pub(super) barrel_only: bool,
     pub(super) center: Point,
     shape: PadShape,
     analytic: Option<super::view::AnalyticLand>,
@@ -511,7 +513,7 @@ fn split_lands(id: &str, pad: super::view::PadView) -> impl Iterator<Item = Land
     let membership = pad.net_membership;
     let center = pad.center;
     let plated_slot = pad.plated_slot;
-    let make = move |key, net, role_membership, group, land: super::view::PadLand, layers, asymmetric_drill| Land {
+    let make = move |key, net, role_membership, group, land: super::view::PadLand, layers, asymmetric_drill, barrel_only| Land {
         key,
         corners: land.corners,
         layers,
@@ -520,6 +522,7 @@ fn split_lands(id: &str, pad: super::view::PadView) -> impl Iterator<Item = Land
         plated_slot,
         group,
         asymmetric_drill,
+        barrel_only,
         center: land.center,
         shape: land.shape,
         analytic: land.analytic,
@@ -528,17 +531,18 @@ fn split_lands(id: &str, pad: super::view::PadView) -> impl Iterator<Item = Land
     };
     let secondary_key = (!entries.is_empty()).then(|| key.clone());
     let secondary_net = (!entries.is_empty()).then(|| net.clone()).flatten();
-    let primary = base.filter(|_| !layers.is_empty()).map(|land| make(key, net, membership, 0, land, layers, drill));
+    let primary = base.filter(|_| !layers.is_empty()).map(|land| make(key, net, membership, 0, land, layers, drill, false));
     primary.into_iter().chain(entries.into_iter().enumerate().filter_map(move |(index, (layer, land))| {
         let key = secondary_key.as_ref()?.clone();
         if let Some(land) = land {
-            return Some(make(key, secondary_net.clone(), membership, index + 1, land, vec![layer], drill));
+            return Some(make(key, secondary_net.clone(), membership, index + 1, land, vec![layer], drill, false));
         }
         let (_, diameter) = drill?;
         let barrel =
             super::padstack::LandGeometry { width_nm: diameter, height_nm: diameter, rotation: 0, shape: PadShape::Circle, corner_radius_nm: 0 }
                 .place(center, &|point| point);
-        Some(make(key, secondary_net.clone(), None, index + 1, barrel, vec![layer], None))
+        // This proxy carries barrel connectivity, not a physical terminal land or role.
+        Some(make(key, secondary_net.clone(), None, index + 1, barrel, vec![layer], None, true))
     }))
 }
 
@@ -632,21 +636,39 @@ pub(super) fn islands_with_arc_geoms(items: CopperItems<'_>, arc_geoms: &[ArcGeo
 /// Join direct pad contacts while keeping intentional cross-net tie edges out of the
 /// logical roots. Routed contacts are already in `members` and are never removed.
 pub(super) fn with_logical_pad_contacts(lands: &[Land], copper: &Copper, members: Vec<Vec<usize>>, ties: &DirectPadTies) -> Vec<Vec<usize>> {
+    match merge_pad_contacts(lands, copper, members, ties, &|| Ok::<(), std::convert::Infallible>(())) {
+        Ok(members) => members,
+        Err(never) => match never {},
+    }
+}
+
+/// Apply the same direct-pad sweep, sampling a worker's cancellation during candidate scans.
+pub(super) fn merge_pad_contacts<E>(
+    lands: &[Land],
+    copper: &Copper,
+    members: Vec<Vec<usize>>,
+    ties: &DirectPadTies,
+    sample: &impl Fn() -> Result<(), E>,
+) -> Result<Vec<Vec<usize>>, E> {
+    sample()?;
     let contours: Vec<_> = lands.iter().map(Land::contour).collect();
     let bounds: Vec<_> = contours.iter().map(PadContour::bounds).collect();
     let mut parent: Vec<usize> = (0..members.len()).collect();
-    for_each_logical_pad_contact(lands, &contours, &bounds, ties, |i, j| join(&mut parent, copper.pads[&lands[i].key], copper.pads[&lands[j].key]));
+    for_each_logical_pad_contact(lands, &contours, &bounds, ties, sample, |i, j| {
+        join(&mut parent, copper.pads[&lands[i].key], copper.pads[&lands[j].key])
+    })?;
     let mut merged = BTreeMap::<usize, Vec<usize>>::new();
     for (island, nodes) in members.into_iter().enumerate() {
         merged.entry(find(&mut parent, island)).or_default().extend(nodes);
     }
-    merged
+    sample()?;
+    Ok(merged
         .into_values()
         .map(|mut nodes| {
             nodes.sort_unstable();
             nodes
         })
-        .collect()
+        .collect())
 }
 
 /// Find an island's canonical root, compressing its path in the local union-find table.
@@ -680,7 +702,17 @@ fn build_islands_with_geoms(items: CopperItems<'_>, arc_geoms: &[ArcGeometry], p
     let mut builder = IslandBuilder::with_arcs_and_pads(items, &pad_contours, arc_geoms);
     while !builder.step(usize::MAX) {}
     if let Some(ties) = pad_contacts {
-        for_each_logical_pad_contact(items.lands, &pad_contours, &builder.bounds[..items.lands.len()], ties, |i, j| join(&mut builder.parent, i, j));
+        match for_each_logical_pad_contact(
+            items.lands,
+            &pad_contours,
+            &builder.bounds[..items.lands.len()],
+            ties,
+            &|| Ok::<(), std::convert::Infallible>(()),
+            |i, j| join(&mut builder.parent, i, j),
+        ) {
+            Ok(()) => (),
+            Err(never) => match never {},
+        }
     }
     builder.finish_with_arcs(items)
 }
@@ -1047,12 +1079,24 @@ fn routed_contact(layers: &[Vec<Uuid>], bounds: &[[f64; 4]], contours: &[PadCont
 }
 
 /// Sweep overlapping pad bounds and visit each pair whose copper touches on a shared layer.
-fn for_each_pad_contact(lands: &[Land], contours: &[PadContour], bounds: &[[f64; 4]], mut visit: impl FnMut(usize, usize)) {
+fn for_each_pad_contact<E>(
+    lands: &[Land],
+    contours: &[PadContour],
+    bounds: &[[f64; 4]],
+    sample: &impl Fn() -> Result<(), E>,
+    mut visit: impl FnMut(usize, usize),
+) -> Result<(), E> {
     let mut order: Vec<_> = (0..lands.len()).collect();
     order.sort_by(|&a, &b| bounds[a][0].total_cmp(&bounds[b][0]));
     for (position, &i) in order.iter().enumerate() {
+        if position % 256 == 0 {
+            sample()?;
+        }
         let [_, top, right, bottom] = bounds[i];
-        for &j in &order[position + 1..] {
+        for (offset, &j) in order[position + 1..].iter().enumerate() {
+            if offset % 256 == 255 {
+                sample()?;
+            }
             let [left, other_top, _, other_bottom] = bounds[j];
             if left > right {
                 break;
@@ -1066,25 +1110,26 @@ fn for_each_pad_contact(lands: &[Land], contours: &[PadContour], bounds: &[[f64;
             }
         }
     }
+    sample()
 }
 
 /// Share the ordinary geometric narrow phase, omitting only approved direct pad edges.
-fn for_each_logical_pad_contact(
+fn for_each_logical_pad_contact<E>(
     lands: &[Land],
     contours: &[PadContour],
     bounds: &[[f64; 4]],
     ties: &DirectPadTies,
+    sample: &impl Fn() -> Result<(), E>,
     mut visit: impl FnMut(usize, usize),
-) {
+) -> Result<(), E> {
     if ties.is_empty() {
-        for_each_pad_contact(lands, contours, bounds, visit);
-        return;
+        return for_each_pad_contact(lands, contours, bounds, sample, visit);
     }
-    for_each_pad_contact(lands, contours, bounds, |i, j| {
+    for_each_pad_contact(lands, contours, bounds, sample, |i, j| {
         if !allows_direct_pad_tie(ties.member(&lands[i].key), ties.member(&lands[j].key)) {
             visit(i, j);
         }
-    });
+    })
 }
 
 /// Name the first two distinct nets joined by an island that contains one of the `added`

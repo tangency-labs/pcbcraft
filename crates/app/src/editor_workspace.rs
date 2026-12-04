@@ -1562,6 +1562,7 @@ impl PcbApp {
     /// uses an overlaid breadcrumb without tab clearance, except for the boardless introduction
     /// that owns its context and scroll area. Shared project panels address the focused view.
     /// Their anchors follow the panel placement preference. Each definition pane owns its Browser and Properties.
+    /// A deliberate reference range reveal frames the reporting pane after laying out its cards.
     pub(super) fn editor_workspace(&mut self, ui: &mut Ui, workspace: Rect) {
         let has_auxiliary = self
             .views
@@ -1651,6 +1652,7 @@ impl PcbApp {
         } else {
             Rect::NOTHING
         };
+        let mut reference_focus = None;
         if board && let Some((panels, _)) = board_panel {
             use crate::workspace_panels::{FILTERS, ROUTER, follow, on_side};
             use pcbcraft_chrome::workspace::panels::Position;
@@ -1671,6 +1673,16 @@ impl PcbApp {
                 crate::board_drc::Action::None => {}
             }
             covered.push(self.views.active.board.drc.rect);
+            if let Some(board) = self.views.active.board.target.and_then(|target| self.session.project()?.board_view(target)) {
+                let selection = Self::reference_check_selection(&self.views.active.board, board);
+                if let Some(location) = self.views.active.board.reference_check.show(ui, drc_area, &self.session, board, selection) {
+                    // Reveal just this layer without changing edit selection.
+                    self.views.active.board.set_layer(&location.layer.to_string(), true, Some(true));
+                    reference_focus = Some((self.views.active.id(), location.frame_bounds_nm(board)));
+                    self.repaint_editors(ui.ctx());
+                }
+                covered.push(self.views.active.board.reference_check.rect);
+            }
             if self.views.active.board.voltage_drop.open {
                 // Keep the trial next to the board without covering Width, Layers or DRC.
                 let trial_area = workspace::catalog::uncovered(area, &covered);
@@ -1783,6 +1795,13 @@ impl PcbApp {
                     }
                     if matches!(self.dialog, Dialog::None) {
                         self.views.reveal_for(id, &self.session, self.preferences.selection_follow, &self.board_appearance);
+                    }
+                    if let Some((owner, bounds_nm)) = reference_focus
+                        && owner == id
+                        && let Some(view) = self.views.view_mut(id)
+                    {
+                        let bounds = crate::board_canvas::reference_range_rect(&view.camera, Rect::ZERO, bounds_nm);
+                        view.camera.frame_bounds(bounds);
                     }
                     self.board_pane(ui, id);
                 } else if self.views.active.id() == id {

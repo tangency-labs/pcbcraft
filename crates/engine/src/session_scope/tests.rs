@@ -207,6 +207,22 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             }
             CANCEL_UPDATE | CANCEL_BOARD_SETUP_PREVIEW => continue, // Tested with their corresponding preview.
             PREVIEW_ASSEMBLY_PROFILE => json!({"board":board,"profile":profile,"revision":1,"expected_revision":revision}),
+            board::reference_check::CHECK | board::reference_check::transition::CHECK | board::plane_zone::PREVIEW_PLANE_ZONE => {
+                // An addressed query with no corresponding object/intent is equally unavailable on both hosts.
+                let params = match id {
+                    board::reference_check::CHECK => json!({"board":board,"track":profile,"profile":profile,"expected_revision":revision}),
+                    board::reference_check::transition::CHECK => {
+                        json!({"board":board,"signal_via":profile,"profile":profile,"expected_revision":revision})
+                    }
+                    _ => json!({"board":board,"layer":layer,"expected_revision":revision}),
+                };
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_ne!(expected.code(), ErrorCode::OutOfScope);
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
             board::class_rules::ROUTE_RULES => json!({"at":{"x_nm":0,"y_nm":0},"layer":layer}),
             board::power::TRACK_CAPACITY => {
                 // A read: the derived target resolves identically on both hosts, never by

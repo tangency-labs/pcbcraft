@@ -46,6 +46,11 @@ impl Operation {
         }
     }
 
+    /// Choose the minimum distance from the operation's mounted face to this copper stratum.
+    fn width_on_faces(self, pilot_nm: i64, from_bottom: bool, front: i64, back: i64) -> i64 {
+        self.widest_at(if from_bottom { back } else { front }, pilot_nm)
+    }
+
     /// Maximum diameter across an entire copper stratum begins at its nearest face.
     /// Round the cone outward so a sub-nanometer remainder cannot shrink the obstacle.
     fn widest_at(self, depth_nm: i64, pilot_nm: i64) -> i64 {
@@ -100,14 +105,20 @@ impl NpthStack {
         Ok(Self { minimum_nm, layers })
     }
 
+    /// Bound the secondary tool across a whole copper stratum using the nearest face.
+    /// A diameter equal to the pilot proves there is no additional removal on that layer.
+    pub(super) fn recess_width_on(&self, recess: ResolvedRecess, layer: Uuid) -> Option<i64> {
+        let &(_, front, back) = self.layers.iter().find(|&&(id, _, _)| id == layer)?;
+        Some(recess.operation.width_on_faces(recess.pilot_nm, recess.from_bottom, front, back))
+    }
+
     /// Keep each exact physical layer with the widest cut that can reach it.
     pub(super) fn diameters(&self, hole: &CircularNpth, bottom: bool) -> BTreeMap<i64, Vec<Uuid>> {
         let mut diameters = BTreeMap::<_, Vec<_>>::new();
         for &(layer, front, back) in &self.layers {
             let diameter = hole.machining.iter().fold(hole.diameter_nm, |diameter, operation| {
                 let from_bottom = bottom ^ (operation.side() == LocalSide::Opposite);
-                let depth = if from_bottom { back } else { front };
-                diameter.max(operation.widest_at(depth, hole.diameter_nm))
+                diameter.max(operation.width_on_faces(hole.diameter_nm, from_bottom, front, back))
             });
             diameters.entry(diameter).or_default().push(layer);
         }

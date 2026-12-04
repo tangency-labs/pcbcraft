@@ -100,7 +100,8 @@ grants access to this window until you disable the connection or close the app.
 
 The editor answers most requests within two seconds. Work it runs on a background
 worker while the window keeps responding gets up to ten minutes: `pcb.check_design`,
-prepared copper edits, `pcb.apply_footprint_revision` and `schematic.complete_packages`.
+`pcb.check_reference_copper`, `pcb.check_reference_transition`, prepared copper edits,
+`pcb.apply_footprint_revision` and `schematic.complete_packages`.
 The copied configuration passes `--wait 630`, so the client outlasts that wait. If such a job
 has not started applying its result when the wait ends, the reply is `cancelled` with the wait
 in `details.wait_s`, and nothing changed. A job that was already applying its result when the

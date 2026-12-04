@@ -26,10 +26,29 @@ pub use overlay::{ObstacleId, Overlay, OverlayDecision, OverlayResults};
 
 /// At most one prepared geometry per session, shared across its views without retaining history
 /// snapshots. A contended/poisoned cache is a miss; no geometry is built while holding its lock.
+pub(crate) type GeometryCache = Arc<std::sync::Mutex<Option<Cached>>>;
+
 pub(crate) struct Cached {
     snapshot: Weak<Project>,
     target: BoardTarget,
     geometry: Arc<BoardGeometry>,
+}
+
+impl Cached {
+    /// Read the exact immutable snapshot without waiting for a worker or retaining history.
+    pub(super) fn geometry(cache: &GeometryCache, snapshot: &Arc<Project>, target: BoardTarget) -> Option<Arc<BoardGeometry>> {
+        let cache = cache.try_lock().ok()?;
+        cache.as_ref().filter(|c| c.target == target && Weak::ptr_eq(&c.snapshot, &Arc::downgrade(snapshot))).map(|c| c.geometry.clone())
+    }
+
+    /// Reuse a cold worker result only if the session slot is empty; never evict active routing geometry.
+    pub(super) fn offer(cache: &GeometryCache, snapshot: &Arc<Project>, target: BoardTarget, geometry: &Arc<BoardGeometry>) {
+        if let Ok(mut cache) = cache.try_lock()
+            && cache.is_none()
+        {
+            *cache = Some(Self { snapshot: Arc::downgrade(snapshot), target, geometry: geometry.clone() });
+        }
+    }
 }
 
 impl std::fmt::Debug for Cached {
@@ -251,9 +270,7 @@ impl Session {
             view.require_no_teardrops().map_err(CommandError::Unavailable)?;
         }
         let rules = view.resolve_rules(overrides)?;
-        let geometry = self.clearance_cache.try_lock().ok().and_then(|cache| {
-            cache.as_ref().filter(|c| c.target == target && Weak::ptr_eq(&c.snapshot, &Arc::downgrade(&snapshot))).map(|c| c.geometry.clone())
-        });
+        let geometry = Cached::geometry(&self.clearance_cache, &snapshot, target);
         let geometry = if let Some(geometry) = geometry {
             geometry
         } else {
@@ -334,9 +351,12 @@ impl ClearanceQuery {
                 lands: Vec::new(),
                 members: Vec::new(),
                 fill_unknown_nodes: Vec::new(),
+                material_nets: OnceLock::new(),
                 tie_clearance: self.geometry.tie_clearance.clone(),
                 tie_probe_source: false,
                 index: OnceLock::new(),
+                mechanical_nodes: 0..0,
+                mechanical_index: OnceLock::new(),
             }),
         )?;
         query.authority.route_keepouts = self.authority.route_keepouts.clone();
@@ -604,9 +624,26 @@ pub(super) struct BoardGeometry {
     pub(super) lands: Vec<Land>,
     pub(crate) members: Vec<Vec<usize>>,
     fill_unknown_nodes: Vec<bool>,
+    material_nets: OnceLock<MaterialNets>,
     tie_clearance: Arc<TieClearance>,
     tie_probe_source: bool,
     index: OnceLock<Arc<index::Index>>,
+    mechanical_nodes: std::ops::Range<usize>,
+    mechanical_index: OnceLock<Arc<index::Index>>,
+}
+
+/// Accepted UUIDs and the original contact group of each inherited, as opposed to directly
+/// assigned, routed object. The finished layer consumer validates affected group topology locally.
+pub(super) struct MaterialNets {
+    pub(super) owners: Vec<Option<Uuid>>,
+    pub(super) inherited_groups: Vec<Option<usize>>,
+}
+
+impl std::fmt::Debug for BoardGeometry {
+    /// Do not print all contours and net members when a fill is debugged.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BoardGeometry").field("objects", &self.items.len()).finish_non_exhaustive()
+    }
 }
 
 /// Intentional pair exemptions stay separate from island and intended-net identities.
@@ -757,6 +794,7 @@ mod tie_clearance_tests {
             lands: Vec::new(),
             members: Vec::new(),
             fill_unknown_nodes: Vec::new(),
+            material_nets: OnceLock::new(),
             tie_clearance: Arc::new(TieClearance {
                 pads: [("foreign".into(), (8, Some(0)))].into(),
                 bridges: [("bridge".into(), (7, vec![0, 1]))].into(),
@@ -766,6 +804,8 @@ mod tie_clearance_tests {
             }),
             tie_probe_source: true,
             index: OnceLock::new(),
+            mechanical_nodes: 0..0,
+            mechanical_index: OnceLock::new(),
         });
 
         let moved = circle(80_000, 110_000.);
@@ -910,10 +950,10 @@ impl BoardGeometry {
     pub(super) fn try_with_validated_lands<'a>(view: BoardView<'a>, observe: impl FnMut(&FootprintView<'a>)) -> Result<Self, String> {
         let load_lands = || lands_from_footprints(view.footprints().inspect(observe));
         if Self::uses_linear_projection(view) {
-            let lands = Self::load_validated_lands(view, load_lands)?;
+            let lands = Self::load_validated_lands(view, load_lands, &|| Ok(()))?;
             return Ok(Self::from_linear_lands(view, || lands));
         }
-        Self::physical_islands_from_lands(view, load_lands).map(|(geometry, _, _)| geometry)
+        Self::physical_islands_from_lands(view, load_lands, None).map(|(geometry, _, _)| geometry)
     }
 
     /// Use the original straight-copper projection unless curved copper or authored analytic pad lands require the physical path.
@@ -925,27 +965,143 @@ impl BoardGeometry {
     /// Return shared clearance contours plus their original routed islands for fill to merge.
     /// Copper indices address the unmerged members, while `Self::members` includes pad contacts.
     pub(super) fn try_with_physical_islands(view: BoardView<'_>) -> Result<(Self, Copper, Vec<Vec<usize>>), String> {
-        Self::physical_islands_from_lands(view, || lands(view))
+        Self::physical_islands_from_lands(view, || lands(view), None)
+    }
+
+    /// Run the ordinary copper-island projection on an isolated worker. Sample cancellation
+    /// between bounded contact batches, and before offering the finished geometry to a cache.
+    pub(super) fn cancellable_physical_islands(view: BoardView<'_>, sample: &impl Fn() -> Result<(), String>) -> Result<Self, String> {
+        Self::physical_islands_from_lands(view, || lands(view), Some(sample)).map(|(geometry, _, _)| geometry)
     }
 
     /// Reject unsupported machining and unresolved material before proving copper contacts.
-    fn load_validated_lands(view: BoardView<'_>, load_lands: impl FnOnce() -> Vec<Land>) -> Result<Vec<Land>, String> {
+    /// Cold workers can stop before validation and before loading the land projection.
+    fn load_validated_lands(
+        view: BoardView<'_>,
+        load_lands: impl FnOnce() -> Vec<Land>,
+        checkpoint: &impl Fn() -> Result<(), String>,
+    ) -> Result<Vec<Land>, String> {
+        checkpoint()?;
         view.require_post_machining_support()?;
+        checkpoint()?;
         let lands = load_lands();
         lands.iter().try_for_each(Land::validate_material)?;
         Ok(lands)
     }
 
-    /// Keep the checked land projection and prepared arc contours together with their physical islands.
-    fn physical_islands_from_lands(view: BoardView<'_>, load_lands: impl FnOnce() -> Vec<Land>) -> Result<(Self, Copper, Vec<Vec<usize>>), String> {
-        let lands = Self::load_validated_lands(view, load_lands)?;
+    /// Keep validated land and arc projections with their physical islands. Workers sample
+    /// cancellation between bounded contact batches without changing the grouping predicates.
+    fn physical_islands_from_lands(
+        view: BoardView<'_>,
+        load_lands: impl FnOnce() -> Vec<Land>,
+        sample: Option<&dyn Fn() -> Result<(), String>>,
+    ) -> Result<(Self, Copper, Vec<Vec<usize>>), String> {
+        let checkpoint = || sample.map_or(Ok(()), |sample| sample());
+        let lands = Self::load_validated_lands(view, load_lands, &checkpoint)?;
         let items = super::track::CopperItems { lands: &lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks() };
         let arcs = items.arcs.iter().map(ArcGeometry::from_track).collect::<Result<Vec<_>, _>>()?;
-        let (copper, members) =
-            if arcs.is_empty() { islands(items.lands, items.tracks, items.vias) } else { super::track::islands_with_arc_geoms(items, &arcs) };
-        let merged = with_logical_pad_contacts(&lands, &copper, members.clone(), &DirectPadTies::capture(view));
+        checkpoint()?;
+        let (copper, members) = if sample.is_some() {
+            let mut builder = if arcs.is_empty() {
+                super::track::IslandBuilder::new(items.lands, items.tracks, items.vias)
+            } else {
+                super::track::IslandBuilder::with_arc_geometries(items, &arcs)
+            };
+            while !builder.step(256) {
+                checkpoint()?;
+            }
+            builder.finish_with_arcs(items)
+        } else if arcs.is_empty() {
+            islands(items.lands, items.tracks, items.vias)
+        } else {
+            super::track::islands_with_arc_geoms(items, &arcs)
+        };
+        let merged = super::track::merge_pad_contacts(&lands, &copper, members.clone(), &DirectPadTies::capture(view), &checkpoint)?;
         let geometry = Self::project_contact_refs(view, lands, &copper, &members, merged, arcs);
+        checkpoint()?;
         Ok((geometry, copper, members))
+    }
+
+    /// Stable local candidates only; contacts and spacing rules are not evaluated here.
+    pub(super) fn on_layer(&self, bounds: [f64; 4], layer: Uuid, reserve: f64) -> impl Iterator<Item = usize> + '_ {
+        self.index().candidates(bounds, reserve, &[layer]).into_iter().filter(move |&node| self.items[node].layers.contains(&layer))
+    }
+
+    /// Deduplicated bound neighbors sharing at least one physical layer with a cut member.
+    pub(super) fn contact_candidates<'a>(&'a self, bounds: [f64; 4], layers: &'a [Uuid], reserve: f64) -> impl Iterator<Item = usize> + 'a {
+        self.index()
+            .candidates(bounds, reserve, layers)
+            .into_iter()
+            .filter(move |&node| self.items[node].layers.iter().any(|layer| layers.contains(layer)))
+    }
+
+    /// Find physical mechanical cuts on any requested layer, without scanning ordinary copper.
+    /// Concurrent first callers may build twice but do not wait for a builder.
+    pub(super) fn mechanical_candidates<'a>(&'a self, bounds: [f64; 4], layers: &'a [Uuid], reserve: f64) -> impl Iterator<Item = &'a Object> + 'a {
+        let index = self.mechanical_index.get().cloned().unwrap_or_else(|| {
+            let index = Arc::new(index::Index::from_objects(self.mechanical_nodes.clone().map(|node| (node, &self.items[node]))));
+            let _ = self.mechanical_index.set(index.clone());
+            self.mechanical_index.get().cloned().unwrap_or(index)
+        });
+        index.candidates(bounds, reserve, layers).into_iter().filter_map(move |node| {
+            let item = &self.items[node];
+            item.layers.iter().any(|layer| layers.contains(layer)).then_some(item)
+        })
+    }
+
+    /// Read accepted ordinary ownership, not fill, class membership or a post-drill contact proof.
+    /// Pads keep their intrinsic intent; routed nodes require an unambiguous source group, including
+    /// verification of every explicit via assignment. The caller must use the geometry's own snapshot.
+    pub(super) fn material_nets(&self, view: BoardView<'_>) -> &MaterialNets {
+        if let Some(nets) = self.material_nets.get() {
+            return nets;
+        }
+        let project = view.project();
+        let accepted = project.accepted_net_memberships();
+        let mut ids = BTreeMap::new();
+        for (&id, &membership) in &accepted.ids {
+            // An old explicitly assigned via can still carry a surviving active UUID after a split.
+            // It must not authenticate a pending synthetic membership before Board Update Apply.
+            if accepted.pending.contains(&membership) {
+                continue;
+            }
+            // A membership with more than one claimed persistent identity cannot prove either.
+            ids.entry(membership).and_modify(|id| *id = None).or_insert(Some(id));
+        }
+        let tracks = view.tracks();
+        let vias = view.vias();
+        let via_start = self.lands.len() + tracks.len();
+        let items = super::track::CopperItems { lands: &self.lands, tracks, vias, arcs: view.arc_tracks() };
+        let intrinsic = super::via_nets::node_membership_with_arcs(project, items, &accepted);
+        let resolve = |membership: usize| ids.get(&membership).copied().flatten();
+        let mut owners = vec![None; self.items.len()];
+        for (net, membership) in owners.iter_mut().zip(&intrinsic[..self.lands.len()]) {
+            *net = membership.and_then(resolve);
+        }
+        let mut inherited_groups = vec![None; self.items.len()];
+        for (group, nodes) in self.members.iter().enumerate() {
+            let unresolved_via = nodes.iter().any(|&node| {
+                let via = node.checked_sub(via_start).and_then(|index| vias.get(index));
+                via.is_some_and(|via| via.net_assignment.is_some() && intrinsic[node].is_none())
+            });
+            if unresolved_via {
+                continue;
+            }
+            let mut members = nodes.iter().filter_map(|&node| intrinsic[node]);
+            if let Some(first) = members.next()
+                && let Some(owner) = resolve(first)
+                && members.all(|membership| membership == first)
+            {
+                for &node in nodes.iter().filter(|&&node| node >= self.lands.len()) {
+                    owners[node] = Some(owner);
+                    if intrinsic[node].is_none() {
+                        inherited_groups[node] = Some(group);
+                    }
+                }
+            }
+        }
+        // Like the spatial index, concurrent first readers may duplicate work but never wait on a builder.
+        self.material_nets.get_or_init(|| MaterialNets { owners, inherited_groups })
     }
 
     /// Keep single-net inheritance conservative in fill on arc boards when a group has a stale via.
@@ -1160,6 +1316,7 @@ impl BoardGeometry {
         }
         // Preserve copper-node indexing for the shorts and rules consumers. Only boards with
         // relevant definitions need a second walk over placements; this does not build views.
+        let mechanical_start = items.len();
         if project.board.definitions.values().any(|definition| !definition.non_plated_holes.is_empty() || !definition.mechanical_slots.is_empty()) {
             let machining = std::cell::OnceCell::new();
             for footprint in project.board.footprints() {
@@ -1206,6 +1363,7 @@ impl BoardGeometry {
                 }
             }
         }
+        let mechanical_nodes = mechanical_start..items.len();
         for (object, net) in items[lands.len()..].iter().zip(resolved_routes) {
             if let Some(net) = net {
                 tie_clearance.resolved_routes.insert(object.name.clone(), net);
@@ -1226,7 +1384,18 @@ impl BoardGeometry {
                 local_clearance_nm: 0,
             });
         }
-        Self { items, lands, members, fill_unknown_nodes, tie_clearance: Arc::new(tie_clearance), tie_probe_source: true, index: OnceLock::new() }
+        Self {
+            items,
+            lands,
+            members,
+            fill_unknown_nodes,
+            material_nets: OnceLock::new(),
+            tie_clearance: Arc::new(tie_clearance),
+            tie_probe_source: true,
+            index: OnceLock::new(),
+            mechanical_nodes,
+            mechanical_index: OnceLock::new(),
+        }
     }
     /// Stream conservative shared-layer bound candidates independently of narrow-phase tests.
     /// Equality stays in the candidate set; neither names nor physical connectivity prune it.

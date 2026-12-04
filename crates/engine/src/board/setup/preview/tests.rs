@@ -576,3 +576,53 @@ fn malformed_preview_inputs_preserve_current_authority_and_project() {
         assert!(error.to_string().contains("token") || error.to_string().contains("plan_token"), "{error}");
     }
 }
+
+/// All legal profile sides fit a review without consuming the affected-object allowance.
+/// The preview freezes exactly the same selectors as a direct Apply.
+#[test]
+fn maximum_reference_reaffirmation_batch_is_reviewable() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    edit(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":64}));
+    edit(&mut s, crate::net_labels::ADD, json!({"name":"Reference","style":"global","x_nm":0,"y_nm":0}));
+    let snapshot = s.snapshot().unwrap();
+    let setup = snapshot.board_setup().unwrap();
+    let layers: Vec<_> = setup.copper_stack().map(|layer| layer.layer).collect();
+    let net = snapshot.inspect_net_registry().unwrap()["nets"][0]["id"].clone();
+    let mut profiles = Vec::new();
+    let mut selectors = Vec::new();
+    for index in 1..=128 {
+        let profile = Uuid::from_u128(index);
+        let signals: Vec<_> = layers
+            .iter()
+            .enumerate()
+            .map(|(position, layer)| {
+                let mut signal = json!({"signal_layer":layer});
+                for (side, target) in [("above", position.checked_sub(1).and_then(|n| layers.get(n))), ("below", layers.get(position + 1))] {
+                    if let Some(target) = target {
+                        signal[side] = json!({"layer":target,"net":net});
+                        selectors.push(json!({"kind":"profile_side","profile":profile,"signal_layer":layer,"side":side}));
+                    }
+                }
+                signal
+            })
+            .collect();
+        profiles.push(json!({"id":profile,"name":format!("Scope {index}"),"signals":signals}));
+    }
+    assert_eq!(selectors.len(), 128 * 126);
+    assert!(serde_json::to_vec(&selectors).unwrap().len() > MAX_CHANGES_BYTES);
+    edit(&mut s, SET_BOARD_SETUP, json!({"setup":setup,"reference_intent":{"profiles":profiles}}));
+    let candidate = json!(setup);
+    let params = json!({"setup":candidate,"review_reference_bindings":selectors,"expected_revision":s.revision()});
+    let report = s.execute(PREVIEW_BOARD_SETUP, &params).unwrap();
+    let preview = &report["board_setup_preview"];
+    assert_eq!(preview["can_apply"], true, "{}", preview["refusal"]);
+    assert_eq!(preview["changes"]["review_reference_bindings"].as_array().unwrap().len(), 128 * 126);
+    assert!(preview["changes"]["affected_objects"].as_array().unwrap().is_empty());
+    assert!(serde_json::to_vec(preview).unwrap().len() <= MAX_REPORT_BYTES);
+    let mut apply = params;
+    apply["plan_token"] = preview["plan_token"].clone();
+    let before = s.revision();
+    s.execute(SET_BOARD_SETUP, &apply).unwrap();
+    assert_eq!(s.revision(), before, "reaffirming an already-current binding is a no-op");
+}

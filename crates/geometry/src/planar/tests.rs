@@ -359,6 +359,53 @@ fn intersection_within_kernel_zone_tolerance_of_an_arc_end_reads_back_closed() {
     assert_eq!(again.region_count(), 2);
 }
 
+/// The profile-basis Boolean must not depend on the native kernel body retained when
+/// a 2 nm arc-end crossing was snapped during readback. The worker reconstructs that operand.
+#[test]
+fn zone_profile_fallback_ignores_readback_cache_history() {
+    let land =
+        Regions::rounded_core(&[[81_150_000, 98_525_000], [81_550_000, 98_525_000], [81_550_000, 99_075_000], [81_150_000, 99_075_000]], 500_002.)
+            .unwrap();
+    let track = Regions::rounded_core(&[[81_000_000, 99_150_000], [81_000_000, 111_720_000]], 550_002.).unwrap();
+    let mask = kernel::boolean(&land, &track, Operation::Union).unwrap();
+    let stock = rectangle(70 * MM, 90 * MM, 20 * MM, 30 * MM);
+    let warm = kernel::boolean(&stock, &mask, Operation::Difference).unwrap();
+    let bytes = |regions: &Regions| {
+        let mut data = Vec::new();
+        regions.write_exact_worker(&mut data).unwrap();
+        data
+    };
+    let cold = Regions::from_exact_worker_bytes(&bytes(&warm)).unwrap();
+    assert!(warm.prepared.get().is_some());
+    assert!(cold.prepared.get().is_none());
+    let oblique = Regions::rounded_core(&[[81_450_000, 99_550_000], [81_730_000, 99_650_000]], 80_000.5).unwrap();
+    let horizontal = Regions::rounded_core(&[[81_450_000, 99_495_002], [81_730_000, 99_495_002]], 80_000.5).unwrap();
+    for op in [Operation::Difference, Operation::Intersection] {
+        // Direct kernel control proves the historical difference and the common profile fallback.
+        assert_ne!(bytes(&kernel::boolean(&oblique, &warm, op).unwrap()), bytes(&kernel::boolean(&oblique, &cold, op).unwrap()));
+        assert_eq!(bytes(&kernel::profile_boolean(&oblique, &warm, op).unwrap()), bytes(&kernel::profile_boolean(&oblique, &cold, op).unwrap()));
+        // Compare both first use of a newly decoded input and reuse of its profile cache.
+        let fresh = Regions::from_exact_worker_bytes(&bytes(&warm)).unwrap();
+        let expected = horizontal.boolean_from_profiles(&fresh, op).unwrap();
+        assert!(fresh.prepared.get().is_some(), "the public overlay must exercise the fallback");
+        assert!(expected.prepared.get().is_none(), "a profile-basis result must not retain raw kernel output");
+        for operand in [&warm, &cold, &fresh] {
+            assert_eq!(bytes(&horizontal.boolean_from_profiles(operand, op).unwrap()), bytes(&expected));
+        }
+    }
+}
+
+/// Simple public profile clipping stays entirely on the analytic arrangement.
+#[test]
+fn zone_profile_overlay_leaves_operands_unprepared() {
+    let stock = rectangle(0, 0, 3 * MM, 3 * MM);
+    let cut = rectangle(2 * MM, 0, 2 * MM, MM);
+    let result = stock.boolean_from_profiles(&cut, Operation::Difference).unwrap();
+    area_is(&result, 8.);
+    assert!(stock.prepared.get().is_none());
+    assert!(cut.prepared.get().is_none());
+}
+
 /// Individually proven curved holes use one oriented face and retain the same material,
 /// winding, and visible voids as the general Boolean operation.
 #[test]
@@ -566,4 +613,25 @@ fn worker_rejects_a_stale_kernel_pin() {
     let stale = serde_json::to_vec(&(version, "73bdb6cdd39efc3899fb54e7217289a630a89efe", regions)).unwrap();
     assert!(Regions::from_worker_bytes(&stale).is_err());
     assert_eq!(Regions::from_worker_bytes(&bytes).unwrap(), stock);
+}
+
+/// The isolated zone checker transports the exact enclosed topology and non-integer curve
+/// parameters, rather than falling back to the normal Boolean topology reconstruction path.
+#[test]
+fn exact_worker_preserves_assembled_profiles() {
+    let stock = rectangle(0, 0, 30 * MM, 30 * MM);
+    let cut = Regions::circular_stroke([12 * MM, 12 * MM], 1.002_345_678_901_234 * MM as f64, 0.27, 0.89, MM as f64).unwrap();
+    let material = stock.subtract_enclosed(&[cut]).unwrap().unwrap();
+    assert!(material.assembled);
+    let mut bytes = Vec::new();
+    material.write_exact_worker(&mut bytes).unwrap();
+    let decoded = Regions::from_exact_worker_bytes(&bytes).unwrap();
+    assert!(decoded.assembled);
+    assert_eq!(material, decoded);
+    let mut again = Vec::new();
+    decoded.write_exact_worker(&mut again).unwrap();
+    assert_eq!(bytes, again);
+    assert!(Regions::from_worker_bytes(&bytes).is_err());
+    let probe = rectangle(11 * MM, 11 * MM, 3 * MM, 3 * MM);
+    assert_eq!(decoded.boolean(&probe, Operation::Intersection).unwrap(), material.boolean(&probe, Operation::Intersection).unwrap());
 }

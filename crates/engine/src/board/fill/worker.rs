@@ -5,6 +5,9 @@ use crate::persistence::{Documents, decode_documents, encode_documents};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+// Version 3 keeps each checked analytic profile's preparation mode as well as its graph component.
+const VERSION: u32 = 3;
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
@@ -52,6 +55,7 @@ struct WireIsland {
     region: Vec<u8>,
     mesh: DisplayMesh,
     contacts: Vec<usize>,
+    component: IslandComponent,
 }
 
 /// Bind a request to the full canonical native source bundle and explicit physical board.
@@ -84,7 +88,7 @@ impl FillJob {
             .collect::<Result<BTreeMap<_, _>, _>>()?;
         let source = digest(self.source.target, &documents, diagnostics)?;
         self.worker_hash = Some(source.clone());
-        serde_json::to_string(&Request { version: 1, target: self.source.target, documents, source, diagnostics }).map_err(|e| e.to_string())
+        serde_json::to_string(&Request { version: VERSION, target: self.source.target, documents, source, diagnostics }).map_err(|e| e.to_string())
     }
 
     /// Validate the addressed response before publication and return the captured slot's
@@ -117,7 +121,7 @@ impl FillJob {
             return Err("Obsolete pour response.".into());
         }
         let response: Response = serde_json::from_str(response).map_err(|e| e.to_string())?;
-        if response.version != 1 || self.worker_hash.as_ref() != Some(&response.source) {
+        if response.version != VERSION || self.worker_hash.as_ref() != Some(&response.source) {
             return Err("Obsolete or foreign fill worker response.".into());
         }
         let result = match response.result {
@@ -145,12 +149,13 @@ fn same_material(a: &Fill, b: &Fill) -> bool {
         && a.copper == b.copper
         && a.members == b.members
         && a.problems == b.problems
+        && a.island_components == b.island_components
         && a.zones.len() == b.zones.len()
         && a.zones.iter().zip(&b.zones).all(|(x, y)| {
             (x.id, x.net, x.layer, x.dropped, x.clearance_nm) == (y.id, y.net, y.layer, y.dropped, y.clearance_nm)
                 && x.removed == y.removed
                 && x.islands.len() == y.islands.len()
-                && x.islands.iter().zip(&y.islands).all(|(m, n)| m.region == n.region && m.contacts == n.contacts)
+                && x.islands.iter().zip(&y.islands).all(|(m, n)| m.region.has_same_worker_profile(&n.region) && m.contacts == n.contacts)
         })
 }
 
@@ -167,7 +172,7 @@ pub fn execute_reporting(request: &str, report: &mut dyn FnMut(usize)) -> String
             return Err("Fill worker request exceeds its bound.".into());
         }
         let request: Request = serde_json::from_str(request).map_err(|e| e.to_string())?;
-        if request.version != 1 || digest(request.target, &request.documents, request.diagnostics)? != request.source {
+        if request.version != VERSION || digest(request.target, &request.documents, request.diagnostics)? != request.source {
             return Err("Incompatible fill worker source.".into());
         }
         let documents: Documents = request.documents.into_iter().map(|(path, text)| (path, text.into_bytes())).collect();
@@ -180,11 +185,11 @@ pub fn execute_reporting(request: &str, report: &mut dyn FnMut(usize)) -> String
             }
             encode_fill(filled.as_ref())
         });
-        Ok(Response { version: 1, source: request.source, result, diagnostics })
+        Ok(Response { version: VERSION, source: request.source, result, diagnostics })
     };
-    let response = run().unwrap_or_else(|error| Response { version: 1, source: String::new(), result: Err(error), diagnostics: None });
+    let response = run().unwrap_or_else(|error| Response { version: VERSION, source: String::new(), result: Err(error), diagnostics: None });
     serde_json::to_string(&response)
-        .unwrap_or_else(|_| "{\"version\":1,\"source\":\"\",\"result\":{\"Err\":\"Fill response encoding failed\"}}".into())
+        .unwrap_or_else(|_| format!(r#"{{"version":{VERSION},"source":"","result":{{"Err":"Fill response encoding failed"}}}}"#))
 }
 
 /// Keep transport independent of JSON's object-key limitations for tuple-addressed pads.
@@ -192,15 +197,20 @@ fn encode_fill(fill: &Fill) -> Result<WireFill, String> {
     let zones = fill
         .zones
         .iter()
-        .map(|zone| {
+        .enumerate()
+        .map(|(zone_index, zone)| {
             let islands = zone
                 .islands
                 .iter()
-                .map(|island| {
+                .enumerate()
+                .map(|(island_index, island)| {
+                    let mut region = Vec::new();
+                    island.region.write_exact_worker(&mut region).map_err(|e| e.to_string())?;
                     Ok(WireIsland {
-                        region: island.region.worker_bytes().map_err(|e| e.to_string())?,
+                        region,
                         mesh: island.mesh.clone(),
                         contacts: island.contacts.clone(),
+                        component: fill.island_component(zone_index, island_index).ok_or("Fill island has no completed graph component.")?,
                     })
                 })
                 .collect::<Result<Vec<_>, String>>()?;
@@ -234,6 +244,8 @@ fn decode_fill(wire: WireFill, view: BoardView<'_>) -> Result<Fill, String> {
     }
     let mut seen = BTreeSet::new();
     let mut zones = Vec::new();
+    let mut island_components = Vec::new();
+    let mut next_floating_id = 0;
     for zone in wire.zones {
         if !seen.insert(zone.id)
             || !view.zones().iter().any(|authored| {
@@ -252,7 +264,17 @@ fn decode_fill(wire: WireFill, view: BoardView<'_>) -> Result<Fill, String> {
             return Err("Invalid fill worker island removal report.".into());
         }
         let mut islands = Vec::new();
+        let mut components = Vec::new();
         for island in zone.islands {
+            match island.component {
+                IslandComponent::Copper(id)
+                    if wire.members.get(id).is_some_and(|members| island.contacts.iter().all(|node| members.binary_search(node).is_ok())) => {}
+                IslandComponent::Floating(id) if id <= next_floating_id && island.contacts.is_empty() => {
+                    next_floating_id = next_floating_id.max(id + 1);
+                }
+                _ => return Err("Invalid fill worker island component.".into()),
+            }
+            components.push(island.component);
             if island.mesh.vertices_nm.len() > 1_000_000
                 || island.mesh.triangles.len() > 1_000_000
                 || island.mesh.vertices_nm.iter().flatten().any(|v| !v.is_finite() || v.abs() > pcbcraft_units::MAX_LENGTH_NM as f64)
@@ -261,7 +283,7 @@ fn decode_fill(wire: WireFill, view: BoardView<'_>) -> Result<Fill, String> {
                 return Err("Invalid fill worker display mesh.".into());
             }
             islands.push(Island {
-                region: Regions::from_worker_bytes(&island.region).map_err(|e| e.to_string())?,
+                region: Regions::from_exact_worker_bytes(&island.region).map_err(|e| e.to_string())?,
                 mesh: island.mesh,
                 contacts: island.contacts,
             });
@@ -275,6 +297,7 @@ fn decode_fill(wire: WireFill, view: BoardView<'_>) -> Result<Fill, String> {
             removed: zone.removed,
             clearance_nm: zone.clearance_nm,
         });
+        island_components.push(components);
     }
     if seen.len() != view.zones().iter().filter(|zone| view.zone_net_state(zone.net) == "active").count() {
         return Err("Fill worker omitted an active zone.".into());
@@ -296,5 +319,5 @@ fn decode_fill(wire: WireFill, view: BoardView<'_>) -> Result<Fill, String> {
     {
         return Err("Invalid fill worker copper membership.".into());
     }
-    Ok(Fill { board: wire.board, zones, problems: wire.problems, copper, members: wire.members })
+    Ok(Fill { board: wire.board, zones, problems: wire.problems, copper, members: wire.members, island_components, geometry: None })
 }

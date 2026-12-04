@@ -67,11 +67,16 @@ impl Group {
 }
 
 impl Index {
-    /// Group source data once; no object is duplicated across physical layers.
+    /// Group all source data once; no object is duplicated across physical layers.
     pub(super) fn new(items: &[super::Object]) -> Self {
+        Self::from_objects(items.iter().enumerate())
+    }
+
+    /// Index only the supplied objects, retaining their original source indices.
+    pub(super) fn from_objects<'a>(items: impl IntoIterator<Item = (usize, &'a super::Object)>) -> Self {
         let mut groups = std::collections::BTreeMap::<uuid::Uuid, Vec<(usize, [f64; 4])>>::new();
         let mut spanning = Vec::new();
-        for (i, item) in items.iter().enumerate() {
+        for (i, item) in items {
             let record = (i, item.contour.bounds());
             if let [layer] = item.layers.as_slice() {
                 groups.entry(*layer).or_default().push(record);

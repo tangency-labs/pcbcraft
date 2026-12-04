@@ -459,7 +459,7 @@ impl PcbApp {
             self.preferences.board_grid_style,
             label,
             &[],
-            &[],
+            Default::default(),
             self.preferences.units,
         );
         if pointer.is_some() {

@@ -28,6 +28,7 @@ mod board_panels;
 mod board_presets;
 mod board_properties;
 mod board_reference;
+mod board_reference_check;
 mod board_rules;
 mod board_setup;
 mod board_tracks;
@@ -2500,7 +2501,11 @@ impl PcbApp {
         // An idle Escape dismisses the shared probe before touching local edit selection.
         let idle = match self.views.active.workspace {
             Workspace::Schematic => self.views.active.schematic.tool.is_none(),
-            Workspace::Board => !board_clipboard::busy(&self.views.active.board) && !self.views.active.board.drc.pending(),
+            Workspace::Board => {
+                !board_clipboard::busy(&self.views.active.board)
+                    && !self.views.active.board.drc.pending()
+                    && !self.views.active.board.reference_check.pending()
+            }
         };
         if idle
             && !self.home
@@ -2532,6 +2537,10 @@ impl PcbApp {
             self.consume_inspection_edit_keys(ctx);
             if self.views.active.board.drc.pending() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
                 self.views.active.board.drc.cancel();
+                return;
+            }
+            if self.views.active.board.reference_check.pending() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                self.views.active.board.reference_check.cancel();
                 return;
             }
             // Ctrl temporarily bypasses the routing grid while these tool controls stay available.
@@ -3062,7 +3071,7 @@ impl PcbApp {
             }
             Some(Ok(Some(request))) => request,
         };
-        if self.defer_design_check(ctx, request.body()) {
+        if self.defer_read_check(request.body()) {
             self.start_remote_check(ctx, request, false);
             return;
         }
@@ -3207,7 +3216,30 @@ impl PcbApp {
         self.finish_view_actions(&ctx);
         self.poll_copper_preparations(&ctx);
         self.poll_zone_fills(&ctx);
+        // The Web's scarce isolated reservations must not be held by a hidden tab or Home.
+        #[cfg(target_arch = "wasm32")]
+        let visible = self.views.hosts.get(&editor_layout::HostId::ROOT).filter(|_| !self.home).map(|host| host.layout.visible_views());
         for view in self.views.all_mut() {
+            if view.board.reference_check.pending() {
+                // An auxiliary presentation (such as Parts Library) can replace the board
+                // canvas without changing the workspace or view ID.
+                let board_presented = view.workspace == Workspace::Board && !view.auxiliary();
+                #[cfg(target_arch = "wasm32")]
+                let board_presented = board_presented && visible.as_ref().is_some_and(|ids| ids.contains(&view.id()));
+                if !board_presented {
+                    view.board.reference_check.cancel();
+                } else if let Some(board) = view.board.target.and_then(|target| self.session.project()?.board_view(target)) {
+                    // Canvas input runs after the card paints. Match the final selection before
+                    // either host can accept a completion for a check the user has left.
+                    let selection = Self::reference_check_selection(&view.board, board);
+                    if view.board.reference_check.cancel_changed_selection(selection) {
+                        ctx.request_repaint();
+                    }
+                }
+            }
+            if view.board.reference_check.poll(&self.session, view.board.target) {
+                ctx.request_repaint_after(std::time::Duration::from_millis(8));
+            }
             if view.board.drc.poll(&self.session, view.board.target) {
                 ctx.request_repaint_after(std::time::Duration::from_millis(8));
             }

@@ -184,6 +184,11 @@ impl Project {
                 raw.len() == 1 && accepted.as_ref().is_none_or(|_| accepted_ids.get(member) == Some(&BTreeSet::from([Some(record.id)])))
             });
             let member = alias.unwrap_or(base + offset);
+            if accepted.is_some() && alias.is_none() {
+                // A schematic-only identity is not an accepted board membership, even when
+                // a surviving label moved away from all of its former accepted terminals.
+                result.pending.insert(member);
+            }
             let name = anchors
                 .iter()
                 .find_map(|a| electrical.net_index_for_endpoint(endpoint(self, a)?))

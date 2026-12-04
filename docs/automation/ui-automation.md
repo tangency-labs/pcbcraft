@@ -116,6 +116,39 @@ draft uses `board_setup:materials:edit:MATERIAL_ID:REVISION`. Open
 `technical` and then `conditions` to discover their draft fields. Use
 `button:Save material to draft` before applying the board setup.
 
+For reference planes, open `board_setup:page:reference_planes`. The three
+`board_setup:reference:tab:KEY` choices are `defaults`, `profiles`, and
+`generate`. In Generate, the `board_setup:reference:generate:layer` chooser
+lists saved defaults; `preview`, `discard`, and `create` use that same
+prefix. Expand `board_setup:reference:generate:options` for `priority`,
+`clearance_override`, `clearance` (when enabled), `thermal_gap`, `spoke_width`,
+`connection`, `minimum_island_area`, and `remove_unconnected_islands` under that
+options prefix. The `connection` choices are `thermal`, `solid`, and `none`.
+Finish editing numeric input before previewing; changing settings retires the old
+preview. Review a split binding with `board_setup:reference:default:LAYER_ID:reaffirm`
+or `board_setup:reference:profile:PROFILE_ID:SIGNAL_LAYER_ID:SIDE:reaffirm`
+(`SIDE` is `above` or `below`), then apply Board Setup. In Layout, open
+`tab:Analyze` and `toolbar:Checks:Reference copper`.
+After selecting one straight track on the canvas, choose
+`reference_copper:layer:LAYER_ID` and `reference_copper:net:NET_ID` under
+`reference_copper:layer` and `reference_copper:net`, or choose
+`reference_copper:profile:PROFILE_ID` under `reference_copper:profile`. The
+net chooser publishes `reference_copper:net:search`, `reference_copper:net:previous`
+and `reference_copper:net:next` when their corresponding controls are shown. Under
+`reference_copper:method`, choose `reference_copper:method:zone_fill` or
+`reference_copper:method:finished_material`, or keep the default zone-fill check.
+Then use `reference_copper:check`. Current result locations use
+`reference_copper:locate:LAYER_ID:ROW`, where `ROW` starts at zero in that
+layer's report. A stale fill removes result locations without editing copper.
+For a via transition, optionally nominate the selected return via with
+`reference_copper:transition:return:nominate:VIA_ID`, then select the signal via.
+Choose `reference_copper:transition:profile:PROFILE_ID` under
+`reference_copper:transition:profile` and use `reference_copper:check`.
+`reference_copper:transition:return:clear` removes only the disposable nomination.
+The contact row locations use
+`reference_copper:transition:return:locate:TRACK_ID:SIDE:LAYER_ID`.
+See [reference planes](../pcb/reference-planes.md) for the shared commands.
+
 Board Defaults fields use `board_rules:VIEW_ID:BOARD_ID:PROPERTY`, with
 the same property keys as the rule command, such as `clearance_nm`. The
 same prefix exposes `builtin` and `revert` when available. Built-in values

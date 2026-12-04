@@ -47,6 +47,48 @@ fn an_unrouted_board_reports_outline_and_unconnected_items() {
     assert_eq!(report.total, count(&report, Kind::Unconnected), "{report:#?}");
 }
 
+/// A peer can repour or unfill between the synchronous check's zone and ratsnest phases.
+/// Each phase must still describe the same observed copper, including when none was available.
+#[test]
+fn synchronous_unrouted_findings_retain_the_zone_observation() {
+    use crate::board::{
+        fill::{REFILL_ZONES, UNFILL_ZONES, diagnostics_with_fill, tests::fixture},
+        zones::Connection,
+    };
+
+    let checker = fixture(Connection::Solid, 0);
+    let mut peer = Session::default();
+    let snapshot = checker.snapshot().unwrap();
+    peer.open_snapshot(snapshot.clone());
+    assert!(std::sync::Arc::ptr_eq(&snapshot, &peer.snapshot().unwrap()));
+    let view = view(&checker);
+    let params = json!({"board":view.target.board});
+    let geometry = BoardGeometry::try_with_arcs(view).unwrap();
+    let rules = view.effective_rules().values;
+    let airwires = |report: Report| report.violations.into_iter().filter(|v| v.kind == Kind::Unconnected).collect::<Vec<_>>();
+
+    peer.execute(REFILL_ZONES, &params).unwrap();
+    let (poured, poured_problems) = diagnostics_with_fill(view, &geometry, rules);
+    assert!(poured.is_some() && poured_problems.is_empty());
+    let poured_airwires = airwires(view.check_design(rules));
+    assert_eq!(poured_airwires.len(), view.ratsnest().unwrap().lines.len());
+    peer.execute(UNFILL_ZONES, &params).unwrap();
+    let (unfilled, unfilled_problems) = diagnostics_with_fill(view, &geometry, rules);
+    assert!(unfilled.is_none() && !unfilled_problems.is_empty());
+    let unfilled_airwires = airwires(view.check_design(rules));
+    assert_eq!(unfilled_airwires.len(), view.ratsnest().unwrap().lines.len());
+    assert!(poured_airwires.len() < unfilled_airwires.len());
+
+    let mut found = Findings::default();
+    view.check_unrouted(&geometry.lands, poured.as_deref(), &mut found);
+    assert_eq!(airwires(found.finish(rules, BTreeMap::new())), poured_airwires);
+
+    peer.execute(REFILL_ZONES, &params).unwrap();
+    let mut found = Findings::default();
+    view.check_unrouted(&geometry.lands, unfilled.as_deref(), &mut found);
+    assert_eq!(airwires(found.finish(rules, BTreeMap::new())), unfilled_airwires);
+}
+
 /// A thin track through the 0.45 mm gap between two nets' lands is 0.175 mm from each, below a
 /// 0.2 mm clearance, so both pairs are reported; a 0.15 mm rule accepts it.
 #[test]

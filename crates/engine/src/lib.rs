@@ -216,6 +216,11 @@ enum ParamKind {
     Point,
     Selection,
     BoardSetup,
+    ReferenceIntent,
+    ReviewReferenceBindings,
+    ReferenceSides,
+    TransitionReferences,
+    ReferenceCopperMethod,
     SilkscreenSettings,
     ZoneOptions,
     ZonePoints,
@@ -507,6 +512,15 @@ impl ParamKind {
             Self::ParameterValue => json!({"type":["string","null"], "maxLength":parameters::MAX_VALUE_LEN}),
             Self::ParameterText => json!({"type":"string", "maxLength":parameters::MAX_TEXT_LEN}),
             Self::BoardSetup => board::setup::BoardSetup::schema(),
+            Self::ReferenceIntent => board::reference_intent::ReferenceIntent::schema(),
+            Self::ReviewReferenceBindings => board::reference_intent::ReferenceBinding::review_schema(),
+            Self::ReferenceSides => board::reference_check::references_schema(),
+            Self::TransitionReferences => json!({
+                "type":"object", "minProperties":2, "maxProperties":2,
+                "propertyNames":{"format":"uuid","not":{"const":"00000000-0000-0000-0000-000000000000"}},
+                "additionalProperties":board::reference_check::references_schema(),
+            }),
+            Self::ReferenceCopperMethod => json!({"type":"string","enum":["zone_fill","finished_material"],"default":"zone_fill"}),
             Self::SilkscreenSettings => json!({"type":"object","properties": {
                 "text_height_nm":{"type":"integer","minimum":1,"maximum":10_000_000},
                 "stroke_width_nm":{"type":"integer","minimum":1,"maximum":5_000_000},
@@ -996,7 +1010,18 @@ impl ParamKind {
             {
                 Ok(())
             }
-            Self::BoardSetup | Self::SilkscreenSettings if value.is_object() => Ok(()),
+            Self::BoardSetup | Self::ReferenceIntent | Self::SilkscreenSettings if value.is_object() => Ok(()),
+            Self::ReviewReferenceBindings => board::reference_intent::ReferenceBinding::parse_reviews(value)
+                .map(|_| ())
+                .map_err(|_| "must list distinct valid reference binding selectors"),
+            Self::ReferenceSides if value.is_object() => Ok(()),
+            Self::ReferenceSides => Err("must contain an above or below layer/net pair"),
+            Self::TransitionReferences if value.as_object().is_some_and(|rows| rows.len() == 2) => Ok(()),
+            Self::TransitionReferences => Err("must give reference sides for exactly two track UUID keys"),
+            Self::ReferenceCopperMethod => match value.as_str() {
+                Some("zone_fill" | "finished_material") => Ok(()),
+                _ => Err("must be `zone_fill` or `finished_material`"),
+            },
             Self::CopperLayers if value.as_u64().is_some_and(|n| (2..=64).contains(&n) && n.is_multiple_of(2)) => Ok(()),
             Self::AutoHeal | Self::Disconnect | Self::KeepConnected if value.is_boolean() => Ok(()),
             Self::Junctions
@@ -1066,7 +1091,7 @@ impl ParamKind {
             Self::BoardId => Err("must identify a board by UUID"),
             Self::NetId => Err("must identify a persistent net by UUID"),
             Self::NetTarget => Err("must identify a terminal, net label or hierarchical port"),
-            Self::BoardSetup | Self::SilkscreenSettings => Err("must contain a settings object"),
+            Self::BoardSetup | Self::ReferenceIntent | Self::SilkscreenSettings => Err("must contain a settings object"),
             Self::CopperLayers => Err("must select an even copper-layer count from 2 through 64"),
             Self::AutoHeal | Self::Disconnect | Self::KeepConnected => Err("must be a boolean"),
             Self::Junctions => Err("must contain at most two distinct junction IDs"),
@@ -1168,6 +1193,9 @@ impl Command {
         let mut schema = json!({"type": "object", "properties": params, "required": required, "additionalProperties": false});
         if self.id == sheet_split::SPLIT {
             schema["dependentRequired"] = json!({"x_nm":["y_nm"], "y_nm":["x_nm"]});
+        }
+        if matches!(self.id, board::reference_check::CHECK | board::reference_check::transition::CHECK) {
+            schema["oneOf"] = json!([{"required":["profile"]},{"required":["references"]}]);
         }
         if self.id == RESHAPE_TRACKS {
             schema["if"] = json!({"required":["mode"]});
@@ -2416,6 +2444,18 @@ const CATALOG: &[Command] = &[
                 summary: "Current session's setup preview token; candidate and consent must match",
                 kind: ParamKind::Text,
             },
+            Param {
+                name: "reference_intent",
+                required: false,
+                summary: "Board-local plane defaults and signal reference profiles. Omitted preserves intent; empty object clears it.",
+                kind: ParamKind::ReferenceIntent,
+            },
+            Param {
+                name: "review_reference_bindings",
+                required: false,
+                summary: "Explicitly reaffirm only these existing reference bindings after reviewing their current net branches",
+                kind: ParamKind::ReviewReferenceBindings,
+            },
             EXPECTED_REVISION,
         ],
     },
@@ -2439,6 +2479,18 @@ const CATALOG: &[Command] = &[
                 kind: ParamKind::ResolveExistingFootprints,
             },
             Param { required: false, name: "silkscreen", summary: "Board print settings reviewed with setup", kind: ParamKind::SilkscreenSettings },
+            Param {
+                name: "reference_intent",
+                required: false,
+                summary: "Board-local plane defaults and signal reference profiles. Omitted preserves intent; empty object clears it.",
+                kind: ParamKind::ReferenceIntent,
+            },
+            Param {
+                name: "review_reference_bindings",
+                required: false,
+                summary: "Explicitly reaffirm only these existing reference bindings after reviewing their current net branches",
+                kind: ParamKind::ReviewReferenceBindings,
+            },
             EXPECTED_REVISION,
         ],
     },
@@ -2487,6 +2539,90 @@ const CATALOG: &[Command] = &[
     part_instances::commands::COMMANDS[1],
     part_instances::fields::COMMAND,
     part_instances::table::COMMAND,
+    Command {
+        id: board::reference_check::CHECK,
+        title: "Check Reference Copper",
+        summary: "Check one straight track against a saved profile or explicit layer/net pairs. Does not pour, edit, or qualify high-frequency return.",
+        params: &[
+            Param { required: true, ..BOARD },
+            Param { name: "track", required: true, summary: "Straight track UUID on the addressed board", kind: ParamKind::DrawingId },
+            Param {
+                name: "profile",
+                required: false,
+                summary: "Board-local reference profile UUID; choose exactly one of profile or references",
+                kind: ParamKind::DrawingId,
+            },
+            Param {
+                name: "references",
+                required: false,
+                summary: "Explicit above and/or below layer/net pairs for this check only; choose exactly one of profile or references",
+                kind: ParamKind::ReferenceSides,
+            },
+            Param {
+                name: "method",
+                required: false,
+                summary: "Zone fill only (default), or modeled finished-layer copper including routed material. Neither qualifies an electrical return path.",
+                kind: ParamKind::ReferenceCopperMethod,
+            },
+            EXPECTED_REVISION,
+        ],
+    },
+    Command {
+        id: board::reference_check::transition::CHECK,
+        title: "Check Reference Transition",
+        summary: "Identify two straight end contacts in ordinary routed copper at one through via; filled-zone branches are not checked. Compare each leg's reference copper and optionally check a nominated return via for local modeled contact.",
+        params: &[
+            Param { required: true, ..BOARD },
+            Param { name: "signal_via", required: true, summary: "Selected signal through-via UUID on this board", kind: ParamKind::DrawingId },
+            Param {
+                name: "profile",
+                required: false,
+                summary: "One saved board reference profile for both legs; choose exactly one of profile or references",
+                kind: ParamKind::DrawingId,
+            },
+            Param {
+                name: "references",
+                required: false,
+                summary: "Explicit above/below layer-net sides per actual leg track UUID; choose exactly one of profile or references",
+                kind: ParamKind::TransitionReferences,
+            },
+            Param {
+                name: "return_via",
+                required: false,
+                summary: "Optional distinct return through-via UUID; omission leaves its contact unchecked",
+                kind: ParamKind::DrawingId,
+            },
+            EXPECTED_REVISION,
+        ],
+    },
+    Command {
+        id: board::plane_zone::PREVIEW_PLANE_ZONE,
+        title: "Preview Plane Zone",
+        summary: "Review an ordinary full-board zone for the selected copper layer's active plane default. Does not publish any edits.",
+        params: &[
+            Param { required: true, ..BOARD },
+            EXPECTED_REVISION,
+            Param { name: "layer", required: true, summary: "Copper layer UUID with a plane-net default", kind: ParamKind::DrawingId },
+            Param {
+                name: "options",
+                required: false,
+                summary: "Complete ordinary zone settings; omitted uses defaults",
+                kind: ParamKind::ZoneOptions,
+            },
+        ],
+    },
+    Command {
+        id: board::plane_zone::APPLY_PLANE_ZONE,
+        title: "Apply Reviewed Plane Zone",
+        summary: "Create a reviewed ordinary zone in one undo step, without changing the plane default or explicitly pouring copper.",
+        params: &[
+            Param { required: true, ..BOARD },
+            EXPECTED_REVISION,
+            Param { name: "layer", required: true, summary: "Reviewed copper layer UUID", kind: ParamKind::DrawingId },
+            Param { name: "options", required: false, summary: "Identical zone options to the reviewed preview", kind: ParamKind::ZoneOptions },
+            Param { name: "acceptance", required: true, summary: "Exact acceptance digest from pcb.preview_plane_zone", kind: ParamKind::Text },
+        ],
+    },
     Command {
         id: board::zones::ADD_ZONE,
         title: "Add Zone",
@@ -3953,7 +4089,7 @@ pub struct Session {
     /// Runtime authority shared only by clearance captures from this session, never persisted.
     clearance_identity: Arc<()>,
     /// One disposable captured-board query cache; history snapshots never retain this cache.
-    clearance_cache: std::sync::Mutex<Option<board::clearance::Cached>>,
+    clearance_cache: board::clearance::GeometryCache,
     libraries: Arc<library::sources::Catalog>,
     project: Option<Arc<Project>>,
     undo: Vec<HistoryEntry>,
@@ -3969,6 +4105,8 @@ pub struct Session {
     update_plan: Option<board::update::CachedPlan>,
     /// One runtime-only setup review, never retained by authored history snapshots.
     setup_preview: Option<board::setup::preview::CachedPreview>,
+    /// Runtime salt for reviewed plane plans. Initialized on demand, never persisted or part of history.
+    plane_review_identity: std::sync::OnceLock<uuid::Uuid>,
     /// One runtime-only annotation review, retained across edits to diagnose stale proposals.
     annotation_preview: Option<annotation::ReviewedPreview>,
     /// Isolated sheet transactions reconcile only after returning to the canonical project.
@@ -3983,7 +4121,7 @@ impl Default for Session {
         Self {
             scope: SessionScope::Edit,
             clearance_identity: Arc::new(()),
-            clearance_cache: std::sync::Mutex::new(None),
+            clearance_cache: Default::default(),
             libraries: Arc::new(library::sources::Catalog::bundled()),
             project: None,
             undo: Vec::new(),
@@ -3993,6 +4131,7 @@ impl Default for Session {
             history_root_revision: 0,
             update_plan: None,
             setup_preview: None,
+            plane_review_identity: std::sync::OnceLock::new(),
             annotation_preview: None,
             defer_net_reconciliation: false,
             observer: None,
@@ -4029,7 +4168,7 @@ impl Session {
     /// A sheet projection is normalized to the first sheet without changing authored documents.
     /// Restoring this live project's older content retains its adopted allocation watermark.
     pub fn open_snapshot(&mut self, project: Arc<Project>) {
-        self.clearance_cache = std::sync::Mutex::new(None);
+        self.clearance_cache = Default::default();
         self.update_plan = None;
         self.setup_preview = None;
         self.annotation_preview = None;
@@ -4061,7 +4200,7 @@ impl Session {
         self.undo.clear();
         self.redo.clear();
         self.local_history_step = None;
-        self.clearance_cache = std::sync::Mutex::new(None);
+        self.clearance_cache = Default::default();
         self.update_plan = None;
         self.setup_preview = None;
         self.annotation_preview = None;
@@ -4299,6 +4438,10 @@ impl Session {
             | REFILL_ZONES
             | UNFILL_ZONES
             | board::fill::INSPECT_FILL
+            | board::reference_check::CHECK
+            | board::reference_check::transition::CHECK
+            | board::plane_zone::PREVIEW_PLANE_ZONE
+            | board::plane_zone::APPLY_PLANE_ZONE
             | board::class_rules::ROUTE_RULES
             | board::power::TRACK_CAPACITY
             | board::power::VOLTAGE_DROP
@@ -4383,7 +4526,7 @@ impl Session {
                 "id": p.id(),
                 "name": p.name,
                 "assembly_profiles":p.assembly_profiles(),
-                "boards": p.boards().map(|board| json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "footprint_outline":board.footprint_outline().collect::<Vec<_>>(), "zones":p.inspect_zones(), "pour_keepouts":board.pour_keepouts(), "tracks":board.tracks().iter().map(board::track::Track::inspect).collect::<Vec<_>>(), "arcs":board.arc_tracks(), "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":board.inspect_vias(), "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()})).collect::<Vec<_>>(),
+                "boards": p.boards().map(|board| json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "footprint_outline":board.footprint_outline().collect::<Vec<_>>(), "zones":p.inspect_zones(), "reference_intent":board.reference_intent(), "reference_bindings_needing_review":board.reference_bindings_needing_review().map(|(binding,state)| json!({"binding":binding,"state":state.as_str()})).collect::<Vec<_>>(), "pour_keepouts":board.pour_keepouts(), "tracks":board.tracks().iter().map(board::track::Track::inspect).collect::<Vec<_>>(), "arcs":board.arc_tracks(), "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":board.inspect_vias(), "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()})).collect::<Vec<_>>(),
                 "sheets": p.sheets().map(|sheet| json!({"id":sheet.target.sheet, "name":sheet.name, "parent":p.parent_sheet(sheet.target).map(|s|s.id()), "file":format!("sheets/{}.json",sheet.target.sheet), "page":p.for_sheet(sheet.target).and_then(|sheet|sheet.page()).map(sheets::page::Page::inspect), "schematic":p.for_sheet(sheet.target).map(|sheet|sheet.inspect_schematic())})).collect::<Vec<_>>(),
                 "netlist":p.electrical_connectivity().inspect(),
                 "components": p.components.values().map(|part| {
@@ -4616,6 +4759,25 @@ impl Session {
         if id == REFILL_ZONES {
             self.validate_project_command(id, params)?;
             return self.refill_zones(params);
+        }
+        if id == board::reference_check::CHECK {
+            return self.check_reference_copper(params);
+        }
+        if id == board::reference_check::transition::CHECK {
+            return self.check_reference_transition(params);
+        }
+        if id == board::plane_zone::PREVIEW_PLANE_ZONE {
+            self.validate_project_command(id, params)?;
+            return self.preview_plane_zone(params);
+        }
+        if id == board::plane_zone::APPLY_PLANE_ZONE {
+            self.validate_project_command(id, params)?;
+            let before = self.revision;
+            let reply = self.apply_plane_zone(params)?;
+            if self.revision != before {
+                self.report_committed(id, params);
+            }
+            return Ok(reply);
         }
         if id == board::fill::INSPECT_FILL {
             self.validate_project_command(id, params)?;
@@ -4875,17 +5037,35 @@ impl Session {
     /// settings, and placements with their references and positions). Track capacity reads the
     /// arc-aware copper presentation, which accounts for circular arcs, so it also runs on arc
     /// boards; design checking, zone refill, removal and status support circular tracks the
-    /// same way. All still refuse active teardrops. Fabrication checks its copper support in
-    /// the writer because a configured run can leave copper out.
+    /// same way. Plane-zone review checks arcs only when its plan would create copper intent.
+    /// Those geometry operations still refuse active teardrops. Reference inspection observes
+    /// completed fill or a known empty layer, without interpreting unrelated copper.
+    /// Setup requests with explicit reference metadata defer the copper restriction to shared
+    /// candidate preparation; all other authored board fields must remain unchanged.
+    /// Fabrication checks its copper support in the writer because a configured run can leave copper out.
     fn validate_project_command(&self, id: &str, params: &Value) -> Result<(), CommandError> {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
         check_params(command, params)?;
-        let check_copper_geometry =
-            id.starts_with("pcb.") && !matches!(id, INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY | EXPORT_FABRICATION);
+        let reviews_reference_intent = matches!(id, SET_BOARD_SETUP | PREVIEW_BOARD_SETUP)
+            && (params.get("reference_intent").is_some() || params.get("review_reference_bindings").is_some());
+        let check_copper_geometry = id.starts_with("pcb.")
+            && !reviews_reference_intent
+            && !matches!(
+                id,
+                INSPECT_LAYER_GROUPS
+                    | SET_OUTPUT_RECIPE
+                    | CHECK_ASSEMBLY
+                    | EXPORT_FABRICATION
+                    | CANCEL_BOARD_SETUP_PREVIEW
+                    | board::reference_check::CHECK
+                    | board::reference_check::transition::CHECK
+            );
         if check_copper_geometry
             && !matches!(
                 id,
                 board::arc::SET_ARCS
+                    | board::plane_zone::PREVIEW_PLANE_ZONE
+                    | board::plane_zone::APPLY_PLANE_ZONE
                     | CHECK_DESIGN
                     | REFILL_ZONES
                     | UNFILL_ZONES
@@ -4944,6 +5124,10 @@ impl Session {
                 | REFILL_ZONES
                 | UNFILL_ZONES
                 | board::fill::INSPECT_FILL
+                | board::reference_check::CHECK
+                | board::reference_check::transition::CHECK
+                | board::plane_zone::PREVIEW_PLANE_ZONE
+                | board::plane_zone::APPLY_PLANE_ZONE
                 | board::class_rules::ROUTE_RULES
                 | board::power::TRACK_CAPACITY
                 | board::power::VOLTAGE_DROP
@@ -5316,6 +5500,18 @@ impl Session {
             ADOPT_ASSEMBLY_PROFILE => self.adopt_assembly_profile(params)?,
             PREVIEW_ASSEMBLY_PROFILE => return Err(CommandError::Unavailable("Use execute for an assembly profile preview.".into())),
             SET_SILKSCREEN => self.set_silkscreen(params)?,
+            board::reference_check::CHECK => {
+                self.reference_check_job(params)?;
+            }
+            board::reference_check::transition::CHECK => {
+                self.reference_transition_job(params)?;
+            }
+            board::plane_zone::PREVIEW_PLANE_ZONE => {
+                self.preview_plane_zone(params)?;
+            }
+            board::plane_zone::APPLY_PLANE_ZONE => {
+                self.apply_plane_zone(params)?;
+            }
             board::zones::ADD_ZONE | board::zones::SET_ZONE | board::zones::DELETE_ZONES => self.edit_zone(id, params)?,
             ADD_DRAWING | SET_DRAWING | DELETE_DRAWING => self.edit_board_drawing(id, params)?,
             ALIGN_FOOTPRINTS if board::track::preparation::can_prepare_copper_edit(id, params) => self.edit_tracks(id, params)?,
@@ -5928,11 +6124,11 @@ impl Session {
                 Arc::make_mut(&mut project.board).local_nets = Arc::new(nets);
             }
             board::track::protect_locked(previous, &project)?;
-            if !previous.board.arcs.is_empty() && previous.board.arcs == project.board.arcs && previous.board != project.board {
-                return Err(CommandError::Unavailable(board::arc::UNSUPPORTED.into()));
-            }
-            if !previous.board.teardrops.is_empty() && previous.board.teardrops == project.board.teardrops && previous.board != project.board {
-                return Err(CommandError::Unavailable(board::teardrop::UNSUPPORTED.into()));
+            let retains_arcs = !previous.board.arcs.is_empty() && previous.board.arcs == project.board.arcs;
+            let retains_teardrops = !previous.board.teardrops.is_empty() && previous.board.teardrops == project.board.teardrops;
+            if (retains_arcs || retains_teardrops) && Self::board_changed_beyond_reference_intent(&previous.board, &mut project.board) {
+                let reason = if retains_arcs { board::arc::UNSUPPORTED } else { board::teardrop::UNSUPPORTED };
+                return Err(CommandError::Unavailable(reason.into()));
             }
         }
         // Materialize the legacy board address on the first physical edit, preserving
@@ -6007,7 +6203,8 @@ impl Session {
                 || !project.board.vias.is_empty()
                 || !project.board.assignments.is_empty()
                 || project.board.footprints().iter().any(|footprint| footprint.mapping.is_some())
-                || project.board.has_test_points())
+                || project.board.has_test_points()
+                || !project.board.reference_intent.is_empty())
         {
             persistence::check_board_document_size(&project).map_err(CommandError::InvalidParams)?;
         } else {
@@ -6015,6 +6212,22 @@ impl Session {
             board::teardrop::validate(&project).map_err(CommandError::InvalidParams)?;
         }
         Ok((project, highest))
+    }
+
+    /// Reference intent does not affect physical copper. Compare the complete candidate with
+    /// only this field temporarily restored; every other board field remains subject to the guard.
+    fn board_changed_beyond_reference_intent(before: &Arc<board::Board>, after: &mut Arc<board::Board>) -> bool {
+        if Arc::ptr_eq(before, after) {
+            return false;
+        }
+        if before.reference_intent == after.reference_intent {
+            return before != after;
+        }
+        let candidate = Arc::make_mut(after);
+        let intent = std::mem::replace(&mut candidate.reference_intent, before.reference_intent.clone());
+        let changed = before.as_ref() != &*candidate;
+        candidate.reference_intent = intent;
+        changed
     }
 
     /// Prepare and publish an edit, retaining the allocation watermark and bounded undo history.

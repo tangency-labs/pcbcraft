@@ -241,7 +241,7 @@ impl PcbApp {
             self.preferences.board_grid_style,
             label,
             &[],
-            &[],
+            Default::default(),
             self.preferences.units,
         );
         view.board.rotate_requested = 0;

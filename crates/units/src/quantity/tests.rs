@@ -1,5 +1,38 @@
 use super::*;
 
+/// Fixed-point input and display preserve the full integer domain without rounding.
+#[test]
+fn fixed_unsigned_decimal_preserves_exact_quanta() {
+    for (places, value, text) in [
+        (0, 1000, "1000"),
+        (12, 0, "0"),
+        (12, 1, "0.000000000001"),
+        (12, 4_096_000_000_000_006, "4096.000000000006"),
+        (12, 999_999_999_999_999_999, "999999.999999999999"),
+        (12, 1_000_000_000_000_000_000, "1000000"),
+        (12, 1_000_000_000_000_000_001, "1000000.000000000001"),
+        (19, u64::MAX, "1.8446744073709551615"),
+    ] {
+        assert_eq!(parse_fixed_u64(text, places), Some(value), "{text}");
+        assert_eq!(format_fixed_u64(value, places).as_deref(), Some(text));
+    }
+    assert_eq!(parse_fixed_u64(" +12.5e-2 ", 12), Some(125_000_000_000));
+    for (places, text) in [
+        (12, "0.0000000000005"),
+        (12, "-0.125"),
+        (12, "NaN"),
+        (12, "0.125 mm²"),
+        (12, "1e999"),
+        (0, "1000.00000000000001"),
+        (0, "18446744073709551616"),
+        (20, "1"),
+    ] {
+        assert_eq!(parse_fixed_u64(text, places), None, "{text}");
+    }
+    assert_eq!(parse_fixed_u64(&"0".repeat(129), 12), None);
+    assert_eq!(format_fixed_u64(0, 20), None);
+}
+
 /// Input aliases normalize to one persisted identity; canonical constructors reject
 /// display spellings and precision changes rather than silently reinterpreting them.
 #[test]

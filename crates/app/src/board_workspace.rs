@@ -36,10 +36,35 @@ impl PcbApp {
 
     /// The focused view's selected track segments, without vias or stale ids, in board order.
     /// Lazy, so the ribbon's enable check can stop at the second match.
-    fn selected_track_ids(&self) -> impl Iterator<Item = uuid::Uuid> + '_ {
+    pub(super) fn selected_track_ids(&self) -> impl Iterator<Item = uuid::Uuid> + '_ {
         let board = self.views.active.board.target.and_then(|target| self.session.project()?.board_view(target));
         let tracks = board.map_or(&[][..], |board| board.tracks());
         self.views.active.board.tracks.selected.iter().filter(move |id| tracks.binary_search_by_key(*id, |t| t.id).is_ok()).copied()
+    }
+
+    /// Use the existing single-copper selection for the card and its canvas evidence. A gesture
+    /// or mixed/stale selection cannot submit a check or keep a finding live.
+    pub(super) fn reference_check_selection(
+        state: &crate::editor_view::BoardState,
+        board: pcbcraft_engine::board::view::BoardView<'_>,
+    ) -> Option<crate::board_reference_check::Selection> {
+        use crate::board_reference_check::Selection;
+        if !state.reference_check.open
+            || state.tracks.selected.len() != 1
+            || !state.selection.is_empty()
+            || state.reference.selected.is_some()
+            || state.zones.any_selected()
+            || state.drawing.any_selected()
+            || crate::board_clipboard::busy(state)
+        {
+            return None;
+        }
+        let id = *state.tracks.selected.first()?;
+        if let Ok(index) = board.tracks().binary_search_by_key(&id, |track| track.id) {
+            Some(Selection::Track { id, layer: board.tracks()[index].layer })
+        } else {
+            board.vias().binary_search_by_key(&id, |via| via.id).ok().map(|_| Selection::Via(id))
+        }
     }
 
     /// Merge the focused view's selected track segments through the shared `pcb.merge_tracks`
@@ -541,11 +566,25 @@ impl PcbApp {
                 active: self.views.active.board.voltage_drop.open,
                 menu_check: None,
             },
+            RibbonTool {
+                icon: ToolIcon::Drc,
+                label: "Reference copper",
+                description: "Check reference copper for the selected track or via",
+                shortcut: "",
+                enabled,
+                active: self.views.active.board.reference_check.open,
+                menu_check: None,
+            },
         ];
         match workspace::ribbon_group(ui, "Checks", &checks) {
             Some(0) => self.run_drc(),
             Some(1) => self.begin_rules(),
             Some(2) => self.begin_voltage_drop(view),
+            Some(3) => {
+                self.views.active.board.drc.cancel();
+                self.views.active.board.drc.open = false;
+                self.views.active.board.reference_check.open = true;
+            }
             _ => {}
         }
         workspace::ribbon_separator(ui);
@@ -658,6 +697,7 @@ impl PcbApp {
     /// Run the design rules check for the focused board view with the default rules, opening its
     /// results card. The check reads the current board and never edits it.
     pub(super) fn run_drc(&mut self) {
+        self.views.active.board.reference_check.close();
         if let Some(target) = self.views.active.board.target {
             self.message = self.views.active.board.drc.run(&self.session, target).err();
         }
@@ -711,6 +751,7 @@ impl PcbApp {
     /// All board panes use the shared grid display preference without changing their cameras.
     /// Rejected drawing creation restores its captured gesture so the user can correct it.
     /// An accepted zone creation renews its armed net choice for the next outline only.
+    /// Only the current reference result for this view can supply a range to the canvas.
     pub(super) fn board_pane(&mut self, ui: &mut Ui, id: ViewId) {
         let navigation_enabled = ui.is_enabled()
             && (crate::IN_BROWSER || ui.input(|input| input.focused))
@@ -753,6 +794,14 @@ impl PcbApp {
             return;
         };
         let markers = view.board.drc.markers(view.board.target);
+        let overlays = crate::board_canvas::Overlays {
+            drc: &markers,
+            reference: view
+                .board
+                .reference_check
+                .location(&self.session, project.target, Self::reference_check_selection(&view.board, project))
+                .filter(|location| !view.board.hidden_layers.contains(&location.layer.to_string())),
+        };
         let pick = ui
             .push_id(view.widget_id(), |ui| {
                 shell::canvas(ui, |ui| {
@@ -776,7 +825,7 @@ impl PcbApp {
                         self.preferences.board_grid_style,
                         &label,
                         &view.inspection,
-                        &markers,
+                        overlays,
                         self.preferences.units,
                     )
                 })

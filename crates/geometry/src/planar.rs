@@ -80,9 +80,9 @@ pub struct Boundary {
 
 /// A set of planar regions with holes. No kernel type crosses this boundary.
 ///
-/// Cloning copies profile data and shares a lazily prepared operand. Operations copy that
-/// operand under a short lock into their own kernel; they never edit the cached body.
-/// The cache follows this derived value's lifetime and is excluded from worker transport.
+/// Cloning copies profile data and shares the preparation cache. Kernel operations copy the
+/// selected body under a short lock; they never edit it. Analytic profiles and their enclosure
+/// mode travel to the worker, but the preparation cache does not.
 #[derive(Clone, Default)]
 pub struct Regions {
     regions: Vec<Region2>,
@@ -146,6 +146,37 @@ impl Regions {
         }
         guard("planar worker transport", || checked_assembled(regions))
     }
+    /// Write the exact ephemeral profile, preserving whether its topology was assembled from
+    /// independently enclosed loops. The caller owns the writer (and any byte budget).
+    /// The legacy fill-worker representation is unchanged.
+    pub fn write_exact_worker(&self, writer: impl std::io::Write) -> Result<()> {
+        serde_json::to_writer(writer, &(2_u32, WORKER_KERNEL_PIN, self.assembled, &self.regions)).map_err(|e| invalid(&e.to_string()))
+    }
+
+    /// Equivalence for same-source ephemeral worker receipts includes the exact analytic
+    /// preparation mode. Prepared kernel topology is disposable in either receipt.
+    pub fn has_same_worker_profile(&self, other: &Self) -> bool {
+        self.assembled == other.assembled && self.regions == other.regions
+    }
+
+    /// Recover the exact worker profile and its preparation mode after pin, resource, and
+    /// coordinate checks. Cached topology is disposable and is not part of the payload.
+    pub fn from_exact_worker_bytes(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > 8 * 1024 * 1024 {
+            return Err(invalid("planar worker payload is too large"));
+        }
+        let (version, pin, assembled, regions): (u32, String, bool, Vec<Region2>) =
+            serde_json::from_slice(bytes).map_err(|e| invalid(&e.to_string()))?;
+        if version != 2 || pin != WORKER_KERNEL_PIN {
+            return Err(invalid("incompatible exact planar worker payload"));
+        }
+        guard("exact planar worker transport", || {
+            let mut result = checked_assembled(regions)?;
+            result.assembled = assembled;
+            Ok(result)
+        })
+    }
+
     /// Expand an existing physical copper core by its exact represented radius, including
     /// half-nanometre values. Repeated capsule/point vertices are collapsed before choosing
     /// the kernel's polygon offset or the analytic circle/capsule primitive.
@@ -261,6 +292,13 @@ impl Regions {
             let b = self.profile_bounds().iter().map(|region| region[0]).fold(bounds::empty(), bounds::join);
             envelope_nm(b)
         })
+    }
+
+    /// Conservative envelope of a single region without visiting its holes. Return `None`
+    /// for any other shape or if the outer loop exceeds this caller's work bound.
+    pub fn bounded_outer_bounds_nm(&self, max_segments: usize) -> Option<[f64; 4]> {
+        let [region] = self.regions.as_slice() else { return None };
+        (!region.outer.segs.is_empty() && region.outer.segs.len() <= max_segments).then(|| envelope_nm(bounds::loop_bounds(&region.outer)))
     }
 
     /// Read every region's exact boundary in board nanometres, in the stored region, loop and
@@ -567,6 +605,13 @@ impl Regions {
             kernel::check_operand_health(other)?;
             overlay::boolean(self, other, operation)
         })
+    }
+
+    /// Clip using only the analytic profiles and enclosure mode a same-build worker can
+    /// receive. The fast arrangement prepares no operand; kernel fallback reuses only
+    /// a body prepared from the same checked data, never an original readback body.
+    pub fn boolean_from_profiles(&self, other: &Self, operation: Operation) -> Result<Self> {
+        guard("planar profile Boolean", || overlay::profile_boolean(self, other, operation))
     }
 
     /// Subtract the union of cutters using one analytic boundary arrangement when its
