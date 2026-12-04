@@ -768,8 +768,9 @@ mod installation_tests {
         assert_eq!(entries(&destination), ["symbols"]);
     }
 
-    /// A destination folder replaced after capture is left in place by rollback (#819). Unix
-    /// only: Windows refuses the rename while the captured handle is open.
+    /// A destination folder replaced after capture, by another folder or by a symlink to one,
+    /// is left in place by rollback and never written through (#819). Unix only: Windows
+    /// refuses the rename while the captured handle is open.
     #[cfg(unix)]
     #[test]
     fn rollback_keeps_a_replaced_destination_folder() {
@@ -790,6 +791,40 @@ mod installation_tests {
         }
         assert!(entries(&destination).is_empty());
         assert!(entries(&moved).is_empty());
+
+        // Swapping the folder for a symlink partway through never writes through the link:
+        // the rest goes to the captured folder, the final check fails, and rollback removes
+        // our files from the captured folder while leaving the link and its target alone.
+        for chosen in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let destination = root.path().join("library");
+            let moved = root.path().join("moved");
+            let target = root.path().join("target");
+            fs::create_dir(&target).unwrap();
+            if chosen {
+                fs::create_dir(&destination).unwrap();
+            }
+            {
+                let (from, to, link) = (destination.clone(), moved.clone(), target.clone());
+                let _hook = Hook::set(move |step, name| {
+                    if (step, name) == ("create", "resistor.json") {
+                        fs::rename(&from, &to)?;
+                        std::os::unix::fs::symlink(&link, &from)?;
+                    }
+                    Ok(())
+                });
+                let error = if chosen {
+                    install(&bundle(), &destination, Destination::NewOrEmptyFolder).unwrap_err()
+                } else {
+                    install_bundle(&bundle(), &destination).unwrap_err()
+                };
+                // A folder this call made cannot be removed through the link, so that is reported.
+                assert_eq!(error.contains("incomplete installation remains"), !chosen, "{error}");
+            }
+            assert!(entries(&target).is_empty(), "{:?}", entries(&target));
+            assert_eq!(fs::read_link(&destination).unwrap(), target);
+            assert!(entries(&moved).is_empty(), "{:?}", entries(&moved));
+        }
     }
 
     /// Delete library on Windows (#630): through a UNC path with no Recycle Bin the folder is
