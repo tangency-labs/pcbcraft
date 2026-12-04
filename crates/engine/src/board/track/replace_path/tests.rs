@@ -136,3 +136,25 @@ fn a_path_into_another_net_is_refused_and_keeps_the_run() {
     assert_eq!(s.revision(), revision);
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
 }
+
+/// A spur whose end only reaches the run's copper off its centre line stays connected at the
+/// run's own width; a narrower replacement along the same line would drop it and is refused,
+/// naming the spur, with the board unchanged.
+#[test]
+fn a_narrower_path_that_drops_a_contact_is_refused() {
+    let (mut s, middle, a, b) = detoured();
+    let front = copper_layers(&s)[0];
+    let x_nm = (a.x_nm + b.x_nm) / 2;
+    // 150 µm from the run's centre line: inside 125 µm + 50 µm, outside 50 µm + 50 µm.
+    let spur = [Point { x_nm, y_nm: a.y_nm + 150_000 }, Point { x_nm, y_nm: a.y_nm + 1_000_000 }];
+    s.apply(ADD_TRACKS, &json!({"layer":front,"width_nm":100_000,"points":spur,"expected_revision":s.revision()})).unwrap();
+    let spur = view(&s).tracks().iter().find(|t| t.start == spur[0]).unwrap().id;
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let revision = s.revision();
+    let error = replace(&mut s, json!({"tracks":[middle],"points":[a, b],"width_nm":100_000})).unwrap_err();
+    assert!(error.contains(&format!("track {spur}")), "{error}");
+    assert_eq!((s.revision(), encode_documents(s.snapshot().unwrap()).unwrap()), (revision, before));
+    let reply = replace(&mut s, json!({"tracks":[middle],"points":[a, b]})).unwrap();
+    assert_eq!(reply["replace_track_path"]["removed"], json!([middle]));
+    assert_eq!(s.revision(), revision + 1);
+}

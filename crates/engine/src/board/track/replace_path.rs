@@ -83,7 +83,8 @@ fn resolve_run(tracks: &[Track], ids: &[Uuid]) -> Result<Run, CommandError> {
 /// Remove the addressed run from `tracks` and append the new path's segments, recording their
 /// fresh IDs in `added`. The path's first and last points must be the run's two free ends
 /// exactly, in either order. `layer` and `width_nm` default to the run's own; a run of mixed
-/// widths needs `width_nm`. Returns the reply envelope `{"replace_track_path": …}`, whose
+/// widths needs `width_nm`. Every pad, track, arc or via the run touched must still touch the
+/// new path, so a narrower width or another layer cannot silently drop a connection. Returns the reply envelope `{"replace_track_path": …}`, whose
 /// `removed` lists the run in chain order and `added` the new IDs in path order (empty on a dry
 /// run); preparation adds `revision` on completion. Counts,
 /// geometry and copper layers are checked again by the caller's candidate validation.
@@ -116,6 +117,12 @@ pub(super) fn replace(project: &Project, tracks: &mut Vec<Track>, params: &Value
         (None, Some(width)) => width,
         (None, None) => return Err(CommandError::InvalidParams("the run mixes track widths; pass `width_nm` for the new path".into())),
     };
+    let view = project
+        .board_view(project.resolve_board(params.get("board").and_then(Value::as_str))?)
+        .ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+    let old: Vec<&Track> =
+        run.order.iter().filter_map(|id| view.tracks().binary_search_by_key(id, |t| t.id).ok().map(|i| &view.tracks()[i])).collect();
+    keep_contacts(&run_contacts(view, &old)?, &points, layer, width_nm)?;
     validate_counts(tracks.len() - run.order.len() + points.len() - 1, project.board.vias.len()).map_err(CommandError::InvalidParams)?;
     let removed: BTreeSet<Uuid> = run.order.iter().copied().collect();
     tracks.retain(|track| !removed.contains(&track.id));
@@ -135,6 +142,89 @@ pub(super) fn replace(project: &Project, tracks: &mut Vec<Track>, params: &Value
         "layer": layer,
         "width_nm": width_nm,
     }}))
+}
+
+/// One piece of copper outside the run that the run touches, with the layers it occupies.
+struct Contact {
+    /// How a refusal names it, such as `pad 2 of footprint-7` or `via <uuid>`.
+    name: String,
+    /// `None` for a through via, which meets every copper layer.
+    layers: Option<Vec<Uuid>>,
+    shape: CopperShape,
+    bounds: [f64; 4],
+}
+
+/// Whether two axis-aligned `[min_x, min_y, max_x, max_y]` boxes meet.
+fn boxes_meet(a: [f64; 4], b: [f64; 4]) -> bool {
+    a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3]
+}
+
+/// The round-ended outlines of straight segments of one width, with their boxes.
+fn capsules(segments: impl Iterator<Item = (Point, Point)>, half: f64) -> Vec<(CopperShape, [f64; 4])> {
+    segments
+        .map(|(a, b)| {
+            let shape = CopperShape::Linear(PadContour::capsule(a, b, half));
+            let bounds = shape.bounds();
+            (shape, bounds)
+        })
+        .collect()
+}
+
+/// Collect the pads, other straight and arc tracks and vias that the run's segments touch, by
+/// the island builder's own layer and contact tests. The run's own segments are excluded, and
+/// only copper near the run's bounding box is projected. Zone fills are not islands here and
+/// are left to refill and DRC. Invalid arc geometry is an error, as for island building.
+fn run_contacts(view: BoardView<'_>, run: &[&Track]) -> Result<Vec<Contact>, CommandError> {
+    let layer = run[0].layer;
+    let old: Vec<_> = run.iter().flat_map(|t| capsules(std::iter::once((t.start, t.end)), t.width_nm as f64 / 2.)).collect();
+    let reach = old.iter().map(|(_, b)| *b).reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]).unwrap_or_default();
+    let ids: BTreeSet<Uuid> = run.iter().map(|t| t.id).collect();
+    let mut candidates = Vec::new();
+    for track in view.tracks().iter().filter(|t| t.layer == layer && !ids.contains(&t.id)) {
+        let shape = CopperShape::Linear(PadContour::capsule(track.start, track.end, track.width_nm as f64 / 2.));
+        candidates.push((format!("track {}", track.id), Some(vec![track.layer]), shape));
+    }
+    for arc in view.arc_tracks().iter().filter(|a| a.layer == layer) {
+        let shape = CopperShape::Arc(ArcGeometry::from_track(arc).map_err(CommandError::InvalidParams)?);
+        candidates.push((format!("arc track {}", arc.id), Some(vec![arc.layer]), shape));
+    }
+    for via in view.vias() {
+        candidates.push((format!("via {}", via.id), None, CopperShape::Linear(PadContour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.))));
+    }
+    for land in lands_from_footprints(view.footprints_meeting(reach)).into_iter().filter(|land| land.layers.contains(&layer)) {
+        candidates.push((format!("pad {} of {}", land.key.1, land.key.0), Some(land.layers.clone()), CopperShape::Linear(land.contour())));
+    }
+    Ok(candidates
+        .into_iter()
+        .filter_map(|(name, layers, shape)| {
+            let bounds = shape.bounds();
+            (boxes_meet(bounds, reach) && old.iter().any(|(segment, b)| boxes_meet(*b, bounds) && segment.touches(&shape))).then_some(Contact {
+                name,
+                layers,
+                shape,
+                bounds,
+            })
+        })
+        .collect())
+}
+
+/// Refuse a path that would leave copper the run touched: each contact must still meet a new
+/// segment on `layer`, at the new width. A pad split into layer groups counts as kept when any
+/// of its groups is touched. Names the first lost contact.
+fn keep_contacts(contacts: &[Contact], points: &[Point], layer: Uuid, width_nm: i64) -> Result<(), CommandError> {
+    let new = capsules(points.windows(2).map(|pair| (pair[0], pair[1])), width_nm as f64 / 2.);
+    let touched = |contact: &Contact| {
+        contact.layers.as_ref().is_none_or(|layers| layers.contains(&layer))
+            && new.iter().any(|(segment, b)| boxes_meet(*b, contact.bounds) && segment.touches(&contact.shape))
+    };
+    let kept: BTreeSet<&str> = contacts.iter().filter(|c| touched(c)).map(|c| c.name.as_str()).collect();
+    if let Some(lost) = contacts.iter().find(|c| !kept.contains(c.name.as_str())) {
+        return Err(CommandError::InvalidParams(format!(
+            "the new path would no longer touch {}, which the run touches; keep the run's width and route the path over it",
+            lost.name
+        )));
+    }
+    Ok(())
 }
 
 impl Session {

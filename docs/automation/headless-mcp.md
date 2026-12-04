@@ -175,10 +175,12 @@ and `width_nm` default to the run's own; a run of mixed widths needs `width_nm`.
 candidate removes the run first and then checks the new path as `pcb.add_tracks`
 does: copper that would join two different nets, or enter a footprint rule area that
 forbids tracks on that layer, is refused, and so is a locked segment in the run. Each
-refusal names the problem and leaves the board, revision and history unchanged. Keep
-the run's width so the new path's round ends cover the same copper at both ends; a
-narrower width can lose a contact that only the old width reached, which leaves an
-airwire rather than a refusal. The result is `revision` plus `replace_track_path`:
+refusal names the problem and leaves the board, revision and history unchanged. The
+new path must also keep every contact the run had: each pad, other track, arc track or
+via that the run's copper touches must still touch the new path, on its layer and at
+its width, by the same contact test the connectivity uses. A narrower `width_nm` or
+another `layer` that would drop such a contact, leaving an airwire, is refused and the
+contact is named. Zone fills are not checked here; refill and run the design check. The result is `revision` plus `replace_track_path`:
 `removed` (the run in chain order), `added` (the new track UUIDs in path order),
 `segments`, `layer`, `width_nm` and `dry_run`. With `dry_run` true the same checks
 run, `added` is empty and nothing changes. The reply is the same with
