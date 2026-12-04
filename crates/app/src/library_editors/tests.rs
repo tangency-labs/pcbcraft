@@ -2544,3 +2544,20 @@ fn expanded_library_properties_clear_status_only_after_a_successful_apply() {
     assert!(h.query_by_label("Old library error").is_none());
     assert!(h.query_by_label("Old library notice").is_none());
 }
+
+/// A symbol document opened from a saved file keeps its library identity without a published
+/// address. It blocks deleting that symbol, as it already blocks opening a second copy (#707).
+#[cfg(all(any(unix, windows), not(target_arch = "wasm32")))]
+#[test]
+fn saved_symbol_document_blocks_symbol_deletion() {
+    let (_temp, mut app, key) = crate::native_sources::items::tests::symbol_fixture();
+    let ctx = egui::Context::default();
+    let mut saved = Item::new(Kind::Symbol).unwrap();
+    saved.library = key.library.clone();
+    saved.id = key.id.clone();
+    let id = app.library_editors.open(saved, true).unwrap();
+    assert!(app.library_editors.published_drawing(id).is_none(), "no published address");
+    assert!(app.item_drafts_open(&key));
+    assert!(app.begin_library_item_delete(&ctx, "deletable-symbol", &key).unwrap_err().contains("Symbol Editor"));
+    assert!(!app.library_sources.mutating());
+}
