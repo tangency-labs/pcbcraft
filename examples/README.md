@@ -48,6 +48,8 @@ assignments and dimensions were checked against Microchip's
 November 2024). Manufacturer drawings and PDFs are referenced, not bundled.
 The existing passive/LED/header package notices are described in the
 [footprint library](../docs/libraries/footprint-library.md).
+The demo pins SOT-563 revision 2, whose silkscreen pin-one mark clears the
+solder-mask opening.
 
 ## Regenerate and verify
 
