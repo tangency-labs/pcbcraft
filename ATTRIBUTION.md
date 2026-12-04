@@ -1684,6 +1684,10 @@ was incorporated. Existing passive/LED/package notices remain with the pinned
 records. Project documents and archives are generated through shared native
 commands and production codecs; the tests independently state the intended nets.
 
+The revised SOT-23 body outline and sensor-node SOT-563 pin-one mark are original
+PCBcraft silkscreen drawings under MIT OR Apache-2.0. Both revisions retain the
+previous land geometry and its source notices.
+
 The ferrite bead redraw follows @travle1's further visual feedback. Its tilted
 rectangular outline and leads ending at the body follow the schematic convention
 shown in Texas Instruments SLUAAI2 (December 2021), Figure 1-5:
@@ -2089,3 +2093,17 @@ WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
 OTHER DEALINGS IN THE SOFTWARE.
 ```
+
+
+## Desktop updates and Linux AppImage
+
+The in-app update workflow references the [SolidCraft update guide](https://github.com/tangency-labs/solidcraft/blob/ec363a78f39eb341e27e6a25d32a25fc31c239c9/docs/book/src/guide/updates.md)
+and [installer behavior](https://github.com/tangency-labs/solidcraft/blob/ec363a78f39eb341e27e6a25d32a25fc31c239c9/crates/ui-egui/src/update/install.rs),
+revision `ec363a78f39eb341e27e6a25d32a25fc31c239c9` (MIT OR Apache-2.0,
+SolidCraft contributors). PCBcraft implements the workflow independently
+against its own release assets and desktop shell.
+
+The Linux AppImage packager and runtime use [Backhand 0.25.5](https://github.com/wcampbell0x2a/backhand/tree/bf678c7f923799a57d972cf695daf69d8c6ddafb)
+(MIT OR Apache-2.0) for the SquashFS payload, with its LZ4 feature enabled.
+The AppImage includes the runtime and app dependency notices in
+`usr/share/doc/pcbcraft/THIRD-PARTY-LICENSES.txt`.

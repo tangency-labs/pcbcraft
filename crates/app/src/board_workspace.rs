@@ -509,9 +509,10 @@ impl PcbApp {
         }
     }
 
-    /// Analysis keeps physical checks board-gated while shared class authoring needs only a project.
+    /// Analysis keeps physical checks board-gated; voltage drop opens on the addressed PCB view.
     fn board_analyze_tab(&mut self, ui: &mut Ui) {
         let enabled = self.session.project().and_then(|project| project.board_target()).is_some();
+        let view = self.views.active.id();
         let checks = [
             RibbonTool {
                 icon: ToolIcon::Drc,
@@ -531,10 +532,20 @@ impl PcbApp {
                 active: false,
                 menu_check: None,
             },
+            RibbonTool {
+                icon: ToolIcon::Power,
+                label: "Voltage Drop",
+                description: "Estimate DC voltage drop from a selected routed net",
+                shortcut: "",
+                enabled: self.straight_track_view_idle(view),
+                active: self.views.active.board.voltage_drop.open,
+                menu_check: None,
+            },
         ];
         match workspace::ribbon_group(ui, "Checks", &checks) {
             Some(0) => self.run_drc(),
             Some(1) => self.begin_rules(),
+            Some(2) => self.begin_voltage_drop(view),
             _ => {}
         }
         workspace::ribbon_separator(ui);
@@ -588,7 +599,7 @@ impl PcbApp {
     fn active_layer_field(&mut self, ui: &mut Ui, compact: bool) {
         let Some(board) = self.session.project().and_then(|project| self.views.active.board.target.and_then(|target| project.board_view(target)))
         else {
-            workspace::ribbon_field(ui, "Active layer", compact, |ui| {
+            workspace::ribbon_field_with_extra_width(ui, "Active layer", compact, 0.75, |ui| {
                 let mut empty = 0usize;
                 ui.add_enabled_ui(false, |ui| workspace::layer_choice(ui, "Active layer", &mut empty, &[(0, "No board", egui::Color32::TRANSPARENT)]))
                     .inner
@@ -612,10 +623,15 @@ impl PcbApp {
         let mut selected =
             layers.iter().position(|layer| self.views.active.board.active_layer.as_deref() == Some(layer.id.to_string().as_str())).unwrap_or(0);
         let mut edit_color = false;
-        let changed = workspace::ribbon_field(ui, "Active layer", compact, |ui| {
+        // Slightly wider than a plain field: the picker shares the slot with its colour swatch.
+        let changed = workspace::ribbon_field_with_extra_width(ui, "Active layer", compact, 0.75, |ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                edit_color =
-                    pcbcraft_chrome::controls::enabled_button(ui, !options.is_empty(), "Color…").on_hover_text("Change active layer color").clicked();
+                // A swatch of the active layer's colour instead of a "Color…" text button leaves
+                // the picker room for layer names; the accessible name and handle stay "Color…".
+                let swatch = options.get(selected).map_or(egui::Color32::TRANSPARENT, |(_, _, color)| *color);
+                edit_color = pcbcraft_chrome::controls::swatch_button(ui, !options.is_empty(), "Color…", swatch)
+                    .on_hover_text("Change active layer color")
+                    .clicked();
                 workspace::layer_choice(ui, "Active layer", &mut selected, &options)
             })
             .inner
