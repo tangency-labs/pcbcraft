@@ -1,27 +1,29 @@
-# KiCad schematic import
+# KiCad project, schematic and board import
 
 PCBcraft can import a KiCad schematic as a new, editable project
 ([#60](https://github.com/tangency-labs/pcbcraft/issues/60)). The desktop importer and command line
 load the root `.kicad_sch` and its child sheets, including repeated
 occurrences of a source sheet. The headless engine command accepts one
-self-contained sheet. Board import is tracked separately.
+self-contained sheet. The desktop importer and CLI also open standalone routed boards.
 
 The import is exact or refused: a project it produces connects the same pins
 the file describes. Anything that would change a connection refuses the whole
-file, listing up to 20 reasons; appearance the native model doesn't hold is left
-out and listed.
+file, listing up to 20 reasons and then how many more there are ("and N more");
+appearance the native model doesn't hold is left out and listed.
 
 ## Running it
 
 - **Desktop:** choose **File → Import…** or **Import…** on Home. The file
-  picker lists KiCad projects and schematics. A root `.kicad_sch` imports
+  picker lists KiCad projects, schematics and boards. A root `.kicad_sch` imports
   its schematic hierarchy. A `.kicad_pro` also finds its same-name board
   and imports supported board limits and default routing sizes. If the
-  schematic is missing, the picker asks where to find it. The editor opens
+  schematic is missing, the picker asks where to find it. A standalone
+  `.kicad_pcb` opens directly in PCB Layout. The editor opens
   a new unsaved project and shows the import report. Use **Save As** to
   choose its native location. Canceling or a refusal leaves the previous
   project open. Live MCP can use `file.import_kicad` with an absolute
-  project or schematic `path` and an optional absolute `board` path.
+  project, schematic or standalone board `path`. Use the optional absolute `board` path
+  to pair a schematic with a matching board explicitly.
 - **Headless MCP and agents:** `project.import_kicad_schematic` with `text` (the
   file's UTF-8 contents, at most 8 MiB) and an optional `name`. It replaces the
   open project in one undoable step and returns the revision and a `report` of
@@ -32,13 +34,28 @@ out and listed.
   typical 8 MiB schematic once escaped as JSON; text that escapes heavily
   (many quotes, backslashes or control characters, or non-ASCII text from a
   client that escapes it) can exceed that, and the CLI has no such limit.
-- **Command line:** `pcbcraft-cli import-kicad SOURCE DESTINATION` takes a `.kicad_pro` or root
-  `.kicad_sch` and writes a
+- **Command line:** `pcbcraft-cli import-kicad SOURCE DESTINATION` takes a `.kicad_pro`, root
+  `.kicad_sch` or standalone `.kicad_pcb` and writes a
   new project folder, or a `.pc` package when the destination ends in `.pc`, and
   prints the report. Keep referenced files within the root schematic’s
   directory tree. Paths resolve relative to the sheet that declares them.
-  The CLI accepts up to 8 MiB of source text and 64 sheet occurrences.
+  The CLI accepts up to 8 MiB of schematic source text and 64 sheet occurrences.
+  The board source limit is 32 MiB.
   Existing destinations are never replaced.
+
+Importing the same source files again gives the same project: the IDs the
+import creates for the project, sheets, board, layers, fields and records
+without a KiCad UUID are derived from the source content, so a second import
+into a fresh destination writes the same folder names, file names and bytes.
+A change to a schematic source file changes all of those derived IDs. A change
+only to the board source file changes the board-derived IDs, including the
+library that pins the imported footprints, and leaves the project, sheet and
+schematic IDs unchanged. The board-derived IDs also cover what the importer
+resolves outside the source text: a change to the bytes of a referenced local
+3D model file (its SHA-256) changes the footprint library pin too. The guarantee covers imports into a
+fresh destination: importing into an open session keeps that session's ID
+allocation watermark, so IDs are never reused after Undo. IDs created by later
+edits stay random.
 
 Ordinary symbol pins that touch in the KiCad schematic keep their electrical
 connection in PCBcraft. The import preserves their original positions and draws
@@ -55,6 +72,13 @@ the PCB without creating schematic parts or being removed by Update PCB.
 Unsupported pad geometry, a board-only pad with an explicit net, or an
 unmatched footprint without that designation stops the import with a source
 reference.
+
+A standalone board keeps its footprint placements, outline, copper layers, pad
+net assignments, tracks, arcs and supported vias. The project has an empty
+schematic. Board nets remain assigned even when copper is physically disconnected,
+and the native project reopens offline. Standalone copper zones are listed in
+the conversion report. Boards with circular tracks currently open in a view-only
+PCB canvas.
 
 The board importer resolves solder-mask and paste clearances from the pad,
 footprint and board setup, in that order. For board formats older than
@@ -172,6 +196,13 @@ above also applies to label selection and editing. Layout and Gerber export
 both draw the PCBcraft Technical stroke font. The import report identifies
 omitted text boxes, custom fonts, stylized or hidden text, variable expressions,
 overbar, superscript and subscript markup, and text on other artwork layers.
+Standard footprint reference text on the mounting-side silkscreen imports as
+an editable printed reference. It follows the footprint and appears in Layout,
+3D, and Gerber export. It uses the PCBcraft Technical font and retains the
+source anchor, height, stroke width, justification, and whole-degree rotation.
+Hidden references stay hidden in print. The report identifies reference styles
+or faces the native printed reference cannot represent.
+
 Text on Edge.Cuts is an invalid outline record. The report also covers other
 unsupported board graphics, omitted via treatments, and circular-track locks.
 
@@ -250,10 +281,11 @@ file, sheet occurrence, and contact coordinates.
   use `convert` for this selector. Both spellings must specify a single positive
   integer, and a symbol with both spellings or repeated selectors is refused.
   Without a selector, the symbol is read as showing the normal style.
-- A KiCad 10 library symbol that declares body styles (`body_styles`, which
-  KiCad 10 writes for a symbol with a De Morgan style). The setting isn't read
-  yet, so the file is refused as having a library-symbol setting the reader
-  doesn't know, even when both styles have the same pins.
+- A KiCad 10 library symbol whose `body_styles` setting says anything but
+  `demorgan`, such as named custom body styles. The message names the setting
+  with its value. `(body_styles demorgan)`, which KiCad 10 writes for a symbol
+  with a De Morgan body, is read: such a symbol imports its normal body while
+  every part placed from it shows the normal body (see below).
 - Parts that join their own pins: a library symbol with a KiCad 10 jumper pin
   group of two or more pins, or with *duplicate pin numbers are jumpers* set
   (even if no number repeats), including through `extends`. The message names
@@ -262,7 +294,9 @@ file, sheet occurrence, and contact coordinates.
 - Missing sheet files, cycles, conflicting occurrence records, and parent pins
   without a matching child label. Sub-sheets or hierarchical labels supplied
   through the single-sheet headless command also fail.
-- Diagonal wires, and symbols turned by other than a quarter turn.
+- Diagonal wires, and symbols turned by other than a quarter turn. Every
+  diagonal wire piece is named by both its ends, in file order (wire by wire,
+  then along each wire), so all of them can be fixed in one pass.
 - One name used by more than one kind of named marker (local label, global label,
   power symbol, local power symbol), such as a global label `+3V3` beside a
   `+3V3` power symbol.
@@ -280,9 +314,11 @@ file, sheet occurrence, and contact coordinates.
   the symbol's origin on either axis, pin
   numbers other than 1 to 8 letters, digits, `+`, `-` or `_`, a number with a
   different name or type in different units, more than 32 units, hidden power
-  pins on ordinary symbols, which KiCad joins to a net by name, and an alternate
-  (De Morgan) body style that places, names, types or hides pins differently from
-  the normal one, or whose pin names are too long (over 512 bytes) to compare.
+  pins on ordinary symbols, which KiCad joins to a net by name, and, in a symbol
+  that doesn't declare `(body_styles demorgan)`, an alternate (De Morgan) body
+  style that places, names, types or hides pins differently from the normal one,
+  or whose pin names are too long (over 512 bytes) to compare. Such a file may
+  not say which body a part shows, so the two must connect alike.
 - More than 1,000 placed symbols (this slice's own limit; a sheet holds 4,096),
   4,000 straight wire pieces, 256 labels or 4,096 native wires, for now: the import runs every placement and wire through the ordinary commands
   and can't be cancelled, so this slice keeps it within seconds, and a sheet holds
@@ -317,7 +353,11 @@ also what a misplaced pin would leave behind.
 Sheet text and drawings, images, text boxes and tables; custom-field text positions,
 which use the native defaults; global label shapes; alternate (De Morgan) body
 styles that place, name, type and hide their pins like the normal one, and any further
-styles; power flags; no-connect marks that are not
+styles; the alternate (De Morgan) body of a symbol that declares
+`(body_styles demorgan)`, whatever its pins and drawing, reported per symbol as
+"alternate (De Morgan) body of `<symbol>` left out" (the symbol imports its
+normal body and the units drawn in every body; a part placed in the alternate
+body is still refused); power flags; no-connect marks that are not
 on a pin or wire end; and drawing details the native format holds differently.
 For other sizes, including A5, US and custom sizes, and A0, which extends past
 the schematic range when placed at the origin, the importer fits a replacement

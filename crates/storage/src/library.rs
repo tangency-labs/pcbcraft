@@ -140,13 +140,13 @@ fn recovery_problems(root: &Path, checkpoint: &impl Fn() -> Result<(), String>) 
     for (index, entry) in fs::read_dir(root).map_err(|e| e.to_string())?.enumerate() {
         checkpoint()?;
         if index >= MAX_FILES {
-            problems.push("Library root entry limit reached; part-deletion recovery inspection is incomplete.".into());
+            problems.push("Library root entry limit reached; item-deletion recovery inspection is incomplete.".into());
             break;
         }
         let entry = entry.map_err(|e| e.to_string())?;
         if entry.file_name().to_str().is_some_and(|name| name.starts_with(deletion::RECOVERY_PREFIX)) {
             problems.push(format!(
-                "Pending part-deletion recovery: {}. Inspect and restore or move this recovery folder before publishing or deleting more parts.",
+                "Pending item-deletion recovery: {}. Inspect and restore or move this recovery folder before publishing or deleting more library items.",
                 entry.path().display()
             ));
         }

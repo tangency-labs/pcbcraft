@@ -63,7 +63,8 @@ GitHub's latest stable release and the tagged commit before deploying the site.
 
 ## Nightly builds
 
-Scheduled and manual CI runs on `main` update the rolling **PCBcraft Nightly**
-prerelease under the `nightly` tag after validation. Nightly builds use the
-workspace version and identify the source commit in the app and release notes. See the
-[desktop builds guide](testing/desktop-builds-and-releases.md#nightlies) for downloads.
+Scheduled and manual **PCBcraft Nightly** runs build desktop packages from `main`
+and update the rolling prerelease under the `nightly` tag after the package checks
+pass. Nightly builds use the workspace version and identify the source commit in
+the app and release notes. The [desktop builds guide](testing/desktop-builds-and-releases.md#nightlies)
+shows how to start a run and find its downloads.

@@ -184,8 +184,22 @@ struct CopperKeepout {
 }
 
 impl CopperKeepouts {
+    /// Prebuild every area with a restriction other than pours, as the design check and
+    /// route search need them.
     pub(super) fn new(view: BoardView<'_>) -> Result<Self, String> {
-        let areas = placed(view, |area| area.disallow.iter().any(|rule| *rule != Restriction::Pours))?;
+        Self::including(view, |area| area.disallow.iter().any(|rule| *rule != Restriction::Pours))
+    }
+
+    /// Prebuild only the areas that forbid one of `restrictions`. Other areas cost no work
+    /// and do not count toward the placed keepout geometry limit.
+    pub(super) fn forbidding(view: BoardView<'_>, restrictions: &[Restriction]) -> Result<Self, String> {
+        Self::including(view, |area| area.disallow.iter().any(|rule| restrictions.contains(rule)))
+    }
+
+    /// Resolve and parse the placed areas `includes` selects. Fails when they exceed the placed
+    /// geometry limit, need an incompatible stackup or have no material.
+    fn including(view: BoardView<'_>, includes: impl Fn(&RuleArea) -> bool) -> Result<Self, String> {
+        let areas = placed(view, includes)?;
         let mut parsed = Vec::with_capacity(areas.len());
         for placed in areas {
             let area = placed.area;
@@ -232,6 +246,46 @@ impl CopperKeepouts {
             }
         })
     }
+}
+
+/// Refuse added tracks and vias that enter a footprint rule area forbidding them on their
+/// layer, as route planning does. The refusal names the area and its owner's footprint ID,
+/// as inspection and the design check report it. Commands
+/// that only move or resize existing copper leave it to the design check, so a violation
+/// already on the board can still be repaired step by step.
+pub(super) fn refuse_added_copper(view: BoardView<'_>, added: &BTreeSet<uuid::Uuid>) -> Result<(), crate::CommandError> {
+    use super::geometry::Contour;
+    use crate::CommandError;
+    let tracks: Vec<_> = view.tracks().iter().filter(|track| added.contains(&track.id)).collect();
+    let vias: Vec<_> = view.vias().iter().filter(|via| added.contains(&via.id)).collect();
+    // Only the areas restricting the added kinds count toward the geometry limit.
+    let kinds: Vec<_> = [(Restriction::Tracks, !tracks.is_empty()), (Restriction::Vias, !vias.is_empty())]
+        .into_iter()
+        .filter_map(|(kind, added)| added.then_some(kind))
+        .collect();
+    if kinds.is_empty() {
+        return Ok(());
+    }
+    let keepouts = CopperKeepouts::forbidding(view, &kinds).map_err(CommandError::Unavailable)?;
+    let refuse = |contour: &Contour, layers: &[uuid::Uuid], restriction, what: &str| match keepouts.matches(contour, layers, restriction, None).next()
+    {
+        Some(Ok((owner, area))) => {
+            Err(CommandError::InvalidParams(format!("This {what} would enter {area} (owner {owner}), which forbids {what}s.")))
+        }
+        Some(Err(error)) => Err(CommandError::Unavailable(error)),
+        None => Ok(()),
+    };
+    for track in tracks {
+        refuse(&Contour::segment(track.start, track.end, track.width_nm)?, &[track.layer], Restriction::Tracks, "track")?;
+    }
+    if !vias.is_empty() {
+        let copper: Vec<_> =
+            view.layers().into_iter().filter(|layer| layer.purpose == super::setup::LayerPurpose::Copper).map(|layer| layer.id).collect();
+        for via in vias {
+            refuse(&Contour::segment(via.at, via.at, via.diameter_nm)?, &copper, Restriction::Vias, "via")?;
+        }
+    }
+    Ok(())
 }
 
 impl Restriction {

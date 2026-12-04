@@ -35,15 +35,15 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "list_commands",
             "List commands",
-            "Every available command, with its summary and parameters. Set `detail` to false for a compact list of IDs and opening summary sentences. `describe_command` gives the full descriptor for one command. `filter` keeps those whose id or summary contains it. A second part gives the command API version, the catalog revision and the optional features this build offers.",
-            json!({"filter": {"type": "string"}, "detail": {"type": "boolean", "default": true}}),
+            "Every available command, with its summary and parameters. Set `detail` to false for a compact list of IDs and opening summary sentences. `describe_command` gives the full descriptor for one command. `filter` keeps those whose id or summary contains it. A command this session refuses with `out_of_scope` carries `\"allowed\": false`; set `allowed_only` to true to leave those out. A second part gives the command API version, the catalog revision, the session scope and the optional features this build offers.",
+            json!({"filter": {"type": "string"}, "detail": {"type": "boolean", "default": true}, "allowed_only": {"type": "boolean", "default": false}}),
             &[],
             Effect::ReadOnly,
         ),
         tool(
             "describe_command",
             "Describe a command",
-            "One command's summary and parameters.",
+            "One command's summary and parameters. A command this session refuses with `out_of_scope` carries `\"allowed\": false`.",
             json!({"command": {"type": "string"}}),
             &["command"],
             Effect::ReadOnly,
@@ -149,6 +149,16 @@ fn brief(command: &Value) -> Value {
     command
 }
 
+/// Mark a descriptor the session refuses with `"allowed": false`, the answer `execute` gives
+/// as `out_of_scope`, using the engine's own admission check. Admitted commands stay unchanged,
+/// as does every command when the backend attests no scope, as a live editor does not.
+fn mark_refused(command: &mut Value, scope: Option<SessionScope>) {
+    let refused = scope.zip(command["id"].as_str()).is_some_and(|(scope, id)| !scope.admits(id));
+    if refused {
+        command["allowed"] = Value::Bool(false);
+    }
+}
+
 /// A failed command is a tool result the agent can read, not a protocol error. The message
 /// stays the first text part as clients have always read it; the second part and the
 /// structured result carry the stable code and details.
@@ -162,13 +172,16 @@ pub(crate) fn failure(failure: &Failure) -> Value {
 }
 
 /// Describe a command from the backend's own discovery, so a live editor's window commands are
-/// described too. Keep the descriptor identical to the catalog and append session metadata
+/// described too. Keep the descriptor identical to the catalog, except that a command the
+/// session's scope refuses is marked `"allowed": false`, and append session metadata
 /// separately. A window command a headless session lacks says what it needs.
 fn describe_command(backend: &mut dyn Backend, id: &str) -> Result<Value, Failure> {
     let commands = backend.call("engine.commands", json!({}))?;
     match commands.as_array().into_iter().flatten().find(|command| command["id"] == id) {
         Some(command) => Ok(match backend.scope() {
             Some(scope) => {
+                let mut command = command.clone();
+                mark_refused(&mut command, Some(scope));
                 let about = json!({"scope":scope.as_str()});
                 json!({
                     "content": [{"type":"text","text":command.to_string()}, {"type":"text","text":about.to_string()}],
@@ -215,7 +228,8 @@ fn execute(backend: &mut dyn Backend, args: &Value) -> Value {
     }
 }
 
-/// Run a tool whose arguments have been checked.
+/// Run a tool whose arguments have been checked. `list_commands` and `describe_command` mark
+/// commands the session's scope refuses, and `allowed_only` drops them from the list.
 pub fn call_tool(backend: &mut dyn Backend, name: &str, args: &Value) -> Value {
     let result = match name {
         "list_commands" => {
@@ -228,7 +242,18 @@ pub fn call_tool(backend: &mut dyn Backend, name: &str, args: &Value) -> Value {
                         field("id").contains(&filter) || field("summary").contains(&filter)
                     };
                     let detail = args["detail"].as_bool().unwrap_or(true);
-                    let listed = all.iter().filter(keeps).map(|command| if detail { command.clone() } else { brief(command) }).collect();
+                    let allowed_only = args["allowed_only"].as_bool().unwrap_or(false);
+                    let scope = backend.scope();
+                    let listed = all
+                        .iter()
+                        .filter(keeps)
+                        .map(|command| {
+                            let mut command = if detail { command.clone() } else { brief(command) };
+                            mark_refused(&mut command, scope);
+                            command
+                        })
+                        .filter(|command| !allowed_only || command["allowed"] != false)
+                        .collect();
                     listing(&Value::Array(listed), &all, metadata, backend.scope())
                 }
                 Err(message) => failure(&message),

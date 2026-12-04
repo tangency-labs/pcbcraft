@@ -4,7 +4,7 @@
 //! Each copper layer, the top and bottom solder mask, paste and silkscreen, and the
 //! Board Outline get one Gerber file in millimeters with nanometer resolution (format 4.6).
 //! Plated holes (vias and through-hole pads) go in one Excellon file. Circular non-plated
-//! footprint holes, when present, go in a separate non-plated Excellon file. Each drill file
+//! footprint holes and non-plated slots, when present, go in a separate non-plated Excellon file. Each drill file
 //! names its content in XNC standard-comment file attributes (`Plated,1,N,PTH` or
 //! `NonPlated,1,N,NPTH` over all N copper layers). A drill chart lists every tool of those
 //! files with its hole count, from the same hole census. An outline view gives the closed
@@ -56,7 +56,7 @@ pub const EXPORT_FABRICATION: &str = "pcb.export_fabrication";
 /// Silkscreen strokes without an authored width use 0.12 mm.
 pub(super) const DEFAULT_SILK_NM: i64 = 120_000;
 /// The outline is drawn with a thin 0.1 mm line, the conventional profile width.
-const OUTLINE_NM: i64 = 100_000;
+pub(super) const OUTLINE_NM: i64 = 100_000;
 /// Segments per corner for rounded pads that cannot use a macro.
 const CORNER_SEGMENTS: usize = 6;
 /// Allow 1 nm of radius error when comparing the emitted and authored diameters.
@@ -780,6 +780,13 @@ pub fn supports_gerber_layer(layer: &Layer) -> bool {
     )
 }
 
+/// Copper used to derive mask and paste apertures on the two outside faces.
+pub(super) fn aperture_copper_faces(setup: &super::setup::BoardSetup) -> [Option<Uuid>; 2] {
+    let mut copper = setup.copper_stack().map(|layer| layer.layer);
+    let front = copper.next();
+    [front, copper.last()]
+}
+
 /// A validated request against one board, or the legacy set of fabrication outputs.
 #[derive(Clone, Copy, Default)]
 struct Selection<'a>(Option<&'a Content>);
@@ -820,7 +827,8 @@ impl BoardView<'_> {
     /// Refuses circular copper before generating any output files. Copper zones are written from
     /// the current fill DRC uses; a removed, pending or failed fill, or a zone left without fill
     /// because its net is unavailable, is refused before any output file is generated.
-    /// Outputs include an independent non-plated drill file only when the board has such holes.
+    /// Outputs include an independent non-plated drill file only when the board has circular
+    /// non-plated holes or non-plated slots.
     /// Returns an error if a plated or non-plated drill diameter rounds to zero at the output resolution.
     /// Sanitized layer names are disambiguated against all outputs, preserving fixed file names.
     /// X2 attributes describe pad, track and via functions and intended copper membership.
@@ -986,8 +994,7 @@ impl BoardView<'_> {
         }
 
         let copper_count = files.len();
-        let front = order.first().copied();
-        let back = order.last().copied().filter(|_| order.len() > 1);
+        let [front, back] = aperture_copper_faces(setup);
         for (side, label, layer) in [("Top", "Mask_Top", front), ("Bot", "Mask_Bottom", back)] {
             let surface = if side == "Top" { Side::Front } else { Side::Back };
             if !selection.purpose(&layers, LayerPurpose::Mask, Some(surface)) {
@@ -995,8 +1002,7 @@ impl BoardView<'_> {
             }
             let mut gerber = Gerber::new(frame);
             for (pad, placed_cardinal, ..) in &pads {
-                let inherited = || layer.and_then(|layer| pad.aperture_copper_land_on(layer));
-                if let Some(land) = pad.aperture_override(surface, false).unwrap_or_else(inherited) {
+                if let Some(land) = pad.solder_mask_opening(surface, layer) {
                     gerber.pad(&land, *placed_cardinal && land.cardinal, ApertureFunction::Material)?;
                 }
             }
@@ -1026,6 +1032,10 @@ impl BoardView<'_> {
                 let inherited = || layer.filter(|_| !pad.through_hole).and_then(|layer| pad.aperture_copper_land_on(layer));
                 if let Some(land) = pad.aperture_override(surface, true).unwrap_or_else(inherited) {
                     gerber.pad(&land, *placed_cardinal && land.cardinal, ApertureFunction::Material)?;
+                }
+                // A windowed stencil flashes each separate opening; its single aperture is empty.
+                for land in pad.paste_openings(surface) {
+                    gerber.pad(land, *placed_cardinal && land.cardinal, ApertureFunction::Material)?;
                 }
             }
             board_graphics(&mut gerber, self, LayerPurpose::Paste, Some(surface), selection);

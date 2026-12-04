@@ -35,8 +35,11 @@ pub(crate) const LAYER_PADSTACK_FORMAT: &str = "pcbcraft-footprint/9";
 pub(crate) const POLYGON_PAD_FORMAT: &str = "pcbcraft-footprint/10";
 /// Footprint-local named user layers with shapes and literal stroke text.
 pub(crate) const USER_ARTWORK_FORMAT: &str = "pcbcraft-footprint/14";
+/// Format 14 plus separate (windowed) paste openings on a pad face. Written only when a pad
+/// carries a paste opening list, so other definitions keep their earlier format and bytes.
+pub(crate) const WINDOWED_PASTE_FORMAT: &str = "pcbcraft-footprint/15";
 /// Every native footprint format this build reads, oldest first.
-pub(crate) const FORMATS: [&str; 9] = [
+pub(crate) const FORMATS: [&str; 10] = [
     LEGACY_FORMAT,
     NPTH_FORMAT,
     SLOT_FORMAT,
@@ -46,6 +49,7 @@ pub(crate) const FORMATS: [&str; 9] = [
     LAYER_PADSTACK_FORMAT,
     POLYGON_PAD_FORMAT,
     USER_ARTWORK_FORMAT,
+    WINDOWED_PASTE_FORMAT,
 ];
 const MAX_MECHANICAL_HOLES: usize = 128;
 pub(crate) const BASIC_COMPONENT_IDS: [&str; 18] = [
@@ -543,6 +547,11 @@ impl RectPad {
             || self.pad_stack.as_ref().is_some_and(|stack| stack.has_concave_polygon())
     }
 
+    /// Whether a face carries separate paste openings, which need footprint format 15.
+    pub(crate) fn has_paste_openings(&self) -> bool {
+        self.pad_stack.as_ref().is_some_and(|stack| stack.has_paste_openings())
+    }
+
     pub(crate) fn has_analytic_lands(&self) -> bool {
         self.shape.uses_analytic_material()
             || self.opposite_copper.as_ref().is_some_and(|land| land.shape.uses_analytic_material())
@@ -601,7 +610,9 @@ impl RectPad {
             return false;
         }
         if let Some(stack) = &self.pad_stack
-            && (self.opposite_copper.is_some() || !stack.valid(self.center, self.copper, self.drill_nm, self.plated_slot.is_some()))
+            && (self.opposite_copper.is_some()
+                || !stack.valid(self.center, self.copper, self.drill_nm, self.plated_slot.is_some())
+                || stack.validate_paste_openings(self).is_err())
         {
             return false;
         }
@@ -651,8 +662,8 @@ impl RectPad {
 }
 
 impl FootprintDefinition {
-    /// Resolve generated reference strokes in local coordinates for editing and fabrication.
-    /// Apply both the library default and the placement displacement before clipping to copper.
+    /// Resolve complete generated reference strokes in local coordinates for editing and fabrication.
+    /// Apply both the library default and the placement displacement.
     pub fn reference_paths(&self, text: &str, style: super::silkscreen::Settings, offset: Point) -> Vec<Vec<Point>> {
         self.reference_paths_with(text, style, offset, None, self.pads.iter())
     }
@@ -667,13 +678,11 @@ impl FootprintDefinition {
         appearance: Option<&super::reference::Text>,
         pads: impl Iterator<Item = &'a RectPad> + Clone,
     ) -> Vec<Vec<Point>> {
-        let (paths, style) = self.reference_layout(text, style, offset, appearance, pads.clone());
-        super::silkscreen::clipped(paths, pads, style)
+        self.reference_layout(text, style, offset, appearance, pads).0
     }
 
-    /// Resolve the generated reference for the editor preview without clipping it to copper, so
-    /// the full text stays visible while it is positioned. Also report whether `style`'s pad
-    /// clearance would trim part of a stroke (#613); fabrication output keeps the clipped paths.
+    /// Resolve the complete library preview and flag potential clearance concerns against
+    /// conservative unplaced pad bounds. Board DRC uses the actual installed mask openings.
     pub fn reference_preview(&self, text: &str, style: super::silkscreen::Settings, offset: Point) -> (Vec<Vec<Point>>, bool) {
         let (paths, style) = self.reference_layout(text, style, offset, None, self.pads.iter());
         let length = |paths: &[Vec<Point>]| -> f64 {
@@ -739,6 +748,41 @@ impl FootprintDefinition {
         (paths, style)
     }
 
+    /// Find the placement offset that aligns the printed ink with a footprint-local source anchor.
+    /// The text axes define justification even when the imported text is rotated.
+    pub(crate) fn reference_offset_for_ink(
+        &self,
+        reference: &str,
+        style: super::silkscreen::Settings,
+        appearance: &super::reference::Text,
+        at: Point,
+        vertical: super::drawing::VerticalAlign,
+    ) -> Option<Point> {
+        let resolved = super::reference::Resolved::new(Some(self), reference, style, Some(appearance));
+        let mut visible = appearance.clone();
+        visible.visible = Some(true);
+        let (paths, _) = self.reference_layout(reference, style, super::DEFAULT_REFERENCE_OFFSET, Some(&visible), self.pads.iter());
+        let inverse = (360 - resolved.rotation) % 360;
+        let mut points = paths.into_iter().flatten().map(|point| super::rotate(point.x_nm, point.y_nm, inverse));
+        let first = points.next()?;
+        let (left, top, right, bottom) =
+            points.fold((first.0, first.1, first.0, first.1), |(l, t, r, b), (x, y)| (l.min(x), t.min(y), r.max(x), b.max(y)));
+        let stroke = resolved.size.stroke_width_nm;
+        let x = match resolved.align {
+            crate::schematic::TextAlign::Start => left - stroke / 2,
+            crate::schematic::TextAlign::End => right + (stroke + 1) / 2,
+            crate::schematic::TextAlign::Middle => (left + right) / 2,
+        };
+        let y = match vertical {
+            super::drawing::VerticalAlign::Top => top - stroke / 2,
+            super::drawing::VerticalAlign::Bottom => bottom + (stroke + 1) / 2,
+            super::drawing::VerticalAlign::Middle => (top + bottom) / 2,
+        };
+        let (x, y) = super::rotate(x, y, resolved.rotation);
+        let offset = Point { x_nm: at.x_nm - x, y_nm: at.y_nm - y };
+        super::valid_reference_offset(offset).then_some(offset)
+    }
+
     /// Return the exact identity used by placements and pinned project copies.
     pub(crate) fn key(&self) -> Key {
         (self.library.clone(), self.id.clone(), self.revision)
@@ -766,6 +810,8 @@ impl FootprintDefinition {
     /// Keep the historical feature requirements while allowing any supported mix in formats 6
     /// and later. Versions 7, 8 and 9 allow orientation. Version 8 is used only when a pad
     /// has distinct opposite copper; version 9 is used only when a pad has a per-layer stack.
+    /// Version 15 is format 14 plus separate paste openings, and is used exactly when a pad
+    /// carries a paste opening list, so an older header with a list is refused.
     /// Pad and hole dimensions are validated separately.
     pub(crate) fn validate_format(&self) -> Result<(), String> {
         let has_format_14_content = !self.user_layers.is_empty()
@@ -786,7 +832,13 @@ impl FootprintDefinition {
             || !self.outline_cutouts.is_empty()
             || !self.outline_segments.is_empty()
             || !self.mechanical_slots.is_empty();
-        if self.format == USER_ARTWORK_FORMAT {
+        let has_paste_openings = self.pads.iter().any(RectPad::has_paste_openings);
+        if (self.format == WINDOWED_PASTE_FORMAT) != has_paste_openings {
+            return Err(format!(
+                "separate paste openings require {WINDOWED_PASTE_FORMAT}, and {WINDOWED_PASTE_FORMAT} requires a pad with separate paste openings"
+            ));
+        }
+        if matches!(self.format.as_str(), USER_ARTWORK_FORMAT | WINDOWED_PASTE_FORMAT) {
             return Ok(());
         }
         if has_format_14_content {
@@ -862,6 +914,11 @@ impl FootprintDefinition {
         if self.mechanical_slots.len() > MAX_MECHANICAL_HOLES || self.mechanical_slots.iter().any(|slot| !slot.valid()) {
             return Err("invalid non-plated slot count, centre or finished dimensions".into());
         }
+        for pad in &self.pads {
+            if let Some(stack) = &pad.pad_stack {
+                stack.validate_paste_openings(pad).map_err(|why| format!("pad {} paste openings: {why}", pad.number))?;
+            }
+        }
         let numbers: BTreeSet<_> = self.pads.iter().map(|pad| pad.number.as_str()).collect();
         if self.orientation.as_ref().and_then(|o| o.pin_1.as_deref()).is_some_and(|pin| !numbers.contains(pin)) {
             return Err("orientation pin_1 names no pad of this footprint".into());
@@ -882,7 +939,7 @@ impl FootprintDefinition {
                 && self.reference_images.is_empty()
                 && (self.layer_artwork.is_empty()
                     && !self.fields.iter().any(|field| field.visible && field.layer.is_some())
-                    && (!matches!(self.format.as_str(), CURRENT_FORMAT | USER_ARTWORK_FORMAT)
+                    && (!matches!(self.format.as_str(), CURRENT_FORMAT | USER_ARTWORK_FORMAT | WINDOWED_PASTE_FORMAT)
                         || (self.artwork.is_empty() && self.silkscreen.is_empty()))))
             || numbers.len() != self.pads.len()
             || self.pads.iter().any(|p| crate::schematic::PinNumber::new(&p.number).is_none())
