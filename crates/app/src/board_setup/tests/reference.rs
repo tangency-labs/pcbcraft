@@ -191,6 +191,122 @@ fn named_reference_intent_is_atomic_and_browsing_is_read_only() {
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
+/// Resizing a board must not silently discard saved references. Explicitly remap the
+/// surviving signal and clear the removed default in the same Board Setup transaction.
+#[test]
+fn named_referenced_layer_removal_requires_explicit_migration() {
+    use pcbcraft_engine::{ADD_TRACKS, PREVIEW_BOARD_SETUP, REFILL_ZONES, board::reference_check::CHECK};
+
+    let (mut h, f) = fixture(1600.);
+    let [top, inner, _, bottom] = f.layers;
+    let profile = Uuid::from_u128(0x26337);
+    let board = f.board;
+    let gnd = f.ground;
+    let setup = h.state().session.project().unwrap().board_setup().unwrap().clone();
+    let intent = |layer, defaults: Value| json!({"plane_defaults":defaults,"profiles":[{"id":profile,"name":"Signal return","signals":[{"signal_layer":top,"below":{"layer":layer,"net":gnd}}]}]});
+    let revision = |h: &Harness<'_, PcbApp>| h.state().session.revision();
+    let bytes = |h: &Harness<'_, PcbApp>| encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let rev = revision(&h);
+    rpc(
+        &mut h,
+        SET_BOARD_SETUP,
+        json!({"board":board,"expected_revision":rev,"setup":setup,"reference_intent":intent(inner,json!([{"layer":inner,"net":gnd}]))}),
+    )
+    .unwrap();
+    let rev = revision(&h);
+    rpc(&mut h, ADD_TRACKS, json!({"board":board,"expected_revision":rev,"layer":top,"width_nm":250000,"points":[{"x_nm":4000000,"y_nm":3000000},{"x_nm":8000000,"y_nm":3000000}]})).unwrap();
+    let rev = revision(&h);
+    let points =
+        [(1000000, 1000000), (10000000, 1000000), (10000000, 6000000), (1000000, 6000000)].map(|(x_nm, y_nm)| json!({"x_nm":x_nm,"y_nm":y_nm}));
+    rpc(&mut h, ADD_ZONE, json!({"board":board,"expected_revision":rev,"layer":bottom,"net":gnd,"points":points,"options":Options{connection:Connection::Solid,..Options::default()}})).unwrap();
+    let target = h.state().session.project().unwrap().board_target().unwrap();
+    let refill = |h: &mut Harness<'_, PcbApp>| {
+        rpc(h, REFILL_ZONES, json!({"board":board})).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let observed = h.state().session.zone_fill_status(target).unwrap();
+            let state = &observed["zone_fill"]["result"]["state"];
+            if state == "ready" {
+                break;
+            }
+            assert!(state == "pending" && std::time::Instant::now() < deadline, "{observed}");
+            h.step();
+            std::thread::yield_now();
+        }
+        h.run();
+    };
+    refill(&mut h);
+    let rev = revision(&h);
+    let opening = h.state().session.history_root_revision();
+    let before = bytes(&h);
+    let snapshot = h.state().session.snapshot().unwrap();
+    let target = snapshot.board_target().unwrap();
+    let view = snapshot.board_view(target).unwrap();
+    let track = view.tracks()[0].id;
+    let check = |h: &mut Harness<'_, PcbApp>| {
+        let rev = revision(h);
+        rpc(h, CHECK, json!({"board":board,"track":track,"profile":profile,"expected_revision":rev})).unwrap()["reference_copper"]["references"]
+            .clone()
+    };
+    let original = check(&mut h);
+    assert_eq!(original[0]["reference"], json!({"layer":inner,"net":gnd}));
+    assert_eq!(original[0]["geometry"]["method"], "projected_track_capsule_no_authored_zones");
+    let fill = view.completed_zone_fill().unwrap().0;
+    // The live dispatcher intentionally refuses an independent setup preview while the
+    // modal is open. Capture the shared validator's refusal before entering the modal.
+    let expected =
+        rpc(&mut h, PREVIEW_BOARD_SETUP, json!({"board":board,"expected_revision":rev,"setup":setup.with_copper_count(2).unwrap()})).unwrap();
+    assert_eq!(expected["board_setup_preview"]["can_apply"], false, "{expected}");
+    let message = expected["board_setup_preview"]["refusal"]["message"].as_str().unwrap();
+    assert!(message.contains("absent or non-copper"), "{expected}");
+    let view_id = h.state().views.active.id().0;
+    named(&mut h, &format!("board_layers:{view_id}:setup"));
+    select(&mut h, "board_setup:copper_count", 2);
+    named(&mut h, "button:Apply board setup");
+    assert!(matches!(&h.state().dialog, Dialog::BoardSetup(edit) if edit.error.as_deref().is_some_and(|error| error.contains(message))));
+    assert_eq!(revision(&h), rev);
+    assert_eq!(h.state().session.history_root_revision(), opening);
+    assert_eq!(bytes(&h), before);
+    assert_eq!(h.state().session.snapshot().unwrap().board_view(target).unwrap().completed_zone_fill().unwrap().0, fill);
+    // Cancel the first draft to verify its rejection through the ordinary live Check
+    // command; the modal intentionally excludes other live board commands.
+    named(&mut h, "button:Cancel");
+    assert_eq!(check(&mut h), original);
+
+    named(&mut h, &format!("board_layers:{view_id}:setup"));
+    select(&mut h, "board_setup:copper_count", 2);
+    named(&mut h, "board_setup:page:reference_planes");
+    select(&mut h, &format!("{REF}:default:layer"), inner);
+    select(&mut h, &format!("{REF}:default:{inner}:net"), "none");
+    named(&mut h, &format!("{REF}:tab:profiles"));
+    let row = format!("{REF}:profile:{profile}:{top}:below");
+    select(&mut h, &format!("{row}:layer"), bottom);
+    select(&mut h, &format!("{row}:net"), gnd);
+    assert_eq!(bytes(&h), before);
+    named(&mut h, "button:Apply board setup");
+    assert_eq!(revision(&h), rev + 1);
+    assert_eq!(h.state().session.history_root_revision(), opening);
+    let changed = bytes(&h);
+    let saved = h.state().session.snapshot().unwrap();
+    let two = saved.board_view(target).unwrap();
+    assert_eq!(two.setup().unwrap().copper_stack().map(|c| c.layer).collect::<Vec<_>>(), [top, bottom]);
+    let expected_intent: pcbcraft_engine::board::reference_intent::ReferenceIntent = serde_json::from_value(intent(bottom, json!([]))).unwrap();
+    assert_eq!(two.reference_intent(), &expected_intent);
+    assert_eq!(two.zones(), view.zones());
+    assert_eq!(two.tracks(), view.tracks());
+    refill(&mut h);
+    let migrated = check(&mut h);
+    assert_eq!(migrated[0]["reference"], json!({"layer":bottom,"net":gnd}));
+    assert_eq!(migrated[0]["geometry"]["state"], "covered", "{migrated}");
+    named(&mut h, "button:Undo");
+    assert_eq!(bytes(&h), before);
+    assert_eq!(check(&mut h), original);
+    named(&mut h, "button:Redo");
+    assert_eq!(bytes(&h), changed);
+    refill(&mut h);
+    assert_eq!(check(&mut h), migrated);
+}
+
 /// Preview/create uses the same ordinary zone plan and Undo as MCP, never an unapplied net
 /// and never a stale acceptance. The authored result accepts the ordinary zone edit command.
 #[test]
