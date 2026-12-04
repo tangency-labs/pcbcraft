@@ -180,7 +180,7 @@ the reply always fits the live editor's limit; merge fewer tracks at a time.
 `pcb.replace_track_path` replaces one connected run of track segments with a new
 path between the same two ends in one undo step, so a straight run can become a
 meander, or a run can be rerouted, without leaving the net open between a delete and
-an add. It takes optional `board` and `expected_revision`, `tracks` (unique UUIDs of
+an add. It takes optional `board`, the required `expected_revision`, `tracks` (unique UUIDs of
 one run, in any order), 2–256 ordered `points`, and optional `layer`, `width_nm` and
 `dry_run`. The run must lie on one copper layer, consecutive segments must share an
 exact end point, and it must not branch or close into a loop. The first and last
@@ -190,9 +190,10 @@ and `width_nm` default to the run's own; a run of mixed widths needs `width_nm`.
 candidate removes the run first and then checks the new path as `pcb.add_tracks`
 does: copper that would join two different nets, or enter a footprint rule area that
 forbids tracks on that layer, is refused, and so is a locked segment in the run. Each
-refusal names the problem and leaves the board, revision and history unchanged. The
-new path must also keep every contact the run had: each pad, other track, arc track or
-via that the run's copper touches must still touch the new path, on its layer and at
+refusal names the problem and leaves the board, revision and history unchanged. A
+board with arc tracks is refused with `unavailable`, as for other copper edits. The
+new path must also keep every contact the run had: each pad, other track or via
+that the run's copper touches must still touch the new path, on its layer and at
 its width, by the same contact test the connectivity uses. A narrower `width_nm` or
 another `layer` that would drop such a contact, leaving an airwire, is refused and the
 contact is named. A touched plated pad counts on whichever of its layers the new path
