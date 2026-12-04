@@ -6,6 +6,7 @@ use egui_kittest::{Harness, kittest::Queryable};
 mod native;
 #[cfg(target_os = "linux")]
 mod native_detached;
+mod screenshot;
 mod window_size;
 
 /// Use the ordinary resistor fixture and an explicitly enabled local endpoint.
@@ -76,6 +77,23 @@ fn named_ribbon_click_and_keyboard_follow_real_editor_tools() {
     assert_eq!(finish(&mut h)["state"], "completed");
     assert!(h.state().views.active.schematic.tool.is_none());
     assert_eq!(h.state().session.inspect(), before);
+}
+
+/// The named Home action starts the open job directly.
+#[test]
+fn named_home_open_starts_the_project_picker() {
+    let mut h = crate::tests::startup_harness();
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.run();
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"home:open_tile"})).unwrap();
+    assert!(handles["handles"].as_array().unwrap().iter().any(|t| t["name"] == "home:open_tile" && t["enabled"] == true), "{handles}");
+    command(&mut h, "ui.click", json!({"window":0,"target":{"handle":"home:open_tile"}})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    let files = h.state().files.inspect(h.state().session());
+    assert!(files["operation"]["kind"] == "open" || files["last"]["operation"] == "open", "{files}");
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
 }
 
 /// Parts Library's early content return still publishes the shared host's named
@@ -158,6 +176,188 @@ fn named_file_menu_opens_rename_and_edits_the_project() {
             assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"file:close_project"})).unwrap_err().contains("disabled"));
         }
     }
+}
+
+/// The production dispatcher's refusal, keeping its code and details.
+fn refusal(h: &mut Harness<'_, PcbApp>, id: &str, params: Value) -> pcbcraft_mcp::Failure {
+    let ctx = h.ctx.clone();
+    pcbcraft_mcp::live::call_editor(
+        &mut crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx },
+        &json!({"method":"engine.execute","params":{"command":id,"params":params}}),
+    )
+    .unwrap_err()
+}
+
+/// `inspect_editor`'s report of the open dialog, null when none is open.
+fn inspected_dialog(h: &Harness<'_, PcbApp>) -> Value {
+    crate::window_commands::inspect_editor(h.state())["dialog"].clone()
+}
+
+/// A dialog opened through named input is named by inspection and by the refusal of a held
+/// command (#797); its scoped `dismiss` target closes it without changing revision, unsaved
+/// state or history, and the refused command then runs.
+#[test]
+fn an_open_dialog_is_named_by_inspection_and_the_live_refusal() {
+    let mut h = ready();
+    let revision = h.state().session.revision();
+    assert!(inspected_dialog(&h).is_null());
+    click_handle(&mut h, "menu:File");
+    click_handle(&mut h, "file:project.rename");
+    let dialog = inspected_dialog(&h);
+    let dismiss = "dialog:rename_project:cancel";
+    assert_eq!(dialog, json!({"kind": "rename_project", "title": "Rename Project", "window": 0, "dismiss": dismiss}));
+    assert_eq!(crate::window_commands::inspect_editor(h.state())["dialog_open"], true);
+    let refused = refusal(&mut h, "project.rename", json!({"name": "Renamed"}));
+    assert_eq!(refused.code(), "unavailable");
+    assert_eq!(
+        refused.message(),
+        "The Rename Project dialog is open in window 0; close it (`dialog:rename_project:cancel`) or finish it before running `project.rename`"
+    );
+    assert_eq!(refused.details()["blocker"], "dialog", "{refused:?}");
+    assert_eq!(refused.details()["dialog"], dialog, "{refused:?}");
+    // The scoped targets sit beside the generic button names, which keep working.
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"dialog:rename_project:"})).unwrap();
+    let names: Vec<_> = handles["handles"].as_array().unwrap().iter().map(|target| target["name"].clone()).collect();
+    assert_eq!(names, [json!("dialog:rename_project:ok"), json!(dismiss)], "{handles}");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"button:Cancel"})).is_ok());
+    let dirty = h.state().files.dirty(&h.state().session);
+    let history = |h: &Harness<'_, PcbApp>| {
+        let inspected = h.state().session.inspect();
+        (inspected["can_undo"].clone(), inspected["can_redo"].clone())
+    };
+    let undo = history(&h);
+    click_handle(&mut h, dismiss);
+    assert!(inspected_dialog(&h).is_null());
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(h.state().files.dirty(&h.state().session), dirty);
+    assert_eq!(history(&h), undo);
+
+    // Save As publishes a scoped cancel target, so both reports carry it as `dismiss`.
+    click_handle(&mut h, "menu:File");
+    click_handle(&mut h, "file:save_as");
+    let dialog = inspected_dialog(&h);
+    assert_eq!(dialog["kind"], "save_as");
+    assert_eq!(dialog["window"], 0);
+    assert_eq!(dialog["dismiss"], "file:save_as:cancel");
+    let refused = refusal(&mut h, "project.rename", json!({"name": "Renamed"}));
+    assert!(refused.message().contains("close it (`file:save_as:cancel`)"), "{refused}");
+    assert_eq!(refused.details()["dialog"], dialog, "{refused:?}");
+    click_handle(&mut h, dialog["dismiss"].as_str().unwrap());
+    assert!(inspected_dialog(&h).is_null());
+    assert_eq!(h.state().session.revision(), revision);
+    command(&mut h, "project.rename", json!({"name": "Renamed"})).unwrap();
+    assert_eq!(h.state().session.revision(), revision + 1);
+}
+
+/// Opens one dialog in the harness through the same entry point its command or menu uses.
+type Opener = fn(&mut Harness<'static, PcbApp>);
+
+/// Dialogs the GUI harness opens for the dismiss test below, one or more from each group:
+/// simple forms, forms whose targets are named from a view or sheet, and forms with their
+/// own close logic (shared settings forms, reviews, a report).
+const DISMISS_OPENERS: &[(&str, Opener)] = &[
+    ("about", |h| h.state_mut().dialog = crate::Dialog::About),
+    ("save_as", |h| h.state_mut().dialog = crate::Dialog::SaveEncoding),
+    ("rename_project", |h| {
+        h.state_mut().dialog = crate::Dialog::Name { command: "project.rename", text: String::new(), error: None, focused: false };
+    }),
+    ("local_mcp", |h| h.state_mut().dialog = crate::Dialog::LocalMcp { error: None, copied: false }),
+    ("preferences", |h| {
+        let app = h.state_mut();
+        app.dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::at_shortcuts(app.preferences));
+    }),
+    ("new_library", |h| h.state_mut().dialog = crate::Dialog::NewLibrary(Default::default())),
+    ("report_issue", |h| h.state_mut().open_report()),
+    ("component_table", |h| h.state_mut().open_component_table()),
+    ("no_connect_check", |h| h.state_mut().inspect_no_connects()),
+    ("sheet", |h| {
+        let app = h.state_mut();
+        app.begin_sheet_edit(app.views.active.id(), pcbcraft_engine::sheets::CREATE_SHEET, None);
+    }),
+    ("text", |h| h.state_mut().begin_text()),
+    ("net_label", |h| h.state_mut().begin_net_label(pcbcraft_engine::net_labels::Style::Local)),
+    ("kicad_import", |h| h.state_mut().dialog = crate::Dialog::KiCadImport(crate::kicad_import_ui::Status::Failed("Unreadable file".into()))),
+    ("rules", |h| h.state_mut().begin_rules()),
+    ("board_rules", |h| h.state_mut().begin_board_rules()),
+    ("annotate", |h| {
+        let app = h.state_mut();
+        app.begin_annotation(app.views.active.id()).unwrap();
+    }),
+    ("board_update", |h| {
+        let app = h.state_mut();
+        app.begin_board_update(app.views.active.id()).unwrap();
+    }),
+    // Last: Board setup opens from the PCB workspace, so this leaves the view on the board.
+    ("board_setup", |h| {
+        let app = h.state_mut();
+        app.views.active.switch(crate::Workspace::Board, &app.session);
+        h.run();
+        let app = h.state_mut();
+        app.begin_board_setup(app.views.active.id());
+    }),
+];
+
+/// The resistor fixture with a physical board, and an explicitly enabled local endpoint.
+fn ready_with_board() -> Harness<'static, PcbApp> {
+    let mut h = crate::tests::harness();
+    h.set_size(egui::vec2(1600.0, 1000.0));
+    crate::tests::resistor_with_board_at_origin(&mut h);
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.run();
+    h
+}
+
+/// Revision, unsaved state and undo/redo availability, which dismissing must not change.
+fn document_state(h: &Harness<'_, PcbApp>) -> (u64, bool, Value, Value) {
+    let app = h.state();
+    let inspected = app.session.inspect();
+    (app.session.revision(), app.files.dirty(&app.session), inspected["can_undo"].clone(), inspected["can_redo"].clone())
+}
+
+/// For each dialog the harness can open, `inspect_editor` reports its kind and a `dismiss`
+/// target that `ui.at` resolves to exactly one enabled control and `ui.handles` lists once;
+/// clicking it closes the dialog without changing revision, unsaved state or history (#797).
+#[test]
+fn each_opened_dialog_reports_a_unique_dismiss_target_that_closes_it_without_edits() {
+    let mut h = ready_with_board();
+    for (kind, open) in DISMISS_OPENERS {
+        open(&mut h);
+        h.run();
+        let dialog = inspected_dialog(&h);
+        assert_eq!(dialog["kind"], *kind, "{dialog}");
+        assert_eq!(dialog["window"], 0, "{dialog}");
+        let dismiss = dialog["dismiss"].as_str().unwrap_or_else(|| panic!("{kind} reports no dismiss: {dialog}")).to_owned();
+        command(&mut h, "ui.at", json!({"window":0,"handle":dismiss})).unwrap_or_else(|error| panic!("{kind}: {error}"));
+        let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":dismiss})).unwrap();
+        let named = handles["handles"].as_array().unwrap().iter().filter(|target| target["name"] == dismiss.as_str()).count();
+        assert_eq!(named, 1, "{kind}: {handles}");
+        let before = document_state(&h);
+        click_handle(&mut h, &dismiss);
+        assert!(inspected_dialog(&h).is_null(), "{kind} stayed open: {}", inspected_dialog(&h));
+        assert_eq!(document_state(&h), before, "{kind}");
+    }
+}
+
+/// A held command is refused while Rules is open, names its dismiss target, and runs once that
+/// target has closed the dialog.
+#[test]
+fn a_command_refused_by_the_rules_dialog_runs_after_its_dismiss_target() {
+    let mut h = ready_with_board();
+    let revision = h.state().session.revision();
+    h.state_mut().begin_rules();
+    h.run();
+    let dialog = inspected_dialog(&h);
+    assert_eq!(dialog, json!({"kind": "rules", "title": "Rules", "window": 0, "dismiss": "dialog:rules:cancel"}));
+    let refused = refusal(&mut h, "project.rename", json!({"name": "Renamed"}));
+    assert_eq!(refused.details()["dialog"], dialog, "{refused:?}");
+    assert!(refused.message().contains("close it (`dialog:rules:cancel`)"), "{refused}");
+    assert_eq!(h.state().session.revision(), revision);
+    click_handle(&mut h, "dialog:rules:cancel");
+    assert!(inspected_dialog(&h).is_null());
+    command(&mut h, "project.rename", json!({"name": "Renamed"})).unwrap();
+    assert_eq!(h.state().session.revision(), revision + 1);
 }
 
 #[test]
@@ -792,6 +992,55 @@ fn an_overlay_cancels_a_coordinate_press_only_if_it_covers_the_target() {
     }
 }
 
+/// Routing and dragging can select different policies through the shared menus in either theme.
+#[test]
+fn named_router_settings_keep_routing_and_dragging_independent() {
+    use crate::board_tracks::DragPolicy;
+    use pcbcraft_chrome::workspace::panels::Position;
+    use pcbcraft_engine::board::route::Mode;
+    let combo_box = egui::accesskit::Role::ComboBox;
+
+    for theme in ["dark", "light"] {
+        for (width, position) in [(1600., Position::Floating), (820., Position::Right)] {
+            let mut h = ready_board();
+            h.set_size(egui::vec2(width, 950.));
+            let ctx = h.ctx.clone();
+            h.state_mut().run_window_command(&ctx, "app.set_preferences", &json!({"theme":theme})).unwrap();
+            let view = &mut h.state_mut().views.active;
+            view.panels[crate::workspace_panels::ROUTER].set_position(position, None);
+            view.board.tracks.select_mode(Mode::Walkaround);
+            assert_eq!(view.board.tracks.drag_policy, DragPolicy::Route(Mode::Highlight));
+            h.run();
+            click_handle(&mut h, "tab:Layout");
+            click_handle(&mut h, "toolbar:Route:Router Settings");
+            let revision = h.state().session.revision();
+            assert_eq!(h.get_by_role_and_label(combo_box, "Routing new tracks").value().as_deref(), Some("Walkaround"));
+            assert_eq!(h.get_by_role_and_label(combo_box, "Dragging existing tracks").value().as_deref(), Some("Highlight collisions"));
+
+            click_handle(&mut h, "router:new_track_policy");
+            click_handle(&mut h, "router:new_track_policy:shove");
+            assert_eq!(h.state().views.active.board.tracks.policy().0, Mode::Shove);
+            assert_eq!(h.state().views.active.board.tracks.drag_policy, DragPolicy::Route(Mode::Highlight));
+
+            click_handle(&mut h, "router:track_drag_policy");
+            click_handle(&mut h, "router:track_drag_policy:free");
+            assert_eq!(h.state().views.active.board.tracks.drag_policy, DragPolicy::Free);
+            click_handle(&mut h, "router:track_drag_policy");
+            click_handle(&mut h, "router:track_drag_policy:stop_at_clearance");
+            assert_eq!(h.state().views.active.board.tracks.drag_policy, DragPolicy::Stop);
+            assert_eq!(h.state().views.active.board.tracks.policy().0, Mode::Shove);
+            assert_eq!(h.get_by_role_and_label(combo_box, "Routing new tracks").value().as_deref(), Some("Shove"));
+            assert_eq!(h.get_by_role_and_label(combo_box, "Dragging existing tracks").value().as_deref(), Some("Stop at clearance"));
+            click_handle(&mut h, "toolbar:Route:Router Settings");
+            assert!(!h.state().views.active.board.router_settings_open);
+            click_handle(&mut h, "toolbar:Route:menu");
+            click_handle(&mut h, "toolbar:Route:menu:Router Settings");
+            assert_eq!(h.get_by_role_and_label(combo_box, "Dragging existing tracks").value().as_deref(), Some("Stop at clearance"));
+            assert_eq!(h.state().session.revision(), revision);
+        }
+    }
+}
+
 /// Exercise view-scoped filter and physical-layer targets through ordinary editor input.
 #[test]
 fn named_board_layers_and_filters_work_at_both_widths_and_themes() {
@@ -880,6 +1129,32 @@ fn click_handle(h: &mut Harness<'_, PcbApp>, handle: &str) {
     command(h, "ui.click", json!({"window":0,"target":{"handle":handle}})).unwrap();
     assert_eq!(finish(h)["state"], "completed");
     h.run();
+}
+
+/// A symbol row's named Zoom to Selection action selects and frames the symbol for live
+/// automation, as the context menu does for a person, without editing the project.
+#[test]
+fn named_browser_row_zooms_to_its_symbol() {
+    let mut h = ready();
+    h.state_mut().browser.open = true;
+    h.run();
+    let view = h.state().views.active.id().0;
+    let project = h.state().session.project().unwrap();
+    let sheet = project.sheet_target().id();
+    let symbol = project.symbols()[0].id();
+    let before = h.state().session.inspect();
+    let child = format!("browser:{view}:symbol:{sheet}:{symbol}");
+    let zoom = format!("{child}:menu:zoom_to_selection");
+    click_handle(&mut h, &format!("browser:{view}:symbols:{sheet}:fold"));
+    let fitted = h.state().views.active.camera.zoom();
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":zoom})).is_err());
+    command(&mut h, "ui.click", json!({"window":0,"target":{"handle":child},"button":"right"})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    h.run();
+    click_handle(&mut h, &zoom);
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(symbol.as_str()));
+    assert!(h.state().views.active.camera.zoom() > fitted);
+    assert_eq!(h.state().session.inspect(), before);
 }
 
 /// Folding a Browser group only changes visibility, while its named child uses normal selection.
@@ -1716,6 +1991,60 @@ fn named_pin_types_toggle_switches_the_labels() {
     assert_eq!(h.state().library_editors.shows_pin_types(document), Some(true));
 }
 
+/// The pin table can be edited through named input only: a name cell, a type option, an added
+/// pin, a deleted pin and OK, applied as one library edit.
+#[test]
+fn named_pin_table_edits_pins_through_named_targets() {
+    let mut h = ready();
+    let ctx = h.ctx.clone();
+    h.state_mut().run_window_command(&ctx, "app.library_new", &json!({"kind":"symbol"})).unwrap();
+    h.run();
+    let document = h.state().library_editors.active.unwrap();
+    let revision = h.state().library_editors.document_revision(document).unwrap();
+    click_handle(&mut h, "menu:Library");
+    click_handle(&mut h, "definition_library:pin_list");
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"library_pin_list:"})).unwrap();
+    let names: Vec<&str> = handles["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str()).collect();
+    for expected in
+        ["library_pin_list:copy", "library_pin_list:import", "library_pin_list:add", "library_pin_list:primary", "library_pin_list:cancel"]
+    {
+        assert!(names.contains(&expected), "{expected} in {names:?}");
+    }
+    let first = names.iter().find_map(|name| name.strip_suffix(":name")).unwrap().to_owned();
+    let second = names.iter().filter_map(|name| name.strip_suffix(":delete")).find(|row| *row != first).unwrap().to_owned();
+    click_handle(&mut h, &format!("{first}:name"));
+    click_handle(&mut h, &format!("{first}:name"));
+    command(&mut h, "ui.key", json!({"window":0,"key":"End"})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    command(&mut h, "ui.text", json!({"window":0,"text":"X"})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    command(&mut h, "ui.key", json!({"window":0,"key":"Enter"})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    click_handle(&mut h, &format!("{first}:type"));
+    click_handle(&mut h, &format!("{first}:type:input"));
+    click_handle(&mut h, &format!("{second}:delete"));
+    click_handle(&mut h, "library_pin_list:add");
+    click_handle(&mut h, "library_pin_list:primary");
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+    assert_eq!(h.state().library_editors.document_revision(document), Some(revision + 1), "one library edit");
+    let pins: Vec<_> = h
+        .state()
+        .library_editors
+        .document_snapshot(document)
+        .unwrap()
+        .objects
+        .values()
+        .filter_map(|primitive| match primitive {
+            pcbcraft_engine::authoring::Primitive::Pin { number, name, electrical_type, .. } => {
+                Some((number.clone(), name.clone(), electrical_type.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(pins.contains(&("1".into(), Some("INX".into()), "input")), "{pins:?}");
+    assert_eq!(pins.len(), 2, "one deleted and one added: {pins:?}");
+}
+
 /// Assignment searches and picks a pinned footprint before committing the draft.
 #[test]
 fn named_footprint_assignment_selects_a_pinned_revision() {
@@ -2050,4 +2379,69 @@ fn named_catalog_refuses_unavailable_parts_without_changing_history() {
     assert!(h.state().automation.job.is_none());
     click_handle(&mut h, "catalog:cancel");
     assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
+
+/// Each pane's navigation bar is reachable by name: Zoom in steps that view's camera through a
+/// named click, and Zoom to selection reports disabled until the view has a selection.
+#[test]
+fn named_navigation_bar_steps_the_addressed_view() {
+    let mut h = ready();
+    let view = h.state().views.active.id().0;
+    let base = format!("canvas_navigation:{view}");
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":base})).unwrap();
+    assert_eq!(handles["handles"].as_array().unwrap().len(), 4, "{handles}");
+    let zoom = h.state().views.active.camera.zoom();
+    click_handle(&mut h, &format!("{base}:zoom_in"));
+    assert!((h.state().views.active.camera.zoom() - zoom * 1.25).abs() < 1e-4 * zoom);
+    let selection = format!("{base}:zoom_selection");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":selection})).unwrap_err().contains("disabled"));
+}
+
+/// The Item tab's Edit action is a named target; pressing it twice for the same published
+/// symbol shows the open document the second time instead of failing.
+#[test]
+fn named_item_edit_switches_to_the_open_symbol_the_second_time() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workshop");
+    let manifest = pcbcraft_engine::authoring::publishing::new_library("workshop", "Workshop", "MIT OR Apache-2.0").unwrap();
+    pcbcraft_storage::library::publishing::create(&root, &manifest).unwrap();
+    let original = pcbcraft_engine::Session::default().libraries().latest_symbol("basic-components", "connector").unwrap();
+    let mut item = pcbcraft_engine::authoring::Item::edit_symbol(&original).unwrap();
+    item.library = "workshop".into();
+    let latest = item.revision - 1;
+    let prepared = pcbcraft_engine::authoring::publishing::prepare(std::sync::Arc::new(item), &manifest, latest, None, true).unwrap();
+    pcbcraft_storage::library::publishing::publish(&root, &prepared).unwrap();
+    let mut h = ready();
+    let ctx = h.ctx.clone();
+    let source = std::sync::Arc::new(pcbcraft_storage::library::load(&root).unwrap());
+    h.state_mut().session.install_library_source("workshop-source", source).unwrap();
+    h.state_mut().library_sources.registered.push(crate::native_sources::Registration {
+        source: "workshop-source".into(),
+        path: root.to_str().unwrap().into(),
+        name: "Workshop".into(),
+        writable: true,
+    });
+    h.state_mut().place_library_workspace(&ctx, pcbcraft_chrome::workspace::Placement::Here).unwrap();
+    let view = h.state().views.active.id().0;
+    h.state_mut()
+        .run_window_command(&ctx, "app.library_browse", &json!({"view":view,"source":"workshop-source","type":1,"item":"connector"}))
+        .unwrap();
+    h.run();
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"toolbar:Item:Edit"})).unwrap();
+    let exact = handles["handles"].as_array().unwrap().iter().filter(|handle| handle["name"] == "toolbar:Item:Edit").count();
+    assert_eq!(exact, 1, "{handles}");
+    click_handle(&mut h, "toolbar:Item:Edit");
+    let document = h.state().library_editors.active.unwrap();
+    assert_eq!(crate::window_commands::inspect_editor(h.state())["library_editors"]["documents"].as_array().unwrap().len(), 1);
+    // Back in the library pane, the same action again.
+    h.state_mut().run_window_command(&ctx, "app.set_workspace", &json!({"view":view,"workspace":"library"})).unwrap();
+    h.state_mut()
+        .run_window_command(&ctx, "app.library_browse", &json!({"view":view,"source":"workshop-source","type":1,"item":"connector"}))
+        .unwrap();
+    h.run();
+    click_handle(&mut h, "toolbar:Item:Edit");
+    assert_eq!(crate::window_commands::inspect_editor(h.state())["library_editors"]["documents"].as_array().unwrap().len(), 1);
+    assert_eq!(h.state().library_editors.active, Some(document));
+    assert_eq!(h.state().library_editors.notice(), Some("Switched to the open symbol; its edits were kept."));
+    assert_eq!(h.state().message, None);
 }

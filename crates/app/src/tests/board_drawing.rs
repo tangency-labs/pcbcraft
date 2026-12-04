@@ -26,6 +26,58 @@ fn at(h: &Harness<'_, PcbApp>, x: i64, y: i64) -> egui::Pos2 {
     h.state().views.active.camera.screen(Point { x_nm: x, y_nm: y }, h.get_by_label("PCB canvas").rect())
 }
 
+#[test]
+fn board_text_is_selectable_and_editable_in_properties() {
+    use pcbcraft_engine::board::setup::{LayerPurpose, Side};
+
+    let mut h = board();
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+    h.run();
+    let layer = h
+        .state()
+        .session
+        .project()
+        .unwrap()
+        .boards()
+        .next()
+        .unwrap()
+        .layers()
+        .into_iter()
+        .find(|layer| layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(Side::Front))
+        .unwrap()
+        .id;
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        ADD_DRAWING,
+        &json!({
+            "layer": layer,
+            "points": [{"x_nm":0,"y_nm":0}],
+            "closed": false,
+            "stroke_nm": 150_000,
+            "text": {"content":"Rev 1","height_nm":1_400_000,"width_nm":1_000_000,
+                "rotation_mdeg":0,"horizontal":"start","vertical":"top","mirrored":false},
+            "expected_revision": revision
+        }),
+    );
+    h.run();
+    let before = drawings(&h);
+    let pick = before[0].text_paths()[0][0];
+    let cursor = at(&h, pick.x_nm, pick.y_nm);
+    click_canvas_at(&mut h, cursor);
+    let field = h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Silkscreen text");
+    field.click();
+    h.run();
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Silkscreen text").type_text("Rev 2");
+    h.run();
+    click(&mut h, "Apply Silkscreen text");
+    let after = drawings(&h);
+    assert_eq!(after[0].points, before[0].points);
+    assert_eq!(after[0].text.as_ref().unwrap().content, "Rev 2");
+}
+
 /// Dragging an endpoint onto its own off-grid start forms a closed outline in one edit.
 #[test]
 fn endpoint_drag_closes_an_outline_at_its_own_off_grid_vertex() {

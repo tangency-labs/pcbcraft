@@ -54,9 +54,12 @@ Named nets and explicitly promoted nets use a [sparse persistent registry](forma
 in those same instance homes. Opening or inspecting an older project leaves its
 net identities unchanged.
 
-On Home, choose **Open Project**, then **Project file or archive…**, and select
+On Home, choose **Open Project** and select
 `crates/app/tests/fixtures/split/two-resistors/project.json` from your checkout.
 The folder contains two wired resistors and their pinned symbol definition.
+The desktop picker also opens packed `.pc` and `.zip` projects. It starts in
+the open project's directory or, from Home with no local project, in the
+directory last used to open a project.
 
 [![The Start screen offers New Schematic, New PCB, and Open Project.](book/images/home.png)](book/images/home.png)
 
@@ -69,7 +72,9 @@ fixture intact.
 
 [![Save Project As offers a working project folder or a packed .pc project.](book/images/save-as.png)](book/images/save-as.png)
 
-**View → Fit** brings the circuit into view. On desktop, use the
+A sheet with a drawing fits its paper and contents the first time you open it.
+Returning to an open sheet keeps its pan and zoom. **View → Fit** frames it
+again. On desktop, use the
 house button to return to Home: **Recent projects** lists successful opens and
 saves as compact cards with saved schematic previews, including this copy. The
 previews adjust their height to the card width as the window resizes. Clicking
@@ -275,8 +280,8 @@ visible across PCB tabs, with alignment actions in **Layout → Modify**.
 Through MCP you can [set exact spacing between footprint origins](pcb-layout-workflow.md#set-pitch-distribution)
 or [align to a fixed reference footprint](pcb-layout-workflow.md#align-to-a-reference-footprint).
 The router defaults to Walkaround and keeps its starting net through vertices
-and vias. Open **Layout → Route → Router Settings** to choose Walkaround, Shove,
-or Highlight collisions for new routes, **D**, and held drags on a single track.
+and vias. On the **Layout** ribbon, **Router Settings** beside **Track** and
+**Via** lets you choose separate policies for routing and dragging.
 The settings card can float or dock through its **⋯** menu while you work. In
 Highlight collisions, existing blockers turn green and placement waits for a
 clear path. Release a held drag on the validated preview to commit one undoable
@@ -407,8 +412,9 @@ Save/reopen retains the flag; copy and paste carry it even when ordinary paste
 renumbers the new instance's reference.
 
 GUI, headless MCP and the live connection share `schematic.set_symbol_fields`.
-Include `symbol`, `reference`, `value`, current `expected_revision`, and optional
-boolean `designator_locked` (omit it to retain the current lock). Include `sheet`
+Include `symbol`, current `expected_revision` and the fields to change:
+`reference`, `value` and boolean `designator_locked` are each optional, and an
+omitted one keeps its current state, but at least one edit must be named. Include `sheet`
 when several sheets exist. `symbol` takes the placed unit's `symbol-N` address,
 not its owner's `component-N` inspection address. `dry_run: true` validates the
 ordinary transaction first, then encodes the original and candidate, and returns `{revision, provisional: true, changes}` without changing project state
@@ -472,7 +478,8 @@ extends a little beyond its markers, so leave some space around them when
 dragging left to right. Hold Shift to add to the current selection,
 or Ctrl/Command to toggle footprints in or out of it. If nothing can be selected,
 check the **Selection filters** card described below; **Reset** enables every
-object type again.
+object type again. When a click or box reaches only objects the filters leave
+out, the status bar says so, with a **Reset filters** button that does the same.
 To keep the schematic visible, click the split icon inside the PCB layout card
 (tooltip: **Open PCB layout beside current view**). On desktop, the adjacent
 window icon opens the board directly in another native window; repeat it to open
@@ -485,8 +492,10 @@ Both workspaces use the same **Browser**, with **Sheets** and **Boards** under t
 project. Ordinary clicks stay in the current workspace: document rows from the
 other workspace expand or collapse for inspection. To switch from a Browser row,
 right-click and choose **Open in Schematic** or **Open in PCB layout**. Object
-rows select and center within their workspace; their **Show in…** context action
-explicitly opens another workspace. The workspace picker remains available.
+rows select and center within their workspace. On symbol, net and footprint rows, a
+double click or the **Zoom to Selection** context action also frames the object (a net
+row frames one of its wires, if the net has a wire on the sheet). Their **Show in…** context action explicitly opens another
+workspace. The workspace picker remains available.
 In the board workspace, Properties shows its stored reference, value, definition
 and unit-aware coordinate readouts.
 
@@ -764,7 +773,11 @@ without changing the revision or Undo history. See the [JSON netlist guide](form
 for accepted-board files, net identity and input limits.
 
 For the new layer/stackup foundation, use `describe_command` with
-`pcb.initialize_board_setup` and `pcb.set_board_setup`. On a project with no
+`pcb.initialize_board_setup` and `pcb.set_board_setup`. A board made by
+`pcb.create_board` without `setup` has no copper layers yet, and its reply's
+`next` field names `pcb.initialize_board_setup`; initialize before adding tracks,
+zones or footprints that require a stackup. Existing technical layers, such as Board Outline, keep their
+IDs. On a project with no
 footprints, initialize with any even `copper_layers` from 2 through 64 and the current
 `expected_revision`. With existing footprints, also pass
 `resolve_existing_footprints: true` to explicitly adopt front/all-copper pad
@@ -858,7 +871,8 @@ current `expected_revision`, and `sheet.set_template` to choose its frame from
 `template.list`. `parameter.set` stores values such as a sheet's
 `Title` or the project's `Revision`, and `parameter.resolve` shows what a text
 such as `Rev @sheet.Revision` reads on a sheet. Each inspected sheet includes its own schematic;
-omitting `sheet` is accepted only when one sheet exists. `view.open_sheet` takes
+omitting `sheet` is accepted only when one sheet exists, except that
+`schematic.connect_pins` then uses the sheet holding both symbols. `view.open_sheet` takes
 `view` and `sheet` to navigate a live editor pane without editing the project.
 
 The live editor also offers window commands, including
