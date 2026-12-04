@@ -25,6 +25,16 @@ and stays in the list until removed. Empty and unavailable previews have
 placeholders; previews load in the background without opening or changing a project. Browser uploads have no reusable local path,
 so recent projects are desktop-only. Home does not automatically reopen a project.
 
+**Example projects** shows the bundled demos, the sensor node and the dual LED
+flasher described in [`examples/`](../examples/README.md), with a schematic
+preview and a one-line description. They are built into the app, so they open
+offline on desktop and in the browser. Clicking a card opens a fresh, unsaved
+copy, after the usual unsaved-changes question if the open project has edits.
+Opening it starts clean, so browsing or closing it requires no save. After an
+edit, the usual unsaved-changes question applies. The copy has no location: the first **Save** asks where to keep it (in the
+browser, **Download Project…** saves it as a `.pc`), and the bundled example is
+never changed. Opening the same example again starts from the original.
+
 ## Net labels and power symbols
 
 **Capture → Ground** starts an ordinary GND symbol placement. **P** opens the
@@ -55,6 +65,13 @@ rule or exact stroke-intersection test. Finish any active placement with **Esc**
 then right-click over stacked bodies and use **Select symbol** to choose a reference
 before dragging that part away. Warnings update after edits, undo and reopen
 without changing saved files or document history.
+
+MCP and other headless clients get the same warning from the read-only
+`schematic.check_overlaps` command, which groups the overlapping symbols on each
+sheet by the same body rule. It measures text inside a symbol's drawing by its
+anchor point only, so the canvas can also warn about symbol text that the command
+does not report. See
+[board and schematic commands](automation/board-commands.md#overlapping-symbols).
 
 ## Preferences and grid
 
@@ -121,6 +138,23 @@ moves to the main window if its original window closes. A click outside the form
 keeps it; **Close** or Escape discards it. A project open that finishes while the form is open keeps the
 draft and updates the generated details, and a held project action such as a delayed close waits until the
 form is closed. Neither action changes the open project.
+
+On the desktop, the **Search commands** control at the right end of the ribbon, **File → Search
+Commands…** or **Ctrl+K** (also in the Parts Library and the definition editors) expands the
+control in place into a field that finds any command by its name or ID, with the matches directly
+below it. **Fit** stays beside the control in the schematic and PCB editors at every window width;
+the Net Inspector toggle is on **View → Panels**. It lists exactly what
+`list_commands` offers an AI assistant over the [live connection](mcp.md), view and window
+commands included. Type part of a name, move through the matches with **Up** and **Down**, then
+press **Enter** or click a match to run it; **Shift+Enter** runs it and keeps the box open, and
+**Tab** fills in the match's ID. **Esc** or a click outside closes the box without running
+anything, also when Enter arrives in the same frame. A
+command runs as it would through the live connection: it shares the window's Undo, and when it
+is refused (for example **New Project** while the open project has unsaved changes) the box
+stays open and says why. The window fills in what its own controls would: the current project
+revision, the focused view and sheet, and the wire auto-heal preference. A match marked
+**{ }** needs other values, typed as JSON after its ID: **Enter** on **Rename Project** fills
+in `project.rename {`, and typing `"name": "Amplifier"}` then **Enter** renames the project.
 
 [![Preferences on the Appearance page, showing theme, schematic canvas and interface scale controls.](book/images/preferences.png)](book/images/preferences.png)
 
@@ -440,7 +474,17 @@ Its checkboxes also control symbols (including power/ground), wires, no-connect
 markers, local/global and hierarchical labels, text notes and sheets in the schematic, and footprints and board graphics in PCB layout. **All items** toggles
 the supported categories together; **Reset** enables them all. Categories without
 individual selection support are disabled. Filtering does not hide geometry or
-change connectivity. Turning a category off clears its edit selection and cancels
+change connectivity. When a click or a selection box reaches only objects the
+filters leave out, the status bar names the filters that excluded them, such as
+"Selection filters exclude footprints", or says "Every selection filter is off",
+and shows a **Reset filters** button that does what **Reset** does. The button
+sits at the right end of the status bar, so a long project name or hint truncates
+instead of hiding it. A Shift or Ctrl/Command click on a PCB reference label does
+not pick the label, so it shows no hint either. A box that
+selects some objects or a click on empty canvas shows no hint; the next click or
+box, starting a tool or paste, and any filter change clear it. The hint covers selection only: Pins and Pads are never
+named because a click on them inspects, a click that starts a wire from a pin
+shows none, and boxes never name Sheets because boxes do not select sheets. Turning a category off clears its edit selection and cancels
 unfinished gestures; explicit placement and drawing tools remain available.
 Each view retains its filters through workspace changes, splitting and detach/dock,
 and saved arrangements keep them in local application settings. The card's
