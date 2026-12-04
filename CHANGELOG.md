@@ -2,6 +2,8 @@
 
 ## 0.1.1 (unreleased)
 
+- A via's inspected `connected_to_pad` now answers from copper clipped to the resolved Board Outline (#937). It used to come from the authored island merge, so a bridge that a profile cutout physically severed still reported `true`. On a board with an authored Board Outline, the field reports `true` or `false` from the retained copper fragments with certified plating, `null` without `geometry_error` for an unknown (a point-pinch contact, or, while authored zones have no current Ready fill, a disconnect that unseen zone copper could heal — a connection proven without zone copper stays `true`), and `null` with `geometry_error` when the physical geometry cannot be resolved, such as an open or crossing outline, teardrops or unsupported footprint cuts. Boards without an authored outline keep the authored answer, and `net`, ratsnest and design checks keep the authored model. See [via net assignments](docs/pcb/via-net-assignments.md).
+
 Native libraries can ship revision-specific lifecycle assertions under
 `lifecycle-assertions/`, and projects can pin exact assertion revisions and
 scheme policies through `library.lifecycle_assertion`, `project.adopt_lifecycle`
