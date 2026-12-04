@@ -111,6 +111,8 @@ pub(super) struct ProjectFiles {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) open_picker_directory: Option<std::path::PathBuf>,
     saved: Option<Saved>,
+    /// Clean initial content of a bundled example that has no user-selected location.
+    example_baseline: Option<Arc<Project>>,
     job: Option<Job>,
     /// How the last file operation ended, for editor inspection.
     last: Option<Finished>,
@@ -366,14 +368,16 @@ impl ProjectFiles {
     /// Release the closed project's save baseline and location, retaining recent files and job IDs.
     pub(super) fn release_project(&mut self) {
         self.saved = None;
+        self.example_baseline = None;
     }
 
     /// Whether replacing the current project would discard edits since its last known saved snapshot.
     pub(super) fn dirty(&self, session: &Session) -> bool {
         session.snapshot().is_some_and(|project| {
-            !self.saved.as_ref().is_some_and(|saved| {
-                Arc::ptr_eq(&saved.snapshot, &project) || saved.opened.as_ref().is_some_and(|opened| Arc::ptr_eq(opened, &project))
-            })
+            !self.example_baseline.as_ref().is_some_and(|baseline| Arc::ptr_eq(baseline, &project))
+                && !self.saved.as_ref().is_some_and(|saved| {
+                    Arc::ptr_eq(&saved.snapshot, &project) || saved.opened.as_ref().is_some_and(|opened| Arc::ptr_eq(opened, &project))
+                })
         })
     }
 
@@ -711,16 +715,18 @@ impl ProjectFiles {
                     finished.path = Some(saved.target.path().display().to_string());
                 }
                 session.open_snapshot(Arc::clone(opened));
+                self.example_baseline = None;
                 self.saved = Some(saved);
                 Some(Update::Opened)
             }
             Ok(Outcome::Opened(_)) => {
                 Some(Update::Error("Project changed while opening the file. Open it again to replace the current project.".to_owned()))
             }
-            // Like an import, the copy has no saved baseline: it is unsaved and Save asks where.
+            // Keep a clean exploration baseline while explicit Save still asks for a location.
             Ok(Outcome::Example(project)) if session.revision() == revision => {
-                session.open_snapshot(project);
                 self.release_project();
+                self.example_baseline = Some(Arc::clone(&project));
+                session.open_snapshot(project);
                 Some(Update::OpenedExample)
             }
             Ok(Outcome::Example(_)) => {
@@ -744,6 +750,7 @@ impl ProjectFiles {
                 let current = session.snapshot().is_some_and(|project| Arc::ptr_eq(&project, &saved.snapshot));
                 let added_manifest = saved.target.added_manifest();
                 let cleanup = saved.target.take_archive_cleanup();
+                self.example_baseline = None;
                 self.saved = Some(saved);
                 let text = if let Some(cleanup) = cleanup {
                     let notice = match cleanup {

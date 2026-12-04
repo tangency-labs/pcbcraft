@@ -44,14 +44,10 @@ pub(crate) static EXAMPLES: [Example; 2] = [
     },
 ];
 
-/// The status notice after an example opens: it is an unsaved copy, kept by the first Save
-/// (desktop) or Download (browser).
+/// Offer an optional user copy after opening a clean bundled example.
+/// Save (desktop) or Download (browser) keeps the copy separately.
 pub(crate) fn notice() -> &'static str {
-    if crate::IN_BROWSER {
-        "Example opened as an unsaved copy · Download to keep your changes"
-    } else {
-        "Example opened as an unsaved copy · Save to keep your changes"
-    }
+    if crate::IN_BROWSER { "Example opened · Download to keep a copy" } else { "Example opened · Save to keep a copy" }
 }
 
 /// Find a bundled example by its stable ID.
