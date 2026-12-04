@@ -252,6 +252,30 @@ impl Footprint {
         })
     }
 
+    /// Value text drawn for this placement: the live component's presentation value (a typed
+    /// primary quantity with an SI prefix, such as `1 µF`), else the accepted history's, else
+    /// the definition's Value field or name for a board-only placement. Display only; stored
+    /// values are unchanged.
+    pub(crate) fn display_value<'a>(&self, project: &'a crate::Project) -> std::borrow::Cow<'a, str> {
+        if let Some(component) = project.components.get(&self.component) {
+            return component.display_value();
+        }
+        if let Some(historical) = project.board.baseline.as_ref().and_then(|baseline| baseline.components.get(&self.component)) {
+            return historical.display_value();
+        }
+        project
+            .board
+            .definition_for(self)
+            .map_or("", |definition| {
+                definition
+                    .fields
+                    .iter()
+                    .find(|field| field.role == user_artwork::FieldRole::Value)
+                    .map_or(definition.name.as_str(), |field| field.value.as_str())
+            })
+            .into()
+    }
+
     /// Board-only placements are independent of updates from the schematic.
     pub(crate) fn pending_removal(&self, project: &crate::Project) -> bool {
         self.schematic_owner().is_some_and(|owner| !project.component_is_board_eligible(owner))
@@ -364,6 +388,8 @@ impl Footprint {
         })
     }
 
+    /// Report the placement, its pads and terminals, and `display_value`: the value text drawn
+    /// on the board (see [`Self::display_value`]), so clients can check it without rendering.
     pub(crate) fn inspect(&self, project: &crate::Project) -> Value {
         let definition = project.board.definition_for(self);
         let pins = self.terminals_by_pad();
@@ -407,6 +433,7 @@ impl Footprint {
                 }
                 record
             }).collect::<Vec<_>>()});
+        value["display_value"] = json!(self.display_value(project));
         if let Some(reference) = &self.board_reference {
             value["board_reference"] = json!(reference);
         }
@@ -527,14 +554,6 @@ impl Board {
     /// Resolve only the exact pinned definition; missing revisions never use the current catalog.
     pub(crate) fn definition_for(&self, footprint: &Footprint) -> Option<&definition::FootprintDefinition> {
         self.definitions.get(&footprint.key()?).map(Arc::as_ref)
-    }
-    /// Whether the board contains placed pads with different copper lands by layer.
-    pub(super) fn has_padstacks(&self) -> bool {
-        (self.footprints.iter().any(|footprint| !footprint.pad_overrides.is_empty())
-            || self.definitions.values().any(|definition| definition.has_padstacks()))
-            && self.footprints.iter().any(|footprint| {
-                !footprint.pad_overrides.is_empty() || self.definition_for(footprint).is_some_and(|definition| definition.has_padstacks())
-            })
     }
     /// List real pad identities, retaining the legacy two-marker definition only for old records.
     pub(crate) fn pad_numbers(&self, footprint: &Footprint) -> Vec<PinNumber> {

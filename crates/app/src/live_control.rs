@@ -35,6 +35,14 @@ pub(crate) use connection_file::restrict_to_user;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const EDITOR_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long the copied-configuration endpoint waits for a design check, prepared copper edit,
+/// footprint revision or package completion. These run on a background worker while the window
+/// keeps responding, so they are not held to [`EDITOR_TIMEOUT`] (#794).
+const DEFERRED_JOB_TIMEOUT: Duration = Duration::from_secs(600);
+/// The `--wait` written into the copied configuration. It outlasts [`DEFERRED_JOB_TIMEOUT`] so the
+/// endpoint's typed expiry reply reaches the client before the client gives up.
+const CLIENT_WAIT_S: u64 = 630;
+const _: () = assert!(DEFERRED_JOB_TIMEOUT.as_secs() < CLIENT_WAIT_S && CLIENT_WAIT_S <= pcbcraft_mcp::live::MAX_WAIT.as_secs());
 const ACCEPT_POLL: Duration = Duration::from_millis(20);
 const MAX_PEERS: usize = 4;
 
@@ -190,6 +198,44 @@ fn failed_reply(failure: &Failure) -> Value {
     json!({"error": failure.message(), "code": failure.code(), "details": failure.details()})
 }
 
+/// How long the socket worker holds each kind of request for the editor.
+#[derive(Clone, Copy, Debug)]
+struct Waits {
+    /// Requests the editor answers within one frame.
+    command: Duration,
+    /// Requests the editor hands to a background worker; see [`is_deferred_job`].
+    deferred: Duration,
+}
+
+impl Waits {
+    /// The wait for one authenticated request: the deferred wait when the editor will run it on
+    /// a background worker, otherwise the command wait.
+    fn for_request(self, body: &Value) -> Duration {
+        if is_deferred_job(body) { self.deferred } else { self.command }
+    }
+}
+
+fn is_design_check(body: &Value) -> bool {
+    body["method"] == "engine.execute" && body["params"]["command"] == pcbcraft_engine::CHECK_DESIGN
+}
+
+fn is_copper_job(body: &Value) -> bool {
+    let call = &body["params"];
+    body["method"] == "engine.execute"
+        && call["command"].as_str().is_some_and(|command| command == APPLY_FOOTPRINT_REVISION || can_prepare_copper_edit(command, &call["params"]))
+}
+
+fn is_package_completion(body: &Value) -> bool {
+    body["method"] == "engine.execute" && body["params"]["command"] == pcbcraft_engine::COMPLETE_PACKAGES
+}
+
+/// Whether the editor runs this request on a background worker instead of answering it in the
+/// frame that receives it. Such a job publishes only through its commit grant or is read-only, so
+/// an expired one has changed nothing.
+fn is_deferred_job(body: &Value) -> bool {
+    is_design_check(body) || is_copper_job(body) || is_package_completion(body)
+}
+
 impl std::fmt::Debug for LiveControl {
     /// Identify the endpoint in diagnostics without logging its credential.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -199,8 +245,10 @@ impl std::fmt::Debug for LiveControl {
 
 impl LiveControl {
     /// Bind a fresh loopback endpoint and start the socket worker after explicit opt-in.
+    /// Ordinary requests wait [`EDITOR_TIMEOUT`] for the editor; deferred background jobs wait
+    /// [`DEFERRED_JOB_TIMEOUT`].
     pub(super) fn start(ctx: &egui::Context) -> io::Result<Self> {
-        Self::start_with_wait(ctx, EDITOR_TIMEOUT)
+        Self::start_with_waits(ctx, Waits { command: EDITOR_TIMEOUT, deferred: DEFERRED_JOB_TIMEOUT })
     }
 
     /// Start a desktop endpoint and publish its credential only after the file is private.
@@ -211,10 +259,15 @@ impl LiveControl {
         Ok(endpoint)
     }
 
-    /// Like [`Self::start`], but each request may wait up to `wait` for the editor: long enough
-    /// for the in-app chat to hold one until the person allows or denies it. The peer gives up
-    /// at the same time, so a late answer is dropped.
+    /// Like [`Self::start`], but every request, deferred or not, may wait up to `wait` for the
+    /// editor: long enough for the in-app chat to hold one until the person allows or denies it.
+    /// The peer gives up at the same time, so a late answer is dropped.
     pub(super) fn start_with_wait(ctx: &egui::Context, wait: Duration) -> io::Result<Self> {
+        Self::start_with_waits(ctx, Waits { command: wait, deferred: wait })
+    }
+
+    /// Bind the endpoint with separate waits for ordinary requests and deferred background jobs.
+    fn start_with_waits(ctx: &egui::Context, wait: Waits) -> io::Result<Self> {
         let listener = Listener::bind(0)?;
         listener.set_nonblocking(true)?;
         let port = listener.port()?;
@@ -267,7 +320,7 @@ impl LiveControl {
             "mcpServers": {
                 "pcbcraft-live": {
                     "command": "pcbcraft-cli",
-                    "args": ["mcp", "--connect", self.port.to_string()],
+                    "args": ["mcp", "--connect", self.port.to_string(), "--wait", CLIENT_WAIT_S.to_string()],
                     "env": { (TOKEN_ENV): self.token.secret() }
                 }
             }
@@ -529,7 +582,7 @@ impl PcbApp {
 
     /// Recognize the existing read-only command while preserving the live dispatcher's policy.
     pub(super) fn defer_design_check(&mut self, _ctx: &egui::Context, body: &Value) -> bool {
-        body["method"] == "engine.execute" && body["params"]["command"] == pcbcraft_engine::CHECK_DESIGN
+        is_design_check(body)
     }
 
     /// Validate through the shared command path, then hand only the captured job to the queue.
@@ -603,11 +656,7 @@ impl PcbApp {
 
     /// Use the bounded worker for prepared copper edits and footprint revisions. Parameter and policy checks remain shared.
     pub(super) fn defer_copper(&self, body: &Value) -> bool {
-        let call = &body["params"];
-        body["method"] == "engine.execute"
-            && call["command"]
-                .as_str()
-                .is_some_and(|command| command == APPLY_FOOTPRINT_REVISION || can_prepare_copper_edit(command, &call["params"]))
+        is_copper_job(body)
     }
 
     /// Capture a read-only preparation job after policy checks, without executing a mutation.
@@ -723,7 +772,7 @@ impl PcbApp {
 
     /// Recognize package completion so planning and net reconciliation run off the editor thread.
     pub(super) fn defer_package_completion(&self, body: &Value) -> bool {
-        body["method"] == "engine.execute" && body["params"]["command"] == pcbcraft_engine::COMPLETE_PACKAGES
+        is_package_completion(body)
     }
 
     /// Validate policy, version, scope and revision on the editor thread, then move planning and
@@ -1061,7 +1110,7 @@ fn listen(
     generation: &AtomicU64,
     send: &SyncSender<Request>,
     ctx: &egui::Context,
-    wait: Duration,
+    wait: Waits,
 ) {
     thread::scope(|scope| {
         let mut workers: Vec<ScopedJoinHandle<'_, ()>> = Vec::with_capacity(MAX_PEERS);
@@ -1093,9 +1142,34 @@ fn listen(
     });
 }
 
+/// The typed reply for a deferred job that ran out of time: `cancelled`, naming the command and
+/// the wait, with the wait in `details.wait_s`.
+fn expired_reply(command: Option<&str>, wait: Duration) -> Value {
+    let command = command.unwrap_or("The request");
+    let seconds = wait.as_secs();
+    let failure = Failure::new(
+        ErrorCode::Cancelled,
+        format!(
+            "`{command}` did not finish within the editor's {seconds} s wait and was canceled; nothing changed. Retry when the editor is less busy."
+        ),
+    )
+    .with_details(serde_json::Map::from_iter([("wait_s".into(), seconds.into())]));
+    failed_reply(&failure)
+}
+
+/// The reply to send for a deferred job. The editor answers a job it found expired with its
+/// own generic `cancelled` failure; once the deadline has passed, that becomes the same
+/// [`expired_reply`] the socket worker sends, naming the command and carrying `details.wait_s`.
+/// Results, other failures and cancellations before the deadline are sent unchanged.
+fn deferred_reply(answer: Value, deadline: Instant, command: Option<&str>, wait: Duration) -> Value {
+    if answer["code"] == ErrorCode::Cancelled.as_str() && Instant::now() >= deadline { expired_reply(command, wait) } else { answer }
+}
+
 /// Configure and authenticate one peer before submitting its request to the editor.
 /// Failed authentication, I/O or unexpected trailing input closes only this peer. A full editor
 /// queue gets a busy reply; the single-request exchange never leaves trailing bytes unread.
+/// A deferred job that outlives its wait gets a typed `cancelled` reply; any other request that
+/// outlives it is closed without a reply, because it may already have run.
 fn serve_peer(
     peer: AcceptedPeer,
     token: &Token,
@@ -1103,7 +1177,7 @@ fn serve_peer(
     generation: &AtomicU64,
     send: &SyncSender<Request>,
     ctx: &egui::Context,
-    wait: Duration,
+    wait: Waits,
 ) {
     let Ok(mut peer) = peer.configure(IO_TIMEOUT) else {
         return;
@@ -1119,7 +1193,10 @@ fn serve_peer(
         return;
     }
     let (reply, response) = mpsc::sync_channel(1);
-    let deadline = Instant::now() + wait;
+    let budget = wait.for_request(&body);
+    let deferred = is_deferred_job(&body);
+    let command = body["params"]["command"].as_str().map(str::to_owned);
+    let deadline = Instant::now() + budget;
     // Stamped once authenticated: a request belongs to the generation it arrived in.
     let generation = generation.load(Ordering::Acquire);
     let authority = Arc::new(RequestAuthority::default());
@@ -1133,10 +1210,19 @@ fn serve_peer(
             break;
         }
         let Some(wait) = authority.next_wait(deadline) else {
+            // A deferred job publishes only through its commit grant, which now refuses, so it is
+            // safe to say nothing changed. Prefer an answer the editor sent just in time. Other
+            // requests may already be running on the editor thread: close without a reply so the
+            // client reports `no_reply` and inspects before retrying.
+            if deferred {
+                let answer = response.try_recv().unwrap_or_else(|_| expired_reply(command.as_deref(), budget));
+                let _ = peer.send(&deferred_reply(answer, deadline, command.as_deref(), budget));
+            }
             break;
         };
         match response.recv_timeout(wait) {
             Ok(response) => {
+                let response = if deferred { deferred_reply(response, deadline, command.as_deref(), budget) } else { response };
                 let _ = peer.send(&response);
                 break;
             }
@@ -1248,6 +1334,63 @@ mod tests {
         let timeout = IO_TIMEOUT / 2;
         let _client = Connection::connect(endpoint.port, &endpoint.token, request.clone(), timeout)?;
         assert_eq!(endpoint.requests.recv_timeout(timeout).unwrap().body, request);
+        Ok(())
+    }
+
+    /// Every deadline answer to a deferred job carries the command and `details.wait_s`, also
+    /// when the editor noticed the expiry first; other answers pass through unchanged (#794).
+    #[test]
+    fn deferred_deadline_answers_carry_the_wait() {
+        let wait = Duration::from_secs(600);
+        let generic = failed_reply(&Failure::new(ErrorCode::Cancelled, "The live request expired or disconnected before the editor received it"));
+        let past = Instant::now() - Duration::from_millis(1);
+        let replaced = deferred_reply(generic.clone(), past, Some(pcbcraft_engine::CHECK_DESIGN), wait);
+        assert_eq!(replaced["code"], "cancelled");
+        assert_eq!(replaced["details"]["wait_s"], 600);
+        assert!(replaced["error"].as_str().unwrap().contains(pcbcraft_engine::CHECK_DESIGN));
+        let future = Instant::now() + wait;
+        assert_eq!(deferred_reply(generic, future, Some(pcbcraft_engine::CHECK_DESIGN), wait)["details"], json!({}));
+        let result = json!({"result": {"total": 0}});
+        assert_eq!(deferred_reply(result.clone(), past, Some(pcbcraft_engine::CHECK_DESIGN), wait), result);
+        let busy = failed_reply(&Failure::new(ErrorCode::Busy, "A design check is already running"));
+        assert_eq!(deferred_reply(busy.clone(), past, Some(pcbcraft_engine::CHECK_DESIGN), wait), busy);
+    }
+
+    /// A design check is held for the deferred wait, not the short command wait (#794).
+    #[test]
+    fn deferred_jobs_outlast_the_command_wait() -> io::Result<()> {
+        let waits = Waits { command: Duration::from_millis(100), deferred: Duration::from_secs(30) };
+        let endpoint = LiveControl::start_with_waits(&egui::Context::default(), waits)?;
+        let body = json!({"method": "engine.execute", "params": {"command": pcbcraft_engine::CHECK_DESIGN, "params": {}}});
+        let mut client = Connection::connect(endpoint.port, &endpoint.token, body, Duration::from_secs(10))?;
+        let request = endpoint.requests.recv_timeout(Duration::from_secs(2)).unwrap();
+        thread::sleep(waits.command * 3);
+        assert!(!request.expired());
+        request.answer(Ok(json!({"total": 0})));
+        assert_eq!(client.receive(4096)?.unwrap()["result"]["total"], 0);
+        Ok(())
+    }
+
+    /// An expired deferred job gets a typed `cancelled` reply; an expired ordinary request, which
+    /// may already have run, is closed without one so the client reports `no_reply` (#794).
+    #[test]
+    fn expired_deferred_jobs_get_a_typed_reply() -> io::Result<()> {
+        let waits = Waits { command: Duration::from_millis(200), deferred: Duration::from_secs(1) };
+        let endpoint = LiveControl::start_with_waits(&egui::Context::default(), waits)?;
+        let check = json!({"method": "engine.execute", "params": {"command": pcbcraft_engine::CHECK_DESIGN, "params": {}}});
+        let mut client = Connection::connect(endpoint.port, &endpoint.token, check, Duration::from_secs(10))?;
+        let request = endpoint.requests.recv_timeout(Duration::from_secs(2)).unwrap();
+        let reply = client.receive(4096)?.expect("an expired design check must get a reply");
+        assert_eq!(reply["code"], "cancelled");
+        assert_eq!(reply["details"]["wait_s"], 1);
+        assert!(reply["error"].as_str().unwrap().contains(pcbcraft_engine::CHECK_DESIGN));
+        assert!(request.expired());
+        assert!(!request.authority.grant_commit(request.deadline + Duration::from_secs(60)), "an expired job must not publish");
+
+        let inspect = json!({"method": "project.inspect", "params": {}});
+        let mut client = Connection::connect(endpoint.port, &endpoint.token, inspect, Duration::from_secs(10))?;
+        let _request = endpoint.requests.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(client.receive(4096).map_or(true, |reply| reply.is_none()), "an ordinary request closes without a reply");
         Ok(())
     }
 
