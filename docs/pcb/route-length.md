@@ -39,9 +39,9 @@ The reply carries `revision` and `route_length` with `version` 1, `board`,
 | `layers` | One row per copper layer in stackup order, top first: `layer`, `name`, `length_nm`, `tracks`, `arcs`. |
 | `tracks`, `arcs`, `vias` | Counts on the net. |
 | `via_barrels` | One row per contacted layer pair: `layers` (upper, lower), `vias`, `length_nm`. Each via counts once, between its outermost contacted layers. |
-| `unspanned_vias` | Vias contacted on fewer than two layers, so no barrel is in use. |
-| `barrel_length_nm`, `with_vias_nm` | Barrel total and track length plus barrels; `null` when a distance is unknown. |
-| `reasons` | Why a barrel length is `null`. |
+| `unspanned_vias` | Vias contacted on fewer than two layers, so no barrel is in use. Not reliable when `reasons` names the copper-object cap or a refused contact, because via contacts are then unresolved. |
+| `barrel_length_nm`, `with_vias_nm` | Barrel total and track length plus barrels; `null` when a distance is unknown or via contacts are unresolved. |
+| `reasons` | Why a barrel length is `null`: an unspecified stackup distance, the copper-object cap, or a contact the copper model refuses. |
 | `notes` | Facts that did not stop the measurement, such as unfilled zones. |
 
 `path` has a `status`:
@@ -53,7 +53,7 @@ The reply carries `revision` and `route_length` with `version` 1, `board`,
   order from `from` to `to`, up to 1000, with `object_total`) and `stubs`.
 - `not_connected`: no routed copper joins the pads.
 - `ambiguous`: the length is not unique. Copper outside the path joins two of
-  its points (a second route or a duplicated segment), or the path, a stub or
+  its points (a second route, or a duplicated or overlapping collinear segment), or the path, a stub or
   the pads touch a filled same-net zone, or the pads are joined only through a
   pour.
 - `unsupported`: the copper model refuses a contact it cannot place, such as a
@@ -62,7 +62,7 @@ The reply carries `revision` and `route_length` with `version` 1, `board`,
 Every status other than `measured` carries `reasons` and no lengths.
 
 Each stub is copper that leaves the path at an interior junction: `offset_nm`
-(path length from `from` to the junction), `length_nm`, `barrel_length_nm`,
+(distance along the path from `from` to the junction: track and arc length plus the heights of known via barrels crossed before it, unlike the path's barrel-free `length_nm`; an unknown barrel counts zero), `length_nm`, `barrel_length_nm`,
 `pads` it reaches, and `objects` (up to 32, with `object_total`). Up to 100
 stubs are listed, with `stub_total` and `stubs_omitted`.
 

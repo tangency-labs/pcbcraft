@@ -71,8 +71,8 @@ built into a resistive tree, each load's current is accumulated back through
 the shared trunk, and every segment reports the current it actually carries
 under both plating bounds. The model's boundaries are explicit, never silent:
 
-- **Parallel copper paths** — two routes between the same points, or shallow
-  fan-outs that overlap — share current in a way a tree cannot split, and the
+- **Parallel copper paths** — two routes between the same points, shallow
+  fan-outs that overlap, or collinear tracks overlapping over a length — share current in a way a tree cannot split, and the
   net reports `unsupported` with that reason.
 - **Zone copper** joins as an ideal equipotential node through the fill's
   contact lists; fill the zones before analyzing — authored zones without a

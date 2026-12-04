@@ -99,8 +99,9 @@ fn add_height(total: Option<i64>, height: Option<i64>) -> Option<i64> {
 
 /// The whole net's routed length: tracks and arcs per layer, via count and the
 /// barrel span of every via between its outermost contacted layers, grouped by
-/// layer pair. A capped net still reports its tracks and vias, but its contacts —
-/// and therefore barrel spans — are unresolved and named in `reasons`.
+/// layer pair. A capped net still reports its tracks and vias. When the cap or a
+/// refused contact leaves contacts unresolved, the refusal is named in `reasons`
+/// and the barrel totals are `null`; track lengths stay numeric.
 fn net_report(topology: &Topology, layers: &[(Uuid, String)]) -> Value {
     let mut totals: BTreeMap<Uuid, LayerTotals> = BTreeMap::new();
     for track in &topology.tracks {
@@ -129,13 +130,18 @@ fn net_report(topology: &Topology, layers: &[(Uuid, String)]) -> Value {
         span.0 += 1;
         span.1 = add_height(span.1, height);
     }
-    if topology.capped {
-        reasons.push(format!("the net has more than {} copper objects, so via contacts are not resolved", graph::MAX_NET_COPPER));
+    // A refused contact (or the cap) can leave a via layer unjoined, so the spans and
+    // the unspanned count are incomplete: name the refusal and leave the totals unknown.
+    let contacts_resolved = topology.refusals().is_empty();
+    if !contacts_resolved {
+        reasons.extend(topology.refusals().iter().cloned());
+        reasons.push("some copper contacts are unresolved, so via barrel totals are unknown".into());
     }
     if spans.values().any(|(_, length)| length.is_none()) {
         reasons.push("a via barrel's layer distance is unspecified in the stackup".into());
     }
-    let barrel_length = if topology.capped { None } else { spans.values().try_fold(0_i64, |total, (_, length)| length.map(|length| total + length)) };
+    let barrel_length =
+        if contacts_resolved { spans.values().try_fold(0_i64, |total, (_, length)| length.map(|length| total + length)) } else { None };
     let barrel_rows: Vec<Value> = spans
         .iter()
         .map(|((upper, lower), (count, length))| {
@@ -334,7 +340,7 @@ fn path_report(topology: &mut Topology, from: &str, to: &str, layers: &[(Uuid, S
     if parallel {
         return Ok(unmeasured(
             "ambiguous",
-            vec!["parallel copper joins two points of the path, so the routed length between the pads is not unique".into()],
+            vec!["parallel or overlapping copper joins two points of the path, so the routed length between the pads is not unique".into()],
         ));
     }
     let path_objects: Vec<Uuid> = steps.iter().map(|(index, _)| topology.edges[edges[*index].2].object).fold(Vec::new(), |mut objects, object| {

@@ -856,6 +856,62 @@ fn clamp_to_sweep(arc: &ArcGeometry, angle: f64) -> f64 {
     if shortest(angle, start) <= shortest(angle, end) { start } else { end }
 }
 
+/// The two boundaries of a positive-length overlap between two collinear straight
+/// tracks, on the first track's core; `None` for any other pair, including collinear
+/// tracks that only touch end to end.
+fn collinear_overlap(
+    left: &crate::board::clearance::Object,
+    right: &crate::board::clearance::Object,
+    tracks: &BTreeMap<Uuid, &Track>,
+) -> Option<[Point; 2]> {
+    let straight = |item: &crate::board::clearance::Object| item.name.parse::<Uuid>().ok().and_then(|id| tracks.get(&id).copied());
+    let (first, second) = (straight(left)?, straight(right)?);
+    let (dx, dy) = ((first.end.x_nm - first.start.x_nm) as f64, (first.end.y_nm - first.start.y_nm) as f64);
+    let length = dx.hypot(dy);
+    if length == 0. {
+        return None;
+    }
+    let mut along = [0.; 2];
+    for (slot, point) in along.iter_mut().zip([second.start, second.end]) {
+        let (px, py) = ((point.x_nm - first.start.x_nm) as f64, (point.y_nm - first.start.y_nm) as f64);
+        if (dx * py - dy * px).abs() / length > CENTERLINE_MEET_NM {
+            return None;
+        }
+        *slot = (dx * px + dy * py) / (length * length);
+    }
+    let (low, high) = (along[0].min(along[1]).max(0.), along[0].max(along[1]).min(1.));
+    if (high - low) * length <= CENTERLINE_MEET_NM {
+        return None;
+    }
+    let at = |t: f64| Point { x_nm: first.start.x_nm + (t * dx).round() as i64, y_nm: first.start.y_nm + (t * dy).round() as i64 };
+    Some([at(low), at(high)])
+}
+
+/// The node of a point on one straight track's core: its endpoint within coordinate
+/// tolerance, otherwise a split recorded at the point's projection.
+fn straight_node(
+    builder: &mut Builder,
+    item_index: usize,
+    item: &crate::board::clearance::Object,
+    tracks: &BTreeMap<Uuid, &Track>,
+    point: Point,
+) -> Result<usize, CommandError> {
+    let id = item.name.parse::<Uuid>().map_err(|_| CommandError::InvalidParams("copper identity".into()))?;
+    let track = tracks.get(&id).ok_or_else(|| CommandError::InvalidParams("unknown copper identity".into()))?;
+    let layer = item.layers[0];
+    for end in [track.start, track.end] {
+        let (dx, dy) = ((point.x_nm - end.x_nm) as f64, (point.y_nm - end.y_nm) as f64);
+        if dx.hypot(dy) <= CENTERLINE_MEET_NM {
+            return Ok(builder.node(NodeKey::Point { layer, x: end.x_nm, y: end.y_nm }));
+        }
+    }
+    let (dx, dy) = ((track.end.x_nm - track.start.x_nm) as f64, (track.end.y_nm - track.start.y_nm) as f64);
+    let parameter = ((point.x_nm - track.start.x_nm) as f64 * dx + (point.y_nm - track.start.y_nm) as f64 * dy) / (dx * dx + dy * dy);
+    let node = builder.node(NodeKey::Point { layer, x: point.x_nm, y: point.y_nm });
+    builder.splits.entry(item_index).or_default().push(Split { parameter, node });
+    Ok(node)
+}
+
 /// Join one overlapping same-net item pair at a shared contact point.
 ///
 /// The contact sits at the contours' shared point. A track or arc with an end
@@ -876,6 +932,17 @@ fn join_pair(
     let ((left_point, right_point), witness_gap, parallel_pair) = junction(left, right, tracks, arcs);
     if parallel_pair {
         builder.refusal("a pair of copper objects crosses at two junctions, forming parallel copper paths");
+        return Ok(());
+    }
+    // Collinear straight tracks that overlap over a length share that whole span:
+    // join both of its boundaries, so the overlapped copper surfaces as parallel paths
+    // instead of one contact that leaves part of a track dangling as a stub.
+    if let Some(boundaries) = collinear_overlap(left, right, tracks) {
+        for point in boundaries {
+            let first = straight_node(builder, a, &geometry.items[a], tracks, point)?;
+            let second = straight_node(builder, b, &geometry.items[b], tracks, point)?;
+            builder.join(first, second);
+        }
         return Ok(());
     }
     let contact_node = |builder: &mut Builder, item_index: usize| -> Result<Option<usize>, CommandError> {

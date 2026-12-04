@@ -349,3 +349,55 @@ fn serpentine_of_thousands_of_segments_measures_exactly() {
     assert_eq!(path["objects"].as_array().unwrap().len(), 1000);
     assert_eq!(path["stub_total"], 0);
 }
+
+/// A track duplicating part of a path segment overlaps it over a length: both
+/// overlap boundaries join, so the duplicate is parallel copper and the path is
+/// ambiguous rather than measured with the duplicate as a stub.
+#[test]
+fn collinear_overlap_on_the_path_is_ambiguous() {
+    let (mut session, from, to, target, _) = routed_path();
+    let layer = copper_layers(&session)[0];
+    let (a, b) = (center(&session, &from), center(&session, &to));
+    let low = a.y_nm - 3_000_000;
+    let span = b.x_nm - a.x_nm;
+    route(&mut session, layer, &[Point { x_nm: a.x_nm + span / 4, y_nm: low }, Point { x_nm: a.x_nm + 3 * span / 4, y_nm: low }]);
+    let reply = measure(&mut session, &target, Some((&from, &to))).unwrap();
+    let path = &reply["route_length"]["path"];
+    assert_eq!(path["status"], "ambiguous", "{path}");
+    assert!(path["reasons"][0].as_str().unwrap().contains("overlapping"));
+}
+
+/// A refused contact leaves via contacts unresolved: the net totals name the
+/// refusal and report no barrel total, while track lengths stay numeric.
+#[test]
+fn refused_contacts_leave_barrel_totals_unknown() {
+    let mut session = routed_fixture();
+    let board = view(&session).target.board;
+    let layer = copper_layers(&session)[0];
+    known_thickness(&mut session, board);
+    let (_, pads, target) = net_pads(&session);
+    let (a, b) = (pads[0].2, pads[2].2);
+    let middle = Point { x_nm: (a.x_nm + b.x_nm) / 2, y_nm: a.y_nm };
+    let arc = json!({
+        "id": uuid::Uuid::from_u128(0x726c656e_0000_4000_8000_000000000002),
+        "layer": layer, "width_nm": 200_000, "center": middle, "start": a, "end": b, "direction": "clockwise"
+    });
+    // A chord crossing the semicircle twice is a contact the model refuses.
+    let radius = ((b.x_nm - a.x_nm) / 2) as f64;
+    let chord_y = middle.y_nm - 4_000_000;
+    let half_chord = (radius * radius - 4_000_000_f64 * 4_000_000_f64).sqrt() as i64;
+    let chord_start = Point { x_nm: middle.x_nm - half_chord - 500_000, y_nm: chord_y };
+    let chord_end = Point { x_nm: middle.x_nm + half_chord + 500_000, y_nm: chord_y };
+    session
+        .apply(ADD_VIA, &json!({"board":board,"target":target,"at":chord_start,"via_diameter_nm":500_000,"via_drill_nm":300_000,"expected_revision":session.revision()}))
+        .unwrap();
+    route(&mut session, layer, &[chord_start, chord_end]);
+    session.apply(crate::board::arc::SET_ARCS, &json!({"board":board,"arcs":[arc],"expected_revision":session.revision()})).unwrap();
+    let reply = measure(&mut session, &target, None).unwrap();
+    let totals = &reply["route_length"]["totals"];
+    let reasons = totals["reasons"].to_string();
+    assert!(reasons.contains("parallel copper paths") && reasons.contains("unresolved"), "{reasons}");
+    assert!(totals["barrel_length_nm"].is_null());
+    assert!(totals["with_vias_nm"].is_null());
+    assert!(nm(&totals["length_nm"]) > 0);
+}
