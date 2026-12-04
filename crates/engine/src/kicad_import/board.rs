@@ -3464,6 +3464,18 @@ mod tests {
         let mut back = route(*layers.last().unwrap());
         back["expected_revision"] = session.revision().into();
         session.apply(board::track::ADD_TRACKS, &back).expect("the area forbids only the front layer");
+
+        // One edit adding both kinds: in a via-only area the back-layer track is legal, but
+        // the via its layer change places at the last vertex is not.
+        let via_only = source.replace("(tracks not_allowed)", "(tracks allowed)");
+        let mut session = crate::Session::default();
+        session.open_snapshot(import(super::super::import(SCHEMATIC, "Via keepout route").unwrap(), &via_only).unwrap().project);
+        let layers: Vec<_> = session.project().unwrap().boards().next().unwrap().setup().unwrap().copper_stack().map(|layer| layer.layer).collect();
+        let mut mixed = route(*layers.last().unwrap());
+        mixed["layer_changes"] = serde_json::json!([{"at": 1, "layer": layers[0]}]);
+        mixed["expected_revision"] = session.revision().into();
+        let error = session.apply(board::track::ADD_TRACKS, &mixed).unwrap_err().to_string();
+        assert!(error.starts_with("This via would enter") && error.contains("rule area Track and via exclusion"), "{error}");
     }
 
     /// #922: only areas restricting the added kind of copper count toward the keepout
