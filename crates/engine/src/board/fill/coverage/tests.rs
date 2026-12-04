@@ -257,7 +257,7 @@ fn cancellation_does_not_scan_the_rest_of_the_foreign_islands() {
         })
     };
     let mut budget = Budget::new(1, Some(&canceled));
-    assert!(matches!(prove(islands(), GND, &material, bounds(&material).unwrap(), &mut budget), Err(Stop::Unavailable(_))));
+    assert!(matches!(prove(islands(), GND, &material, material.bounds_nm().unwrap(), &mut budget), Err(Stop::Unavailable(_))));
     assert_eq!(consumed.get(), 2);
     assert_eq!(budget.remaining_candidates, MAX_SCANNED_ISLANDS);
     assert_eq!(budget.remaining_booleans, 1);
