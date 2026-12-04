@@ -8,6 +8,8 @@ use serde_json::{Map, Value, json};
 
 use crate::{Dialog, PcbApp, editor_layout::HostId};
 
+const PIN_REMAP: (&str, Option<&str>, Option<&str>) = ("library_pin_remap", Some("Remap symbol pins"), None);
+
 /// The open dialog as live clients see it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DialogReport {
@@ -143,7 +145,7 @@ fn describe(dialog: &Dialog) -> Option<(&'static str, Option<&'static str>, Opti
         Dialog::LibraryProperties(..) => ("library_properties", Some("Library Properties"), None),
         Dialog::LibraryArray(_) => ("library_array", Some("Create Array"), None),
         Dialog::LibraryCourtyard(_) => ("library_courtyard", Some("Generate Courtyard"), None),
-        Dialog::LibraryPinRemap(_) => ("library_pin_remap", Some("Remap symbol pins"), None),
+        Dialog::LibraryPinRemap(_) => PIN_REMAP,
         Dialog::LibraryPinTable(_) => ("library_pin_table", Some("Pin table preview"), None),
         Dialog::LibraryPinList(_) => ("library_pin_list", Some("Pin table"), Some("library_pin_list:cancel")),
         Dialog::LibraryPublish(_) => ("library_publish", None, None),
@@ -170,6 +172,12 @@ impl PcbApp {
     pub(crate) fn dialog_report(&self) -> Option<DialogReport> {
         let (kind, title, dismiss) = describe(&self.dialog)?;
         Some(DialogReport { kind, title, window: self.dialog_host().0, dismiss })
+    }
+
+    /// Report the pin remap review that will open in the main window after preflight passes.
+    pub(crate) fn pin_remap_dialog_report(&self) -> DialogReport {
+        let (kind, title, dismiss) = PIN_REMAP;
+        DialogReport { kind, title, window: self.views.main.0, dismiss }
     }
 
     /// What holds live commands: an open dialog (unless `dialog_exempt`, for a command that acts
