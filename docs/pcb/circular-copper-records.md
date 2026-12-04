@@ -54,7 +54,10 @@ geometry without chord substitution. Contact tests and spatial bounds include
 the end projected onto the start circle as well as the authored round end.
 Via inspection resolves derived `net` and
 `connected_to_pad` across arcs while retaining authored `net_assignment`,
-`assignment_mode` and registry `net_state`.
+`assignment_mode` and registry `net_state`. Each inspected arc reports the same
+derived `net`, `net_status` and `connected_to_pad` as straight tracks (see
+[resolved nets of routed copper](../automation/board-commands.md#resolved-nets-of-routed-copper));
+leave them out when sending inspected arcs back to `pcb.set_arc_tracks`.
 
 PCB Layout draws circular tracks with bounded screen-space sampling and supports
 pan, zoom, Fit, and layer visibility. If the board also contains saved teardrop

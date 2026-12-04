@@ -79,29 +79,72 @@ impl BoardView<'_> {
         if self.vias().is_empty() {
             return Vec::new();
         }
-        let membership = self.copper_with_nets();
-        let pad_islands: BTreeSet<_> = membership.as_ref().map(|(copper, _)| copper.pads.values().copied().collect()).unwrap_or_default();
-        self.vias()
-            .iter()
-            .map(|via| {
-                let mut value = via.inspect();
-                value["assignment_mode"] = json!(if via.net_assignment.is_some() { "explicit" } else { "automatic" });
-                value["net_state"] = json!(via.net_assignment.map(|a| self.project().via_net_state(a)).unwrap_or("automatic"));
-                match &membership {
-                    Ok((copper, nets)) => {
-                        value["net"] = json!(nets.get(&via.id));
-                        value["connected_to_pad"] = json!(copper.vias.get(&via.id).is_some_and(|island| pad_islands.contains(island)));
-                    }
-                    Err(error) => {
-                        value["net"] = Value::Null;
-                        value["connected_to_pad"] = Value::Null;
-                        value["geometry_error"] = json!(error);
-                    }
-                }
-                value
-            })
-            .collect()
+        self.inspect_routed().vias
     }
+
+    /// Inspect tracks, circular arcs and vias with their resolved copper nets from one island
+    /// pass, so a board inspection resolves connectivity once. Each record gains `net` (the
+    /// island's display net or null), `net_status` and `connected_to_pad`; vias also report
+    /// `assignment_mode` and `net_state`. `net_status` is `resolved` when `net` is set,
+    /// `conflict` when the island's contacts name two or more nets, `unresolved` when an
+    /// explicit via assignment on it targets an inactive net, and `none` when it reaches no net.
+    /// Unsupported geometry such as teardrops leaves the derived fields null, sets `net_status`
+    /// to `geometry_error` and reports the error, while keeping every authored field.
+    /// A board with no routed copper resolves nothing.
+    pub fn inspect_routed(self) -> RoutedInspection {
+        let (tracks, arcs, vias) = (self.tracks(), self.arc_tracks(), self.vias());
+        if tracks.is_empty() && arcs.is_empty() && vias.is_empty() {
+            return RoutedInspection::default();
+        }
+        let membership = self.copper_presentation(false);
+        let pad_islands: BTreeSet<_> = membership.as_ref().map(|p| p.copper.pads.values().copied().collect()).unwrap_or_default();
+        let resolve = |mut value: Value, id: Uuid| {
+            match &membership {
+                Ok(presentation) => {
+                    let net = presentation.names.get(&id);
+                    value["net"] = json!(net);
+                    value["net_status"] = json!(match (net, presentation.net_gaps.get(&id)) {
+                        (Some(_), _) => "resolved",
+                        (None, Some(gap)) => gap.as_str(),
+                        (None, None) => "none",
+                    });
+                    value["connected_to_pad"] = json!(presentation.copper.island_for(&id).is_some_and(|island| pad_islands.contains(&island)));
+                }
+                Err(error) => {
+                    value["net"] = Value::Null;
+                    value["net_status"] = json!("geometry_error");
+                    value["connected_to_pad"] = Value::Null;
+                    value["geometry_error"] = json!(error);
+                }
+            }
+            value
+        };
+        RoutedInspection {
+            tracks: tracks.iter().map(|track| resolve(track.inspect(), track.id)).collect(),
+            arcs: arcs.iter().map(|arc| resolve(json!(arc), arc.id)).collect(),
+            vias: vias
+                .iter()
+                .map(|via| {
+                    let mut value = via.inspect();
+                    value["assignment_mode"] = json!(if via.net_assignment.is_some() { "explicit" } else { "automatic" });
+                    value["net_state"] = json!(via.net_assignment.map(|a| self.project().via_net_state(a)).unwrap_or("automatic"));
+                    resolve(value, via.id)
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Board inspection rows for routed copper, each carrying its resolved net; see
+/// [`BoardView::inspect_routed`].
+#[derive(Default)]
+pub struct RoutedInspection {
+    /// Straight track records in stable ID order.
+    pub tracks: Vec<Value>,
+    /// Circular arc track records in stable ID order.
+    pub arcs: Vec<Value>,
+    /// Via records in stable ID order.
+    pub vias: Vec<Value>,
 }
 
 /// Give a via placed without a chosen net the net of the authored zones containing its centre.
@@ -228,3 +271,6 @@ pub(super) fn node_membership_with_arcs(project: &Project, items: super::track::
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod routed_tests;

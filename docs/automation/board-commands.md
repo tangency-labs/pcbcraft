@@ -192,6 +192,28 @@ Standalone via net intent uses `pcb.add_via` with optional `target`, or
 revision-checked GUI transactions. See [via net assignments](../pcb/via-net-assignments.md)
 for target qualification, inspection and unresolved-state behavior.
 
+## Resolved nets of routed copper
+
+Tracks carry no net of their own: their net follows from the copper they touch.
+Board inspection reports it on every record in `tracks`, `arcs` and `vias`,
+from the same copper islands that resolve via nets, computed once per board:
+
+- `net`: the island's display net name, or null.
+- `net_status`: `resolved` when `net` is set; `none` when the island reaches no
+  net (floating copper, or pads without a net); `conflict` when the island's pads,
+  board assignments or via targets name two or more nets (a short, which
+  `pcb.check_design` reports in full); `unresolved` when an explicit
+  [via net assignment](../pcb/via-net-assignments.md) on the island targets a
+  net that is not active; `geometry_error` when the board's copper cannot be
+  resolved yet, such as with saved teardrops, with the reason in `geometry_error`.
+  Only `resolved` sets `net`; the inspection never picks one net for a conflict.
+- `connected_to_pad`: whether the island reaches a pad, or null with a
+  `geometry_error`.
+
+These fields are derived and read-only. `pcb.set_arc_tracks` takes the exact
+record fields only, so leave them out when sending inspected arcs back, or take
+the records from its dry-run `arc_tracks.before` list.
+
 ## Footprint moves and dragged tracks
 
 `pcb.set_footprint_transform` and `pcb.align_footprints` carry the ends of tracks
@@ -207,9 +229,10 @@ that moves them:
               "start": {"x_nm": 1000000, "y_nm": 1000000}, "end": {"x_nm": 0, "y_nm": 2000000}}]}}
 ```
 
-Each entry has the shape of a track in the board inspection, with its committed
-ends, in track-ID order. Identity, layer and width never change; tracks carry no
-net of their own, so the net comes from board connectivity. `count` is the total
+Each entry has the stored fields of a track in the board inspection, with its
+committed ends, in track-ID order. Identity, layer and width never change. The
+entry leaves out the [resolved net](#resolved-nets-of-routed-copper); read the
+board back for it. `count` is the total
 number of dragged tracks. The list stops at 256 entries (`truncated: true` when
 more moved); read the board back for the rest. A move that drags nothing, or an
 unchanged transform that makes no edit, reports `count: 0` and an empty list.
