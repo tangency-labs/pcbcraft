@@ -775,7 +775,7 @@ For the new layer/stackup foundation, use `describe_command` with
 `pcb.initialize_board_setup` and `pcb.set_board_setup`. A board made by
 `pcb.create_board` without `setup` has no copper layers yet, and its reply's
 `next` field names `pcb.initialize_board_setup`; initialize before adding tracks,
-zones or footprints. Existing technical layers, such as Board Outline, keep their
+zones or footprints that require a stackup. Existing technical layers, such as Board Outline, keep their
 IDs. On a project with no
 footprints, initialize with any even `copper_layers` from 2 through 64 and the current
 `expected_revision`. With existing footprints, also pass

@@ -3,8 +3,9 @@
 ## Creating a board
 
 `pcb.create_board` adds the project's first board. Without `setup` the board has
-only its Board Outline layer and no copper, so tracks, zones and footprint
-placement are not available yet. Its reply then carries `next`:
+only its Board Outline layer and no copper. Initialize the setup before adding
+tracks, zones or footprints that require a stackup. Simple footprints can be
+placed before initialization. The reply carries `next`:
 `{"command":"pcb.initialize_board_setup","board":"<board uuid>","reason":"..."}`,
 also when `inspect: false` reduces the reply to the revision. Call
 `pcb.initialize_board_setup` with an even `copper_layers` count from 2 through 64

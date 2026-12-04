@@ -126,8 +126,8 @@ impl Session {
         Ok(())
     }
 
-    /// Name the step the open project's board still needs before tracks, zones or footprint
-    /// placement, for the `next` field of a `pcb.create_board` reply. A board created without
+    /// Name the step the board needs before using copper layers, for the `next` field of a
+    /// `pcb.create_board` reply. A board created without
     /// `setup` has only its Board Outline layer and no copper. Returns `None` when there is no
     /// board or it already has a setup, such as one adopted through `setup` at creation.
     pub fn create_board_next(&self) -> Option<Value> {
@@ -137,7 +137,7 @@ impl Session {
             json!({
                 "command": crate::INITIALIZE_BOARD_SETUP,
                 "board": target.board,
-                "reason": "the board has no copper layers yet; initialize its setup before adding tracks, zones or footprint placements",
+                "reason": "the board has no copper layers yet; initialize its setup before adding tracks, zones or footprints that require a stackup",
             })
         })
     }

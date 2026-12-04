@@ -52,8 +52,8 @@ creates the project and its board in one undoable action, used by New PCB on Hom
 `pcb.create_board` adds the first board to an existing project, optionally taking
 its name and requiring the current revision. A second creation is refused.
 Without `setup` the new board has no copper layers, only its Board Outline layer:
-`pcb.initialize_board_setup` is the next step before tracks, zones or footprint
-placement, and the reply's `next` field names it. Initializing keeps the Board
+the reply's `next` field names `pcb.initialize_board_setup`, which is required
+before adding tracks, zones or footprints that require a stackup. Initializing keeps the Board
 Outline layer's ID and those of other existing technical layers. See
 [board commands](../automation/board-commands.md#creating-a-board).
 Opening the PCB workspace alone does not create physical state. The empty-state
