@@ -539,7 +539,7 @@ impl Item {
     /// Create an original starting definition with a fresh portable identity.
     pub fn new(kind: Kind) -> Result<Self, String> {
         let mut bytes = [0_u8; 16];
-        getrandom::fill(&mut bytes).map_err(|e| e.to_string())?;
+        crate::id_entropy::fill(&mut bytes).map_err(|e| e.to_string())?;
         let id = format!("item-{}", bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>());
         let mut item = Self {
             format: FORMAT.into(),

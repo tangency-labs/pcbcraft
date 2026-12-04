@@ -386,7 +386,7 @@ pub(super) fn clipboard_hover(project: &Project, camera: &Camera, ctx: &egui::Co
 }
 
 /// Hit label text before block interiors; pin anchors retain wire-target priority on plain clicks.
-fn hit(
+pub(super) fn hit(
     project: &Project,
     camera: &Camera,
     ctx: &egui::Context,

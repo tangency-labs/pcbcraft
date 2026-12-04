@@ -745,8 +745,7 @@ fn envelope_nm(b: bounds::Bounds) -> [f64; 4] {
 /// finite-coordinate, closure, segment or work-budget checks.
 fn checked(regions: Vec<Region2>) -> Result<Regions> {
     let profiles: Vec<_> = regions.iter().map(solidcore_convert::region2).collect();
-    profile::check_regions(profiles.iter(), TOLERANCE_MM, TOLERANCE_MM)
-        .map_err(|e| GeometryError::new(ErrorCode::OperationFailed, format!("planar result: {e:?}")))?;
+    profile::check_regions(profiles.iter(), TOLERANCE_MM, TOLERANCE_MM).map_err(|refusal| refused(&profiles, refusal))?;
     checked_coordinates(regions)
 }
 
@@ -759,14 +758,62 @@ fn checked_assembled(regions: Vec<Region2>) -> Result<Regions> {
         return checked(regions);
     }
     if count > MAX_ASSEMBLED_SEGMENTS {
-        return Err(GeometryError::new(ErrorCode::OperationFailed, "assembled planar result exceeds its segment budget"));
+        return Err(GeometryError::new(
+            ErrorCode::OperationFailed,
+            format!("planar result has {count} boundary segments, more than the {MAX_ASSEMBLED_SEGMENTS} one assembled face may hold"),
+        ));
     }
     for lp in regions.iter().flat_map(Region2::loops) {
-        let profile = profile::Region2 { outer: solidcore_convert::loop2(lp), holes: Vec::new() };
-        profile::check_regions(std::iter::once(&profile), TOLERANCE_MM, TOLERANCE_MM)
-            .map_err(|e| GeometryError::new(ErrorCode::OperationFailed, format!("planar result: {e:?}")))?;
+        let profile = [profile::Region2 { outer: solidcore_convert::loop2(lp), holes: Vec::new() }];
+        profile::check_regions(profile.iter(), TOLERANCE_MM, TOLERANCE_MM).map_err(|refusal| refused(&profile, refusal))?;
     }
     checked_coordinates(regions)
+}
+
+/// Explain a refused result profile in plain words. The kernel reports several different
+/// defects as one `Budget` refusal: too many segments in all, a loop without segments, or a
+/// loop that does not close. Name the one that applies, with the size of the largest gap and
+/// where it is, so a failed fill or clearance calculation can be traced to its geometry.
+fn refused(profiles: &[profile::Region2], refusal: profile::ProfileRefusal) -> GeometryError {
+    let message = match refusal {
+        profile::ProfileRefusal::Budget => {
+            let loops: Vec<_> = profiles.iter().flat_map(profile::Region2::loops).collect();
+            let count = loops.iter().map(|lp| lp.segs.len()).sum::<usize>();
+            if count > profile::MAX_SEGMENTS {
+                format!("planar result has {count} boundary segments, more than the {} one profile may hold", profile::MAX_SEGMENTS)
+            } else if loops.iter().any(|lp| lp.segs.is_empty()) {
+                "planar result has a boundary loop without edges".to_owned()
+            } else {
+                match widest_gap(&loops) {
+                    Some((gap, [x, y])) => format!(
+                        "planar result has a boundary loop that does not close: its ends are {:.1} nm apart at ({x:.6}, {y:.6}) mm",
+                        gap * NM_PER_MM as f64
+                    ),
+                    None => "planar result has a boundary loop that does not close".to_owned(),
+                }
+            }
+        }
+        profile::ProfileRefusal::LineOrArc => "planar result has a line of no length or an arc the geometry kernel cannot build".to_owned(),
+        profile::ProfileRefusal::FreeForm => "planar result has a free-form curve of no length or with an invalid weight".to_owned(),
+    };
+    GeometryError::new(ErrorCode::OperationFailed, message)
+}
+
+/// The largest distance between one segment's end and the next segment's start, in
+/// millimetres, and the end in millimetres where it occurs. `None` when every loop is empty
+/// or gapless.
+fn widest_gap(loops: &[&profile::Loop2]) -> Option<(f64, [f64; 2])> {
+    let mut widest: Option<(f64, [f64; 2])> = None;
+    for lp in loops {
+        for (segment, next) in lp.segs.iter().zip(lp.segs.iter().cycle().skip(1)) {
+            let (end, start) = (segment.end(), next.start());
+            let gap = (start.x - end.x).hypot(start.y - end.y);
+            if gap > 0. && widest.is_none_or(|(largest, _)| gap > largest) {
+                widest = Some((gap, [end.x, end.y]));
+            }
+        }
+    }
+    widest
 }
 
 /// Point, arc and control-hull coordinates remain bounded for every result and transport.

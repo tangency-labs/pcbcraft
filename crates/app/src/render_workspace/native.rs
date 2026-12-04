@@ -660,7 +660,7 @@ impl PcbApp {
             .arrangement_dialog_host()
             .or_else(|| self.rule_dialog_host())
             .or_else(|| self.render_browse_host())
-            .or_else(|| self.report_dialog_host())
+            .or_else(|| self.window_dialog_host())
             .unwrap_or(self.views.main);
         if self.views.host == dialog_host {
             self.project_dialogs(&ctx);
@@ -695,6 +695,9 @@ impl PcbApp {
             workspace::ribbon(ui, "3D render", &["View"], &mut 0, workspace::Workspaces { entries: &entries, ..crate::WORKSPACES }, &[], |ui, _| {
                 action = workspace::ribbon_group(ui, "Board", &tools)
             });
+        if response.search {
+            self.open_command_search(ui.ctx());
+        }
         if let Some(pick) = response.workspace {
             self.pick_workspace(ui.ctx(), pick);
         }
