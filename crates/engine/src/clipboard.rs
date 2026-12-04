@@ -688,6 +688,7 @@ impl Session {
 /// The previous net registry can still name removed anchors; publication reconciles its successor.
 /// Validate zone geometry/references before omitting them with the temporary registry; the real
 /// candidate retains both, and publication rechecks zones against the reconciled identities.
+/// Matching groups also name registry nets, so the geometry check omits them too.
 pub(crate) fn validate_candidate(mut project: Project) -> Result<Project, CommandError> {
     project.prepare_no_connect_metadata().map_err(invalid)?;
     crate::board::zones::validate(&project).map_err(invalid)?;
@@ -696,6 +697,7 @@ pub(crate) fn validate_candidate(mut project: Project) -> Result<Project, Comman
     let board = Arc::make_mut(&mut geometry.board);
     board.zones.clear();
     board.pour_keepouts.clear();
+    board.matching_groups = Arc::default();
     let documents = crate::persistence::encode_documents(Arc::new(geometry)).map_err(invalid)?;
     crate::persistence::decode_documents(&documents).map_err(invalid)?;
     Ok(project)

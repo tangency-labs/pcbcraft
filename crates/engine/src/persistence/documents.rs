@@ -474,6 +474,9 @@ struct BoardDocument {
     vias: Option<Vec<crate::board::track::Via>>,
     #[serde(default, deserialize_with = "super::present")]
     test_points: Option<Vec<crate::board::test_points::Record>>,
+    /// Optional authored matching groups; accepted only under the current board headers.
+    #[serde(default, deserialize_with = "crate::board::matching_groups::stored_groups")]
+    matching_groups: Option<Vec<crate::board::matching_groups::MatchingGroup>>,
     footprints: Vec<Footprint>,
 }
 
@@ -1168,6 +1171,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             vias: None,
             arcs: None,
             test_points: None,
+            matching_groups: None,
             teardrops: None,
             baseline: None,
             footprints: vec![],
@@ -1219,6 +1223,11 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let has_island_policy = board.format == CURRENT_BOARD_FORMAT || supports_pad_overrides;
     let supports_test_points = has_island_policy || board.format == MARKED_BOARD_FORMAT;
+    // Matching groups are an optional member of every current board header (59 to 67), with no
+    // format of their own; older headers refuse them, and older builds refuse the unknown field.
+    if !has_island_policy && board.matching_groups.is_some() {
+        return Err(format!("board.json: matching_groups require board format {CURRENT_BOARD_FORMAT} or later; {} refuses them", board.format));
+    }
     let current = supports_test_points || board.format == UNMARKED_BOARD_FORMAT;
     let grouped = board.format == GROUP_BOARD_FORMAT;
     if (!supports_test_points && board.test_points.is_some()) || board.test_points.as_ref().is_some_and(Vec::is_empty) {
@@ -1923,6 +1932,10 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     crate::board::padstack::validate_board(&project_data.board).map_err(|e| format!("board.json: {e}"))?;
     crate::board::footprint_rule_area::validate_board(&project_data.board).map_err(|e| format!("board.json: {e}"))?;
     crate::board::zones::validate(project_data).map_err(|e| format!("board.json: {e}"))?;
+    if let Some(groups) = board.matching_groups {
+        Arc::make_mut(&mut project_data.board).matching_groups = Arc::new(groups);
+        crate::board::matching_groups::validate(project_data).map_err(|e| format!("board.json: {e}"))?;
+    }
     validate_watermark(&project)?;
     Ok(project)
 }
@@ -3265,6 +3278,8 @@ fn board_metadata_header(bytes: &mut impl Write, project: &Project, format: &str
 }
 
 /// Emit the optional board fields after accepted history and before the streamed arrays.
+/// Matching groups are validated against the net registry and written one group per line,
+/// only when the board has any, so boards without them keep their bytes.
 fn board_metadata_tail(bytes: &mut impl Write, project: &Project) -> Result<(), String> {
     let board = &project.board;
     if let Some(rules) = &board.rules {
@@ -3283,6 +3298,15 @@ fn board_metadata_tail(bytes: &mut impl Write, project: &Project) -> Result<(), 
     }
     if let Some(outline) = &board.outline {
         writeln!(bytes, "  \"outline\": {},", serde_json::to_string(outline).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    }
+    if !board.matching_groups.is_empty() {
+        crate::board::matching_groups::validate(project)?;
+        bytes.write_all(b"  \"matching_groups\": [\n").map_err(|error| error.to_string())?;
+        let mut first = true;
+        for group in board.matching_groups.iter() {
+            record(bytes, &mut first, group)?;
+        }
+        bytes.write_all(b"  ],\n").map_err(|error| error.to_string())?;
     }
     Ok(())
 }
