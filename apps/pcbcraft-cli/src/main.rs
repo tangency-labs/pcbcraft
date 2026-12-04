@@ -186,12 +186,19 @@ fn headless(scope: SessionScope, source: Option<&Path>, opened: Option<Opened>) 
 /// read or written with its baseline and advances only after a successful save, so the next
 /// save checks the disk against what this session wrote. A session without one (no
 /// `--project`) has no saved location. Every refusal is `unavailable` and leaves the files and
-/// `saved` as they were: a project changed on disk since it was opened or last saved, a writer
-/// lock held by another saver (not waited for), or an I/O failure.
+/// `saved` as they were: a different project than the one opened (after `project.new`, say), a
+/// project changed on disk since it was opened or last saved, a writer lock held by another
+/// saver (not waited for), or an I/O failure.
 fn save_in_place(saved: &mut Option<(Arc<Project>, Baseline)>, project: Arc<Project>) -> Result<SavedProject, Failure> {
     let Some((previous, baseline)) = saved.as_ref() else {
         return Err(Failure::new(ErrorCode::Unavailable, "This session has no saved location; use file.save_as to write a new project."));
     };
+    if !previous.same_document(&project) {
+        return Err(Failure::new(
+            ErrorCode::Unavailable,
+            "The open project is not the one this session opened; use file.save_as to write it as a new project.",
+        ));
+    }
     let (written, next) = baseline
         .save(project, Some(previous), &mut |_| Ok(()))
         .map_err(|error| Failure::new(ErrorCode::Unavailable, format!("could not save {}: {error}", baseline.path().display())))?;
@@ -572,6 +579,27 @@ mod tests {
             assert!(refused["structuredContent"]["error"]["message"].as_str().unwrap().contains("changed on disk"), "{refused}");
             assert_eq!(project_bytes(&path), external, "{encoding:?}");
             assert_eq!(pcbcraft_storage::open(&path).unwrap().name, "Desktop edit");
+        }
+    }
+
+    /// After `project.new` replaces the opened project, `file.save` is refused with
+    /// `unavailable` and the opened files keep their bytes; `file.save_as` remains the way out.
+    #[test]
+    fn headless_save_refuses_a_different_project_than_the_one_opened() {
+        for encoding in [Encoding::Json, Encoding::Zip] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = std::fs::canonicalize(dir.path()).unwrap();
+            let path = current_project(&root, encoding);
+            let mut session = headless(SessionScope::Edit, Some(path.as_path()), Some(load_project(&path, SessionScope::Edit).unwrap()));
+            let before = project_bytes(&path);
+            let params = serde_json::json!({"command": "project.new", "params": {"name": "Other"}, "inspect": false});
+            let created = pcbcraft_mcp::call_tool(&mut session, "execute", &params);
+            assert_ne!(created["isError"], true, "{created}");
+
+            let refused = save(&mut session);
+            assert_eq!(error_code(&refused), "unavailable", "{encoding:?}");
+            assert!(refused["structuredContent"]["error"]["message"].as_str().unwrap().contains("file.save_as"), "{refused}");
+            assert_eq!(project_bytes(&path), before, "{encoding:?}");
         }
     }
 

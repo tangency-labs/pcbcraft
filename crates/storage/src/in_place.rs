@@ -297,7 +297,7 @@ fn lock_archive(path: &Path) -> Result<File, String> {
 
 /// Serialize writers using a persistent sibling lock. Stage, flush, check the destination again,
 /// then atomically publish. Preserve Unix permissions on replacement and leave an unchanged file
-/// untouched. `expected` is the archive's bytes at the baseline, or `None` for a new archive; a
+/// untouched; the lock is taken before that check, so a held lock refuses even an unchanged save. `expected` is the archive's bytes at the baseline, or `None` for a new archive; a
 /// mismatch refuses the save before anything is replaced.
 fn publish(path: &Path, expected: Option<&[u8]>, bytes: &[u8], after_staging: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
     let verify = || {
@@ -311,11 +311,12 @@ fn publish(path: &Path, expected: Option<&[u8]>, bytes: &[u8], after_staging: im
         }
         Ok(())
     };
+    // Take the writer lock first, so an unchanged save is refused under contention too.
+    let _lock = lock_archive(path)?;
     if expected == Some(bytes) {
         return verify();
     }
     let parent = path.parent().ok_or("Project file has no parent directory")?;
-    let _lock = lock_archive(path)?;
 
     let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
     staged.write_all(bytes).and_then(|()| staged.as_file().sync_all()).map_err(|error| format!("Could not stage project: {error}"))?;

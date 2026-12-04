@@ -107,3 +107,21 @@ fn save_refuses_a_project_changed_on_disk() {
         assert_eq!(tree(&path), external, "{encoding:?}");
     }
 }
+
+/// A writer lock held by another saver refuses even an unchanged archive save, at once and
+/// without touching the archive.
+#[test]
+fn held_lock_refuses_an_unchanged_archive_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("project.pc");
+    let (snapshot, baseline) = published(&path, Encoding::Zip);
+    let before = tree(&path);
+    let other = crate::open_archive_save_lock(&path).unwrap();
+    other.try_lock().unwrap();
+    let refused = baseline.save(snapshot.clone(), Some(&snapshot), &mut |_| Err("a refused save must not stage".to_owned())).unwrap_err();
+    assert!(refused.contains("lock"), "{refused}");
+    assert_eq!(tree(&path), before);
+    drop(other);
+    baseline.save(snapshot.clone(), Some(&snapshot), &mut |_| Err("an unchanged save must not stage".to_owned())).unwrap();
+    assert_eq!(tree(&path), before);
+}

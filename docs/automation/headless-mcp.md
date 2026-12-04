@@ -289,8 +289,10 @@ and leaves the files as they were; use `file.save_as` to keep the session's
 edits elsewhere. The session does not hold the project's save lock while it runs:
 it takes the lock only while opening and while each save checks the files and
 publishes them, and fails at once rather than waiting when another writer holds
-it. A session started without `--project` has no saved location, so `file.save`
-returns `unavailable`. `file.save_as` also returns `unavailable` until the session
+it, even for a save with nothing to write. After `project.new` replaces the opened
+project, `file.save` returns `unavailable` instead of writing the new project over
+the opened one; use `file.save_as`. A session started without `--project` has no
+saved location, so `file.save` returns `unavailable`. `file.save_as` also returns `unavailable` until the session
 has a project, for example after `project.new`.
 
 #### Save a headless copy
