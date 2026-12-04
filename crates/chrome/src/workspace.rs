@@ -1428,6 +1428,22 @@ pub fn floating_card_width(
     floating_card_body(ui, id, title, area, collapsed, right, width, None, add)
 }
 
+/// Anchor a sized workspace card with a named collapse/expand action in either orientation.
+#[allow(clippy::too_many_arguments)]
+pub fn named_floating_card_width(
+    ui: &Ui,
+    id: egui::Id,
+    title: &str,
+    area: Rect,
+    collapsed: bool,
+    right: bool,
+    width: f32,
+    header: &str,
+    add: impl FnOnce(&mut Ui),
+) -> (Rect, bool) {
+    floating_card_body(ui, id, title, area, collapsed, right, width, Some(header), add)
+}
+
 /// Share the layout and collapse response between ordinary and named floating cards.
 #[allow(clippy::too_many_arguments)]
 fn floating_card_body(

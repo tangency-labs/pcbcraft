@@ -14,7 +14,10 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Weak},
+};
 use uuid::Uuid;
 
 /// A whole-layer plane-net expectation. Changing it never creates or retargets copper.
@@ -522,6 +525,94 @@ fn validate_net(registry: &Registry, net: Uuid, allow_historical: bool) -> Resul
     }
 }
 
+/// Process-local cache basis for active reference net names and lineage. It retains neither a
+/// project snapshot nor a graph and cannot be used as electrical authority or serialized.
+#[derive(Debug)]
+pub struct ReferenceNetBasis {
+    board: super::view::BoardTarget,
+    registry: Weak<Registry>,
+    components: Weak<BTreeMap<u64, crate::PartInstance>>,
+    sheets: Weak<Vec<crate::sheets::SchematicSheet>>,
+}
+
+impl ReferenceNetBasis {
+    /// Compare authored inputs, not the disposable graph caches (which a board-only edit can
+    /// invalidate in a project with named nets). An expired old input is conservatively different.
+    pub fn is_current(&self, board: BoardView<'_>) -> bool {
+        let project = board.project();
+        self.board == board.target
+            && self.registry.as_ptr() == Arc::as_ptr(&project.net_registry)
+            && self.components.as_ptr() == Arc::as_ptr(&project.components)
+            && (self.sheets.as_ptr() == Arc::as_ptr(&project.sheets)
+                || self.sheets.upgrade().is_some_and(|previous| {
+                    previous.len() == project.sheets.len()
+                        && previous.iter().zip(project.sheets.iter()).all(|(old, new)| {
+                            old.sheet_id == new.sheet_id
+                                && old.sheet_name == new.sheet_name
+                                && old.occurrence_id == new.occurrence_id
+                                && Arc::ptr_eq(&old.symbols, &new.symbols)
+                                && Arc::ptr_eq(&old.wires, &new.wires)
+                                && Arc::ptr_eq(&old.junctions, &new.junctions)
+                                && Arc::ptr_eq(&old.labels, &new.labels)
+                                && Arc::ptr_eq(&old.net_labels, &new.net_labels)
+                                && Arc::ptr_eq(&old.subsheets, &new.subsheets)
+                        })
+                }))
+    }
+}
+
+/// The current display name of an eligible registered net, not a derived or historical target.
+#[derive(Clone, Copy, Debug)]
+pub struct ReferenceNetName<'a> {
+    pub id: Uuid,
+    pub name: &'a str,
+}
+
+/// A manual reference net choice attested against the current branch identities. This belongs
+/// to the view, not the board's saved per-binding reviews.
+#[derive(Debug)]
+pub struct ManualReferenceNet {
+    id: Uuid,
+    registry: Weak<Registry>,
+    branches: Vec<Uuid>,
+    resolution: Option<[u8; 32]>,
+}
+
+impl ManualReferenceNet {
+    /// The exact chosen UUID, never a followed successor.
+    pub fn id(&self) -> Uuid {
+        self.id
+    }
+
+    /// Capture an active selection without resolving or following any historical UUID.
+    pub fn choose(board: BoardView<'_>, id: Uuid) -> Option<Self> {
+        let registry = &board.project().net_registry;
+        matches!(net_state(registry, id), Some(State::Active {})).then(|| {
+            let (branches, resolution) = manual_branch_evidence(registry, id);
+            Self { id, registry: Arc::downgrade(registry), branches, resolution }
+        })
+    }
+
+    /// Retain an active choice only if its resolution is unchanged and no new meaningful branch
+    /// appeared. Undo can remove branches; advance the local attestation so redo needs a new choice.
+    pub fn retain(&mut self, board: BoardView<'_>) -> bool {
+        let registry = &board.project().net_registry;
+        if self.registry.as_ptr() == Arc::as_ptr(registry) {
+            return true;
+        }
+        if !matches!(net_state(registry, self.id), Some(State::Active {})) {
+            return false;
+        }
+        let (branches, resolution) = manual_branch_evidence(registry, self.id);
+        if resolution != self.resolution || branches.iter().any(|id| self.branches.binary_search(id).is_err()) {
+            return false;
+        }
+        self.branches = branches;
+        self.registry = Arc::downgrade(registry);
+        true
+    }
+}
+
 /// Explicit resolution retires the chosen branch in favor of the revived UUID. The branch can
 /// itself be a merge result, so do not require it to be a direct descendant of that UUID.
 fn resolution(record: &Record) -> Option<(&SourceCapture, &[Uuid])> {
@@ -552,6 +643,22 @@ fn add_resolution(digest: &mut Option<Sha256>, parent: Uuid, branch: Uuid, captu
     digest.update(branch.as_bytes());
     digest.update(capture.capture_id.as_bytes());
     digest.update(capture.content_digest.as_bytes());
+}
+
+/// Keep manual choices across disappearing direct branches as before, but not across resolution
+/// changes skipped between observations. Storage and transient selection use the same records.
+fn manual_branch_evidence(registry: &Registry, parent: Uuid) -> (Vec<Uuid>, Option<[u8; 32]>) {
+    let mut branches = Vec::new();
+    let mut resolutions = None;
+    for (id, branch, chosen) in net_history(registry, parent) {
+        if branch {
+            branches.push(id);
+        }
+        if let Some(capture) = chosen {
+            add_resolution(&mut resolutions, parent, id, capture);
+        }
+    }
+    (branches, resolutions.map(|digest| digest.finalize().into()))
 }
 
 /// Collect branch and resolution evidence without keeping all registry edges or rebuilding a graph.
@@ -635,7 +742,49 @@ fn branch_fingerprints(registry: &Registry) -> BTreeMap<Uuid, String> {
     digests.into_iter().filter_map(|(parent, digest)| digest.finish().map(|hash| (parent, hash))).collect()
 }
 
+/// Project one active registry record through the same shared schematic display graph.
+fn reference_record_name<'a>(project: &'a crate::Project, record: &Record) -> Option<&'a str> {
+    let electrical = project.borrowed_electrical_connectivity();
+    record
+        .anchors()
+        .filter_map(|anchor| project.anchor_endpoint(anchor))
+        .find_map(|endpoint| electrical.overview_net_index(endpoint))
+        .and_then(|index| electrical.borrowed_net_name(index))
+}
+
 impl<'a> BoardView<'a> {
+    /// Capture the source of active names without walking a graph or retaining its snapshot.
+    pub fn reference_net_basis(self) -> ReferenceNetBasis {
+        let project = self.project();
+        ReferenceNetBasis {
+            board: self.target,
+            registry: Arc::downgrade(&project.net_registry),
+            components: Arc::downgrade(&project.components),
+            sheets: Arc::downgrade(&project.sheets),
+        }
+    }
+
+    /// Enumerate active, exact reference nets. Names use the shared electrical display cache;
+    /// even a missing display label cannot hide a registered net or make it ineligible.
+    pub fn reference_net_names(self) -> impl Iterator<Item = ReferenceNetName<'a>> + 'a {
+        let project = self.project();
+        project
+            .net_registry
+            .records
+            .iter()
+            .filter(|record| matches!(record.state, State::Active {}))
+            .map(move |record| ReferenceNetName { id: record.id, name: reference_record_name(project, record).unwrap_or("Unresolved net") })
+    }
+
+    /// Resolve a reported UUID without walking the registry. The shared graph and its lookup
+    /// caches may initialize, so snapshot report workers use this rather than painted controls.
+    pub fn reference_net_name(self, net: Uuid) -> Option<&'a str> {
+        let project = self.project();
+        let records = &project.net_registry.records;
+        let record = &records[records.binary_search_by_key(&net, |record| record.id).ok()?];
+        matches!(record.state, State::Active {}).then(|| reference_record_name(project, record)).flatten()
+    }
+
     /// Borrow authored intent for this board, without inferring connections or promoting a net.
     pub fn reference_intent(self) -> &'a ReferenceIntent {
         self.project().board.reference_intent.intent()

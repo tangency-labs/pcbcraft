@@ -378,6 +378,11 @@ fn call_editor_with_commit_limit(
             if let Some(failure) = editor.refusal_failure(id) {
                 return Err(failure);
             }
+            // The native host dispatches this through its deferred worker, never through the
+            // synchronous editor fallback. Headless Session::execute remains available.
+            if id == pcbcraft_engine::board::reference_check::CHECK {
+                return Err(crate::backend::needs_live_editor("`pcb.check_reference_copper` (deferred native worker)"));
+            }
             if matches!(id, pcbcraft_engine::UNFILL_ZONES | pcbcraft_engine::REFILL_ZONES) {
                 check_deferred_version(id, params)?;
             }

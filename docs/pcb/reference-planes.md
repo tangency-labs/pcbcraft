@@ -16,8 +16,10 @@ Confirmation does not fill copper or certify connectivity. The editor follows it
 
 For automation use `pcb.preview_plane_zone`, then `pcb.apply_plane_zone` with the same board, layer, options and expected revision plus the returned acceptance value. The review is tied to the current opening and source; it is not reusable across sessions or revisions. See [native project storage](../formats/native-project-storage.md#current-board-records) for the persisted records and [ordinary zones](copper-zone-outlines.md) for editing and refill.
 
-## Inspect retained zones with headless MCP
+## Inspect retained zones in Layout or through MCP
 
-Use `pcb.check_reference_copper` with the board ID, a straight track ID, the expected revision, and exactly one of a saved `profile` or explicit `references` with `above`, `below`, or both. An explicit side is an object with `layer` and `net` IDs. The only supported method is `zone_fill`, also the default.
+In the native editor, select one straight track and open **Layout → Analyze → Reference copper**. Choose a saved profile or a temporary layer and net, then **Check reference copper**. Reveal a reported range on the selected reference layer without changing the selected track. After a board edit or repour, run the check again before relying on its earlier evidence.
 
-An evaluated row projects the track footprint onto the named layer. A known zone-free layer needs no refill; a layer with zones requires current retained fill. Pending describes the observed state, not a future verdict. Suppressed, failed, or unresolved fill is not evidence that copper is absent. Reported bounds and component witnesses describe the modeled retained regions, not terminal continuity or high-frequency return. This command is headless-only until the desktop checker and publication path are wired.
+Use `pcb.check_reference_copper` in native live or headless MCP with the board ID, a straight track ID, the expected revision, and exactly one of a saved `profile` or explicit `references` with `above`, `below`, or both. An explicit side is an object with `layer` and `net` IDs. The only supported method is `zone_fill`, also the default.
+
+An evaluated row projects the track footprint onto the named layer. A known zone-free layer needs no refill; a layer with zones requires current retained fill. Pending describes the observed state, not a future verdict. Suppressed, failed, or unresolved fill is not evidence that copper is absent. Reported bounds and component witnesses describe the modeled retained regions, not terminal continuity or high-frequency return. The browser does not provide this inspection card or its native worker. The check does not analyze finished openings or transitions.

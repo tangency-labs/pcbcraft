@@ -165,6 +165,55 @@ impl FootprintCache {
     }
 }
 
+/// Validated view-only inspections to paint over the current board. Disposable previews use none.
+#[derive(Default)]
+pub(super) struct Overlays<'a> {
+    pub(super) drc: &'a [(Point, bool)],
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) reference: Option<crate::board_reference_check::Location>,
+}
+
+/// Project the engine's outward-rounded AABB through the shared camera. Sorting the projected
+/// corners preserves the same bounds when the board is viewed from below.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn reference_range_rect(camera: &Camera, canvas: Rect, bounds_nm: [f64; 4]) -> Rect {
+    let [left, top, right, bottom] = bounds_nm;
+    let a = camera.screen(Point { x_nm: left as i64, y_nm: top as i64 }, canvas);
+    let b = camera.screen(Point { x_nm: right as i64, y_nm: bottom as i64 }, canvas);
+    Rect::from_two_pos(a, b)
+}
+
+/// The referenced authored zone is a separate outline, never a selection or the geometry of the
+/// gap. Trace its outer ring and holes without adding edit handles or changing hit-testing.
+#[cfg(not(target_arch = "wasm32"))]
+fn paint_reference_location(
+    painter: &egui::Painter,
+    camera: &Camera,
+    canvas: Rect,
+    board: BoardView<'_>,
+    location: crate::board_reference_check::Location,
+) {
+    let tokens = pcbcraft_chrome::Tokens::get();
+    if let Some(id) = location.zone
+        && let Some(zone) = board.zones().iter().find(|zone| zone.id == id && zone.layer == location.layer)
+    {
+        for ring in std::iter::once(&zone.points).chain(&zone.holes) {
+            let points = ring.iter().map(|&point| camera.screen(point, canvas)).collect();
+            painter.add(egui::Shape::closed_line(points, egui::Stroke::new(2.5, tokens.accent)));
+        }
+    }
+    // Outline the box without filling it or marking a point: matching copper can lie inside it.
+    let bounds = reference_range_rect(camera, canvas, location.bounds_nm);
+    if canvas.intersects(bounds) {
+        let color = match location.marker {
+            crate::board_reference_check::Marker::Finding => tokens.error,
+            crate::board_reference_check::Marker::MaterialWitness => tokens.accent,
+        };
+        painter.rect_stroke(bounds, 0., egui::Stroke::new(3.5, tokens.board_canvas), egui::StrokeKind::Middle);
+        painter.rect_stroke(bounds, 0., egui::Stroke::new(1.5, color), egui::StrokeKind::Middle);
+    }
+}
+
 /// Select footprints by click or directional marquee; preview one footprint transform at a time.
 /// Empty-space primary drags and secondary drags box-select visible footprint bounds; Shift adds
 /// and Ctrl/Command toggles against the captured selection. A box clamps to the canvas and commits
@@ -184,6 +233,7 @@ impl FootprintCache {
 /// Eligible pad presses take priority over owner/track picks, and idle Shift+Space cycles
 /// through the visible selectable items at the pointer.
 /// `navigation_enabled` grants pan and zoom alone, so an unfocused pane follows the pointer.
+/// Inspection overlays are paint-only; they cannot select an object or take canvas input.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn show(
     ui: &mut Ui,
@@ -202,7 +252,7 @@ pub(super) fn show(
     grid_style: pcbcraft_chrome::grid::Style,
     label: &str,
     inspection: &[pcbcraft_engine::board::correspondence::Source],
-    markers: &[(Point, bool)],
+    overlays: Overlays<'_>,
     unit: pcbcraft_chrome::units::Unit,
 ) -> Interaction {
     let circular = !project.arc_tracks().is_empty();
@@ -867,11 +917,15 @@ pub(super) fn show(
         }
     }
     paint_openings(&p, openings);
-    for (at, focused) in markers {
+    for (at, focused) in overlays.drc {
         let at = camera.screen(*at, rect);
         if rect.contains(at) {
             board::drc_marker(&p, at, *focused);
         }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(location) = overlays.reference {
+        paint_reference_location(&p, camera, rect, project, location);
     }
     if let Some((window, crossing, hits, released)) = marquee
         && let Some(drag) = &state.box_drag
@@ -1910,6 +1964,79 @@ mod tests {
     use super::*;
     use pcbcraft_engine::board::definition::CircularNpth;
 
+    /// A reference overlay is the reported box, not filled evidence or a midpoint marker. Only
+    /// the exact other-net zone is traced, with its hole and no edit handles, in either view orientation.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn reference_range_paints_unfilled_bounds_and_exact_zone_rings() {
+        use crate::board_reference_check::Location;
+        use serde_json::json;
+
+        let mut h = crate::tests::fill_harness();
+        let session = &mut h.state_mut().session;
+        let board = session.project().unwrap().boards().next().unwrap();
+        let target = board.target;
+        let (zone, layer) = (board.zones()[0].id, board.zones()[0].layer);
+        let hole =
+            [[3_000_000, 1_000_000], [4_000_000, 1_000_000], [4_000_000, 2_000_000], [3_000_000, 2_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+        session
+            .execute(
+                pcbcraft_engine::board::zones::SET_ZONE,
+                &json!({"board":target.board,"expected_revision":session.revision(),"zone":zone,"holes":[hole]}),
+            )
+            .unwrap();
+        let board = session.project().unwrap().board_view(target).unwrap();
+        let location = Location {
+            bounds_nm: [2_000_000., 500_000., 5_000_000., 2_500_000.],
+            layer,
+            zone: Some(zone),
+            marker: crate::board_reference_check::Marker::Finding,
+        };
+        let canvas = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 700.));
+        let uncovered = Rect::from_min_max(egui::pos2(200., 0.), egui::pos2(700., 640.));
+        for mirrored in [false, true] {
+            let mut camera = Camera::board();
+            camera.set_mirrored(mirrored);
+            camera.set_uncovered(canvas, uncovered);
+            let frame = reference_range_rect(&camera, Rect::ZERO, location.frame_bounds_nm(board));
+            assert!(camera.frame_bounds(frame));
+            assert!(board.zones()[0].points.iter().all(|&point| uncovered.contains(camera.screen(point, canvas))));
+            assert!(uncovered.contains_rect(reference_range_rect(&camera, canvas, location.bounds_nm)));
+            for local in [
+                Location { marker: crate::board_reference_check::Marker::MaterialWitness, ..location },
+                Location { zone: None, ..location },
+                Location { layer: uuid::Uuid::nil(), ..location },
+            ] {
+                assert_eq!(local.frame_bounds_nm(board), location.bounds_nm);
+            }
+            let focus = reference_range_rect(&camera, Rect::ZERO, location.bounds_nm);
+            assert!(camera.frame_bounds(focus));
+            let first = camera.screen(Point { x_nm: 2_000_000, y_nm: 500_000 }, canvas);
+            let last = camera.screen(Point { x_nm: 5_000_000, y_nm: 2_500_000 }, canvas);
+            assert_eq!(first.x > last.x, mirrored);
+            let expected = Rect::from_two_pos(first, last);
+            assert!(expected.is_positive() && uncovered.contains_rect(expected));
+
+            let ctx = egui::Context::default();
+            let output = ctx.run_ui(egui::RawInput { screen_rect: Some(canvas), ..Default::default() }, |ui| {
+                paint_reference_location(&ui.painter().with_clip_rect(canvas), &camera, canvas, board, location);
+            });
+            let shapes: Vec<_> = output.shapes.iter().filter(|shape| shape.clip_rect == canvas).map(|shape| &shape.shape).collect();
+            let rings: Vec<_> = std::iter::once(&board.zones()[0].points)
+                .chain(&board.zones()[0].holes)
+                .map(|ring| ring.iter().map(|&point| camera.screen(point, canvas)).collect::<Vec<_>>())
+                .collect();
+            assert!(
+                matches!(shapes.as_slice(), [egui::Shape::Path(outer), egui::Shape::Path(hole), egui::Shape::Rect(back), egui::Shape::Rect(front)]
+                if outer.closed && hole.closed && outer.points == rings[0] && hole.points == rings[1]
+                && outer.fill == egui::Color32::TRANSPARENT && hole.fill == egui::Color32::TRANSPARENT
+                && back.fill == egui::Color32::TRANSPARENT && front.fill == egui::Color32::TRANSPARENT
+                && back.rect == expected && front.rect == expected)
+            );
+            output.drop_without_applying_deltas();
+        }
+    }
+
     /// Crossing includes the visible edge of a physical graphic, while enclosure requires
     /// its full width rather than only its centerline.
     #[test]
@@ -2090,7 +2217,7 @@ mod tests {
                     pcbcraft_chrome::grid::Style::Off,
                     "PCB canvas",
                     &[],
-                    &[],
+                    Overlays::default(),
                     pcbcraft_chrome::units::Unit::Mm,
                 );
                 projected = hole_circle(&opening, &camera, rect);
@@ -2176,7 +2303,7 @@ mod tests {
                     pcbcraft_chrome::grid::Style::Off,
                     "PCB canvas",
                     &[],
-                    &[],
+                    Overlays::default(),
                     pcbcraft_chrome::units::Unit::Mm,
                 );
                 center = camera.screen(opening, rect);
@@ -2314,7 +2441,7 @@ mod tests {
                 pcbcraft_chrome::grid::Style::Off,
                 "PCB canvas",
                 &[],
-                &[],
+                Overlays::default(),
                 pcbcraft_chrome::units::Unit::Mm,
             );
             let moved = |point: Point| {

@@ -1,9 +1,6 @@
 //! Board-local reference geometry queries. Capturing a job never starts or waits for a pour.
 use super::{
-    fill::{
-        Fill, FillObservation, ProblemKind,
-        coverage::{self, Coverage},
-    },
+    fill::{Fill, FillObservation, ProblemKind, coverage},
     reference_intent::{ReferenceBinding, ReferenceBindingState, ReferenceTarget},
     track::Track,
     view::{BoardTarget, BoardView},
@@ -21,7 +18,10 @@ use uuid::Uuid;
 #[cfg(test)]
 mod tests;
 
-pub use super::reference_intent::ReferenceSide as Side;
+pub use super::{
+    fill::coverage::{Coverage, Finding, FindingKind, MatchingComponent, Method, State},
+    reference_intent::ReferenceSide as Side,
+};
 
 /// Check geometric evidence for a straight track against a saved profile or explicit references.
 pub const CHECK: &str = "pcb.check_reference_copper";

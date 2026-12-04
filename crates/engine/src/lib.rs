@@ -3556,9 +3556,9 @@ pub fn replaces_project(id: &str) -> bool {
 
 /// Whether the synchronous command must stay out of live editor automation. Live hosts omit
 /// these commands from discovery and refuse them before work. A dedicated desktop worker can
-/// still run a library check or reference check on an immutable capture.
+/// still run a library check on an immutable capture.
 pub fn headless_only(id: &str) -> bool {
-    matches!(id, kicad_import::IMPORT | library::check::CHECK | board::reference_check::CHECK)
+    matches!(id, kicad_import::IMPORT | library::check::CHECK)
 }
 
 /// Every command there is.
