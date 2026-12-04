@@ -202,19 +202,13 @@ fn violation(kind: Kind, message: String, a: (&str, &Contour), b: (&str, &Contou
 }
 
 /// Mark the middle of the gap between a hole and a circular copper sweep. The hole core is
-/// its centre or, for a slot, its cap-centre segment; the nearest centreline points are found
-/// by alternating projections between that segment and the sweep, then each is moved out to
-/// its own boundary (drill edge and copper edge). Overlapping boundaries still give the
-/// midpoint of those two edge points, which lies inside the overlap.
+/// its centre or, for a slot, its cap-centre segment. [`nearest_segment_arc_pair`] finds the
+/// nearest centreline points, then each is moved out to its own boundary (drill edge and
+/// copper edge). Overlapping boundaries still give the midpoint of those two edge points,
+/// which lies inside the overlap.
 fn arc_gap_midpoint(hole: &Contour, arc: &ArcGeometry) -> Point {
     let core = hole.vertices();
-    let (a, b) = (as_f64(core[0]), as_f64(core[1]));
-    let mut p = ((a.0 + b.0) / 2., (a.1 + b.1) / 2.);
-    let mut q = nearest_on_arc(arc, p);
-    for _ in 0..8 {
-        p = nearest_on_segment(a, b, q);
-        q = nearest_on_arc(arc, p);
-    }
+    let (p, q) = nearest_segment_arc_pair(as_f64(core[0]), as_f64(core[1]), arc);
     let (dx, dy) = (q.0 - p.0, q.1 - p.1);
     let length = dx.hypot(dy);
     if length == 0. {
@@ -224,6 +218,49 @@ fn arc_gap_midpoint(hole: &Contour, arc: &ArcGeometry) -> Point {
     let drill = (p.0 + ux * hole.radius, p.1 + uy * hole.radius);
     let copper = (q.0 - ux * arc.half_width(), q.1 - uy * arc.half_width());
     Point { x_nm: ((drill.0 + copper.0) / 2.).round() as i64, y_nm: ((drill.1 + copper.1) / 2.).round() as i64 }
+}
+
+/// The nearest pair `(on segment a–b, on the sweep's centreline)`, chosen directly from every
+/// place the minimum can occur: segment ends projected onto the sweep, sweep ends projected
+/// onto the segment, the segment's closest approach to the circle when its angle lies inside
+/// the sweep, and segment–circle crossings inside the sweep (distance zero). Ties keep the
+/// first candidate in that order, so the result is deterministic.
+fn nearest_segment_arc_pair(a: (f64, f64), b: (f64, f64), arc: &ArcGeometry) -> ((f64, f64), (f64, f64)) {
+    let (cx, cy) = arc.center();
+    let radius = arc.radius();
+    let on_circle = |p: (f64, f64)| {
+        let (dx, dy) = (p.0 - cx, p.1 - cy);
+        let distance = dx.hypot(dy);
+        (distance > 0. && arc.contains_angle(dy.atan2(dx))).then(|| (cx + dx / distance * radius, cy + dy / distance * radius))
+    };
+    let mut candidates = vec![(a, nearest_on_arc(arc, a)), (b, nearest_on_arc(arc, b))];
+    for end in [as_f64(arc.start_point()), as_f64(arc.end_point())] {
+        candidates.push((nearest_on_segment(a, b, end), end));
+    }
+    let foot = nearest_on_segment(a, b, (cx, cy));
+    if let Some(q) = on_circle(foot) {
+        candidates.push((foot, q));
+    }
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let length = dx * dx + dy * dy;
+    if length > 0. {
+        // |a + t·d − c|² = R² as a quadratic in t.
+        let (fx, fy) = (a.0 - cx, a.1 - cy);
+        let half_b = fx * dx + fy * dy;
+        let discriminant = half_b * half_b - length * (fx * fx + fy * fy - radius * radius);
+        if discriminant >= 0. {
+            for t in [(-half_b - discriminant.sqrt()) / length, (-half_b + discriminant.sqrt()) / length] {
+                let crossing = (a.0 + t * dx, a.1 + t * dy);
+                if (0. ..=1.).contains(&t)
+                    && let Some(q) = on_circle(crossing)
+                {
+                    candidates.push((crossing, q));
+                }
+            }
+        }
+    }
+    let squared = |(p, q): &((f64, f64), (f64, f64))| (q.0 - p.0).powi(2) + (q.1 - p.1).powi(2);
+    candidates.into_iter().reduce(|best, next| if squared(&next) < squared(&best) { next } else { best }).unwrap_or((a, nearest_on_arc(arc, a)))
 }
 
 /// The point of the sweep's centreline nearest `p`: the radial projection when its angle
@@ -281,5 +318,13 @@ mod tests {
         let slot = Contour::capsule(at(10_500_000, -1_000_000), at(10_500_000, 1_000_000), 150_000.);
         let marker = violation(Kind::HoleToCopper, String::new(), ("hole", &slot), ("arc", &copper)).at;
         assert!((marker.x_nm - 10_225_000).abs() <= 2 && marker.y_nm.abs() <= 2, "{marker:?}");
+        // A slot centred on the arc's centre: the gap is between (0, 9) and (0, 10) mm.
+        let slot = Contour::capsule(at(0, -9_000_000), at(0, 9_000_000), 150_000.);
+        let marker = violation(Kind::HoleToCopper, String::new(), ("hole", &slot), ("arc", &copper)).at;
+        assert_eq!(marker, at(0, 9_525_000));
+        // A slot crossing the sweep's chord: the gap is about 0.316 mm beyond its (5, 8) mm end.
+        let slot = Contour::capsule(at(-5_000_000, 8_000_000), at(5_000_000, 8_000_000), 150_000.);
+        let marker = violation(Kind::HoleToCopper, String::new(), ("hole", &slot), ("arc", &copper)).at;
+        assert!((marker.x_nm - 5_163_245).abs() <= 2 && (marker.y_nm - 8_261_191).abs() <= 2, "{marker:?}");
     }
 }
