@@ -132,6 +132,20 @@ fn crosses(area: Box2, a: Point, b: Point) -> bool {
     low < high
 }
 
+/// Whether the point lies inside the outline `edges` by the even-odd rule, so a concave notch
+/// or a cutout counts as outside. Edges of every outline drawing take part together, so an
+/// outline drawn as separate segments still encloses its area.
+fn inside(edges: &[(Point, Point)], x: f64, y: f64) -> bool {
+    let mut inside = false;
+    for &(a, b) in edges {
+        let (ax, ay, bx, by) = (a.x_nm as f64, a.y_nm as f64, b.x_nm as f64, b.y_nm as f64);
+        if (ay > y) != (by > y) && x < ax + (y - ay) * (bx - ax) / (by - ay) {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
 /// Everything a candidate reference box is tested against.
 struct Scene {
     obstacles: Vec<Obstacle>,
@@ -143,7 +157,7 @@ struct Scene {
 
 impl Scene {
     /// Whether a reference of `footprint` on the given side may occupy `area`: inside the board
-    /// outline without crossing it, at least `gap` from every same-side or through-hole land
+    /// outline (not in a concave notch or cutout) without crossing it, at least `gap` from every same-side or through-hole land
     /// (including the footprint's own), and not covering another same-side reference.
     fn clear(&self, footprint: &str, bottom: bool, area: Box2) -> bool {
         if let Some(edge) = self.edge_bounds
@@ -152,6 +166,11 @@ impl Scene {
             return false;
         }
         if self.edges.iter().any(|&(a, b)| crosses(area, a, b)) {
+            return false;
+        }
+        // A box that crosses no edge lies wholly on one side of the outline, so its center
+        // tells whether it sits in a concave notch or a cutout instead of on the board.
+        if !self.edges.is_empty() && !inside(&self.edges, (area[0] as f64 + area[2] as f64) / 2.0, (area[1] as f64 + area[3] as f64) / 2.0) {
             return false;
         }
         !self.obstacles.iter().any(|obstacle| {

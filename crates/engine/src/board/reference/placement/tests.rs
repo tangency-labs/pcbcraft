@@ -178,6 +178,19 @@ fn edge_crossing_ignores_touching() {
     assert!(!crosses(area, Point { x_nm: 20, y_nm: 0 }, Point { x_nm: 20, y_nm: 10 }));
 }
 
+/// A box in a concave notch of the outline crosses no edge and lies within the outline's bounds,
+/// yet is off the board; boxes on the board, including one touching an edge, stay clear.
+#[test]
+fn a_concave_notch_is_off_the_board() {
+    let corners = [(0, 0), (10, 0), (10, 10), (6, 10), (6, 4), (0, 4)].map(|(x_nm, y_nm)| Point { x_nm, y_nm });
+    let edges = (0..corners.len()).map(|i| (corners[i], corners[(i + 1) % corners.len()])).collect();
+    let scene = Scene { obstacles: Vec::new(), edge_bounds: Some([0, 0, 10, 10]), edges, gap: 0 };
+    assert!(!scene.clear("footprint-1", false, [1, 6, 3, 8]), "the notch is outside");
+    assert!(scene.clear("footprint-1", false, [7, 6, 9, 8]));
+    assert!(scene.clear("footprint-1", false, [1, 1, 3, 3]));
+    assert!(scene.clear("footprint-1", false, [6, 5, 8, 7]), "touching the notch edge is allowed");
+}
+
 /// Parse a footprint address used by these tests.
 fn parse(id: &str) -> u64 {
     crate::schematic::wiring::parse_id(id, "footprint-").unwrap()
