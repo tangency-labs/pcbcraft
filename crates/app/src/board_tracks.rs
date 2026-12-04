@@ -1381,7 +1381,11 @@ pub(super) fn interact(
     }
     if let Some(segment) = &mut state.segment {
         out.consumed = true;
-        let release = if segment.held { pointer_release(response, PointerButton::Primary) } else { None };
+        // A D placement can cross the toolkit's drag threshold between press and
+        // release. It still belongs to this canvas and uses the released coordinate.
+        let primary = PointerButton::Primary;
+        let placed_by_mouse = response.clicked_by(primary) || response.drag_stopped_by(primary);
+        let release = if segment.held || placed_by_mouse { pointer_release(response, primary) } else { None };
         let offset = release.or(pointer).filter(|_| !segment.placing).map_or_else(
             || segment.stop.as_ref().map_or(segment.offset, |stop| stop.target),
             |pointer| {
@@ -1401,7 +1405,7 @@ pub(super) fn interact(
             state.preparation.cancel();
             return out;
         }
-        let drop_requested = !segment.placing && (released || !segment.held && response.clicked());
+        let drop_requested = !segment.placing && (released || !segment.held && response.clicked_by(primary));
         if !segment.placing && (offset != segment.offset || drop_requested) {
             if state.preparation.ready() {
                 let (paths, vias) = state.preparation.drag_displacements();
@@ -1421,17 +1425,23 @@ pub(super) fn interact(
             segment.placing = true;
         }
         let refusal = state.preparation.refusal();
-        if segment.placing
+        let offset = if segment.placing
             && (offset == segment.offset || segment.stop.as_ref().is_some_and(|stop| stop.target == offset))
             && (segment.free || state.preparation.collisions.is_empty())
             && let Some(reason) = refusal
         {
-            // A lock or unsupported operation cannot be fixed by shortening this drop.
-            segment.placing = false;
+            // A refusal without obstacle geometry has no boundary to search. Finish at
+            // the verified preview if possible. Free requires the exact requested point.
+            let clear = segment.stop.as_mut().map_or(segment.last_clear, ClearanceStop::finish_at_clear);
+            if segment.free || clear == (0, 0) || clear == segment.offset {
+                out.error = Some(reason.to_owned());
+                state.segment = None;
+                state.preparation.cancel();
+                return out;
+            }
             segment.boundary = None;
-            out.error = Some(reason.to_owned());
-        }
-        let offset = if segment.free {
+            clear
+        } else if segment.free {
             offset
         } else if let Some(stop) = &mut segment.stop {
             stop.advance(offset, segment.offset, &segment.ends, state.preparation.ready(), refusal.is_some(), &state.preparation.collisions)
@@ -1460,8 +1470,14 @@ pub(super) fn interact(
         if commit && let Some(drop) = &mut segment.drop {
             commit = drop.settle(ui, offset, &segment.geometry, segment.slide);
         }
-        if segment.ends.is_empty() && offset != (0, 0) {
-            segment.placing = false;
+        if segment.placing && segment.ends.is_empty() && offset != (0, 0) {
+            // An anchored or incompatible selection can fail before a preview job exists.
+            if out.error.is_none() {
+                out.error = segment.ends_at(offset).err().map(|error| error.to_string());
+            }
+            state.segment = None;
+            state.preparation.cancel();
+            return out;
         }
         if commit || changed {
             if segment.ends.is_empty() {

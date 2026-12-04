@@ -220,8 +220,9 @@ edit before changing its policy.
   the gesture displace eligible through vias and carry their attached ends.
 
 Release a held drag on the canvas or click to finish a **D** drag. PCBcraft
-validates that position even when the preview is still calculating. Each placement
-is one undo step. Esc cancels, and **M** translates the selection.
+validates the release position even if the pointer moves while the mouse button is
+down. When a lock or fixed connection prevents placement, the drag ends and the
+status bar reports the reason. Each placement is one undo step. Esc cancels, and **M** translates the selection.
 
 Highlight collisions, Free drag, Stop at clearance and Shove can leave pours
 enabled. Zone fills update from the new board revision. Walkaround

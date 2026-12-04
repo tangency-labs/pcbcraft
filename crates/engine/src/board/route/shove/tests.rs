@@ -1252,6 +1252,43 @@ fn connected_diagonal_drag_preserves_the_neighbors_remote_return() {
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
 }
 
+/// A short connected return leaves overlapping rounded ends at separate fixed stations.
+/// Repeated drags retain that contact without moving the far leg.
+#[test]
+fn connected_drag_preserves_overlapping_stationary_return_caps() {
+    let mut s = board();
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let points = [p(0, 0), p(371_272, 0), p(868_631, 497_359), p(868_631, 2_095_981), p(1_006_646, 2_233_996), p(1_732_896, 2_233_996)];
+    add(&mut s, points.to_vec(), 250_000);
+    let tracks: Vec<_> = points.windows(2).map(|leg| view(&s).tracks().iter().find(|t| t.start == leg[0] && t.end == leg[1]).unwrap().id).collect();
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+
+    for (mode, clearance, overlap) in [("highlight", false, false), ("highlight", true, false), ("highlight", false, true), ("shove", false, false)] {
+        for offset in [50_000, 75_000] {
+            let start = p(points[1].x_nm - offset, points[1].y_nm);
+            let end = p(points[2].x_nm, points[2].y_nm + offset);
+            let params = json!({
+                "tracks":[
+                    {"track":tracks[1],"start":start,"end":end},
+                    {"track":tracks[0],"start":points[0],"end":start},
+                    {"track":tracks[2],"start":end,"end":points[3]},
+                ],
+                "mode":mode,
+                "allow_clearance_violations":clearance,
+                "allow_copper_collisions":overlap,
+                "expected_revision":s.revision(),
+            });
+            s.apply(crate::RESHAPE_TRACKS, &params).unwrap();
+            let board = view(&s);
+            assert!(board.tracks().iter().any(|t| t.id == tracks[1] && t.start == start && t.end == end));
+            assert!(board.tracks().iter().any(|t| t.id == tracks[4] && t.start == points[4] && t.end == points[5]));
+        }
+        s.apply("edit.undo", &Value::Null).unwrap();
+        s.apply("edit.undo", &Value::Null).unwrap();
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    }
+}
+
 /// A direct collision is visible to highlight mode. Walkaround moves the proposed track
 /// around the fixed via and its followers, keeping the reshaped branch attached.
 #[test]

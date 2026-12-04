@@ -561,6 +561,15 @@ impl Validation {
                     }
                 }
             }
+            if old_a.kind == ObjectKind::Track
+                && old_b.kind == ObjectKind::Track
+                && retained_end_caps(old_first, old_second, first, second)
+                && old_a.contour.touches(&old_b.contour)
+                && within_contact(&a.contour, &b.contour, &old_a.contour, &old_b.contour, clearance)
+                && within_contact(&b.contour, &a.contour, &old_b.contour, &old_a.contour, clearance)
+            {
+                return true;
+            }
         }
         let split_drag = |object: &Object| self.drag_ends.contains_key(&object.name) && self.split_fragments.contains_key(&object.name);
         if split_drag(old_a) || split_drag(old_b) {
@@ -648,6 +657,26 @@ impl Validation {
         }
         source.with_objects(items)
     }
+}
+
+/// Short continuation legs can bring two distinct track ends within copper contact.
+/// Preserve that contact when both ends stay fixed and both legs still depart from it.
+fn retained_end_caps(old_a: [Point; 2], old_b: [Point; 2], new_a: [Point; 2], new_b: [Point; 2]) -> bool {
+    let departs = |end: Point, far: Point, other: Point| {
+        i128::from(far.x_nm - end.x_nm) * i128::from(other.x_nm - end.x_nm) + i128::from(far.y_nm - end.y_nm) * i128::from(other.y_nm - end.y_nm) <= 0
+    };
+    (0..2).any(|i| {
+        (0..2).any(|j| {
+            let (a, b) = (old_a[i], old_b[j]);
+            a != b
+                && a == new_a[i]
+                && b == new_b[j]
+                && departs(a, old_a[1 - i], b)
+                && departs(b, old_b[1 - j], a)
+                && departs(a, new_a[1 - i], b)
+                && departs(b, new_b[1 - j], a)
+        })
+    })
 }
 
 /// An unmodified fragment or subset preserves the clearance of the original pair.

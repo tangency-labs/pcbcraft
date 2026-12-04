@@ -3228,14 +3228,28 @@ fn segment_drag_cannot_move_a_locked_neighbor() {
     h.state_mut().run(pcbcraft_engine::SET_COPPER_LOCKED, &json!({"board":board,"tracks":[first],"locked":true,"expected_revision":revision}));
     h.run();
     let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
-    h.hover_at(at(&h, p(5_080_000)));
-    h.run();
-    h.key_press(Key::D);
-    h.run();
+    let pickup = at(&h, p(5_080_000));
     let target = at(&h, Point { x_nm: 5_080_000, y_nm: 1_270_000 });
-    click_canvas_at(&mut h, target);
-    assert!(h.state().message.as_ref().is_some_and(|message| message.contains("locked")));
-    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    let default_policy = h.state().views.active.board.tracks.drag_policy;
+    for (held, policy) in [(false, default_policy), (true, crate::board_tracks::DragPolicy::Free), (false, crate::board_tracks::DragPolicy::Stop)] {
+        h.state_mut().views.active.board.tracks.drag_policy = policy;
+        h.hover_at(pickup);
+        h.run();
+        if held {
+            h.drag_at(pickup);
+            h.hover_at(target);
+            h.run();
+            h.drop_at(target);
+        } else {
+            h.key_press(Key::D);
+            h.run();
+            click_canvas_at(&mut h, target);
+        }
+        h.run_steps(80);
+        assert!(!h.state().views.active.board.tracks.busy(), "refused {policy:?} drop still owns input");
+        assert!(h.state().message.as_ref().is_some_and(|message| message.contains("locked")));
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    }
 }
 
 /// Escape cancels a pending check without a model edit; ordinary camera navigation remains
@@ -4128,6 +4142,35 @@ fn connected_track_drags_work_after_removing_pours() {
         h.run();
         assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
     }
+}
+
+/// A placement press can move far enough to be classified as a drag and the mouse can
+/// move again in its release frame. Free must publish the actual release position once.
+#[test]
+fn free_keyboard_drag_places_at_release_after_pointer_drift() {
+    let mut h = routable();
+    h.state_mut().views.active.board.tracks.drag_policy = crate::board_tracks::DragPolicy::Free;
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let start = p(2_540_000, -5_080_000);
+    let id = add_track(&mut h, start, p(7_620_000, start.y_nm));
+    let revision = h.state().session.revision();
+    let pickup = at(&h, p(5_080_000, start.y_nm));
+    let pressed = at(&h, p(5_080_000, -6_350_000));
+    let released = at(&h, p(5_080_000, -7_620_000));
+    h.hover_at(pickup);
+    h.run();
+    h.key_press(Key::D);
+    h.run();
+    h.drag_at(pressed);
+    h.hover_at(released);
+    h.run();
+    h.event(egui::Event::PointerButton { pos: released, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.event(egui::Event::PointerMoved(pressed));
+    h.run_steps(180);
+    assert!(!h.state().views.active.board.tracks.busy(), "placement retained the pointer");
+    assert_eq!(h.state().session.revision(), revision + 1);
+    let moved = tracks(&h).into_iter().find(|track| track.id == id).unwrap();
+    assert!((moved.start.y_nm + 7_620_000).abs() < 100, "released at {released:?}, placed {:?}", moved.start);
 }
 
 /// The default warns about a nearby track and commits the exact held release,

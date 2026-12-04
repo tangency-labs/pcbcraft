@@ -88,6 +88,13 @@ impl ClearanceStop {
         }
     }
 
+    /// End the pointer sweep at its verified preview after a terminal refusal.
+    pub(super) fn finish_at_clear(&mut self) -> Offset {
+        self.settled = true;
+        self.boundary = None;
+        self.clear
+    }
+
     pub(super) fn advance(
         &mut self,
         target: Offset,
