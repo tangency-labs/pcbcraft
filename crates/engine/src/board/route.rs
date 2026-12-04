@@ -39,11 +39,16 @@ pub const DEFAULT_BUDGET: usize = 4096;
 /// The largest accepted probe budget.
 pub const MAX_BUDGET: usize = 65_536;
 
-/// Track drags use the routed-copper query. Require explicit removal of pours before a
-/// drag on a zoned board, including while an enabled pour is still pending.
-pub(super) fn check_track_drag_pours(view: super::view::BoardView<'_>) -> Result<(), CommandError> {
-    if !view.zones().is_empty() && view.zone_fill_enabled() {
-        return Err(CommandError::Unavailable("Use Remove pours before dragging tracks on a board with zones.".into()));
+/// Connected moves use routed copper. An enabled pour is relevant even if its
+/// calculation is pending, until the user explicitly removes pours.
+pub(super) fn has_enabled_zone_pours(view: super::view::BoardView<'_>) -> bool {
+    !view.zones().is_empty() && view.zone_fill_enabled()
+}
+
+/// Require explicit removal of pours before dragging tracks or displacing vias.
+pub(super) fn check_joint_drag_pours(view: super::view::BoardView<'_>) -> Result<(), CommandError> {
+    if has_enabled_zone_pours(view) {
+        return Err(CommandError::Unavailable("Use Remove pours before dragging tracks or moving vias on a board with zones.".into()));
     }
     Ok(())
 }

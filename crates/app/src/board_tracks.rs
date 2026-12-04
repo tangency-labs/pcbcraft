@@ -284,13 +284,13 @@ impl State {
         (self.mode, self.merge_same_net)
     }
 
-    /// Existing board objects blocking the active Highlight route or segment drag.
+    /// Existing board objects blocking the active Highlight route or a validated segment drag.
     pub(super) fn routing_collisions(&self) -> Option<&BTreeSet<String>> {
         if self.draft.as_ref().is_some_and(|draft| draft.mode == Mode::Highlight) {
             self.planning
                 .collisions()
                 .or_else(|| (self.planning.validation_current() && !self.preparation.collisions.is_empty()).then_some(&self.preparation.collisions))
-        } else if self.segment.as_ref().is_some_and(|drag| drag.mode == Mode::Highlight) && !self.preparation.collisions.is_empty() {
+        } else if self.segment.is_some() && !self.preparation.collisions.is_empty() {
             Some(&self.preparation.collisions)
         } else {
             None

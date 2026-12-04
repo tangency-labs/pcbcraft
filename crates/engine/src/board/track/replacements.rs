@@ -172,11 +172,8 @@ impl Validation {
         let dragged: Vec<Ends> = params.get("tracks").map(|_| param(params, "tracks")).transpose()?.unwrap_or_default();
         let drag_ends = dragged.iter().map(|row| (row.track.to_string(), [row.start, row.end])).collect();
         let mut joints: BTreeSet<_> = dragged.iter().map(|row| row.track).chain(moves.iter().map(|m| m.via)).collect();
-        if !moves.is_empty() && !view.zones().is_empty() {
-            return Err(CommandError::Unavailable("Moving vias on boards with zones is not supported.".into()));
-        }
-        if !dragged.is_empty() {
-            crate::board::route::check_track_drag_pours(view)?;
+        if !joints.is_empty() {
+            crate::board::route::check_joint_drag_pours(view)?;
         }
         let mut chain_paths = changes.tracks.clone();
         let mut centers = BTreeMap::new();

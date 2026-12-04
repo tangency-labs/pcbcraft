@@ -2729,7 +2729,7 @@ const CATALOG: &[Command] = &[
             Param {
                 name: "mode",
                 required: false,
-                summary: "Use highlight, walkaround, shove or shove_vias for a connected drag of up to 256 segments. Remove pours first on a board with zones. Vias stay fixed on zoned boards.",
+                summary: "Use highlight, walkaround, shove or shove_vias for a connected drag of up to 256 segments. Remove pours first on a board with zones.",
                 kind: ParamKind::DragMode,
             },
             Param { name: "tracks", required: true, summary: "Each track UUID with its new start and end", kind: ParamKind::TrackEnds },
@@ -2993,7 +2993,7 @@ const CATALOG: &[Command] = &[
             Param {
                 name: "mode",
                 required: false,
-                summary: "walkaround (default) detours, highlight shows a blocked path at collisions, shove moves eligible tracks, and shove_vias also moves eligible through vias on boards without zones",
+                summary: "walkaround (default) detours, highlight shows a blocked path at collisions, shove moves eligible tracks, and shove_vias also moves eligible through vias when pours are removed or the board has no zones",
                 kind: ParamKind::RouteMode,
             },
             Param {

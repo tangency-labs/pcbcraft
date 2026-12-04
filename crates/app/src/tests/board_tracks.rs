@@ -3849,13 +3849,18 @@ fn shove_drag_previews_connected_ends_and_publishes_the_neighbor() {
     }
 }
 
-/// Router Settings applies to held input, previews changes without editing, and either
-/// refuses a highlighted collision or publishes the selected policy's validated result.
+/// Held input follows Router Settings. A legal preview publishes once, while a
+/// collision in Highlight mode or a fixed blocker in Shove mode is shown and refused.
 #[test]
 fn router_settings_govern_held_track_drags() {
     use pcbcraft_engine::board::route::Mode;
     let p = |x_nm, y_nm| Point { x_nm, y_nm };
-    for (policy, mode) in [("Highlight collisions", Mode::Highlight), ("Walkaround", Mode::Walkaround), ("Shove", Mode::Shove)] {
+    for (policy, mode, locked) in [
+        ("Highlight collisions", Mode::Highlight, false),
+        ("Walkaround", Mode::Walkaround, false),
+        ("Shove", Mode::Shove, false),
+        ("Shove", Mode::Shove, true),
+    ] {
         let mut h = routable();
         let joint = p(2_540_000, -5_080_000);
         let far = p(7_620_000, -5_080_000);
@@ -3865,6 +3870,16 @@ fn router_settings_govern_held_track_drags() {
         // A shove needs space past the dragged ends to return to the rail's fixed ends.
         let (left, right) = if mode == Mode::Shove { (0, 10_160_000) } else { (4_200_000, 6_300_000) };
         let obstacle = add_track(&mut h, p(left, -7_720_000), p(right, -7_720_000));
+        if locked {
+            let revision = h.state().session.revision();
+            let board = h.state().session.project().unwrap().board_target().unwrap().board;
+            h.state_mut()
+                .session
+                .apply(pcbcraft_engine::SET_COPPER_LOCKED, &json!({"board":board,"tracks":[obstacle],"locked":true,"expected_revision":revision}))
+                .unwrap();
+            h.run();
+        }
+        let blocked = mode == Mode::Highlight || locked;
         let originals = tracks(&h);
         let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
         let revision = h.state().session.revision();
@@ -3894,7 +3909,7 @@ fn router_settings_govern_held_track_drags() {
         assert!(h.state().views.active.board.router_settings_open);
         let paths = h.state().views.active.board.tracks.replacements().to_vec();
         assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
-        if mode == Mode::Highlight {
+        if blocked {
             let status = h.state().views.active.board.tracks.preparation_status().unwrap();
             assert!(status.contains("clearance"), "{status}");
             assert!(paths.is_empty());
@@ -3906,7 +3921,7 @@ fn router_settings_govern_held_track_drags() {
         }
         h.drop_at(target);
         h.run_steps(240);
-        if mode == Mode::Highlight {
+        if blocked {
             assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
             assert_eq!(h.state().session.revision(), revision);
         } else {

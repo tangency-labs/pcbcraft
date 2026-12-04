@@ -483,6 +483,9 @@ impl CopperEditJob {
         self.drag = None;
         let plan = plan?;
         if plan.outcome != crate::board::route::Outcome::Reached {
+            if let Some(blocker) = plan.blocker {
+                return Err(CommandError::CopperCollision { blockers: BTreeSet::from([blocker]) });
+            }
             return Err(CommandError::InvalidParams(format!("Segment drag refused ({:?}).", plan.outcome)));
         }
         self.displacements = Some(replacements::Changes { tracks: plan.replacements, vias: plan.via_moves });

@@ -208,8 +208,10 @@ until the preview is ready, then release on the canvas to publish that exact
 proposal in one undo step. Esc cancels. **M** and dragging a multi-item selection
 still translate the entire selection. If the board has copper zones, use
 **Layout → Board → Remove pours** before dragging a segment. It keeps the zone
-outlines and settings, so you can use **Pour copper** after the edit. The router
-keeps vias fixed on boards with zones.
+outlines and settings, so you can use **Pour copper** after the edit.
+**Shove through vias** can also move eligible vias while pours are removed.
+When a drag fails and the router identifies blocking copper, the canvas
+highlights that obstacle in any drag policy.
 
 The routing context menu offers **Shove tracks** alongside **Walk around
 obstacles**. Shove searches on a disposable overlay, displacing unlocked tracks
@@ -358,10 +360,11 @@ The command plans the neighboring displacements during its normal copper
 preparation and validates them before publication.
 
 This slice covers through vias hit by the incoming geometry and up to 256
-directly dragged segments on one layer. On boards with zones, the route solver
-keeps vias fixed. For MCP, `pcb.unfill_zones` and `pcb.refill_zones` provide the
-same controls as **Remove pours** and **Pour copper**. Planning and validation
-against filled copper are tracked in [#612](https://github.com/tangency-labs/pcbcraft/issues/612).
+directly dragged segments on one layer. The route solver keeps vias fixed while
+pours are enabled on a board with zones. For MCP, `pcb.unfill_zones` and
+`pcb.refill_zones` provide the same controls as **Remove pours** and **Pour copper**.
+Planning and validation against filled copper are tracked in
+[#612](https://github.com/tangency-labs/pcbcraft/issues/612).
 
 ## Measurement
 

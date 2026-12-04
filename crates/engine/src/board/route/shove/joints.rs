@@ -50,7 +50,7 @@ impl Motion {
     ) -> Result<Self, CommandError> {
         let view = query.authority().view().ok_or_else(|| CommandError::Unavailable("Missing board.".into()))?;
         let mut result = Self::default();
-        if view.vias().is_empty() || !view.zones().is_empty() {
+        if view.vias().is_empty() || crate::board::route::has_enabled_zone_pours(view) {
             return Ok(result);
         }
 
@@ -288,7 +288,7 @@ pub(in crate::board::route) async fn drag(
     progress: Arc<AtomicUsize>,
 ) -> Result<Plan, CommandError> {
     let view = query.authority().view().ok_or_else(|| CommandError::Unavailable("Missing board.".into()))?;
-    crate::board::route::check_track_drag_pours(view)?;
+    crate::board::route::check_joint_drag_pours(view)?;
     // Bound the directly supplied geometry by the existing placement gesture budget.
     if ends.len() > crate::board::track::MAX_PATH_POINTS {
         return Err(CommandError::InvalidParams("A routing drag supports at most 256 directly moved tracks.".into()));
@@ -433,7 +433,12 @@ async fn walk_drag(
             }
             Err(Stop::Failed(error)) => return Err(error),
             Err(Stop::Exhausted) => return Err(CommandError::InvalidParams("Segment drag ran out of walkaround work.".into())),
-            Ok(Some(_)) => return Err(CommandError::InvalidParams("Segment drag could not walk around the fixed copper.".into())),
+            Ok(Some(plan)) => {
+                if let Some(blocker) = plan.blocker {
+                    return Err(CommandError::CopperCollision { blockers: BTreeSet::from([blocker]) });
+                }
+                return Err(CommandError::InvalidParams("Segment drag could not walk around the fixed copper.".into()));
+            }
         }
     }
     Ok(fixed_drag_plan(paths, progress.load(Ordering::Relaxed)))

@@ -1505,10 +1505,10 @@ fn add_on(s: &mut Session, layer: Uuid, points: Vec<Point>, width: i64) -> Vec<U
     view(s).tracks().iter().filter(|t| !old.contains(&t.id)).map(|t| t.id).collect()
 }
 
-/// A zoned board keeps through vias fixed. Connected track drags require suppressed
-/// pours, preserve zone outlines, and lose publication authority when repouring begins.
+/// Connected track drags and via displacement require suppressed pours and preserve
+/// zone outlines. Beginning a repour revokes an already prepared edit.
 #[test]
-fn a_zoned_board_keeps_vias_fixed_and_allows_track_drag_after_removing_pours() {
+fn a_zoned_board_allows_via_shove_and_track_drag_after_removing_pours() {
     let mut s = crate::board::track::tests::routed_fixture();
     let layers = copper_layers(&s);
     // The fixture footprints sit near the origin; the joint fixture stays 20 mm below them.
@@ -1554,6 +1554,28 @@ fn a_zoned_board_keeps_vias_fixed_and_allows_track_drag_after_removing_pours() {
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), zoned);
 
     s.apply(crate::UNFILL_ZONES, &json!({})).unwrap();
+    let zones = view(&s).zones().to_vec();
+    let plan = s.plan_route(&query(&s), &request, MAX_BUDGET, &|| false).unwrap();
+    assert_eq!(plan.via_moves, without_zone.via_moves);
+    let routed_via = plan.via_moves[0].at;
+    let revision = s.revision();
+    s.apply(
+        ADD_TRACKS,
+        &json!({"layer":request.layer,"width_nm":request.width_nm,"points":plan.points,
+        "via_moves":plan.via_moves,"replacements":plan.replacements,"expected_revision":revision}),
+    )
+    .unwrap();
+    let board = view(&s);
+    assert_eq!(board.vias().iter().find(|v| v.id == via).unwrap().at, routed_via);
+    for follower in &followers {
+        let moved = board.tracks().iter().find(|t| t.id == follower.id).unwrap();
+        assert_eq!((moved.start, moved.end, moved.layer), (follower.start, routed_via, follower.layer));
+    }
+    assert_eq!(board.zones(), zones);
+    assert_eq!(s.revision(), revision + 1);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), zoned);
+
     let revision = s.revision();
     let params = json!({"tracks":[{"track":a,"start":p(20,y+30),"end":p(80,y+30)},{"track":b,"start":p(20,y+60),"end":p(20,y+30)}],
         "mode":"shove_vias","expected_revision":revision});
@@ -1568,7 +1590,6 @@ fn a_zoned_board_keeps_vias_fixed_and_allows_track_drag_after_removing_pours() {
     drop(refill);
 
     s.apply(crate::UNFILL_ZONES, &json!({})).unwrap();
-    let zones = view(&s).zones().to_vec();
     s.apply(crate::RESHAPE_TRACKS, &params).unwrap();
     assert_eq!(s.revision(), revision + 1);
     assert_eq!(view(&s).zones(), zones);

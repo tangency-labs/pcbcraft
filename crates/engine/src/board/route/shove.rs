@@ -211,12 +211,14 @@ struct Propagation<'a> {
     pushes: &'a mut BTreeMap<usize, Push>,
     incoming: Option<Push>,
     contact_exemptions: Option<&'a BTreeSet<String>>,
+    blocker: &'a mut Option<String>,
     stats: &'a mut ShoveStats,
     progress: &'a AtomicUsize,
     budget: usize,
 }
 impl Propagation<'_> {
-    /// Inspect one proposed path against originals still present, coalescing its neighbors.
+    /// Inspect one proposed path against originals still present, coalescing its
+    /// movable neighbors and reporting the first fixed copper obstruction.
     async fn enqueue(
         &mut self,
         query: &ClearanceQuery,
@@ -233,6 +235,7 @@ impl Propagation<'_> {
             for hit in result.decisions {
                 if query.is_tie_bridge(hit.second) {
                     if hit.clearance_violation || hit.conflicting_nets {
+                        *self.blocker = Some(query.objects()[hit.second].name.clone());
                         return Ok(false);
                     }
                     continue;
@@ -240,6 +243,7 @@ impl Propagation<'_> {
                 let owner = self.chains.owner[hit.second];
                 let object = &query.objects()[hit.second];
                 if object.mechanical && hit.clearance_violation {
+                    *self.blocker = Some(object.name.clone());
                     return Ok(false);
                 }
                 let exempt = self.contact_exemptions.map_or_else(
@@ -255,6 +259,7 @@ impl Propagation<'_> {
                     continue;
                 }
                 if !self.movable.contains(&hit.second) {
+                    *self.blocker = Some(object.name.clone());
                     return Ok(false);
                 }
                 if self.queue.insert(owner) {
@@ -800,6 +805,7 @@ impl<'a> Search<'a> {
                 pushes: &mut pushes,
                 incoming: None,
                 contact_exemptions: None,
+                blocker: &mut plan.blocker,
                 stats: &mut stats,
                 progress,
                 budget,
@@ -965,6 +971,7 @@ impl<'a> Search<'a> {
                 pushes: &mut pushes,
                 incoming: Some(incoming),
                 contact_exemptions: contacts.as_ref(),
+                blocker: &mut plan.blocker,
                 stats: &mut stats,
                 progress,
                 budget,
