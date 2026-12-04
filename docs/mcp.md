@@ -211,8 +211,11 @@ dialog's `title` when it is fixed, the `window` ID (as in `windows[].id`) that
 draws it, and `dismiss`, a named UI target that cancels or closes the dialog
 without applying it. `title` is omitted for dialogs whose heading depends on their
 state. Every dialog reports `dismiss` except `add_library`, an anchored action menu
-that Escape (`ui.key`) or a click outside closes; the target exists only while the
-dialog is drawn. Simple app-owned dialogs, such as Rename Project, About, the paste
+that Escape (`ui.key`) or a click outside closes, and `kicad_import` while it loads:
+UI input waits for the file job, so that report gives `abandon_operation`, the
+`file.operation.id` to pass to `file.abandon` instead. The target exists only while
+the dialog is drawn; the completed and failed import reports name
+`file:import:kicad:close`. Simple app-owned dialogs, such as Rename Project, About, the paste
 options, Rules, Board Rules and Board setup, name their buttons
 `dialog:<kind>:<action>` (for example `dialog:rename_project:cancel` and
 `dialog:rename_project:ok`) beside the generic `button:<label>` names. Dialogs bound
@@ -232,7 +235,9 @@ inspection), `file_operation` or `project_action` (a save decision or project
 close in progress). A refusal for another reason that comes first, such as an
 inline text edit in progress, has its own message and no `details.blocker`, even
 while a dialog is open. To recover from a dialog, `ui.click` its `dismiss` target, or
-find the dialog's controls with `ui.handles` for `window`, then retry the command.
+find the dialog's controls with `ui.handles` for `window`, then retry the command. The
+refusal for the Add library menu says to press Escape in its window, and the refusal
+for a loading import names `file.abandon` with its operation ID.
 Its `file` object gives
 the open project's saved `location` (`path` and `format`), the
 running `operation` (`id`, `kind` and known `destination`) and the `last`

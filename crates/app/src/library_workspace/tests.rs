@@ -831,7 +831,9 @@ fn add_library_uses_standard_menu_rows_and_dismissal() {
     h.run();
     h.get_by_label("Choose folder…");
     let report = h.state().dialog_report().expect("the menu is reported while open");
-    assert_eq!((report.kind, report.dismiss), ("add_library", None));
+    assert_eq!((report.kind, report.dismiss.clone()), ("add_library", None));
+    let refusal = crate::dialog_report::Blocker::Dialog(report).message("view.fit");
+    assert!(refusal.contains("Press Escape to close the Add Library menu"), "{refusal}");
     h.key_press(egui::Key::Escape);
     h.run();
     assert!(matches!(h.state().dialog, Dialog::None));
