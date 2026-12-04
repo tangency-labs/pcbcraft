@@ -86,7 +86,10 @@ rules as a [footprint's](footprint-schema.md) or [part's](part-schema.md) `sourc
 ```
 
 `kind`, `reference` and `locator` are all required. Each is nonempty, trimmed and
-free of control characters, within 64, 2,048 and 1,024 UTF-8 bytes. The record
+free of control characters, within 64, 2,048 and 1,024 UTF-8 bytes. The shared
+JSON Schema checks character counts. The native parser also checks byte limits,
+so a value with multibyte characters can satisfy the schema and still exceed
+the parser's limit. Omit `source` when there is no provenance record. The record
 is descriptive: loading a symbol never fetches the locator, and the license
 still comes from `library.json`. Versions 1–8 refuse the field. Builds that
 predate version 9 refuse a version-9 symbol rather than drop its record, and

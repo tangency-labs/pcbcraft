@@ -346,8 +346,13 @@ fn parse_symbol_mode(value: Value, draft: bool) -> Result<SymbolDefinition, Stri
     if format_version < 3 && value.get("category").is_some() {
         return Err("default category bindings require pcbcraft-symbol/3".into());
     }
-    if format_version < 9 && value.get("source").is_some() {
-        return Err("source provenance requires pcbcraft-symbol/9".into());
+    if let Some(source) = value.get("source") {
+        if format_version < 9 {
+            return Err("source provenance requires pcbcraft-symbol/9".into());
+        }
+        if source.is_null() {
+            return Err("Omit source provenance when a symbol has no source.".into());
+        }
     }
     let file: SymbolFile = serde_json::from_value(value).map_err(|error| error.to_string())?;
     if format_version == 3 && file.category.is_none() {

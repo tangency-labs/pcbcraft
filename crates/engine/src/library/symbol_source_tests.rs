@@ -81,6 +81,7 @@ fn symbol_source_validation_mirrors_footprint_source_validation() {
     let mut older = resistor_v9(Some(datasheet()));
     older["format"] = json!(SYMBOL_FORMAT_V8);
     assert!(refused(older).contains("source provenance requires pcbcraft-symbol/9"));
+    assert!(refused(resistor_v9(Some(Value::Null))).contains("Omit source provenance"));
 
     for (field, max) in Source::LIMITS {
         let at_limit = with(field, json!("é".repeat(max / 2)));
