@@ -41,8 +41,10 @@ pub const MAX_LISTED: usize = 1000;
 pub const MAX_PAGE_OFFSET: u64 = u32::MAX as u64;
 
 /// Which window of the canonical finding order (kind, position, items, discovery order) one
-/// report lists. The same board, rules and page always list the same findings, so consecutive
-/// pages neither overlap nor skip.
+/// report lists. The same board, rules, copper pour state and page always list the same
+/// findings, so consecutive pages neither overlap nor skip. Removing or refilling pours keeps
+/// the revision but changes the findings, so pages read across such a change don't partition
+/// one report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Page {
     /// Findings skipped from the start of the canonical order.
