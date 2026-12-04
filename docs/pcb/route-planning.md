@@ -189,26 +189,59 @@ straight-only copper.
 
 ## Track shove
 
-Open **Layout › Route › Router Settings** to choose the policy for new routes,
-holding and dragging a track, or pressing **D** over a track. The setting belongs
-to the current PCB pane and takes effect as soon as it changes. Router Settings
-can stay open while working on the board. Use its position menu to float it or
-dock it on either side. Finish or cancel a captured edit before changing policy.
+On the **Layout** ribbon, select **Router Settings** beside **Track** and **Via**. **Routing new tracks** sets the
+policy for new routes, and **Dragging existing tracks** independently sets how
+connected copper moves. **Highlight collisions** is the default for dragging.
+Grab a track with the mouse, or point at it and press **D**. On a horizontal,
+vertical or 45° run, ordinary corners can slide along the adjoining tracks.
+When a corner runs out of room or a pad or via holds an end, the preview can
+add a return bend that keeps the moved span under the pickup. As you move back,
+the preview rebuilds from the original copper, so an unnecessary bend disappears.
+An adjoining track drawn at another angle can keep its original direction at the
+far end. The canvas dims the surrounding board. Grabbing a member of a connected,
+same-layer selection moves the group together and reshapes its attached legs.
+Segments that form a continuous forward bend can share a clearance envelope. When the selected policy blocks
+a drop, the editor searches back along the drag for a verified position and
+eases the track back there. A drop with no room to move leaves the original
+copper in place.
+
+Router Settings apply to the current PCB pane. The panel can stay open while
+you work, either floating or docked on either side. Finish or cancel the active
+edit before changing its policy.
 
 - **Highlight collisions** marks existing tracks, pads and vias that block the
-  proposal. The proposed trace keeps its layer color. A conflicted proposal
-  cannot be placed.
+  proposal. Clearance warnings allow placement while the copper is still
+  separate. Overlapping copper blocks placement.
+- **Free drag** follows the pointer off-grid and permits overlaps with other
+  copper, including shorts between nets.
+- **Stop at clearance** follows the pointer off-grid and keeps the track on the
+  clear side of neighboring copper as you drag. The obstacle highlights while
+  it limits movement. Pull away to keep dragging or release to place at the
+  verified boundary. If an existing gap is already below its rule, you can drag
+  in a direction that opens it.
 - **Walkaround** detours the proposed copper around fixed obstacles. For a drag,
   it can replace a dragged leg with a path between the same proposed endpoints.
 - **Shove** displaces eligible unlocked tracks. **Shove through vias** also lets
   the gesture displace eligible through vias and carry their attached ends.
+  The grabbed track, its connected legs and the copper they push update together
+  when the solver finds a clear position. They hold that shape while it checks
+  the next pointer position. If fixed copper limits the move, the obstacle
+  highlights. Release there to place the displayed bend.
 
-A held drag starts from the pressed segment and stretches connected ends. Hold
-until the preview is ready, then release on the canvas to publish that exact
-proposal in one undo step. Esc cancels. **M** and dragging a multi-item selection
-still translate the entire selection. Boards with authored zones keep vias fixed
-during route creation and refuse policy-driven segment drags while filled-copper
-planning is pending.
+Release a held drag on the canvas or click to finish a **D** drag. Holding Ctrl
+at release bypasses the grid and measures the move from the original pointer
+position. When a lock or fixed connection prevents placement, the drag
+ends and the status bar reports the reason. Each placement is one undo step.
+Esc cancels, and **M** translates the selection.
+
+Both drag Shove modes can leave pours enabled, as can Highlight collisions,
+Free drag and Stop at clearance. An eligible signal via and its attached tracks
+can move through a foreign-net pour, which refills at the new revision. A via
+overlapping an outline of its own net stays fixed to preserve its possible
+plane connection. Walkaround drag still requires **Remove pours** on boards with
+zones.
+When a drag fails and the router identifies blocking copper, the canvas
+highlights that obstacle.
 
 The routing context menu offers **Shove tracks** alongside **Walk around
 obstacles**. Shove searches on a disposable overlay, displacing unlocked tracks
@@ -230,6 +263,24 @@ bends only as needed and is checked against the same clearance rules and
 protected contacts. In diagonal mode, displaced tracks can also retry with square
 turns. The solver can continue a previously displayed guide to the new cursor or
 change the incoming elbow.
+
+When a connected drag reaches another trace, Shove first tries sliding the
+struck trace's nearby legs along their existing directions. For parallel tracks
+it can calculate how far the neighbor needs to move from their widths and
+required spacing, including when a fixed track bounds the far side. The motion comes
+from the leg that hits the neighbor, so a follower pivot at the other end of a
+selection does not determine the push. A nearby trace can move in turn. Fixed
+contacts and clearance still govern the result, and Shove tries its ordinary
+walkaround displacements when a local slide cannot clear the channel. If a
+fixed pad, via or locked trace blocks the grabbed span, Shove can bend that
+span around it and push neighboring tracks along the detour. When a return can
+meet the new lane directly, Shove checks that shorter connection before keeping
+an extra corner. The proposed endpoints still need room for their copper and
+clearance.
+
+During a slide or pivot, a single pointer movement can carry a span past another
+same-layer track. Shove checks whether that track cleared the area swept by the
+span. If it still blocks the move, the solver searches for a nearer landing.
 
 Each candidate runs from the same head to the requested target and shares the
 original pickup, fixed gesture copper and probe budget. A previously displayed
@@ -339,9 +390,10 @@ A locked follower on an inner layer pins the via. Pads, mid-segment via contacts
 and contacts with another via also pin it. The track solver can still route
 around pinned copper. **Shove tracks** keeps vias fixed.
 
-With either shove policy selected, press **D** over a segment and drag it.
+In **Layout → Router Settings**, choose **Shove** or **Shove through vias** under
+**Dragging existing tracks**, then press **D** over a segment and drag it.
 The selected segment and its stretching neighbors act as the incoming copper.
-The solver pushes obstructing tracks and, with **Shove tracks and vias**, can
+The solver pushes obstructing tracks and, with **Shove through vias**, can
 move obstructing vias. A click commits the complete validated drag in one
 revision. Escape discards the preview. The command refuses a drag that would
 drop a protected connection or move locked copper.
@@ -351,16 +403,23 @@ For MCP, use `pcb.plan_route` with `mode: "shove_vias"`. Pass both the returned
 `expected_revision`. Each via move names the existing `via` UUID and its new
 `at` point. The replacement paths include the tracks that follow the via.
 `pcb.reshape_tracks` accepts `mode: "highlight"`, `"walkaround"`, `"shove"`, or `"shove_vias"` and requires
-`expected_revision` in either mode. Supply the new ends of the connected
-segments being dragged in `tracks`, starting with the selected segment.
+`expected_revision` in every mode. Supply the new ends of the connected
+segments being dragged in `tracks`, starting with the selected segment. An optional
+`bends` array lists intermediate points in order from `start` to `end`.
 The command plans the neighboring displacements during its normal copper
 preparation and validates them before publication.
+With `mode: "highlight"`, `allow_clearance_violations: true` places the
+requested reshape when copper clearance is the only violation. To also allow
+overlapping copper, including shorts, set `allow_copper_collisions: true`. Both
+overrides require Highlight mode. To inspect the violations an edit creates,
+run `pcb.check_design` against the board’s authored rules after placement.
 
 This slice covers through vias hit by the incoming geometry and up to 256
-directly dragged segments on one layer. On boards with zones, the route solver
-keeps vias fixed and shove-aware D drags are unavailable. Further propagation,
-zone integration and platform qualification remain under
-[#248](https://github.com/tangency-labs/pcbcraft/issues/248).
+directly dragged segments on one layer. When placing a new route, the solver keeps vias fixed while
+pours are enabled on a board with zones. For MCP, `pcb.unfill_zones` and
+`pcb.refill_zones` provide the same controls as **Remove pours** and **Pour copper**.
+Planning and validation against filled copper are tracked in
+[#612](https://github.com/tangency-labs/pcbcraft/issues/612).
 
 ## Measurement
 
