@@ -2600,24 +2600,36 @@ fn browse_shows_the_published_item_beside_its_document() {
     assert_eq!(main_views(&app), views, "a second Browse reuses the Parts Library pane");
 }
 
-/// Browse from a new draft opens Parts Library with nothing selected, and a pane without a
-/// definition document refuses it (#619).
+/// Browse from a new draft shows Parts Library with nothing selected, also when it reuses a
+/// pane that had another item selected, and a pane without a definition document refuses it
+/// (#619).
 #[cfg(all(any(unix, windows), not(target_arch = "wasm32")))]
 #[test]
 fn browse_from_a_draft_selects_nothing_and_needs_a_document() {
-    let (_temp, mut app, _) = crate::native_sources::items::tests::symbol_fixture();
+    let (_temp, mut app, key) = crate::native_sources::items::tests::symbol_fixture();
     let ctx = egui::Context::default();
     let library = app.views.active.id();
     assert!(
         app.run_window_command(&ctx, "app.library_document_browse", &json!({"view":library.0})).unwrap_err().contains("Symbol or Footprint Editor")
     );
+    let selected = |app: &PcbApp, view| app.views.view(view).unwrap().library.as_ref().unwrap().selected_key().cloned();
     app.new_library_item(Kind::Footprint);
     let pane = app.views.active.id();
     assert!(app.views.view(pane).unwrap().definition.is_some());
     app.run_window_command(&ctx, "app.library_document_browse", &json!({"view":pane.0})).unwrap();
     let views = main_views(&app);
     let library = *views.iter().find(|view| **view != pane).unwrap();
-    assert!(app.views.view(library).unwrap().library.as_ref().unwrap().selected_key().is_none());
+    assert_eq!(selected(&app, library), None);
+
+    // A second Browse reuses that pane; an item chosen there meanwhile is unrelated to the draft.
+    // Without a publish source (no writable library chosen) Browse has neither source nor item.
+    let draft = app.views.view(pane).unwrap().definition.unwrap();
+    app.library_editors.documents.get_mut(&draft).unwrap().publish_source = None;
+    app.run_window_command(&ctx, "app.library_browse", &json!({"view":library.0,"source":"deletable-symbol","item":key.id})).unwrap();
+    assert_eq!(selected(&app, library), Some(key));
+    app.run_window_command(&ctx, "app.library_document_browse", &json!({"view":pane.0})).unwrap();
+    assert_eq!(main_views(&app), views, "Browse reuses the Parts Library pane");
+    assert_eq!(selected(&app, library), None, "the unrelated item is no longer selected");
 }
 
 /// **Library › Browse** is a named live target on the Library tab and opens Parts Library

@@ -132,6 +132,19 @@ fn adoption_fixture() -> Harness<'static, PcbApp> {
     h
 }
 
+/// Browse into a pane that shows an Updates review replaces the review with the selected
+/// item at once, without **Back to Parts Library** first (#619).
+#[test]
+fn showing_an_item_replaces_an_open_updates_review() {
+    let (mut h, _, _) = adoption_review(false);
+    let key =
+        h.state().session.libraries().source_items("review-demo").iter().find(|item| item.key.kind == sources::Kind::Symbol).unwrap().key.clone();
+    h.state_mut().views.active.library.as_mut().unwrap().show_item(Some("review-demo".into()), Some(key.clone()));
+    h.run();
+    assert!(h.query_by_label("Available library revisions").is_none());
+    assert_eq!(h.state().views.active.library.as_ref().unwrap().selected_key(), Some(&key));
+}
+
 /// The list state: one supported instance, nothing selected, and Preview unavailable.
 #[test]
 fn adoption_review_lists_instances_with_preview_disabled_until_selection() {

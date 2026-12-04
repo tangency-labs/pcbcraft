@@ -54,16 +54,14 @@ impl State {
         self.source.as_deref()
     }
     /// Show `key` from `source` in Browse, as choosing it in the item list does: the list shows
-    /// its kind with no search and a narrow pane shows Preview. Without a key, show `source` with
-    /// nothing selected; without either, keep the current view. A project-pin view switches to
-    /// the sources.
+    /// its kind with no search and a narrow pane shows Preview. Without a key, nothing is
+    /// selected; without a source, the current source stays. A project-pin view and an open
+    /// Updates review give way to the sources, so the result is visible at once.
     pub(crate) fn show_item(&mut self, source: Option<String>, key: Option<Key>) {
-        if source.is_none() && key.is_none() {
-            return;
-        }
         self.project = None;
         self.project_library = None;
         self.part_document = None;
+        self.adoption = None;
         if source.is_some() {
             self.source = source;
         }
