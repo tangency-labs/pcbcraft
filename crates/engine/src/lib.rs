@@ -1269,6 +1269,12 @@ const UPDATE_PLAN_TOKEN: Param = Param {
     summary: "Opaque token returned by the current session's board-update preview",
     kind: ParamKind::Text,
 };
+const MOVE_DRY_RUN: Param = Param {
+    required: false,
+    name: "dry_run",
+    summary: "Plan and report the move, its dragged tracks and courtyard overlaps, without changing the project or history",
+    kind: ParamKind::Flag,
+};
 const LABEL_DRY_RUN: Param = Param {
     required: false,
     name: "dry_run",
@@ -2270,7 +2276,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: SET_FOOTPRINT_TRANSFORM,
         title: "Move, Rotate or Flip Footprint",
-        summary: "Set one footprint's center, counterclockwise orientation and optionally its board side without changing its pad mapping. Track ends on its pads follow them; refused if the moved pads or tracks would join two nets. One undoable edit; unchanged values are a no-op.",
+        summary: "Set one footprint's center, counterclockwise orientation and optionally its board side without changing its pad mapping. Track ends on its pads follow them; refused if the moved pads or tracks would join two nets. Courtyard overlaps with neighbours are reported as warnings, not refused. One undoable edit; unchanged values are a no-op.",
         params: &[
             BOARD,
             Param { required: true, name: "footprint", summary: "Placed footprint ID from board inspection", kind: ParamKind::FootprintId },
@@ -2288,6 +2294,7 @@ const CATALOG: &[Command] = &[
                 summary: "front or back; a back footprint is mirrored and uses the back copper and technical layers. Omitted keeps the side",
                 kind: ParamKind::BoardSide,
             },
+            MOVE_DRY_RUN,
             EXPECTED_REVISION,
         ],
     },
@@ -2795,7 +2802,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: ALIGN_FOOTPRINTS,
         title: "Align Footprints",
-        summary: "Align footprints by bounds, optionally to a fixed reference footprint; distribute by equal gaps with fixed outer bounds or by exact origin pitch. Track ends follow moving pads. Edits that join two nets are refused. One undo step.",
+        summary: "Align footprints by bounds, optionally to a fixed reference footprint; distribute by equal gaps with fixed outer bounds or by exact origin pitch. Track ends follow moving pads. Edits that join two nets are refused; courtyard overlaps with neighbours are reported as warnings, not refused. One undo step.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -2813,6 +2820,7 @@ const CATALOG: &[Command] = &[
                 summary: "Fixed footprint ID for edge or center alignment only. A locked reference is allowed and is never moved, even if listed in footprints. Select at least one other footprint.",
                 kind: ParamKind::FootprintId,
             },
+            MOVE_DRY_RUN,
         ],
     },
     Command {
@@ -4448,7 +4456,8 @@ impl Session {
     }
 
     /// Run a shared command. Document edits normally answer [`Self::inspect`]; footprint moves
-    /// that drag attached track ends add a bounded `dragged_tracks` report to it. Circular
+    /// add bounded `dragged_tracks` and `courtyard_overlaps` reports to it, and their dry runs
+    /// answer the revision and those reports alone. Circular
     /// record replacement and track merging return their full authored diff. Library
     /// queries return catalog data and board-update preview returns its bounded
     /// review report. Queries never change authored project state or history.
@@ -4687,21 +4696,25 @@ impl Session {
 
     /// Run a command as [`Self::execute`] would, but answer without the project inspection, for
     /// clients that asked for none. Footprint moves (see [`reports_dragged_tracks`]) answer
-    /// `{"revision","dragged_tracks"}`; every other command answers `{"revision"}` from
-    /// [`Self::apply`]. Scope and stale-revision refusals come first, as in `execute`.
+    /// `{"revision","dragged_tracks","courtyard_overlaps"}`, and a footprint-move dry run adds
+    /// `"dry_run": true`; every other command answers `{"revision"}` from [`Self::apply`].
+    /// Scope and stale-revision refusals come first, as in `execute`.
     pub fn execute_without_inspection(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
         if !reports_dragged_tracks(id, params) {
             return self.apply(id, params).map(|revision| json!({"revision":revision}));
         }
         self.authorize_command(id)?;
         self.refuse_stale(id, params)?;
-        let dragged = self.move_footprints(id, params, |_, _| Ok::<(), CommandError>(()))?;
-        Ok(json!({"revision":self.revision,"dragged_tracks":dragged.report()}))
+        let feedback = self.move_footprints(id, params, |_, _| Ok::<(), CommandError>(()))?;
+        let mut reply = json!({"revision":self.revision});
+        feedback.add_to(&mut reply, board::transform::is_dry_run(params));
+        Ok(reply)
     }
 
     /// Run a footprint move (see [`reports_dragged_tracks`]) as [`Self::execute`] answers it, the
-    /// project inspection with `dragged_tracks`, but hand that complete reply to `check_reply`
-    /// before the edit is published. A refusal from `check_reply` returns its error and leaves
+    /// project inspection with `dragged_tracks` and `courtyard_overlaps`, but hand that complete
+    /// reply to `check_reply` before the edit is published. A dry run answers without the
+    /// inspection and publishes nothing. A refusal from `check_reply` returns its error and leaves
     /// the project, revision, Undo/Redo and the observer untouched. Scope, stale-revision and
     /// move refusals come first, as in `execute`. Any other command is an invalid-params error.
     pub fn execute_footprint_move_with_reply_check<E: From<CommandError>>(
@@ -4718,46 +4731,59 @@ impl Session {
         self.move_footprints_with_inspection(id, params, check_reply)
     }
 
-    /// Build the inspection reply of a footprint move against the prospective project and let
-    /// `check_reply` accept it before publication. A no-op move checks the unchanged inspection.
+    /// Build the reply of a footprint move against the prospective project and let `check_reply`
+    /// accept it before publication: the inspection with the move feedback, or for a dry run the
+    /// revision, `dry_run: true` and the feedback alone. A no-op move checks the unchanged
+    /// inspection.
     fn move_footprints_with_inspection<E: From<CommandError>>(
         &mut self,
         id: &str,
         params: &Value,
         check_reply: impl FnOnce(&Value) -> Result<(), E>,
     ) -> Result<Value, E> {
+        let dry_run = board::transform::is_dry_run(params);
         let mut reply = None;
-        self.move_footprints(id, params, |session: &Self, dragged: &board::track::DraggedTracks| -> Result<(), E> {
-            let mut inspection = session.inspect();
-            inspection["dragged_tracks"] = dragged.report();
-            check_reply(&inspection)?;
-            reply = Some(inspection);
+        self.move_footprints(id, params, |session: &Self, feedback: &board::transform::MoveFeedback| -> Result<(), E> {
+            let mut answer = if dry_run { json!({"revision":session.revision}) } else { session.inspect() };
+            feedback.add_to(&mut answer, dry_run);
+            check_reply(&answer)?;
+            reply = Some(answer);
             Ok(())
         })?;
         reply.ok_or_else(|| CommandError::Unavailable("the footprint move produced no reply".into()).into())
     }
 
-    /// Validate and plan a footprint move, show `check` the session as it would be after the
-    /// move, then publish it and tell the edit observer. Callers check scope and revision first.
+    /// Validate and plan a footprint move, report the dragged tracks and the courtyard overlaps
+    /// that involve a moved footprint, show `check` the session as it would be after the move,
+    /// then publish it and tell the edit observer. Callers check scope and revision first.
     /// A refusal from `check` restores the session exactly (see [`Self::publish_change_checked`]).
-    /// A no-op move publishes nothing, is not reported to the observer and reports no tracks.
+    /// A no-op move publishes nothing, is not reported to the observer and reports no tracks or
+    /// overlaps. A dry run (`dry_run: true`) plans, prepares and reports the move as it would be
+    /// published, then shows `check` the unchanged session and publishes nothing. Courtyard
+    /// overlaps are warnings and never refuse the move; zones are not refilled.
     fn move_footprints<E: From<CommandError>>(
         &mut self,
         id: &str,
         params: &Value,
-        check: impl FnOnce(&Self, &board::track::DraggedTracks) -> Result<(), E>,
-    ) -> Result<board::track::DraggedTracks, E> {
+        check: impl FnOnce(&Self, &board::transform::MoveFeedback) -> Result<(), E>,
+    ) -> Result<board::transform::MoveFeedback, E> {
         self.validate_project_command(id, params)?;
-        let (next, dragged) = if id == SET_FOOTPRINT_TRANSFORM { self.transformed_footprint(params)? } else { self.aligned_footprints(params)? };
-        let Some(next) = next else {
-            check(self, &dragged)?;
-            return Ok(dragged);
+        let planned = if id == SET_FOOTPRINT_TRANSFORM { self.transformed_footprint(params)? } else { self.aligned_footprints(params)? };
+        let Some(next) = planned.next else {
+            let feedback = board::transform::MoveFeedback::unchanged(planned.dragged);
+            check(self, &feedback)?;
+            return Ok(feedback);
         };
         let (next, highest) = self.prepare_change(next)?;
+        let feedback = board::transform::MoveFeedback::new(&next, &planned.moved, planned.dragged);
+        if board::transform::is_dry_run(params) {
+            check(self, &feedback)?;
+            return Ok(feedback);
+        }
         let next = self.retain_allocation_watermark(Arc::new(next));
-        self.publish_change_checked(next, highest, |session| check(session, &dragged))?;
+        self.publish_change_checked(next, highest, |session| check(session, &feedback))?;
         self.report_committed(id, params);
-        Ok(dragged)
+        Ok(feedback)
     }
 
     /// Run the shared command without building an inspection snapshot. Returns the current

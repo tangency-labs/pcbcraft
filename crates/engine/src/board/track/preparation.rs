@@ -25,8 +25,10 @@ pub fn is_copper_edit(command: &str) -> bool {
 }
 
 /// Pitch changes pad locations as well as copper. Keep other alignment modes on their existing path.
+/// A pitch `dry_run` publishes nothing, so it takes the direct footprint-move path, which plans
+/// the same distribution and reports it.
 fn is_pitch_edit(command: &str, params: &Value) -> bool {
-    command == ALIGN_FOOTPRINTS && params.get("pitch_nm").is_some()
+    command == ALIGN_FOOTPRINTS && params.get("pitch_nm").is_some() && !crate::board::transform::is_dry_run(params)
 }
 
 /// Whether to capture an immutable copper-edit job for these command parameters.

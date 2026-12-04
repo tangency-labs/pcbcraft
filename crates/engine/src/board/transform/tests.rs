@@ -1011,6 +1011,8 @@ fn footprint_moves_report_the_tracks_they_drag() {
             &json!({"footprint":owner,"x_nm":origin.x_nm,"y_nm":origin.y_nm,"rotation":(rotation + 180) % 360,"expected_revision":s.revision()}),
         )
         .unwrap();
+    let mut turned = turned;
+    assert!(turned.as_object_mut().unwrap().remove("courtyard_overlaps").is_some_and(|report| report.is_object()));
     assert_eq!(turned, json!({"revision":revision + 3,"dragged_tracks":{"board":board,"count":1,"truncated":false,"tracks":[committed(&s)]}}));
     assert_eq!(
         (turned["dragged_tracks"]["tracks"][0]["start"].clone(), turned["dragged_tracks"]["tracks"][0]["end"].clone()),
@@ -1039,7 +1041,8 @@ fn footprint_moves_without_attached_tracks_report_none() {
     let mut repeat = params.clone();
     repeat["expected_revision"] = json!(s.revision());
     let repeated = s.execute_without_inspection(SET_FOOTPRINT_TRANSFORM, &repeat).unwrap();
-    assert_eq!(repeated, json!({"revision":revision + 1,"dragged_tracks":none}), "an unchanged transform is no edit");
+    let clear = json!({"board":board,"count":0,"truncated":false,"overlaps":[]});
+    assert_eq!(repeated, json!({"revision":revision + 1,"dragged_tracks":none,"courtyard_overlaps":clear}), "an unchanged transform is no edit");
 }
 
 /// The report lists at most the documented number of tracks and still counts every one.
@@ -1202,4 +1205,160 @@ fn footprint_move_refuses_direct_pad_short_on_shared_copper() {
     transform["side"] = json!("back");
     s.apply(SET_FOOTPRINT_TRANSFORM, &transform).unwrap();
     assert_eq!(s.revision(), revision + 1, "overlap across separate layers is allowed");
+}
+
+/// Two unconnected 0402 resistors on the front: the first at the origin, the second at `(x, y)`.
+/// Returns the session and both footprint IDs in placement order.
+fn two_0402(x_nm: i64, y_nm: i64) -> (Session, String, String) {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    let mut ids = Vec::new();
+    for (index, (x, y)) in [(0, 0), (x_nm, y_nm)].into_iter().enumerate() {
+        s.apply(PLACE_RESISTOR, &json!({"x_nm":index as i64 * 5_080_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+        let symbol = s.inspect()["project"]["schematic"]["symbols"][index]["id"].clone();
+        let placed = s
+            .execute(
+                PLACE_FOOTPRINT,
+                &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":x,"y_nm":y,"expected_revision":s.revision()}),
+            )
+            .unwrap();
+        ids.push(placed["project"]["board"]["footprints"][index]["id"].as_str().unwrap().to_owned());
+    }
+    let [first, second] = <[String; 2]>::try_from(ids).unwrap();
+    (s, first, second)
+}
+
+/// The design check's courtyard findings, serialized as the move report lists them.
+fn design_check_courtyards(s: &Session) -> Value {
+    let report = crate::board::track::tests::view(s).check_design(crate::board::drc::Rules::default());
+    json!(report.violations.iter().filter(|v| v.kind == crate::board::drc::Kind::CourtyardOverlap).collect::<Vec<_>>())
+}
+
+/// A move that overlaps two 0402 courtyards without pads touching succeeds and reports the
+/// overlap with the design check's IDs and point; a move clear of neighbours reports none.
+#[test]
+fn footprint_moves_report_courtyard_overlaps_like_the_design_check() {
+    let (mut s, first, second) = two_0402(5_000_000, 0);
+    let board = json!(s.project().unwrap().board_target().unwrap().board);
+    assert_eq!(design_check_courtyards(&s), json!([]));
+    // 1.1 mm tall courtyards 1 mm apart overlap by 0.1 mm; the 0.6 mm pads stay 0.4 mm apart.
+    let revision = s.revision();
+    let moved = s
+        .execute(SET_FOOTPRINT_TRANSFORM, &json!({"footprint":second,"x_nm":300_000,"y_nm":1_000_000,"rotation":0,"expected_revision":revision}))
+        .unwrap();
+    assert_eq!(s.revision(), revision + 1, "an overlap warns and does not refuse the move");
+    let expected = design_check_courtyards(&s);
+    assert_eq!(expected.as_array().unwrap().len(), 1, "{expected}");
+    assert_eq!(expected[0]["items"], json!([first, second]));
+    assert_eq!(moved["courtyard_overlaps"], json!({"board":board,"count":1,"truncated":false,"overlaps":expected}));
+    assert_eq!(moved["courtyard_overlaps"]["overlaps"][0]["kind"], "courtyard_overlap");
+
+    // Moving the first footprint reports the same pair in the same order.
+    let first_moved = s
+        .execute_without_inspection(
+            SET_FOOTPRINT_TRANSFORM,
+            &json!({"footprint":first,"x_nm":0,"y_nm":100_000,"rotation":0,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+    assert_eq!(first_moved["courtyard_overlaps"]["overlaps"], design_check_courtyards(&s));
+    assert_eq!(first_moved["courtyard_overlaps"]["overlaps"][0]["items"], json!([first, second]));
+
+    let clear = s
+        .execute(SET_FOOTPRINT_TRANSFORM, &json!({"footprint":second,"x_nm":0,"y_nm":3_000_000,"rotation":90,"expected_revision":s.revision()}))
+        .unwrap();
+    assert_eq!(clear["courtyard_overlaps"], json!({"board":board,"count":0,"truncated":false,"overlaps":[]}));
+    assert_eq!(design_check_courtyards(&s), json!([]));
+}
+
+/// A dry run of either move reports the overlap and dragged tracks it would cause, refuses as the
+/// edit would, and changes neither the project, the revision nor Undo/Redo. Set-pitch
+/// distribution dry runs are planned on the same path.
+#[test]
+fn footprint_move_dry_runs_report_overlaps_without_editing() {
+    let (mut s, first, second) = two_0402(2_000_000, 3_000_000);
+    let before = s.snapshot().unwrap();
+    let inspection = s.inspect();
+    let revision = s.revision();
+    let planned = s
+        .execute(
+            SET_FOOTPRINT_TRANSFORM,
+            &json!({"footprint":second,"x_nm":300_000,"y_nm":1_000_000,"rotation":0,"dry_run":true,"expected_revision":revision}),
+        )
+        .unwrap();
+    assert_eq!(planned["revision"], revision);
+    assert_eq!(planned["dry_run"], true);
+    assert!(planned.get("project").is_none(), "{planned}");
+    assert_eq!(planned["courtyard_overlaps"]["count"], 1);
+    assert_eq!(planned["courtyard_overlaps"]["overlaps"][0]["items"], json!([first, second]));
+    assert_eq!(planned["dragged_tracks"]["count"], 0);
+
+    let align = json!({"footprints":[first, second],"mode":"top","dry_run":true,"expected_revision":revision});
+    let aligned = s.execute_without_inspection(ALIGN_FOOTPRINTS, &align).unwrap();
+    assert_eq!((aligned["revision"].clone(), aligned["dry_run"].clone()), (json!(revision), json!(true)));
+    assert_eq!(aligned["courtyard_overlaps"]["count"], 1, "{aligned}");
+    let pitch = json!({"footprints":[first, second],"mode":"distribute_x","pitch_nm":1_000_000,"dry_run":true,"expected_revision":revision});
+    assert!(!crate::board::track::preparation::can_prepare_copper_edit(ALIGN_FOOTPRINTS, &pitch));
+    let pitched = s.execute(ALIGN_FOOTPRINTS, &pitch).unwrap();
+    assert_eq!(pitched["dry_run"], true, "{pitched}");
+    // Through `apply`, a dry run is planned and refused like the edit but never published.
+    assert_eq!(s.apply(ALIGN_FOOTPRINTS, &align).unwrap(), revision);
+    let mut stale = align.clone();
+    stale["expected_revision"] = json!(revision + 1);
+    assert!(s.execute(ALIGN_FOOTPRINTS, &stale).is_err());
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(s.inspect(), inspection);
+
+    // The edit itself reports the overlap its dry run predicted.
+    let mut edit = align;
+    edit.as_object_mut().unwrap().remove("dry_run");
+    let applied = s.execute(ALIGN_FOOTPRINTS, &edit).unwrap();
+    assert_eq!(applied["courtyard_overlaps"], aligned["courtyard_overlaps"]);
+    assert_eq!(applied["courtyard_overlaps"]["overlaps"], design_check_courtyards(&s));
+}
+
+/// On a routed board, the move report lists exactly the design check's courtyard findings that
+/// involve the moved footprint, although it resolves only nearby neighbours.
+#[test]
+fn courtyard_move_report_matches_the_design_check_on_a_routed_board() {
+    use crate::board::track::tests::{routed_fixture, view};
+    let mut s = routed_fixture();
+    let footprints: Vec<_> = view(&s).footprints().map(|f| (f.id.clone(), f.position, f.rotation)).collect();
+    let (moved, onto) = (footprints[0].clone(), footprints[1].1);
+    let reply = s
+        .execute(
+            SET_FOOTPRINT_TRANSFORM,
+            &json!({"footprint":moved.0,"x_nm":onto.x_nm + 300_000,"y_nm":onto.y_nm,"rotation":(moved.2 + 90) % 360,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+    let expected: Vec<Value> = design_check_courtyards(&s)
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|v| v["items"].as_array().unwrap().contains(&json!(moved.0)))
+        .cloned()
+        .collect();
+    assert!(!expected.is_empty());
+    assert_eq!(reply["courtyard_overlaps"]["overlaps"], json!(expected));
+    assert_eq!(reply["courtyard_overlaps"]["count"], expected.len());
+}
+
+/// The report lists at most the documented number of overlaps and still counts every one.
+#[test]
+fn courtyard_overlap_reports_are_bounded() {
+    use crate::board::drc::{CourtyardOverlaps, Kind, MAX_REPORTED_COURTYARD_OVERLAPS, Violation};
+    let overlap = |n: usize| Violation {
+        kind: Kind::CourtyardOverlap,
+        message: "Footprint courtyards overlap".into(),
+        at: Point { x_nm: n as i64, y_nm: 0 },
+        items: vec![format!("footprint-{}", n + 1), format!("footprint-{}", n + 2)],
+        nets: Vec::new(),
+    };
+    let all = MAX_REPORTED_COURTYARD_OVERLAPS + 1;
+    let overlaps = CourtyardOverlaps { board: None, overlaps: (0..all).map(overlap).collect() };
+    let report = overlaps.report();
+    assert_eq!((report["count"].clone(), report["truncated"].clone()), (json!(all), json!(true)));
+    assert_eq!(report["overlaps"].as_array().unwrap().len(), MAX_REPORTED_COURTYARD_OVERLAPS);
+    assert_eq!(report["overlaps"][0], json!(overlap(0)));
+    let exact = CourtyardOverlaps { overlaps: overlaps.overlaps[..MAX_REPORTED_COURTYARD_OVERLAPS].to_vec(), ..overlaps };
+    assert_eq!(exact.report()["truncated"], false);
 }

@@ -572,6 +572,15 @@ impl<'a> BoardView<'a> {
         self.resolve_footprints(self.project.board.footprints().iter().skip(start).take(count))
     }
 
+    /// Resolve only the placements `keep` accepts, in board order, without constructing
+    /// geometry or an accepted-net index for the rest. `keep` sees the authored placement only.
+    pub(super) fn footprints_where<'s>(self, mut keep: impl FnMut(&super::Footprint) -> bool + 's) -> impl Iterator<Item = FootprintView<'a>> + 's
+    where
+        'a: 's,
+    {
+        self.resolve_footprints(self.project.board.footprints().iter().filter(move |footprint| keep(footprint)))
+    }
+
     /// Resolve only placements with a physical pad whose default or layer-specific copper bounds meet `reach`
     /// (`[min_x, min_y, max_x, max_y]` in nm), so a local contact test projects nearby
     /// footprints alone and builds no accepted-net index when none is near.

@@ -188,7 +188,7 @@ fn read_command_keeps_result(id: &str) -> bool {
 /// Dispatch with the serving backend's version before invoking engine handlers.
 /// Symbol-field and net-label previews return the engine result even when inspection is disabled.
 /// Other commands with `inspect: false` answer the engine's inspection-free result: the revision,
-/// plus `dragged_tracks` for footprint moves.
+/// plus `dragged_tracks` and `courtyard_overlaps` for footprint moves.
 fn serve_session(session: &mut Session, method: &str, params: &Value, api_version: u32) -> Result<Value, Failure> {
     match method {
         "engine.commands" => Ok(Value::Array(describe_engine_commands(DEPRECATIONS))),

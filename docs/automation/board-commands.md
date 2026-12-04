@@ -228,14 +228,44 @@ number of dragged tracks. The list stops at 256 entries (`truncated: true` when
 more moved); read the board back for the rest. A move that drags nothing, or an
 unchanged transform that makes no edit, reports `count: 0` and an empty list.
 
-With the default `inspect: true`, `dragged_tracks` is added beside the project
-inspection. With `inspect: false` the result is only `revision` and
-`dragged_tracks`. Undo restores the tracks with the footprints in one step.
-In an open editor, a move whose complete reply (the inspection with
-`dragged_tracks`) would exceed the 16 MiB live reply limit is refused with
+The same result lists courtyard overlaps between the moved footprints and
+their neighbours in `courtyard_overlaps`. These are warnings: the move is still
+made. Each entry is the `courtyard_overlap` finding that `pcb.check_design`
+reports for that pair, with the same `items` (earlier placement first),
+`message` and `at` point:
+
+```json
+{"courtyard_overlaps": {
+  "board": "<board uuid>", "count": 1, "truncated": false,
+  "overlaps": [{"kind": "courtyard_overlap", "message": "Footprint courtyards overlap",
+                "at": {"x_nm": 1075000, "y_nm": 500000}, "items": ["footprint-3", "footprint-5"]}]}}
+```
+
+Only pairs that include a moved footprint are checked, and only neighbours
+whose courtyard can reach a moved courtyard on the same side are resolved, so
+the cost follows the moved set rather than the board. Zones are not refilled
+and nothing else from the design check runs: footprint rule areas, silkscreen
+and copper findings still need `pcb.check_design`. The list stops at 256
+entries with `count` and `truncated` as for `dragged_tracks`. A move that
+changes nothing reports `count: 0`.
+
+With the default `inspect: true`, `dragged_tracks` and `courtyard_overlaps` are
+added beside the project inspection. With `inspect: false` the result is only
+`revision`, `dragged_tracks` and `courtyard_overlaps`. Undo restores the tracks
+with the footprints in one step.
+
+`dry_run: true` plans the move and refuses it exactly as the edit would (a
+stale revision, a locked footprint or a new short), then returns `revision`,
+`"dry_run": true`, `dragged_tracks` and `courtyard_overlaps` without the
+project inspection. The project, revision and Undo/Redo do not change.
+
+In an open editor, a move whose complete reply (the inspection with both
+reports) would exceed the 16 MiB live reply limit is refused with
 `cap_exceeded` before anything changes; retry it with `inspect: false`.
 Set-pitch distribution (`pitch_nm`) runs as a prepared copper edit and does not
-report its dragged tracks yet, and neither does `pcb.move_items`.
+report its dragged tracks or courtyard overlaps yet; a set-pitch `dry_run`
+does report both. `pcb.move_items` and footprint placement commands
+(`pcb.place_footprint` and the assigned-footprint placements) report neither.
 
 ## Route planning and connected drags
 
