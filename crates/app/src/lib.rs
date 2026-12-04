@@ -85,6 +85,7 @@ mod placement_filters;
 mod preferences;
 mod project_browser;
 mod project_files;
+mod project_thumbnail;
 mod properties;
 #[cfg(not(target_arch = "wasm32"))]
 mod recent_projects;
@@ -474,7 +475,7 @@ pub struct PcbApp {
     updater: desktop_update::Updater,
     /// Whether the Home page replaces the ribbon and canvas. The project stays open behind it.
     home: bool,
-    /// Schematic previews for Home's bundled example cards, prepared when Home is first drawn.
+    /// Project previews for Home's bundled example cards, prepared when Home is first drawn.
     example_previews: example_projects::ExamplePreviews,
     /// The project path the desktop command line asked to open, spent on the first drawn
     /// frame; `None` keeps startup at Home.
