@@ -3350,6 +3350,19 @@ impl PcbApp {
         self.editor_pointer_focus(&ctx);
         self.sync_library_focus();
         self.pending_clipboard_response(&ctx);
+        // Manufacturing and the 3D render return before `shortcuts`, but their ribbon shows Ctrl+K.
+        #[cfg(not(target_arch = "wasm32"))]
+        if (self.views.active.render.is_some() || self.views.active.manufacturing.is_some())
+            && !(main && self.home)
+            && matches!(self.dialog, Dialog::None)
+            && !self.files.busy()
+            && !self.project_action_pending()
+            && ctx.input(|input| input.focused)
+            && !ctx.egui_wants_keyboard_input()
+            && ctx.input_mut(|input| input.consume_shortcut(&COMMAND_SEARCH))
+        {
+            self.open_command_search(&ctx);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if self.views.active.render.is_some() && !(main && self.home) {
             self.render_frame(ui, integrated_titlebar);

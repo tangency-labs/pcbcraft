@@ -125,6 +125,12 @@ impl Search {
         &self.query
     }
 
+    /// The refusal or failure shown under the list.
+    #[cfg(test)]
+    pub(super) fn error(&mut self) -> &mut Option<String> {
+        &mut self.error
+    }
+
     /// The title of the highlighted match, the one Enter acts on.
     #[cfg(test)]
     pub(super) fn highlighted(&self) -> Option<&str> {
@@ -268,6 +274,7 @@ impl PcbApp {
         match outcome {
             Ok(()) if keep_open && matches!(self.dialog, Dialog::None) => {
                 self.message = None;
+                search.error = None;
                 search.focus = true;
                 self.dialog = Dialog::CommandSearch(search);
             }

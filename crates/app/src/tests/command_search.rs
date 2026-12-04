@@ -239,6 +239,29 @@ fn ctrl_k_opens_command_search_in_the_library_workspaces() {
     assert!(matches!(h.state().dialog, Dialog::CommandSearch(_)), "Parts Library");
 }
 
+/// The ribbon advertises Ctrl+K in Manufacturing and the 3D render workspace too, so it opens
+/// command search there.
+#[test]
+fn ctrl_k_opens_command_search_in_manufacturing_and_the_3d_render() {
+    let mut h = harness();
+    resistor_at_origin(&mut h);
+    let ctx = h.ctx.clone();
+    h.state_mut().place_manufacturing(&ctx, pcbcraft_chrome::workspace::Placement::Here).unwrap();
+    h.run();
+    assert!(h.state().views.active.manufacturing.is_some());
+    h.key_press_modifiers(Modifiers::COMMAND, Key::K);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::CommandSearch(_)), "Manufacturing");
+    h.key_press(Key::Escape);
+    h.run();
+    h.state_mut().place_render(&ctx, pcbcraft_chrome::workspace::Placement::Here).unwrap();
+    h.run();
+    assert!(h.state().views.active.render.is_some());
+    h.key_press_modifiers(Modifiers::COMMAND, Key::K);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::CommandSearch(_)), "3D render");
+}
+
 /// The window fills in the current revision a project command checks, as its own controls do,
 /// so Create Board runs from its name alone.
 #[test]
@@ -336,6 +359,25 @@ fn tab_fills_the_id_and_shift_enter_keeps_the_box_open() {
     h.run();
     assert_same_content(&before, &h.state().session.snapshot().unwrap());
     assert!(field(&h).is_some_and(|field| field.accesskit_node().is_focused()), "Shift+Enter keeps the box open and focused");
+}
+
+/// A retry that succeeds with Shift+Enter keeps the box open without the earlier refusal, as
+/// after a command refused while a file job ran.
+#[test]
+fn a_successful_shift_enter_retry_clears_the_earlier_refusal() {
+    let mut h = harness();
+    let before = second_resistor(&mut h);
+    search(&mut h, "undo");
+    let Dialog::CommandSearch(search) = &mut h.state_mut().dialog else { panic!("the box is open") };
+    *search.error() = Some("A file job is running".to_owned());
+    h.run();
+    assert!(h.query_by_label_contains("A file job is running").is_some(), "the refusal is shown");
+    h.key_press_modifiers(Modifiers::SHIFT, Key::Enter);
+    h.run();
+    assert_same_content(&before, &h.state().session.snapshot().unwrap());
+    let Dialog::CommandSearch(search) = &mut h.state_mut().dialog else { panic!("Shift+Enter keeps the box open") };
+    assert_eq!(*search.error(), None, "the success clears the refusal");
+    assert!(h.query_by_label_contains("A file job is running").is_none());
 }
 
 /// Fit stays one click away beside Search commands at a narrow window width too, in both
