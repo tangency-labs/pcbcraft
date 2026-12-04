@@ -3829,6 +3829,11 @@ fn shove_drag_previews_connected_ends_and_publishes_the_neighbor() {
         assert!(paths.iter().any(|path| path.track == rail), "missing dragged rail: {:?}", h.state().views.active.board.tracks.preparation_status());
         assert_eq!(before, encode_documents(h.state().session.snapshot().unwrap()).unwrap());
         if cancel {
+            h.hover_at(at(&h, p(target.x_nm + 1_270_000, target.y_nm)));
+            h.step();
+            let preview = &h.state().views.active.board.tracks;
+            assert!(preview.replacements().iter().any(|r| r.track == rail), "the pushed rail stays displayed during the next solve");
+            assert_eq!(preview.displayed_drag_ends().iter().find(|e| e.0 == segment).unwrap().1.x_nm, joint.x_nm + 1_270_000);
             h.key_press(Key::Escape);
             h.run();
             assert!(h.state().views.active.board.tracks.replacements().is_empty());
@@ -3880,7 +3885,7 @@ fn router_settings_govern_held_track_drags() {
                 .unwrap();
             h.run();
         }
-        let blocked = locked;
+        let blocked = mode == Mode::Highlight || locked;
         let originals = tracks(&h);
         let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
         let revision = h.state().session.revision();
@@ -3929,17 +3934,13 @@ fn router_settings_govern_held_track_drags() {
         h.drop_at(target);
         h.run_steps(240);
         if blocked {
-            assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
-            assert_eq!(h.state().session.revision(), revision);
-            let adjusted = p(5_080_000, -6_350_000);
-            h.hover_at(at(&h, adjusted));
-            h.run_steps(240);
-            click_route(&mut h, adjusted);
-            h.run_steps(240);
-            assert_eq!(h.state().session.revision(), revision + 1, "the blocked drag stays attached for adjustment");
+            assert_eq!(h.state().session.revision(), revision + 1, "the blocked drop should advance to a verified position");
             let placed = tracks(&h);
             let primary = placed.iter().find(|t| t.id == segment).unwrap();
-            assert_eq!(primary.start.y_nm, adjusted.y_nm);
+            let rail = placed.iter().find(|t| t.id == obstacle).unwrap();
+            assert!(primary.start.y_nm < joint.y_nm && primary.start.y_nm > -7_620_000);
+            assert!((primary.start.y_nm - rail.start.y_nm).abs() * 2 > primary.width_nm + rail.width_nm);
+            assert_eq!(rail, originals.iter().find(|t| t.id == obstacle).unwrap());
         } else {
             assert_eq!(h.state().message, None, "{policy}");
             assert_eq!(h.state().session.revision(), revision + 1, "{policy}");
@@ -4183,16 +4184,49 @@ fn direct_track_drag_accepts_clearance_by_default() {
     }
 }
 
+/// A segment ending on a via can be placed by pivoting around the connected end.
+#[test]
+fn track_drag_keeps_its_via_endpoint_anchored() {
+    let mut h = routable();
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let fixed = p(2_540_000, -5_080_000);
+    let end = p(7_620_000, -5_080_000);
+    let segment = add_track(&mut h, fixed, end);
+    let rev = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::ADD_VIA, &json!({"at":fixed,"via_diameter_nm":600000,"via_drill_nm":300000,"expected_revision":rev}));
+    h.run();
+    assert_eq!(vias(&h)[0].at, fixed);
+    let revision = h.state().session.revision();
+    let press = at(&h, p(5_080_000, -5_080_000));
+    h.hover_at(press);
+    h.run();
+    h.key_press(Key::D);
+    h.run();
+    click_route(&mut h, p(5_080_000, -6_350_000));
+    h.run_steps(240);
+    assert_eq!(h.state().session.revision(), revision + 1, "{:?}", h.state().message);
+    let laid = tracks(&h);
+    let leg = laid.iter().find(|t| t.id == segment).unwrap();
+    assert_eq!((leg.start, leg.end), (fixed, p(end.x_nm, -6_350_000)));
+}
+
 /// A held grab and D both move the selected run, stretch its unselected tail,
 /// and apply the chosen collision policy to copper under the second segment.
 #[test]
 fn connected_multisegment_track_drag_uses_the_selected_policy() {
     use pcbcraft_engine::board::route::Mode;
     let p = |x_nm, y_nm| Point { x_nm, y_nm };
-    for (held, mode) in [(true, Mode::Highlight), (false, Mode::Highlight), (true, Mode::Shove), (false, Mode::Shove)] {
+    for (held, mode, stop) in [
+        (true, Mode::Highlight, false),
+        (false, Mode::Highlight, false),
+        (true, Mode::Shove, false),
+        (false, Mode::Shove, false),
+        (true, Mode::Highlight, true),
+        (false, Mode::Highlight, true),
+    ] {
         let mut h = routable();
         let from = -5_080_000;
-        let to = -7_620_000;
+        let to = if stop { -6_350_000 } else { -7_620_000 };
         let xs = [2_540_000, 5_080_000, 7_620_000];
         let a = add_track(&mut h, p(xs[0], from), p(xs[1], from));
         let b = add_track(&mut h, p(xs[1], from), p(xs[2], from));
@@ -4204,8 +4238,10 @@ fn connected_multisegment_track_drag_uses_the_selected_policy() {
         let state = &mut h.state_mut().views.active.board.tracks;
         state.selected = std::collections::BTreeSet::from([a, b]);
         state.drag_mode = mode;
+        state.stop_at_clearance = stop;
         let press = at(&h, p(3_810_000, from));
-        let drop = at(&h, p(3_810_000, to));
+        let pointer_y = if stop { to - 1_270_000 } else { to };
+        let drop = at(&h, p(3_810_000, pointer_y));
         h.hover_at(press);
         h.run();
         if held {
@@ -4215,7 +4251,25 @@ fn connected_multisegment_track_drag_uses_the_selected_policy() {
         }
         h.run();
         h.hover_at(drop);
-        h.run_steps(240);
+        h.run_steps(if stop { 800 } else { 240 });
+        let shown_y =
+            |h: &Harness<'_, PcbApp>| h.state().views.active.board.tracks.displayed_drag_ends().iter().find(|end| end.0 == a).map(|end| end.1.y_nm);
+        let landing = shown_y(&h).unwrap_or_else(|| {
+            panic!(
+                "missing preview for held={held} mode={mode:?} stop={stop}, target={drop:?}, gesture={:?}, message={:?}",
+                h.state().views.active.board.tracks,
+                h.state().message
+            )
+        });
+        if stop {
+            assert!((to + 340_000..from).contains(&landing), "stop before crossing the rail: {landing}");
+            h.hover_at(press);
+            h.run_steps(400);
+            assert_eq!(shown_y(&h).unwrap_or(from), from);
+            assert!(h.state().views.active.board.tracks.routing_collisions().is_none());
+            h.hover_at(drop);
+            h.run_steps(600);
+        }
         if mode == Mode::Highlight {
             assert!(h.state().views.active.board.tracks.routing_collisions().is_some_and(|set| set.contains(&rail.to_string())));
         } else {
@@ -4228,11 +4282,41 @@ fn connected_multisegment_track_drag_uses_the_selected_policy() {
         if held {
             h.drop_at(drop);
         } else {
-            click_canvas_at(&mut h, drop);
+            click_route_with_modifiers(&mut h, p(3_810_000, pointer_y), Modifiers::NONE);
+        }
+        let mut pullback = Vec::new();
+        if mode == Mode::Highlight && !stop {
+            h.ctx.all_styles_mut(|style| style.animation_time = 0.12);
+            for _ in 0..240 {
+                h.input_mut().time = Some(h.ctx.input(|i| i.time) + 1. / 60.);
+                h.step();
+                if h.state().session.revision() != revision {
+                    break;
+                }
+                if let Some(y) = shown_y(&h) {
+                    pullback.push(y);
+                }
+            }
         }
         h.run_steps(240);
         assert_eq!(h.state().session.revision(), revision + 1, "{:?}", h.state().message);
         let moved = tracks(&h);
+        let actual_y = moved.iter().find(|t| t.id == a).unwrap().start.y_nm;
+        if stop {
+            assert!((actual_y - landing).abs() < 1000, "place where the preview stopped");
+        } else if mode == Mode::Highlight {
+            assert!(pullback.windows(2).all(|w| w[0] <= w[1]), "release should settle without reversing direction: {pullback:?}");
+            assert!(pullback.iter().any(|&y| y > to && y < actual_y), "missing visible pullback: {pullback:?}");
+        }
+        if mode == Mode::Highlight {
+            let obstacle = moved.iter().find(|t| t.id == rail).unwrap();
+            let selected = moved.iter().find(|t| t.id == a).unwrap();
+            assert!(actual_y < from && actual_y > to);
+            assert!((actual_y - obstacle.start.y_nm).abs() * 2 > selected.width_nm + obstacle.width_nm);
+        } else {
+            assert_eq!(actual_y, to);
+        }
+        let to = actual_y;
         for (id, ends) in [(a, (p(xs[0], to), p(xs[1], to))), (b, (p(xs[1], to), p(xs[2], to))), (tail, (fixed, p(xs[0], to)))] {
             let track = moved.iter().find(|t| t.id == id).unwrap();
             assert_eq!((track.start, track.end), ends);

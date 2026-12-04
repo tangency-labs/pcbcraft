@@ -2733,12 +2733,6 @@ const CATALOG: &[Command] = &[
                 kind: ParamKind::DragMode,
             },
             Param {
-                name: "allow_copper_collisions",
-                required: false,
-                summary: "In a connected highlight drag, report copper clearance violations and overlaps as warnings, including shorts",
-                kind: ParamKind::Flag,
-            },
-            Param {
                 name: "allow_clearance_violations",
                 required: false,
                 summary: "In highlight mode, allow copper-clearance violations while preserving locks, direct contacts and net isolation",

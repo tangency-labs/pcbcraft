@@ -1010,11 +1010,11 @@ fn named_direct_track_drag_setting_uses_router_controls() {
         command(&mut h, "ui.click", json!({"window":0,"target":{"handle":name},"layout":at["layout"]})).unwrap();
         assert_eq!(finish(&mut h)["state"], "completed");
         h.run();
-        let option = "router:track_drag_policy:shove";
+        let option = "router:track_drag_policy:stop_at_clearance";
         let at = command(&mut h, "ui.at", json!({"window":0,"handle":option})).unwrap();
         command(&mut h, "ui.click", json!({"window":0,"target":{"handle":option},"layout":at["layout"]})).unwrap();
         assert_eq!(finish(&mut h)["state"], "completed");
-        assert_eq!(h.state().views.active.board.tracks.drag_mode, pcbcraft_engine::board::route::Mode::Shove);
+        assert!(h.state().views.active.board.tracks.stop_at_clearance);
         assert_eq!(h.state().session.revision(), revision);
     }
 }

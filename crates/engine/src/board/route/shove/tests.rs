@@ -1608,6 +1608,68 @@ fn a_zoned_board_allows_via_shove_and_track_drag_after_removing_pours() {
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), after);
 }
 
+/// The two diagonals of a short dogleg occupy each other's clearance envelopes.
+#[test]
+fn connected_drag_does_not_highlight_its_own_forward_bend() {
+    let mut s = board();
+    let points = [p(20, 100), p(40, 120), p(40, 123), p(62, 145)];
+    let ids = add(&mut s, points.to_vec(), 250_000);
+    let shift = |p: Point| Point { x_nm: p.x_nm + 100_000, ..p };
+    let tracks: Vec<_> =
+        view(&s).tracks().iter().filter(|t| ids.contains(&t.id)).map(|t| json!({"track":t.id,"start":shift(t.start),"end":shift(t.end)})).collect();
+    for warn in [true, false] {
+        let params = json!({"tracks":tracks,"mode":"highlight","allow_clearance_violations":warn,"expected_revision":s.revision()});
+        let mut job = s.prepare_copper_edit(crate::RESHAPE_TRACKS, &params).unwrap();
+        while !job.step(256) {}
+        assert!(job.take_result().unwrap().unwrap().drag_clearance_collisions().is_empty());
+    }
+}
+
+/// Touching a foreign via must light up that via alone, even while the proposed
+/// segment still touches the original via and a fixed leg on its own net.
+#[test]
+fn highlight_drag_identifies_only_the_foreign_contact() {
+    let mut s = crate::board::track::tests::routed_fixture();
+    let layer = copper_layers(&s)[0];
+    let joint = p(50, 100);
+    let foreign = p(85, 150);
+    let (own, legs) = via_with_followers(&mut s, joint, &[(layer, p(85, 100), 250_000), (layer, p(25, 100), 250_000)]);
+    let (obstacle, _) = via_with_followers(&mut s, foreign, &[]);
+    let registry = s.snapshot().unwrap().inspect_net_registry().unwrap();
+    for (i, via) in [own, obstacle].into_iter().enumerate() {
+        s.apply(
+            crate::board::via_nets::SET_VIA_NET,
+            &json!({"vias":[via],"target":{"kind":"derived","anchor":registry["nets"][i]["anchor"]},"expected_revision":s.revision()}),
+        )
+        .unwrap();
+    }
+    for warn in [true, false] {
+        let params = json!({"tracks":[{"track":legs[0].id,"start":foreign,"end":joint}],"mode":"highlight","allow_clearance_violations":warn,"expected_revision":s.revision()});
+        assert!(
+            matches!(s.apply(crate::RESHAPE_TRACKS, &params), Err(crate::CommandError::CopperCollision { blockers }) if blockers == BTreeSet::from([obstacle.to_string()]))
+        );
+    }
+}
+
+/// Stacking tracks is still a collision when they already connect elsewhere.
+#[test]
+fn highlight_track_drag_rejects_stacking_on_the_same_island() {
+    let mut s = crate::board::track::tests::routed_fixture();
+    let points = [p(80, 100), p(20, 100), p(0, 100), p(0, 140), p(90, 140)];
+    add(&mut s, points.to_vec(), 250_000);
+    let path: Vec<_> = points.windows(2).map(|leg| view(&s).tracks().iter().find(|t| [t.start, t.end] == leg).unwrap().id).collect();
+    let revision = s.revision();
+    let original = encode_documents(s.snapshot().unwrap()).unwrap();
+    let params = json!({"mode":"highlight","allow_clearance_violations":true,"expected_revision":revision,"tracks":[
+        {"track":path[0],"start":p(80,140),"end":p(20,140)},
+        {"track":path[1],"start":p(20,140),"end":p(0,100)}
+    ]});
+    let error = s.apply(crate::RESHAPE_TRACKS, &params).unwrap_err();
+    assert!(matches!(error, crate::CommandError::CopperCollision {ref blockers} if blockers.contains(&path[3].to_string())), "{error}");
+    assert_eq!(s.revision(), revision);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), original);
+}
+
 /// A direct drag can place with copper clearance below the rule on a filled
 /// board. It retains the attached leg and still refuses a contact or lock.
 #[test]
@@ -1636,7 +1698,9 @@ fn direct_track_drag_warns_and_commits_with_pours_enabled() {
         {"track":segment,"start":p(20,170),"end":p(80,170)},
         {"track":follower,"start":fixed,"end":p(20,170)}
     ]});
-    assert!(s.apply(crate::RESHAPE_TRACKS, &params).unwrap_err().to_string().contains("Remove pours"));
+    assert!(
+        matches!(s.apply(crate::RESHAPE_TRACKS, &params), Err(crate::CommandError::CopperCollision { blockers }) if blockers.contains(&obstacle.to_string()))
+    );
     params["allow_clearance_violations"] = json!(true);
     let mut overlap = params.clone();
     overlap["tracks"][0]["start"] = json!(p(20, 173));
@@ -1664,6 +1728,18 @@ fn direct_track_drag_warns_and_commits_with_pours_enabled() {
             .iter()
             .any(|violation| { violation.kind == crate::board::drc::Kind::Clearance && violation.items.contains(&obstacle.to_string()) })
     );
+    let mut strict = params.clone();
+    strict["allow_clearance_violations"] = json!(false);
+    strict["expected_revision"] = json!(s.revision());
+    // Opening the existing 50 µm gap to 150 µm leaves it below the 200 µm rule.
+    strict["tracks"][0]["start"] = json!(p(20, 169));
+    strict["tracks"][0]["end"] = json!(p(80, 169));
+    strict["tracks"][1]["end"] = json!(p(20, 169));
+    s.apply(crate::RESHAPE_TRACKS, &strict).unwrap();
+    strict["tracks"] = params["tracks"].clone();
+    strict["expected_revision"] = json!(s.revision());
+    assert!(matches!(s.apply(crate::RESHAPE_TRACKS, &strict), Err(crate::CommandError::CopperCollision { .. })));
+    s.apply("edit.undo", &Value::Null).unwrap();
     s.apply("edit.undo", &Value::Null).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), original);
     let revision = s.revision();

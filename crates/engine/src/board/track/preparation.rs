@@ -233,9 +233,6 @@ impl Session {
         }
         self.validate_copper_admission(command, params)?;
         self.check_revision(params)?;
-        if params["allow_copper_collisions"].as_bool() == Some(true) && (command != RESHAPE_TRACKS || params["mode"].as_str() != Some("highlight")) {
-            return Err(CommandError::InvalidParams("Copper collision warnings require a connected Highlight collisions drag.".into()));
-        }
         if params["allow_clearance_violations"].as_bool() == Some(true) && params["mode"].as_str() != Some("highlight") {
             return Err(CommandError::InvalidParams("Allowing clearance violations requires Highlight collisions mode.".into()));
         }
@@ -492,9 +489,7 @@ impl CopperEditJob {
                 Err(std::sync::TryLockError::Poisoned(_)) => return Err(CommandError::Unavailable("Drag obstacle preparation failed.".into())),
             };
             let Some(query) = query else { return Ok(false) };
-            let allow_clearance =
-                self.params["allow_clearance_violations"].as_bool() == Some(true) || self.params["allow_copper_collisions"].as_bool() == Some(true);
-            self.drag = Some(crate::board::route::Search::drag(query, param(&self.params, "tracks")?, param(&self.params, "mode")?, allow_clearance));
+            self.drag = Some(crate::board::route::Search::drag(query, param(&self.params, "tracks")?, param(&self.params, "mode")?));
         }
         let Some(plan) = self.drag.as_mut().and_then(|s| s.step(budget.min(8))) else { return Ok(false) };
         self.drag = None;
@@ -521,7 +516,6 @@ impl CopperEditJob {
         }
         // Let compound validation identify the stationary blockers of a short in diagnostic mode.
         // Keep the original refusal for shorts that have no attributable pair.
-        let allow_overlap = self.command == RESHAPE_TRACKS && self.params["allow_copper_collisions"].as_bool() == Some(true);
         let defer_short = self.collect_collisions && self.replacement_origins.is_some();
         let mut reject_short = |error| {
             if defer_short {
@@ -658,16 +652,8 @@ impl CopperEditJob {
                 }
                 if let (Some(builder), Some(lands), Some(candidate)) = (self.builder.take(), &self.lands, &self.candidate) {
                     let (copper, members) = builder.finish(lands, &candidate.board.tracks, &candidate.board.vias);
-                    if !allow_overlap
-                        && let Some((a, b)) = short_from_members(
-                            candidate,
-                            lands,
-                            &candidate.board.tracks,
-                            &candidate.board.vias,
-                            &members,
-                            &self.added,
-                            &BTreeSet::new(),
-                        )
+                    if let Some((a, b)) =
+                        short_from_members(candidate, lands, &candidate.board.tracks, &candidate.board.vias, &members, &self.added, &BTreeSet::new())
                     {
                         reject_short(CommandError::InvalidParams(format!("this track would connect nets {a} and {b}")))?;
                     }
@@ -724,9 +710,7 @@ impl CopperEditJob {
                     let view =
                         candidate.board_view(self.context.source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
                     let (_, merged) = builder.finish(lands, view.tracks(), view.vias());
-                    if !allow_overlap
-                        && let Some((a, b)) = short_from_members(candidate, lands, view.tracks(), view.vias(), &merged, &self.added, &BTreeSet::new())
-                    {
+                    if let Some((a, b)) = short_from_members(candidate, lands, view.tracks(), view.vias(), &merged, &self.added, &BTreeSet::new()) {
                         reject_short(CommandError::InvalidParams(format!("This copper would connect nets {a} and {b}.")))?;
                     }
                     let geometry = crate::board::clearance::BoardGeometry::from_contacts(view, lands.as_ref().clone(), copper, members, merged);
@@ -744,7 +728,7 @@ impl CopperEditJob {
                             if !self.added.contains(&id) {
                                 continue;
                             }
-                            if !allow_overlap && item.intended_nets.len() > 1 {
+                            if item.intended_nets.len() > 1 {
                                 reject_short(CommandError::InvalidParams("This copper would connect distinct intended nets.".into()))?;
                             }
                             if let Some(policy) = context.rules_for(&item.name).filter(|policy| policy.has_dimensions()) {

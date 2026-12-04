@@ -461,6 +461,39 @@ impl Chains {
         self.owner[a] == self.owner[b]
     }
 
+    /// Close legs on the same forward-going bend have overlapping clearance
+    /// envelopes. Follow the ordered source run through its proposed endpoints
+    /// so a folded return or a separate branch still needs clearance.
+    pub(super) fn same_corner(&self, a: usize, b: usize, ends: impl Fn(usize) -> Option<[Point; 2]>) -> bool {
+        if !self.same_run(a, b) {
+            return false;
+        }
+        let Some(chain) = self.units.get(&self.owner[a]) else { return false };
+        let position = |i| chain.members.iter().position(|m| m.0 == i);
+        let (Some(from), Some(to)) = (position(a), position(b)) else { return false };
+        let mut cone: Option<Cone> = None;
+        let mut previous = None;
+        for &(member, reverse) in &chain.members[from.min(to)..=from.max(to)] {
+            let Some(mut leg) = ends(member) else { return false };
+            if reverse {
+                leg.reverse();
+            }
+            if previous.is_some_and(|end| end != leg[0]) {
+                return false;
+            }
+            if let Some(cone) = &mut cone {
+                cone.extend(leg[0], leg[1]);
+                if !cone.corner {
+                    return false;
+                }
+            } else {
+                cone = Some(Cone::new(leg[0], leg[1]));
+            }
+            previous = Some(leg[1]);
+        }
+        true
+    }
+
     /// Same trace or an existing external trace contact. Internal candidate geometry
     /// must pass `validate_paths` before this permission can authorize a transaction.
     pub fn contact(&self, a: usize, b: usize) -> bool {
@@ -669,7 +702,9 @@ impl Validation {
         Self {
             future: Box::pin(async move {
                 let chains = capture(&query).await?;
-                chains.validate_paths(&query, &replacements, merge).await?;
+                if !replacements.is_empty() {
+                    chains.validate_paths(&query, &replacements, merge).await?;
+                }
                 Ok(chains)
             }),
         }

@@ -284,12 +284,11 @@ pub(in crate::board::route) async fn drag(
     query: &ClearanceQuery,
     ends: Vec<Ends>,
     mode: Mode,
-    allow_clearance: bool,
     budget: usize,
     progress: Arc<AtomicUsize>,
 ) -> Result<Plan, CommandError> {
     let view = query.authority().view().ok_or_else(|| CommandError::Unavailable("Missing board.".into()))?;
-    if !allow_clearance && mode != Mode::Shove {
+    if !matches!(mode, Mode::Highlight | Mode::Shove) {
         crate::board::route::check_joint_drag_pours(view)?;
     }
     // Bound the directly supplied geometry by the existing placement gesture budget.

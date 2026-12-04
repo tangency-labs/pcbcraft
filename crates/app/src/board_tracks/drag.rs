@@ -1,0 +1,139 @@
+//! Presentation and candidate selection for connected-track drags.
+//! Only the owning pane can publish a position accepted by copper preparation.
+use super::{BTreeSet, Point, Uuid};
+use pcbcraft_engine::board::movement::TrackDrag;
+
+type Offset = (i64, i64);
+type Ends = (Uuid, Point, Point);
+
+#[derive(Clone, Debug)]
+pub(super) struct DragBoundary {
+    pub(super) blocked: Offset,
+    pub(super) remaining: u8,
+}
+
+impl DragBoundary {
+    pub(super) fn probe(&mut self, clear: Offset) -> Option<Offset> {
+        let mid = (clear.0.midpoint(self.blocked.0), clear.1.midpoint(self.blocked.1));
+        if self.remaining == 0 || mid == clear || mid == self.blocked {
+            return None;
+        }
+        self.remaining -= 1;
+        Some(mid)
+    }
+}
+
+/// The visible release stays at the pointer during validation, then eases directly
+/// to the verified landing. Intermediate search positions are never painted.
+#[derive(Clone, Debug)]
+pub(super) struct DragDrop {
+    from: Offset,
+    started: Option<f64>,
+    pub(super) preview: Vec<Ends>,
+}
+
+impl DragDrop {
+    pub(super) fn new(from: Offset, preview: Vec<Ends>) -> Self {
+        Self { from, started: None, preview }
+    }
+
+    pub(super) fn settle(&mut self, ui: &egui::Ui, landing: Offset, geometry: &TrackDrag) -> bool {
+        if landing == self.from {
+            return true;
+        }
+        let now = ui.input(|i| i.time);
+        let duration = f64::from(ui.style().animation_time).min(0.12);
+        let start = *self.started.get_or_insert(now);
+        if now - start >= duration {
+            return true;
+        }
+        let t = 1. - (1. - (now - start) / duration).powi(3);
+        let at = interpolate(self.from, landing, t);
+        if let Ok(ends) = geometry.at(at) {
+            self.preview = ends;
+        }
+        ui.ctx().request_repaint();
+        false
+    }
+}
+
+fn interpolate(from: Offset, to: Offset, t: f64) -> Offset {
+    let axis = |a: i64, b: i64| a + ((b - a) as f64 * t).round() as i64;
+    (axis(from.0, to.0), axis(from.1, to.1))
+}
+
+/// Follow the pointer in copper-width increments. A fast pointer event can
+/// otherwise skip across an entire trace and land on clear copper on its far side.
+#[derive(Clone, Debug)]
+pub(super) struct ClearanceStop {
+    step_nm: f64,
+    pub(super) target: Offset,
+    clear: Offset,
+    pub(super) ends: Vec<Ends>,
+    pub(super) blockers: BTreeSet<String>,
+    boundary: Option<DragBoundary>,
+    pub(super) settled: bool,
+}
+
+impl ClearanceStop {
+    pub(super) fn new(width: i64) -> Self {
+        Self {
+            step_nm: (width / 2).max(1) as f64,
+            target: (0, 0),
+            clear: (0, 0),
+            ends: Vec::new(),
+            blockers: BTreeSet::new(),
+            boundary: None,
+            settled: true,
+        }
+    }
+
+    pub(super) fn advance(
+        &mut self,
+        target: Offset,
+        candidate: Offset,
+        ends: &[Ends],
+        ready: bool,
+        refused: bool,
+        collisions: &BTreeSet<String>,
+    ) -> Offset {
+        if (ready || candidate == (0, 0)) && self.clear != candidate {
+            self.clear = candidate;
+            self.ends = ends.to_vec();
+        }
+        let retarget = target != self.target;
+        if retarget {
+            self.target = target;
+            self.settled = false;
+            self.boundary = None;
+        } else if self.settled {
+            return self.clear;
+        } else if refused {
+            if collisions.is_empty() {
+                return candidate;
+            }
+            self.blockers.clone_from(collisions);
+            self.boundary.get_or_insert(DragBoundary { blocked: candidate, remaining: 8 }).blocked = candidate;
+        } else if !ready && candidate != (0, 0) {
+            return candidate;
+        }
+        if let Some(boundary) = &mut self.boundary {
+            if let Some(next) = boundary.probe(self.clear) {
+                return next;
+            }
+            self.boundary = None;
+            self.settled = true;
+            return self.clear;
+        }
+        if self.clear == target {
+            self.blockers.clear();
+            self.settled = true;
+            return target;
+        }
+        if ready && !retarget {
+            self.blockers.clear();
+        }
+        let distance = ((target.0 - self.clear.0) as f64).hypot((target.1 - self.clear.1) as f64);
+        if distance <= self.step_nm { target } else { interpolate(self.clear, target, self.step_nm / distance) }
+    }
+}

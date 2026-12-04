@@ -62,12 +62,14 @@ fn merge(merged: &mut Point, original: Point, proposal: Point) -> Result<(), Com
 /// Geometry captured at pickup for dragging a connected set of track segments.
 #[derive(Clone, Debug)]
 pub struct TrackDrag {
-    members: Vec<(Track, Vec<Track>)>,
+    members: Vec<(Track, Vec<Track>, [bool; 2])>,
 }
 
 impl TrackDrag {
     /// Keep the grabbed segment first so the shove solver uses its direction.
-    pub fn capture(tracks: &[Track], selected: &BTreeSet<Uuid>, grabbed: Uuid) -> Result<Self, CommandError> {
+    pub fn capture(view: crate::board::view::BoardView<'_>, selected: &BTreeSet<Uuid>, grabbed: Uuid) -> Result<Self, CommandError> {
+        let tracks = view.tracks();
+        let lands: Vec<_> = crate::board::track::lands(view).into_iter().map(|land| (land.contour(), land.layers)).collect();
         let stationary = StationaryTracks::new(tracks, selected)?;
         let mut members: Vec<_> = tracks
             .iter()
@@ -75,10 +77,18 @@ impl TrackDrag {
             .map(|t| {
                 let mut neighbors: Vec<_> = stationary.candidates(t).filter(|other| other.layer == t.layer).cloned().collect();
                 neighbors.sort_unstable_by_key(|other| other.id);
-                (t.clone(), neighbors)
+                let anchors = [t.start, t.end].map(|end| {
+                    lands.iter().any(|(shape, layers)| layers.contains(&t.layer) && shape.overlaps_segment(end, end, t.width_nm as f64 / 2.))
+                        || view.vias().iter().any(|via| {
+                            let dx = i128::from(via.at.x_nm) - i128::from(end.x_nm);
+                            let dy = i128::from(via.at.y_nm) - i128::from(end.y_nm);
+                            4 * (dx * dx + dy * dy) <= i128::from(via.diameter_nm + t.width_nm).pow(2)
+                        })
+                });
+                (t.clone(), neighbors, anchors)
             })
             .collect();
-        let index = members.iter().position(|(t, _)| t.id == grabbed).ok_or_else(|| invalid("Unknown dragged track."))?;
+        let index = members.iter().position(|(t, _, _)| t.id == grabbed).ok_or_else(|| invalid("Unknown dragged track."))?;
         members.swap(0, index);
         Ok(Self { members })
     }
@@ -87,9 +97,9 @@ impl TrackDrag {
     pub fn at(&self, offset: (i64, i64)) -> Result<Vec<(Uuid, Point, Point)>, CommandError> {
         let mut selected = Vec::new();
         let mut followers = BTreeMap::new();
-        for (track, neighbors) in &self.members {
-            let mut edits = dragged_ends(track, neighbors.iter(), offset).into_iter();
-            let primary = edits.next().ok_or_else(|| invalid("Both ends of this segment are held by connected tracks."))?;
+        for (track, neighbors, anchors) in &self.members {
+            let mut edits = super::segment::dragged_ends_with_anchors(track, neighbors.iter(), offset, *anchors).into_iter();
+            let primary = edits.next().ok_or_else(|| invalid("Both ends of this segment are anchored."))?;
             selected.push(primary);
             for (id, start, end) in edits {
                 let source = &neighbors[neighbors.binary_search_by_key(&id, |t| t.id).expect("drag follower belongs to the sorted source")];

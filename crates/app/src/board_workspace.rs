@@ -397,7 +397,7 @@ impl PcbApp {
         let available = enabled && !state.editing_footprint() && state.tracks.can_change_policy();
         let (original, original_merge) = state.tracks.policy();
         let (mut mode, mut merge) = (original, original_merge);
-        let mut drag_mode = state.tracks.drag_mode;
+        let mut drag_mode = (state.tracks.drag_mode, state.tracks.stop_at_clearance);
         let mut close = false;
         let (rect, toggle) = panel.show(ui, id, "Router Settings", area, dock, state.router_settings_collapsed, width, |ui| {
             ui.add_enabled_ui(available, |ui| {
@@ -423,10 +423,11 @@ impl PcbApp {
                     "Track drag policy",
                     &mut drag_mode,
                     &[
-                        (Mode::Highlight, "highlight", "Highlight collisions"),
-                        (Mode::Shove, "shove", "Shove"),
-                        (Mode::ShoveVias, "shove_vias", "Shove through vias"),
-                        (Mode::Walkaround, "walkaround", "Walkaround"),
+                        ((Mode::Highlight, false), "highlight", "Highlight collisions"),
+                        ((Mode::Highlight, true), "stop_at_clearance", "Stop at clearance"),
+                        ((Mode::Shove, false), "shove", "Shove"),
+                        ((Mode::ShoveVias, false), "shove_vias", "Shove through vias"),
+                        ((Mode::Walkaround, false), "walkaround", "Walkaround"),
                     ],
                     "router:track_drag_policy",
                 );
@@ -444,7 +445,7 @@ impl PcbApp {
             if merge != original_merge {
                 state.tracks.select_same_net_merge(merge);
             }
-            state.tracks.drag_mode = drag_mode;
+            (state.tracks.drag_mode, state.tracks.stop_at_clearance) = drag_mode;
         }
         state.router_settings_collapsed ^= toggle;
         if close {

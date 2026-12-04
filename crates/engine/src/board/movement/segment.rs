@@ -48,12 +48,21 @@ fn touches(p: Point, width_nm: i64, track: &Track) -> bool {
 /// along it, follows that point to the same place on the moved segment. Empty when nothing
 /// would move, such as when both ends are held.
 pub fn dragged_ends<'a>(dragged: &Track, tracks: impl Iterator<Item = &'a Track>, offset: (i64, i64)) -> Vec<(Uuid, Point, Point)> {
+    dragged_ends_with_anchors(dragged, tracks, offset, [false; 2])
+}
+
+pub(super) fn dragged_ends_with_anchors<'a>(
+    dragged: &Track,
+    tracks: impl Iterator<Item = &'a Track>,
+    offset: (i64, i64),
+    anchors: [bool; 2],
+) -> Vec<(Uuid, Point, Point)> {
     let others: Vec<&Track> = tracks.filter(|t| t.id != dragged.id && t.layer == dragged.layer).collect();
     // Ends of other tracks that touch the dragged segment stretch with it rather than hold it.
     let attached = |other: &Track| touches(other.start, other.width_nm, dragged) || touches(other.end, other.width_nm, dragged);
     let held = |p: Point| others.iter().any(|other| !attached(other) && touches(p, dragged.width_nm, other));
-    let shift = |p: Point| if held(p) { (0, 0) } else { offset };
-    let (from, to) = (shift(dragged.start), shift(dragged.end));
+    let shift = |p: Point, anchored: bool| if anchored || held(p) { (0, 0) } else { offset };
+    let (from, to) = (shift(dragged.start, anchors[0]), shift(dragged.end, anchors[1]));
     if (from, to) == ((0, 0), (0, 0)) {
         return Vec::new();
     }
