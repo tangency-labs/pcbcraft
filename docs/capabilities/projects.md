@@ -11,7 +11,7 @@
   open keeps Home usable.
 - Home's Example projects cards open fresh, unsaved copies of the bundled sensor-node and
   dual-LED demos on desktop and in the browser; the first Save asks for a destination.
-- Desktop Home remembers 12 recent projects with compact rendered schematic cards with previews
+- Desktop Home remembers 12 recent projects with compact project cards with previews
   sized to the card width and reopen/remove/clear actions across restarts.
 - Save/Don't Save/Cancel before closing, New or Open replaces unsaved work.
 - Desktop [recovery recording and snapshot
@@ -148,3 +148,10 @@ tests do not substitute for a new person's end-to-end acceptance run.
 
 Schematic, PCB layout, symbol and footprint editors share manual zoom up to
 102400%, with pointer-anchored wheel/pinch navigation and content-specific Fit.
+
+Home thumbnails prefer an available 3D board preview, then populated PCB layout,
+then schematic. The browser uses layout and schematic fallbacks while its 3D
+renderer remains unavailable. Preview preparation uses the existing bounded cache. Desktop 3D images are also
+cached in the user’s OS cache directory across app restarts. Changed document
+content or preview recipes regenerate the image. The disk cache keeps up to
+128 images and never writes into the project.
