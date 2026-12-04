@@ -67,7 +67,7 @@ behavior and other refusal cases.
 `design_check` with the `rules` used, `violations` (each with a `kind`, `message`,
 representative `at` point and `items`), `counts` per kind and the `total`. `counts` and
 `total` always cover every finding, while `violations` lists one page of them in a
-deterministic order (kind, then position, then items). Optional `offset` (default 0) and
+deterministic order (kind, then position, then items). Optional `offset` (0 to 4,294,967,295, default 0) and
 `limit` (1–1000, default 1000) choose the page; the report echoes `offset` and `limit`
 and gives `next_offset`, the offset of the next page, or `null` once the page reaches the
 last finding. Repeat the request with `offset` set to `next_offset` to read every finding;
