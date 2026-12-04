@@ -526,3 +526,71 @@ fn copper_starting_on_the_outline_is_marked_off_the_board() {
         assert_eq!(found[0].at, Point { x_nm: 28_000_000, y_nm: 30_000_000 });
     }
 }
+
+/// Pages of the shared command partition the canonical order: walking `next_offset` with
+/// limits 1 and 2 lists every finding of the default report once, in order, with the full
+/// total on each page. The resumable job lists the same page, and an offset past the end
+/// lists nothing while still counting every finding.
+#[test]
+fn paged_reports_list_every_counted_finding_once_in_canonical_order() {
+    let mut s = routed_fixture();
+    let full = s.check_design(&json!({})).unwrap();
+    let total = full["total"].as_u64().unwrap() as usize;
+    assert!(total >= 3, "the fixture needs several findings to page: {full:#}");
+    assert_eq!(full["violations"].as_array().unwrap().len(), total);
+    assert_eq!((full["offset"].clone(), full["limit"].clone(), full["next_offset"].clone()), (json!(0), json!(MAX_LISTED), Value::Null));
+    for limit in [1usize, 2] {
+        let mut listed = Vec::new();
+        let mut offset = Some(0usize);
+        while let Some(at) = offset {
+            let reply = s.execute(CHECK_DESIGN, &json!({"offset":at,"limit":limit})).unwrap();
+            let page = &reply["design_check"];
+            assert_eq!(page["total"], full["total"]);
+            assert_eq!(page["counts"], full["counts"]);
+            assert_eq!((page["offset"].clone(), page["limit"].clone()), (json!(at), json!(limit)));
+            let violations = page["violations"].as_array().unwrap();
+            assert_eq!(violations.len(), limit.min(total - at), "offset={at} limit={limit}");
+            listed.extend(violations.iter().cloned());
+            offset = page["next_offset"].as_u64().map(|next| next as usize);
+            assert_eq!(offset, (at + limit < total).then_some(at + limit));
+        }
+        assert_eq!(&listed, full["violations"].as_array().unwrap(), "limit={limit}");
+    }
+
+    let params = json!({"offset":1,"limit":2});
+    let mut job = s.design_check_job(&params).unwrap();
+    while !job.step(7) {}
+    assert_eq!(json!(job.take_report().unwrap()), s.check_design(&params).unwrap());
+
+    for offset in [total, total + 5, MAX_PAGE_OFFSET as usize] {
+        let page = s.check_design(&json!({"offset":offset,"limit":3})).unwrap();
+        assert_eq!(page["violations"], json!([]), "offset={offset}");
+        assert_eq!(page["total"], full["total"]);
+        assert_eq!(page["next_offset"], Value::Null);
+    }
+}
+
+/// Page fields outside their integer ranges are refused by the shared command path and by a
+/// direct check, before any checking work; rule overrides still combine with a valid page.
+#[test]
+fn invalid_report_pages_are_refused_as_invalid_params() {
+    let mut s = routed_fixture();
+    for params in [
+        json!({"limit":0}),
+        json!({"limit":MAX_LISTED + 1}),
+        json!({"limit":1.5}),
+        json!({"limit":"2"}),
+        json!({"limit":null}),
+        json!({"offset":-1}),
+        json!({"offset":0.5}),
+        json!({"offset":MAX_PAGE_OFFSET + 1}),
+        json!({"offset":"1"}),
+    ] {
+        assert!(matches!(s.execute(CHECK_DESIGN, &params), Err(CommandError::InvalidParams(_))), "{params}");
+        assert!(matches!(s.check_design(&params), Err(CommandError::InvalidParams(_))), "{params}");
+        assert!(matches!(s.design_check_job(&params), Err(CommandError::InvalidParams(_))), "{params}");
+    }
+    let page = s.check_design(&json!({"clearance_nm":300_000,"offset":0,"limit":1})).unwrap();
+    assert_eq!(page["rules"]["clearance_nm"], 300_000);
+    assert_eq!(page["violations"].as_array().unwrap().len(), 1);
+}

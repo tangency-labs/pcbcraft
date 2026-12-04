@@ -4434,6 +4434,11 @@
             "minimum": 0,
             "type": "integer"
           },
+          "limit": {
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
           "max_via_diameter_nm": {
             "maximum": 987300000,
             "minimum": 0,
@@ -4461,6 +4466,11 @@
           },
           "min_via_drill_nm": {
             "maximum": 987300000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "offset": {
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           }
