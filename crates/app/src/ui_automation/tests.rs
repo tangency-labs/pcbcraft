@@ -1082,6 +1082,32 @@ fn click_handle(h: &mut Harness<'_, PcbApp>, handle: &str) {
     h.run();
 }
 
+/// A symbol row's named Zoom to Selection action selects and frames the symbol for live
+/// automation, as the context menu does for a person, without editing the project.
+#[test]
+fn named_browser_row_zooms_to_its_symbol() {
+    let mut h = ready();
+    h.state_mut().browser.open = true;
+    h.run();
+    let view = h.state().views.active.id().0;
+    let project = h.state().session.project().unwrap();
+    let sheet = project.sheet_target().id();
+    let symbol = project.symbols()[0].id();
+    let before = h.state().session.inspect();
+    let child = format!("browser:{view}:symbol:{sheet}:{symbol}");
+    let zoom = format!("{child}:menu:zoom_to_selection");
+    click_handle(&mut h, &format!("browser:{view}:symbols:{sheet}:fold"));
+    let fitted = h.state().views.active.camera.zoom();
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":zoom})).is_err());
+    command(&mut h, "ui.click", json!({"window":0,"target":{"handle":child},"button":"right"})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    h.run();
+    click_handle(&mut h, &zoom);
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(symbol.as_str()));
+    assert!(h.state().views.active.camera.zoom() > fitted);
+    assert_eq!(h.state().session.inspect(), before);
+}
+
 /// Folding a Browser group only changes visibility, while its named child uses normal selection.
 #[test]
 fn named_browser_rows_follow_folding_and_select_the_same_symbol() {
