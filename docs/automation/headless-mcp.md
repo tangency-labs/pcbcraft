@@ -170,8 +170,8 @@ than 15 MiB is refused with `cap_exceeded` before anything changes, dry run or n
 the reply always fits the live editor's limit; merge fewer tracks at a time.
 
 `pcb.add_via` places one standalone through via from `at`, with optional `via_diameter_nm` and
-`via_drill_nm`, in one undo step, refusing a second via at the same position or a pad
-that would join two nets. `pcb.move_tracks` moves `tracks` and/or `vias` by `dx_nm` and
+`via_drill_nm`, in one undo step, refusing a second via at the same position, a pad
+that would join two nets, or a via inside a footprint rule area that forbids vias. `pcb.move_tracks` moves `tracks` and/or `vias` by `dx_nm` and
 `dy_nm`, keeping sizes and layers. `pcb.reshape_tracks` sets new `start` and `end` points for each listed `track` at once,
 keeping layers and widths; a collapsed segment is refused. `pcb.set_track_width` gives
 `tracks` one `width_nm`,
@@ -180,7 +180,9 @@ undo step, checks shorts for the copper it changes, and is not an edit when noth
 changes. Deleting takes `tracks` and/or `vias`, unique UUIDs from `project.boards[].tracks`
 and `.vias`; at least one item is required, and deleting a via keeps its tracks. A route is refused whole when a point is out of range,
 neighbors repeat, the layer is not copper in the board setup, or its copper would
-join pads on two different nets (the error names both). Only copper the new route
+join pads on two different nets (the error names both). A route is also refused when a
+new track or via enters a footprint rule area that forbids it on that layer; the error
+names the area and its footprint, such as `(owner footprint-27)`. Only copper the new route
 touches is checked, so a short left by an earlier edit does not block unrelated routes.
 Copper connects where it overlaps on a shared layer, a via joins the copper it overlaps
 on every layer, and the board ratsnest drops airwires between terminals already joined

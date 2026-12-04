@@ -205,6 +205,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::Preferences(_) => ("preferences", Some("Preferences"), fixed("preferences:cancel")),
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::Agent { .. } => ("agent", None, fixed(dialog_target!("agent", "cancel"))),
+        Dialog::Updates => ("updates", Some(crate::desktop_update::TITLE), fixed(crate::desktop_update::CLOSE)),
         Dialog::About => ("about", Some("About PCBCraft"), fixed(dialog_target!("about", "close"))),
     })
 }
@@ -321,7 +322,7 @@ mod tests {
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::KiCadImport(crate::kicad_import_ui::Status::Loading) => Checked::FileJob,
             #[cfg(not(target_arch = "wasm32"))]
-            Dialog::KiCadImport(_) | Dialog::ArchiveFolder { .. } | Dialog::LocalMcp { .. } => Checked::Constructed,
+            Dialog::KiCadImport(_) | Dialog::ArchiveFolder { .. } | Dialog::LocalMcp { .. } | Dialog::Updates => Checked::Constructed,
             Dialog::Preferences(_)
             | Dialog::ComponentTable(_)
             | Dialog::NoConnects(_)
@@ -380,6 +381,7 @@ mod tests {
             Dialog::NewLibrary(Default::default()),
             Dialog::Report(Box::default()),
         ];
+        dialogs.push(Dialog::Updates);
         #[cfg(not(target_arch = "wasm32"))]
         dialogs.extend([
             Dialog::KiCadImport(crate::kicad_import_ui::Status::Failed("Unreadable file".into())),

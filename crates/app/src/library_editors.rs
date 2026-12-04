@@ -883,6 +883,7 @@ impl PcbApp {
         let intents = std::cell::RefCell::new(Vec::new());
         let mut picked = crate::Utilities::default();
         let assistant = self.assistant_toolbar();
+        let update = self.update_version_owned();
         shell::app_bar(
             ui,
             title.as_ref().map(|(name, dirty)| (name.as_str(), *dirty)),
@@ -968,7 +969,7 @@ impl PcbApp {
                     pcbcraft_chrome::automation::publish(ui, &response.response, "definition_file:documents");
                 }
             },
-            |ui, width| picked = crate::utilities(ui, width, assistant),
+            |ui, width| picked = crate::utilities(ui, width, assistant, update.as_deref()),
         );
         self.apply_utilities(&ctx, picked);
         // Like the project workspaces, Assistant focus withholds editing keys but not Preferences.

@@ -40,6 +40,8 @@ mod clipboard;
 mod component_table;
 mod definition_graphics;
 #[cfg(not(target_arch = "wasm32"))]
+mod desktop_update;
+#[cfg(not(target_arch = "wasm32"))]
 mod dialog_report;
 mod editor_layout;
 mod editor_view;
@@ -193,6 +195,9 @@ fn help_menu(ui: &mut Ui) -> Option<Help> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         menu::separator(ui);
+        if MenuItem::new("Check for Updates…").named("help:check_updates").show(ui) {
+            pick = Some(Help::CheckUpdates);
+        }
         if MenuItem::new("Connect AI assistants…").icon(MenuIcon::Assistant).show(ui) {
             pick = Some(Help::Connect);
         }
@@ -217,12 +222,9 @@ fn display_version() -> String {
     }
 }
 
-/// Draw the utilities every workspace's app bar ends with, so they share one set, order,
-/// tooltips and breakpoints: the version and Report a bug from 950 points, Help from
-/// [`COMPACT_APP_BAR`] (narrower bars leave its rows to the Home page), Preferences, then the
-/// Assistant when `assistant` carries its open and ready state. Report a bug opens the same
-/// local report draft as the Help menu's Report an Issue row.
-fn utilities(ui: &mut Ui, width: f32, assistant: Option<(bool, bool)>) -> Utilities {
+/// Draw the same right-side utilities in every workspace. Wide windows show the version and
+/// issue-report action, and narrow windows keep the update offer accessible as an icon.
+fn utilities(ui: &mut Ui, width: f32, assistant: Option<(bool, bool)>, update: Option<&str>) -> Utilities {
     let mut picked = Utilities::default();
     if width >= 950.0 {
         ui.label(dim(format!("v{}", display_version())));
@@ -236,6 +238,21 @@ fn utilities(ui: &mut Ui, width: f32, assistant: Option<(bool, bool)>) -> Utilit
     {
         picked.help = Some(pick);
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(version) = update {
+        let tip = format!("PCBcraft {version} is available");
+        let response = if width >= 740.0 {
+            menu::labeled_action(ui, MenuIcon::Download, "Update available").on_hover_text(tip)
+        } else {
+            menu::quick_action(ui, MenuIcon::Download, "Update available", "", true).on_hover_text(tip)
+        };
+        pcbcraft_chrome::automation::publish(ui, &response, "app_bar:updates");
+        if response.clicked() {
+            picked.help = Some(Help::UpdateAvailable);
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = update;
     let shortcut = ui.ctx().format_shortcut(&COMMAND_COMMA);
     picked.preferences = menu::quick_action(ui, MenuIcon::Settings, "Preferences", &shortcut, true).clicked();
     #[cfg(not(target_arch = "wasm32"))]
@@ -254,6 +271,10 @@ enum Help {
     About,
     Shortcuts,
     Report,
+    #[cfg(not(target_arch = "wasm32"))]
+    CheckUpdates,
+    #[cfg(not(target_arch = "wasm32"))]
+    UpdateAvailable,
     #[cfg(not(target_arch = "wasm32"))]
     Connect,
 }
@@ -384,6 +405,8 @@ enum Dialog {
         return_to: Option<preferences::PreferencesWindow>,
     },
     About,
+    #[cfg(not(target_arch = "wasm32"))]
+    Updates,
 }
 
 /// The host owns the project session and independent library authoring documents, each with
@@ -438,6 +461,8 @@ pub struct PcbApp {
     /// The ribbon's stable saved slot, mapped to the active workspace's visual tab order.
     ribbon_tab: usize,
     dialog: Dialog,
+    #[cfg(not(target_arch = "wasm32"))]
+    updater: desktop_update::Updater,
     /// Whether the Home page replaces the ribbon and canvas. The project stays open behind it.
     home: bool,
     /// The project path the desktop command line asked to open, spent on the first drawn
@@ -1178,6 +1203,13 @@ impl PcbApp {
             Help::Shortcuts => self.dialog = Dialog::Preferences(preferences::PreferencesWindow::at_shortcuts(self.preferences)),
             Help::Report => self.open_report(),
             #[cfg(not(target_arch = "wasm32"))]
+            Help::CheckUpdates => {
+                self.updater.request_manual();
+                self.dialog = Dialog::Updates;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Help::UpdateAvailable => self.dialog = Dialog::Updates,
+            #[cfg(not(target_arch = "wasm32"))]
             Help::Connect => self.dialog = Dialog::LocalMcp { error: None, copied: false },
         }
     }
@@ -1239,6 +1271,7 @@ impl PcbApp {
         let mut picked = Utilities::default();
         let mut home = false;
         let assistant = self.assistant_toolbar();
+        let update = self.update_version_owned();
         shell::app_bar(
             ui,
             title,
@@ -1266,12 +1299,20 @@ impl PcbApp {
                 }
             },
             |_| {},
-            |ui, width| picked = utilities(ui, width, assistant),
+            |ui, width| picked = utilities(ui, width, assistant, update.as_deref()),
         );
         self.apply_utilities(ui.ctx(), picked);
         if home {
             self.show_home();
         }
+    }
+
+    /// Snapshot the offer before the app bar borrows the app for its file actions.
+    fn update_version_owned(&self) -> Option<String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.updater.available_version().map(str::to_owned);
+        #[cfg(target_arch = "wasm32")]
+        None
     }
 
     /// The Assistant's app-bar state where this host supports it and the toolbar preference
@@ -2957,6 +2998,12 @@ impl PcbApp {
                     self.dialog = Dialog::Report(draft);
                 }
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::Updates => {
+                if !self.updater.show(ctx) {
+                    self.dialog = Dialog::Updates;
+                }
+            }
             Dialog::About => {
                 let mut close = false;
                 let mut reporting = false;
@@ -3155,6 +3202,15 @@ impl PcbApp {
         self.autosave_tick(ctx, now);
         self.poll_remote_screenshots(ctx);
         self.assistant.poll_chat_events(ctx);
+        self.update_tick(ctx);
+    }
+
+    /// Check once per app, then repaint every editor window when the shared result changes.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn update_tick(&mut self, ctx: &egui::Context) {
+        if self.updater.tick(ctx, self.preferences.check_updates_automatically) {
+            self.repaint_editors(ctx);
+        }
     }
 
     /// Process explicit editor actions before timed Save on a painted pass. The framework
@@ -3163,6 +3219,8 @@ impl PcbApp {
         let ctx = ui.ctx().clone();
         // Apply source availability before restored readers capture their catalog generation.
         self.sync_library_preferences();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.update_tick(&ctx);
         self.poll_library_sources(&ctx);
         let before = (self.session.revision(), self.preferences, std::mem::discriminant(&self.dialog), self.home, self.library_editors.stamp());
         self.sync_style(&ctx);
