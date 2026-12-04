@@ -1404,3 +1404,42 @@ fn many_overlapping_moved_courtyards_are_counted_but_bounded() {
     let report = found.report();
     assert_eq!((report["count"].clone(), report["truncated"].clone()), (json!(pairs), json!(true)));
 }
+
+/// Moving half of a stack of overlapping placements reports exactly the pairs with a moved
+/// placement, in placement pair order, and the retained first findings match that order even
+/// though stationary neighbour pairs are never enumerated.
+#[test]
+fn stationary_neighbour_pairs_do_not_change_moved_overlap_order() {
+    use crate::board::drc::MAX_REPORTED_COURTYARD_OVERLAPS;
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    // 28 placements at one spot; every other one moved: 378 pairs, 91 of them stationary.
+    let n = 28;
+    for index in 0..n {
+        s.apply(PLACE_RESISTOR, &json!({"x_nm":index as i64 * 5_080_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+        let symbol = s.inspect()["project"]["schematic"]["symbols"][index]["id"].clone();
+        s.apply(
+            PLACE_FOOTPRINT,
+            &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+    }
+    let view = crate::board::track::tests::view(&s);
+    let moved: std::collections::BTreeSet<String> = view.footprint_ids().step_by(2).collect();
+    let found = view.courtyard_overlaps_involving(&moved);
+    let ordinal = |id: &serde_json::Value| id.as_str().unwrap().trim_start_matches("footprint-").parse::<u64>().unwrap();
+    // The design check's pairs with a moved placement, sorted into placement pair order.
+    let mut expected: Vec<serde_json::Value> = design_check_courtyards(&s)
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|overlap| overlap["items"].as_array().unwrap().iter().any(|item| moved.contains(item.as_str().unwrap())))
+        .cloned()
+        .collect();
+    expected.sort_by_key(|overlap| (ordinal(&overlap["items"][0]), ordinal(&overlap["items"][1])));
+    let involving = n * (n - 1) / 2 - (n / 2) * (n / 2 - 1) / 2;
+    assert_eq!(expected.len(), involving);
+    assert!(involving > MAX_REPORTED_COURTYARD_OVERLAPS);
+    assert_eq!(found.count, involving);
+    assert_eq!(json!(found.overlaps), json!(expected[..MAX_REPORTED_COURTYARD_OVERLAPS]));
+}

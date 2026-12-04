@@ -789,7 +789,8 @@ impl BoardView<'_> {
     /// pair; the list follows placement pair order. Only moved courtyards are resolved up front;
     /// a neighbour is resolved when the square from [`courtyard::reach_nm`] around its center
     /// overlaps a moved courtyard on its side, so pair work scales with the moved set rather than
-    /// the board. Every pair is checked so the total stays exact, but only the first
+    /// the board, and pairs of two stationary neighbours are never enumerated. Every pair with a
+    /// moved placement is checked so the total stays exact, but only the first
     /// [`MAX_REPORTED_COURTYARD_OVERLAPS`] findings are retained. Unknown IDs and footprints
     /// without courtyards are ignored; nothing is filled or edited.
     pub(crate) fn courtyard_overlaps_involving(self, moved: &std::collections::BTreeSet<String>) -> CourtyardOverlaps {
@@ -828,11 +829,17 @@ impl BoardView<'_> {
             .chain(neighbours.into_iter().map(|(id, courtyard)| (id, false, courtyard)))
             .collect();
         all.sort_by_key(|(id, _, _)| *id);
+        // Positions of moved entries in `all`, ascending, so a stationary entry is paired only
+        // with later moved entries and stationary pairs are never enumerated.
+        let moved_at: Vec<usize> = all.iter().enumerate().filter(|(_, (_, moved, _))| *moved).map(|(index, _)| index).collect();
         for (i, (_, a_moved, a)) in all.iter().enumerate() {
-            for (_, b_moved, b) in &all[i + 1..] {
-                if (*a_moved || *b_moved)
-                    && let Some(violation) = a.overlap(b)
-                {
+            let later: Box<dyn Iterator<Item = usize>> = if *a_moved {
+                Box::new(i + 1..all.len())
+            } else {
+                Box::new(moved_at[moved_at.partition_point(|&index| index <= i)..].iter().copied())
+            };
+            for j in later {
+                if let Some(violation) = a.overlap(&all[j].2) {
                     found.push(violation);
                 }
             }
