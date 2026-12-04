@@ -1,19 +1,20 @@
 //! Board references that follow a net identity retired by the same transaction.
 
-use super::Board;
+use super::{Board, track::Via};
 use crate::nets::NetAddress;
 use std::{collections::BTreeMap, sync::Arc};
 use uuid::Uuid;
 
 /// Retarget zones and explicit via assignments whose net is a key of `successors` to its value.
 /// `local` decides which via addresses belong to the current project and scope; other addresses
-/// keep their saved target. Automatic vias have no target and are never given one. When nothing
-/// matches, `board` stays shared and unchanged.
+/// keep their saved target. Locked vias keep their saved target too, because the assignment is
+/// part of the locked record; they stay on the retired identity and keep their review finding.
+/// Automatic vias have no target and are never given one. When nothing matches, `board` stays
+/// shared and unchanged.
 pub(crate) fn retarget(board: &mut Arc<Board>, successors: &BTreeMap<Uuid, Uuid>, local: impl Fn(&NetAddress) -> bool) {
-    let follows = |address: &NetAddress| local(address) && successors.contains_key(&address.net);
-    if !board.zones.iter().any(|zone| successors.contains_key(&zone.net))
-        && !board.vias.iter().any(|via| via.net_assignment.as_ref().is_some_and(follows))
-    {
+    let follows =
+        |via: &Via| !via.locked && via.net_assignment.as_ref().is_some_and(|address| local(address) && successors.contains_key(&address.net));
+    if !board.zones.iter().any(|zone| successors.contains_key(&zone.net)) && !board.vias.iter().any(follows) {
         return;
     }
     let board = Arc::make_mut(board);
@@ -22,9 +23,8 @@ pub(crate) fn retarget(board: &mut Arc<Board>, successors: &BTreeMap<Uuid, Uuid>
             zone.net = *next;
         }
     }
-    for via in &mut board.vias {
+    for via in board.vias.iter_mut().filter(|via| follows(via)) {
         if let Some(address) = &mut via.net_assignment
-            && local(address)
             && let Some(next) = successors.get(&address.net)
         {
             address.net = *next;

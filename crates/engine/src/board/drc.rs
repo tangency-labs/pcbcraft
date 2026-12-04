@@ -546,6 +546,7 @@ impl BoardView<'_> {
     /// Every involved copper item and mapped terminal is retained, in canonical identity order.
     fn check_shorts(self, lands: &[Land], members: &[Vec<usize>], items: &[Item], found: &mut Findings) {
         let project = self.project();
+        let names = crate::nets::NetNames::new(project);
         for via in self.vias() {
             if let Some(address) = via.net_assignment.filter(|a| project.via_net_state(*a) != "active") {
                 found.push(Violation {
@@ -554,7 +555,7 @@ impl BoardView<'_> {
                         "Via net assignment is {}; review or clear its target.",
                         match project.via_net_state(address) {
                             "foreign" => "foreign".into(),
-                            _ => project.inactive_net_detail(address.net),
+                            _ => names.inactive_detail(address.net),
                         }
                     ),
                     at: via.at,

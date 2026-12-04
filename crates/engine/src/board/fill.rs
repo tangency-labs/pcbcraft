@@ -435,13 +435,14 @@ fn compute_cancellable(view: BoardView<'_>, canceled: Option<&AtomicBool>, repor
     let memo = view.project().zone_geometry_memo();
     let mut zones: Vec<_> = view.zones().iter().collect();
     zones.sort_by_key(|z| (std::cmp::Reverse(z.options.priority), z.id));
+    let names = crate::nets::NetNames::new(view.project());
     for (index, zone) in zones.into_iter().enumerate() {
         check_cancel(canceled)?;
         if view.project().zone_net_state(zone.net) != "active" {
             fill.problems.push(Problem {
                 kind: ProblemKind::NetUnavailable,
                 zone: zone.id,
-                message: format!("Zone net is {}.", view.project().inactive_net_detail(zone.net)),
+                message: format!("Zone net is {}.", names.inactive_detail(zone.net)),
                 at: zone.points[0],
                 items: Vec::new(),
             });

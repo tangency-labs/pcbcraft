@@ -693,3 +693,31 @@ fn merging_two_nets_moves_their_zones_and_vias_to_the_merged_net() {
     s.apply("edit.redo", &Value::Null).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), after);
 }
+
+/// A locked via keeps its saved assignment when a merge retires its net: the assignment is part
+/// of the locked record, so it stays on the retired identity and keeps its review finding, while
+/// the unlocked via and the zones follow the merged successor in the same edit.
+#[test]
+fn merging_nets_leaves_a_locked_via_on_its_saved_target() {
+    let mut s = routed_fixture();
+    let layers = copper_layers(&s);
+    let symbols: Vec<_> = s.project().unwrap().symbols.iter().map(|symbol| (symbol.id(), symbol.component)).collect();
+    let (a, b) = nets_by_component(&s, symbols[0].1);
+    let (first, second) = (persistent_target(&s, a), persistent_target(&s, b));
+    zone(&mut s, &first, layers[0], &square(-30_000_000, 5_000_000));
+    let locked = via(&mut s, Some(&first), -30_000_000);
+    let free = via(&mut s, Some(&second), 10_000_000);
+    let board = view(&s).target.board;
+    run(&mut s, crate::SET_COPPER_LOCKED, json!({"board":board,"vias":[locked],"locked":true})).unwrap();
+    run(&mut s, crate::CONNECT_PINS, json!({"from":{"symbol":symbols[0].0,"terminal":"1"},"to":{"symbol":symbols[1].0,"terminal":"2"}})).unwrap();
+    let merged = view(&s).zones()[0].net;
+    assert!(![a, b].contains(&merged));
+    let net_of = |s: &Session, id: Uuid| view(s).vias().iter().find(|via| via.id == id).unwrap().net_assignment.unwrap().net;
+    assert_eq!(net_of(&s, locked), a, "a locked via keeps its saved target");
+    assert_eq!(net_of(&s, free), merged);
+    let report = view(&s).check_design(Rules::default());
+    let unresolved: Vec<_> = report.violations.iter().filter(|v| v.kind == Kind::ViaNetUnresolved).collect();
+    assert_eq!(unresolved.len(), 1, "{unresolved:?}");
+    assert_eq!(unresolved[0].items, vec![locked.to_string()]);
+    assert!(unresolved[0].message.contains("continues as") && unresolved[0].message.contains(&merged.to_string()), "{}", unresolved[0].message);
+}

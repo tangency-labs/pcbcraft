@@ -2,8 +2,8 @@
 
 use super::{Record, Registry, State};
 use crate::Project;
-use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use serde_json::Value;
+use std::{cell::OnceCell, collections::BTreeMap};
 use uuid::Uuid;
 
 impl Registry {
@@ -68,36 +68,60 @@ impl Project {
         crate::board::net_successors::retarget(&mut self.board, &successors, |address| address.project == project && address.scope == scope);
     }
 
+    /// Describe why a board reference's net is not usable; see [`NetNames::inactive_detail`].
+    /// Builds the name lookup for this one call: loops over findings share a [`NetNames`].
+    pub(crate) fn inactive_net_detail(&self, net: Uuid) -> String {
+        NetNames::new(self).inactive_detail(net)
+    }
+}
+
+/// Display names of the registry's nets, built on first use and shared by the findings of one
+/// pass, so a check with many references to unusable nets inspects the registry at most once.
+pub(crate) struct NetNames<'a> {
+    project: &'a Project,
+    names: OnceCell<BTreeMap<Uuid, String>>,
+}
+
+impl<'a> NetNames<'a> {
+    /// A lookup over `project`'s registry; nothing is built until a name is needed.
+    pub(crate) fn new(project: &'a Project) -> Self {
+        Self { project, names: OnceCell::new() }
+    }
+
+    /// Each id as `name (id)`, or the bare id when the net has no display name, comma-separated.
+    fn named(&self, ids: &[Uuid]) -> String {
+        let names = self.names.get_or_init(|| {
+            let rows = self.project.inspect_net_registry().unwrap_or(Value::Null);
+            rows["nets"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|row| {
+                    let id = Uuid::parse_str(row["id"].as_str()?).ok()?;
+                    let name = row["name"].as_str().filter(|name| !name.is_empty())?;
+                    Some((id, name.to_owned()))
+                })
+                .collect()
+        });
+        ids.iter().map(|id| names.get(id).map_or_else(|| id.to_string(), |name| format!("{name} ({id})"))).collect::<Vec<_>>().join(", ")
+    }
+
     /// Describe why a board reference's net is not usable, for zone and via findings and
     /// refusals. Names the referenced UUID; an ambiguous split lists its current candidate nets
     /// and a retirement lists any recorded successors, each by display name and UUID, so the
-    /// reviewer can choose without guessing. Reads only; candidate names need one graph build,
-    /// done only when there are candidates. An active net reads `active`.
-    pub(crate) fn inactive_net_detail(&self, net: Uuid) -> String {
-        let Some(record) = self.net_registry.record(net) else {
+    /// reviewer can choose without guessing. Reads only; names are built only when there are
+    /// candidates. An active net reads `active`.
+    pub(crate) fn inactive_detail(&self, net: Uuid) -> String {
+        let Some(record) = self.project.net_registry.record(net) else {
             return format!("missing (net {net})");
-        };
-        let named = |ids: &[Uuid]| {
-            let rows = self.inspect_net_registry().unwrap_or(Value::Null);
-            ids.iter()
-                .map(|id| {
-                    rows["nets"]
-                        .as_array()
-                        .and_then(|rows| rows.iter().find(|row| row["id"] == json!(id)))
-                        .and_then(|row| row["name"].as_str())
-                        .filter(|name| !name.is_empty())
-                        .map_or_else(|| id.to_string(), |name| format!("{name} ({id})"))
-                })
-                .collect::<Vec<_>>()
-                .join(", ")
         };
         match &record.state {
             State::Active {} => "active".into(),
             State::Ambiguous { branches, .. } => {
-                format!("ambiguous: net {net} split and no saved anchor chooses a continuation; candidates are {}", named(branches))
+                format!("ambiguous: net {net} split and no saved anchor chooses a continuation; candidates are {}", self.named(branches))
             }
             State::Retired { successors, .. } if successors.is_empty() => format!("retired: net {net} has no remaining connection"),
-            State::Retired { successors, .. } => format!("retired: net {net} continues as {}", named(successors)),
+            State::Retired { successors, .. } => format!("retired: net {net} continues as {}", self.named(successors)),
         }
     }
 }
