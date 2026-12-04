@@ -203,13 +203,33 @@ fn check_manifest_format(header: &serde_json::Value, format: &str) -> Result<(),
     match found {
         Some(found) if found == format => Ok(()),
         None => Err(format!("{NOT_A_PROJECT}: its manifest.json does not name a PCBCraft container format.")),
-        Some(found) if family(found) != family(FORMAT) => Err(format!("{NOT_A_PROJECT}: its manifest.json names the format \"{found}\".")),
+        // JSON escaping keeps a raw line break in a foreign tag out of the one-line diagnostic.
+        Some(found) if family(found) != family(FORMAT) => Err(format!("{NOT_A_PROJECT}: its manifest.json names the format {}.", header["format"])),
         Some(_) => Err(format!("manifest.json: unsupported container format {}; expected {format}", header["format"])),
     }
 }
 
 /// The start of every refusal of a ZIP that holds no PCBCraft project.
 const NOT_A_PROJECT: &str = "This ZIP is not a PCBCraft project";
+
+/// Explain an archive with no entry point at its top level or in one top-level folder. A
+/// manifest at the top level (already checked) or alone in one top-level folder that names
+/// `format` identifies a damaged project, so the refusal says it is incomplete and names the
+/// missing file at its expected path. A wrapper manifest that is not JSON or names another
+/// format fails as the early manifest check would. With no identifying manifest, the ZIP is
+/// refused as not a PCBCraft project.
+fn missing_entry_point(entries: &Documents, format: &str, entry_point: &str) -> Result<String, String> {
+    let wrapped: Vec<_> = entries.keys().filter_map(|name| name.strip_suffix(&format!("/{MANIFEST}"))).filter(|root| !root.contains('/')).collect();
+    let root = if entries.contains_key(MANIFEST) {
+        String::new()
+    } else if let [root] = wrapped[..] {
+        check_manifest_format(&serde_json::from_slice(&entries[&format!("{root}/{MANIFEST}")]).map_err(manifest_not_json)?, format)?;
+        format!("{root}/")
+    } else {
+        return Ok(format!("{NOT_A_PROJECT}: it has no {entry_point} at its top level or in one top-level folder."));
+    };
+    Ok(format!("This PCBCraft project is incomplete: {root}{entry_point} is missing."))
+}
 
 /// Refuse a manifest that is not JSON in words a person can act on, keeping the parser's detail.
 fn manifest_not_json(error: serde_json::Error) -> String {
@@ -293,7 +313,7 @@ fn decode_layout(bytes: &[u8], format: &str, entry_point: &str) -> Result<Packed
         let roots: Vec<_> =
             entries.keys().filter_map(|name| name.strip_suffix(&format!("/{entry_point}"))).filter(|root| !root.contains('/')).collect();
         if roots.is_empty() {
-            return Err(format!("{NOT_A_PROJECT}: it has no {entry_point} at its top level or in one top-level folder."));
+            return Err(missing_entry_point(&entries, format, entry_point)?);
         }
         if roots.len() != 1 {
             return Err(format!("{entry_point}: ZIP must contain one project root"));
