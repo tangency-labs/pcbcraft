@@ -15,7 +15,7 @@ use pcbcraft_engine::{
     },
     schematic::{Point, rotate},
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const ARC_CANVAS_NOTICE: &str = "PCB Layout is view-only on boards with circular tracks.";
 
@@ -708,7 +708,9 @@ pub(super) fn show(
     let net_colors = palette.zip(connectivity.as_deref()).map(|(palette, connectivity)| crate::board_appearance::NetColors { palette, connectivity });
     let focus =
         connectivity.as_deref().and_then(|data| CopperFocus::new(data, state.tracks.route_contact(), out.net_probe.unwrap_or(highlighted_net)));
-    let context = board::context_painter(&p, focus.is_some());
+    let drag_ends = state.tracks.drag_active().then(|| drag_pad_contacts(project, &state.tracks, &state.hidden_layers));
+    let copper_focused = focus.is_some() || drag_ends.is_some();
+    let context = board::context_painter(&p, copper_focused);
     crate::board_fills::paint(&context, rect, camera, project, &state.hidden_layers, appearance, palette);
     crate::board_drawing::paint(&context, rect, camera, project, &mut state.zones, state.tracks.width_nm, &state.hidden_layers, appearance, palette);
     crate::board_drawing::paint(&context, rect, camera, project, &mut state.drawing, state.tracks.width_nm, &state.hidden_layers, appearance, None);
@@ -734,6 +736,7 @@ pub(super) fn show(
         &state.hidden_layers,
         appearance,
         focus,
+        drag_ends.as_ref(),
         &carried,
         connectivity.as_ref().filter(|_| !state.hidden_layers.contains(crate::editor_view::NET_NAMES_KEY)).map(|data| &data.nets),
         net_colors,
@@ -758,7 +761,8 @@ pub(super) fn show(
                 camera.screen(point, rect)
             };
             if selected {
-                board::selected_airwire(&p, at(&line.from), at(&line.to));
+                let painter = if drag_ends.is_some() { &context } else { &p };
+                board::selected_airwire(painter, at(&line.from), at(&line.to));
             } else {
                 board::airwire(&context, at(&line.from), at(&line.to));
             }
@@ -823,11 +827,15 @@ pub(super) fn show(
             }
         }
         let inspected = inspected_pads.get(&footprint.id);
-        if inspected.is_some() || focus.is_some() {
+        if inspected.is_some() || copper_focused {
             // Drawing filters hidden pads without reordering the physical pads.
             let mut physical_pads = footprint.pads.iter();
             for pad in &mut pads {
-                if inspected.is_some_and(|numbers| numbers.contains(&pad.number)) {
+                if let Some(drag_ends) = &drag_ends {
+                    let attached =
+                        physical_pads.find(|physical| physical.number == pad.number).is_some_and(|physical| pad_touches_drag(physical, drag_ends));
+                    pad.color = Some(board::copper_emphasis(pad.color.unwrap_or(color), Some(attached)));
+                } else if inspected.is_some_and(|numbers| numbers.contains(&pad.number)) {
                     pad.color = Some(board::copper_emphasis(pad.color.unwrap_or(color), Some(true)));
                 } else if let Some(focus) = focus {
                     let membership = physical_pads.find(|physical| physical.number == pad.number).and_then(|physical| physical.net_membership);
@@ -880,7 +888,7 @@ pub(super) fn show(
             color,
             selected_footprint,
             emphasized,
-            focus.is_some(),
+            copper_focused,
             bounds,
             reference_overview,
             Some(&mut slots),
@@ -890,11 +898,12 @@ pub(super) fn show(
             board::reference_outline(&p, reference_bounds, selected, reference_color);
         }
     }
-    paint_openings(&p, openings);
+    let mechanical_context = if drag_ends.is_some() { &context } else { &p };
+    paint_openings(&p, mechanical_context, openings);
     for (at, focused) in markers {
         let at = camera.screen(*at, rect);
         if rect.contains(at) {
-            board::drc_marker(&p, at, *focused);
+            board::drc_marker(mechanical_context, at, *focused);
         }
     }
     if let Some((window, crossing, hits, released)) = marquee
@@ -1131,7 +1140,7 @@ fn place_group(
             );
             collect_openings(&mut openings, &mut slots, &footprint, camera, response.rect, true);
         }
-        paint_openings(ui.painter(), openings);
+        paint_openings(ui.painter(), ui.painter(), openings);
     }
     if response.clicked() && response.contains_pointer() {
         return Some(placement);
@@ -1670,14 +1679,64 @@ fn collect_openings(
 }
 
 /// Paint openings after every footprint in this pass, including copper from other footprints.
-fn paint_openings(painter: &egui::Painter, openings: Vec<Opening>) {
+fn paint_openings(painter: &egui::Painter, mechanical: &egui::Painter, openings: Vec<Opening>) {
     for opening in openings {
         match opening {
-            Opening::Hole(center, radius, selected) => board::non_plated_hole(painter, center, radius, selected),
-            Opening::MechanicalSlot(ends, radius, selected) => board::non_plated_slot(painter, ends, radius, selected),
+            Opening::Hole(center, radius, selected) => board::non_plated_hole(mechanical, center, radius, selected),
+            Opening::MechanicalSlot(ends, radius, selected) => board::non_plated_slot(mechanical, ends, radius, selected),
             Opening::Slot(slot) => board::slot_opening(painter, &slot),
         }
     }
+}
+
+/// Find visible dragged and displaced track endpoints on each physical layer. Pads
+/// only retain emphasis where those endpoints touch copper on that layer.
+fn drag_pad_contacts(view: BoardView<'_>, state: &crate::board_tracks::State, hidden: &BTreeSet<String>) -> BTreeMap<uuid::Uuid, Vec<Point>> {
+    let tracks = view.tracks();
+    let (displaced, _) = state.displacements();
+    let mut ends = BTreeMap::<_, Vec<_>>::new();
+    let mut add = |id, pair: [Point; 2]| {
+        let Ok(index) = tracks.binary_search_by_key(&id, |track| track.id) else { return };
+        let layer = tracks[index].layer;
+        if !hidden.contains(&layer.to_string()) {
+            ends.entry(layer).or_default().extend(pair);
+        }
+    };
+    let dragged = state.displayed_drag_paths();
+    if dragged.is_empty() {
+        for id in &state.selected {
+            if let Ok(index) = tracks.binary_search_by_key(id, |track| track.id) {
+                let track = &tracks[index];
+                add(*id, [track.start, track.end]);
+            }
+        }
+    }
+    for path in dragged.iter().chain(displaced) {
+        if let (Some(&start), Some(&end)) = (path.points.first(), path.points.last()) {
+            add(path.track, [start, end]);
+        }
+    }
+    for points in ends.values_mut() {
+        points.sort_unstable_by_key(|point| (point.x_nm, point.y_nm));
+        points.dedup();
+    }
+    ends
+}
+
+/// Check exact physical-layer contact after pruning the x-sorted endpoints against each effective land's bounds.
+fn pad_touches_drag(pad: &PadView, ends: &BTreeMap<uuid::Uuid, Vec<Point>>) -> bool {
+    ends.iter().any(|(&layer, points)| {
+        let Some(land) = pad.copper_land_on(layer) else { return false };
+        // Outward rounding and a nanometre of slack retain the exact predicate's boundary tolerance.
+        let [left, top, right, bottom] = land.contour().bounds();
+        let (left, top) = (left.floor() as i64 - 1, top.floor() as i64 - 1);
+        let (right, bottom) = (right.ceil() as i64 + 1, bottom.ceil() as i64 + 1);
+        let first = points.partition_point(|point| point.x_nm < left);
+        points[first..]
+            .iter()
+            .take_while(|point| point.x_nm <= right)
+            .any(|&point| (top..=bottom).contains(&point.y_nm) && land.contains_point(point))
+    })
 }
 
 /// Use the same visible copper layer for drawing and pad picking.
@@ -2102,6 +2161,34 @@ mod tests {
         let center = |number: &str| pads.iter().find(|pad| pad.number == number).unwrap().center;
         let (slot, land) = (center("1"), center("2"));
         placed_fixture(&item, true, (slot.x_nm - land.x_nm, slot.y_nm - land.y_nm))
+    }
+
+    /// Drag emphasis follows a displaced land and honors suppressed copper and rounded ends.
+    #[test]
+    fn drag_pad_contact_uses_exact_layer_land() {
+        use pcbcraft_engine::board::view::ResolvedPadStack;
+
+        let session = slot_overlap_fixture();
+        let view = session.project().unwrap().boards().next().unwrap();
+        let footprint = view.footprints().next().unwrap();
+        let mut pad = footprint.pads.iter().find(|pad| pad.number == "1").unwrap().clone();
+        let Some(CopperLayers::Resolved { layers, .. }) = pad.copper_layers.as_ref() else { panic!("expected resolved copper") };
+        let [front, back] = [layers[0], layers[1]];
+        let original = pad.copper_land_on(front).unwrap();
+        let mut stack = ResolvedPadStack::default();
+        stack.copper.extend([(front, None), (back, Some(original.clone()))]);
+        stack.transform(|point| Point { x_nm: point.x_nm + 5_000_000, ..point }, |layer| layer, 0, false);
+        pad.stack = Some(Box::new(stack));
+
+        let moved = pad.copper_land_on(back).unwrap();
+        let [_, top, right, _] = moved.contour().bounds();
+        let tangent = Point { x_nm: right as i64, y_nm: moved.center.y_nm };
+        let corner = Point { y_nm: top as i64, ..tangent };
+        assert!(moved.contains_point(tangent));
+        assert!(!moved.contains_point(corner));
+        assert!(!pad_touches_drag(&pad, &BTreeMap::from([(front, vec![original.center, tangent])])));
+        assert!(!pad_touches_drag(&pad, &BTreeMap::from([(back, vec![original.center, corner])])));
+        assert!(pad_touches_drag(&pad, &BTreeMap::from([(back, vec![original.center, corner, tangent])])));
     }
 
     /// Publish `item` and place it at the origin; with `overlap`, place a second copy at `second`.

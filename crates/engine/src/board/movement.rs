@@ -9,6 +9,7 @@ use std::{
 use uuid::Uuid;
 
 mod nudge;
+pub use nudge::TrackDrag;
 mod segment;
 pub use segment::{dragged_ends, track_projection};
 
