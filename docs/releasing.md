@@ -33,8 +33,12 @@ merge the reviewed fixes and version update into `release`. Use the normal
 review process to reconcile any divergence.
 
 A push to `release` runs full CI and builds the desktop packages from that exact
-commit after all checks pass. The **Prepare desktop release** job verifies the
-package checksums and stages a GitHub draft targeting the built commit. You can
+commit after all checks pass. Release qualification and packaging use Blacksmith
+runners. The Windows native-window presentation smoke test remains on a
+GitHub-hosted desktop because Blacksmith Windows runners are headless. Normal
+`main` and pull-request CI retain their existing runner configuration.
+
+The **Prepare desktop release** job verifies the package checksums and stages a GitHub draft targeting the built commit. You can
 also dispatch **CI** with `release` selected. Review the run for the intended
 commit before checking its draft.
 
