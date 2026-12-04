@@ -81,6 +81,157 @@ fn common_browser_navigates_both_workspaces_without_document_edits() {
     }
 }
 
+/// Zoom to Selection on a Browser row, from its context menu or a double click, selects and
+/// frames the object in its own workspace. It is a view change: project bytes stay the same. A row
+/// from the other workspace keeps only its explicit Show action.
+#[test]
+fn browser_rows_zoom_to_their_object_without_document_edits() {
+    let mut h = project_harness(1400.0);
+    let before = h.state().session.inspect();
+    let bytes = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let fitted = h.state().views.active.camera.zoom();
+    click(&mut h, "Expand Symbols");
+    crate::tests::open_browser_row(&mut h, "R1  R", "Zoom to Selection");
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some("symbol-2"));
+    assert!(h.state().views.active.camera.zoom() > fitted);
+    click(&mut h, "Expand Board");
+    h.get_by_label("Footprint R1  R").click_secondary();
+    h.run();
+    assert!(h.query_by_label("Zoom to Selection").is_none());
+    h.key_press(egui::Key::Escape);
+    h.run();
+
+    crate::tests::open_browser_row(&mut h, "Board Board", "Open in PCB layout");
+    let fitted = h.state().views.active.camera.zoom();
+    let at = h.get_by_label("Footprint R1  R").rect().center();
+    h.hover_at(at);
+    // Let earlier clicks age out of egui's click counter, then click twice within the
+    // double-click interval; the harness otherwise advances a quarter second per frame.
+    h.run_steps(24);
+    let start = h.ctx.input(|input| input.time);
+    for (step, pressed) in [true, false, true, false].into_iter().enumerate() {
+        h.input_mut().time = Some(start + (step + 1) as f64 * 0.02);
+        h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+        h.step();
+    }
+    h.input_mut().time = None;
+    h.run();
+    assert_eq!(h.state().views.active.workspace, Workspace::Board);
+    let project = h.state().session.project().unwrap();
+    let footprint = project.board_view(project.board_target().unwrap()).unwrap().footprints().next().unwrap();
+    assert_eq!(h.state().views.active.board.selection, std::collections::BTreeSet::from([footprint.id.clone()]));
+    assert!(h.state().views.active.camera.zoom() > fitted);
+    let canvas = h.get_by_label("PCB canvas").rect();
+    let center = h.state().views.active.camera.screen(footprint.position, canvas);
+    assert!(canvas.shrink2(canvas.size() / 4.0).contains(center), "{center:?} is framed inside {canvas:?}");
+    assert_eq!(h.state().session.inspect(), before);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
+}
+
+/// A wired net row's Zoom to Selection selects the wire that row stands for and frames it,
+/// leaving the project unchanged.
+#[test]
+fn a_net_row_zooms_to_its_wire() {
+    let mut h = project_harness(1400.0);
+    let before = h.state().session.inspect();
+    let project = h.state().session.project().unwrap();
+    let connectivity = project.connectivity();
+    // The row stands for the first wire, in drawing order, that joins its net.
+    let (label, wire) = project
+        .wires()
+        .iter()
+        .find_map(|wire| {
+            let net = wire.endpoints().into_iter().find_map(|end| connectivity.net_index_for_endpoint(end))?;
+            Some((connectivity.net_name(net), wire.id()))
+        })
+        .unwrap();
+    let fitted = h.state().views.active.camera.zoom();
+    click(&mut h, "Expand Nets");
+    crate::tests::open_browser_row(&mut h, &label, "Zoom to Selection");
+    assert_eq!(h.state().views.active.schematic.selection.wires.iter().collect::<Vec<_>>(), [&wire]);
+    assert!(h.state().views.active.camera.zoom() > fitted);
+    assert_eq!(h.state().session.inspect(), before);
+}
+
+/// Zoom to Selection on a symbol of a sheet the pane has not shown yet opens that sheet,
+/// selects the symbol and frames it once the new canvas has its geometry; centering alone
+/// keeps the zoom.
+#[test]
+fn zooming_to_a_symbol_on_an_unopened_sheet_frames_it() {
+    let shown = |zoom: bool| {
+        let mut h = project_harness(1400.0);
+        let revision = h.state().session.revision();
+        h.state_mut().run(pcbcraft_engine::sheets::CREATE_SHEET, &json!({"name":"Second","expected_revision":revision}));
+        let second = h.state().session.project().unwrap().sheets().nth(1).unwrap().target;
+        let revision = h.state().session.revision();
+        h.state_mut()
+            .run(pcbcraft_engine::PLACE_SYMBOL, &json!({"sheet":second.id(),"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":revision}));
+        h.run();
+        let project = h.state().session.project().unwrap();
+        let symbol = project.for_sheet(second).unwrap().symbols()[0].clone();
+        let pick = crate::project_browser::Pick { id: symbol.id(), wire: false, at: symbol.position };
+        let ctx = h.ctx.clone();
+        let source = h.state().views.active.id();
+        h.state_mut().queue_view_action(&ctx, source, ViewAction::Browse(Action::Schematic { sheet: second, pick, zoom }));
+        h.state_mut().finish_view_actions(&ctx);
+        h.run();
+        assert_eq!(h.state().views.active.target(), Some(crate::editor_view::DocumentTarget::Sheet(second)));
+        assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(symbol.id().as_str()));
+        h.state().views.active.camera.zoom()
+    };
+    assert!(shown(true) > shown(false));
+}
+
+/// A locked footprint the selection filters exclude is not selected, so a zoomed pick keeps the
+/// existing track selection and does not frame that track in place of the footprint.
+#[test]
+fn a_filtered_footprint_zoom_does_not_frame_another_selection() {
+    let mut h = project_harness(1400.0);
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}));
+    // There is no footprint lock command yet; a saved lock is the supported source.
+    let mut documents = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    for bytes in documents.values_mut() {
+        let mut document: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        if let Some(footprints) = document["footprints"].as_array_mut() {
+            footprints.iter_mut().for_each(|footprint| footprint["locked"] = json!(true));
+            *bytes = serde_json::to_vec(&document).unwrap();
+        }
+    }
+    let locked = pcbcraft_engine::persistence::decode_documents(&documents).unwrap();
+    h.state_mut().session.open_snapshot(locked);
+    h.run();
+    crate::tests::open_browser_row(&mut h, "Board Board", "Open in PCB layout");
+    click(&mut h, "Activate layer Top");
+    let layer = h.state().views.active.board.active_layer.clone().unwrap();
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::ADD_TRACKS,
+        &json!({"layer":layer,"width_nm":250_000,"points":[{"x_nm":0,"y_nm":2_540_000},{"x_nm":7_620_000,"y_nm":2_540_000}],"expected_revision":revision}),
+    );
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    h.run();
+    let project = h.state().session.project().unwrap();
+    let board = project.board_target().unwrap();
+    let view = project.board_view(board).unwrap();
+    let track = view.tracks()[0].id;
+    let footprint = view.footprints().next().unwrap();
+    let action = Action::Footprint { board, id: footprint.id, at: footprint.position, zoom: true };
+    h.state_mut().views.active.board.tracks.selected = std::collections::BTreeSet::from([track]);
+    h.state_mut().views.active.filters.include_locked = false;
+    let zoom = h.state().views.active.camera.zoom();
+    let ctx = h.ctx.clone();
+    let source = h.state().views.active.id();
+    h.state_mut().queue_view_action(&ctx, source, ViewAction::Browse(action));
+    h.state_mut().finish_view_actions(&ctx);
+    // Paint, so an erroneous deferred frame request would be applied.
+    h.run();
+    assert!(h.state().views.active.board.selection.is_empty());
+    assert_eq!(h.state().views.active.board.tracks.selected, std::collections::BTreeSet::from([track]));
+    assert_eq!(h.state().views.active.camera.zoom(), zoom);
+}
+
 /// A Browser tree fold, header collapse and visibility toggle are presentation changes. The
 /// shared visibility flag applies to PCB too, with Layers remaining available beneath it.
 #[test]
@@ -171,7 +322,7 @@ fn stale_browser_actions_leave_navigation_and_selection_alone() {
         let project = h.state().session.project().unwrap();
         let board = project.board_target().unwrap();
         let footprint = project.board_view(board).unwrap().footprints().next().unwrap();
-        let action = Action::Footprint { board, id: footprint.id, at: footprint.position };
+        let action = Action::Footprint { board, id: footprint.id, at: footprint.position, zoom: false };
         let ctx = h.ctx.clone();
         let source = h.state().views.active.id();
         h.state_mut().queue_view_action(&ctx, source, ViewAction::Browse(action));

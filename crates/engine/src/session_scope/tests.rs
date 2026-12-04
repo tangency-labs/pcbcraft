@@ -18,9 +18,24 @@ fn fixture() -> Session {
     editor
 }
 
-/// Load the same validated native source into both hosts before testing the part reader.
+/// A publisher assertion for the demo resistor symbol, built through the native assertion codec.
+fn resistor_assertion() -> sources::lifecycle::Assertion {
+    use sources::lifecycle::{Assertion, FORMAT, Policy, Provenance};
+    Assertion {
+        format: FORMAT.into(),
+        address: Reference { library: "parts-demo".into(), id: "resistor-assessment".into(), revision: 1 },
+        target: sources::Key { library: "parts-demo".into(), kind: sources::Kind::Symbol, id: "resistor".into(), revision: 1 },
+        scheme: Policy::standard().scheme,
+        state: "released".into(),
+        reason: "Drawing review completed".into(),
+        provenance: Provenance { publisher: "Native Parts Demo".into() },
+    }
+}
+
+/// Load the same validated native source into both hosts before testing the part and lifecycle readers.
 fn add_native_part(reader: &mut Session, control: &mut Session) {
     let docs = sources::Documents::from([
+        ("lifecycle-assertions/resistor-assessment.r1.json".into(), resistor_assertion().encode().unwrap()),
         ("library.json".into(), include_str!("../../../../examples/native-parts/library.json").into()),
         ("symbols/resistor.json".into(), include_str!("../../../../examples/native-parts/symbols/resistor.json").into()),
         ("footprints/resistor-0603.json".into(), include_str!("../../../../examples/native-parts/footprints/resistor-0603.json").into()),
@@ -107,6 +122,17 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
         .apply(crate::net_labels::ADD, &json!({"name":"REVIEW","style":"global","x_nm":-90_000_000,"y_nm":0,"expected_revision":editor.revision()}))
         .unwrap();
     editor.apply(ADD_DRAWING, &json!({"layer":edge,"points":[{"x_nm":-20_000_000,"y_nm":-20_000_000},{"x_nm":20_000_000,"y_nm":-20_000_000},{"x_nm":20_000_000,"y_nm":20_000_000},{"x_nm":-20_000_000,"y_nm":20_000_000}],"closed":true,"expected_revision":editor.revision()})).unwrap();
+    editor
+        .apply(
+            crate::net_labels::ADD,
+            &json!({"name":"REVIEW[0..1]","style":"bus","x_nm":0,"y_nm":-90_000_000,"expected_revision":editor.revision()}),
+        )
+        .unwrap();
+    // A free jogged wire far from the fixture's parts gives the cleanup preview work to report.
+    let far = |x: i64, y: i64| json!({"x_nm":x * crate::schematic::GRID_NM,"y_nm":y * crate::schematic::GRID_NM});
+    editor
+        .apply(crate::DRAW_WIRE, &json!({"from":far(100, 100),"to":far(110, 100),"bends":[far(104, 100),far(104, 102),far(106, 102),far(106, 100)],"auto_heal":false,"expected_revision":editor.revision()}))
+        .unwrap();
     let project = editor.snapshot().unwrap();
     let board = project.board_target().unwrap().board;
     let drawing = project.boards().next().unwrap().drawings()[0].id;
@@ -134,6 +160,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
         let params = match id {
             netlist::EXPORT_BOARD_NETLIST | CHECK_ASSEMBLY | board::fill::INSPECT_FILL => json!({"board":board}),
             netlist::COMPARE_NETLIST => json!({"netlist":netlist_text}),
+            crate::net_labels::bus::INSPECT => json!({"id":project.net_labels().last().unwrap().object_id()}),
             no_connect::CHECK
             | sheets::page::LIST_TEMPLATES
             | netlist::EXPORT_NETLIST
@@ -147,6 +174,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             | INSPECT_LAYER_GROUPS
             | sources::LIST
             | sources::AVAILABLE_REVISIONS
+            | sources::lifecycle::INSPECT
             | EXPORT_FABRICATION => json!({}),
             clipboard_text::LABELS => json!({"text":"N1","style":"local","spacing_nm":2_540_000,"expected_revision":revision}),
             clipboard_text::OUTLINE => json!({"text":"0,0\n10,0\n10,10","units":"mm","closed":true,"expected_revision":revision}),
@@ -156,6 +184,9 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             parameters::RESOLVE => json!({"text":"@project.Revision"}),
             annotation::PREVIEW => json!({"expected_revision":revision}),
             sheet_split::PREVIEW => json!({"items":{"symbols":[symbol.id()],"wires":[]},"name":"Split","expected_revision":revision}),
+            crate::wire::cleanup::PREVIEW => {
+                json!({"items":{"symbols":[],"wires":[project.wires().last().unwrap().id()]},"expected_revision":revision})
+            }
             PREVIEW_UPDATE => {
                 preview_and_cancel(
                     &mut reader,
@@ -177,12 +208,45 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             CANCEL_UPDATE | CANCEL_BOARD_SETUP_PREVIEW => continue, // Tested with their corresponding preview.
             PREVIEW_ASSEMBLY_PROFILE => json!({"board":board,"profile":profile,"revision":1,"expected_revision":revision}),
             board::class_rules::ROUTE_RULES => json!({"at":{"x_nm":0,"y_nm":0},"layer":layer}),
+            board::power::TRACK_CAPACITY => {
+                // A read: the derived target resolves identically on both hosts, never by
+                // scope. Here it has no board counterpart; the successful runs are in
+                // board::power::tests.
+                let params = json!({"target":net,"current":{"value":"1","unit":"A"},"temperature_rise":{"value":"10","unit":"K"}});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_ne!(expected.code(), ErrorCode::OutOfScope, "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
+            board::power::VOLTAGE_DROP => {
+                // A read with the same derivation story; the source and load pads address
+                // real copper on the fixture's nets.
+                let params = json!({"target":net,"source":{"footprint":"footprint-2","pad":"1"},"loads":[{"target":{"footprint":"footprint-3","pad":"1"},"current":{"value":"1","unit":"A"}}],"temperature_rise":{"value":"10","unit":"K"}});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_ne!(expected.code(), ErrorCode::OutOfScope, "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
+            board::power::VOLTAGE_DROP_CONTEXT => {
+                let params = json!({"board":board,"track":uuid::Uuid::from_u128(42)});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_eq!(expected.code(), ErrorCode::NotFound, "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
             board::route::PLAN_ROUTE => json!({"from":{"x_nm":0,"y_nm":0},"to":{"x_nm":1_000_000,"y_nm":0},"layer":layer}),
             net_classes::RESOLVE => json!({"classes":[]}),
             nets::INSPECT_APPEARANCE => json!({"target":net}),
             nets::intent::INSPECT => json!({"version":1,"target":{"kind":"net_class","project":project.id(),"class":class}}),
             sources::SEARCH => json!({"query":"resistor"}),
             sources::RESOLVE_PART => json!({"library":"parts-demo","definition":"resistor","definition_revision":1}),
+            sources::READ_SYMBOL => json!({"symbol":symbol.id()}),
             sources::PARSE_QUANTITY => json!({"quantity":"resistance","value":"100 mΩ"}),
             sources::PREVIEW_PIN_REMAP => json!({"item":remap_item,"pins":[{"unit":"main","object":"1","number":"7"}]}),
             sources::PREVIEW_PIN_TABLE => json!({"text":"Number,Name,Type,Unit,Side\n1,VCC,power_in,main,top\n"}),
@@ -213,6 +277,8 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             }
             sources::PREPARE_PART_PUBLICATION => part_publication.clone(),
             sources::PREPARE_PUBLICATION => item_publication.clone(),
+            check::CHECK => json!({"documents":part_publication["documents"],"record":part_publication["record"]}),
+            sources::lifecycle::LOOKUP => json!({"library":"parts-demo","assertion":"resistor-assessment","assertion_revision":1}),
             _ => {
                 let invalid = json!({"expected_revision":revision + 1,"extra":true});
                 let executed = reader.execute(id, &invalid).unwrap_err();
@@ -246,6 +312,10 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
         if id == sheet_split::PREVIEW {
             assert_eq!(actual["split_preview"]["symbols"][0]["symbol"], json!(symbol.id()));
             assert_eq!(actual["split_preview"]["ports"], json!([]));
+        }
+        if id == crate::wire::cleanup::PREVIEW {
+            assert_eq!(actual["wire_cleanup"]["after"]["bends"], 0);
+            assert_eq!(actual["wire_cleanup"]["wires"].as_array().map(Vec::len), Some(1));
         }
         if id == sources::PREVIEW_PIN_REMAP {
             assert_eq!(actual["changes"][0]["after"], "7");
@@ -349,6 +419,35 @@ fn read_only_sessions_compare_a_netlist_without_changing_the_project() {
     assert!(result["comparison"].get("files").is_none());
     assert_eq!(reader.apply(netlist::COMPARE_NETLIST, &params).unwrap(), revision);
 
+    assert_eq!(reader.revision(), revision);
+    assert_eq!(reader.inspect(), before);
+    assert!(Arc::ptr_eq(&project, &reader.snapshot().unwrap()));
+    assert_eq!(encode_documents(reader.snapshot().unwrap()).unwrap(), documents);
+}
+
+/// Library checks only report findings, so a read-only session runs them like an unrestricted
+/// one: the report agrees, carries no documents to write and leaves the project untouched.
+#[test]
+fn library_check_runs_read_only_without_changing_the_session() {
+    let project = fixture().snapshot().unwrap();
+    let mut reader = Session::with_scope(SessionScope::ReadOnly);
+    reader.open_snapshot(project.clone());
+    let mut control = Session::default();
+    control.open_snapshot(project.clone());
+    let (_, mut publication) = publication_requests();
+    let mapping = publication["record"]["packages"]["header"]["mapping"].as_object_mut().unwrap();
+    assert!(mapping.remove("2").is_some());
+    let params = json!({"documents":publication["documents"],"record":publication["record"]});
+    let before = reader.inspect();
+    let documents = encode_documents(project.clone()).unwrap();
+    let revision = reader.revision();
+
+    let report = reader.execute(check::CHECK, &params).unwrap();
+    assert_eq!(report, control.execute(check::CHECK, &params).unwrap());
+    let rules: Vec<_> = report["findings"].as_array().unwrap().iter().map(|finding| finding["rule"].as_str().unwrap()).collect();
+    assert_eq!(rules, ["package.terminal.unmapped", "package.pad.unaccounted"]);
+    assert!(report.get("documents").is_none(), "a check never returns documents to write");
+    assert_eq!(reader.apply(check::CHECK, &params).unwrap(), revision);
     assert_eq!(reader.revision(), revision);
     assert_eq!(reader.inspect(), before);
     assert!(Arc::ptr_eq(&project, &reader.snapshot().unwrap()));

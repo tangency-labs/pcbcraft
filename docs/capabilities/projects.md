@@ -39,7 +39,10 @@
 - Per-view selection filters for symbols (including power/ground), wires, labels/sheets, footprints
   and board graphics, with All items/Reset, collapse and disabled unsupported categories.
 - Zoom (one shared manual range up to 1024× across all four editors), middle-button drag pan or drag
-  up/down zoom, optional right-button drag pan, Fit, floating Browser/Net Inspector cards, Parts
+  up/down zoom, optional right-button drag pan, Fit, Zoom to selection for schematic and board
+  selections, Zoom in/out steps (+/− on a sheet), a bottom navigation bar on each schematic and
+  PCB canvas with those zoom actions (Zoom in/out and Fit on the symbol/footprint, Manufacturing
+  and 3D canvases), floating Browser/Net Inspector cards, Parts
   Catalog with cross-library/MPN search, a dense expanded list, independent symbol/package zoom
   previews, remembered window/divider sizing and a compact dock/float presentation, once/repeat part
   and power placement, theme/scale/navigation preferences.
@@ -63,7 +66,8 @@
   Sheets/Boards and their symbols, nets and footprints, navigation and selection within the focused
   pane.
 - Ordinary Browser clicks retain the current workspace, with explicit context actions for
-  cross-workspace opening.
+  cross-workspace opening. Symbol, net and footprint rows frame their object on double click or
+  through Zoom to Selection in their context menu.
 - Shared tree-row metrics and disclosure controls in Symbol/Footprint editors, and a closable,
   draggable header per split or detached pane, with no document tab strip in the main single view.
 - Drag-out creates a window in the same running instance, with same-window pane reordering that
@@ -104,10 +108,12 @@
 - The import is exact or refused with reasons (including KiCad 10 jumper pin groups and parts
   shown in another body style than the normal one), checked against the nets the file describes.
 
+- Desktop and CLI [KiCad project import](../schematic/kicad-import.md) open schematic
+  hierarchies, projects with matching boards, and standalone routed boards.
+
 ### Remaining scope
 
-- Sub-sheets, buses, board import and a desktop menu entry remain in
-  [#60](https://github.com/tangency-labs/pcbcraft/issues/60).
+- Schematic bus support is tracked in [#43](https://github.com/tangency-labs/pcbcraft/issues/43).
 - IPC-2581/ODB++/EDIF in [#119](https://github.com/tangency-labs/pcbcraft/issues/119).
 
 ## Sharing

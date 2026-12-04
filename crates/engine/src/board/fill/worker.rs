@@ -31,6 +31,8 @@ struct WireFill {
     pads: Vec<((String, String), usize)>,
     tracks: BTreeMap<Uuid, usize>,
     vias: BTreeMap<Uuid, usize>,
+    #[serde(default)]
+    arcs: BTreeMap<Uuid, usize>,
     members: Vec<Vec<usize>>,
 }
 #[derive(Serialize, Deserialize)]
@@ -85,16 +87,16 @@ impl FillJob {
         serde_json::to_string(&Request { version: 1, target: self.source.target, documents, source, diagnostics }).map_err(|e| e.to_string())
     }
 
-    /// Accept only the identically addressed request, validating all region profiles and mesh
-    /// indices before the captured slot can become ready. The host still checks live authority.
+    /// Validate the addressed response before publication and return the captured slot's
+    /// canonical result, which may already have been published. The host still checks live authority.
     pub fn accept_worker_response(&mut self, response: &str) -> Result<Option<Arc<Fill>>, String> {
-        self.accept_response(response)?.fill.map(Some)
+        self.accept_response(response, false)?.fill.map(Some)
     }
 
-    /// Return validated same-source geometry and diagnostics, or a recoverable calculation
-    /// failure. Malformed geometry, missing successful diagnostics and stale sources still fail.
+    /// Return canonical geometry with diagnostics for that same material, or unavailable-zone
+    /// findings for a calculation failure. Malformed, mismatched and stale responses fail.
     pub(crate) fn accept_worker_diagnostics(&mut self, response: &str) -> Result<(Option<Arc<Fill>>, Vec<Problem>), String> {
-        let accepted = self.accept_response(response)?;
+        let accepted = self.accept_response(response, true)?;
         match accepted.fill {
             Ok(fill) => Ok((Some(fill), accepted.diagnostics.ok_or("Fill worker omitted checker diagnostics.")?)),
             Err(message) => {
@@ -104,8 +106,9 @@ impl FillJob {
         }
     }
 
-    /// Decode once, validate source/geometry, and publish only to this captured source slot.
-    fn accept_response(&mut self, response: &str) -> Result<Accepted, String> {
+    /// Validate source, geometry and required diagnostics before publishing to the captured
+    /// slot. If another fill won, a checker may reuse its own diagnostics only for that material.
+    fn accept_response(&mut self, response: &str, needs_diagnostics: bool) -> Result<Accepted, String> {
         if response.len() > 128 * 1024 * 1024 {
             return Err("Fill worker response exceeds its bound.".into());
         }
@@ -121,9 +124,34 @@ impl FillJob {
             Ok(wire) => Ok(Arc::new(decode_fill(wire, self.source.snapshot.board_view(self.source.target).ok_or("Missing fill source board.")?)?)),
             Err(message) => Err(message),
         };
-        let _ = self.slot.set(result.clone());
-        Ok(Accepted { fill: result, diagnostics: response.diagnostics })
+        if needs_diagnostics && result.is_ok() && response.diagnostics.is_none() {
+            return Err("Fill worker omitted checker diagnostics.".into());
+        }
+        let canonical = self.slot.get_or_init(|| result.clone());
+        if needs_diagnostics && let Ok(fill) = canonical {
+            match &result {
+                Ok(calculated) if Arc::ptr_eq(fill, calculated) || same_material(fill, calculated) => {}
+                _ => return Err("Fill worker diagnostics do not match the published material; check again.".into()),
+            }
+        }
+        Ok(Accepted { fill: canonical.clone(), diagnostics: response.diagnostics })
     }
+}
+
+/// Compare exact analytic profiles, zone reports and connectivity, not display tessellation.
+/// A losing checker's diagnostics can only be used with the winner if these all agree.
+fn same_material(a: &Fill, b: &Fill) -> bool {
+    a.board == b.board
+        && a.copper == b.copper
+        && a.members == b.members
+        && a.problems == b.problems
+        && a.zones.len() == b.zones.len()
+        && a.zones.iter().zip(&b.zones).all(|(x, y)| {
+            (x.id, x.net, x.layer, x.dropped, x.clearance_nm) == (y.id, y.net, y.layer, y.dropped, y.clearance_nm)
+                && x.removed == y.removed
+                && x.islands.len() == y.islands.len()
+                && x.islands.iter().zip(&y.islands).all(|(m, n)| m.region == n.region && m.contacts == n.contacts)
+        })
 }
 
 /// Run entirely inside an isolated worker/module. Malformed requests return a response error;
@@ -148,7 +176,7 @@ pub fn execute_reporting(request: &str, report: &mut dyn FnMut(usize)) -> String
             let view = project.board_view(request.target).ok_or("Unknown fill worker board.")?;
             let filled = view.fill_reporting(report)?;
             if let Some(rules) = request.diagnostics {
-                diagnostics = Some(super::diagnostics(view, &BoardGeometry::new(view), rules));
+                diagnostics = Some(super::diagnostics(view, &BoardGeometry::try_with_arcs(view)?, rules));
             }
             encode_fill(filled.as_ref())
         });
@@ -194,6 +222,7 @@ fn encode_fill(fill: &Fill) -> Result<WireFill, String> {
         pads: fill.copper.pads.iter().map(|(key, value)| (key.clone(), *value)).collect(),
         tracks: fill.copper.tracks.clone(),
         vias: fill.copper.vias.clone(),
+        arcs: fill.copper.arcs.clone(),
         members: fill.members.clone(),
     })
 }
@@ -252,12 +281,19 @@ fn decode_fill(wire: WireFill, view: BoardView<'_>) -> Result<Fill, String> {
     }
     if wire.tracks.keys().copied().collect::<BTreeSet<_>>() != view.tracks().iter().map(|track| track.id).collect()
         || wire.vias.keys().copied().collect::<BTreeSet<_>>() != view.vias().iter().map(|via| via.id).collect()
+        || wire.arcs.keys().copied().collect::<BTreeSet<_>>() != view.arc_tracks().iter().map(|arc| arc.id).collect()
     {
         return Err("Invalid fill worker copper addresses.".into());
     }
-    // Fill refuses circular copper before calculating, so its islands never contain arcs.
-    let copper = Copper { pads: wire.pads.into_iter().collect(), tracks: wire.tracks, vias: wire.vias, arcs: BTreeMap::new() };
-    if copper.pads.values().chain(copper.tracks.values()).chain(copper.vias.values()).any(|index| *index >= wire.members.len()) {
+    let copper = Copper { pads: wire.pads.into_iter().collect(), tracks: wire.tracks, vias: wire.vias, arcs: wire.arcs };
+    if copper
+        .pads
+        .values()
+        .chain(copper.tracks.values())
+        .chain(copper.vias.values())
+        .chain(copper.arcs.values())
+        .any(|index| *index >= wire.members.len())
+    {
         return Err("Invalid fill worker copper membership.".into());
     }
     Ok(Fill { board: wire.board, zones, problems: wire.problems, copper, members: wire.members })

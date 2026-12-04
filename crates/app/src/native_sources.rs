@@ -32,6 +32,8 @@ struct Job {
     /// Restore this diagnostic if the picker is cancelled while this request is still current.
     previous_status: Option<String>,
     receive: Receiver<LoadResult>,
+    /// Folder name chosen in a desktop picker, so a failed read can still be listed by that name.
+    picked: Option<Arc<std::sync::OnceLock<String>>>,
 }
 
 /// None is a cancelled picker; a successful load carries parsed content and an optional personal locator.
@@ -45,6 +47,8 @@ pub(super) struct Sources {
     pending: Vec<Registration>,
     job: Option<Job>,
     pub(super) statuses: std::collections::BTreeMap<String, String>,
+    /// Display names for sources whose first read failed before they were registered.
+    pub(super) failed_names: std::collections::BTreeMap<String, String>,
     next: u64,
     #[cfg(target_arch = "wasm32")]
     last_browser_text: Option<String>,
@@ -112,6 +116,15 @@ impl Sources {
         }
     }
 
+    /// Name to show for a source: its catalog name, then its registered name, then the folder
+    /// name of a first read that failed, and only then the internal source ID.
+    pub(super) fn display_name<'a>(&'a self, id: &'a str, catalog_name: Option<&'a str>) -> &'a str {
+        catalog_name
+            .or_else(|| self.registered.iter().find(|r| r.source == id).map(|r| r.name.as_str()).filter(|name| !name.is_empty()))
+            .or_else(|| self.failed_names.get(id).map(String::as_str))
+            .unwrap_or(id)
+    }
+
     /// Include unavailable and pending registrations in the limit, so repeated failed additions
     /// cannot grow personal settings or the manager list beyond the catalog's source bound.
     pub(super) fn can_add(&self, session: &pcbcraft_engine::Session) -> bool {
@@ -141,7 +154,7 @@ impl Sources {
             })
             .map_err(|e| e.to_string())?;
         let previous_status = self.statuses.insert(source.clone(), "Loading…".into());
-        self.job = Some(Job { source, previous_status, receive, generation, installing: false });
+        self.job = Some(Job { source, previous_status, receive, generation, installing: false, picked: None });
         Ok(())
     }
 
@@ -153,6 +166,8 @@ impl Sources {
         }
         let (send, receive) = mpsc::channel();
         let ctx = ctx.clone();
+        let picked = Arc::new(std::sync::OnceLock::new());
+        let picked_name = picked.clone();
         std::thread::Builder::new()
             .name("pcbcraft-library-picker".into())
             .spawn(move || {
@@ -160,6 +175,9 @@ impl Sources {
                     .set_title("Native PCBcraft library folder")
                     .pick_folder()
                     .map(|path| {
+                        if let Some(name) = path.file_name().map(|name| name.to_string_lossy().into_owned()) {
+                            let _ = picked_name.set(name);
+                        }
                         let locator = path.to_str().ok_or("Library folder path is not valid UTF-8")?.to_owned();
                         let writable = pcbcraft_storage::library::writable(&path);
                         pcbcraft_storage::library::load(&path).map(|source| (Arc::new(source), Some(locator), writable))
@@ -170,7 +188,7 @@ impl Sources {
             })
             .map_err(|e| e.to_string())?;
         let previous_status = self.statuses.insert(source.clone(), "Loading…".into());
-        self.job = Some(Job { source, previous_status, receive, generation, installing: false });
+        self.job = Some(Job { source, previous_status, receive, generation, installing: false, picked: Some(picked) });
         Ok(())
     }
 
@@ -228,7 +246,7 @@ impl Sources {
             });
         }
         let previous_status = self.statuses.insert(source.clone(), "Loading…".into());
-        self.job = Some(Job { source, previous_status, receive, generation, installing: cfg!(not(target_arch = "wasm32")) });
+        self.job = Some(Job { source, previous_status, receive, generation, installing: cfg!(not(target_arch = "wasm32")), picked: None });
         Ok(())
     }
 
@@ -246,7 +264,7 @@ impl Sources {
             context.request_repaint();
         });
         let previous_status = self.statuses.insert(source.clone(), "Loading…".into());
-        self.job = Some(Job { source, previous_status, receive, generation, installing: false });
+        self.job = Some(Job { source, previous_status, receive, generation, installing: false, picked: None });
         Ok(())
     }
 
@@ -282,7 +300,7 @@ impl Sources {
         let (send, receive) = mpsc::channel();
         let source = source.to_owned();
         let previous_status = self.statuses.insert(source.clone(), "Loading…".into());
-        self.job = Some(Job { source, previous_status, receive, generation, installing: false });
+        self.job = Some(Job { source, previous_status, receive, generation, installing: false, picked: None });
         move || send.send(Ok(None)).unwrap()
     }
 
@@ -297,11 +315,13 @@ impl Sources {
         self.registered.retain(|r| r.source != source);
         self.pending.retain(|r| r.source != source);
         self.statuses.remove(source);
+        self.failed_names.remove(source);
         let _ = session.execute(sources::REMOVE, &json!({"source":source}));
     }
 
-    /// Consume a worker result only while its registration request is still current. Failed
-    /// refreshes remove stale catalog content without touching pinned project copies or history.
+    /// Consume a worker result only while its registration request is still current.
+    /// Failed reads make sources unavailable; revision history limits preserve their prior
+    /// availability. Refreshes never change pinned project copies or project history.
     /// Cancelled pickers restore their prior status only while the source request remains current.
     fn poll(&mut self, session: &mut pcbcraft_engine::Session, ctx: &egui::Context) {
         let result = self.job.as_ref().map(|job| job.receive.try_recv());
@@ -316,9 +336,11 @@ impl Sources {
                             ctx.request_repaint();
                             return;
                         }
+                        let picked = job.picked.as_ref().and_then(|picked| picked.get().cloned());
                         match result {
                             Ok(Some((source, path, writable))) => match session.install_library_source(&job.source, source) {
                                 Ok(()) => {
+                                    self.failed_names.remove(&job.source);
                                     self.statuses.insert(job.source.clone(), "Available".into());
                                     let data = session.libraries().inspect();
                                     let name = data
@@ -340,7 +362,12 @@ impl Sources {
                                     }
                                 }
                                 Err(error) => {
-                                    session.mark_library_unavailable(&job.source);
+                                    if !matches!(error, pcbcraft_engine::CommandError::CapExceeded(_)) {
+                                        session.mark_library_unavailable(&job.source);
+                                    }
+                                    if let Some(name) = picked {
+                                        self.failed_names.insert(job.source.clone(), name);
+                                    }
                                     self.statuses.insert(job.source, error.to_string());
                                 }
                             },
@@ -353,6 +380,9 @@ impl Sources {
                             }
                             Err(error) => {
                                 session.mark_library_unavailable(&job.source);
+                                if let Some(name) = picked {
+                                    self.failed_names.insert(job.source.clone(), name);
+                                }
                                 self.statuses.insert(job.source, error);
                             }
                         }
@@ -436,6 +466,24 @@ impl PcbApp {
     }
 }
 
+/// Diagnose unsupported folder item paths before loading the transported document map so a bad
+/// filename (such as a dotfile under `lifecycle-assertions/`) becomes an adapter problem rather
+/// than aborting the whole browser folder import.
+#[cfg(any(target_arch = "wasm32", test))]
+fn load_folder_documents(documents: sources::Documents, mut problems: Vec<String>) -> Result<NativeSource, String> {
+    let mut supported = sources::Documents::new();
+    for (path, text) in documents {
+        if sources::is_document_path(&path) {
+            supported.insert(path, text);
+        } else {
+            problems.push(format!("{path}: unsupported native item path"));
+        }
+    }
+    let mut source = NativeSource::load(&supported)?;
+    source.add_adapter_problems(problems);
+    Ok(source)
+}
+
 #[cfg(target_arch = "wasm32")]
 mod web {
     use super::*;
@@ -450,12 +498,22 @@ mod web {
           const files=input.files||[];if(!files.length)return resolve(null);
           if(!folder){if(files[0].size>maxSourceBytes*2)throw Error(`Library bundle exceeds ${maxSourceBytes*2/1048576} MiB`);return resolve(await files[0].arrayBuffer());}
           const documents={};const problems=[];let total=0,count=0;
+          const utf8=new TextEncoder();
+          const isDocumentPath=(path)=>{
+            if(path==='library.json')return true;
+            const slash=path.indexOf('/');
+            if(slash<0)return false;
+            const dir=path.slice(0,slash),name=path.slice(slash+1);
+            return /^(symbols|footprints|categories|parts|manufacturer-parts|lifecycle-assertions)$/.test(dir)
+              &&name.endsWith('.json')&&!name.startsWith('.')
+              &&!/[/\\]|\p{Cc}/u.test(name)&&utf8.encode(name).length<=128;
+          };
           for(const file of files){
             const pieces=file.webkitRelativePath.split('/');pieces.shift();const path=pieces.join('/');
             // Root notices are not native documents; preserve the native folder adapter's scope.
-            if(path!=='library.json'&&!/^(symbols|footprints|categories|parts|manufacturer-parts)\//.test(path))continue;
+            if(path!=='library.json'&&!/^(symbols|footprints|categories|parts|manufacturer-parts|lifecycle-assertions)\//.test(path))continue;
             if(++count>maxFiles)throw Error(`Library source exceeds ${maxFiles} files`);
-            if(path!=='library.json'&&!/^(symbols|footprints|categories|parts|manufacturer-parts)\/[^/]+\.json$/.test(path)){problems.push(path+': unsupported native item path');continue;}
+            if(!isDocumentPath(path)){problems.push(path+': unsupported native item path');continue;}
             if(file.size>maxFileBytes){if(path==='library.json')throw Error('Manifest exceeds 1 MiB');problems.push(path+': file exceeds 1 MiB');continue;}
             if((total+=file.size)>maxSourceBytes)throw Error(`Library source exceeds ${maxSourceBytes/1048576} MiB`);
             if(Object.hasOwn(documents,path))throw Error('Duplicate library path');
@@ -499,8 +557,7 @@ mod web {
             problems: Vec<String>,
         }
         let folder: Folder = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-        let mut source = NativeSource::load(&folder.documents)?;
-        source.add_adapter_problems(folder.problems);
+        let source = load_folder_documents(folder.documents, folder.problems)?;
         Ok(Some((Arc::new(source), None, false)))
     }
     /// Bound picked bytes before copying into Wasm memory and use the native snapshot validator.

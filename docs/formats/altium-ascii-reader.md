@@ -1,0 +1,108 @@
+# Altium ASCII reader
+
+`crates/altium-ascii` (`pcbcraft-altium-ascii`) reads Altium's plain-text (ASCII)
+schematic saves. It is read-only: it takes any buffered input and never writes
+it. It is the base for importing such saves; it does not yet create PCBCraft
+documents, and nothing in the editor, CLI or MCP calls it yet.
+
+Altium import ([#567](https://github.com/tangency-labs/pcbcraft/issues/567))
+follows the path the [KiCad schematic import](../schematic/kicad-import.md)
+set: a format reader that knows nothing of PCBCraft's model and is independent
+of the GUI and CLI, like `crates/kicad`, then the engine's validated, atomic
+import with its report of what was left out. This crate is the reader's first
+layer; converting records into a project is later work on that shared path.
+
+## Supported input
+
+Schematic sheets saved by Altium Designer 25.7.1.20 with File > Save As and the
+"Advanced Schematic ascii" save type. The unit tests also exercise a 5-line
+excerpt from a public MIT-licensed Altium Designer 19 "Advanced Schematic ascii"
+sample (see [Sources](#sources)). Board (`.PcbDoc`) ASCII saves are a follow-up
+in #567 and are not claimed here.
+
+## Records and properties
+
+A save is a sequence of records, each a list of `NAME=VALUE` properties separated
+by `|`. One property, chosen by the dialect, names the record's kind. We ran the
+reader on 57 schematic saves made with the version and save type above. In all
+57, the file is text with CR LF line breaks and the first line is a header. In
+43 of them, every later line is one record that starts with `|`. The other 14
+also hold the records that continue over several lines, described under "Not
+supported yet" below, and the reader stops at the first of those.
+
+The framer also accepts three layouts that none of the 43 cleanly framed
+schematic saves contains. They are covered by synthetic tests only:
+
+- a record that starts a line without a leading `|`;
+- several records on one line, where a second record-kind property starts the
+  next record;
+- a text value, of a property the dialect marks as multi-line, that holds raw
+  line breaks; the record continues on the following lines until a line starts
+  a new record. Raw line breaks of this kind were seen in a board ASCII save. In
+  the schematic saves, a three-line text frame and a three-line note were each
+  written on one line.
+
+Both CR LF and LF line breaks are accepted, and blank lines between records are
+skipped. Values stay raw bytes at this level.
+
+Not supported yet: some sheets hold records that continue over several physical
+lines whose continuation lines contain `|` but no `NAME=VALUE` property. The
+framer does not merge those continuation lines into the preceding record.
+Because the first physical line of such a record is syntactically valid on its
+own (and its last property is not marked multi-line), `Records` can yield that
+initial fragment as a record before reporting `FrameError::PropertyWithoutValue`
+on the continuation line (the next line). Callers that require all-or-nothing
+framing must discard partial results once an error is returned. Supporting
+these continued records is follow-up work.
+
+## Limits and errors
+
+The reader checks each limit before storing the data it bounds: record size
+(16 MiB by default), property count (65,536), and property name length (256 bytes).
+Record size includes internal line breaks but not the terminating line break.
+When records share a line, the `|` before the next kind counts toward the
+preceding record. The reader yields one record at a time and keeps only enough
+lookahead to recognize a line break or the next kind prefix.
+
+A record cut off at the end of the file, a property without `=`, an empty
+property name and a record over a limit are reported as errors carrying the byte
+offset and line where the record or property starts. Completed records are
+yielded before errors in later records; for an unsupported continuation record,
+its first physical line can also be yielded as a record fragment before the
+error is reported on the next line. Parsing stops at the first error.
+
+## Sources
+
+### Private black-box observations (Altium Designer 25.7.1.20)
+
+The framing rules were worked out by black-box inspection of ASCII saves we made
+ourselves with Altium Designer 25.7.1.20: first a board save, then, for the
+schematic claims on this page, a small trial sheet drawn for the purpose, a
+three-line text frame, a three-line note and the sheets of our own board
+projects. Only the saved files and Altium's user interface were used; no public
+format description of these saves was used.
+
+The reader was written from those observations and its own tests. It was not
+written from Altium implementation material (SDK, scripting interfaces or
+program internals), nor from the source code or developer documentation of other
+programs' Altium importers, including GPL EDA tools. None of the saves exported
+by us is in the repository.
+
+### Public test excerpt (Altium Designer 19, MIT)
+
+Most unit tests in `crates/altium-ascii/src/framing/tests.rs` use small
+hand-written synthetic inputs. One test checks the header and the first four
+record boundaries against a verbatim 5-line (997-byte, CR LF) excerpt — 1-based
+lines 1–5 only — of
+[`samples/Altium Designer/Sample Schematic Sheet.SchDoc`](https://github.com/github-linguist/linguist/blob/4e8c36402612d0a9bb83f42fdd5da2c9764fad06/samples/Altium%20Designer/Sample%20Schematic%20Sheet.SchDoc)
+from `github-linguist/linguist` at commit
+`4e8c36402612d0a9bb83f42fdd5da2c9764fad06`
+([PR #4538](https://github.com/github-linguist/linguist/pull/4538), authored by
+Jeremy Blum `@sciguy14` in Altium Designer 19,
+[MIT License](https://github.com/github-linguist/linguist/blob/4e8c36402612d0a9bb83f42fdd5da2c9764fad06/LICENSE),
+`Copyright (c) 2017 GitHub, Inc.`; see [ATTRIBUTION.md](../../ATTRIBUTION.md) for
+the full MIT notice).
+
+This 5-line excerpt is the only Altium-written content in the repository;
+nothing was exported by us, and nothing else from that file was copied or
+imported.

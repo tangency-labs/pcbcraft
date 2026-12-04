@@ -11,11 +11,11 @@ use pcbcraft_engine::{
     Project, UNTITLED,
     persistence::{
         Documents, ENTRY_POINT, Encoding, decode_documents, decode_packed, encode_deflated_packed_documents, encode_documents,
-        encode_packed_documents, read_bytes,
+        encode_packed_documents, has_current_write_formats, read_bytes,
     },
 };
 
-use super::{Outcome, SaveFormat, Saved, Upgrades, file_name_for, has_current_write_formats, retain_unchanged_documents};
+use super::{Outcome, SaveFormat, Saved, Upgrades, file_name_for, retain_unchanged_documents};
 use pcbcraft_storage as folder;
 
 #[derive(Clone, Debug)]
@@ -82,13 +82,41 @@ fn snapshot_needs_layout_upgrade(snapshot: &Project) -> bool {
     snapshot.layout_root().is_none() || !snapshot.has_sheet_occurrences()
 }
 
-/// Pick and fully validate a project before making it available to the editor.
-pub(super) fn open(pick_folder: bool) -> Result<Outcome, String> {
-    let dialog = rfd::FileDialog::new().add_filter("PCBCraft project", &["pc", "json", "zip"]);
-    let Some(path) = (if pick_folder { dialog.pick_folder() } else { dialog.pick_file() }) else {
+/// Prefer the first available directory and validate the selected project on the file worker.
+/// A removed or unavailable directory falls back to the next choice or the platform default.
+pub(super) fn open(directories: [Option<&Path>; 2], pick: impl FnOnce(Option<&Path>) -> Option<PathBuf>) -> Result<Outcome, String> {
+    let directory = directories.into_iter().flatten().find(|path| path.is_dir());
+    let Some(path) = pick(directory) else {
         return Ok(Outcome::Cancelled);
     };
     load(&path).map(Outcome::Opened)
+}
+
+/// Open the native picker for a project entry point or a packed archive.
+#[cfg(not(test))]
+pub(super) fn pick_project_file(directory: Option<&Path>) -> Option<PathBuf> {
+    let dialog = rfd::FileDialog::new().set_title("Open Project").add_filter("PCBCraft project", &["pc", "json", "zip"]);
+    let dialog = match directory {
+        Some(path) => dialog.set_directory(path),
+        None => dialog,
+    };
+    dialog.pick_file()
+}
+
+/// Choose one interchange entry point. The file type determines the import scope.
+#[cfg(not(test))]
+pub(super) fn pick_kicad_source() -> Option<PathBuf> {
+    rfd::FileDialog::new().set_title("Import").add_filter("KiCad files", &["kicad_pro", "kicad_sch", "kicad_pcb"]).pick_file()
+}
+
+/// Locate a renamed or relocated root when a selected KiCad project has no same-stem schematic.
+#[cfg(not(test))]
+pub(super) fn pick_kicad_schematic(project: &Path) -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Locate the KiCad project's schematic")
+        .set_directory(project.parent().unwrap_or(Path::new(".")))
+        .add_filter("KiCad schematic", &["kicad_sch"])
+        .pick_file()
 }
 
 /// Load a project from a chosen path without changing the active editor. Resolve nameless

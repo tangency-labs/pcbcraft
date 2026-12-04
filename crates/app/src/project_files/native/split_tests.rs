@@ -930,6 +930,81 @@ fn working_documents_preserves_lock_bytes_after_refused_delete() {
     assert_eq!(encode_documents(decode_documents(&rewritten).unwrap()).unwrap(), rewritten);
 }
 
+/// An authored zone hole selects a current non-default board format. No-op native Save keeps
+/// the original archive; neither folder nor archive Save rewrites the board for a sheet edit.
+#[test]
+fn zone_hole_board_format_retains_exact_native_bytes() {
+    use pcbcraft_engine::{CONNECT_PINS, INITIALIZE_BOARD_SETUP, board::zones::ADD_ZONE, nets};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name":"Zone hole save","create_board":true})).unwrap();
+    apply(&mut session, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    for x_nm in [0, 25_400_000] {
+        apply(&mut session, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":x_nm,"y_nm":0}));
+    }
+    let ids: Vec<_> = session.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
+    apply(&mut session, CONNECT_PINS, json!({"from":{"symbol":ids[0],"terminal":"1"},"to":{"symbol":ids[1],"terminal":"1"}}));
+    apply(&mut session, nets::PROMOTE, json!({"anchor":{"symbol":ids[0],"terminal":"1"}}));
+    let snapshot = session.snapshot().unwrap();
+    let layer = snapshot.board_setup().unwrap().copper_stack().next().unwrap().layer;
+    let registry = snapshot.inspect_net_registry().unwrap();
+    let ring = |a, b| [[a, a], [b, a], [b, b], [a, b]].map(|[x_nm, y_nm]| json!({"x_nm":x_nm,"y_nm":y_nm}));
+    apply(
+        &mut session,
+        ADD_ZONE,
+        json!({"layer":layer,"net":registry["nets"][0]["id"],"points":ring(0,8_000_000),"holes":[ring(2_000_000,4_000_000)]}),
+    );
+
+    let snapshot = session.snapshot().unwrap();
+    let board = snapshot.board_document_path().unwrap();
+    let sheet = format!("sheets/{}.json", snapshot.sheet_target().id());
+    let canonical = encode_documents(snapshot).unwrap();
+    let decoded: serde_json::Value = serde_json::from_slice(&canonical[&board]).unwrap();
+    assert_eq!(decoded["format"], "pcbcraft-board/63");
+    assert_eq!(decoded["zones"][0]["holes"].as_array().unwrap().len(), 1);
+    let mut fixture = canonical.clone();
+    fixture.get_mut(&board).unwrap().extend_from_slice(b"\n \t");
+    assert_eq!(encode_documents(decode_documents(&fixture).unwrap()).unwrap(), canonical);
+    let archive_bytes = encode_packed_documents(fixture.clone()).unwrap();
+
+    let mut failures = Vec::new();
+    for archive in [false, true] {
+        for edit in [false, true] {
+            let label = format!("archive={archive} edit={edit}");
+            let path = dir.path().join(format!("{archive}-{edit}{}", if archive { ".pc" } else { "" }));
+            if archive {
+                fs::write(&path, &archive_bytes).unwrap();
+            } else {
+                folder::save(&path, None, &fixture, &mut |_| Ok(())).unwrap();
+            }
+            let opened = load(&path).unwrap();
+            assert!(opened.opened.is_none());
+            assert_eq!(opened.target.documents.as_deref(), Some(&fixture));
+            if opened.target.needs_upgrade() {
+                failures.push(format!("{label}: Open incorrectly reports that Save will upgrade"));
+            }
+            let mut editor = Session::default();
+            editor.open_snapshot(opened.snapshot.clone());
+            if edit {
+                apply(&mut editor, MOVE_SYMBOL, json!({"symbol":ids[0],"x_nm":0,"y_nm":2_540_000}));
+            }
+            save(editor.snapshot().unwrap(), Some((opened.snapshot, opened.target)), None).unwrap();
+            let reopened = load(&path).unwrap();
+            let written = reopened.target.documents.as_ref().unwrap();
+            assert_eq!(written[&sheet] != fixture[&sheet], edit, "{label}");
+            assert!(fixture.iter().filter(|(name, _)| *name != &board && *name != &sheet).all(|(name, bytes)| &written[name] == bytes));
+            if written[&board] != fixture[&board] {
+                failures.push(format!("{label}: Save rewrites the original board bytes"));
+            }
+            if archive && !edit && fs::read(path).unwrap() != archive_bytes {
+                failures.push(format!("{label}: no-op Save rewrites the packed file"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// First Save and Save As migrate a historical board once. Named layer groups and their
 /// removal use the same current format in both folders and packed archives.
 #[test]
@@ -1498,4 +1573,49 @@ fn bundled_library_upgrade_is_saved_once_and_preserves_unrelated_source_bytes() 
         assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), encode_documents(loaded.snapshot.clone()).unwrap());
         save_target(loaded.snapshot.clone(), Some(&loaded.snapshot), loaded.target, &mut |_| panic!("repeat Save must be a no-op")).unwrap();
     }
+}
+
+/// Ordinary edits to a project without adopted lifecycle assessments keep the current project
+/// header, write no lifecycle document and keep desktop byte reuse on unaffected documents.
+#[test]
+fn ordinary_edit_save_keeps_the_current_header_and_unrelated_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("ordinary");
+    let mut s = session();
+    let mut initial = encode_documents(s.snapshot().unwrap()).unwrap();
+    let initial_entry: serde_json::Value = serde_json::from_slice(&initial[ENTRY_POINT]).unwrap();
+    assert_eq!(initial_entry["format"], CURRENT_PROJECT_FORMAT);
+    let board_path = s.project().unwrap().board_document_path().unwrap();
+    initial.get_mut(&board_path).unwrap().extend_from_slice(b"\n  ");
+    folder::save(&root, None, &initial, &mut |_| Ok(())).unwrap();
+    let loaded = load(&root.join(ENTRY_POINT)).unwrap();
+    s.open_snapshot(loaded.snapshot.clone());
+    let symbol = s.project().unwrap().symbols()[0].id();
+    s.apply(pcbcraft_engine::SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":"R1","value":"10k","expected_revision":s.revision()})).unwrap();
+    save_target(s.snapshot().unwrap(), Some(&loaded.snapshot), loaded.target, &mut |_| Ok(())).unwrap();
+    let after = folder::load(&root).unwrap();
+    let header: serde_json::Value = serde_json::from_slice(&after[ENTRY_POINT]).unwrap();
+    assert_eq!(header["format"], CURRENT_PROJECT_FORMAT);
+    assert!(!after.contains_key("library/lifecycle.json"));
+    assert_eq!(after[&board_path], initial[&board_path]);
+    assert_eq!(pcbcraft_storage::open(&root.join(ENTRY_POINT)).unwrap().components().next().unwrap().value(), "10k");
+}
+
+/// Desktop folder loading refuses an unrecognized top-level `library/<doc>.json` document,
+/// naming its path whether opened by folder or by `project.json` entry point.
+#[test]
+fn unrecognized_top_level_library_document_is_refused_on_folder_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("future-advisory");
+    let s = session();
+    let initial = encode_documents(s.snapshot().unwrap()).unwrap();
+    folder::save(&root, None, &initial, &mut |_| Ok(())).unwrap();
+    fs::create_dir_all(root.join("library")).unwrap();
+    fs::write(root.join("library/future-advisory.json"), br#"{"format":"pcbcraft-future-advisory/1","entries":[]}"#).unwrap();
+
+    let expected = "library/future-advisory.json: unexpected project file";
+    assert_eq!(folder::load(&root).err().as_deref(), Some(expected));
+    assert_eq!(load(&root).err().as_deref(), Some(expected));
+    assert_eq!(load(&root.join(ENTRY_POINT)).err().as_deref(), Some(expected));
+    assert_eq!(pcbcraft_storage::open(&root.join(ENTRY_POINT)).err().as_deref(), Some(expected));
 }

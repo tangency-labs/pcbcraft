@@ -7,9 +7,13 @@ mod gpu;
 #[cfg(not(target_arch = "wasm32"))]
 mod native;
 #[cfg(not(target_arch = "wasm32"))]
+mod pours;
+#[cfg(not(target_arch = "wasm32"))]
 mod raytrace;
 #[cfg(not(target_arch = "wasm32"))]
 mod scene;
+#[cfg(not(target_arch = "wasm32"))]
+mod surfaces;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(super) use native::wait_for_preview;
 #[cfg(not(target_arch = "wasm32"))]

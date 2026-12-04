@@ -76,6 +76,7 @@ shared focus gates still apply.
 | Ctrl+Shift+M | Measure | Same transform gate; starts the distance ruler and drops other gestures |
 | PageUp / PageDown | Front / back layer | Switches the active layer. Mid-route, with the pointer on the canvas, they instead drop a via and continue on that side. Physical Ctrl still counts while routing — Ctrl+PageUp/PageDown work then |
 | + / − | Next / previous layer | Shift+= also counts as +. These two use unmodified keys only — Ctrl+= does nothing even while routing |
+| Backtick | Highlight net | Hover a visible pad, track or via to highlight the net in PCB and schematic panes. Press Escape while idle or Backtick over empty canvas to clear. |
 
 ## Selection and editing keys
 

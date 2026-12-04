@@ -104,6 +104,14 @@ pub enum PaperBackground {
     Uniform,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PanelPlacement {
+    #[default]
+    WindowEdges,
+    FocusedPane,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
@@ -163,6 +171,7 @@ pub struct Preferences {
     /// the window edge and each other. Cards placed over the canvas always float, and each view
     /// retains its own dock side and floating positions.
     pub panel_style: PanelStyle,
+    pub panel_placement: PanelPlacement,
     /// Minutes between recovery snapshots of unsaved work, one of
     /// [`INTERVAL_MINUTES`]. They go to the recovery recorder, not the ordinary project save.
     /// 0, the default, attaches no recorder and records nothing; a long synchronous GUI edit
@@ -173,6 +182,9 @@ pub struct Preferences {
     /// through the ordinary save; one of [`INTERVAL_MINUTES`]. 0, the default, never saves on
     /// its own.
     pub save_to_project_minutes: u8,
+    /// Check for stable releases at startup and periodically in official desktop packages.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub check_updates_automatically: bool,
 }
 
 impl Default for Preferences {
@@ -200,8 +212,11 @@ impl Default for Preferences {
             selection_follow: SelectionFollow::default(),
             units: Unit::default(),
             panel_style: PanelStyle::default(),
+            panel_placement: PanelPlacement::default(),
             autosave_minutes: DEFAULT_SNAPSHOT_MINUTES,
             save_to_project_minutes: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            check_updates_automatically: true,
         }
     }
 }
@@ -222,6 +237,14 @@ impl Preferences {
     pub(crate) fn grid_opacity(self, board: bool) -> u8 {
         let visible = if board { self.board_grid_visible } else { self.schematic_grid_visible };
         if visible { self.grid_opacity_percent } else { 0 }
+    }
+
+    /// Grid opacity and style for the symbol and footprint editors: dots at the shared Grid
+    /// opacity, so 0% hides them as it hides the other grids. The schematic and PCB grid
+    /// switches stay with their workspaces; the PCB grid starts hidden, which would otherwise
+    /// leave the footprint editor without a visible grid. Painting only; snapping is unaffected.
+    pub(crate) fn definition_grid(self) -> (u8, grid::Style) {
+        (self.grid_opacity_percent, grid::Style::Dots)
     }
 
     /// Resolve paper/canvas colours and effective grid visibility for a schematic view.
@@ -365,6 +388,8 @@ const SAVING: usize = 6;
 /// The AI page follows Shortcuts and Saving, as SolidCraft's Assistant page does. Desktop only.
 #[cfg(not(target_arch = "wasm32"))]
 const AI: usize = 7;
+#[cfg(not(target_arch = "wasm32"))]
+const UPDATES: usize = 8;
 
 /// The settings a page draws, and the shortcut list the read-only Shortcuts page shows.
 pub(crate) struct PageData<'a> {
@@ -444,11 +469,15 @@ impl PreferencesWindow {
         #[cfg(not(target_arch = "wasm32"))]
         pages.push(Page { icon: MenuIcon::Assistant, label: "AI", draw: ai_page });
         #[cfg(not(target_arch = "wasm32"))]
-        let saving_page = self.state.page == SAVING;
+        if crate::desktop_update::PACKAGED {
+            pages.push(Page { icon: MenuIcon::Download, label: "Updates", draw: updates });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let native_page_defaults = matches!(self.state.page, SAVING | UPDATES);
         #[cfg(target_arch = "wasm32")]
-        let saving_page = false;
+        let native_page_defaults = false;
         // Search results span pages, so there is no single page whose defaults to restore.
-        let defaults_enabled = (matches!(self.state.page, APPEARANCE | NAVIGATION | VIEWS | SCHEMATIC | LIBRARIES) || saving_page)
+        let defaults_enabled = (matches!(self.state.page, APPEARANCE | NAVIGATION | VIEWS | SCHEMATIC | LIBRARIES) || native_page_defaults)
             && !settings::searching(&self.state.query);
         #[cfg(not(target_arch = "wasm32"))]
         let saving_dirty = self.saving.is_some_and(|draft| draft != (preferences.autosave_minutes, preferences.save_to_project_minutes));
@@ -516,7 +545,7 @@ impl PreferencesWindow {
                     data.libraries.defaults();
                 }
                 #[cfg(not(target_arch = "wasm32"))]
-                if saving_page {
+                if self.state.page == SAVING {
                     let mut defaults = *data.preferences;
                     restore_page_defaults(&mut defaults, SAVING);
                     *data.saving = Some((defaults.autosave_minutes, defaults.save_to_project_minutes));
@@ -549,6 +578,7 @@ fn restore_page_defaults(preferences: &mut Preferences, page: usize) {
             preferences.board_grid_style = defaults.board_grid_style;
             preferences.units = defaults.units;
             preferences.panel_style = defaults.panel_style;
+            preferences.panel_placement = defaults.panel_placement;
         }
         NAVIGATION => preferences.navigation = defaults.navigation,
         VIEWS => preferences.selection_follow = defaults.selection_follow,
@@ -558,8 +588,20 @@ fn restore_page_defaults(preferences: &mut Preferences, page: usize) {
             preferences.autosave_minutes = defaults.autosave_minutes;
             preferences.save_to_project_minutes = defaults.save_to_project_minutes;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        UPDATES => preferences.check_updates_automatically = defaults.check_updates_automatically,
         _ => {}
     }
+}
+
+/// Draw the desktop update preference. Help can always start a manual check.
+#[cfg(not(target_arch = "wasm32"))]
+fn updates(ui: &mut Ui, data: &mut PageData<'_>) {
+    settings::section(ui, "Updates", |ui| {
+        settings::row(ui, "Check for updates automatically", |ui| {
+            settings::checkbox(ui, "Enabled", "Check for updates automatically", &mut data.preferences.check_updates_automatically);
+        });
+    });
 }
 
 /// The interval choices for a snapshot or save setting, Off first.
@@ -680,6 +722,13 @@ fn appearance(ui: &mut Ui, data: &mut PageData<'_>) {
             ui,
             "Floating separates the ribbon and panels into cards. Compact joins them to the window edge and each other. Cards over the canvas stay floating.",
         );
+        settings::row_with_keywords(ui, "Panel placement", &["split", "pane", "window", "edges", "3d"], |ui| {
+            settings::segmented(
+                ui,
+                &mut preferences.panel_placement,
+                &[(PanelPlacement::WindowEdges, "Window edges"), (PanelPlacement::FocusedPane, "Focused pane")],
+            );
+        });
     });
     settings::section(ui, "Canvas", |ui| {
         settings::row_with_keywords(ui, "PCB grid", &["board", "layout", "grid", "dots", "lines", "hide"], |ui| {
@@ -776,7 +825,7 @@ fn views(ui: &mut Ui, data: &mut PageData<'_>) {
     settings::heading(
         ui,
         "Views",
-        "Following reveals selections without changing zoom. Primary is the original view, even when detached; closing it transfers that role to the main window’s focused view.",
+        "Following brings selections and highlighted nets into view without changing zoom. Primary is the original view, even when detached; closing it transfers that role to the main window’s focused view.",
     );
     settings::section(ui, "Selection", |ui| {
         settings::row_with_keywords(ui, "Follow selection", &["split", "pan", "highlight", "primary", "secondary"], |ui| {
@@ -887,13 +936,19 @@ mod tests {
             selection_follow: SelectionFollow::SecondaryFollowsPrimary,
             units: Unit::Mm,
             panel_style: PanelStyle::Compact,
+            panel_placement: PanelPlacement::FocusedPane,
             autosave_minutes: 10,
             save_to_project_minutes: 1,
+            #[cfg(not(target_arch = "wasm32"))]
+            check_updates_automatically: false,
         };
         for style in [grid::Style::Off, grid::Style::Dots, grid::Style::Lines] {
             let preferences = Preferences { board_grid_style: style, ..preferences };
             assert_eq!(Preferences::parse(&preferences.to_text()), preferences);
         }
+        assert_eq!(Preferences::parse("{}").panel_placement, PanelPlacement::WindowEdges);
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(Preferences::parse("{}").check_updates_automatically);
         // Settings saved before units existed show mils, as the grid did then.
         assert_eq!(Preferences::parse("{\"grid_opacity_percent\":40}").units, Unit::Mil);
         // Settings saved before paper keep the grid outside it, as the canvas did then.
@@ -901,6 +956,18 @@ mod tests {
         assert_eq!(Preferences::parse("{\"grid_opacity_percent\":40}").schematic_paper_background, PaperBackground::Uniform);
         let hidden = Preferences { grid_opacity_percent: 0, ..Preferences::default() };
         assert_eq!(Preferences::parse(&hidden.to_text()), hidden);
+    }
+
+    /// The symbol and footprint editors show their grid by default even though the PCB grid
+    /// starts hidden, follow the shared Grid opacity, and are hidden by 0% like the others (#616).
+    #[test]
+    fn definition_editor_grid_follows_the_shared_opacity() {
+        let defaults = Preferences::default();
+        assert_eq!(defaults.board_grid_style, grid::Style::Off);
+        assert_eq!(defaults.definition_grid(), (grid::OPACITY_DEFAULT, grid::Style::Dots));
+        let faded = Preferences { grid_opacity_percent: 35, board_grid_style: grid::Style::Lines, schematic_grid_visible: false, ..defaults };
+        assert_eq!(faded.definition_grid(), (35, grid::Style::Dots));
+        assert_eq!(Preferences { grid_opacity_percent: 0, ..defaults }.definition_grid().0, 0);
     }
 
     /// Theme defaults stay dynamic until explicitly overridden, and custom values remain
@@ -1041,14 +1108,21 @@ mod tests {
             selection_follow: SelectionFollow::Both,
             units: Unit::Mm,
             panel_style: PanelStyle::Compact,
+            panel_placement: PanelPlacement::FocusedPane,
             autosave_minutes: 10,
             save_to_project_minutes: 10,
+            #[cfg(not(target_arch = "wasm32"))]
+            check_updates_automatically: false,
         };
         #[cfg(not(target_arch = "wasm32"))]
         let (expected_autosave, expected_save_to_project) = {
             restore_page_defaults(&mut preferences, SAVING);
             assert_eq!((preferences.autosave_minutes, preferences.save_to_project_minutes), (0, 0));
             assert_eq!(preferences.theme, ThemeChoice::Light, "the Saving reset leaves other pages alone");
+            assert!(!preferences.check_updates_automatically);
+            restore_page_defaults(&mut preferences, UPDATES);
+            assert!(preferences.check_updates_automatically);
+            assert_eq!(preferences.theme, ThemeChoice::Light);
             (0, 0)
         };
         #[cfg(target_arch = "wasm32")]

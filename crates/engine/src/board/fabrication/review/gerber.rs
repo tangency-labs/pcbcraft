@@ -37,7 +37,7 @@ struct Plot {
     marks: Vec<Mark>,
 }
 
-/// Parse the PCBcraft writer's line-delimited X2 subset, including rounded-pad macros.
+/// Parse the PCBcraft writer's line-delimited X2 subset, including rounded and polygon pad macros.
 /// Fail a layer on unsupported geometry rather than showing a partial manufacturing plot.
 pub(super) fn read(text: &str, budget: &mut usize) -> Result<(Layer, CoordinateFrame), String> {
     const MAX_DEFINITIONS: usize = 65_536;
@@ -55,7 +55,8 @@ pub(super) fn read(text: &str, budget: &mut usize) -> Result<(Layer, CoordinateF
             return Err("Gerber plot has too many aperture definitions".into());
         }
         if let Some(name) = line.strip_prefix("%AM").and_then(|name| name.strip_suffix('*')) {
-            if !name.starts_with("RoundRect") || plot.macros.contains_key(name) {
+            let polygon_pad = name.starts_with("PolyPad");
+            if !(polygon_pad || name.starts_with("RoundRect")) || plot.macros.contains_key(name) {
                 return Err("Unsupported or duplicate aperture macro".into());
             }
             let mut marks = Vec::new();
@@ -64,10 +65,11 @@ pub(super) fn read(text: &str, budget: &mut usize) -> Result<(Layer, CoordinateF
                 if record == "%" {
                     break;
                 }
-                if marks.len() >= 9 || record.len() > 512 {
+                let (max_primitives, max_record) = if polygon_pad { (65, 2048) } else { (9, 512) };
+                if marks.len() >= max_primitives || record.len() > max_record {
                     return Err("Aperture macro has too many primitives".into());
                 }
-                marks.push(macro_primitive(record)?);
+                marks.push(macro_primitive(record, polygon_pad)?);
             }
             if marks.is_empty() {
                 return Err("Gerber aperture macro has no primitives".into());
@@ -87,9 +89,15 @@ pub(super) fn read(text: &str, budget: &mut usize) -> Result<(Layer, CoordinateF
 }
 
 impl Plot {
-    /// Geometry and overlays require the writer's common frame, metric units and dark primitives.
+    /// Geometry requires the writer's common frame, metric units and dark primitives, in
+    /// linear or circular interpolation mode.
+    fn calibrated(&self) -> bool {
+        self.format && self.metric && self.dark && self.frame.is_some()
+    }
+
+    /// A complete plot ends in linear mode, which the writer restores after every arc.
     fn ready(&self) -> bool {
-        self.format && self.metric && self.dark && self.linear && self.frame.is_some()
+        self.calibrated() && self.linear
     }
 
     /// Handle format and drawing records; attribute dictionaries carry no additional geometry.
@@ -102,7 +110,8 @@ impl Plot {
                 self.linear = true;
                 self.arc = None;
             }
-            "G02*" | "G03*" if self.pour.is_some() && self.multi_quadrant => {
+            // Circular outlines outside regions, and pour arcs; a region stays linear.
+            "G02*" | "G03*" if self.multi_quadrant && self.calibrated() && self.region.is_none() => {
                 self.linear = false;
                 self.arc = Some(record == "G02*");
             }
@@ -171,7 +180,7 @@ impl Plot {
                 self.selected = Some(id);
             }
             r if r.starts_with('X') && r.ends_with('*') && self.pour.is_some() => self.pour_vertex(r)?,
-            r if r.starts_with('X') && r.ends_with('*') && self.ready() => self.draw(r, budget)?,
+            r if r.starts_with('X') && r.ends_with('*') && self.calibrated() => self.draw(r, budget)?,
             _ => return Err("Unsupported Gerber record".into()),
         }
         Ok(())
@@ -199,20 +208,8 @@ impl Plot {
             }
             ("01*", None, None, Some(contour)) => contour.push(p),
             ("01*", Some(clockwise), Some(offset), Some(contour)) => {
-                let (i, j) = offset.split_once('J').ok_or("Expected I and J offsets")?;
                 let start = previous.ok_or("No starting point for arc")?;
-                let center = point(start.x_nm + coordinate(i)?, start.y_nm + coordinate(j)?);
-                // An arc needs a circle: its centre may be neither of its end points.
-                if center == start || center == p {
-                    return Err("Gerber arc without radius".into());
-                }
-                // §4.7.2.2 leaves an arc whose end radii differ fuzzy within that difference; the
-                // writer's differ by rounding only, and more than the 1 µm display flattening
-                // has no one curve to draw.
-                let radius = |at: Point| ((at.x_nm - center.x_nm) as f64).hypot((at.y_nm - center.y_nm) as f64);
-                if (radius(start) - radius(p)).abs() > 1_000. {
-                    return Err("Gerber arc radius differs at its ends".into());
-                }
+                let center = arc_center(start, p, offset)?;
                 flatten(contour, start, p, center, clockwise);
             }
             _ => return Err("Unsupported Gerber region contour".into()),
@@ -225,30 +222,68 @@ impl Plot {
         Ok(())
     }
 
-    /// Interpret a move, linear stroke, flash or single-contour region vertex.
+    /// Interpret a move, linear stroke, circular outline, flash or single-contour region vertex.
+    /// An arc carries I/J offsets to its centre and becomes the display chords of its outline.
     fn draw(&mut self, record: &str, budget: &mut usize) -> Result<(), String> {
         let (position, operation) = record.split_once('D').ok_or("Expected explicit Gerber operation")?;
+        let (position, offset) = match position.split_once('I') {
+            Some((position, offset)) => (position, Some(offset)),
+            None => (position, None),
+        };
         let p = xy(position, coordinate)?;
         let previous = self.at.replace(p);
         if let Some(region) = self.region.as_mut() {
-            if region.len() >= 64 || (if region.is_empty() { operation != "02*" } else { operation != "01*" }) {
+            if region.len() >= 64 || offset.is_some() || (if region.is_empty() { operation != "02*" } else { operation != "01*" }) {
                 return Err("Unsupported Gerber region contour".into());
             }
             region.push(p);
             return Ok(());
         }
+        // The writer moves and flashes without I/J offsets; one here belongs to an arc, which a
+        // move or flash cannot be, so refuse it rather than plot geometry that was not authored.
+        if operation == "02*" && offset.is_some() {
+            return Err("Unsupported Gerber draw operation".into());
+        }
         if operation == "02*" {
             return Ok(());
         }
         let aperture = self.selected.and_then(|id| self.apertures.get(&id)).ok_or("No active Gerber aperture")?;
-        match (operation, aperture) {
-            ("01*", Aperture::Circle(diameter_nm)) => {
+        match (operation, self.arc, offset, aperture) {
+            ("01*", None, None, Aperture::Circle(diameter_nm)) => {
                 add(&mut self.marks, Mark::Stroke { ends: [previous.ok_or("No starting point for stroke")?, p], diameter_nm: *diameter_nm }, budget)
             }
-            ("03*", aperture) => aperture.flash(p, &mut self.marks, budget),
+            ("01*", Some(clockwise), Some(offset), Aperture::Circle(diameter_nm)) => {
+                // One circle outline, such as a component courtyard, drawn as consecutive chords.
+                let start = previous.ok_or("No starting point for arc")?;
+                let center = arc_center(start, p, offset)?;
+                let mut contour = vec![start];
+                flatten(&mut contour, start, p, center, clockwise);
+                for ends in contour.windows(2) {
+                    add(&mut self.marks, Mark::Stroke { ends: [ends[0], ends[1]], diameter_nm: *diameter_nm }, budget)?;
+                }
+                Ok(())
+            }
+            ("03*", None, None, aperture) => aperture.flash(p, &mut self.marks, budget),
             _ => Err("Unsupported Gerber draw operation".into()),
         }
     }
+}
+
+/// The centre of a multi-quadrant arc from its start and I/J offsets. An arc needs a circle:
+/// its centre may be neither of its end points, and equal ends draw a full circle. §4.7.2.2
+/// leaves an arc whose end radii differ fuzzy within that difference; the writer's differ by
+/// rounding only, and more than the 1 µm display flattening has no one curve to draw.
+fn arc_center(start: Point, end: Point, offset: &str) -> Result<Point, String> {
+    let (i, j) = offset.split_once('J').ok_or("Expected I and J offsets")?;
+    let center = point(start.x_nm + coordinate(i)?, start.y_nm + coordinate(j)?);
+    if center == start || center == end {
+        return Err("Gerber arc without radius".into());
+    }
+    let radius = |at: Point| ((at.x_nm - center.x_nm) as f64).hypot((at.y_nm - center.y_nm) as f64);
+    if (radius(start) - radius(end)).abs() > 1_000. {
+        return Err("Gerber arc radius differs at its ends".into());
+    }
+    Ok(center)
 }
 
 impl Aperture {
@@ -284,7 +319,7 @@ impl Aperture {
     }
 }
 
-/// Map X2 file-function tokens to fabrication roles without inferring them from filenames.
+/// Map X2 and X3 file-function tokens to fabrication roles without inferring them from filenames.
 fn role(record: &str) -> Result<LayerRole, String> {
     let value = record.strip_prefix("%TF.FileFunction,").and_then(|r| r.strip_suffix("*%")).ok_or("Invalid X2 file function")?;
     let fields: Vec<_> = value.split(',').collect();
@@ -295,10 +330,18 @@ fn role(record: &str) -> Result<LayerRole, String> {
             "Bot" => LayerRole::BottomCopper,
             _ => return Err("Unsupported X2 copper layer".into()),
         },
+        // Ucamco Gerber 2026.05 §5.6.3 numbers component layers like the outer copper they face:
+        // L1 from the top, the last copper layer from the bottom.
+        ["Component", "L1", "Top"] => LayerRole::TopAssembly,
+        ["Component", layer, "Bot"] if layer.strip_prefix('L').is_some_and(|n| n.parse::<u8>().is_ok_and(|n| (2..=64).contains(&n))) => {
+            LayerRole::BottomAssembly
+        }
         ["Soldermask", "Top"] => LayerRole::TopMask,
         ["Soldermask", "Bot"] => LayerRole::BottomMask,
         ["Paste", "Top"] => LayerRole::TopPaste,
         ["Paste", "Bot"] => LayerRole::BottomPaste,
+        ["Glue", "Top"] => LayerRole::TopAdhesive,
+        ["Glue", "Bot"] => LayerRole::BottomAdhesive,
         ["Legend", "Top"] => LayerRole::TopSilkscreen,
         ["Legend", "Bot"] => LayerRole::BottomSilkscreen,
         ["Profile", "NP"] => LayerRole::Profile,
@@ -332,8 +375,8 @@ fn size(s: &str) -> Result<i64, String> {
     if value > 0 { Ok(value) } else { Err("Invalid aperture dimensions".into()) }
 }
 
-/// Parse the exact exposed circle, strip and convex quadrilateral macro primitives.
-fn macro_primitive(record: &str) -> Result<Mark, String> {
+/// Read exposed circles, strips and the bounded convex outlines emitted by the pad writer.
+fn macro_primitive(record: &str, polygon_pad: bool) -> Result<Mark, String> {
     let fields: Vec<_> = record.strip_suffix('*').ok_or("Invalid aperture macro primitive")?.split(',').collect();
     let at = |x, y| -> Result<Point, String> { Ok(point(decimal(x)?, decimal(y)?)) };
     match fields.as_slice() {
@@ -344,6 +387,18 @@ fn macro_primitive(record: &str) -> Result<Mark, String> {
                 return Err("Aperture macro strip has identical endpoints".into());
             }
             Ok(Mark::Strip { ends, width_nm: size(d)? })
+        }
+        ["4", "1", count, coordinates @ .., "0"] if polygon_pad => {
+            let count = count.parse::<usize>().map_err(|_| "Invalid polygon aperture vertex count")?;
+            if !(3..=32).contains(&count) || coordinates.len() != 2 * (count + 1) {
+                return Err("Invalid polygon aperture vertex count".into());
+            }
+            let (pairs, _) = coordinates.as_chunks::<2>();
+            let mut vertices = pairs.iter().map(|[x, y]| at(x, y)).collect::<Result<Vec<_>, _>>()?;
+            if vertices.pop() != vertices.first().copied() || !crate::board::definition::PadShape::valid_polygon(&vertices, 0) {
+                return Err("Invalid aperture macro polygon".into());
+            }
+            Ok(Mark::Polygon(vertices.into_boxed_slice()))
         }
         ["4", "1", "4", ax, ay, bx, by, cx, cy, dx, dy, ex, ey, "0"] if at(ax, ay)? == at(ex, ey)? => {
             let vertices = [at(ax, ay)?, at(bx, by)?, at(cx, cy)?, at(dx, dy)?];
@@ -411,7 +466,9 @@ fn triangulate(mut points: Vec<Point>) -> Result<Vec<[Point; 3]>, String> {
 }
 
 /// Flatten a multi-quadrant arc into chords within 1 µm of its circle, for display only. Equal
-/// start and end points draw a full circle (§4.7.2).
+/// start and end points draw a full circle (§4.7.2). Each chord is charged as one mark against
+/// the package's shared review budget (`MAX_MARKS`), so a large circle or very many components
+/// can exhaust it: the ZIP is still written, but the package no longer opens in Manufacturing.
 fn flatten(contour: &mut Vec<Point>, start: Point, end: Point, center: Point, clockwise: bool) {
     let (dx, dy) = ((start.x_nm - center.x_nm) as f64, (start.y_nm - center.y_nm) as f64);
     let radius = dx.hypot(dy);
