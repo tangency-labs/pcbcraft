@@ -8,8 +8,8 @@ self-contained sheet. The desktop importer and CLI also open standalone routed b
 
 The import is exact or refused: a project it produces connects the same pins
 the file describes. Anything that would change a connection refuses the whole
-file, listing up to 20 reasons; appearance the native model doesn't hold is left
-out and listed.
+file, listing up to 20 reasons and then how many more there are ("and N more");
+appearance the native model doesn't hold is left out and listed.
 
 ## Running it
 
@@ -291,7 +291,9 @@ file, sheet occurrence, and contact coordinates.
 - Missing sheet files, cycles, conflicting occurrence records, and parent pins
   without a matching child label. Sub-sheets or hierarchical labels supplied
   through the single-sheet headless command also fail.
-- Diagonal wires, and symbols turned by other than a quarter turn.
+- Diagonal wires, and symbols turned by other than a quarter turn. Every
+  diagonal wire piece is named by both its ends, in file order (wire by wire,
+  then along each wire), so all of them can be fixed in one pass.
 - One name used by more than one kind of named marker (local label, global label,
   power symbol, local power symbol), such as a global label `+3V3` beside a
   `+3V3` power symbol.

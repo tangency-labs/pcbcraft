@@ -7,9 +7,9 @@
 //! ever receives the finished project, as one undoable step, or nothing.
 //!
 //! The import is exact or refused. Whatever would change which pins connect refuses the whole
-//! file with a list of up to 20 reasons: sub-sheets, buses, hierarchical labels, diagonal wires, symbols
-//! the native format can't represent, and parts shown in another body style than the normal one.
-//! The finished project
+//! file with a list of up to 20 reasons, and a count of any others: sub-sheets, buses,
+//! hierarchical labels, every diagonal wire piece, symbols the native format can't represent,
+//! and parts shown in another body style than the normal one. The finished project
 //! is checked against KiCad's nets, worked out from the file alone. Text, drawings and other
 //! appearance the native model doesn't hold are left out and listed in the [`Report`].
 
@@ -114,27 +114,44 @@ pub struct Imported {
     pub report: Report,
 }
 
+/// The most reasons a refusal names; the rest are only counted.
+const NAMED_REFUSALS: usize = 20;
+
 /// The reasons a file can't be imported exactly, gathered before any project is built.
 #[derive(Default)]
-struct Refusals(Vec<String>);
+struct Refusals {
+    /// The reasons named, in the order they were found, at most [`NAMED_REFUSALS`].
+    named: Vec<String>,
+    /// The distinct reasons found after the named ones were full, counted but not shown.
+    more: BTreeSet<String>,
+}
 
 impl Refusals {
-    /// Record a reason once; reasons past the twentieth are dropped to keep the message short.
+    /// Record a reason once. The first [`NAMED_REFUSALS`] distinct reasons are named in the
+    /// order they were added; later distinct reasons are only counted, as "and N more", to keep
+    /// the message short.
     fn add(&mut self, reason: String) {
-        if self.0.len() < 20 && !self.0.contains(&reason) {
-            self.0.push(reason);
+        if self.named.contains(&reason) {
+            return;
+        }
+        if self.named.len() < NAMED_REFUSALS {
+            self.named.push(reason);
+        } else {
+            self.more.insert(reason);
         }
     }
 
-    /// An error listing every reason, or `Ok` when there is none.
+    /// An error listing the named reasons, then how many more there are, or `Ok` when there is
+    /// none.
     fn check(self) -> Result<(), CommandError> {
-        if self.0.is_empty() {
+        if self.named.is_empty() {
             return Ok(());
         }
-        Err(CommandError::InvalidParams(format!(
-            "This KiCad schematic can't be imported exactly:\n{}",
-            self.0.iter().map(|r| format!("- {r}")).collect::<Vec<_>>().join("\n")
-        )))
+        let mut lines: Vec<String> = self.named.iter().map(|r| format!("- {r}")).collect();
+        if !self.more.is_empty() {
+            lines.push(format!("- and {} more", self.more.len()));
+        }
+        Err(CommandError::InvalidParams(format!("This KiCad schematic can't be imported exactly:\n{}", lines.join("\n"))))
     }
 }
 
@@ -167,6 +184,17 @@ fn pose(symbol: &PlacedSymbol) -> Option<(u8, bool)> {
         Mirror::Y => ((4 - turns) % 4, true),
         Mirror::X => ((4 - (turns + 2) % 4) % 4, true),
     })
+}
+
+/// A nanometre coordinate in millimetres with at least two decimals and as many more as it needs
+/// to be exact (at most six), so two points that differ anywhere are never written alike:
+/// `2.54`, `2.541`, `0.00`, `-1.000001`.
+fn exact_mm(nm: i64) -> String {
+    let mut text = format!("{:.6}", nm as f64 / 1e6);
+    while text.ends_with('0') && text.len() - text.find('.').unwrap_or(text.len()) > 3 {
+        text.pop();
+    }
+    text
 }
 
 /// Where a pin of a placed symbol connects on the sheet, by KiCad's own rules: the library
@@ -334,8 +362,13 @@ fn import_sheet(
     }
     let segments = match wiring::segments(&schematic.wires.iter().map(|w| w.points.clone()).collect::<Vec<_>>()) {
         Ok(segments) => segments,
-        Err(p) => {
-            refusals.add(format!("a wire at ({:.2} mm, {:.2} mm) is diagonal", p.x_nm as f64 / 1e6, p.y_nm as f64 / 1e6));
+        Err(diagonal) => {
+            // Every diagonal piece in file order, so one attempt names them all.
+            // Both ends, so pieces that share a start stay distinct reasons.
+            let mm = |p: Point| format!("({} mm, {} mm)", exact_mm(p.x_nm), exact_mm(p.y_nm));
+            for (a, b) in diagonal {
+                refusals.add(format!("a wire from {} to {} is diagonal", mm(a), mm(b)));
+            }
             Vec::new()
         }
     };
