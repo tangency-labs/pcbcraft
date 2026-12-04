@@ -92,10 +92,10 @@ release and ordinary development profiles are unchanged. Platforms have separate
 cache keys, and only main saves caches. Linux quick and native checks share a
 cache. The native, browser, and WASI jobs cache compiled dependencies and omit
 workspace crate outputs so more targets can fit in the repository's cache
-storage. A cache miss requires a cold build. The Linux test job has 45 minutes,
-and the Windows and macOS test jobs each have 105 minutes to allow for
-compilation, tests and cache upload. The defaults are `ubuntu-latest`,
-`windows-latest` and `macos-latest`.
+storage. A cache miss requires a cold build. In full CI, the Linux, Windows and
+macOS test jobs each have 150 minutes for compilation, tests and cache upload.
+The affected-package Linux job on approved PRs has 45 minutes. The default
+runners are `ubuntu-latest`, `windows-latest` and `macos-latest`.
 `CI_RUNNER`, `CI_RUNNER_WINDOWS` and `CI_RUNNER_MACOS` select provisioned runners.
 Custom Windows builds must be x64 MSVC executables compatible with the presenting
 `windows-latest` desktop. `CI_BUILD_JOBS` defaults to four on Linux, and
