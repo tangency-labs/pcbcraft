@@ -669,7 +669,9 @@ components immediately if they are outside the accepted baseline. Accepted
 footprints stay pending a [reviewed update](../pcb/single-board-update.md#initializing-accepted-state).
 The project must retain at least one sheet. Schematic editing commands and
 footprint placement take an explicit `sheet` UUID when more than one sheet exists;
-unknown or ambiguous targets never fall back to another sheet. A view’s active
+unknown or ambiguous targets never fall back to another sheet. The one exception,
+`schematic.connect_pins`, may omit it: it then targets the sheet holding both
+symbols, and refuses terminals on different sheets. A view’s active
 sheet belongs to user-local presentation state and is never saved in `project.json`.
 
 Version 5 remains readable with exactly one sheet. Its original default name

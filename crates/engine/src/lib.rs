@@ -1144,7 +1144,8 @@ pub struct Command {
 }
 
 impl Command {
-    /// Describe the command and its required inputs for discovery by MCP clients.
+    /// Describe the command and its required inputs for discovery by MCP clients. Sheet-scoped
+    /// commands gain an optional `sheet`; `schematic.connect_pins` describes inferring it.
     pub fn to_json(&self) -> Value {
         let mut params: Map<String, Value> = self
             .params
@@ -1156,7 +1157,12 @@ impl Command {
             })
             .collect();
         if sheets::scoped_command(self.id) {
-            params.insert("sheet".to_owned(), json!({"type":"string", "format":"uuid", "description":"Sheet UUID from inspection. Required when the project has multiple sheets; omission is compatible with one-sheet projects."}));
+            let description = if self.id == CONNECT_PINS {
+                "Sheet UUID from inspection. When omitted, the sheet holding both symbols is used; terminals on different sheets are refused."
+            } else {
+                "Sheet UUID from inspection. Required when the project has multiple sheets; omission is compatible with one-sheet projects."
+            };
+            params.insert("sheet".to_owned(), json!({"type":"string", "format":"uuid", "description":description}));
         }
         let required: Vec<&str> = self.params.iter().filter(|p| p.required).map(|p| p.name).collect();
         let mut schema = json!({"type": "object", "properties": params, "required": required, "additionalProperties": false});
