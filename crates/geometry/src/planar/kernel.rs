@@ -78,8 +78,9 @@ enum Basis {
     Profile,
 }
 
-/// Copy an independent body into a fresh operation context, propagating preparation errors
-/// and refusing to copy a memo after an unwind while holding its body lock.
+/// Copy an independent body into a fresh operation context. Never reuse a poisoned memo.
+/// Checked-profile work can rebuild from immutable contours; native work still refuses because
+/// its preferred body may carry topology not recoverable from those contours.
 fn copy_operand(kernel: &mut Kernel, regions: &Regions, basis: Basis) -> crate::Result<Option<Brep>> {
     if regions.is_empty() {
         return Ok(None);
@@ -94,8 +95,19 @@ fn copy_operand(kernel: &mut Kernel, regions: &Regions, basis: Basis) -> crate::
             body
         }
     };
-    let body = body.lock().map_err(|_| interrupted_copy())?;
-    brep::p3::brep_copy(kernel, &body).map(Some).map_err(super::kernel_error)
+    match body.lock() {
+        Ok(body) => brep::p3::brep_copy(kernel, &body).map(Some).map_err(super::kernel_error),
+        Err(poisoned) => {
+            // Don't hold the abandoned memo lock while preparing an independent copy.
+            drop(poisoned);
+            if matches!(basis, Basis::Native) {
+                return Err(interrupted_copy());
+            }
+            let Some(rebuilt) = prepare_profile(regions)? else { return Ok(None) };
+            let rebuilt = rebuilt.into_inner().map_err(|_| interrupted_copy())?;
+            brep::p3::brep_copy(kernel, &rebuilt).map(Some).map_err(super::kernel_error)
+        }
+    }
 }
 
 /// PCB model units are millimetres, so configure the B-rep/intersection defaults as well as
@@ -537,6 +549,34 @@ mod tests {
             let _ = boolean(&stock, &hole.clone(), Operation::Difference).unwrap();
             assert_eq!(ordinary, canonical(&hole));
         }
+    }
+
+    /// A poisoned memo originally shared by both bases cannot make checked-profile work
+    /// behave differently from a cold operand decoded from the same exact bytes.
+    #[test]
+    fn poisoned_profile_memo_does_not_poison_checked_profile_fallback() {
+        let region = Regions::polygon(&[[0, 0], [1_000_000, 0], [1_000_000, 1_000_000], [0, 1_000_000]]).unwrap();
+        let _ = boolean(&region, &region, Operation::Intersection).unwrap();
+        let Prepared::Profile(body) = region.prepared.get().unwrap().as_ref().unwrap().as_ref().unwrap() else {
+            panic!("expected a shared profile body");
+        };
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _guard = body.lock().unwrap();
+                panic!("simulated interrupted operand copy");
+            }))
+            .is_err()
+        );
+        let mut bytes = Vec::new();
+        region.write_exact_worker(&mut bytes).unwrap();
+        let cold = Regions::from_exact_worker_bytes(&bytes).unwrap();
+        let other = Regions::polygon(&[[500_000, 0], [1_500_000, 0], [1_500_000, 1_000_000], [500_000, 1_000_000]]).unwrap();
+        let expected = profile_boolean(&cold, &other, Operation::Difference).unwrap();
+        assert!(!expected.is_empty());
+        assert_eq!(region.boolean(&other, Operation::Difference).unwrap_err().code(), crate::ErrorCode::KernelInternal);
+        let recovered = profile_boolean(&region, &other, Operation::Difference).unwrap();
+        assert!(recovered.has_same_worker_profile(&expected));
+        assert!(body.is_poisoned(), "native readers must still refuse the interrupted body");
     }
 
     /// An interrupted copy poisons only its own body. Refuse legacy access, but let the
