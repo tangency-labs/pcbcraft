@@ -96,10 +96,10 @@ source keeps its existing format and bytes.
 The native parser, the project's pinned copy, `library.read_symbol`, resolved
 part inspection, library copies and publication retain the record exactly, and
 the Parts Library preview shows its reference. Opening a version-9 symbol in the
-symbol editor uses `pcbcraft-library-item/11`, which keeps the record across
+symbol editor uses `pcbcraft-library-item/12`, which keeps the record across
 edits and **Edit copy**, and shows it under **Original source**. The editor's
 `metadata` operation sets it through `symbol_settings.source`: a record moves
-the draft to `pcbcraft-library-item/11` and exports version 9, an explicit
+the draft to `pcbcraft-library-item/12` and exports version 9, an explicit
 `null` removes it while keeping version 9, and omitting the field leaves it
 unchanged. A new revision that changes the record is a structural change for
 project symbol updates, like a change of library attribution.
@@ -126,7 +126,7 @@ Formats 1–4 refuse the field. Adding an alternate adopts the
 the last alternate is removed. Editing a version-6 definition uses
 `pcbcraft-library-item/6`. Editing version 7 uses `pcbcraft-library-item/7`, and
 editing version 8 uses `pcbcraft-library-item/8`, and editing version 9 uses
-`pcbcraft-library-item/11`. All four retain alternate functions.
+`pcbcraft-library-item/12`. All four retain alternate functions.
 
 A placed part can select one alternate per terminal. Selection does not renumber,
 swap or move terminals or change connectivity. See [placed-part storage](../formats/native-project-storage.md#alternate-pin-function-records).

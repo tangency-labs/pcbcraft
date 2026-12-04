@@ -2093,3 +2093,17 @@ WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
 OTHER DEALINGS IN THE SOFTWARE.
 ```
+
+
+## Desktop updates and Linux AppImage
+
+The in-app update workflow references the [SolidCraft update guide](https://github.com/tangency-labs/solidcraft/blob/ec363a78f39eb341e27e6a25d32a25fc31c239c9/docs/book/src/guide/updates.md)
+and [installer behavior](https://github.com/tangency-labs/solidcraft/blob/ec363a78f39eb341e27e6a25d32a25fc31c239c9/crates/ui-egui/src/update/install.rs),
+revision `ec363a78f39eb341e27e6a25d32a25fc31c239c9` (MIT OR Apache-2.0,
+SolidCraft contributors). PCBcraft implements the workflow independently
+against its own release assets and desktop shell.
+
+The Linux AppImage packager and runtime use [Backhand 0.25.5](https://github.com/wcampbell0x2a/backhand/tree/bf678c7f923799a57d972cf695daf69d8c6ddafb)
+(MIT OR Apache-2.0) for the SquashFS payload, with its LZ4 feature enabled.
+The AppImage includes the runtime and app dependency notices in
+`usr/share/doc/pcbcraft/THIRD-PARTY-LICENSES.txt`.

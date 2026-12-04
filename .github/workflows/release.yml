@@ -56,7 +56,6 @@ jobs:
     uses: ./.github/workflows/desktop-preview.yml
     with:
       artifact-prefix: pcbcraft-release
-      use-blacksmith: true
 
   draft:
     name: Stage draft release
@@ -84,6 +83,7 @@ jobs:
           done
           mkdir release
           cp -- \
+            "packages/pcbcraft-release-linux-x86_64/pcbcraft-$RELEASE_VERSION-linux-x86_64.AppImage" \
             "packages/pcbcraft-release-linux-x86_64/pcbcraft-$RELEASE_VERSION-linux-x86_64.tar.gz" \
             "packages/pcbcraft-release-linux-x86_64/pcbcraft-$RELEASE_VERSION-linux-x86_64.deb" \
             "packages/pcbcraft-release-linux-x86_64/pcbcraft-$RELEASE_VERSION-linux-x86_64.rpm" \

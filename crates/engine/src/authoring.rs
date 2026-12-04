@@ -40,8 +40,10 @@ const SHARED_CONTACT_FORMAT: &str = "pcbcraft-library-item/7";
 const WIDE_SYMBOL_FORMAT: &str = "pcbcraft-library-item/8";
 const PADSTACK_ITEM_FORMAT: &str = "pcbcraft-library-item/9";
 const USER_ARTWORK_ITEM_FORMAT: &str = "pcbcraft-library-item/10";
+/// Library item format 10 plus separate paste openings on a footprint pad.
+const WINDOWED_PASTE_ITEM_FORMAT: &str = "pcbcraft-library-item/11";
 /// A version-9 symbol draft, which may carry the symbol's own `source` provenance record.
-const SOURCED_SYMBOL_FORMAT: &str = "pcbcraft-library-item/11";
+const SOURCED_SYMBOL_FORMAT: &str = "pcbcraft-library-item/12";
 const HISTORY: usize = 64;
 
 /// Explain why a chosen file that failed to decode as an editor item cannot be opened. The
@@ -552,7 +554,7 @@ impl Item {
     /// Create an original starting definition with a fresh portable identity.
     pub fn new(kind: Kind) -> Result<Self, String> {
         let mut bytes = [0_u8; 16];
-        getrandom::fill(&mut bytes).map_err(|e| e.to_string())?;
+        crate::id_entropy::fill(&mut bytes).map_err(|e| e.to_string())?;
         let id = format!("item-{}", bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>());
         let mut item = Self {
             format: FORMAT.into(),
@@ -817,7 +819,11 @@ impl Item {
 
     /// Select the lowest editor format preserving all hole and pad-stack primitives in the draft.
     /// Choose the authoring format that can retain the complete definition, including analytic lands and pad groups.
+    /// Separate paste openings select format 11, which keeps every format 10 feature.
     fn footprint_format(&self) -> &'static str {
+        if self.objects.values().any(|object| matches!(object, Primitive::Pad { pad } if pad.has_paste_openings())) {
+            return WINDOWED_PASTE_ITEM_FORMAT;
+        }
         if !self.user_layers.is_empty()
             || !self.layer_artwork.is_empty()
             || !self.fields.is_empty()
@@ -977,7 +983,9 @@ impl Item {
                     _ => return Err("A footprint cannot contain schematic primitives.".into()),
                 }
             }
-            let format = if !self.user_layers.is_empty()
+            let format = if pads.iter().any(footprint::RectPad::has_paste_openings) {
+                footprint::WINDOWED_PASTE_FORMAT
+            } else if !self.user_layers.is_empty()
                 || !self.layer_artwork.is_empty()
                 || !self.fields.is_empty()
                 || self.process.is_some()
@@ -1075,10 +1083,14 @@ impl Item {
                 | PADSTACK_ITEM_FORMAT
                 | USER_ARTWORK_ITEM_FORMAT
                 | SOURCED_SYMBOL_FORMAT
+                | WINDOWED_PASTE_ITEM_FORMAT
         ) || (self.kind == Kind::Footprint && self.format != self.footprint_format())
             || (self.kind == Kind::Symbol && self.original_source.is_some() && self.format != SOURCED_SYMBOL_FORMAT)
             || (self.kind == Kind::Symbol
-                && matches!(self.format.as_str(), NPTH_FORMAT | SLOT_FORMAT | PADSTACK_ITEM_FORMAT | USER_ARTWORK_ITEM_FORMAT))
+                && matches!(
+                    self.format.as_str(),
+                    NPTH_FORMAT | SLOT_FORMAT | PADSTACK_ITEM_FORMAT | USER_ARTWORK_ITEM_FORMAT | WINDOWED_PASTE_ITEM_FORMAT
+                ))
             || (self.kind != Kind::Footprint
                 && (!self.user_layers.is_empty()
                     || !self.layer_artwork.is_empty()
@@ -1848,18 +1860,19 @@ mod tests {
         use crate::library_graphics::Transform;
 
         let mut pad = footprint::basic_components("header-1x02-254").unwrap().pads[0].clone();
-        let feature = LayerFeature::Shape {
-            land: OffsetLand {
-                geometry: crate::board::padstack::LandGeometry { rotation: 25, ..pad.land() },
-                offset: Point { x_nm: 90_000, y_nm: -40_000 },
-            },
+        let opening = OffsetLand {
+            geometry: crate::board::padstack::LandGeometry { rotation: 25, ..pad.land() },
+            offset: Point { x_nm: 90_000, y_nm: -40_000 },
         };
+        let feature = LayerFeature::Shape { land: opening.clone() };
         pad.pad_stack = Some(Box::new(PadStack {
             copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: feature.clone() }],
             mounting_mask: Some(feature.clone()),
             opposite_mask: Some(LayerFeature::Omitted),
             mounting_paste: Some(feature.clone()),
-            opposite_paste: Some(feature),
+            opposite_paste: Some(feature.clone()),
+            opposite_paste_openings: vec![opening.clone(), opening],
+            ..PadStack::default()
         }));
         let transform = Transform {
             pivot: Point { x_nm: -120_000, y_nm: 80_000 },
@@ -1875,6 +1888,11 @@ mod tests {
         assert_eq!(stack.opposite_mask, Some(LayerFeature::Omitted));
         for feature in [Some(stack.copper[0].feature.clone()), stack.mounting_mask, stack.mounting_paste, stack.opposite_paste] {
             let Some(LayerFeature::Shape { land }) = feature else { panic!("expected transformed land") };
+            assert_eq!(land.offset, Point { x_nm: 40_000, y_nm: -90_000 });
+            assert_eq!(land.geometry.rotation, 245);
+        }
+        assert_eq!(stack.opposite_paste_openings.len(), 2);
+        for land in &stack.opposite_paste_openings {
             assert_eq!(land.offset, Point { x_nm: 40_000, y_nm: -90_000 });
             assert_eq!(land.geometry.rotation, 245);
         }

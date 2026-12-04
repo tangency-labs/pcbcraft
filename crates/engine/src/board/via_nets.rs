@@ -147,9 +147,8 @@ pub(super) fn inherit_zone_net(next: &mut Project, via: Uuid) -> Result<Option<N
     };
     if let Some(&net) = nets.iter().find(|&&net| next.zone_net_state(net) != "active") {
         return Err(CommandError::InvalidParams(format!(
-            "A zone here belongs to {}, which is {}; choose the via net explicitly: {}",
-            name(net),
-            next.zone_net_state(net),
+            "A zone here has a net that is {}; choose the via net explicitly: {}",
+            next.inactive_net_detail(net),
             target_hint(next, "<an active net ID>")
         )));
     }

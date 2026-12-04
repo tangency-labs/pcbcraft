@@ -13,9 +13,7 @@ use inspection::Finished;
 use pcbcraft_engine::persistence::Encoding;
 use pcbcraft_engine::{
     Project, Session,
-    persistence::{
-        CURRENT_BOARD_FORMAT, CURRENT_INSTANCES_FORMAT, CURRENT_PROJECT_FORMAT, CURRENT_SHEET_FORMAT, Documents, ENTRY_POINT, project_board_path,
-    },
+    persistence::{Documents, ENTRY_POINT, document_format, project_board_path},
 };
 
 /// Desktop working folders and portable archives use the same split documents.
@@ -47,23 +45,6 @@ fn pick_if_import_active(cancelled: &std::sync::atomic::AtomicBool, pick: impl F
     if cancelled.load(std::sync::atomic::Ordering::Relaxed) { None } else { pick() }
 }
 
-/// Check a stored header before retaining raw bytes during a save.
-fn has_document_format(documents: &Documents, path: &str, expected: &str) -> bool {
-    #[derive(serde::Deserialize)]
-    struct Header {
-        format: String,
-    }
-    documents.get(path).and_then(|bytes| serde_json::from_slice::<Header>(bytes).ok()).is_some_and(|header| header.format == expected)
-}
-
-/// Reuse the full source only when its managed documents use current write formats.
-fn has_current_write_formats(documents: &Documents, snapshot: &Project) -> bool {
-    has_document_format(documents, ENTRY_POINT, CURRENT_PROJECT_FORMAT)
-        && snapshot.board_document_path().is_none_or(|path| has_document_format(documents, &path, CURRENT_BOARD_FORMAT))
-        && snapshot.instances_document_path().is_none_or(|path| has_document_format(documents, &path, CURRENT_INSTANCES_FORMAT))
-        && snapshot.sheets().all(|sheet| has_document_format(documents, &format!("sheets/{}.json", sheet.target.id()), CURRENT_SHEET_FORMAT))
-}
-
 /// Keep exact unaffected bytes by comparing the snapshots' current encodings and looking up
 /// the corresponding source path. Upgrade managed document headers on Save even when
 /// their authored data is unchanged.
@@ -74,27 +55,21 @@ fn retain_unchanged_documents(
     old_board: Option<&str>,
     new_board: Option<&str>,
 ) -> Result<(), String> {
-    let current = has_document_format(original, ENTRY_POINT, CURRENT_PROJECT_FORMAT);
     let canonical_board = project_board_path(&canonical[ENTRY_POINT])?;
     for (path, bytes) in documents {
-        if path == ENTRY_POINT && !current {
-            continue;
-        }
-        let (comparison, source) = if Some(path.as_str()) == new_board {
-            let source = old_board.unwrap_or(path);
-            if !has_document_format(original, source, CURRENT_BOARD_FORMAT) {
-                continue;
-            }
-            (canonical_board.as_deref().unwrap_or(path), source)
-        } else {
-            (path.as_str(), path.as_str())
-        };
+        let is_board = Some(path.as_str()) == new_board;
+        let (comparison, source) =
+            if is_board { (canonical_board.as_deref().unwrap_or(path), old_board.unwrap_or(path)) } else { (path.as_str(), path.as_str()) };
         if canonical.get(comparison) == Some(bytes)
             && let Some(retained) = original.get(source)
-            && (!path.starts_with("sheets/") || has_document_format(original, source, CURRENT_SHEET_FORMAT))
-            && (!path.ends_with("/instances.json") || has_document_format(original, source, CURRENT_INSTANCES_FORMAT))
         {
-            bytes.clone_from(retained);
+            if bytes == retained {
+                continue;
+            }
+            let managed = is_board || path == ENTRY_POINT || path.starts_with("sheets/") || path.ends_with("/instances.json");
+            if !managed || document_format(retained).is_some_and(|format| document_format(bytes).as_deref() == Some(format.as_str())) {
+                bytes.clone_from(retained);
+            }
         }
     }
     Ok(())
@@ -136,6 +111,8 @@ pub(super) struct ProjectFiles {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) open_picker_directory: Option<std::path::PathBuf>,
     saved: Option<Saved>,
+    /// Clean initial content of a bundled example that has no user-selected location.
+    example_baseline: Option<Arc<Project>>,
     job: Option<Job>,
     /// How the last file operation ended, for editor inspection.
     last: Option<Finished>,
@@ -249,6 +226,8 @@ struct Job {
 enum Outcome {
     Cancelled,
     Opened(Saved),
+    /// A fresh copy of a bundled example, adopted without a saved location.
+    Example(Arc<Project>),
     #[cfg(not(target_arch = "wasm32"))]
     Imported {
         data: pcbcraft_engine::kicad_import::Imported,
@@ -264,6 +243,8 @@ enum Outcome {
 
 pub(super) enum Update {
     Opened,
+    /// A bundled example opened as an unsaved copy with no location.
+    OpenedExample,
     #[cfg(not(target_arch = "wasm32"))]
     Imported {
         report: pcbcraft_engine::kicad_import::Report,
@@ -387,14 +368,16 @@ impl ProjectFiles {
     /// Release the closed project's save baseline and location, retaining recent files and job IDs.
     pub(super) fn release_project(&mut self) {
         self.saved = None;
+        self.example_baseline = None;
     }
 
     /// Whether replacing the current project would discard edits since its last known saved snapshot.
     pub(super) fn dirty(&self, session: &Session) -> bool {
         session.snapshot().is_some_and(|project| {
-            !self.saved.as_ref().is_some_and(|saved| {
-                Arc::ptr_eq(&saved.snapshot, &project) || saved.opened.as_ref().is_some_and(|opened| Arc::ptr_eq(opened, &project))
-            })
+            !self.example_baseline.as_ref().is_some_and(|baseline| Arc::ptr_eq(baseline, &project))
+                && !self.saved.as_ref().is_some_and(|saved| {
+                    Arc::ptr_eq(&saved.snapshot, &project) || saved.opened.as_ref().is_some_and(|opened| Arc::ptr_eq(opened, &project))
+                })
         })
     }
 
@@ -457,6 +440,47 @@ impl ProjectFiles {
             revision: session.revision(),
             operation: "open",
             destination: None,
+            #[cfg(target_arch = "wasm32")]
+            download: None,
+        });
+        Ok(())
+    }
+
+    /// Open a fresh copy of a bundled example through the ordinary job and revision check. The
+    /// copy is decoded from the compiled-in archive (on a worker on desktop, at once in the
+    /// browser) and adopted with no saved location, so the first Save asks for a destination and
+    /// the bundled bytes are never written. Refused while another file operation runs.
+    pub(super) fn open_example(
+        &mut self,
+        example: &'static crate::example_projects::Example,
+        revision: u64,
+        ctx: &egui::Context,
+    ) -> Result<(), String> {
+        if self.busy() {
+            return Err("A project file operation is already running".to_owned());
+        }
+        let (send, receiver) = mpsc::channel();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let ctx = ctx.clone();
+            std::thread::Builder::new()
+                .name("pcbcraft-open-example".to_owned())
+                .spawn(move || {
+                    let _ = send.send(example.decode().map(Outcome::Example));
+                    ctx.request_repaint();
+                })
+                .map_err(|error| format!("Could not start opening the example: {error}"))?;
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = send.send(example.decode().map(Outcome::Example));
+            ctx.request_repaint();
+        }
+        self.job = Some(Job {
+            receiver,
+            revision,
+            operation: "open_example",
+            destination: Some(format!("example:{}", example.id)),
             #[cfg(target_arch = "wasm32")]
             download: None,
         });
@@ -579,8 +603,9 @@ impl ProjectFiles {
                     saved.encoding == encoding && Arc::ptr_eq(&saved.snapshot, &snapshot) && !saved.needs_manifest && !saved.needs_project_upgrade
                 })
                 .map(|saved| Arc::clone(&saved.bytes));
-            let original =
-                self.saved.as_ref().and_then(|saved| download::Original::for_project(saved.snapshot.clone(), saved.documents.clone()?, &snapshot));
+            let original = self.saved.as_ref().and_then(|saved| {
+                download::Original::for_project(saved.snapshot.clone(), saved.documents.clone()?, !saved.needs_project_upgrade, &snapshot)
+            });
             web::Download::new(snapshot, unchanged, original, send)?
         };
         self.job = Some(Job {
@@ -690,11 +715,22 @@ impl ProjectFiles {
                     finished.path = Some(saved.target.path().display().to_string());
                 }
                 session.open_snapshot(Arc::clone(opened));
+                self.example_baseline = None;
                 self.saved = Some(saved);
                 Some(Update::Opened)
             }
             Ok(Outcome::Opened(_)) => {
                 Some(Update::Error("Project changed while opening the file. Open it again to replace the current project.".to_owned()))
+            }
+            // Keep a clean exploration baseline while explicit Save still asks for a location.
+            Ok(Outcome::Example(project)) if session.revision() == revision => {
+                self.release_project();
+                self.example_baseline = Some(Arc::clone(&project));
+                session.open_snapshot(project);
+                Some(Update::OpenedExample)
+            }
+            Ok(Outcome::Example(_)) => {
+                Some(Update::Error("The current project changed while the example was opening. Open the example again to replace it.".to_owned()))
             }
             #[cfg(not(target_arch = "wasm32"))]
             Ok(Outcome::Imported { data, standalone_board }) if session.revision() == revision => {
@@ -714,6 +750,7 @@ impl ProjectFiles {
                 let current = session.snapshot().is_some_and(|project| Arc::ptr_eq(&project, &saved.snapshot));
                 let added_manifest = saved.target.added_manifest();
                 let cleanup = saved.target.take_archive_cleanup();
+                self.example_baseline = None;
                 self.saved = Some(saved);
                 let text = if let Some(cleanup) = cleanup {
                     let notice = match cleanup {

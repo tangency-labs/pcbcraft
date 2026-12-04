@@ -25,6 +25,14 @@ impl SessionScope {
             Self::Edit => "edit",
         }
     }
+
+    /// Whether a session with this scope admits command `id`: an edit session admits every
+    /// command, and a read-only session only the reviewed reads of [`is_read_command`]. This
+    /// is the check dispatch applies before refusing with `out_of_scope`, so discovery can
+    /// report the same answer. Unknown ids are still refused by dispatch as unknown commands.
+    pub fn admits(self, id: &str) -> bool {
+        self == Self::Edit || is_read_command(id)
+    }
 }
 
 impl Session {
@@ -42,7 +50,7 @@ impl Session {
     /// Allow reviewed read commands; new commands require explicit review before they are
     /// admitted to read-only sessions. Refuse before interpreting user-supplied edit parameters.
     pub(crate) fn authorize_command(&self, id: &str) -> Result<(), CommandError> {
-        if self.scope == SessionScope::Edit || is_read_command(id) {
+        if self.scope.admits(id) {
             return Ok(());
         }
         let known = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
@@ -54,7 +62,8 @@ impl Session {
 /// returns data without setting a system clipboard. Export/publication preparation does
 /// not write files, and netlist comparison only reads the text it is given. Annotation
 /// preview keeps its proposal and Apply token only in the session. Sheet split and wire
-/// cleanup previews cache no proposal, and zone fill inspection starts no pour.
+/// cleanup previews cache no proposal, and zone fill inspection starts no pour. The symbol
+/// overlap check only measures drawings in the open snapshot.
 /// Library checks only report findings. Lifecycle lookup and inspection, and symbol definition reads, only read exact pinned or loaded content.
 /// Applying annotation, splitting a sheet, cleaning up wires, loading or removing library
 /// sources, adopting lifecycle assertions, pouring or removing zone fill, and Cut mutate state.
@@ -63,6 +72,7 @@ pub fn is_read_command(id: &str) -> bool {
     matches!(
         id,
         no_connect::CHECK
+            | crate::schematic::overlaps::CHECK
             | clipboard_text::LABELS
             | clipboard_text::OUTLINE
             | clipboard::COPY
