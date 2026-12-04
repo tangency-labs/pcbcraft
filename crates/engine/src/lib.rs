@@ -16,6 +16,7 @@ pub mod command_api;
 pub mod edits;
 pub mod error_codes;
 pub mod hierarchy;
+pub mod id_entropy;
 #[cfg(test)]
 mod identity_tests;
 pub mod instances;
@@ -6184,9 +6185,10 @@ pub fn reports_dragged_tracks(id: &str, params: &Value) -> bool {
 }
 
 /// Generate a persistent document or board-record ID and report unavailable system entropy.
+/// Inside an [`id_entropy::SeededScope`] (a KiCad import) the ID is reproducible instead.
 fn fresh_id() -> Result<uuid::Uuid, CommandError> {
     let mut bytes = [0; 16];
-    getrandom::fill(&mut bytes).map_err(|error| CommandError::Unavailable(format!("could not create a project identity: {error}")))?;
+    id_entropy::fill(&mut bytes).map_err(|error| CommandError::Unavailable(format!("could not create a project identity: {error}")))?;
     Ok(uuid::Builder::from_random_bytes(bytes).into_uuid())
 }
 
