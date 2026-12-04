@@ -150,16 +150,25 @@ fn headless(scope: SessionScope, source: Option<&Path>, project: Option<Arc<Proj
 }
 
 /// The canonical folder an opened native project lives in: the folder itself, or the parent of
-/// its entry point. A `.pc` archive, or a source that cannot be resolved, has none.
+/// its entry point (`project.json`, or a legacy JSON `project.pc`). A `.pc` archive, even one
+/// named `project.pc`, or a source that cannot be resolved, has none.
 fn project_folder(source: &Path) -> Option<PathBuf> {
     let folder = if source.is_dir() {
         source
-    } else if source.file_name().is_some_and(|name| name == OsStr::new(ENTRY_POINT) || name == OsStr::new("project.pc")) {
+    } else if source.file_name().is_some_and(|name| name == OsStr::new(ENTRY_POINT) || (name == OsStr::new("project.pc") && !is_archive(source))) {
         source.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."))
     } else {
         return None;
     };
     std::fs::canonicalize(folder).ok()
+}
+
+/// Whether `path` starts with a ZIP signature, as storage judges a `.pc` container. A missing,
+/// unreadable or shorter file is not an archive, so a legacy folder entry keeps its folder.
+fn is_archive(path: &Path) -> bool {
+    use std::io::Read;
+    let mut head = [0; 4];
+    std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut head)).is_ok() && Encoding::detect(&head) == Encoding::Zip
 }
 
 /// The closest ancestor of `path` that exists, resolved through symlinks, so a destination under
@@ -369,6 +378,29 @@ mod tests {
         assert_eq!(error_code(&save_as(&mut session, &root.join("copy"), "zip")), "invalid_params");
         assert_eq!(files(&root), before, "refused saves write nothing");
         assert!(!root.join("source").join("nested").exists());
+    }
+
+    /// An archive named `project.pc` is not a folder entry point, so Save As may write next to
+    /// it; a legacy JSON `project.pc` and `project.json` still protect their folder.
+    #[test]
+    fn project_folder_tells_an_archive_named_project_pc_from_a_folder_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let entry = source_project(&root);
+        assert_eq!(project_folder(&entry), Some(root.join("source")));
+        let work = root.join("work");
+        std::fs::create_dir(&work).unwrap();
+        let archive = work.join("project.pc");
+        pcbcraft_storage::conversion::create(load_project(&entry, SessionScope::Edit).unwrap(), &archive, Encoding::Zip).unwrap();
+        assert_eq!(project_folder(&archive), None);
+        let mut session = headless(SessionScope::Edit, Some(archive.as_path()), Some(pcbcraft_storage::open(&archive).unwrap()));
+        let written = save_as(&mut session, &work.join("copy"), "archive");
+        assert_ne!(written["isError"], true, "{written}");
+        assert!(work.join("copy.pc").is_file());
+        let legacy = root.join("legacy");
+        std::fs::create_dir(&legacy).unwrap();
+        std::fs::write(legacy.join("project.pc"), "{}").unwrap();
+        assert_eq!(project_folder(&legacy.join("project.pc")), Some(legacy));
     }
 
     /// A read-only session lists `file.save_as` but refuses it as out of scope before writing.
