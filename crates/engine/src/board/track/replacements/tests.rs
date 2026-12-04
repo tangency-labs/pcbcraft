@@ -76,6 +76,40 @@ fn compound_route_preserves_branch_width_layer_identity_and_one_history_entry() 
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), after);
 }
 
+/// Splitting a trace on either face preserves the original contact with that
+/// face's land, even though both lands have the same logical pad address.
+#[test]
+fn compound_route_matches_the_land_on_each_face() {
+    use super::super::tests::route;
+    use crate::board::padstack::tests::route_edit_fixture;
+
+    let mut s = route_edit_fixture();
+    let footprint = view(&s).footprints().next().unwrap();
+    let pad = &footprint.pads[0];
+    let center = pad.center;
+    let [front, back] = copper_layers(&s)[..] else { panic!("expected front and back") };
+    assert_ne!(pad.copper_land_on(front).unwrap().size_nm, pad.copper_land_on(back).unwrap().size_nm);
+    let key = (footprint.id.clone(), pad.number.clone());
+    let along = |dy| Point { y_nm: center.y_nm - dy, ..center };
+    for layer in [front, back] {
+        route(&mut s, layer, &[center, along(5_000_000)]).unwrap();
+    }
+    let paths: Vec<_> = view(&s).tracks().iter().map(|track| json!({"track":track.id,"points":[center,along(3_000_000),along(5_000_000)]})).collect();
+    let command = params(&s, json!(paths));
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let revision = s.revision();
+    s.apply(ADD_TRACKS, &command).unwrap();
+    assert_eq!(s.revision(), revision + 1);
+    let board = view(&s);
+    let copper = board.copper().unwrap();
+    for layer in [front, back] {
+        let attached: Vec<_> = board.tracks().iter().filter(|track| track.layer == layer && copper.tracks[&track.id] == copper.pads[&key]).collect();
+        assert_eq!(attached.len(), 2);
+    }
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+}
+
 /// Every split fragment retains imported net intent after its copper island separates.
 #[test]
 fn standalone_track_replacement_retains_net_after_deletion_and_reopen() {

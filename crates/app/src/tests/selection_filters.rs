@@ -677,3 +677,403 @@ fn board_box_released_over_the_filter_card_selects_enclosed_items() {
     }
     assert_eq!(document(&h), before);
 }
+
+/// Whether the status bar shows exactly this excluded-objects hint with its Reset filters button.
+fn shows_hint(h: &Harness<'_, PcbApp>, text: &str) -> bool {
+    h.query_by_label(text).is_some() && h.query_by_label("Reset filters").is_some()
+}
+
+/// Whether the status bar shows any excluded-objects hint.
+fn shows_any_hint(h: &Harness<'_, PcbApp>) -> bool {
+    h.query_by_label_contains("Selection filters exclude").is_some()
+        || h.query_by_label("Every selection filter is off").is_some()
+        || h.query_by_label("Reset filters").is_some()
+}
+
+/// A click on a symbol the filters leave out names Symbols in the status bar; a click on empty
+/// canvas clears the hint and shows none, and the hint's Reset filters button restores selection.
+#[test]
+fn a_click_on_a_filtered_out_schematic_object_says_which_filter_excludes_it() {
+    let mut h = fixture();
+    let before = document(&h);
+    click(&mut h, "Select symbols");
+    let origin = at(&h, 0, 0);
+    click_canvas_at(&mut h, origin);
+    assert!(h.state().views.active.schematic.selection.is_empty());
+    assert!(shows_hint(&h, "Selection filters exclude symbols"));
+    let empty = at(&h, 25, -15);
+    click_canvas_at(&mut h, empty);
+    assert!(!shows_any_hint(&h), "a click on empty canvas reached nothing the filters exclude");
+    click_canvas_at(&mut h, origin);
+    assert!(shows_hint(&h, "Selection filters exclude symbols"));
+    click(&mut h, "Reset filters");
+    assert_eq!(h.state().views.active.filters, Filters { pins: true, ..Filters::default() });
+    assert!(!shows_any_hint(&h), "a filter change clears the hint");
+    click_canvas_at(&mut h, origin);
+    assert_eq!(h.state().views.active.schematic.selection.symbols.len(), 1);
+    assert!(!shows_any_hint(&h));
+    assert_eq!(document(&h), before);
+}
+
+/// A box over only filtered-out objects says so; a box over a mix selects the allowed objects
+/// and shows no hint, because the selection itself shows the box worked.
+#[test]
+fn a_schematic_box_over_only_filtered_out_objects_says_so() {
+    let mut h = fixture();
+    click(&mut h, "Select wires");
+    let (from, to) = window_corners(&h, (-12, 8), (12, 12));
+    box_onto(&mut h, from, to, Interrupt::None);
+    assert!(h.state().views.active.schematic.selection.is_empty());
+    assert!(shows_hint(&h, "Selection filters exclude wires"));
+    let (from, to) = window_corners(&h, (-15, -5), (15, 15));
+    box_onto(&mut h, from, to, Interrupt::None);
+    let selection = &h.state().views.active.schematic.selection;
+    assert_eq!((selection.symbols.len(), selection.wires.len()), (1, 0));
+    assert!(!shows_any_hint(&h), "a box that selected something shows no hint");
+    let (from, to) = window_corners(&h, (18, -15), (28, -8));
+    box_onto(&mut h, from, to, Interrupt::None);
+    assert!(!shows_any_hint(&h), "an empty box reached nothing the filters exclude");
+}
+
+/// With every filter off a click on any object says so, and a click on empty canvas still says nothing.
+#[test]
+fn every_filter_off_is_named_in_the_status_bar() {
+    let mut h = fixture();
+    // Pins start off, so the first click turns every category on and the second turns them all off.
+    click(&mut h, "All items");
+    click(&mut h, "All items");
+    assert!(!h.state().views.active.filters.symbols && !h.state().views.active.filters.wires && !h.state().views.active.filters.pins);
+    let origin = at(&h, 0, 0);
+    click_canvas_at(&mut h, origin);
+    assert!(shows_hint(&h, "Every selection filter is off"));
+    let wire = at(&h, 5, 10);
+    click_canvas_at(&mut h, wire);
+    assert!(shows_hint(&h, "Every selection filter is off"));
+    let empty = at(&h, 25, -15);
+    click_canvas_at(&mut h, empty);
+    assert!(!shows_any_hint(&h));
+}
+
+/// A board with one footprint at the origin and one via away from it, shown in PCB Layout.
+fn board_fixture() -> Harness<'static, PcbApp> {
+    let mut h = fixture();
+    let revision = h.state().session.revision();
+    h.state_mut().run("pcb.create_board", &json!({"expected_revision":revision}));
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::PLACE_FOOTPRINT,
+        &json!({"symbol":"symbol-2","definition":"generic-through-hole-2","pin_1_pad":2,"x_nm":0,"y_nm":0,"expected_revision":revision}),
+    );
+    let board = h.state().session.project().and_then(|p| p.board_target()).map(|target| target.board);
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::ADD_VIA, &json!({"board":board,"at":{"x_nm":10*GRID_NM,"y_nm":0},"expected_revision":revision}));
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    h.run();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    h
+}
+
+/// PCB clicks and boxes on filtered-out footprints name Footprints; empty canvas, Escape,
+/// Select All and a filter change clear the hint.
+#[test]
+fn board_clicks_and_boxes_on_filtered_out_footprints_say_so() {
+    let mut h = board_fixture();
+    let before = document(&h);
+    click(&mut h, "Select footprints");
+    let origin = at(&h, 0, 0);
+    click_canvas_at(&mut h, origin);
+    assert!(h.state().views.active.board.selection.is_empty());
+    assert!(shows_hint(&h, "Selection filters exclude footprints"));
+    let empty = at(&h, -6, -4);
+    click_canvas_at(&mut h, empty);
+    assert!(!shows_any_hint(&h), "{:?}", h.state().views.active.board.filter_hint);
+    for clear in [Key::Escape, Key::A] {
+        click_canvas_at(&mut h, origin);
+        assert!(shows_hint(&h, "Selection filters exclude footprints"));
+        h.hover_at(empty);
+        h.key_press_modifiers(if clear == Key::A { Modifiers::COMMAND } else { Modifiers::NONE }, clear);
+        h.run();
+        assert!(!shows_any_hint(&h), "{clear:?} replaces the hint");
+    }
+    h.key_press(Key::Escape);
+    h.run();
+    let (from, to) = window_corners(&h, (-8, -8), (8, 8));
+    box_onto(&mut h, from, to, Interrupt::None);
+    assert!(h.state().views.active.board.selection.is_empty());
+    assert!(shows_hint(&h, "Selection filters exclude footprints"));
+    click(&mut h, "Select footprints");
+    assert!(!shows_any_hint(&h), "a filter change clears the hint");
+    click(&mut h, "Select vias");
+    let (from, to) = window_corners(&h, (-8, -8), (14, 8));
+    box_onto(&mut h, from, to, Interrupt::None);
+    assert_eq!(h.state().views.active.board.selection.len(), 1);
+    assert!(h.state().views.active.board.tracks.selected.is_empty());
+    assert!(!shows_any_hint(&h), "a box that selected something shows no hint");
+    assert_eq!(document(&h), before);
+}
+
+/// A locked via names Locked objects when only the lock filter leaves it out, and every
+/// filter off is named on the board too.
+#[test]
+fn board_clicks_on_locked_or_all_filtered_objects_say_so() {
+    let mut h = board_fixture();
+    let board = h.state().session.project().and_then(|p| p.board_target()).map(|target| target.board);
+    let via = h.state().session.project().and_then(|p| p.boards().next()).map(|b| b.vias()[0].id);
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::SET_COPPER_LOCKED, &json!({"board":board,"vias":[via],"locked":true,"expected_revision":revision}));
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    h.run();
+    click(&mut h, "Select locked objects");
+    let via = at(&h, 10, 0);
+    click_canvas_at(&mut h, via);
+    assert!(h.state().views.active.board.tracks.selected.is_empty());
+    assert!(shows_hint(&h, "Selection filters exclude locked objects"));
+    click(&mut h, "Select locked objects");
+    click(&mut h, "All items");
+    click(&mut h, "All items");
+    assert!(!h.state().views.active.filters.footprints && !h.state().views.active.filters.pads && !h.state().views.active.filters.include_locked);
+    let origin = at(&h, 0, 0);
+    click_canvas_at(&mut h, origin);
+    assert!(shows_hint(&h, "Every selection filter is off"));
+}
+
+/// With every copper layer hidden a via cannot be selected whatever the filters say, so with
+/// Vias off a click on it names no filter; with a copper layer shown again it names Vias.
+#[test]
+fn a_via_behind_hidden_copper_is_not_blamed_on_the_vias_filter() {
+    let mut h = board_fixture();
+    let copper: Vec<String> = h
+        .state()
+        .session
+        .project()
+        .and_then(|p| p.boards().next())
+        .map(|board| {
+            board
+                .layers()
+                .iter()
+                .filter(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper)
+                .map(|layer| layer.id.to_string())
+                .collect()
+        })
+        .unwrap();
+    assert_eq!(copper.len(), 2);
+    h.state_mut().views.active.board.hidden_layers.extend(copper.iter().cloned());
+    h.run();
+    let via = at(&h, 10, 0);
+    click_canvas_at(&mut h, via);
+    assert!(h.state().views.active.board.tracks.selected.is_empty(), "hidden copper blocks the via with Vias on");
+    click(&mut h, "Select vias");
+    click_canvas_at(&mut h, via);
+    assert!(!shows_any_hint(&h), "Reset filters could not make the via selectable: {:?}", h.state().views.active.board.filter_hint);
+    h.state_mut().views.active.board.hidden_layers.remove(&copper[0]);
+    h.run();
+    click_canvas_at(&mut h, via);
+    assert!(shows_hint(&h, "Selection filters exclude vias"));
+}
+
+/// The first of `points` where a plain click with every filter on picks something `picked` sees.
+fn first_picked(h: &mut Harness<'static, PcbApp>, points: impl IntoIterator<Item = egui::Pos2>, picked: impl Fn(&PcbApp) -> bool) -> egui::Pos2 {
+    for point in points {
+        click_canvas_at(h, point);
+        if picked(h.state()) {
+            h.key_press(Key::Escape);
+            h.run();
+            return point;
+        }
+    }
+    panic!("no point picked");
+}
+
+/// The board fixture with the footprint's reference label moved above its body, and the screen
+/// point where a plain click with every filter on selects only that label.
+fn labelled_board() -> (Harness<'static, PcbApp>, egui::Pos2) {
+    let mut h = board_fixture();
+    let board = h.state().session.project().and_then(|p| p.board_target()).map(|target| target.board);
+    let footprint = h.state().session.project().and_then(|p| p.boards().next()).and_then(|b| b.footprints().next()).map(|f| f.id);
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::SET_FOOTPRINT_REFERENCE_OFFSET,
+        &json!({"board":board,"footprint":footprint,"offset":{"x_nm":0,"y_nm":-4*GRID_NM},"expected_revision":revision}),
+    );
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    h.run();
+    let (origin, top) = (at(&h, 0, 0), at(&h, 0, -4));
+    // The label sits above the body and four grid steps above its default place.
+    let label = first_picked(&mut h, (0..30).map(|step| egui::pos2(origin.x, top.y + 12. - 3. * step as f32)), |app| {
+        app.views.active.board.reference.selected.is_some() && app.views.active.board.selection.is_empty()
+    });
+    (h, label)
+}
+
+/// Press and release the primary button at `point` while `modifiers` are held.
+fn modified_click(h: &mut Harness<'_, PcbApp>, point: egui::Pos2, modifiers: Modifiers) {
+    h.event(egui::Event::ModifiersChanged(modifiers));
+    h.event(egui::Event::PointerMoved(point));
+    h.run();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: point, button: egui::PointerButton::Primary, pressed, modifiers });
+        h.run();
+    }
+    h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+    h.run();
+}
+
+/// With Footprints off, a click on a footprint's reference label, outside its body, names
+/// Footprints like a click on the body does.
+#[test]
+fn a_click_on_a_filtered_out_footprint_reference_label_says_so() {
+    let (mut h, label) = labelled_board();
+    click(&mut h, "Select footprints");
+    click_canvas_at(&mut h, label);
+    assert!(h.state().views.active.board.reference.selected.is_none());
+    assert!(shows_hint(&h, "Selection filters exclude footprints"));
+}
+
+/// Shift and Ctrl/Command clicks never pick a reference label, so with Footprints off the same
+/// clicks name no filter; a plain click on the label still does.
+#[test]
+fn a_modified_click_on_a_filtered_out_reference_label_follows_the_label_pick_rules() {
+    let (mut h, label) = labelled_board();
+    for modifiers in [Modifiers::SHIFT, Modifiers::COMMAND] {
+        modified_click(&mut h, label, modifiers);
+        let board = &h.state().views.active.board;
+        assert!(board.reference.selected.is_none() && board.selection.is_empty(), "{modifiers:?} does not pick the label");
+    }
+    click(&mut h, "Select footprints");
+    for modifiers in [Modifiers::SHIFT, Modifiers::COMMAND] {
+        modified_click(&mut h, label, modifiers);
+        assert!(!shows_any_hint(&h), "{modifiers:?} reached nothing a filter excludes: {:?}", h.state().views.active.board.filter_hint);
+    }
+    click_canvas_at(&mut h, label);
+    assert!(shows_hint(&h, "Selection filters exclude footprints"));
+}
+
+/// In a 760-point window a long project name and the hint truncate before Reset filters, which
+/// stays whole inside the status bar, clear of the grid control, and answers a real pointer click.
+#[test]
+fn reset_filters_stays_reachable_in_a_crowded_status_bar() {
+    let mut h = board_fixture();
+    h.state_mut().run("project.rename", &json!({"name":"A deliberately long project name that fills the status bar ".repeat(3).trim()}));
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    click(&mut h, "Select footprints");
+    let origin = at(&h, 0, 0);
+    click_canvas_at(&mut h, origin);
+    assert!(shows_hint(&h, "Selection filters exclude footprints"));
+    let size = egui::vec2(760., 560.);
+    h.set_size(size);
+    h.run();
+    let button = h.get_by_label("Reset filters").rect();
+    let grid = h.get_by(|node| node.label().is_some_and(|label| label.starts_with("Grid "))).rect();
+    let canvas = h.get_by_label("PCB canvas").rect();
+    assert!(egui::Rect::from_min_size(egui::Pos2::ZERO, size).contains_rect(button), "{button:?}");
+    assert!(button.min.y >= canvas.max.y, "in the status bar: {button:?} vs {canvas:?}");
+    assert!(button.right() <= grid.left(), "clear of the grid control: {button:?} vs {grid:?}");
+    click_canvas_at(&mut h, button.center());
+    assert!(h.state().views.active.filters.footprints, "the pointer click reset the filters");
+    assert!(!shows_any_hint(&h));
+}
+
+/// A Shift-click on a filtered-out wire keeps the selected symbol and still shows the hint,
+/// ahead of the selected-symbol summary, until the next click.
+#[test]
+fn a_shift_click_on_a_filtered_out_wire_keeps_the_selection_and_shows_the_hint() {
+    let mut h = fixture();
+    let origin = at(&h, 0, 0);
+    click_canvas_at(&mut h, origin);
+    assert_eq!(h.state().views.active.schematic.selection.symbols.len(), 1);
+    click(&mut h, "Select wires");
+    let wire = at(&h, 5, 10);
+    h.event(egui::Event::ModifiersChanged(Modifiers::SHIFT));
+    h.event(egui::Event::PointerMoved(wire));
+    h.run();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: wire, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::SHIFT });
+        h.run();
+    }
+    h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+    h.run();
+    assert_eq!(h.state().views.active.schematic.selection.symbols.len(), 1, "Shift keeps the selected symbol");
+    assert!(shows_hint(&h, "Selection filters exclude wires"));
+    click_canvas_at(&mut h, origin);
+    assert!(!shows_any_hint(&h));
+}
+
+/// With Symbols off, a click on a symbol's reference text, away from its body, names Symbols.
+#[test]
+fn a_click_on_a_filtered_out_symbol_field_says_so() {
+    let mut h = fixture();
+    let (symbol, reference, value) = {
+        let project = h.state().session.project().unwrap();
+        let placement = &project.symbols()[0];
+        let component = project.component(placement).unwrap();
+        (placement.id(), component.reference().to_owned(), component.value().to_owned())
+    };
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::SET_SYMBOL_FIELDS,
+        &json!({"symbol":symbol,"reference":reference,"value":value,
+            "field_layout":{"reference":{"offset":{"x_nm":0,"y_nm":-10*GRID_NM},"visible":true,"show_name":false,"rotation":0,"align":"start","height_nm":GRID_NM}},
+            "expected_revision":revision}),
+    );
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    h.run();
+    let anchor = at(&h, 0, -10);
+    // Ten grid steps above the body, a pick can only be the moved reference text.
+    let points = (-4..=4).flat_map(|dy| [4., 8., 12.].map(|dx| anchor + egui::vec2(dx, 3. * dy as f32)));
+    let text = first_picked(&mut h, points, |app| app.views.active.schematic.selection.symbols.len() == 1);
+    click(&mut h, "Select symbols");
+    click_canvas_at(&mut h, text);
+    assert!(h.state().views.active.schematic.selection.is_empty());
+    assert!(shows_hint(&h, "Selection filters exclude symbols"));
+}
+
+/// A schematic tool started after an excluded click owns the status bar: the hint goes away so
+/// the tool's instructions show, for the wire and net label entry points alike.
+#[test]
+fn a_schematic_tool_started_after_an_excluded_click_replaces_the_hint() {
+    let mut h = fixture();
+    click(&mut h, "Select symbols");
+    let origin = at(&h, 0, 0);
+    let empty = at(&h, 25, -15);
+    for (modifiers, key) in [(Modifiers::NONE, Key::W), (Modifiers::NONE, Key::L)] {
+        click_canvas_at(&mut h, origin);
+        assert!(shows_hint(&h, "Selection filters exclude symbols"));
+        h.hover_at(empty);
+        h.key_press_modifiers(modifiers, key);
+        h.run();
+        h.run();
+        assert!(!shows_any_hint(&h), "{key:?} starts a tool, so the hint goes away");
+        if key == Key::W {
+            assert!(h.query_by_label("Wire · Click a start point").is_some());
+        }
+        h.key_press(Key::Escape);
+        h.run();
+        h.key_press(Key::Escape);
+        h.run();
+    }
+}
+
+/// A PCB tool started after an excluded click clears the hint, for routing and the ruler.
+#[test]
+fn a_board_tool_started_after_an_excluded_click_replaces_the_hint() {
+    let mut h = board_fixture();
+    click(&mut h, "Select footprints");
+    let origin = at(&h, 0, 0);
+    let empty = at(&h, -6, -4);
+    for (modifiers, key) in [(Modifiers::NONE, Key::X), (Modifiers::COMMAND | Modifiers::SHIFT, Key::M)] {
+        click_canvas_at(&mut h, origin);
+        assert!(shows_hint(&h, "Selection filters exclude footprints"));
+        h.hover_at(empty);
+        h.key_press_modifiers(modifiers, key);
+        h.run();
+        h.run();
+        assert!(!shows_any_hint(&h), "{key:?} starts a tool, so the hint goes away");
+        h.key_press(Key::Escape);
+        h.run();
+        h.key_press(Key::Escape);
+        h.run();
+    }
+}

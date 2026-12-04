@@ -24,6 +24,8 @@ enum Action {
     /// Open a fresh copy of the bundled example with this stable ID.
     OpenExample(&'static str),
     #[cfg(not(target_arch = "wasm32"))]
+    CheckUpdates,
+    #[cfg(not(target_arch = "wasm32"))]
     OpenRecent(usize),
     #[cfg(not(target_arch = "wasm32"))]
     RemoveRecent(usize),
@@ -80,6 +82,8 @@ impl PcbApp {
         let first_app = rows.len();
         rows.push(("home:preferences", "Preferences", ui.ctx().format_shortcut(&COMMAND_COMMA), true, Some(Action::Preferences)));
         rows.push(("home:about", "About PCBCraft", String::new(), true, Some(Action::About)));
+        #[cfg(not(target_arch = "wasm32"))]
+        rows.push(("home:check_updates", "Check for Updates…", String::new(), true, Some(Action::CheckUpdates)));
         #[cfg(not(target_arch = "wasm32"))]
         rows.push(("home:connect", "Connect AI assistants…", String::new(), true, Some(Action::Connect)));
         for (index, (id, label, shortcut, enabled, picked)) in rows.into_iter().enumerate() {
@@ -238,6 +242,8 @@ impl PcbApp {
                     self.unless_unsaved(super::unsaved::Then::OpenExample(id), ctx);
                 }
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            Action::CheckUpdates => self.help_action(super::Help::CheckUpdates),
             #[cfg(not(target_arch = "wasm32"))]
             Action::OpenRecent(index) => {
                 if !self.files.busy()

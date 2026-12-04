@@ -39,7 +39,11 @@ fn home_example_cards_publish_stable_live_targets() {
     let revision = h.state().session.revision();
     let _release = h.state_mut().files.stall("open", None, revision);
     h.run_steps(2);
-    assert!(handles(&mut h).iter().all(|(_, enabled)| !enabled));
+    let mut disabled = handles(&mut h);
+    disabled.sort_unstable();
+    let mut expected: Vec<_> = example_projects::EXAMPLES.iter().map(|example| (example.target(), false)).collect();
+    expected.sort_unstable();
+    assert_eq!(disabled, expected);
 }
 
 /// Clicking a card opens an unsaved copy with no location, like an Untitled project: Save is

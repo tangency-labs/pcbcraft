@@ -13,9 +13,7 @@ use inspection::Finished;
 use pcbcraft_engine::persistence::Encoding;
 use pcbcraft_engine::{
     Project, Session,
-    persistence::{
-        CURRENT_BOARD_FORMAT, CURRENT_INSTANCES_FORMAT, CURRENT_PROJECT_FORMAT, CURRENT_SHEET_FORMAT, Documents, ENTRY_POINT, project_board_path,
-    },
+    persistence::{Documents, ENTRY_POINT, document_format, project_board_path},
 };
 
 /// Desktop working folders and portable archives use the same split documents.
@@ -47,23 +45,6 @@ fn pick_if_import_active(cancelled: &std::sync::atomic::AtomicBool, pick: impl F
     if cancelled.load(std::sync::atomic::Ordering::Relaxed) { None } else { pick() }
 }
 
-/// Check a stored header before retaining raw bytes during a save.
-fn has_document_format(documents: &Documents, path: &str, expected: &str) -> bool {
-    #[derive(serde::Deserialize)]
-    struct Header {
-        format: String,
-    }
-    documents.get(path).and_then(|bytes| serde_json::from_slice::<Header>(bytes).ok()).is_some_and(|header| header.format == expected)
-}
-
-/// Reuse the full source only when its managed documents use current write formats.
-fn has_current_write_formats(documents: &Documents, snapshot: &Project) -> bool {
-    has_document_format(documents, ENTRY_POINT, CURRENT_PROJECT_FORMAT)
-        && snapshot.board_document_path().is_none_or(|path| has_document_format(documents, &path, CURRENT_BOARD_FORMAT))
-        && snapshot.instances_document_path().is_none_or(|path| has_document_format(documents, &path, CURRENT_INSTANCES_FORMAT))
-        && snapshot.sheets().all(|sheet| has_document_format(documents, &format!("sheets/{}.json", sheet.target.id()), CURRENT_SHEET_FORMAT))
-}
-
 /// Keep exact unaffected bytes by comparing the snapshots' current encodings and looking up
 /// the corresponding source path. Upgrade managed document headers on Save even when
 /// their authored data is unchanged.
@@ -74,27 +55,21 @@ fn retain_unchanged_documents(
     old_board: Option<&str>,
     new_board: Option<&str>,
 ) -> Result<(), String> {
-    let current = has_document_format(original, ENTRY_POINT, CURRENT_PROJECT_FORMAT);
     let canonical_board = project_board_path(&canonical[ENTRY_POINT])?;
     for (path, bytes) in documents {
-        if path == ENTRY_POINT && !current {
-            continue;
-        }
-        let (comparison, source) = if Some(path.as_str()) == new_board {
-            let source = old_board.unwrap_or(path);
-            if !has_document_format(original, source, CURRENT_BOARD_FORMAT) {
-                continue;
-            }
-            (canonical_board.as_deref().unwrap_or(path), source)
-        } else {
-            (path.as_str(), path.as_str())
-        };
+        let is_board = Some(path.as_str()) == new_board;
+        let (comparison, source) =
+            if is_board { (canonical_board.as_deref().unwrap_or(path), old_board.unwrap_or(path)) } else { (path.as_str(), path.as_str()) };
         if canonical.get(comparison) == Some(bytes)
             && let Some(retained) = original.get(source)
-            && (!path.starts_with("sheets/") || has_document_format(original, source, CURRENT_SHEET_FORMAT))
-            && (!path.ends_with("/instances.json") || has_document_format(original, source, CURRENT_INSTANCES_FORMAT))
         {
-            bytes.clone_from(retained);
+            if bytes == retained {
+                continue;
+            }
+            let managed = is_board || path == ENTRY_POINT || path.starts_with("sheets/") || path.ends_with("/instances.json");
+            if !managed || document_format(retained).is_some_and(|format| document_format(bytes).as_deref() == Some(format.as_str())) {
+                bytes.clone_from(retained);
+            }
         }
     }
     Ok(())
@@ -624,8 +599,9 @@ impl ProjectFiles {
                     saved.encoding == encoding && Arc::ptr_eq(&saved.snapshot, &snapshot) && !saved.needs_manifest && !saved.needs_project_upgrade
                 })
                 .map(|saved| Arc::clone(&saved.bytes));
-            let original =
-                self.saved.as_ref().and_then(|saved| download::Original::for_project(saved.snapshot.clone(), saved.documents.clone()?, &snapshot));
+            let original = self.saved.as_ref().and_then(|saved| {
+                download::Original::for_project(saved.snapshot.clone(), saved.documents.clone()?, !saved.needs_project_upgrade, &snapshot)
+            });
             web::Download::new(snapshot, unchanged, original, send)?
         };
         self.job = Some(Job {
