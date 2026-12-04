@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = ROOT / ".github/workflows/ci.yml"
 PAGES_RELEASE = WORKFLOW.with_name("pages-release.yml")
 WEB_BUILD = WORKFLOW.with_name("web-build.yml")
+NIGHTLY = WORKFLOW.with_name("nightly.yml")
 
 
 def jobs(workflow=WORKFLOW):
@@ -76,10 +77,8 @@ class PagesGateTests(unittest.TestCase):
 
     def test_all_validation_jobs_feed_the_gate_without_a_deployment_cycle(self):
         graph = jobs()
-        validation = set(graph) - {"checks", "nightly-packages", "nightly-release", "prepare-release"}
+        validation = set(graph) - {"checks", "prepare-release"}
         self.assertEqual(needs(graph["checks"]), validation)
-        self.assertEqual(needs(graph["nightly-packages"]), {"changes"})
-        self.assertEqual(needs(graph["nightly-release"]), {"checks", "nightly-packages"})
         self.assertEqual(needs(jobs(PAGES_RELEASE)["pages-deploy"]), {"web"})
         self.assertEqual(needs(graph["prepare-release"]), {"changes", "checks"})
 
@@ -139,32 +138,34 @@ class PagesGateTests(unittest.TestCase):
         self.assertEqual(sum(source.count("trunk build --release --locked") for source in sources.values()), 1)
         self.assertEqual({path for path, source in sources.items() if "actions/deploy-pages@" in source}, {PAGES_RELEASE})
 
-    def test_nightly_packages_start_during_scheduled_or_manual_main_ci(self):
+    def test_standalone_nightly_packages_run_on_schedule_or_manual_main_dispatch(self):
+        source = NIGHTLY.read_text(encoding="utf-8")
+        triggers = source.split("\non:\n", 1)[1].split("\npermissions:\n", 1)[0].strip()
+        self.assertEqual(triggers, "schedule:\n    - cron: '23 6 * * *'\n  workflow_dispatch:")
+        self.assertNotIn("\n  schedule:", WORKFLOW.read_text(encoding="utf-8"))
+        self.assertTrue({"nightly-packages", "nightly-release"}.isdisjoint(jobs()))
+        package = jobs(NIGHTLY)["nightly-packages"]
+        self.assertFalse(needs(package))
+        self.assertIn("uses: ./.github/workflows/desktop-preview.yml", package)
+        self.assertIn("use-blacksmith: true", package)
         for event in ("schedule", "workflow_dispatch"):
             with self.subTest(event=event):
-                self.assertTrue(job_allowed("nightly-packages", **{
-                    "github.event_name": event, "needs.checks.result": "in_progress",
+                self.assertTrue(job_allowed("nightly-packages", workflow=NIGHTLY, **{
+                    "github.event_name": event,
                 }))
-        for changes in (
-            {"github.event_name": "workflow_dispatch", "github.ref": "refs/heads/topic"},
-            {"github.event_name": "push"},
-            {"github.event_name": "pull_request"},
-            {"github.event_name": "merge_group"},
-            {"github.event_name": "schedule", "needs.changes.outputs.mode": "docs"},
-            {"github.event_name": "schedule", "needs.changes.result": "failure"},
-            {"github.event_name": "schedule", "needs.changes.result": "skipped"},
-            {"github.event_name": "schedule", "cancelled": True},
-        ):
-            with self.subTest(changes=changes):
-                self.assertFalse(job_allowed("nightly-packages", **changes))
+        self.assertFalse(job_allowed("nightly-packages", workflow=NIGHTLY, **{
+            "github.event_name": "workflow_dispatch", "github.ref": "refs/heads/topic",
+        }))
 
-    def test_nightly_release_requires_successful_checks_and_packaging(self):
-        self.assertTrue(job_allowed("nightly-release", ancestor_results=("skipped",)))
-        for dependency in ("checks", "nightly-packages"):
-            for result in ("failure", "cancelled", "skipped", "in_progress", "", None):
-                with self.subTest(dependency=dependency, result=result):
-                    self.assertFalse(job_allowed("nightly-release", **{f"needs.{dependency}.result": result}))
-        self.assertFalse(job_allowed("nightly-release", cancelled=True))
+    def test_nightly_release_depends_only_on_successful_packaging(self):
+        self.assertEqual(needs(jobs(NIGHTLY)["nightly-release"]), {"nightly-packages"})
+        self.assertTrue(job_allowed("nightly-release", workflow=NIGHTLY))
+        for result in ("failure", "cancelled", "skipped", "in_progress", "", None):
+            with self.subTest(result=result):
+                self.assertFalse(job_allowed("nightly-release", workflow=NIGHTLY, **{
+                    "needs.nightly-packages.result": result,
+                }))
+        self.assertFalse(job_allowed("nightly-release", workflow=NIGHTLY, cancelled=True))
 
     def revision_check(self, *, latest="42\tv0.1.1", tagged="a" * 40, failed=""):
         """Exercise the final release check with a local stand-in for GitHub."""
