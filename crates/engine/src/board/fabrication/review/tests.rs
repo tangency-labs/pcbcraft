@@ -14,6 +14,80 @@ fn gerber(function: &str, commands: &str) -> String {
     )
 }
 
+/// The export writes one anchored flash, and fabrication review reads its core and round expansion.
+#[test]
+fn polygon_pad_flashes_round_trip_through_fabrication_review() {
+    use super::super::{ApertureFunction, Frame, Gerber};
+    use crate::board::{definition::PadShape, view::PadLand};
+
+    let center = point(10_000_000, 5_000_000);
+    let (x, y) = (center.x_nm, center.y_nm);
+    let vertices = [point(x - 400_000, y - 200_000), point(x + 800_000, y - 200_000), point(x - 400_000, y + 500_000)];
+    let corners = [vertices[0], vertices[1], point(x + 800_000, y + 500_000), vertices[2]];
+    for stroke_nm in [0, 90_000] {
+        let mut writer = Gerber::new(Frame::BOARD_ZERO);
+        writer
+            .pad(
+                PadLand {
+                    center,
+                    corners,
+                    size_nm: (1_200_000, 700_000),
+                    shape: PadShape::Polygon { points: vertices.into(), stroke_nm },
+                    analytic: None,
+                    corner_radius_nm: 0,
+                    cardinal: true,
+                },
+                true,
+                ApertureFunction::SmdPad,
+            )
+            .unwrap();
+        let copper = writer.finish("Copper,L1,Top", "Positive", "Original");
+        assert_eq!(copper.matches("D03*").count(), 1);
+        assert!(copper.contains("X10000000Y-5000000D03*"));
+        assert!(!copper.contains("G36*"));
+        let archive = package(&[("copper.gbr", &copper)]);
+        let review = Package::read(archive.bytes()).unwrap();
+        let marks = &review.layers[0].marks;
+        assert_eq!(marks.len(), if stroke_nm == 0 { 1 } else { 7 });
+        assert!(matches!(&marks[0], Mark::Polygon(points) if **points == vertices.map(|p| point(p.x_nm, -p.y_nm))));
+        if stroke_nm != 0 {
+            assert!(matches!(marks[1], Mark::Strip { width_nm: 90_000, .. }));
+            assert!(matches!(marks[2], Mark::Stroke { diameter_nm: 90_000, .. }));
+        }
+    }
+}
+
+/// The stroked macro can omit an unsafe core only when the stroke covers the same copper.
+#[test]
+fn thin_polygon_pad_uses_stroke_only_or_refuses_export() {
+    use super::super::{ApertureFunction, Frame, Gerber};
+    use crate::board::{definition::PadShape, view::PadLand};
+
+    let corners = [point(-500_000, -250), point(500_000, -250), point(500_000, 250), point(-500_000, 250)];
+    let land = |stroke_nm| PadLand {
+        center: point(0, 0),
+        corners,
+        size_nm: (1_000_000, 500),
+        shape: PadShape::Polygon { points: corners.into(), stroke_nm },
+        analytic: None,
+        corner_radius_nm: 0,
+        cardinal: true,
+    };
+    let mut writer = Gerber::new(Frame::BOARD_ZERO);
+    for stroke in [0, 1_500] {
+        let error = writer.pad(land(stroke), true, ApertureFunction::SmdPad).unwrap_err();
+        assert!(error.contains("too narrow for Gerber"), "{error}");
+    }
+    writer.pad(land(90_000), true, ApertureFunction::SmdPad).unwrap();
+    let copper = writer.finish("Copper,L1,Top", "Positive", "Original");
+    assert_eq!(copper.matches("D03*").count(), 1);
+    assert!(!copper.lines().any(|line| line.starts_with("4,1,")));
+    let review = Package::read(package(&[("copper.gbr", &copper)]).bytes()).unwrap();
+    let marks = &review.layers[0].marks;
+    assert_eq!(marks.len(), 8);
+    assert!(marks.iter().all(|mark| matches!(mark, Mark::Strip { width_nm: 90_000, .. } | Mark::Stroke { diameter_nm: 90_000, .. })));
+}
+
 #[test]
 fn fabrication_review_reads_round_hits_and_finds_open_profile() {
     let outline = gerber("Profile,NP", "%ADD10C,0.100000*%\nD10*\nX0Y0D02*\nX2000000Y0D01*\n");
@@ -25,6 +99,57 @@ fn fabrication_review_reads_round_hits_and_finds_open_profile() {
     assert_eq!(drill.tools[0].hits, 1);
     assert!(matches!(drill.marks[0], Mark::Stroke { ends, diameter_nm: 300_000 } if ends == [point(1_250_000, -500_000); 2]));
     assert!(review.findings.contains(&Finding::OpenOutline { endpoints: 2, first: point(0, 0) }));
+}
+
+/// X3 component files take assembly roles, and a full-circle outline becomes display chords
+/// on its authored circle.
+#[test]
+fn fabrication_review_reads_assembly_layers_and_circle_outlines() {
+    let outline = "%ADD10C,0.100000*%\nD10*\nX1000000Y0D02*\nG75*\nG03*\nX1000000Y0I-1000000J0D01*\nG01*\n";
+    let top = gerber("Component,L1,Top", &format!("{outline}%ADD11P,0.360000X4X0.0*%\nD11*\n%TO.P,R1,1*%\nX0Y0D03*\n"));
+    let zip = package(&[("kit-Assembly_Top.gbr", &top), ("kit-Assembly_Bottom.gbr", &gerber("Component,L4,Bot", ""))]);
+    let review = Package::read(zip.bytes()).unwrap();
+    let roles: Vec<_> = review.layers.iter().map(|layer| serde_json::to_value(layer.role).unwrap().as_str().unwrap().to_owned()).collect();
+    assert_eq!(roles, ["top_assembly", "bottom_assembly"]);
+    assert_eq!(review.layers[0].role.label(), "Top assembly");
+    assert_eq!(review.layers[1].role.label(), "Bottom assembly");
+    assert!(!review.layers[0].role.is_drill());
+    let Some((diamond, chords)) = review.layers[0].marks.split_last() else { panic!("Expected the pin flash and outline") };
+    assert!(matches!(diamond, Mark::Polygon(_)));
+    assert!(chords.len() > 20);
+    for (index, mark) in chords.iter().enumerate() {
+        let Mark::Stroke { ends, diameter_nm } = mark else { panic!("Expected a chord") };
+        assert_eq!(*diameter_nm, 100_000);
+        if index > 0 {
+            let Mark::Stroke { ends: previous, .. } = &chords[index - 1] else { panic!("Expected a chord") };
+            assert_eq!(previous[1], ends[0]);
+        }
+        for end in ends {
+            assert!(((end.x_nm as f64).hypot(end.y_nm as f64) - 1_000_000.).abs() < 2_000., "{end:?}");
+        }
+    }
+}
+
+/// Arcs outside a pour need the writer's multi-quadrant mode, one circle and a return to
+/// linear plotting; an unknown component function is still refused.
+#[test]
+fn fabrication_review_refuses_unregistered_or_unfinished_arcs() {
+    let start = "%ADD10C,0.100000*%\nD10*\nX1000000Y0D02*\n";
+    for (commands, error) in [
+        (format!("{start}G03*\nX1000000Y0I-1000000J0D01*\nG01*\n"), "Unsupported Gerber record"),
+        (format!("{start}G75*\nG03*\nX2000000Y0I-1000000J0D01*\nG01*\n"), "Gerber arc radius differs at its ends"),
+        (format!("{start}G75*\nG03*\nX1000000Y0I0J0D01*\nG01*\n"), "Gerber arc without radius"),
+        (format!("{start}G75*\nG03*\nX1000000Y0I-1000000J0D01*\n"), "Incomplete or unsupported"),
+        (format!("{start}G75*\nG03*\nX1000000Y0I-1000000J0D03*\nG01*\n"), "Unsupported Gerber draw operation"),
+        // Outside an arc, an I/J offset on a flash or a move is not something the writer emits.
+        (format!("{start}X0Y0I5J0D03*\n"), "Unsupported Gerber draw operation"),
+        (format!("{start}X0Y0I5J0D02*\n"), "Unsupported Gerber draw operation"),
+    ] {
+        let zip = package(&[("kit-Assembly_Top.gbr", &gerber("Component,L1,Top", &commands))]);
+        assert!(Package::read(zip.bytes()).unwrap_err().contains(error), "{commands}");
+    }
+    let zip = package(&[("kit.gbr", &gerber("Component,L1,Bot", ""))]);
+    assert!(Package::read(zip.bytes()).unwrap_err().contains("Unsupported X2 file function"));
 }
 
 /// New exports correlate plot and drill frames even when the ZIP manifest validates each file.

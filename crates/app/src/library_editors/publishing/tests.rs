@@ -16,7 +16,9 @@ fn fixture() -> (PcbApp, tempfile::TempDir) {
         serde_json::from_slice(include_bytes!("../../../../../libraries/basic-components/footprints/header-1x02-254.json")).unwrap();
     for mut item in [symbol, Item::edit_footprint(&footprint).unwrap()] {
         item.library = "workshop".into();
-        let prepared = engine::prepare(Arc::new(item), &manifest, 0, None, false).unwrap();
+        // Keep the bundled revision as this workshop's published history (connector r4, header r3).
+        let latest = item.revision - 1;
+        let prepared = engine::prepare(Arc::new(item), &manifest, latest, None, true).unwrap();
         pcbcraft_storage::library::publishing::publish(&root, &prepared).unwrap();
     }
     let mut app = PcbApp::default();
@@ -158,6 +160,11 @@ fn publish_to_different_library_and_new_item_in_same_library_are_explicit_copies
         assert_eq!(copied.library, "team");
         assert_ne!(copied.id, item_id);
         assert!(!session.dirty());
+        // #618: the confirmation names the item, and the file is named after it, starting at r1.
+        assert_eq!(app.library_editors.notice.as_deref(), Some(format!("Saved {} to the library.", copied.name).as_str()));
+        let directory = if kind == 1 { "symbols" } else { "footprints" };
+        let file = format!("{}-r1.json", pcbcraft_engine::library::file_names::slug(&copied.name));
+        assert!(destination.join(directory).join(&file).is_file(), "{file} missing in {directory}");
         let original = app.session.libraries().source_items("workshop-source").iter().find(|item| item.key.id == item_id).unwrap();
         assert_eq!(original.inspect(), before);
         assert_eq!(original.key.revision, original_revision);
@@ -508,4 +515,160 @@ fn publication_result_replaces_a_shown_open_error_in_the_editor() {
     assert_eq!(h.state().library_editors.notice(), Some(refused));
     assert!(h.query_by_label_contains("Could not publish r2").is_some());
     assert!(h.query_by_label_contains("published footprint").is_none());
+}
+
+/// Edit on an item that is already open shows that document: one document, the same session,
+/// unsaved edit and revision kept, a notice instead of an error. The document limit does not
+/// apply, because nothing new is opened. Driven through the live `app.library_catalog_edit`
+/// command; the Item menu's Edit row has no named handle of its own.
+#[test]
+fn catalog_edit_of_an_open_item_switches_to_it_even_at_the_document_limit() {
+    for (kind, item_id, noun) in [(1, "connector", "symbol"), (2, "header-1x02-254", "footprint")] {
+        let (mut app, _temp) = fixture();
+        let ctx = Context::default();
+        let view = app.views.active.id();
+        let browse = json!({"view":view.0,"source":"workshop-source","type":kind,"item":item_id});
+        app.run_window_command(&ctx, "app.library_browse", &browse).unwrap();
+        app.run_window_command(&ctx, "app.library_catalog_edit", &json!({"view":view.0})).unwrap();
+        let id = app.library_editors.active.unwrap();
+        app.library_editors.edit(id, 0, Action::Delete { objects: vec![3] }).unwrap();
+        let edited = app.library_editors.documents[&id].session.snapshot();
+        let revision = app.library_editors.documents[&id].session.revision();
+        // Another document takes the focus, then Edit is chosen again for the first item.
+        let other = app.library_editors.open(Item::new(Kind::Footprint).unwrap(), false).unwrap();
+        assert_eq!(app.library_editors.active, Some(other));
+        for _ in 0..2 {
+            app.run_window_command(&ctx, "app.set_workspace", &json!({"view":view.0,"workspace":"library"})).unwrap();
+            app.run_window_command(&ctx, "app.library_browse", &browse).unwrap();
+            app.run_window_command(&ctx, "app.library_catalog_edit", &json!({"view":view.0})).unwrap();
+            assert_eq!(app.library_editors.documents.len(), 2, "{noun}");
+            assert_eq!(app.library_editors.active, Some(id), "{noun}");
+            assert_eq!(app.views.active.definition, Some(id), "{noun}");
+            assert_eq!(app.library_editors.documents[&id].session.revision(), revision, "{noun}");
+            assert_eq!(app.library_editors.documents[&id].session.snapshot(), edited, "{noun}");
+            assert!(app.library_editors.documents[&id].session.dirty(), "{noun}");
+            assert_eq!(app.library_editors.notice(), Some(format!("Switched to the open {noun}; its edits were kept.").as_str()));
+            assert_eq!(app.message, None);
+            app.library_editors.focus(Some(other)).unwrap();
+        }
+        // At the four-document limit the switch still works.
+        for _ in 0..2 {
+            app.library_editors.open(Item::new(Kind::Symbol).unwrap(), false).unwrap();
+        }
+        assert_eq!(app.library_editors.documents.len(), 4);
+        app.run_window_command(&ctx, "app.set_workspace", &json!({"view":view.0,"workspace":"library"})).unwrap();
+        app.run_window_command(&ctx, "app.library_browse", &browse).unwrap();
+        app.run_window_command(&ctx, "app.library_catalog_edit", &json!({"view":view.0})).unwrap();
+        assert_eq!(app.library_editors.active, Some(id), "{noun}");
+        assert_eq!(app.library_editors.documents.len(), 4, "{noun}");
+    }
+}
+
+/// When the open document was opened from an older revision than the one now selected, the
+/// notice names the open revision so the person knows which one they are looking at.
+#[test]
+fn catalog_edit_of_an_open_item_names_its_open_revision_when_another_is_selected() {
+    let (mut app, _temp) = fixture();
+    let ctx = Context::default();
+    let view = app.views.active.id();
+    let browse = json!({"view":view.0,"source":"workshop-source","type":1,"item":"connector"});
+    app.run_window_command(&ctx, "app.library_browse", &browse).unwrap();
+    app.run_window_command(&ctx, "app.library_catalog_edit", &json!({"view":view.0})).unwrap();
+    let id = app.library_editors.active.unwrap();
+    let base = app.library_editors.documents[&id].session.published().unwrap().revision;
+    // Another revision of the same item appears in the library while the document stays open.
+    let path = app.library_sources.registered[0].path.clone();
+    let path = std::path::Path::new(&path);
+    let manifest = pcbcraft_storage::library::publishing::read_manifest(path).unwrap();
+    let prepared = engine::prepare(app.library_editors.documents[&id].session.snapshot(), &manifest, base, Some(base), false).unwrap();
+    pcbcraft_storage::library::publishing::publish(path, &prepared).unwrap();
+    app.session.install_library_source("workshop-source", Arc::new(pcbcraft_storage::library::load(path).unwrap())).unwrap();
+    app.run_window_command(&ctx, "app.set_workspace", &json!({"view":view.0,"workspace":"library"})).unwrap();
+    app.run_window_command(&ctx, "app.library_browse", &browse).unwrap();
+    assert_eq!(app.views.active.library.as_ref().unwrap().selected_key().unwrap().revision, base + 1);
+    app.run_window_command(&ctx, "app.library_catalog_edit", &json!({"view":view.0})).unwrap();
+    assert_eq!(app.library_editors.documents.len(), 1);
+    assert_eq!(app.library_editors.notice(), Some(format!("Switched to the open symbol, open at revision {base}; its edits were kept.").as_str()));
+}
+
+/// Switching to an already open item through the live `app.library_catalog_edit` command
+/// replaces a shown failed-open error with the switch notice instead of hiding behind it. An
+/// unrelated shell message is kept, as for save, export and publication results.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn catalog_edit_switch_replaces_a_shown_open_error() {
+    let (mut app, _temp) = fixture();
+    let ctx = Context::default();
+    let view = app.views.active.id();
+    let browse = json!({"view":view.0,"source":"workshop-source","type":1,"item":"connector"});
+    app.run_window_command(&ctx, "app.library_browse", &browse).unwrap();
+    app.run_window_command(&ctx, "app.library_catalog_edit", &json!({"view":view.0})).unwrap();
+    let switched = "Switched to the open symbol; its edits were kept.";
+    let switch_again = |app: &mut PcbApp| {
+        app.run_window_command(&ctx, "app.set_workspace", &json!({"view":view.0,"workspace":"library"})).unwrap();
+        app.run_window_command(&ctx, "app.library_browse", &browse).unwrap();
+        app.run_window_command(&ctx, "app.library_catalog_edit", &json!({"view":view.0})).unwrap();
+        app.adopt_opened_library(&ctx);
+    };
+
+    // A picker open fails, and the shell shows its error.
+    let open_error = "This is a published footprint, not an editable library item.";
+    let send = app.library_editors.files.stand_in();
+    app.library_editors.open_target = Some(view);
+    send.send(Err(open_error.into())).unwrap();
+    app.library_editors.poll();
+    app.adopt_opened_library(&ctx);
+    assert_eq!(app.message.as_deref(), Some(open_error));
+
+    switch_again(&mut app);
+    assert_eq!(app.message, None);
+    assert_eq!(app.library_editors.notice(), Some(switched));
+
+    app.message = Some("Unrelated problem".into());
+    switch_again(&mut app);
+    assert_eq!(app.message.as_deref(), Some("Unrelated problem"));
+    assert_eq!(app.library_editors.notice(), Some(switched));
+}
+
+/// A conflicting catalog revision is refused even when its identity is already open: the live
+/// `app.library_catalog_edit` command follows the disabled Edit in Parts Library and does not
+/// switch to the open document, which keeps its edits and stays in the background.
+#[test]
+fn catalog_edit_refuses_a_conflicting_selection_whose_identity_is_open() {
+    for (kind, item_id, noun) in [(1, "connector", "symbol"), (2, "header-1x02-254", "footprint")] {
+        let (mut app, temp) = fixture();
+        let ctx = Context::default();
+        let view = app.views.active.id();
+        let browse = json!({"view":view.0,"source":"workshop-source","type":kind,"item":item_id});
+        app.run_window_command(&ctx, "app.library_browse", &browse).unwrap();
+        app.run_window_command(&ctx, "app.library_catalog_edit", &json!({"view":view.0})).unwrap();
+        let id = app.library_editors.active.unwrap();
+        app.library_editors.edit(id, 0, Action::Delete { objects: vec![3] }).unwrap();
+        let edited = app.library_editors.documents[&id].session.snapshot();
+        let base = app.library_editors.documents[&id].session.published().unwrap().revision;
+        // A second source publishes different content under the same library, item and revision.
+        let twin = temp.path().join("twin");
+        let manifest = pcbcraft_storage::library::publishing::read_manifest(std::path::Path::new(&app.library_sources.registered[0].path)).unwrap();
+        pcbcraft_storage::library::publishing::create(&twin, &manifest).unwrap();
+        let mut item = (*edited).clone();
+        item.revision = base;
+        let prepared = engine::prepare(Arc::new(item), &manifest, base - 1, None, true).unwrap();
+        pcbcraft_storage::library::publishing::publish(&twin, &prepared).unwrap();
+        app.session.install_library_source("twin-source", Arc::new(pcbcraft_storage::library::load(&twin).unwrap())).unwrap();
+        app.library_editors.open(Item::new(Kind::Footprint).unwrap(), false).unwrap();
+        app.run_window_command(&ctx, "app.set_workspace", &json!({"view":view.0,"workspace":"library"})).unwrap();
+        app.run_window_command(&ctx, "app.library_browse", &browse).unwrap();
+        let key = app.views.active.library.as_ref().unwrap().selected_key().unwrap().clone();
+        assert_eq!(key.revision, base, "{noun}");
+        assert!(app.session.libraries().conflicting(&key), "{noun}: the fixture must select a conflicting revision");
+        let (active, shown) = (app.library_editors.active, app.views.active.definition);
+
+        let refused = app.run_window_command(&ctx, "app.library_catalog_edit", &json!({"view":view.0})).unwrap_err();
+        assert!(refused.contains("conflicting revision"), "{noun}: {refused}");
+        assert_eq!(app.library_editors.documents.len(), 2, "{noun}");
+        assert_eq!((app.library_editors.active, app.views.active.definition), (active, shown), "{noun}: nothing is focused or shown");
+        assert_ne!(app.views.active.definition, Some(id), "{noun}: the open document must not be shown");
+        assert_eq!(app.library_editors.documents[&id].session.snapshot(), edited, "{noun}");
+        assert_eq!(app.library_editors.notice(), None, "{noun}");
+    }
 }

@@ -75,8 +75,9 @@ package cannot be silently exchanged by this chooser.
 Symbol Editor and Footprint Editor appear alongside Schematic and PCB layout
 in the shared workspace picker. Each has Draw, Library and View ribbon tabs,
 a canvas, Browser and compact/expanded Properties. The picker can open them
-here, beside the current pane or in a new native window. Their View ribbon
-also provides Split, Detach/Dock and New window, using the same host/layout
+here, beside the current pane or in a new native window. The Symbol Editor's
+View ribbon has a Pin types toggle (see [Pin type labels](#pin-type-labels)).
+Their View ribbon also provides Split, Detach/Dock and New window, using the same host/layout
 controller as project views. Browser builds support splits within one tab.
 
 Up to four definition documents can remain open, each with one session and undo
@@ -136,15 +137,22 @@ a legacy pin can also gain a lead through Properties → Add pin lead → Apply.
 Both editors draw lines, rectangles, circles, parameterized arcs, polylines and
 stroke text. A two-click arc starts as a semicircle; Properties sets its exact
 start/sweep angles. Polyline clicks add vertices; Enter/double-click finishes an
-open path and clicking the first vertex closes it. Symbol bodies support no fill,
-solid fill or canvas-background fill (filled polygons must be convex). Footprint
+open path and clicking the first vertex closes it. Symbol drawings support no
+fill, solid fill or background fill (filled polygons must be convex). Background
+fill is meant for symbol bodies: the Symbol Editor and the schematic paint it in a
+shared symbol-body colour for the theme, and PDF export prints it opaque white.
+Solid fill uses the drawing ink, for small marks such as arrows and dots; pin
+names, numbers and other lettering use the surface colour where a Solid fill
+is visible (white in PDF). Rectangles clip the lettering at their edges, and
+circles and filled polygons choose the lettering colour at its anchor. Footprint
 artwork carries fabrication, silkscreen or courtyard purpose and physical stroke
 width; footprint fills are not supported. Text retains editable content, size,
 alignment and rotation rather than becoming anonymous line segments.
 
 Footprint **Definition** properties can enable a generated silkscreen reference
-and set its default X/Y offset. The editor shows `REF` at that position, and the
-native definition retains the offset when exported or forked.
+and set its default X/Y offset. The editor shows the whole `REF` at that position
+and warns below the offset fields when that template may violate the default pad clearance.
+The native definition retains the offset when exported or forked.
 
 Footprints support SMD/plated through-hole rectangular, rounded, circular and oval
 pads. Pad numbers accept the same 1–8 alphanumeric/`+`/`-`/`_` spelling as terminal
@@ -202,8 +210,10 @@ Undo can therefore leave allocation bookkeeping unsaved even when geometry retur
 to its saved state. Runtime document IDs and edit revisions are not saved. Save Library Copy publishes a new `.pcitem.json` file atomically on
 desktop and refuses existing destinations, including source files. An exact
 captured snapshot becomes saved only after publication and sync succeed; newer
-edits remain unsaved. Open validates an editor file into a new document and
-refuses replacing an already open identity. A cancelled picker or failed write
+edits remain unsaved. Open validates an editor file into a new document. If that
+identity (kind, library and id) is already open, Open and Parts Library Edit switch to
+the open document instead, with a status-bar notice; the file is not loaded, its
+edits, history and view are kept, and the document limit does not apply. A cancelled picker or failed write
 leaves documents intact. Browser downloads and native-definition exports do not
 confirm a durable editor save, so they retain the unsaved state.
 
@@ -236,6 +246,19 @@ that library revision and use the same engine authoring transactions as the GUI.
 Headless project sessions do not yet host these editor documents. Bulk tables, arbitrary pad shapes, mask/paste, 3D, browser/remote publishing
 and reviewed updates to placed components remain follow-up scope under #78/#79.
 
+## Pin type labels
+
+The Symbol Editor writes each pin's electrical type (Input, Output, Power in,
+Passive and so on) as a small label in the accent colour beyond the pin's
+connection point, in line with the lead. Labels on vertical pins read from
+bottom to top. The label scales with the pin numbers and is left out when it
+would be too small to read. Fit keeps the labels in view.
+
+The labels are editor presentation only. They are not part of the symbol and
+are not drawn on the schematic or in any output. **View → Pin types** switches
+them off and on for the open symbol; pins without a native lead are not
+labelled.
+
 ## Alternate pin functions
 
 Select a pin in the symbol editor, add a pin lead if it has none, then open
@@ -257,6 +280,36 @@ MCP uses `part_instances.set_pin_function` with `target: {part, terminal}`,
 `dry_run: true` returns the same before/after function report without editing.
 A stale revision or unknown selection is refused; selecting the current function
 is a no-op.
+
+## Edit pins in a table
+
+In a Symbol Editor, **Library → Pin table…** or the Library ribbon's **Pin table**
+lists every pin of every unit in one table: unit (for multi-unit symbols), number,
+name, electrical type, style, orientation, length, X and Y, with lengths and
+coordinates in millimetres. The header shows the pin count, the number range and
+numbers that repeat within one unit; a number shown in several units is one shared
+terminal, not a duplicate. A click on a value edits it in place with the field or
+dropdown of the Properties panel. Headers sort the rows, **Unit** narrows them, the
+**Add pin** row adds a pin that continues the unit's last pin, and each row's bin
+deletes it. An added pin whose number another unit already shows joins that terminal
+and takes its name and type. A sorted table stays sorted when a pin is added or an
+edit in the sorted column ends. A pin without a native lead shows an empty length
+and keeps no lead unless a length is entered; its style and orientation are
+read-only until then.
+
+**OK** applies all changed, added and deleted pins as one library transaction, so
+one Undo reverts the table. Name and electrical type stay the same in every unit
+that shows a terminal: a row that only moves a pin follows a name or type changed
+in another unit's row, while two different new names for one terminal are refused. A changed number of an existing pin changes its electrical
+identity, so OK does not apply it: after the other changes, the
+[pin remap review](#review-pin-renumbering) opens with the new numbers entered.
+**Copy CSV** and **Save CSV…** export the displayed rows: those the **Unit**
+filter shows, in the displayed order, with every column. **Import…** opens the
+pin-table preview; it is unavailable while the table holds unapplied changes. Live automation submits the same transaction with the
+`edit_pins` action of `app.library_edit`; each change is
+`{"change":"replace","unit","object","primitive"}`, `{"change":"insert","unit","primitive"}`
+or `{"change":"delete","unit","object"}`. A replacement that alters the terminal
+number is refused.
 
 ## Review pin renumbering
 

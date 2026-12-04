@@ -17,11 +17,13 @@ fn pad_contours_test_contact_with_round_track_ends() {
             corners,
             layers: Vec::new(),
             net: None,
+            role_membership: None,
             plated_slot: None,
             group: 0,
             asymmetric_drill: None,
             center: Point { x_nm: 0, y_nm: 0 },
-            shape,
+            shape: shape.clone(),
+            analytic: None,
             corner_radius_nm,
             size_nm: (2 * half_x, 2 * half_y),
         };
@@ -332,6 +334,31 @@ fn invalid_layer_changes_and_deletes_change_nothing() {
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
 }
 
+/// A layer change on the first vertex is refused with a message that names the change, its
+/// vertex, the vertices it could use and the `layer` parameter for the starting layer (#868).
+#[test]
+fn a_layer_change_on_the_first_vertex_names_the_rule() {
+    let mut s = routed_fixture();
+    let [front, back] = copper_layers(&s)[..] else { panic!("two copper layers") };
+    let p = |x| Point { x_nm: x, y_nm: 20_000_000 };
+    let points = [p(0), p(2_000_000), p(4_000_000), p(6_000_000)];
+    let Err(CommandError::InvalidParams(message)) = route_with_vias(&mut s, front, &points, &[(0, back)]) else { panic!("refused") };
+    assert!(message.starts_with("layer change 1 is at vertex 0; each change must be at a vertex from 1 to 3 of the 4 points"), "{message}");
+    assert!(message.contains("set the starting layer with `layer`"), "{message}");
+    let Err(CommandError::InvalidParams(message)) = route_with_vias(&mut s, front, &points, &[(2, back), (2, front)]) else { panic!("refused") };
+    assert!(message.starts_with("layer change 2 is at vertex 2; each change must be at a vertex from 3 to 3"), "{message}");
+    assert!(message.contains("Later changes must stay after it."), "{message}");
+    assert!(!message.contains("first vertex"), "{message}");
+    // With the previous change on the last vertex no vertex is left, which the message says
+    // instead of naming an empty range.
+    let Err(CommandError::InvalidParams(message)) = route_with_vias(&mut s, front, &points, &[(3, back), (3, front)]) else { panic!("refused") };
+    assert!(
+        message.starts_with("layer change 2 is at vertex 3; no vertex is left after the previous change at vertex 3 of the 4 points"),
+        "{message}"
+    );
+    assert!(message.contains("remove or move an earlier change, or add points"), "{message}");
+}
+
 /// A route may end on a via, ready for the other layer.
 #[test]
 fn a_route_can_end_on_a_via() {
@@ -424,7 +451,7 @@ fn a_track_crossing_a_pad_off_center_touches_it() {
         start: Point { x_nm: -1_000_000, y_nm: 500_000 },
         end: Point { x_nm: 2_000_000, y_nm: 500_000 },
     };
-    let pad = PadContour { core: square, radius: 0. };
+    let pad = PadContour::quadrilateral(square);
     let touches = |track: &Track| pad.overlaps_segment(track.start, track.end, track.width_nm as f64 / 2.);
     assert!(touches(&crossing), "crossing near an edge");
     let grazing = Track { start: Point { x_nm: -1_000_000, y_nm: 640_000 }, end: Point { x_nm: 2_000_000, y_nm: 640_000 }, ..crossing.clone() };
@@ -438,7 +465,7 @@ fn a_track_crossing_a_pad_off_center_touches_it() {
 #[test]
 fn a_via_overlapping_a_land_edge_touches_it() {
     let p = |x, y| Point { x_nm: x, y_nm: y };
-    let pad = PadContour { core: [p(0, 0), p(600_000, 0), p(600_000, 600_000), p(0, 600_000)], radius: 0. };
+    let pad = PadContour::quadrilateral([p(0, 0), p(600_000, 0), p(600_000, 600_000), p(0, 600_000)]);
     let touches = |at| pad.overlaps_segment(at, at, 300_000.);
     assert!(touches(p(300_000, 300_000)), "centered");
     assert!(touches(p(800_000, 300_000)), "center 0.2 mm off the edge, radius 0.3 mm");

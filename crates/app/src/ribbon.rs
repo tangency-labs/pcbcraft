@@ -128,8 +128,8 @@ const CAPTURE: &[Group] = &[
         tools: &[
             tool(Action::Wire, "Wire", Icon::Wire, "Draw wire (W)", "W"),
             tool(Action::NoConnect, "No connect", Icon::NoConnect, "Mark unused pins or wire ends (Q)", "Q"),
-            tool(Action::Bus, "Bus", Icon::Bus, "Buses are not available yet.", ""),
-            tool(Action::Label, "Net label", Icon::NetLabel, "Place local label (L); set Scope to Global or press Ctrl+L", "L"),
+            tool(Action::Bus, "Bus", Icon::Bus, "Bus wires are not available yet; for a bus label, set a net label's Scope to Bus.", ""),
+            tool(Action::Label, "Net label", Icon::NetLabel, "Place local label (L); set Scope to Global or Bus, or press Ctrl+L for Global", "L"),
         ],
         extras: &[],
     },
@@ -275,14 +275,7 @@ impl Action {
                     && match app.views.active.workspace {
                         Workspace::Schematic => app.views.active.schematic.selection.single_symbol().is_some(),
                         Workspace::Board => {
-                            app.views.active.board.selection.len() == 1
-                                && app.views.active.snapshot(&app.session).is_some_and(|project| {
-                                    project.board_target().and_then(|target| project.board_view(target)).is_some_and(|board| {
-                                        board
-                                            .footprints()
-                                            .any(|footprint| footprint.physical_reference && app.views.active.board.selection.contains(&footprint.id))
-                                    })
-                                })
+                            app.views.active.snapshot(&app.session).is_some_and(|project| app.selected_footprint_definition(&project).is_ok())
                         }
                     }
             }

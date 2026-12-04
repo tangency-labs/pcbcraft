@@ -297,18 +297,24 @@ pub enum FormAction {
 }
 
 /// Use the shared dialog footer. Escape stays with the modal so it can dismiss a dropdown first.
-pub fn form_actions(ui: &mut Ui, primary: &str, can_run: bool, save: &str, can_save: bool) -> FormAction {
+pub fn form_actions(ui: &mut Ui, primary: &str, can_run: bool, save: &str, can_save: bool, scope: &str) -> FormAction {
     use solidcraft_ui_kit::{self as kit, Action, Footer};
     if ui.ctx().memory(|memory| memory.focused().is_none()) {
         ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
     }
-    match kit::footer(
+    let action = kit::footer(
         ui,
         primary,
         "Cancel",
         can_run,
         Footer { apply: Some(save), nothing_to_apply: !can_save, confirm: true, secondary_left: true, ..Default::default() },
-    ) {
+    );
+    for (slot, key, enabled) in [("dialog:ok", "generate", can_run), ("dialog:apply", "save", can_save), ("dialog:cancel", "cancel", true)] {
+        if let Some(rect) = solidcraft_ui_registry::rect_of(slot) {
+            crate::automation::region(ui, format!("{scope}:{key}"), rect, enabled);
+        }
+    }
+    match action {
         Action::Ok => FormAction::Primary,
         Action::Apply => FormAction::Save,
         Action::Cancel if !ui.input(|input| input.key_pressed(egui::Key::Escape)) => FormAction::Cancel,
@@ -347,13 +353,23 @@ pub fn save_changes(ctx: &egui::Context, title: &str, message: &str, offer_save:
             if ui.ctx().memory(|memory| memory.focused().is_none()) {
                 ui.ctx().input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
             }
-            kit::footer(
+            let action = kit::footer(
                 ui,
                 if offer_save { "Save" } else { "" },
                 "Cancel",
                 save_enabled,
                 kit::Footer { apply: Some("Don't Save"), confirm: true, secondary_left: true, ..Default::default() },
-            )
+            );
+            for (slot, name, visible, enabled) in [
+                ("dialog:ok", "file:unsaved:save", offer_save, save_enabled),
+                ("dialog:apply", "file:unsaved:discard", true, true),
+                ("dialog:cancel", "file:unsaved:cancel", true, true),
+            ] {
+                if visible && let Some(rect) = solidcraft_ui_registry::rect_of(slot) {
+                    crate::automation::region(ui, name, rect, enabled);
+                }
+            }
+            action
         })
     });
     if closed || modal.should_close() {

@@ -432,7 +432,7 @@ impl PcbApp {
             });
             ui.horizontal(|ui| {
                 rerun = ui.add_enabled_ui(input.is_some(), |ui| controls::button(ui, "Run again")).inner.clicked();
-                close = controls::button(ui, "Close").clicked();
+                close = controls::named_button(ui, true, "Close", crate::dialog_target!("no_connect_check", "close")).clicked();
             });
         });
         if rerun && input.is_some() {

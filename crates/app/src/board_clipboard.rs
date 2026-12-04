@@ -1,10 +1,17 @@
 //! Physical clipboard presentation owns no schematic widgets or camera; the engine owns linkage.
-use crate::{Dialog, PcbApp, ViewId, ViewInput, Workspace, editor_view::BoardState};
+use crate::{
+    Dialog, PcbApp, ViewId, ViewInput, Workspace,
+    editor_view::{BoardState, EditorView},
+};
 use egui::{Context, Event, Key, Modifiers, Ui};
 use pcbcraft_chrome::{properties, shell, units};
 use pcbcraft_engine::{
     Project,
-    board::clipboard::{self as engine, BoardFragment, BoardPasteOptions, BoardPastePreview, BoardSelection, SchematicDestination},
+    board::{
+        clipboard::{self as engine, BoardFragment, BoardPasteOptions, BoardPastePreview, BoardSelection, SchematicDestination},
+        track::Track,
+        view::{BoardTarget, BoardView},
+    },
     schematic::{GRID_NM, Point},
 };
 use serde_json::json;
@@ -79,6 +86,49 @@ pub(super) fn selection_with_vias(state: &BoardState, vias: impl IntoIterator<It
         vias: state.tracks.selected.intersection(&vias).copied().collect(),
     }
 }
+/// Whether any footprint, graphic, zone, track or via is selected for editing. Reads the view
+/// state in place, so it is cheap enough to ask on every frame.
+pub(super) fn any_selected(state: &BoardState) -> bool {
+    !state.selection.is_empty() || !state.tracks.selected.is_empty() || state.drawing.any_selected() || state.zones.any_selected()
+}
+/// A single actionable straight track, not a via, mixed editing selection, or pad inspection.
+pub(super) fn selected_straight_track(view: &EditorView, board: BoardView<'_>) -> Option<Uuid> {
+    let state = &view.board;
+    if view.workspace != Workspace::Board
+        || state.target != Some(board.target)
+        || state.tracks.selected.len() != 1
+        || !state.selection.is_empty()
+        || state.reference.selected.is_some()
+        || state.drawing.any_selected()
+        || state.zones.any_selected()
+        || !view.inspection.is_empty()
+    {
+        return None;
+    }
+    let id = *state.tracks.selected.first()?;
+    editable_straight_track(board, &state.hidden_layers, view.filters.tracks, id).ok().map(|_| id)
+}
+
+/// Resolve one editable straight track from the immutable sorted records, without geometry work.
+/// Drawing controls and dispatch use the same view filters; a refusal changes no selection.
+pub(super) fn editable_straight_track<'a>(
+    board: BoardView<'a>,
+    hidden_layers: &BTreeSet<String>,
+    tracks_enabled: bool,
+    id: Uuid,
+) -> Result<&'a Track, &'static str> {
+    let tracks = board.tracks();
+    let index = tracks.binary_search_by_key(&id, |track| track.id).map_err(|_| "That straight track is not on this board.")?;
+    let track = &tracks[index];
+    if track.locked {
+        return Err("That track is locked. Unlock it before editing its width.");
+    }
+    if !tracks_enabled || hidden_layers.contains(&track.layer.to_string()) {
+        return Err("Show its copper layer and enable Tracks in Selection Filters before locating it.");
+    }
+    Ok(track)
+}
+
 /// A canvas tool or preview retains exclusive ownership of input and its source selection.
 pub(super) fn busy(state: &BoardState) -> bool {
     state.clipboard.active() || authored_tool(state)
@@ -285,7 +335,14 @@ impl PcbApp {
                     let mut choices = vec![("".to_owned(), "Choose layer…".to_owned())];
                     choices.extend(destination_layers.iter().filter(|l| l.purpose == layer.purpose).map(|l| (l.id.to_string(), l.name.clone())));
                     let choices: Vec<_> = choices.iter().map(|(id, name)| (id.as_str(), name.clone())).collect();
-                    properties::mapping_choice(ui, &layer.name, ui.scope_id().with(layer.id), draft.layers.entry(layer.id).or_default(), &choices);
+                    properties::mapping_choice(
+                        ui,
+                        &layer.name,
+                        ui.scope_id().with(layer.id),
+                        draft.layers.entry(layer.id).or_default(),
+                        &choices,
+                        &format!("board_paste:layer:{}", layer.id),
+                    );
                 }
             }
             pcbcraft_chrome::controls::checkbox(ui, &mut draft.original, "Paste at original board position");
@@ -294,7 +351,8 @@ impl PcbApp {
             }
             ui.horizontal(|ui| {
                 apply = pcbcraft_chrome::controls::button(ui, "Paste").clicked();
-                cancel = pcbcraft_chrome::controls::button(ui, "Cancel").clicked();
+                cancel =
+                    pcbcraft_chrome::controls::named_button(ui, true, "Cancel", crate::dialog_target!("board_paste_options", "cancel")).clicked();
             });
         });
         if apply {
@@ -462,11 +520,57 @@ impl PcbApp {
             view.filters.retain_unlocked_copper(board, &mut view.board.tracks.selected);
         }
     }
-    /// Ctrl/Command+A selects visible supported geometry, respecting this view's filters.
+    /// Only an idle, visible Layout pane may open analysis or replace its copper selection.
+    pub(super) fn straight_track_view_idle(&self, id: ViewId) -> bool {
+        self.views.owner(id).is_some_and(|host| {
+            !self.home
+                && matches!(self.dialog, Dialog::None)
+                && !self.files.busy()
+                && !self.project_action_pending()
+                && !self.host_catalog_is_modal(host)
+                && self.views.hosts[&host].layout.visible_views().contains(&id)
+                && self.views.view(id).is_some_and(|view| view.workspace == Workspace::Board && !view.auxiliary() && !busy(&view.board))
+        })
+    }
+
+    /// Replace selection with one editable straight track and center it. The pane, explicit board,
+    /// opening, and revision must still match; a refusal leaves both selection and camera alone.
+    pub(super) fn locate_straight_track(&mut self, id: ViewId, target: BoardTarget, track: Uuid, opening: u64, revision: u64) -> Result<(), String> {
+        if revision != self.session.revision() || opening != self.session.history_root_revision() {
+            return Err("The project changed. Refresh the result before locating a track.".into());
+        }
+        if !self.straight_track_view_idle(id) {
+            return Err("Return to an idle PCB Layout pane before locating a track.".into());
+        }
+        let view = self.views.view(id).filter(|view| view.board.target == Some(target)).ok_or("This pane does not show the addressed board.")?;
+        let board = self.session.project().and_then(|project| project.board_view(target)).ok_or("The addressed board is unavailable.")?;
+        let item = editable_straight_track(board, &view.board.hidden_layers, view.filters.tracks, track)?;
+        let at = Point { x_nm: item.start.x_nm.midpoint(item.end.x_nm), y_nm: item.start.y_nm.midpoint(item.end.y_nm) };
+        let host = self.views.owner(id).ok_or("The addressed pane closed.")?;
+        let previous_host = self.views.host;
+        let previous_view = self.views.active.id();
+        if host != previous_host {
+            self.bind_editor_host(host);
+        }
+        self.views.bind(id);
+        self.select_board_items(BoardSelection { tracks: [track].into(), ..Default::default() });
+        self.views.active.camera.center_on(at);
+        self.views.active.board.properties_collapsed = false;
+        self.properties_open = true;
+        if host != previous_host {
+            self.bind_editor_host(previous_host);
+        }
+        self.views.bind(previous_view);
+        Ok(())
+    }
+
+    /// Ctrl/Command+A selects visible supported geometry, respecting this view's filters, and
+    /// replaces the hint of an earlier click or box that selected nothing.
     pub(super) fn select_all_board(&mut self) {
         let Some(project) = self.session.project() else { return };
         let Some(board) = self.views.active.board.target.and_then(|t| project.board_view(t)) else { return };
         let selected = crate::board_canvas::all_visible(board, &self.views.active.board, self.views.active.filters, &self.board_appearance);
+        self.views.active.board.filter_hint = None;
         self.select_board_items(selected);
     }
 

@@ -31,12 +31,19 @@ impl State {
         Self { opened: self.opened.clone(), visible: self.visible.clone(), camera: self.camera.fork_navigation(), tab: self.tab, ..Self::default() }
     }
 
+    /// The canvas zoom, for the native-only tests of its navigation.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn zoom(&self) -> f32 {
+        self.camera.zoom()
+    }
+
     /// Fit the current package on the next paint using the shared editor camera.
     pub(super) fn fit(&mut self) {
         self.camera.request_fit();
     }
 
-    /// Replace the package atomically after validation and seed the top-side overlay.
+    /// Replace the package atomically after validation and seed the top-side overlay, with any
+    /// top assembly layer over it.
     fn install(&mut self, opened: Arc<Opened>) {
         self.visible = opened
             .package
@@ -45,7 +52,12 @@ impl State {
             .map(|layer| {
                 matches!(
                     layer.role,
-                    LayerRole::TopCopper | LayerRole::TopSilkscreen | LayerRole::Profile | LayerRole::PlatedDrill | LayerRole::NonPlatedDrill
+                    LayerRole::TopCopper
+                        | LayerRole::TopSilkscreen
+                        | LayerRole::TopAssembly
+                        | LayerRole::Profile
+                        | LayerRole::PlatedDrill
+                        | LayerRole::NonPlatedDrill
                 )
             })
             .collect();
@@ -168,7 +180,7 @@ impl PcbApp {
             }
         });
         let dialog_host =
-            self.arrangement_dialog_host().or_else(|| self.rule_dialog_host()).or_else(|| self.report_dialog_host()).unwrap_or(self.views.main);
+            self.arrangement_dialog_host().or_else(|| self.rule_dialog_host()).or_else(|| self.window_dialog_host()).unwrap_or(self.views.main);
         if self.views.host == dialog_host {
             self.project_dialogs(&ctx);
         }
@@ -231,7 +243,8 @@ impl PcbApp {
             match action {
                 0 => self.split_editors(ui.ctx(), !self.views.is_split()),
                 1 => self.toggle_editor_window(ui.ctx()),
-                _ => self.open_editor_window(ui.ctx()),
+                // One Manufacturing view, not a copy of the window's layout.
+                _ => self.queue_view_action(ui.ctx(), self.views.active.id(), crate::editor_windows::ViewAction::OpenWindow),
             }
         }
         match package_action {
@@ -244,6 +257,10 @@ impl PcbApp {
                 }
             }
             None => {}
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if response.search {
+            self.open_command_search(ui.ctx());
         }
         if let Some(pick) = response.workspace {
             self.pick_workspace(ui.ctx(), pick);

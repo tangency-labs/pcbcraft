@@ -2,7 +2,7 @@
 
 use crate::{CommandError, Project, Session};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -124,6 +124,22 @@ impl Session {
         Arc::make_mut(&mut project.board).silkscreen = silkscreen.filter(|settings| *settings != super::silkscreen::Settings::default());
         self.change(project)?;
         Ok(())
+    }
+
+    /// Name the step the board needs before using copper layers, for the `next` field of a
+    /// `pcb.create_board` reply. A board created without
+    /// `setup` has only its Board Outline layer and no copper. Returns `None` when there is no
+    /// board or it already has a setup, such as one adopted through `setup` at creation.
+    pub fn create_board_next(&self) -> Option<Value> {
+        let project = self.project()?;
+        let target = project.board_target()?;
+        project.board_view(target)?.setup().is_none().then(|| {
+            json!({
+                "command": crate::INITIALIZE_BOARD_SETUP,
+                "board": target.board,
+                "reason": "the board has no copper layers yet; initialize its setup before adding tracks, zones or footprints that require a stackup",
+            })
+        })
     }
 }
 

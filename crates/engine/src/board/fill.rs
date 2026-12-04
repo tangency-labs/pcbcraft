@@ -1,11 +1,12 @@
 //! Source-owned copper fill derived from authored zones and existing physical copper contours.
 //! Nothing in this module is encoded in a native project document.
 use super::{
-    clearance::{BoardGeometry, Object},
+    clearance::{BoardGeometry, Object, ObjectKind},
     geometry::Contour,
+    pad_process::Process,
     track::Copper,
     view::{BoardTarget, BoardView},
-    zones::{Connection, Zone},
+    zones::{Connection, PourKeepout, Zone},
 };
 use crate::schematic::Point;
 use pcbcraft_geometry::planar::{DisplayMesh, Operation, Regions};
@@ -16,12 +17,16 @@ use std::{
 };
 use uuid::Uuid;
 
+mod arcs;
 mod cache;
 mod cuts;
+pub(crate) mod inspect;
+pub(crate) mod reference;
 mod templates;
 pub mod worker;
-pub(crate) use cache::Cache;
+pub(super) use cache::CheckerFill;
 pub use cache::FillJob;
+pub(crate) use cache::{Cache, SlotStamp};
 use cuts::{Cuts, near};
 use templates::{Keepout, Memo, Thermal};
 
@@ -43,7 +48,7 @@ pub const UNFILL_ZONES: &str = "pcb.unfill_zones";
 pub const INSPECT_FILL: &str = "pcb.inspect_zone_fill";
 
 /// Typed fill diagnostics retain their meaning independently of human-readable messages.
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ProblemKind {
     NetUnavailable,
     RemovedIslandPads,
@@ -53,7 +58,7 @@ pub enum ProblemKind {
 }
 
 /// An explicit zone problem; unavailable copper is never an empty successful fill.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Problem {
     pub kind: ProblemKind,
     pub zone: Uuid,
@@ -120,13 +125,46 @@ struct Obstacle {
     object: Object,
     net: Option<Uuid>,
     pad: bool,
+    process: Process,
+    through_hole: bool,
     clearance_nm: i64,
 }
 
 /// Convert the existing physical core plus radius, without approximating pad shapes a second
 /// time or rounding odd copper widths. All generation and contact checks call this adapter.
 fn region(contour: &Contour, margin: i64) -> Result<Regions, String> {
-    Regions::rounded_core(&contour.core.map(|p| [p.x_nm, p.y_nm]), contour.radius + margin as f64).map_err(|e| e.to_string())
+    if let Some(material) = contour.resolved_regions() {
+        if material.is_empty() {
+            return Err("Compound material could not be placed in the board coordinate range.".into());
+        }
+        return if margin == 0 { Ok(material.clone()) } else { material.offset_line_arc(margin).map_err(|e| e.to_string()) };
+    }
+    contour.planar_region(|p| [p.x_nm, p.y_nm], margin).map_err(|e| e.to_string())
+}
+
+/// Test the actual copper boundary, including a circular track's authored end cap.
+pub(super) fn intersects_copper(island: &Regions, contour: &Contour, margin: i64) -> Result<bool, String> {
+    if let Some(arc) = contour.arc_geometry() {
+        return arcs::intersects(island, arc, margin);
+    }
+    Ok(!clip(island, &region(contour, margin)?, Operation::Intersection)?.is_empty())
+}
+
+/// Use an anchor or compact contour where available. Resolved profiles require a material intersection and propagate geometry errors.
+fn island_contacts_copper(island: &Regions, object: &Object) -> Result<bool, String> {
+    let contour = &object.contour;
+    // A compact conductor's anchor is in copper. A resolved profile may have
+    // its anchor in a void, so test the actual intersection for those profiles.
+    if contour.arc_geometry().is_none()
+        && contour.resolved_regions().is_none()
+        && island.contains([object.at.x_nm, object.at.y_nm]).map_err(|e| e.to_string())? == Some(true)
+    {
+        return Ok(true);
+    }
+    if !island.may_intersect_box(contour.bounds()).map_err(|e| e.to_string())? {
+        return Ok(false);
+    }
+    intersects_copper(island, contour, 0).map_err(|err| format!("contact with {}: {err}", object.name))
 }
 
 /// Clip without translating a kernel refusal into empty material.
@@ -137,7 +175,7 @@ fn clip(a: &Regions, b: &Regions, operation: Operation) -> Result<Regions, Strin
 /// Resolve raw intended memberships against current persistent terminals. An accepted net
 /// containing missing or competing terminal identities stays unknown, rather than being
 /// silently assigned the first name or UUID found on its copper island.
-fn obstacles(view: BoardView<'_>, geometry: &BoardGeometry) -> Result<Vec<Obstacle>, String> {
+pub(super) fn persistent_memberships(view: BoardView<'_>) -> Result<BTreeMap<usize, Option<Uuid>>, String> {
     let project = view.project();
     let current = project.persistent_terminal_nets().map_err(|e| e.to_string())?;
     let mut membership = BTreeMap::<usize, Option<Uuid>>::new();
@@ -177,39 +215,61 @@ fn obstacles(view: BoardView<'_>, geometry: &BoardGeometry) -> Result<Vec<Obstac
             })
             .or_insert(Some(id));
     }
-    let class_rules = super::class_rules::NetRules::new(view, view.effective_rules()).map_err(|e| e.to_string())?;
-    let pads: BTreeSet<_> = geometry.lands.iter().map(|land| format!("{}:{}", land.key.0, land.key.1)).collect();
+    Ok(membership)
+}
+
+/// Pair each shared copper or mechanical contour with its fill net and effective clearance.
+fn obstacles(view: BoardView<'_>, geometry: &BoardGeometry) -> Result<Vec<Obstacle>, String> {
+    let membership = persistent_memberships(view)?;
+    let effective = view.effective_rules();
+    let default_clearance = effective.values.clearance_nm;
+    let process = super::pad_process::projected(view, |process| {
+        process.zone_connection.is_some()
+            || process.thermal_gap_nm.is_some()
+            || process.thermal_spoke_width_nm.is_some()
+            || process.thermal_spoke_angle_mdeg.is_some()
+    });
+    let class_rules = super::class_rules::NetRules::new(view, effective).map_err(|e| e.to_string())?;
     Ok(geometry
         .items
         .iter()
         .cloned()
-        .map(|object| {
-            let net = match object.intended_nets.as_slice() {
+        .enumerate()
+        .map(|(node, object)| {
+            let intended_nets = geometry.fill_intended_nets(node);
+            let net = match intended_nets {
                 [index] => membership.get(index).copied().flatten(),
                 _ => None,
             };
-            let pad = pads.contains(&object.name);
-            let clearance_nm =
-                class_rules.as_ref().map_or(view.effective_rules().values.clearance_nm, |rules| rules.clearance(&object.intended_nets));
-            Obstacle { object, net, pad, clearance_nm }
+            let pad = object.kind == ObjectKind::Pad;
+            let spacing_nets = geometry.spacing_memberships(node);
+            let clearance_nm = class_rules.as_ref().map_or(default_clearance, |rules| rules.clearance(spacing_nets)).max(object.local_clearance_nm);
+            let (process, through_hole) = process.get(&object.name).copied().unwrap_or_default();
+            Obstacle { object, net, pad, process, through_hole, clearance_nm }
         })
         .collect())
 }
 
-/// Build material inside all supported closed Board Outline paths. Missing closure is an
-/// unavailable fill; an authored zone outline is not used as a substitute board boundary.
+/// Resolve the same closed components and nested cutouts used by DRC and fabrication.
 fn board_region(view: BoardView<'_>) -> Result<Regions, String> {
-    let layers: BTreeSet<_> = view.layers().into_iter().filter(|l| l.purpose == super::setup::LayerPurpose::Outline).map(|l| l.id).collect();
-    let mut paths = Vec::new();
-    for path in view.drawings().into_iter().filter(|d| d.closed && layers.contains(&d.layer)) {
-        let polygon = Regions::polygon(&path.points.iter().map(|p| [p.x_nm, p.y_nm]).collect::<Vec<_>>()).map_err(|e| e.to_string())?;
-        paths.push(polygon);
-    }
-    let result = Regions::union_all(&paths).map_err(|e| e.to_string())?;
-    if result.is_empty() {
+    let (stock, _) = view.outline_edges().closed_material()?;
+    if stock.is_empty() {
         return Err("Zone fill needs a closed Board Outline.".into());
     }
-    Ok(result)
+    Ok(stock)
+}
+
+/// Keep the simple-polygon fast path for zones with no internal cutouts.
+pub(super) fn zone_material(zone: &Zone) -> Result<Regions, String> {
+    if zone.holes.is_empty() {
+        return Regions::polygon(&zone.points.iter().map(|point| [point.x_nm, point.y_nm]).collect::<Vec<_>>()).map_err(|e| e.to_string());
+    }
+    super::zones::material(&zone.points, &zone.holes)
+}
+
+struct ZoneSources<'a> {
+    objects: &'a [Obstacle],
+    footprint_keepouts: &'a [PourKeepout],
 }
 
 /// Generate one zone against an immutable board and already completed higher-priority fills.
@@ -217,19 +277,26 @@ fn board_region(view: BoardView<'_>) -> Result<Regions, String> {
 fn zone_fill(
     view: BoardView<'_>,
     zone: &Zone,
-    board: &Regions,
-    objects: &[Obstacle],
+    inset: &Regions,
+    sources: &ZoneSources<'_>,
     fill: &mut Fill,
     memo: &Memo,
     canceled: Option<&AtomicBool>,
 ) -> Result<ZoneFill, String> {
+    let ZoneSources { objects, footprint_keepouts } = *sources;
     let rules = view.effective_rules().values;
     let clearance = zone.options.clearance_nm.unwrap_or(rules.clearance_nm).max(rules.clearance_nm) + CLEARANCE_RESERVE_NM;
-    let outline = Regions::polygon(&zone.points.iter().map(|p| [p.x_nm, p.y_nm]).collect::<Vec<_>>()).map_err(|e| e.to_string())?;
-    let inset = board.offset(-(rules.edge_clearance_nm + CLEARANCE_RESERVE_NM)).map_err(|e| e.to_string())?;
-    let base = clip(&outline, &inset, Operation::Intersection)?;
+    let outline = zone_material(zone)?;
+    let base = clip(&outline, inset, Operation::Intersection).map_err(|err| format!("clip zone to board: {err}"))?;
     let bounds = base.bounds_nm();
     let mut cuts = Vec::new();
+    for keepout in view.pour_keepouts().iter().chain(footprint_keepouts).filter(|area| area.layers.contains(&zone.layer)) {
+        check_cancel(canceled)?;
+        let region = super::zones::material(&keepout.points, &keepout.holes).map_err(|e| format!("{}: {e}", keepout.name))?;
+        if bounds.zip(region.bounds_nm()).is_some_and(|(stock, exclusion)| near(stock, exclusion, cuts::BOUND_RESERVE_NM)) {
+            cuts.push(Keepout::plane(region));
+        }
+    }
     for other in objects.iter().filter(|o| o.object.layers.contains(&zone.layer) && o.net != Some(zone.net)) {
         check_cancel(canceled)?;
         let margin = clearance.max(other.clearance_nm + CLEARANCE_RESERVE_NM);
@@ -237,7 +304,20 @@ fn zone_fill(
             cuts.push(Keepout::physical(&other.object.contour, margin, memo)?);
         }
     }
-    for other in fill.zones.iter().filter(|other| other.layer == zone.layer && other.net != zone.net) {
+    let peers: Vec<_> = view
+        .zones()
+        .iter()
+        .filter(|other| {
+            other.id != zone.id
+                && other.layer == zone.layer
+                && other.net != zone.net
+                && other.options.priority == zone.options.priority
+                && view.project().zone_net_state(other.net) == "active"
+        })
+        .collect();
+    // Equal-priority foreign outlines already reserve their full clearance below.
+    let peer_ids: std::collections::BTreeSet<_> = peers.iter().map(|z| z.id).collect();
+    for other in fill.zones.iter().filter(|other| other.layer == zone.layer && other.net != zone.net && !peer_ids.contains(&other.id)) {
         for island in &other.islands {
             check_cancel(canceled)?;
             let margin = clearance.max(other.clearance_nm);
@@ -246,53 +326,46 @@ fn zone_fill(
             {
                 continue;
             }
-            let expanded = island.region.offset(margin).map_err(|e| e.to_string())?;
+            let expanded = island.region.offset(margin).map_err(|e| format!("expanding zone {} for clearance: {e}", other.id))?;
             cuts::add_plane(&mut cuts, expanded, canceled)?;
         }
     }
-    for other in view.zones().iter().filter(|other| {
-        other.id != zone.id
-            && other.layer == zone.layer
-            && other.net != zone.net
-            && other.options.priority == zone.options.priority
-            && view.project().zone_net_state(other.net) == "active"
-    }) {
+    for other in peers {
         check_cancel(canceled)?;
-        let polygon = Regions::polygon(&other.points.iter().map(|p| [p.x_nm, p.y_nm]).collect::<Vec<_>>()).map_err(|e| e.to_string())?;
+        let polygon = zone_material(other)?;
         let pair_clearance = clearance.max(other.options.clearance_nm.unwrap_or(rules.clearance_nm) + CLEARANCE_RESERVE_NM);
         cuts.push(Keepout::plane(polygon.offset(pair_clearance).map_err(|e| e.to_string())?));
     }
     check_cancel(canceled)?;
-    let cuts = if zone.options.connection == Connection::Solid {
+    let mut thermals = Vec::new();
+    let scope = objects.iter().filter(|obstacle| obstacle.net == Some(zone.net) && obstacle.object.layers.contains(&zone.layer) && obstacle.pad);
+    for pad in scope {
+        let (connection, thermal_gap, spoke_width) = pad.process.resolve(&zone.options, pad.through_hole);
+        if connection == Connection::Solid {
+            continue;
+        }
+        let isolation_gap = if connection == Connection::None { rules.clearance_nm.max(pad.object.local_clearance_nm) } else { 0 };
+        let gap = thermal_gap.max(isolation_gap) + CLEARANCE_RESERVE_NM;
+        let b = pad.object.contour.bounds();
+        let angle_mdeg = pad.process.thermal_spoke_angle_mdeg.unwrap_or_default();
+        let extra = if angle_mdeg == 0 { 0 } else { spoke_width };
+        let reach = (b[2] - b[0]).max(b[3] - b[1]).ceil() + (gap + spoke_width + extra) as f64;
+        if !bounds.is_some_and(|stock| near(stock, b, reach)) {
+            continue;
+        }
+        check_cancel(canceled)?;
+        if connection == Connection::Thermal {
+            thermals.push(Thermal::new(&pad.object, spoke_width, thermal_gap, angle_mdeg, memo)?);
+        } else {
+            cuts.push(Keepout::physical(&pad.object.contour, gap, memo)?);
+        }
+    }
+    let cuts = if thermals.is_empty() {
         Cuts::new(cuts.into_iter().map(|cut| cut.region).collect())
     } else {
-        let gap =
-            zone.options.thermal_gap_nm.max(if zone.options.connection == Connection::None { rules.clearance_nm } else { 0 }) + CLEARANCE_RESERVE_NM;
-        let pads: Vec<_> = objects
-            .iter()
-            .filter(|o| o.net == Some(zone.net) && o.object.layers.contains(&zone.layer) && o.pad)
-            .filter(|o| {
-                let b = o.object.contour.bounds();
-                let reach = (b[2] - b[0]).max(b[3] - b[1]).ceil() + (gap + zone.options.spoke_width_nm) as f64;
-                bounds.is_some_and(|stock| near(stock, b, reach))
-            })
-            .collect();
-        if zone.options.connection == Connection::Thermal {
-            let mut thermals = Vec::with_capacity(pads.len());
-            for pad in pads {
-                check_cancel(canceled)?;
-                thermals.push(Thermal::new(&pad.object, zone.options.spoke_width_nm, zone.options.thermal_gap_nm, memo)?);
-            }
-            templates::thermal_cuts(&base, cuts, thermals, memo, canceled)?
-        } else {
-            for pad in pads {
-                check_cancel(canceled)?;
-                cuts.push(Keepout::physical(&pad.object.contour, gap, memo)?);
-            }
-            Cuts::new(cuts.into_iter().map(|cut| cut.region).collect())
-        }
+        templates::thermal_cuts(&base, cuts, thermals, memo, canceled)?
     };
-    let material = cuts.subtract(base, canceled)?;
+    let material = cuts.subtract_zone_clearances(base, canceled).map_err(|err| format!("subtract clearances: {err}"))?;
     let mut result =
         ZoneFill { id: zone.id, net: zone.net, layer: zone.layer, islands: Vec::new(), dropped: 0, removed: Vec::new(), clearance_nm: clearance };
     for island in material.islands() {
@@ -305,13 +378,7 @@ fn zone_fill(
             o.net == Some(zone.net) && o.object.layers.contains(&zone.layer) && near(bounds, o.object.contour.bounds(), cuts::BOUND_RESERVE_NM)
         }) {
             check_cancel(canceled)?;
-            let center = [object.object.at.x_nm, object.object.at.y_nm];
-            // The resolved center is interior to each physical pad, via or track contour.
-            // For boundary/partial contacts keep the exact positive-area intersection test.
-            if island.contains(center).map_err(|e| e.to_string())? == Some(true)
-                || (island.may_intersect_box(object.object.contour.bounds()).map_err(|e| e.to_string())?
-                    && !clip(&island, &region(&object.object.contour, 0)?, Operation::Intersection)?.is_empty())
-            {
+            if island_contacts_copper(&island, &object.object)? {
                 contacts.push(index);
             }
         }
@@ -319,7 +386,7 @@ fn zone_fill(
         if area_nm2 < zone.options.min_island_area_nm2 as f64 {
             result.dropped += 1;
             result.removed.push(RemovedIsland { reason: RemovalReason::MinimumArea, area_nm2, bounds_nm: bounds });
-            let items: Vec<_> = contacts.iter().filter(|i| objects[**i].pad).map(|i| objects[*i].object.name.clone()).collect();
+            let items: Vec<_> = contacts.iter().filter_map(|i| objects.get(*i).filter(|o| o.pad).map(|o| o.object.name.clone())).collect();
             if !items.is_empty() {
                 fill.problems.push(Problem {
                     kind: ProblemKind::RemovedIslandPads,
@@ -351,43 +418,56 @@ pub fn compute(view: BoardView<'_>) -> Result<Arc<Fill>, String> {
 /// operations. Aborted calculations return no partial physical connectivity or display mesh.
 fn compute_cancellable(view: BoardView<'_>, canceled: Option<&AtomicBool>, report: &mut dyn FnMut(usize)) -> Result<Arc<Fill>, String> {
     check_cancel(canceled)?;
-    view.require_linear_copper()?;
-    let lands = super::track::lands(view);
-    let (copper, members) = super::track::islands(&lands, view.tracks(), view.vias());
-    let geometry = BoardGeometry::from_islands(view, lands, copper.clone(), members.clone());
+    view.require_pad_group_drc_support()?;
+    view.require_no_teardrops()?;
+    let (geometry, copper, members) = BoardGeometry::try_with_physical_islands(view)?;
+    let root = |node: usize| geometry.items[node].island;
     let objects = obstacles(view, &geometry)?;
     let mut fill = Fill { board: view.target, zones: Vec::new(), problems: Vec::new(), copper, members };
     if view.zones().is_empty() {
-        join_contacts(&geometry, &mut fill, canceled)?;
+        join_contacts(&geometry.members, root, &mut fill, canceled)?;
         return Ok(Arc::new(fill));
     }
+    use super::footprint_rule_area::Restriction;
+    let footprint_keepouts: Vec<_> =
+        super::footprint_rule_area::placed(view, |area| area.disallow.contains(&Restriction::Pours))?.into_iter().map(|placed| placed.area).collect();
+    let sources = ZoneSources { objects: &objects, footprint_keepouts: &footprint_keepouts };
     let board = board_region(view)?;
+    let inset = std::cell::OnceCell::new();
     let memo = view.project().zone_geometry_memo();
     let mut zones: Vec<_> = view.zones().iter().collect();
     zones.sort_by_key(|z| (std::cmp::Reverse(z.options.priority), z.id));
+    let names = crate::nets::NetNames::new(view.project());
     for (index, zone) in zones.into_iter().enumerate() {
         check_cancel(canceled)?;
         if view.project().zone_net_state(zone.net) != "active" {
             fill.problems.push(Problem {
                 kind: ProblemKind::NetUnavailable,
                 zone: zone.id,
-                message: format!("Zone net is {}.", view.project().zone_net_state(zone.net)),
+                message: format!("Zone net is {}.", names.inactive_detail(zone.net)),
                 at: zone.points[0],
                 items: Vec::new(),
             });
         } else {
-            let result = zone_fill(view, zone, &board, &objects, &mut fill, &memo, canceled)?;
+            let inset = inset
+                .get_or_init(|| {
+                    let edge = view.effective_rules().values.edge_clearance_nm + CLEARANCE_RESERVE_NM;
+                    board.offset(-edge).map_err(|e| e.to_string())
+                })
+                .as_ref()
+                .map_err(Clone::clone)?;
+            let result = zone_fill(view, zone, inset, &sources, &mut fill, &memo, canceled).map_err(|err| format!("Zone {}: {err}", zone.id))?;
             fill.zones.push(result);
         }
         report(index + 1);
     }
-    join_contacts(&geometry, &mut fill, canceled)?;
+    join_contacts(&geometry.members, root, &mut fill, canceled)?;
     Ok(Arc::new(fill))
 }
 
 /// Merge physical roots through actual retained fill regions, including overlaps between
 /// zones. Each region is its own node; sharing a zone UUID alone never joins disconnected islands.
-fn join_contacts(geometry: &BoardGeometry, fill: &mut Fill, canceled: Option<&AtomicBool>) -> Result<(), String> {
+fn join_contacts(members: &[Vec<usize>], island_of: impl Fn(usize) -> usize, fill: &mut Fill, canceled: Option<&AtomicBool>) -> Result<(), String> {
     let islands: Vec<_> = fill.zones.iter().flat_map(|z| z.islands.iter().map(move |i| (z, i))).collect();
     let base = fill.members.len();
     let mut parent: Vec<_> = (0..base + islands.len()).collect();
@@ -405,22 +485,30 @@ fn join_contacts(geometry: &BoardGeometry, fill: &mut Fill, canceled: Option<&At
     }
     // Preserve existing direct-pad physical contacts as well as legacy routed roots. The
     // fill's node membership can then serve the same short checker without a second contact pass.
-    for nodes in &geometry.members {
+    for nodes in members {
         if let Some(first) = nodes.first() {
             for other in &nodes[1..] {
-                join(&mut parent, geometry.items[*first].island, geometry.items[*other].island);
+                join(&mut parent, island_of(*first), island_of(*other));
             }
         }
     }
     for (index, (_, island)) in islands.iter().enumerate() {
         for object in &island.contacts {
-            join(&mut parent, base + index, geometry.items[*object].island);
+            let root = island_of(*object);
+            if root >= base {
+                return Err("zone island contact has no physical copper root".into());
+            }
+            join(&mut parent, base + index, root);
         }
     }
     for i in 0..islands.len() {
         for j in i + 1..islands.len() {
             check_cancel(canceled)?;
-            if islands[i].0.layer == islands[j].0.layer && !clip(&islands[i].1.region, &islands[j].1.region, Operation::Intersection)?.is_empty() {
+            if islands[i].0.layer == islands[j].0.layer
+                && !clip(&islands[i].1.region, &islands[j].1.region, Operation::Intersection)
+                    .map_err(|err| format!("Join zones {} and {}: {err}", islands[i].0.id, islands[j].0.id))?
+                    .is_empty()
+            {
                 join(&mut parent, base + i, base + j);
             }
         }
@@ -431,7 +519,9 @@ fn join_contacts(geometry: &BoardGeometry, fill: &mut Fill, canceled: Option<&At
         let next = canonical.len();
         canonical.entry(*root).or_insert(next);
     }
-    for value in fill.copper.pads.values_mut().chain(fill.copper.tracks.values_mut()).chain(fill.copper.vias.values_mut()) {
+    for value in
+        fill.copper.pads.values_mut().chain(fill.copper.tracks.values_mut()).chain(fill.copper.vias.values_mut()).chain(fill.copper.arcs.values_mut())
+    {
         *value = canonical[&roots[*value]];
     }
     let mut merged = vec![Vec::new(); canonical.len()];
@@ -451,7 +541,7 @@ fn check_cancel(canceled: Option<&AtomicBool>) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 /// Check the current analytic fill against diagnostic thresholds and source contours. A
 /// stricter check never regenerates the material with different geometry or effective rules.
@@ -485,11 +575,20 @@ pub(super) fn diagnostics_with_fill(view: BoardView<'_>, geometry: &BoardGeometr
     if view.zones().is_empty() {
         return (view.filled_zones().and_then(Result::ok), Vec::new());
     }
-    let mut captured = None;
-    let inspect = |captured: &mut Option<Arc<Fill>>| -> Result<Vec<Problem>, String> {
-        let filled = view.fill_for_check()?;
-        *captured = Some(filled.clone());
-        let mut problems = filled.problems.clone();
+    match view.fill_for_check() {
+        Ok(fill) => {
+            let problems = diagnostics_for_fill(view, geometry, rules, &fill);
+            (Some(fill), problems)
+        }
+        Err(message) => (None, unavailable(view, message)),
+    }
+}
+
+/// Check the fill already captured by the caller. This never reads, claims or populates a
+/// live fill slot, and it keeps a diagnostic failure distinct from absent conductive copper.
+pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry, rules: super::rules::Values, fill: &Fill) -> Vec<Problem> {
+    let inspect = || -> Result<Vec<Problem>, String> {
+        let mut problems = fill.problems.clone();
         // A successful, source-matched pour has already applied the authoring clearance
         // and edge inset, including the numerical reserve. Repeat the geometric checks only
         // where a request asks for more than the corresponding cuts guaranteed.
@@ -498,7 +597,7 @@ pub(super) fn diagnostics_with_fill(view: BoardView<'_>, geometry: &BoardGeometr
         let inset = (rules.edge_clearance_nm > authored_rules.edge_clearance_nm)
             .then(|| board_region(view)?.offset(-rules.edge_clearance_nm).map_err(|e| e.to_string()))
             .transpose()?;
-        for (index, zone) in filled.zones.iter().enumerate() {
+        for (index, zone) in fill.zones.iter().enumerate() {
             let authored = view.zones().iter().find(|z| z.id == zone.id).ok_or("Missing authored fill zone")?;
             for island in &zone.islands {
                 if let Some(inset) = &inset
@@ -515,7 +614,7 @@ pub(super) fn diagnostics_with_fill(view: BoardView<'_>, geometry: &BoardGeometr
                 // Check in the same deterministic priority order used to build the cuts.
                 // Expanding the earlier plane also avoids offsetting a more complex low-priority
                 // island that was already carved around that plane.
-                for other in filled.zones.iter().skip(index + 1).filter(|other| other.net != zone.net && other.layer == zone.layer) {
+                for other in fill.zones.iter().skip(index + 1).filter(|other| other.net != zone.net && other.layer == zone.layer) {
                     let guaranteed = zone.clearance_nm.max(other.clearance_nm);
                     if rules.clearance_nm <= guaranteed - CLEARANCE_RESERVE_NM {
                         continue;
@@ -537,9 +636,8 @@ pub(super) fn diagnostics_with_fill(view: BoardView<'_>, geometry: &BoardGeometr
                     let guaranteed = other.clearance_nm.max(zone.clearance_nm - CLEARANCE_RESERVE_NM);
                     if rules.clearance_nm > guaranteed
                         && near(bounds, other.object.contour.bounds(), rules.clearance_nm as f64 + cuts::BOUND_RESERVE_NM)
-                        && !clip(&island.region, &region(&other.object.contour, rules.clearance_nm)?, Operation::Intersection)
+                        && intersects_copper(&island.region, &other.object.contour, rules.clearance_nm)
                             .map_err(|e| format!("Could not check clearance to {}: {e}", other.object.name))?
-                            .is_empty()
                     {
                         problems.push(Problem {
                             kind: ProblemKind::Clearance,
@@ -554,11 +652,7 @@ pub(super) fn diagnostics_with_fill(view: BoardView<'_>, geometry: &BoardGeometr
         }
         Ok(problems)
     };
-    let problems = match inspect(&mut captured) {
-        Ok(problems) => problems,
-        Err(message) => unavailable(view, message),
-    };
-    (captured, problems)
+    inspect().unwrap_or_else(|message| unavailable(view, message))
 }
 
 /// Associate a valid-source calculation failure with authored zone intent, without inventing copper.

@@ -49,6 +49,12 @@ pub(crate) struct CourtyardDraft {
 }
 
 impl CourtyardDraft {
+    /// The dialog's Cancel target `courtyard_generate:<document>:cancel`, which
+    /// `editor.inspect` reports as its dismiss.
+    pub(crate) fn dismiss_target(&self) -> String {
+        format!("courtyard_generate:{}:cancel", self.document)
+    }
+
     /// Capture the active footprint document, pane and revision so background changes cannot
     /// misdirect the generation transaction.
     pub(super) fn new(document: u64, view: crate::ViewId, doc: &Document) -> Self {
@@ -312,6 +318,8 @@ impl Document {
     /// polygon is selected. Returns `true` when it rendered the panel.
     pub(super) fn courtyard_outline_inspector(&mut self, ui: &mut Ui, object_id: u64, expanded: bool) -> bool {
         let snapshot = self.session.snapshot();
+        let view = self.bound_view.map_or(0, |view| view.0);
+        let scope = format!("definition_properties:{view}:{}:{object_id}", snapshot.unit);
         let Some(primitive) = snapshot.objects.get(&object_id) else {
             return false;
         };
@@ -356,12 +364,19 @@ impl Document {
         let mut regenerate = false;
 
         if let Some(draft) = self.draft.as_mut() {
-            enter_apply |= draft.show_courtyard_stroke(ui);
+            enter_apply |= draft.show_courtyard_stroke(ui, &scope);
         }
 
         let pending = self.pending();
         ui.add_enabled_ui(!pending, |ui| {
-            properties::choice(ui, "Vertex", egui::Id::unique(("courtyard_vertex", object_id)), &mut chosen, &option_refs);
+            properties::named_choice(
+                ui,
+                "Vertex",
+                egui::Id::unique(("courtyard_vertex", object_id)),
+                &mut chosen,
+                &option_refs,
+                &format!("{scope}:vertex"),
+            );
         });
         if !pending {
             if chosen.is_empty() {
@@ -376,15 +391,15 @@ impl Document {
 
         let apply_payload = if let Some(draft) = self.draft.as_mut() {
             if expanded {
-                draft.show_courtyard_purpose(ui);
+                draft.show_courtyard_purpose(ui, &scope);
                 properties::section(ui, "All vertices");
                 for i in 0..count {
-                    if draft.show_courtyard_vertex_row(ui, i) {
+                    if draft.show_courtyard_vertex_row(ui, i, &scope) {
                         enter_apply = true;
                     }
                 }
             } else if let Some(vertex_index) = selected_vertex {
-                if draft.show_courtyard_vertex(ui, vertex_index) {
+                if draft.show_courtyard_vertex(ui, vertex_index, &scope) {
                     enter_apply = true;
                 }
             } else {
@@ -393,19 +408,29 @@ impl Document {
             let dirty = draft.dirty();
             let mut apply_clicked = false;
             ui.horizontal(|ui| {
-                add_vertex = controls::enabled_button(ui, !dirty && selected_vertex.is_some() && count < courtyard::MAX_VERTICES, "Add vertex")
-                    .on_hover_text("Insert a vertex at the midpoint of the next edge, on the nanometre grid")
-                    .clicked();
-                remove_vertex = controls::enabled_button(ui, !dirty && selected_vertex.is_some() && count > courtyard::MIN_VERTICES, "Remove vertex")
-                    .on_hover_text("Remove the selected vertex (Backspace)")
-                    .clicked();
+                add_vertex = controls::named_button(
+                    ui,
+                    !dirty && selected_vertex.is_some() && count < courtyard::MAX_VERTICES,
+                    "Add vertex",
+                    format!("{scope}:add_vertex"),
+                )
+                .on_hover_text("Insert a vertex at the midpoint of the next edge, on the nanometre grid")
+                .clicked();
+                remove_vertex = controls::named_button(
+                    ui,
+                    !dirty && selected_vertex.is_some() && count > courtyard::MIN_VERTICES,
+                    "Remove vertex",
+                    format!("{scope}:remove_vertex"),
+                )
+                .on_hover_text("Remove the selected vertex (Backspace)")
+                .clicked();
             });
             ui.horizontal(|ui| {
-                regenerate = controls::enabled_button(ui, !dirty, "Regenerate…").clicked();
+                regenerate = controls::named_button(ui, !dirty, "Regenerate…", format!("{scope}:regenerate")).clicked();
             });
             ui.horizontal(|ui| {
-                apply_clicked = controls::enabled_button(ui, dirty, "Apply").clicked() || (enter_apply && dirty);
-                reset_clicked = controls::button(ui, "Reset").clicked();
+                apply_clicked = controls::named_button(ui, dirty, "Apply", format!("{scope}:apply")).clicked() || (enter_apply && dirty);
+                reset_clicked = controls::named_button(ui, true, "Reset", format!("{scope}:reset")).clicked();
             });
             apply_clicked.then(|| (draft.revision, draft.action()))
         } else {
@@ -455,21 +480,23 @@ impl PcbApp {
     /// Generate a closed courtyard polygon from the footprint's pads and optional body graphics.
     /// Applies to the captured definition/view/revision; Cancel or Escape leaves the document untouched.
     pub(crate) fn library_courtyard_dialog(&mut self, ctx: &Context, mut draft: Box<CourtyardDraft>) {
+        let scope = format!("courtyard_generate:{}", draft.document);
         let mut apply = false;
         let mut cancel = false;
         let dismissed = shell::dialog(ctx, "library_courtyard", "Generate Courtyard", |ui| {
             let prev_source = draft.source.clone();
-            properties::choice(
+            properties::named_choice(
                 ui,
                 "Source",
                 egui::Id::unique("courtyard_source"),
                 &mut draft.source,
                 &[("pads_and_body", "Pads and body".into()), ("pads_only", "Pads only".into())],
+                &format!("{scope}:source"),
             );
             if draft.source != prev_source {
                 draft.error = None;
             }
-            let clearance_resp = properties::text(ui, "Clearance (mm)", &mut draft.clearance);
+            let clearance_resp = properties::named_text(ui, "Clearance (mm)", &mut draft.clearance, format!("{scope}:clearance"));
             if clearance_resp.changed() {
                 draft.error = None;
             }
@@ -481,13 +508,15 @@ impl PcbApp {
                 // label column width used by `properties::field`/`choice`.
                 ui.add_space(72.0 + ui.spacing().item_spacing.x);
                 for (value, label, tip) in CLEARANCE_PRESETS {
-                    if controls::small_button(ui, label).on_hover_text(tip).clicked() {
+                    let response = controls::small_button(ui, label).on_hover_text(tip);
+                    pcbcraft_chrome::automation::publish(ui, &response, format!("{scope}:clearance:preset:{value}"));
+                    if response.clicked() {
                         draft.clearance = value.into();
                         draft.error = None;
                     }
                 }
             });
-            let stroke_resp = properties::text(ui, "Stroke (mm)", &mut draft.stroke);
+            let stroke_resp = properties::named_text(ui, "Stroke (mm)", &mut draft.stroke, format!("{scope}:stroke"));
             if stroke_resp.changed() {
                 draft.error = None;
             }
@@ -496,7 +525,7 @@ impl PcbApp {
             }
             if draft.has_existing {
                 let prev_replace = draft.replace_existing;
-                controls::checkbox(ui, &mut draft.replace_existing, "Replace existing courtyard");
+                controls::named_checkbox(ui, &mut draft.replace_existing, "Replace existing courtyard", format!("{scope}:replace"));
                 if draft.replace_existing != prev_replace {
                     draft.error = None;
                 }
@@ -523,8 +552,8 @@ impl PcbApp {
                 (None, None) => {}
             }
             ui.horizontal(|ui| {
-                apply |= controls::button(ui, "Generate").clicked();
-                cancel = controls::button(ui, "Cancel").clicked();
+                apply |= controls::named_button(ui, true, "Generate", format!("{scope}:generate")).clicked();
+                cancel = controls::named_button(ui, true, "Cancel", draft.dismiss_target()).clicked();
             });
         });
         if apply {
@@ -1274,8 +1303,10 @@ mod tests {
                             corner_radius_nm: 0,
                             drill_nm: None,
                             plated_slot: None,
+                            machining: Vec::new(),
                             opposite_copper: None,
                             pad_stack: None,
+                            process: None,
                         },
                     },
                 },
@@ -2472,8 +2503,10 @@ mod tests {
                         corner_radius_nm: 0,
                         drill_nm: None,
                         plated_slot: None,
+                        machining: Vec::new(),
                         opposite_copper: None,
                         pad_stack: None,
+                        process: None,
                     },
                 });
             }

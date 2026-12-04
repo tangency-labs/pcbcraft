@@ -418,7 +418,7 @@ impl PcbApp {
             }
             ui.horizontal(|ui| {
                 apply = pcbcraft_chrome::controls::button(ui, "Paste").clicked();
-                cancel = pcbcraft_chrome::controls::button(ui, "Cancel").clicked();
+                cancel = pcbcraft_chrome::controls::named_button(ui, true, "Cancel", crate::dialog_target!("paste_options", "cancel")).clicked();
             });
         });
         if apply {
@@ -489,6 +489,7 @@ impl PcbApp {
             ui,
             &candidate,
             self.session.revision(),
+            self.views.active.id(),
             &mut self.views.active.camera,
             &mut self.views.active.schematic.overlap_cache,
             None,

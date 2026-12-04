@@ -7,6 +7,7 @@ use pcbcraft_chrome::{Tokens, board, grid, workspace};
 use pcbcraft_engine::{
     authoring::Primitive,
     board::definition::{self as foot, CopperBinding, GraphicPurpose, PadShape},
+    library_graphics::{Fill, Graphic, LetteringFills},
     schematic::{ElectricalType, Point, TextAlign},
 };
 
@@ -30,6 +31,7 @@ pub(super) enum Place {
     Text,
     Arc,
     Polyline,
+    PolygonPad,
     Courtyard,
 }
 #[derive(Clone, Debug, Default)]
@@ -57,6 +59,7 @@ pub(super) enum Tool {
         initial: std::collections::BTreeSet<u64>,
     },
     Polyline {
+        kind: Place,
         points: Vec<Point>,
         revision: u64,
     },
@@ -190,7 +193,7 @@ fn points(primitive: &Primitive) -> Vec<Point> {
         ],
         Primitive::Polyline { points } => points.clone(),
         Primitive::Pad { pad } => {
-            let mut points = mounting_land(pad).map_or_else(|| vec![pad.center], |land| land.corners.to_vec());
+            let mut points = mounting_land(pad).map_or_else(|| vec![pad.center], |land| land.bounds_points().to_vec());
             if let Some(diameter) = pad.drill_nm {
                 let radius = (diameter + 1) / 2;
                 points.extend([-radius, radius].map(|delta| Point { x_nm: pad.center.x_nm + delta, y_nm: pad.center.y_nm + delta }));
@@ -232,7 +235,9 @@ impl Document {
             }
             let object = *object;
             let revision = *revision;
-            if let Some(points) = pcbcraft_chrome::menu::context(response, |ui| action.show(ui)).and_then(|popup| popup.inner)
+            let view = self.bound_view.map_or(0, |view| view.0);
+            let scope = format!("canvas_menu:{view}:definition:{object}");
+            if let Some(points) = pcbcraft_chrome::menu::named_context(response, scope, |ui| action.show(ui)).and_then(|popup| popup.inner)
                 && let Some(path) = item.objects.get(&object).and_then(DefinitionPath::of)
             {
                 let result = self.execute(revision, Action::Replace { object, primitive: path.replace(points) });
@@ -282,6 +287,19 @@ impl Document {
         self.tool = Tool::Draw { kind, start: None, revision: self.session.revision() };
         self.error = None;
     }
+    /// Finish one path with its original revision. A polygon pad closes as copper and
+    /// receives the next free number through the same insertion path as a rectangular pad.
+    fn finish_polyline(&mut self, kind: Place, points: Vec<Point>, closed: bool, revision: u64) -> Result<(), String> {
+        let primitive = if kind == Place::PolygonPad {
+            let snapshot = self.session.snapshot();
+            let number = pcbcraft_engine::authoring::next_number(&snapshot, "0")?;
+            Primitive::Pad { pad: foot::RectPad::polygon(number, &points)? }
+        } else {
+            graphic_object(points, closed, self.session.snapshot().kind, self.drawing_purpose, self.drawing_stroke_nm, self.drawing_fill)
+        };
+        self.execute(revision, Action::Insert { primitive })
+    }
+
     /// Keep drawing, modification, clipboard/arrays and physical drawing defaults on the shared ribbon.
     pub(super) fn tools(&mut self, ui: &mut Ui) {
         use workspace::{RibbonTool, ToolIcon as Icon};
@@ -303,6 +321,7 @@ impl Document {
             (Some(Place::Text), "Text", Icon::Text),
         ];
         if item.kind == Kind::Footprint {
+            tools.push((Some(Place::PolygonPad), "Polygon pad", Icon::Pad));
             tools.push((Some(Place::NonPlatedHole), "Non-plated hole", Icon::Circle));
         }
         let buttons = tools
@@ -316,7 +335,7 @@ impl Document {
                 active: match (&self.tool, kind) {
                     (Tool::Select, None) => true,
                     (Tool::Draw { kind: a, .. }, Some(b)) => a == b,
-                    (Tool::Polyline { .. }, Some(Place::Polyline)) => true,
+                    (Tool::Polyline { kind: a, .. }, Some(b)) => a == b,
                     _ => false,
                 },
                 menu_check: Some(CheckKind::Choice),
@@ -402,8 +421,13 @@ impl Document {
                             Fill::Background => "Background fill",
                         })
                         .show_ui(ui, |ui| {
-                            for (value, label) in [(Fill::None, "Unfilled"), (Fill::Solid, "Solid fill"), (Fill::Background, "Background fill")] {
-                                ui.selectable_value(&mut self.drawing_fill, value, label);
+                            // Name the intended use of each fill, Background above all for symbol bodies (#732).
+                            for (value, label, tip) in [
+                                (Fill::None, "Unfilled", "Outline only"),
+                                (Fill::Solid, "Solid fill", "Filled with the drawing ink, for small marks such as arrows and dots"),
+                                (Fill::Background, "Background fill", "Filled with the symbol body colour; use this for symbol bodies"),
+                            ] {
+                                ui.selectable_value(&mut self.drawing_fill, value, label).on_hover_text(tip);
                             }
                         })
                         .response
@@ -454,7 +478,8 @@ impl Document {
             }
         }
     }
-    /// Navigation and panel visibility stay local to this definition, as do its grid and camera.
+    /// Navigation, panel visibility and the per-kind display toggle (Courtyard layer for footprints,
+    /// Pin types for symbols) stay local to this definition, as do its grid and camera.
     pub(super) fn view_tools(&mut self, ui: &mut Ui) {
         use workspace::{RibbonTool, ToolIcon as Icon};
         let mut entries = vec![
@@ -464,6 +489,8 @@ impl Document {
         ];
         if self.session.snapshot().kind == Kind::Footprint {
             entries.push((Icon::Rectangle, "Courtyard layer", "Courtyard layer", self.show_courtyard));
+        } else {
+            entries.push((Icon::Pin, "Pin types", "Pin types", self.show_pin_types));
         }
         let tools: Vec<_> = entries
             .into_iter()
@@ -482,7 +509,8 @@ impl Document {
                 0 => self.camera.request_fit(),
                 1 => self.collapsed[0] ^= true,
                 2 => self.collapsed[1] ^= true,
-                _ => self.set_show_courtyard(!self.show_courtyard),
+                _ if self.session.snapshot().kind == Kind::Footprint => self.set_show_courtyard(!self.show_courtyard),
+                _ => self.show_pin_types ^= true,
             }
         }
         workspace::ribbon_separator(ui);
@@ -712,31 +740,44 @@ impl Document {
         }
         primitive(item, kind, start, end)
     }
-    /// Preview the library's generated reference using default physical silkscreen settings.
-    /// Authoring revisions invalidate the paths, while zoom and pan only reproject them.
-    fn reference_preview(&mut self, item: &Item) -> Option<std::sync::Arc<[Vec<Point>]>> {
+    /// Preview the library's generated reference using default physical silkscreen settings:
+    /// the whole text, unclipped, so it is easy to position, and whether the default pad
+    /// clearance would trim it (#613). Authoring revisions invalidate the result, while zoom and
+    /// pan only reproject it. `None` when the item generates no reference.
+    pub(super) fn reference_preview(&mut self, item: &Item) -> Option<(std::sync::Arc<[Vec<Point>]>, bool)> {
         item.reference_font.as_ref()?;
         let revision = self.session.revision();
-        if let Some((cached, paths)) = &self.reference_preview
+        if let Some((cached, paths, trimmed)) = &self.reference_preview
             && *cached == revision
         {
-            return Some(paths.clone());
+            return Some((paths.clone(), *trimmed));
         }
         let definition = item.footprint().ok()?;
-        let paths: std::sync::Arc<[_]> =
-            definition.reference_paths("REF", Default::default(), pcbcraft_engine::board::DEFAULT_REFERENCE_OFFSET).into();
-        self.reference_preview = Some((revision, paths.clone()));
-        Some(paths)
+        let (paths, trimmed) = definition.reference_preview("REF", Default::default(), pcbcraft_engine::board::DEFAULT_REFERENCE_OFFSET);
+        let paths: std::sync::Arc<[_]> = paths.into();
+        self.reference_preview = Some((revision, paths.clone(), trimmed));
+        Some((paths, trimmed))
     }
 
     /// Navigate and edit the focused pane through revision-checked transactions. Directional
     /// boxes, modifier selection, clipboard placement and repeated drawing share stable IDs.
     /// The grid is painted with `grid`'s opacity and style in the colour of [`grid_ink`].
     pub(super) fn canvas(&mut self, ui: &mut Ui, area: Rect, covered: [Rect; 2], navigation: Navigation, grid: (u8, grid::Style), active: bool) {
-        use pcbcraft_engine::library_graphics::{Fill, Geometry, Graphic};
         let item = self.session.snapshot();
-        let reference = self.reference_preview(&item);
+        let reference = self.reference_preview(&item).map(|(paths, _)| paths);
+        let revision = self.session.revision();
+        if self.user_artwork_paths.as_ref().is_none_or(|(cached, _)| *cached != revision) {
+            let paths =
+                pcbcraft_engine::board::user_artwork::paths(&item.layer_artwork, &item.fields, None, |_| true).map(|(_, path)| path).collect();
+            self.user_artwork_paths = Some((revision, paths));
+        }
         let t = Tokens::get();
+        // The bar counts as a card: pointer input and Fit stay clear of it. A drawing has no Zoom
+        // to selection, so the bar steps the zoom and fits.
+        let cards = [&covered[..], &self.host_cards].concat();
+        let bar = pcbcraft_chrome::canvas_navigation::layout(workspace::catalog::uncovered(area, &cards), false);
+        let covered = [covered[0], covered[1], bar.rect];
+        self.navigation_bar = Some(bar);
         let response = ui.interact(area, ui.scope_id().with("library_canvas"), egui::Sense::click_and_drag());
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::GenericContainer, ui.is_enabled(), "Library canvas"));
         if !ui.input(|i| i.focused) {
@@ -753,10 +794,28 @@ impl Document {
                     && ui.ctx().layer_id_at(p).is_none_or(|layer| layer.order == egui::Order::Background)
             });
         self.camera.set_uncovered(area, workspace::catalog::uncovered(area, &covered));
-        let extents = item.objects.values().flat_map(points).chain(reference.iter().flat_map(|paths| paths.iter().flatten().copied()));
+        let labelled = item.kind == Kind::Symbol && self.show_pin_types;
+        let labels = item.objects.values().filter(|_| labelled).flat_map(|primitive| pin_type_label_extent(ui, primitive)).flatten();
+        let extents = item
+            .objects
+            .values()
+            .flat_map(points)
+            .chain(reference.iter().flat_map(|paths| paths.iter().flatten().copied()))
+            .chain(labels)
+            .chain(self.user_artwork_paths.iter().flat_map(|(_, paths)| paths).flat_map(|path| path.points.iter().copied()));
+        let extents = extents.chain(item.outline_cutouts.iter().chain(&item.outline_segments).flatten().copied());
+        let extents = extents.chain(item.rule_areas.iter().flat_map(|rule| rule.rings()).flatten().copied());
+        let extents = extents.chain(item.mechanical_slots.iter().filter_map(|slot| slot.resolve(slot.center, 0, false)).flat_map(|slot| {
+            let r = (slot.width_nm() + 1) / 2;
+            slot.cap_centres()
+                .into_iter()
+                .flat_map(move |p| [Point { x_nm: p.x_nm - r, y_nm: p.y_nm - r }, Point { x_nm: p.x_nm + r, y_nm: p.y_nm + r }])
+        }));
+        let extents = extents.chain(self.reference_images.extents(&item));
         self.camera.navigate_definition(&response, area, extents, over, navigation);
         let painter = ui.ctx().layer_painter(egui::LayerId::background()).with_clip_rect(area);
         painter.rect_filled(area, 0, if item.kind == Kind::Symbol { t.canvas } else { t.board_canvas });
+        self.reference_images.paint(&item, &painter, &self.camera, area);
         let origin = self.camera.screen(Point { x_nm: 0, y_nm: 0 }, area);
         if let Some(color) = grid::color(grid_ink(item.kind), grid.0) {
             grid::paint_style(&painter, area, origin, self.camera.snap_step(), color, grid.1);
@@ -767,19 +826,6 @@ impl Document {
             || ui.input(|input| input.key_pressed(egui::Key::Escape) || input.pointer.secondary_pressed()));
         let cancelled_path = path_cancelled.then(|| std::mem::take(&mut self.tool));
         self.show_vertex_menu(&response, &item, area, over && !path_cancelled, active && ui.is_enabled());
-        let drawing_fill = self.drawing_fill;
-        let graphic_object = |points: Vec<Point>, closed: bool, purpose, stroke_nm| {
-            let graphic = Graphic {
-                geometry: Geometry::Polyline { points, closed },
-                stroke_nm,
-                fill: if closed && item.kind == Kind::Symbol { drawing_fill } else { Fill::None },
-            };
-            if item.kind == Kind::Symbol {
-                Primitive::Graphic { graphic }
-            } else {
-                Primitive::Artwork { artwork: foot::Artwork { purpose, graphic } }
-            }
-        };
         let show_courtyard = self.show_courtyard;
         let visible = |p: &Primitive| show_courtyard || !pcbcraft_engine::authoring::courtyard::is_courtyard_primitive(p);
         if over && !path_cancelled && response.drag_started() && selecting_at_start && matches!(self.tool, Tool::Select) && !self.pending() {
@@ -916,7 +962,7 @@ impl Document {
                     if points.last() != Some(&at) {
                         points.push(at);
                     }
-                    vec![graphic_object(points, false, self.drawing_purpose, self.drawing_stroke_nm)]
+                    vec![graphic_object(points, false, item.kind, self.drawing_purpose, self.drawing_stroke_nm, self.drawing_fill)]
                 }
                 _ => Vec::new(),
             };
@@ -1080,26 +1126,30 @@ impl Document {
                             Ok(())
                         }
                     }
-                    Tool::Draw { kind: Place::Polyline, revision, .. } => {
-                        self.tool = Tool::Polyline { points: vec![at], revision };
+                    Tool::Draw { kind: kind @ (Place::Polyline | Place::PolygonPad), revision, .. } => {
+                        self.tool = Tool::Polyline { kind, points: vec![at], revision };
                         Ok(())
                     }
-                    Tool::Polyline { mut points, revision } => {
+                    Tool::Polyline { kind, mut points, revision } => {
                         let closed = points.len() >= 3 && points.first() == Some(&at);
                         if points.last() != Some(&at) && !closed {
                             points.push(at);
                         }
                         if closed || response.double_clicked() {
-                            let result = self.execute(
-                                revision,
-                                Action::Insert { primitive: graphic_object(points, closed, self.drawing_purpose, self.drawing_stroke_nm) },
-                            );
-                            if result.is_ok() {
-                                self.tool = Tool::Draw { kind: Place::Polyline, start: None, revision: self.session.revision() };
+                            match self.finish_polyline(kind, points.clone(), closed, revision) {
+                                Ok(()) => {
+                                    self.tool = Tool::Draw { kind, start: None, revision: self.session.revision() };
+                                    Ok(())
+                                }
+                                Err(error) if kind == Place::PolygonPad && revision == self.session.revision() => {
+                                    self.tool = Tool::Polyline { kind, points, revision };
+                                    self.error = Some(error);
+                                    Ok(())
+                                }
+                                Err(error) => Err(error),
                             }
-                            result
                         } else {
-                            self.tool = Tool::Polyline { points, revision };
+                            self.tool = Tool::Polyline { kind, points, revision };
                             Ok(())
                         }
                     }
@@ -1203,6 +1253,13 @@ impl Document {
                     egui::Key::V if modifiers.command => self.paste(ui.ctx()),
                     egui::Key::D if modifiers.command => self.duplicate(),
                     egui::Key::Delete if selecting => self.delete(),
+                    egui::Key::Backspace
+                        if modifiers.is_none()
+                            && let Tool::Polyline { kind: Place::PolygonPad, points, .. } = &mut self.tool =>
+                    {
+                        points.pop();
+                        self.error = None;
+                    }
                     egui::Key::Backspace if selecting && !backspace_blocked && modifiers.is_none() => self.backspace_in_select(),
                     _ => {}
                 }
@@ -1215,14 +1272,11 @@ impl Document {
             }
             if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 match self.tool.clone() {
-                    Tool::Polyline { points, revision } => {
-                        if let Err(error) = self.execute(
-                            revision,
-                            Action::Insert { primitive: graphic_object(points, false, self.drawing_purpose, self.drawing_stroke_nm) },
-                        ) {
-                            self.error = Some(error);
-                        }
-                    }
+                    Tool::Polyline { kind, points, revision } => match self.finish_polyline(kind, points, false, revision) {
+                        Ok(()) if kind == Place::PolygonPad => self.tool = Tool::Draw { kind, start: None, revision: self.session.revision() },
+                        Ok(()) => (),
+                        Err(error) => self.error = Some(error),
+                    },
                     Tool::Courtyard { points, revision } => {
                         match pcbcraft_engine::authoring::courtyard::make_courtyard_polygon(points, self.drawing_stroke_nm)
                             .and_then(|primitive| self.execute(revision, Action::Insert { primitive }))
@@ -1238,43 +1292,62 @@ impl Document {
                 }
             }
         }
-        // Body fills stay behind terminal labels regardless of insertion order.
-        // Courtyard primitives render on their own layer pass above body/copper when enabled.
-        let is_courtyard = |p: &&Primitive| pcbcraft_engine::authoring::courtyard::is_courtyard_primitive(p);
-        let filled = |p: &&Primitive| matches!(p, Primitive::Graphic { graphic } if graphic.fill != Fill::None);
-        let objects = item
+        // Resize previews occupy their original slot. Other previews replace hidden objects
+        // and paint above committed fills, before any lettering.
+        let resized_in_place = resizing.filter(|_| preview.len() == 1);
+        let is_courtyard = pcbcraft_engine::authoring::courtyard::is_courtyard_primitive;
+        let shown: Vec<_> = item
             .objects
             .iter()
-            .filter(|(_, p)| !is_courtyard(p) && filled(p))
-            .chain(item.objects.iter().filter(|(_, p)| !is_courtyard(p) && !filled(p)));
-        let is_moving = |id: &u64| replaced.contains(id);
-        // A resize preview replaces exactly one object, so it is painted in that object's place
-        // and keeps the fill ordering; only its handles go to the foreground below.
-        let resized_in_place = resizing.filter(|_| preview.len() == 1);
-        for (id, p) in objects {
-            if resized_in_place == Some(*id) {
-                paint(&painter, &preview[0], &self.camera, area, true);
-            } else if (path_preview != Some(*id) && !is_moving(id)) || preview.is_empty() {
-                paint(&painter, p, &self.camera, area, self.selection.contains(id));
-                if self.selected == Some(*id)
-                    && let Some(path) = DefinitionPath::of(p)
-                {
-                    board::drawing_vertices(&painter, path.outline().points.iter().map(|point| self.camera.screen(*point, area)));
+            .filter_map(|(&id, primitive)| {
+                if !self.show_courtyard && is_courtyard(primitive) {
+                    return None;
                 }
-            }
-        }
-        if self.show_courtyard {
-            for (id, p) in item.objects.iter().filter(|(_, p)| is_courtyard(p)) {
-                if !is_moving(id) || preview.is_empty() {
-                    paint(&painter, p, &self.camera, area, self.selection.contains(id));
+                if resized_in_place == Some(id) {
+                    Some((Some(id), &preview[0], true))
+                } else if preview.is_empty() || path_preview != Some(id) && !replaced.contains(&id) {
+                    Some((Some(id), primitive, self.selection.contains(&id)))
+                } else {
+                    None
                 }
-            }
+            })
+            .chain(preview.iter().filter(|_| resized_in_place.is_none()).map(|primitive| (None, primitive, true)))
+            .collect();
+        paint_shown_primitives(&painter, &shown, &self.camera, area);
+        let scale = self.camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
+        for path in self.user_artwork_paths.iter().flat_map(|(_, paths)| paths) {
+            let points: Vec<_> = path.points.iter().map(|&point| self.camera.screen(point, area)).collect();
+            board::GraphicDrawing::paint_physical(
+                &painter,
+                &points,
+                &path.triangles,
+                path.closed,
+                path.stroke_nm as f32 * scale,
+                Tokens::get().text_dim,
+            );
         }
-        for p in preview.iter().filter(|_| resized_in_place.is_none()) {
-            paint(&painter, p, &self.camera, area, true);
-            if path_preview.is_some()
-                && let Some(path) = DefinitionPath::of(p)
-            {
+        for slot in item.mechanical_slots.iter().filter_map(|slot| slot.resolve(slot.center, 0, false)) {
+            let ends = slot.cap_centres().map(|point| self.camera.screen(point, area));
+            board::non_plated_slot(&painter, ends, slot.width_nm() as f32 * scale / 2., false);
+        }
+        let outlines = item.outline_cutouts.iter().map(|ring| (ring, true)).chain(item.outline_segments.iter().map(|line| (line, false)));
+        for (points, closed) in outlines {
+            let points = points.iter().map(|&point| self.camera.screen(point, area)).collect();
+            board::drawing(&painter, points, closed, None, false, false, Tokens::get().board_ink);
+        }
+        for ring in item.rule_areas.iter().flat_map(|rule| rule.rings()) {
+            let points = ring.iter().map(|&point| self.camera.screen(point, area)).collect();
+            board::drawing(&painter, points, true, None, false, false, Tokens::get().route_collision.gamma_multiply(0.65));
+        }
+        if item.kind == Kind::Symbol && self.show_pin_types {
+            paint_pin_type_labels(&painter, &shown, &self.camera, area);
+        }
+        for (id, primitive, _) in &shown {
+            let vertices = match id {
+                Some(id) => self.selected == Some(*id) && resized_in_place != Some(*id) && !is_courtyard(primitive),
+                None => path_preview.is_some(),
+            };
+            if vertices && let Some(path) = DefinitionPath::of(primitive) {
                 board::drawing_vertices(&painter, path.outline().points.iter().map(|point| self.camera.screen(*point, area)));
             }
         }
@@ -1319,6 +1392,7 @@ impl Document {
             let graphics: Vec<_> = paths
                 .iter()
                 .map(|path| board::GraphicDrawing {
+                    triangles: Vec::new(),
                     color: None,
                     points: path.iter().map(|point| self.camera.screen(*point, area)).collect(),
                     style: board::GraphicStyle::Silkscreen,
@@ -1360,12 +1434,22 @@ impl Document {
         authoring::origin(&painter, origin);
     }
 }
+/// Build the usual artwork draft from the shared polyline gesture.
+fn graphic_object(points: Vec<Point>, closed: bool, kind: Kind, purpose: GraphicPurpose, stroke_nm: i64, drawing_fill: Fill) -> Primitive {
+    let graphic = Graphic {
+        geometry: pcbcraft_engine::library_graphics::Geometry::Polyline { points, closed },
+        stroke_nm,
+        fill: if closed && kind == Kind::Symbol { drawing_fill } else { Fill::None },
+    };
+    if kind == Kind::Symbol { Primitive::Graphic { graphic } } else { Primitive::Artwork { artwork: foot::Artwork { purpose, graphic } } }
+}
+
 /// Allocate the lowest electrical number no unit uses through the engine's shared allocator, so
 /// the Pin and Pad tools refuse only where paste, duplicate and arrays would; object allocation
 /// remains inside the engine.
 fn primitive(item: &Item, kind: Place, start: Point, end: Point) -> Result<Primitive, String> {
     if kind == Place::NonPlatedHole {
-        return Ok(Primitive::NonPlatedHole { hole: foot::CircularNpth { center: end, diameter_nm: 1_000_000 } });
+        return Ok(Primitive::NonPlatedHole { hole: foot::CircularNpth { center: end, diameter_nm: 1_000_000, machining: Vec::new() } });
     }
     // Seed "0": the allocator tries 1, 2, 3, ... and skips numbers of every unit.
     let number = pcbcraft_engine::authoring::next_number(item, "0")?;
@@ -1392,11 +1476,13 @@ fn primitive(item: &Item, kind: Place, start: Point, end: Point) -> Result<Primi
                 corner_radius_nm: 0,
                 drill_nm: None,
                 plated_slot: None,
+                machining: Vec::new(),
                 opposite_copper: None,
                 pad_stack: None,
+                process: None,
             },
         },
-        Place::Arc | Place::Polyline | Place::NonPlatedHole | Place::Courtyard => {
+        Place::Arc | Place::Polyline | Place::PolygonPad | Place::NonPlatedHole | Place::Courtyard => {
             return Err("Choose drawing geometry through its parameterized tool.".into());
         }
         Place::Line => Primitive::Line { from: start, to: end },
@@ -1411,8 +1497,71 @@ fn primitive(item: &Item, kind: Place, start: Point, end: Point) -> Result<Primi
 fn bounds(primitive: &Primitive, camera: &crate::canvas_camera::Camera, area: Rect) -> Rect {
     points(primitive).into_iter().fold(Rect::NOTHING, |rect, point| rect.union(Rect::from_pos(camera.screen(point, area))))
 }
+/// Paint visible fills in order, then the ordinary geometry and lettering, and finally
+/// courtyard artwork. Move and placement previews participate in the same fill order.
+fn paint_shown_primitives(painter: &egui::Painter, shown: &[(Option<u64>, &Primitive, bool)], camera: &crate::canvas_camera::Camera, area: Rect) {
+    let fills = LetteringFills::new(shown.iter().filter_map(|(_, primitive, _)| match primitive {
+        Primitive::Graphic { graphic } => Some(graphic),
+        _ => None,
+    }));
+    let courtyard = pcbcraft_engine::authoring::courtyard::is_courtyard_primitive;
+    let filled = |primitive: &Primitive| matches!(primitive, Primitive::Graphic { graphic } if graphic.fill != Fill::None);
+    for (_, primitive, selected) in shown
+        .iter()
+        .filter(|(_, primitive, _)| filled(primitive))
+        .chain(shown.iter().filter(|(id, primitive, _)| id.is_some() && !filled(primitive) && !courtyard(primitive)))
+        .chain(shown.iter().filter(|(id, primitive, _)| id.is_some() && courtyard(primitive)))
+        .chain(shown.iter().filter(|(id, primitive, _)| id.is_none() && !filled(primitive)))
+    {
+        paint(painter, primitive, camera, area, *selected, &fills);
+    }
+}
+
+/// Model-space corners of a pin's electrical-type label, measured with the same font as
+/// [`paint_pin_type_labels`], so Fit keeps the label in view. Other primitives and pins without a
+/// native lead have no label and give `None`.
+fn pin_type_label_extent(ui: &Ui, primitive: &Primitive) -> Option<[Point; 2]> {
+    // Measure at a fixed size and scale, since the painted size follows the zoom.
+    const MEASURE_SIZE: f32 = 100.0;
+    let Primitive::Pin { at, electrical_type, appearance: Some(appearance), .. } = primitive else { return None };
+    let text = pcbcraft_engine::authoring::pin_table::electrical_type_label(*electrical_type);
+    let size = ui.painter().layout_no_wrap(text.to_owned(), egui::FontId::proportional(MEASURE_SIZE), egui::Color32::PLACEHOLDER).size();
+    let nm_per_point = appearance.number_height_nm as f32 * pin_type_labels::HEIGHT_FRACTION / MEASURE_SIZE;
+    pin_type_labels::extent(*at, appearance.end(*at), (size.x * nm_per_point).round() as i64, (size.y * nm_per_point).round() as i64)
+}
+
+/// Write each shown pin's electrical type beyond its connection point, scaled with the pin
+/// numbers. Pins without a native lead have no direction to follow and are skipped, as are
+/// labels too small to read at the current zoom.
+fn paint_pin_type_labels(painter: &egui::Painter, shown: &[(Option<u64>, &Primitive, bool)], camera: &crate::canvas_camera::Camera, area: Rect) {
+    let color = Tokens::get().accent;
+    let scale = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
+    for (_, primitive, _) in shown {
+        let Primitive::Pin { at, electrical_type, appearance: Some(appearance), .. } = primitive else { continue };
+        let font_size = appearance.number_height_nm as f32 * scale * pin_type_labels::HEIGHT_FRACTION;
+        if font_size < pin_type_labels::MIN_FONT_SIZE {
+            continue;
+        }
+        let text = pcbcraft_engine::authoring::pin_table::electrical_type_label(*electrical_type);
+        let galley = painter.layout_no_wrap(text.to_owned(), egui::FontId::proportional(font_size), color);
+        let connection = camera.screen(*at, area);
+        if let Some((pos, angle)) = pin_type_labels::layout(connection, camera.screen(appearance.end(*at), area), galley.size()) {
+            painter.add(egui::epaint::TextShape::new(pos, galley, color).with_angle(angle));
+        }
+    }
+}
+
 /// Render symbol ink, numbered copper/drills and technical layers with existing chrome colors.
-fn paint(painter: &egui::Painter, primitive: &Primitive, camera: &crate::canvas_camera::Camera, area: Rect, selected: bool) {
+/// A symbol's Background fill uses the shared symbol-body colour. Lettering anchored on one of
+/// the drawing's Solid fills uses canvas-coloured ink where needed for contrast.
+fn paint(
+    painter: &egui::Painter,
+    primitive: &Primitive,
+    camera: &crate::canvas_camera::Camera,
+    area: Rect,
+    selected: bool,
+    fills: &LetteringFills<'_>,
+) {
     let t = Tokens::get();
     let at = |point| camera.screen(point, area);
     let scale = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
@@ -1424,8 +1573,19 @@ fn paint(painter: &egui::Painter, primitive: &Primitive, camera: &crate::canvas_
             at(center) + vec2(x * angle.cos() - y * angle.sin(), x * angle.sin() + y * angle.cos())
         })
     };
+    let lettering = |point, f: &dyn Fn(&egui::Painter, egui::Color32)| {
+        crate::definition_graphics::paint_lettering(painter, fills, point, at, t.canvas_ink, t.canvas, f);
+    };
+    let paint_graphic = |graphic: &Graphic| {
+        let paint = |painter: &egui::Painter, ink| crate::definition_graphics::paint(painter, graphic, at, scale, ink, t.symbol_body);
+        if let pcbcraft_engine::library_graphics::Geometry::Text { at, .. } = graphic.geometry {
+            lettering(at, &paint);
+        } else {
+            paint(painter, t.canvas_ink);
+        }
+    };
     match primitive {
-        Primitive::Graphic { graphic } => crate::definition_graphics::paint(painter, graphic, at, scale, t.canvas_ink, t.canvas),
+        Primitive::Graphic { graphic } => paint_graphic(graphic),
         Primitive::Artwork { artwork } => {
             let ink = match artwork.purpose {
                 GraphicPurpose::Silkscreen => t.board_ink,
@@ -1436,7 +1596,7 @@ fn paint(painter: &egui::Painter, primitive: &Primitive, camera: &crate::canvas_
         }
         Primitive::Pin { at: point, number, name, appearance: Some(a), .. } => {
             for graphic in a.graphics(*point, number, name.as_deref()) {
-                crate::definition_graphics::paint(painter, &graphic, at, scale, t.canvas_ink, t.canvas);
+                paint_graphic(&graphic);
             }
             if selected {
                 painter.circle_stroke(at(*point), authoring::PIN_RADIUS, authoring::selection_stroke());
@@ -1445,13 +1605,11 @@ fn paint(painter: &egui::Painter, primitive: &Primitive, camera: &crate::canvas_
         Primitive::Pin { at: point, number, name, .. } => {
             let point = at(*point);
             painter.circle_stroke(point, authoring::PIN_RADIUS, stroke);
-            painter.text(
-                point + authoring::pin_label_offset(),
-                egui::Align2::LEFT_BOTTOM,
-                format!("{number} {}", name.as_deref().unwrap_or("")),
-                egui::FontId::proportional(t.font_small),
-                t.canvas_ink,
-            );
+            let anchor = point + authoring::pin_label_offset();
+            let text = format!("{number} {}", name.as_deref().unwrap_or(""));
+            lettering(camera.unsnapped(anchor, area), &|painter, ink| {
+                painter.text(anchor, egui::Align2::LEFT_BOTTOM, &text, egui::FontId::proportional(t.font_small), ink);
+            });
         }
         Primitive::Line { from, to } => {
             painter.line_segment([at(*from), at(*to)], stroke);
@@ -1463,17 +1621,14 @@ fn paint(painter: &egui::Painter, primitive: &Primitive, camera: &crate::canvas_
             painter.circle_stroke(at(*center), *radius_nm as f32 * scale, stroke);
         }
         Primitive::Text { at: point, text, align } => {
-            painter.text(
-                at(*point),
-                match align {
-                    TextAlign::Start => egui::Align2::LEFT_CENTER,
-                    TextAlign::Middle => egui::Align2::CENTER_CENTER,
-                    TextAlign::End => egui::Align2::RIGHT_CENTER,
-                },
-                text,
-                egui::FontId::proportional(t.font_body),
-                t.canvas_ink,
-            );
+            let alignment = match align {
+                TextAlign::Start => egui::Align2::LEFT_CENTER,
+                TextAlign::Middle => egui::Align2::CENTER_CENTER,
+                TextAlign::End => egui::Align2::RIGHT_CENTER,
+            };
+            lettering(*point, &|painter, ink| {
+                painter.text(at(*point), alignment, text, egui::FontId::proportional(t.font_body), ink);
+            });
         }
         Primitive::Polyline { points } => {
             painter.add(egui::Shape::line(points.iter().map(|p| at(*p)).collect(), stroke));
@@ -1487,15 +1642,14 @@ fn paint(painter: &egui::Painter, primitive: &Primitive, camera: &crate::canvas_
                     color: Some(if pad.copper == CopperBinding::AllCopper { Tokens::get().board_through } else { board::copper_color(Some(true)) }),
                     number: pad.number.clone(),
                     center: at(pad.center),
-                    copper: land.map(|land| land.corners.map(at)),
-                    contour: match land.map_or(pad.shape, |land| land.shape) {
-                        PadShape::Rectangle => board::PadContour::Rectangle,
-                        PadShape::Circle => board::PadContour::Circle,
-                        PadShape::Oval => board::PadContour::Oval,
-                        PadShape::RoundedRectangle => board::PadContour::RoundedRectangle {
-                            radius: land.map_or(pad.corner_radius_nm, |land| land.corner_radius_nm) as f32 * scale,
-                        },
-                    },
+                    copper: land.as_ref().map(|land| land.corners.map(at)),
+                    contour: crate::board_canvas::pad_ink(
+                        land.as_ref().map_or(&pad.shape, |land| &land.shape),
+                        land.as_ref().and_then(|land| land.analytic_material()),
+                        land.as_ref().map_or(pad.corner_radius_nm, |land| land.corner_radius_nm),
+                        scale,
+                        at,
+                    ),
                     drill_radius: pad.drill_nm.map(|r| r as f32 * scale / 2.0),
                     plated_slot: pad
                         .plated_slot
@@ -1518,6 +1672,7 @@ fn paint(painter: &egui::Painter, primitive: &Primitive, camera: &crate::canvas_
             painter,
             &[],
             &[board::GraphicDrawing {
+                triangles: Vec::new(),
                 color: None,
                 points: corners(graphic.center, graphic.width_nm, graphic.height_nm, graphic.rotation).to_vec(),
                 style: match graphic.purpose {
@@ -1541,6 +1696,7 @@ fn paint(painter: &egui::Painter, primitive: &Primitive, camera: &crate::canvas_
             painter,
             &[],
             &[board::GraphicDrawing {
+                triangles: Vec::new(),
                 color: None,
                 points: path.points.iter().map(|p| at(*p)).collect(),
                 style: board::GraphicStyle::Silkscreen,
@@ -1615,11 +1771,17 @@ fn hit(primitive: &Primitive, camera: &crate::canvas_camera::Camera, area: Rect,
         Primitive::Pad { pad } => {
             let drill = pad.drill_nm.unwrap_or(0) as f32 * scale / 2.;
             let near_drill = pointer.distance(at(pad.center)) <= drill.max(authoring::PICK_PADDING);
-            let on_land = pad.mounting_land().and_then(|land| {
-                let center = land.place(pad.center, &|point| point)?.center;
-                Some(rectangle(center, land.geometry.width_nm, land.geometry.height_nm, land.geometry.rotation, true))
+            let on_land = pad.mounting_land().is_some_and(|source| {
+                let Some(land) = source.place(pad.center, &|point| point) else { return false };
+                if let Some(material) = land.analytic_material() {
+                    let offset = (pointer - at(land.center)) / scale;
+                    let point = [land.center.x_nm as f64 + f64::from(offset.x), land.center.y_nm as f64 + f64::from(offset.y)];
+                    let padding_nm = f64::from(authoring::PAD_PICK_PADDING / scale);
+                    return material.signed_point_margin_nm(point).is_ok_and(|margin| margin.is_some_and(|distance| distance <= padding_nm));
+                }
+                rectangle(land.center, land.size_nm.0, land.size_nm.1, source.geometry.rotation, true)
             });
-            near_drill || on_land.unwrap_or(false)
+            near_drill || on_land
         }
         Primitive::NonPlatedHole { hole } => pointer.distance(at(hole.center)) <= (hole.diameter_nm as f32 * scale / 2.).max(authoring::PICK_PADDING),
         Primitive::Outline { graphic } => rectangle(graphic.center, graphic.width_nm, graphic.height_nm, graphic.rotation, false),
@@ -1646,6 +1808,91 @@ fn pick_visible(item: &Item, camera: &crate::canvas_camera::Camera, area: Rect, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Legacy pin lettering follows the same ordered contrast clips as other lettering.
+    /// The attachment marker is drawn only once.
+    #[test]
+    fn legacy_pin_lettering_respects_overlapping_rectangle_fills() {
+        use pcbcraft_engine::library_graphics::{Geometry, Graphic};
+        let point = |x_nm, y_nm| Point { x_nm, y_nm };
+        let rectangle =
+            |min, max, fill| Primitive::Graphic { graphic: Graphic { geometry: Geometry::Rectangle { min, max }, stroke_nm: 100_000, fill } };
+        let solid = rectangle(point(-5_080_000, -5_080_000), point(5_080_000, 5_080_000), Fill::Solid);
+        let body = rectangle(point(0, -2_540_000), point(2_540_000, 2_540_000), Fill::Background);
+        let pin = Primitive::Pin {
+            at: point(0, 0),
+            number: "1".into(),
+            name: Some("IN".into()),
+            electrical_type: ElectricalType::Passive,
+            alternates: Vec::new(),
+            appearance: None,
+        };
+        let camera = crate::canvas_camera::Camera::default();
+        let area = Rect::from_min_size(egui::pos2(0., 0.), egui::vec2(400., 300.));
+        let ctx = egui::Context::default();
+        let t = Tokens::get();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            paint_shown_primitives(ui.painter(), &[(Some(1), &solid, false), (Some(2), &body, false), (Some(3), &pin, false)], &camera, area);
+        });
+        output.textures_delta.clear();
+        let labels: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|item| match &item.shape {
+                egui::Shape::Text(text) if text.galley.job.text == "1 IN" => Some((text.fallback_color, item.clip_rect)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(labels.len(), 3);
+        assert_eq!(labels[0].0, t.canvas_ink);
+        assert_eq!(
+            labels[1],
+            (t.canvas, Rect::from_two_pos(camera.screen(point(-5_080_000, -5_080_000), area), camera.screen(point(5_080_000, 5_080_000), area)))
+        );
+        assert_eq!(
+            labels[2],
+            (t.canvas_ink, Rect::from_two_pos(camera.screen(point(0, -2_540_000), area), camera.screen(point(2_540_000, 2_540_000), area)))
+        );
+        assert_eq!(output.shapes.iter().filter(|shape| matches!(shape.shape, egui::Shape::Circle(_))).count(), 1);
+    }
+
+    /// A moved Solid circle is drawn before stationary lettering and a moved-away fill leaves
+    /// no canvas-coloured lettering behind.
+    #[test]
+    fn moved_circle_previews_draw_before_stationary_lettering() {
+        use pcbcraft_engine::library_graphics::{Geometry, Graphic};
+        let origin = Point { x_nm: 0, y_nm: 0 };
+        let circle = Primitive::Graphic {
+            graphic: Graphic { geometry: Geometry::Circle { center: origin, radius_nm: 2_540_000 }, stroke_nm: 100_000, fill: Fill::Solid },
+        };
+        let legacy = Primitive::Text { at: origin, text: "IN".into(), align: TextAlign::Middle };
+        let camera = crate::canvas_camera::Camera::default();
+        let area = Rect::from_min_size(egui::pos2(0., 0.), egui::vec2(400., 300.));
+        let t = Tokens::get();
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            paint_shown_primitives(ui.painter(), &[(Some(1), &legacy, false), (None, &circle, true)], &camera, area);
+        });
+        output.textures_delta.clear();
+        let fill =
+            output.shapes.iter().position(|item| matches!(&item.shape, egui::Shape::Path(path) if path.closed && path.fill == t.canvas_ink)).unwrap();
+        let lettering = output
+            .shapes
+            .iter()
+            .position(|item| matches!(&item.shape, egui::Shape::Text(text) if text.galley.job.text == "IN" && text.fallback_color == t.canvas))
+            .unwrap();
+        assert!(fill < lettering);
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            paint_shown_primitives(ui.painter(), &[(Some(1), &legacy, false)], &camera, area);
+        });
+        output.textures_delta.clear();
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|item| matches!(&item.shape, egui::Shape::Text(text) if text.galley.job.text == "IN" && text.fallback_color == t.canvas_ink))
+        );
+    }
+
     /// An omitted mounting land leaves the finished drill inside the editor's physical bounds.
     #[test]
     fn pad_stack_bounds_include_drill_without_mounting_copper() {
@@ -1742,6 +1989,77 @@ mod tests {
         let mut out = Vec::new();
         h.output().shapes.iter().for_each(|clipped| walk(&clipped.shape, &mut out));
         out
+    }
+
+    /// An Input pin is labelled "Input" in the accent colour on the canvas, and the View ribbon's
+    /// Pin types hides the label without changing the symbol.
+    #[test]
+    fn input_pin_shows_a_type_label_until_pin_types_is_switched_off() {
+        let mut app = crate::PcbApp::default();
+        app.new_library_item(Kind::Symbol);
+        let id = app.library_editors.active.unwrap();
+        let (pin, primitive) = app.library_editors.documents[&id]
+            .session
+            .snapshot()
+            .objects
+            .iter()
+            .find_map(|(id, p)| matches!(p, Primitive::Pin { .. }).then(|| (*id, p.clone())))
+            .unwrap();
+        let Primitive::Pin { number, name, alternates, at, appearance, .. } = primitive else { panic!("pin expected") };
+        let input = Primitive::Pin { number, name, electrical_type: ElectricalType::Input, alternates, at, appearance };
+        app.library_editors.edit(id, 0, Action::Replace { object: pin, primitive: input }).unwrap();
+        let revision = app.library_editors.documents[&id].session.revision();
+        let mut h =
+            egui_kittest::Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_ui_state(|ui, app: &mut crate::PcbApp| app.frame(ui), app);
+        h.run();
+        let accent = Tokens::get().accent;
+        let labels = |h: &egui_kittest::Harness<'_, crate::PcbApp>| {
+            painted(h)
+                .iter()
+                .filter(|shape| matches!(shape, egui::Shape::Text(text) if text.galley.text() == "Input" && text.fallback_color == accent))
+                .count()
+        };
+        crate::tests::click_tab(&mut h, "View");
+        assert_eq!(labels(&h), 1, "the Input pin is labelled");
+        crate::tests::click(&mut h, "Pin types");
+        assert_eq!(labels(&h), 0, "Pin types hides the label");
+        assert_eq!(h.state().library_editors.documents[&id].session.revision(), revision, "a view setting, not an edit");
+    }
+
+    /// Fit keeps a type label in view even when it reaches beyond the drawing, here above a pin
+    /// that points down into the body from well above it.
+    #[test]
+    fn fit_keeps_a_type_label_beyond_the_drawing_in_view() {
+        let mut app = crate::PcbApp::default();
+        app.new_library_item(Kind::Symbol);
+        let id = app.library_editors.active.unwrap();
+        let (pin, primitive) = app.library_editors.documents[&id]
+            .session
+            .snapshot()
+            .objects
+            .iter()
+            .find_map(|(id, p)| matches!(p, Primitive::Pin { .. }).then(|| (*id, p.clone())))
+            .unwrap();
+        let Primitive::Pin { number, name, alternates, appearance, .. } = primitive else { panic!("pin expected") };
+        let appearance =
+            appearance.map(|a| pcbcraft_engine::schematic::PinAppearance { orientation: pcbcraft_engine::schematic::PinOrientation::Down, ..a });
+        let at = Point { x_nm: 0, y_nm: -7_620_000 };
+        let input = Primitive::Pin { number, name, electrical_type: ElectricalType::Input, alternates, at, appearance };
+        app.library_editors.edit(id, 0, Action::Replace { object: pin, primitive: input }).unwrap();
+        app.library_editors.documents.get_mut(&id).unwrap().camera.request_fit();
+        let mut h =
+            egui_kittest::Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_ui_state(|ui, app: &mut crate::PcbApp| app.frame(ui), app);
+        h.run();
+        let label = h
+            .output()
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                shape @ egui::Shape::Text(text) if text.galley.text() == "Input" => Some((clipped.clip_rect, shape.visual_bounding_rect())),
+                _ => None,
+            })
+            .expect("the Input label is painted");
+        assert!(label.0.contains_rect(label.1), "label {:?} lies inside the canvas {:?}", label.1, label.0);
     }
 
     /// A closed path filled with the symbol ink, as `Fill::Solid` paints it.

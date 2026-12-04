@@ -29,9 +29,9 @@ impl Connectivity {
         *self.net_ids.get(*island?)?
     }
 
-    /// Resolve a selected track or via without relying on a possibly duplicated display name.
+    /// Resolve routed copper without relying on a possibly duplicated display name.
     pub(super) fn copper_net(&self, id: &Uuid) -> Option<Uuid> {
-        self.island_net(self.copper.tracks.get(id).or_else(|| self.copper.vias.get(id)))
+        *self.net_ids.get(self.copper.island_for(id)?)?
     }
 
     /// Read the resolved accepted membership of an unambiguous copper object.
@@ -90,11 +90,9 @@ impl<'a> CopperFocus<'a> {
     pub(super) fn new(connectivity: &'a Connectivity, route: Option<&'a RouteContact>, net: Option<usize>) -> Option<Self> {
         let route = match route {
             Some(RouteContact::Pad(net)) => net.as_deref().map(FocusTarget::Net),
-            Some(RouteContact::Copper(id)) => connectivity
-                .nets
-                .get(id)
-                .map(|net| FocusTarget::Net(net))
-                .or_else(|| connectivity.copper.tracks.get(id).or_else(|| connectivity.copper.vias.get(id)).copied().map(FocusTarget::Island)),
+            Some(RouteContact::Copper(id)) => {
+                connectivity.nets.get(id).map(|net| FocusTarget::Net(net)).or_else(|| connectivity.copper.island_for(id).map(FocusTarget::Island))
+            }
             None => None,
         };
         Some(Self { target: route.or_else(|| net.map(FocusTarget::Membership))?, connectivity })
@@ -105,7 +103,7 @@ impl<'a> CopperFocus<'a> {
         match self.target {
             FocusTarget::Net(net) => self.connectivity.nets.get(id).is_some_and(|name| name == net),
             FocusTarget::Membership(net) => self.connectivity.copper_membership(id) == Some(net),
-            FocusTarget::Island(island) => self.connectivity.copper.tracks.get(id).or_else(|| self.connectivity.copper.vias.get(id)) == Some(&island),
+            FocusTarget::Island(island) => self.connectivity.copper.island_for(id) == Some(island),
         }
     }
 
@@ -144,6 +142,7 @@ struct NetOverride {
 pub(super) struct FootprintColors {
     technical: Vec<(LayerPurpose, Side, Option<egui::Color32>)>,
     copper: BTreeMap<Uuid, egui::Color32>,
+    pub(super) user: BTreeMap<Uuid, egui::Color32>,
     active: Option<Uuid>,
     component: egui::Color32,
     through: egui::Color32,
@@ -166,7 +165,18 @@ impl FootprintColors {
             .map(|layer| (layer.id, appearance.color(view, layer)))
             .collect();
         let active = copper.keys().find(|id| active == Some(id.to_string().as_str())).copied();
-        Self { technical, copper, active, component: board::copper_color(Some(true)), through: pcbcraft_chrome::Tokens::get().board_through }
+        let user = view
+            .layers()
+            .into_iter()
+            .filter(|layer| {
+                matches!(
+                    layer.purpose,
+                    LayerPurpose::User | LayerPurpose::Outline | LayerPurpose::Mask | LayerPurpose::Paste | LayerPurpose::Fabrication
+                ) && !hidden.contains(&layer.id.to_string())
+            })
+            .map(|layer| (layer.id, appearance.color(view, &layer)))
+            .collect();
+        Self { technical, copper, user, active, component: board::copper_color(Some(true)), through: pcbcraft_chrome::Tokens::get().board_through }
     }
 
     /// Preserve component-side fallback and membership order; active visible copper wins.
@@ -473,6 +483,23 @@ pub(super) struct Edit {
 }
 
 impl Edit {
+    /// The live target prefix `board_color:<view>:<board>:layer:<layer>|net:<net>` of this
+    /// dialog's controls.
+    fn scope(&self) -> String {
+        let key = match &self.address.target {
+            ColorTarget::Layer(layer) => format!("layer:{layer}"),
+            ColorTarget::Net(net) => format!("net:{net}"),
+        };
+        format!("board_color:{}:{}:{key}", self.source.view().0, self.address.board.board)
+    }
+
+    /// The dialog's Cancel target, which `editor.inspect` reports as its dismiss. Cancelling a
+    /// color opened from the Rules dialog returns to that dialog.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn dismiss_target(&self) -> String {
+        format!("{}:cancel", self.scope())
+    }
+
     /// Keep the modal in the window that owns the input authority.
     pub(super) fn source(&self) -> ViewInput {
         self.source
@@ -661,7 +688,8 @@ impl PcbApp {
             ColorTarget::Layer(_) => ("Layer Color", "Reset to default"),
             ColorTarget::Net(_) => ("Net Color", "Use layer color"),
         };
-        let action = board::color_dialog(ctx, title, &edit.label, reset, &mut edit.rgb, &mut edit.hex, edit.error.as_deref());
+        let scope = edit.scope();
+        let action = board::color_dialog(ctx, title, &edit.label, reset, &mut edit.rgb, &mut edit.hex, edit.error.as_deref(), &scope);
         let value = match action {
             board::LayerColorAction::Cancel => {
                 if let Some(rules) = edit.return_rules {

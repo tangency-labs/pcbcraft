@@ -8,6 +8,11 @@ use pcbcraft_engine::authoring::{
 };
 use std::sync::Arc;
 
+/// The Cancel target `pin_remap:<document>:cancel` of the pin remap dialog for `document`.
+pub(crate) fn dismiss_target(document: u64) -> String {
+    format!("pin_remap:{document}:cancel")
+}
+
 /// A review binds one immutable report to both document and project runtime authority.
 #[derive(Debug)]
 pub(super) struct Review {
@@ -51,6 +56,12 @@ struct Row {
     name: String,
 }
 impl Draft {
+    /// The dialog's Cancel target `pin_remap:<document>:cancel`, which `editor.inspect` reports
+    /// as its dismiss. Cancelling also releases a pending review token.
+    pub(crate) fn dismiss_target(&self) -> String {
+        dismiss_target(self.document)
+    }
+
     /// Tests can distinguish an unreviewed form from one that captured a token without exposing it.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(super) fn has_captured_review(&self) -> bool {
@@ -75,6 +86,18 @@ impl Draft {
             }
         }
         Self { document, revision, rows, token: None, page: 0, error: None }
+    }
+
+    /// Start the form with new numbers already entered, keyed by the current terminal number, as
+    /// the pin table hands them over. Terminals not listed keep their current number.
+    pub(super) fn with_numbers(document: u64, revision: u64, item: &Item, numbers: &BTreeMap<String, String>) -> Self {
+        let mut draft = Self::new(document, revision, item);
+        for row in &mut draft.rows {
+            if let Some(number) = numbers.get(&row.before) {
+                row.pin.number.clone_from(number);
+            }
+        }
+        draft
     }
     /// Only changed logical pins are submitted; simultaneous swaps need no temporary number.
     fn pins(&self) -> Vec<PinRemap> {
@@ -313,7 +336,7 @@ impl PcbApp {
         let review = Review { token, document, revision, project, project_revision: self.session.revision(), source, pins, report };
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let inspection = crate::window_commands::inspect_editor_with_remap(self, Some(review.inspect()), true);
+            let inspection = crate::window_commands::inspect_editor_with_remap(self, Some((document, review.inspect())));
             pcbcraft_mcp::live::check_reply_size(&inspection).map_err(|error| format!("Pin remap review cannot be captured: {error}"))?;
         }
         self.library_editors.pin_remap = Some(review);
@@ -365,6 +388,7 @@ impl PcbApp {
     /// Current nets are paged for painting only: the captured report retains every affected instance.
     /// Editing a correspondence withdraws its review, so Apply can never use an unseen replacement.
     pub(crate) fn library_pin_remap_dialog(&mut self, ctx: &Context, mut draft: Box<Draft>) {
+        let scope = format!("pin_remap:{}", draft.document);
         let mut preview = false;
         let mut apply = false;
         let mut cancel = false;
@@ -374,7 +398,8 @@ impl PcbApp {
             for row in &mut draft.rows {
                 ui.push_id((&row.pin.unit, row.pin.object), |ui| {
                     ui.label(format!("{} · {} · {}", row.pin.unit, row.before, row.name));
-                    changed |= properties::text(ui, &format!("Pin {}", row.before), &mut row.pin.number).changed();
+                    let handle = format!("{scope}:pin:{}", json!([row.pin.unit, row.pin.object]));
+                    changed |= properties::named_text(ui, &format!("Pin {}", row.before), &mut row.pin.number, handle).changed();
                 });
             }
             if !changed && let Some(review) = self.library_editors.pin_remap.as_ref().filter(|review| review.owns(&draft)) {
@@ -392,11 +417,11 @@ impl PcbApp {
                 let pages = instances.len().div_ceil(20).max(1);
                 draft.page = draft.page.min(pages - 1);
                 ui.horizontal(|ui| {
-                    if pcbcraft_chrome::controls::enabled_button(ui, draft.page > 0, "Previous instances").clicked() {
+                    if pcbcraft_chrome::controls::named_button(ui, draft.page > 0, "Previous instances", format!("{scope}:previous")).clicked() {
                         draft.page -= 1;
                     }
                     ui.label(format!("Page {} of {} · {} instances", draft.page + 1, pages, instances.len()));
-                    if pcbcraft_chrome::controls::enabled_button(ui, draft.page + 1 < pages, "Next instances").clicked() {
+                    if pcbcraft_chrome::controls::named_button(ui, draft.page + 1 < pages, "Next instances", format!("{scope}:next")).clicked() {
                         draft.page += 1;
                     }
                 });
@@ -406,9 +431,10 @@ impl PcbApp {
                 ui.label(shell::error(error));
             }
             ui.horizontal(|ui| {
-                preview = pcbcraft_chrome::controls::button(ui, "Preview current nets").clicked();
-                apply = pcbcraft_chrome::controls::enabled_button(ui, draft.token.is_some() && !changed, "Apply remap").clicked();
-                cancel = pcbcraft_chrome::controls::button(ui, "Cancel").clicked();
+                preview = pcbcraft_chrome::controls::named_button(ui, true, "Preview current nets", format!("{scope}:preview")).clicked();
+                apply =
+                    pcbcraft_chrome::controls::named_button(ui, draft.token.is_some() && !changed, "Apply remap", format!("{scope}:apply")).clicked();
+                cancel = pcbcraft_chrome::controls::named_button(ui, true, "Cancel", draft.dismiss_target()).clicked();
             });
         });
         if changed {

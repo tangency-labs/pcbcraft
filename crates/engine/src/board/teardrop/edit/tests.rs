@@ -63,7 +63,7 @@ fn ten_vias_report_two_clearance_blocks() {
         assert!(retained.is_empty());
         assert!(accepted.iter().all(|prior| prior.intent.id < addition.intent.id));
         seen.push(addition.intent.id);
-        let quad = Contour { core: addition.copper.vertices, radius: 0. };
+        let quad = Contour::quadrilateral(addition.copper.vertices);
         let block = obstacles.iter().find_map(|(id, obstacle)| {
             let actual_nm = quad.gap(obstacle);
             // Fixture policy only: the flank leaves 32 µm while the original via and track clear 35 µm.

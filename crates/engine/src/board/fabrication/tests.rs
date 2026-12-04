@@ -8,7 +8,7 @@ use std::io::Read as _;
 
 /// Two identical lands exercise aperture reuse as their placement rotates and flips.
 fn aperture_fixture(shape: PadShape, width: i64, height: i64, pad_rotation: u16, rotation: u16, bottom: bool) -> Session {
-    aperture_fixture_with_pads(&[(shape, width, height, pad_rotation); 2], rotation, bottom)
+    aperture_fixture_with_pads(&std::array::from_fn::<_, 2, _>(|_| (shape.clone(), width, height, pad_rotation)), rotation, bottom)
 }
 
 /// Author lands through the library editor, load its production encoding, then assign
@@ -46,7 +46,8 @@ fn aperture_fixture_with_pitch(
 ) -> Session {
     let pads: Vec<_> = pads
         .iter()
-        .map(|&(shape, width, height, pad_rotation)| {
+        .cloned()
+        .map(|(shape, width, height, pad_rotation)| {
             let radius = if shape == PadShape::RoundedRectangle { (width.min(height) / 4).max(1) } else { 0 };
             (shape, width, height, pad_rotation, radius)
         })
@@ -66,7 +67,8 @@ fn decorated_aperture_fixture(
 ) -> Session {
     let pads: Vec<_> = pads
         .iter()
-        .map(|&(shape, width, height, pad_rotation)| {
+        .cloned()
+        .map(|(shape, width, height, pad_rotation)| {
             let radius = if shape == PadShape::RoundedRectangle { (width.min(height) / 4).max(1) } else { 0 };
             (shape, width, height, pad_rotation, radius)
         })
@@ -129,7 +131,7 @@ fn build_footprint_fixture(
     let mut editor = crate::authoring::Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
     editor.execute(editor.revision(), Action::Delete { objects: vec![2, 3] }).unwrap();
     let Primitive::Pad { pad: template } = editor.snapshot().objects[&1].clone() else { panic!("pad") };
-    for (index, &(shape, width, height, pad_rotation, corner_radius_nm)) in pads.iter().enumerate() {
+    for (index, (shape, width, height, pad_rotation, corner_radius_nm)) in pads.iter().cloned().enumerate() {
         let mut pad = template.clone();
         pad.number = (index + 1).to_string();
         pad.center = Point { x_nm: index as i64 * pitch.x_nm + offset.x_nm, y_nm: index as i64 * pitch.y_nm + offset.y_nm };
@@ -147,7 +149,7 @@ fn build_footprint_fixture(
         editor.execute(editor.revision(), action).unwrap();
     }
     decorate(&mut editor);
-    for &hole in holes {
+    for hole in holes.iter().cloned() {
         editor.execute(editor.revision(), Action::Insert { primitive: Primitive::NonPlatedHole { hole } }).unwrap();
     }
     let definition = editor.snapshot().footprint().unwrap();
@@ -214,7 +216,7 @@ fn add_assembly_resistor(s: &mut Session, schematic_x: i64, at: Point, rotation:
 #[test]
 fn gerber_x3_places_one_main_flash_per_part_on_its_own_side() {
     let mut s = aperture_fixture_with_pitch(
-        &[(PadShape::Oval, 800_000, 900_000, 37); 2],
+        &std::array::from_fn::<_, 2, _>(|_| (PadShape::Oval, 800_000, 900_000, 37)),
         30,
         true,
         (Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 2_000_000, y_nm: 1_000_000 }),
@@ -352,7 +354,7 @@ fn gerber_x3_pins_and_closed_outlines_use_the_placed_package_geometry() {
     };
     let p = |x_nm, y_nm| Point { x_nm, y_nm };
     let mut s = decorated_aperture_fixture(
-        &[(PadShape::Circle, 800_000, 800_000, 0); 2],
+        &std::array::from_fn::<_, 2, _>(|_| (PadShape::Circle, 800_000, 800_000, 0)),
         (90, true),
         (p(123, 457), p(2_000_000, 0)),
         p(31_000_001, -21_000_003),
@@ -476,7 +478,15 @@ fn gerber_x3_rejects_a_reference_reused_while_removal_is_pending() {
 #[test]
 fn gerber_x3_omits_dnp_and_uses_generic_placement_rows() {
     let p = |x_nm, y_nm| Point { x_nm, y_nm };
-    let mut s = aperture_fixture_at(&[(PadShape::Circle, 800_000, 800_000, 0); 2], 30, true, p(0, 0), p(31_000_001, -21_000_003), None, None);
+    let mut s = aperture_fixture_at(
+        &std::array::from_fn::<_, 2, _>(|_| (PadShape::Circle, 800_000, 800_000, 0)),
+        30,
+        true,
+        p(0, 0),
+        p(31_000_001, -21_000_003),
+        None,
+        None,
+    );
     let bottom_symbol = s.project().unwrap().symbols[0].id();
     add_assembly_resistor(&mut s, 10_000_000, p(7_000_000, 9_000_000), 270);
     let optional = add_assembly_resistor(&mut s, 20_000_000, p(12_000_000, 16_000_000), 90);
@@ -1085,7 +1095,7 @@ fn standard_pad_apertures_read_back_on_copper_mask_and_paste() {
     ] {
         for (pad_rotation, rotation) in [(0, 0), (90, 0), (0, 90), (90, 90), (0, 270)] {
             for bottom in [false, true] {
-                let s = aperture_fixture(shape, width, height, pad_rotation, rotation, bottom);
+                let s = aperture_fixture(shape.clone(), width, height, pad_rotation, rotation, bottom);
                 let outputs = view(&s).fabrication_outputs().unwrap();
                 let pads: Vec<_> = view(&s).footprints().flat_map(|f| f.pads).collect();
                 for (output, function) in surface_files(bottom).into_iter().zip(["SMDPad,CuDef", "Material", "Material"]) {
@@ -1199,7 +1209,7 @@ fn rotated_rectangular_and_obround_pad_fallbacks_retain_geometry() {
     for shape in [PadShape::Rectangle, PadShape::Oval] {
         for (pad_rotation, rotation) in [(45, 0), (0, 37), (13, 90)] {
             for bottom in [false, true] {
-                let s = aperture_fixture(shape, 800_000, 400_000, pad_rotation, rotation, bottom);
+                let s = aperture_fixture(shape.clone(), 800_000, 400_000, pad_rotation, rotation, bottom);
                 let outputs = view(&s).fabrication_outputs().unwrap();
                 assert_eq!(outputs, view(&s).fabrication_outputs().unwrap());
                 assert_eq!(zip(&outputs).unwrap(), zip(&view(&s).fabrication_outputs().unwrap()).unwrap());
@@ -1234,6 +1244,91 @@ fn rotated_rectangular_and_obround_pad_fallbacks_retain_geometry() {
                 }
             }
         }
+    }
+}
+
+/// Windowed paste at a non-right-angle placement: each opening is written separately on the
+/// mounting paste layer only. The rectangle becomes one filled region with its exact placed
+/// corners and the oval one round-ended stroke; nothing is flashed for the full land, and the
+/// openings follow a flip to the bottom paste layer. Positions are checked against the pad
+/// centre in output coordinates (Y up), not only against the engine's resolved openings.
+#[test]
+fn windowed_paste_at_a_non_right_angle_writes_separate_regions_and_strokes() {
+    use crate::board::{
+        definition::{WINDOWED_PASTE_FORMAT, basic_components},
+        padstack::{LandGeometry, OffsetLand, PadStack, tests::place_windowed},
+        setup::Side,
+    };
+    const OFFSET: i64 = 150_000;
+    let opening = |shape, width_nm, height_nm, x_nm| OffsetLand {
+        geometry: LandGeometry { width_nm, height_nm, rotation: 0, shape, corner_radius_nm: 0 },
+        offset: Point { x_nm, y_nm: 0 },
+    };
+    let mut definition = (*basic_components("resistor-0402").unwrap()).clone();
+    definition.format = WINDOWED_PASTE_FORMAT.into();
+    definition.pads[0].pad_stack = Some(Box::new(PadStack {
+        mounting_paste_openings: vec![opening(PadShape::Rectangle, 200_000, 200_000, -OFFSET), opening(PadShape::Oval, 150_000, 300_000, OFFSET)],
+        ..PadStack::default()
+    }));
+    let (mut s, id, origin) = place_windowed(definition);
+    let out = |p: Point| Point { x_nm: p.x_nm, y_nm: -p.y_nm };
+    let length = |a: Point, b: Point| ((b.x_nm - a.x_nm) as f64).hypot((b.y_nm - a.y_nm) as f64);
+    for bottom in [false, true] {
+        let side = if bottom { "back" } else { "front" };
+        s.apply(
+            crate::SET_FOOTPRINT_TRANSFORM,
+            &json!({"footprint":id,"x_nm":origin.x_nm,"y_nm":origin.y_nm,"rotation":30,"side":side,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+        let pad = view(&s).footprint(&id).unwrap().pads.into_iter().find(|pad| pad.number == "1").unwrap();
+        let (mounting, other) = if bottom { (Side::Back, Side::Front) } else { (Side::Front, Side::Back) };
+        assert!(pad.paste_openings(other).is_empty());
+        let [rectangle, oval] = pad.paste_openings(mounting) else { panic!("expected two openings, got {:?}", pad.paste_openings(mounting)) };
+
+        // The openings sit 150 µm either side of the pad centre on the footprint X axis, turned
+        // 30°. Seen from the top a back-side footprint is mirrored, so only the top checks sense.
+        let center = out(pad.center);
+        let (r, o) = (out(rectangle.center), out(oval.center));
+        assert!((r.x_nm + o.x_nm - 2 * center.x_nm).abs() <= 1 && (r.y_nm + o.y_nm - 2 * center.y_nm).abs() <= 1);
+        assert!((length(center, r) - OFFSET as f64).abs() <= 2.);
+        let (dx, dy) = ((o.x_nm - r.x_nm) as f64, (o.y_nm - r.y_nm) as f64);
+        assert!((dy.abs() / dx.abs() - 30_f64.to_radians().tan()).abs() < 1e-4, "axis {dx}, {dy}");
+        if !bottom {
+            let (cos, sin) = (30_f64.to_radians().cos(), 30_f64.to_radians().sin());
+            assert!((dx - 2. * OFFSET as f64 * cos).abs() <= 2. && (dy - 2. * OFFSET as f64 * sin).abs() <= 2., "axis {dx}, {dy}");
+        }
+
+        let outputs = view(&s).fabrication_outputs().unwrap();
+        let [copper, _, paste] = surface_files(bottom);
+        let read = read_gerber(&outputs, paste);
+        // The rectangle is one filled region with its exact placed corners and 200 µm sides.
+        let corners = rectangle.corners;
+        let expected: Vec<_> = corners.iter().chain(std::iter::once(&corners[0])).map(|&p| out(p)).collect();
+        assert_eq!(read.regions.iter().filter(|region| **region == expected).count(), 1);
+        for pair in expected.windows(2) {
+            assert!((length(pair[0], pair[1]) - 200_000.).abs() <= 2.);
+        }
+        // The oval is one stroke of its 150 µm width, centred on the opening, 150 µm long along
+        // the footprint Y axis and so across the line joining the two openings.
+        let [(a, b, aperture)] = read.strokes.as_slice() else { panic!("expected one stroke, got {:?}", read.strokes) };
+        assert_eq!(aperture.kind, 'C');
+        assert!((aperture.width - 150_000).abs() <= 1);
+        assert!((a.x_nm + b.x_nm - 2 * o.x_nm).abs() <= 1 && (a.y_nm + b.y_nm - 2 * o.y_nm).abs() <= 1);
+        assert!((length(*a, *b) - 150_000.).abs() <= 2.);
+        let (sx, sy) = ((b.x_nm - a.x_nm) as f64, (b.y_nm - a.y_nm) as f64);
+        assert!((sx * dx + sy * dy).abs() / (length(*a, *b) * dx.hypot(dy)) < 1e-4);
+        // Nothing is flashed for pad 1's full land; pad 2 keeps its one derived opening.
+        assert!(read.flashes.iter().all(|(point, _)| *point != center));
+        assert!(read.rounded_flashes.iter().all(|(point, _)| *point != center));
+        assert_eq!(read.regions.len() + read.flashes.len() + read.rounded_flashes.len(), 2);
+
+        // No opening reaches the other paste face or the copper of the mounting face.
+        let opposite = read_gerber(&outputs, surface_files(!bottom)[2]);
+        assert!(opposite.regions.is_empty() && opposite.strokes.is_empty());
+        assert!(opposite.flashes.is_empty() && opposite.rounded_flashes.is_empty());
+        let copper = read_gerber(&outputs, copper);
+        assert!(!copper.regions.contains(&expected));
+        assert!(copper.strokes.iter().all(|(_, _, aperture)| aperture.width != 150_000));
     }
 }
 
@@ -1493,7 +1588,7 @@ fn tiny_rounded_pad_flashes_its_clamped_point_core() {
     let pads = view(&s).footprints().next().unwrap().pads;
     assert_eq!(pads.len(), 2);
     assert!(pads.iter().all(|pad| pad.corner_radius_nm == 1));
-    let contour = Contour::pad(pads[0].center, pads[0].copper.unwrap(), pads[0].shape, pads[0].corner_radius_nm, pads[0].size_nm);
+    let contour = Contour::pad(pads[0].center, pads[0].copper.unwrap(), &pads[0].shape, pads[0].corner_radius_nm, pads[0].size_nm);
     assert!((contour.radius - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-9);
     let outputs = view(&s).fabrication_outputs().unwrap();
     let read = read_gerber(&outputs, TOP_COPPER);
@@ -1520,13 +1615,13 @@ fn rotated_maximum_radius_pads_keep_circular_corners() {
         (30, 0, false, (0, 0), 400_000),
         (18, 32, false, (3, 11), 399_998),
     ] {
-        let pads = [(PadShape::RoundedRectangle, 600_000, 400_000, local, 200_000); 2];
+        let pads = std::array::from_fn::<_, 2, _>(|_| (PadShape::RoundedRectangle, 600_000, 400_000, local, 200_000));
         let offset = Point { x_nm: offset.0, y_nm: offset.1 };
         let s = aperture_fixture_with_radii(&pads, placed, bottom, offset, Point { x_nm: 30_000_001, y_nm: -25_000_003 }, None);
         let fabrication = view(&s).fabrication().unwrap();
         let pads = view(&s).footprints().next().unwrap().pads;
         let contours: Vec<_> =
-            pads.iter().map(|pad| Contour::pad(pad.center, pad.copper.unwrap(), pad.shape, pad.corner_radius_nm, pad.size_nm)).collect();
+            pads.iter().map(|pad| Contour::pad(pad.center, pad.copper.unwrap(), &pad.shape, pad.corner_radius_nm, pad.size_nm)).collect();
         // The second pad's different local center can cause different placement rounding.
         assert!(contours[0].radius < 200_000., "the first pad must clamp the radius");
         if (local, placed) == (18, 32) {
@@ -1566,7 +1661,7 @@ fn rotated_maximum_radius_pads_keep_circular_corners() {
 #[test]
 fn rounded_pad_macros_omit_the_outline_of_a_core_narrower_than_the_diameter() {
     for local in [0, 90] {
-        let pads = [(PadShape::RoundedRectangle, 600_000, 400_000, local, 199_999); 2];
+        let pads = std::array::from_fn::<_, 2, _>(|_| (PadShape::RoundedRectangle, 600_000, 400_000, local, 199_999));
         let s = aperture_fixture_with_radii(&pads, 0, false, Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 30_000_001, y_nm: -25_000_003 }, None);
         let read = read_gerber(&view(&s).fabrication_outputs().unwrap(), TOP_COPPER);
         assert!(read.regions.is_empty() && read.strokes.is_empty() && read.flashes.is_empty());
@@ -1587,7 +1682,7 @@ fn rounded_pad_macros_omit_the_outline_of_a_core_narrower_than_the_diameter() {
 fn rounded_pad_macros_keep_the_outline_when_strip_overlap_is_too_small() {
     for local in [0, 90] {
         for (height, keep_outline) in [(199_996, true), (198_998, true), (198_500, true), (198_498, false)] {
-            let pads = [(PadShape::RoundedRectangle, 600_000, height, local, 50_000); 2];
+            let pads = std::array::from_fn::<_, 2, _>(|_| (PadShape::RoundedRectangle, 600_000, height, local, 50_000));
             let s = aperture_fixture_with_radii(&pads, 0, false, Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 30_000_001, y_nm: -25_000_003 }, None);
             let read = read_gerber(&view(&s).fabrication_outputs().unwrap(), TOP_COPPER);
             assert!(read.regions.is_empty() && read.strokes.is_empty() && read.flashes.is_empty());
@@ -1606,7 +1701,7 @@ fn rounded_pad_macros_keep_the_outline_when_strip_overlap_is_too_small() {
 fn fabrication_refuses_axis_aligned_narrow_cores_where_corner_circles_can_separate() {
     for local in [0, 90] {
         for (height, radius) in [(1_500, 300), (1_501, 300), (1_000, 200), (1_600, 300), (3_300, 1_200)] {
-            let pads = [(PadShape::RoundedRectangle, 600_000, height, local, radius); 2];
+            let pads = std::array::from_fn::<_, 2, _>(|_| (PadShape::RoundedRectangle, 600_000, height, local, radius));
             let mut s = aperture_fixture_with_radii(&pads, 0, false, Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 30_000_001, y_nm: -25_000_003 }, None);
             let before = s.revision();
             let error = view(&s).fabrication_outputs().unwrap_err();
@@ -1631,7 +1726,7 @@ fn rounded_pad_macro_emits_when_corner_circles_stay_connected_at_narrow_core_bou
     for local in [0, 90] {
         for (height, radius, expect_outline) in [(3_299, 1_200, false), (3_302, 1_201, false), (1_601, 300, true)] {
             let diameter = 2 * radius;
-            let pads = [(PadShape::RoundedRectangle, 600_000, height, local, radius); 2];
+            let pads = std::array::from_fn::<_, 2, _>(|_| (PadShape::RoundedRectangle, 600_000, height, local, radius));
             let s = aperture_fixture_with_radii(&pads, 0, false, Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 30_000_001, y_nm: -25_000_003 }, None);
             let outputs = view(&s).fabrication_outputs().unwrap();
             for output in surface_files(false) {
@@ -1664,7 +1759,7 @@ fn rounded_pad_macro_emits_when_corner_circles_stay_connected_at_narrow_core_bou
 /// produce a partial file set or an archive if no safe exact fill is available.
 #[test]
 fn fabrication_refuses_a_narrow_core_without_an_exact_gerber_fill() {
-    let pads = [(PadShape::RoundedRectangle, 600_000, 1_500, 37, 300); 2];
+    let pads = std::array::from_fn::<_, 2, _>(|_| (PadShape::RoundedRectangle, 600_000, 1_500, 37, 300));
     let mut s = aperture_fixture_with_radii(&pads, 0, false, Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 30_000_001, y_nm: -25_000_003 }, None);
     let before = s.revision();
     let error = view(&s).fabrication_outputs().unwrap_err();
@@ -1718,7 +1813,7 @@ fn tiny_rounded_pad_with_non_strict_core_retains_region() {
     );
     let pads = view(&s).footprints().next().unwrap().pads;
     let first = &pads[0];
-    let contour = Contour::pad(first.center, first.copper.unwrap(), first.shape, first.corner_radius_nm, first.size_nm);
+    let contour = Contour::pad(first.center, first.copper.unwrap(), &first.shape, first.corner_radius_nm, first.size_nm);
     assert_eq!(contour.radius, 1.);
     let at = Point { x_nm: first.center.x_nm, y_nm: -first.center.y_nm };
     let read = read_gerber(&view(&s).fabrication_outputs().unwrap(), TOP_COPPER);
@@ -1746,7 +1841,7 @@ fn tiny_and_composed_rotations_do_not_flash_rectangular_or_obround_apertures() {
         (PadShape::Oval, 800_000, 400_000, 45, 45, true, Point { x_nm: 0, y_nm: 0 }),
     ] {
         let s = aperture_fixture_at(
-            &[(shape, width, height, local); 2],
+            &std::array::from_fn::<_, 2, _>(|_| (shape.clone(), width, height, local)),
             rotation,
             bottom,
             offset,
@@ -1815,7 +1910,7 @@ fn obround_capsules_match_land_geometry_across_parity_sides_and_output_origins()
             for rotation in [0, 90] {
                 for bottom in [false, true] {
                     let mut s = aperture_fixture_at(
-                        &[(PadShape::Oval, width, height, 0); 2],
+                        &std::array::from_fn::<_, 2, _>(|_| (PadShape::Oval, width, height, 0)),
                         rotation,
                         bottom,
                         Point { x_nm: 0, y_nm: 0 },
@@ -1919,7 +2014,7 @@ fn through_hole_pad_flashes_are_excluded_from_paste() {
     for (shape, kind) in [(PadShape::Circle, 'C'), (PadShape::Rectangle, 'R'), (PadShape::Oval, 'O')] {
         let width = if shape == PadShape::Circle { 400_000 } else { 800_000 };
         let s = aperture_fixture_at(
-            &[(shape, width, 400_000, 0); 2],
+            &std::array::from_fn::<_, 2, _>(|_| (shape.clone(), width, 400_000, 0)),
             90,
             true,
             Point { x_nm: 0, y_nm: 0 },
@@ -1978,7 +2073,7 @@ fn gerber_distinguishes_unwired_multi_pad_groups_without_baseline() {
 /// one group through the back layer. The baseline toggle changes where intent is sourced.
 fn check_unwired_multi_pad_terminal_groups(accept_baseline: bool) {
     let mut s = aperture_fixture_at(
-        &[(PadShape::Circle, 400_000, 400_000, 0); 4],
+        &std::array::from_fn::<_, 4, _>(|_| (PadShape::Circle, 400_000, 400_000, 0)),
         0,
         false,
         Point { x_nm: 0, y_nm: 0 },
@@ -2228,7 +2323,7 @@ fn gerber_object_field_escaping_is_reversible_and_keeps_reserved_names_distinct(
 fn equal_size_copper_uses_distinct_aperture_functions() {
     let size = 600_000;
     let mut s = aperture_fixture_at(
-        &[(PadShape::Circle, size, size, 0); 4],
+        &std::array::from_fn::<_, 4, _>(|_| (PadShape::Circle, size, size, 0)),
         0,
         false,
         Point { x_nm: 0, y_nm: 0 },
@@ -2588,7 +2683,7 @@ fn a_routed_board_produces_gerber_and_drill_files() {
 /// Exercise one bottom-side, quarter-turned footprint with plated lands and a board via.
 fn drill_fixture(holes: &[crate::board::definition::CircularNpth]) -> Session {
     let mut s = footprint_fixture(
-        &[(PadShape::Circle, 2_000_000, 2_000_000, 0, 0); 2],
+        &std::array::from_fn::<_, 2, _>(|_| (PadShape::Circle, 2_000_000, 2_000_000, 0, 0)),
         (90, true),
         (Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 2_000_000, y_nm: 0 }),
         Point { x_nm: 30_000_000, y_nm: -25_000_000 },
@@ -2615,8 +2710,8 @@ fn drill_fixture(holes: &[crate::board::definition::CircularNpth]) -> Session {
 fn mechanical_holes_use_their_own_drill_file() {
     use crate::board::definition::CircularNpth;
     let holes = [
-        CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000 },
-        CircularNpth { center: Point { x_nm: -4_000_000, y_nm: 6_000_000 }, diameter_nm: 3_200_000 },
+        CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() },
+        CircularNpth { center: Point { x_nm: -4_000_000, y_nm: 6_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() },
     ];
     let mut with = drill_fixture(&holes);
     let without = drill_fixture(&[]);
@@ -2761,7 +2856,7 @@ fn read_xnc(text: &str) -> Result<ReadXnc, String> {
 #[test]
 fn plated_drill_file_parses_as_xnc_with_plated_pth_attributes() {
     use crate::board::definition::CircularNpth;
-    let holes = [CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000 }];
+    let holes = [CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() }];
     let s = drill_fixture(&holes);
     let copper = view(&s).setup().unwrap().copper_stack().count();
     assert_eq!(copper, 4, "the plated fixture spans inner copper");
@@ -2807,7 +2902,7 @@ fn plated_drill_file_parses_as_xnc_with_plated_pth_attributes() {
 #[test]
 fn fabrication_same_coordinates_tracks_resolved_export_frame() {
     use crate::board::definition::CircularNpth;
-    let holes = [CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000 }];
+    let holes = [CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() }];
     let mut s = drill_fixture(&holes);
     let extract_ids = |outputs: &[Output]| -> Vec<(String, String)> {
         outputs
@@ -2867,11 +2962,11 @@ fn fabrication_same_coordinates_tracks_resolved_export_frame() {
 fn non_plated_drill_rejects_a_diameter_that_rounds_to_zero() {
     use crate::board::definition::CircularNpth;
     let at = Point { x_nm: 3_000_000, y_nm: 5_000_000 };
-    let minimum = drill_fixture(&[CircularNpth { center: at, diameter_nm: 500 }]);
+    let minimum = drill_fixture(&[CircularNpth { center: at, diameter_nm: 500, machining: Vec::new() }]);
     let params = json!({});
     let outputs = minimum.export_fabrication(&params).unwrap();
     assert!(file(&outputs, "-NPTH.drl").contains("T1C0.001\n"));
-    let too_small = drill_fixture(&[CircularNpth { center: at, diameter_nm: 499 }]);
+    let too_small = drill_fixture(&[CircularNpth { center: at, diameter_nm: 499, machining: Vec::new() }]);
     assert!(matches!(too_small.export_fabrication_archive(&params), Err(CommandError::Unavailable(message))
         if message.contains("499 nm") && message.contains("rounds to zero")));
 }
@@ -2881,7 +2976,7 @@ fn non_plated_drill_rejects_a_diameter_that_rounds_to_zero() {
 fn plated_drill_rejects_a_diameter_that_rounds_to_zero() {
     let fixture = |size| {
         aperture_fixture_at(
-            &[(PadShape::Circle, size, size, 0); 2],
+            &std::array::from_fn::<_, 2, _>(|_| (PadShape::Circle, size, size, 0)),
             0,
             false,
             Point { x_nm: 0, y_nm: 0 },
@@ -2906,9 +3001,9 @@ fn plated_drill_rejects_a_diameter_that_rounds_to_zero() {
 fn drill_chart_counts_equal_the_drill_file_census() {
     use crate::board::definition::CircularNpth;
     let holes = [
-        CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000 },
-        CircularNpth { center: Point { x_nm: -4_000_000, y_nm: 6_000_000 }, diameter_nm: 3_200_000 },
-        CircularNpth { center: Point { x_nm: 6_000_000, y_nm: -5_000_000 }, diameter_nm: 2_000_000 },
+        CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() },
+        CircularNpth { center: Point { x_nm: -4_000_000, y_nm: 6_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() },
+        CircularNpth { center: Point { x_nm: 6_000_000, y_nm: -5_000_000 }, diameter_nm: 2_000_000, machining: Vec::new() },
     ];
     let plated = [(DrillPlating::Plated, 1, 300_000, "0.300", 1), (DrillPlating::Plated, 2, 1_000_000, "1.000", 2)];
     let non_plated = [(DrillPlating::NonPlated, 1, 2_000_000, "2.000", 1), (DrillPlating::NonPlated, 2, 3_200_000, "3.200", 2)];
@@ -3249,4 +3344,320 @@ fn configured_fabrication_captures_only_selected_files_from_the_requested_origin
     assert!(session.export_fabrication_archive(&bad).unwrap_err().to_string().contains("millimeters"));
     assert_eq!(session.revision(), revision);
     assert!(std::sync::Arc::ptr_eq(&session.snapshot().unwrap(), &before));
+}
+
+/// A metric recipe selecting every supported Gerber layer and the drill files of one board.
+fn full_recipe(s: &Session, stem: &str) -> Value {
+    json!({"board": s.project().unwrap().board_target().unwrap().board, "name":"Kit", "file_stem": stem, "units":"mm",
+        "gerber_layers": view(s).layers().iter().filter(|layer| supports_gerber_layer(layer)).map(|layer| layer.id).collect::<Vec<_>>(),
+        "drill": true})
+}
+
+/// A recipe that selects assembly layers adds one Gerber X3 file per populated side after the
+/// drill files. They take the recipe's stem and origin, so the main flash, pin flashes and
+/// outlines read back in the frame of the copper and drill files, and the manifest lists them.
+#[test]
+fn configured_fabrication_appends_registered_x3_assembly_layers() {
+    use crate::{
+        authoring::{Action, Primitive},
+        board::definition::Artwork,
+        library_graphics::{Fill, Geometry, Graphic},
+    };
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let mut s = decorated_aperture_fixture(
+        &std::array::from_fn::<_, 2, _>(|_| (PadShape::Circle, 800_000, 800_000, 0)),
+        (0, true),
+        (p(0, 0), p(2_000_000, 0)),
+        p(31_000_001, -21_000_003),
+        None,
+        None,
+        |editor| {
+            for (purpose, geometry) in [
+                (GraphicPurpose::Fabrication, Geometry::Rectangle { min: p(-600_000, -400_000), max: p(600_000, 400_000) }),
+                (GraphicPurpose::Courtyard, Geometry::Circle { center: p(0, 0), radius_nm: 1_000_000 }),
+            ] {
+                let artwork = Artwork { purpose, graphic: Graphic { geometry, stroke_nm: 150_000, fill: Fill::None } };
+                editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Artwork { artwork } }).unwrap();
+            }
+        },
+    );
+    let fitted = add_assembly_resistor(&mut s, 10_000_000, p(7_000_000, 9_000_000), 270);
+    let optional = add_assembly_resistor(&mut s, 20_000_000, p(12_000_000, 16_000_000), 90);
+    let fields = |s: &mut Session, symbol: &str, reference: &str, do_not_populate: bool| {
+        use crate::schematic::fields::{Attributes, Metadata};
+        let metadata = Metadata { attributes: Attributes { do_not_populate, ..Attributes::default() }, ..Metadata::default() };
+        s.apply(
+            crate::SET_SYMBOL_FIELDS,
+            &json!({"symbol":symbol,"reference":reference,"value":"R","metadata":metadata,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+    };
+    fields(&mut s, &fitted, "R2", false);
+    fields(&mut s, &optional, "R3", true);
+    let copper: Vec<_> = view(&s).layers().iter().filter(|layer| layer.purpose == LayerPurpose::Copper).map(|layer| layer.id).collect();
+    let mut configuration = full_recipe(&s, "kit");
+    configuration["gerber_layers"] = json!(copper);
+    configuration["origin"] = json!({"kind":"point","x_nm":8_000_000,"y_nm":10_000_001});
+    let bare = s.export_fabrication(&json!({"configuration": configuration})).unwrap();
+    assert_eq!(bare.iter().map(|file| file.name.as_str()).collect::<Vec<_>>(), ["kit-Top.gbr", "kit-Bottom.gbr", "kit-PTH.drl"]);
+
+    let mut selected = json!({"configuration": configuration});
+    selected["configuration"]["assembly_layers"] = json!(true);
+    let (revision, snapshot) = (s.revision(), s.snapshot().unwrap());
+    let capture = s.export_fabrication_archive(&selected).unwrap();
+    let files = s.export_fabrication(&selected).unwrap();
+    let names: Vec<_> = files.iter().map(|file| file.name.as_str()).collect();
+    assert_eq!(names, ["kit-Top.gbr", "kit-Bottom.gbr", "kit-PTH.drl", "kit-Assembly_Top.gbr", "kit-Assembly_Bottom.gbr"]);
+    assert_eq!(&files[..3], bare.as_slice(), "assembly layers leave the bare-board members unchanged");
+    let id = files[0].contents.lines().find_map(|line| line.strip_prefix("%TF.SameCoordinates,")).unwrap().trim_end_matches("*%");
+    assert!(files.iter().filter(|file| file.name.ends_with(".gbr")).all(|file| file.contents.contains(&format!("%TF.SameCoordinates,{id}*%"))));
+    assert!(files[2].contents.contains(&format!("TF.SameCoordinates,{id}")));
+    let [.., top, bottom] = files.as_slice() else { panic!("Expected two assembly layers") };
+    assert!(top.contents.contains("%TF.FileFunction,Component,L1,Top*%"));
+    assert!(bottom.contents.contains("%TF.FileFunction,Component,L2,Bot*%"));
+    // Board (7, 9) is written as (-1, 1.000001) from the recipe origin, and the DNP part is absent.
+    assert!(top.contents.contains("%TO.C,R2*%\n") && top.contents.contains("X-1000000Y1000001D03*"));
+    assert!(!top.contents.contains("R3"));
+    // Pin 1 of the bottom part flashes where its land flashes in the bottom copper file.
+    assert!(bottom.contents.contains("%TO.P,R1,1*%\nX23000001Y31000004D03*"));
+    assert!(bottom.contents.contains("G75*\nG03*\n"), "the circular courtyard stays one arc");
+    let manifest = embedded_manifest(&capture);
+    assert_eq!(manifest["files"].as_array().unwrap().len(), 5);
+    assert_eq!(manifest["selected_outputs"], true);
+    let package = review::Package::read(capture.bytes()).unwrap();
+    let roles = |package: &review::Package| {
+        package.layers.iter().map(|layer| serde_json::to_value(layer.role).unwrap().as_str().unwrap().to_owned()).collect::<Vec<_>>()
+    };
+    assert_eq!(roles(&package), ["top_copper", "bottom_copper", "plated_drill", "top_assembly", "bottom_assembly"]);
+    let at = p(23_000_001, 31_000_004);
+    let flash = |layer: &review::Layer, at: Point, diameter_nm: i64| {
+        layer
+            .marks
+            .iter()
+            .any(|mark| matches!(mark, review::Mark::Stroke { ends, diameter_nm: d } if *d == diameter_nm && ends[0] == at && ends[1] == at))
+    };
+    let (copper, assembly) = (&package.layers[1], &package.layers[4]);
+    assert!(flash(copper, at, 800_000), "the land flashes in the assembly frame");
+    // Pin 1 is the key-pin diamond on that land; pin 2 is an ordinary flash on its own land.
+    let key = assembly.marks.iter().find_map(|mark| match mark {
+        review::Mark::Polygon(vertices) if vertices.len() == 4 => Some(mark.bounds()),
+        _ => None,
+    });
+    assert_eq!(key, Some([p(at.x_nm - 180_000, at.y_nm - 180_000), p(at.x_nm + 180_000, at.y_nm + 180_000)]));
+    assert!(flash(assembly, p(at.x_nm - 2_000_000, at.y_nm), 100_000));
+    let chords: Vec<_> = assembly
+        .marks
+        .iter()
+        .filter_map(|mark| match mark {
+            review::Mark::Stroke { ends, diameter_nm: 100_000 } if ends[0] != ends[1] => Some(*ends),
+            _ => None,
+        })
+        .collect();
+    let on_circle = |end: Point| (((end.x_nm - at.x_nm) as f64).hypot((end.y_nm - at.y_nm) as f64) - 1_000_000.).abs() < 2_000.;
+    assert!(chords.iter().filter(|ends| on_circle(ends[0]) && on_circle(ends[1])).count() > 20, "the circular courtyard becomes chords");
+    assert!(chords.iter().flatten().any(|end| *end == p(at.x_nm - 600_000, at.y_nm - 400_000)), "the body outline keeps its corners");
+    assert_eq!(s.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+}
+
+/// Empty sides have no file and a board without placed parts adds nothing; the bare-board
+/// members stay byte-identical either way.
+#[test]
+fn configured_assembly_layers_omit_empty_sides() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+    outline(&mut s);
+    let mut configuration = full_recipe(&s, "kit");
+    configuration["assembly_layers"] = json!(true);
+    let bare = s.export_fabrication(&json!({"configuration": configuration})).unwrap();
+    assert!(!bare.is_empty() && bare.iter().all(|file| !file.name.contains("Assembly")));
+    let package = review::Package::read(s.export_fabrication_archive(&json!({"configuration": configuration})).unwrap().bytes()).unwrap();
+    assert!(package.layers.iter().all(|layer| !layer.name.contains("Assembly")));
+    add_assembly_resistor(&mut s, 0, Point { x_nm: 5_000_000, y_nm: 5_000_000 }, 0);
+    let files = s.export_fabrication(&json!({"configuration": configuration})).unwrap();
+    configuration.as_object_mut().unwrap().remove("assembly_layers");
+    let plain = s.export_fabrication(&json!({"configuration": configuration})).unwrap();
+    assert_eq!(files.len(), plain.len() + 1);
+    assert_eq!(files.last().unwrap().name, "kit-Assembly_Top.gbr");
+    assert_eq!(files[..plain.len()], plain[..]);
+}
+
+/// Without the switch, or with it off, a configured export is byte-identical and carries no
+/// assembly file; the switch adds files and changes nothing else.
+#[test]
+fn assembly_layers_change_only_the_package_that_selects_them() {
+    let mut s = routed_fixture();
+    outline(&mut s);
+    let configuration = full_recipe(&s, "kit");
+    let plain = s.export_fabrication(&json!({"configuration": configuration})).unwrap();
+    assert!(plain.iter().all(|file| !file.name.contains("Assembly")));
+    let mut off = configuration.clone();
+    off["assembly_layers"] = json!(false);
+    assert_eq!(plain, s.export_fabrication(&json!({"configuration": off})).unwrap());
+    assert!(s.export_fabrication(&json!({})).unwrap().iter().all(|file| !file.name.contains("Assembly")));
+    let mut on = configuration;
+    on["assembly_layers"] = json!(true);
+    let with = s.export_fabrication(&json!({"configuration": on})).unwrap();
+    assert!(with.len() > plain.len());
+    let kept: Vec<_> = with.iter().filter(|file| !file.name.contains("Assembly")).cloned().collect();
+    assert_eq!(kept, plain);
+}
+
+/// Assembly layers that cannot be generated fail the configured package before it is
+/// published, while the same recipe without the switch still exports the bare-board files.
+#[test]
+fn unresolvable_assembly_layers_fail_the_whole_configured_package() {
+    use crate::schematic::fields::Metadata;
+    let mut s = routed_fixture();
+    outline(&mut s);
+    let project = s.project().unwrap();
+    let [first, second, ..] = &project.symbols[..] else { panic!("Expected at least two symbols") };
+    let (first, second) = (first.id(), second.id());
+    let placed_parts: Vec<_> = view(&s).footprints().collect();
+    let [retained, ..] = placed_parts.as_slice() else { panic!("Expected a footprint") };
+    let at = retained.position;
+    let retained = retained.id.clone();
+    s.apply(
+        crate::SET_FOOTPRINT_TRANSFORM,
+        &json!({"footprint":retained,"x_nm":at.x_nm,"y_nm":at.y_nm,
+            "rotation":0,"side":"back","expected_revision":s.revision()}),
+    )
+    .unwrap();
+    s.apply(crate::DELETE_SYMBOL, &json!({"symbol":first,"expected_revision":s.revision()})).unwrap();
+    s.apply(
+        crate::SET_SYMBOL_FIELDS,
+        &json!({"symbol":second,"reference":"R1","value":"R","metadata":Metadata::default(),"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let (revision, snapshot) = (s.revision(), s.snapshot().unwrap());
+    let mut on = full_recipe(&s, "kit");
+    on["assembly_layers"] = json!(true);
+    let error = s.export_fabrication_archive(&json!({"configuration": on})).unwrap_err().to_string();
+    assert!(error.contains("Duplicate Gerber reference"), "{error}");
+    assert!(s.export_fabrication(&json!({"configuration": on})).is_err());
+    let plain = s.export_fabrication(&json!({"configuration": full_recipe(&s, "kit")})).unwrap();
+    assert!(plain.iter().all(|file| !file.name.contains("Assembly")));
+    assert_eq!(s.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+}
+
+/// A populated placement without a resolved footprint definition, such as the legacy two-pad
+/// marker, would give its layer a main flash without pins or an outline. A configured package
+/// that selects assembly layers is refused and names the reference; the bare-board files of the
+/// same board and the standalone render are unchanged.
+#[test]
+fn configured_assembly_layers_refuse_a_placed_component_without_a_definition() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+    outline(&mut s);
+    s.apply(crate::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let symbol = s.project().unwrap().symbols.last().unwrap().id();
+    let reference = s.project().unwrap().components().next().unwrap().reference().to_owned();
+    s.apply(
+        crate::PLACE_FOOTPRINT,
+        &json!({"symbol":symbol,"x_nm":5_000_000,"y_nm":5_000_000,"definition":crate::board::FOOTPRINT_DEFINITION,
+            "pin_1_pad":1,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    assert_eq!(view(&s).gerber_part_layers().unwrap().files.len(), 1, "the standalone render still writes the main flash");
+    let (revision, snapshot) = (s.revision(), s.snapshot().unwrap());
+    let mut on = full_recipe(&s, "kit");
+    on["assembly_layers"] = json!(true);
+    let error = s.export_fabrication_archive(&json!({"configuration": on})).unwrap_err().to_string();
+    assert!(error.contains(&reference) && error.contains("footprint definition"), "{error}");
+    assert!(s.export_fabrication(&json!({"configuration": on})).is_err());
+    let plain = s.export_fabrication(&json!({"configuration": full_recipe(&s, "kit")})).unwrap();
+    assert!(plain.iter().all(|file| !file.name.contains("Assembly")));
+    assert_eq!(s.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+}
+
+/// Manufacturing parses a whole package under one shared mark budget. A configured package that
+/// selects assembly layers is read back through that reader before anything is returned, so one
+/// it could not open is refused; the bare-board files of the same board export as before.
+#[test]
+fn configured_assembly_layers_refuse_a_package_beyond_the_review_budget() {
+    use crate::{
+        authoring::{Action, Primitive},
+        board::definition::Artwork,
+        library_graphics::{Fill, Geometry, Graphic},
+    };
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    // 250 courtyards of radius 11 mm flatten to about 233 chords each, about 58,000 marks a part.
+    let mut s = decorated_aperture_fixture(
+        &std::array::from_fn::<_, 2, _>(|_| (PadShape::Circle, 800_000, 800_000, 0)),
+        (0, false),
+        (p(0, 0), p(2_000_000, 0)),
+        p(31_000_001, -21_000_003),
+        None,
+        None,
+        |editor| {
+            for index in 0..250_i64 {
+                // Centers stay inside the 100 mm artwork bound of a footprint.
+                let center = p((index % 17 - 8) * 9_000_000, (index / 17 - 7) * 9_000_000);
+                let artwork = Artwork {
+                    purpose: GraphicPurpose::Courtyard,
+                    graphic: Graphic { geometry: Geometry::Circle { center, radius_nm: 11_000_000 }, stroke_nm: 150_000, fill: Fill::None },
+                };
+                editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Artwork { artwork } }).unwrap();
+            }
+        },
+    );
+    let definition = s.project().unwrap().board.definition_for(s.project().unwrap().board.footprints().first().unwrap()).unwrap();
+    let (library, id, revision_id) = (definition.library.clone(), definition.id.clone(), definition.revision);
+    for index in 0..18 {
+        s.apply(crate::PLACE_RESISTOR, &json!({"x_nm":index * 10_000_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+        let part = s.project().unwrap().components().last().unwrap().id();
+        s.apply(
+            crate::ASSIGN_FOOTPRINT,
+            &json!({"component":part,"library":library,"definition":id,"definition_revision":revision_id,
+                "mapping":{"1":"1","2":"2"},"expected_revision":s.revision()}),
+        )
+        .unwrap();
+        let at = p(5_000_000 + (index % 6) * 3_000_000, 5_000_000 + (index / 6) * 10_000_000);
+        s.apply(crate::PLACE_ASSIGNED_FOOTPRINT, &json!({"component":part,"x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":s.revision()})).unwrap();
+    }
+    let plain = s.export_fabrication(&json!({"configuration": full_recipe(&s, "kit")})).unwrap();
+    assert!(plain.iter().all(|file| !file.name.contains("Assembly")));
+    let (revision, snapshot) = (s.revision(), s.snapshot().unwrap());
+    let mut on = full_recipe(&s, "kit");
+    on["assembly_layers"] = json!(true);
+    let error = s.export_fabrication_archive(&json!({"configuration": on})).unwrap_err().to_string();
+    assert!(error.contains("exceeds the review limit"), "{error}");
+    assert!(s.export_fabrication(&json!({"configuration": on})).is_err());
+    assert_eq!(s.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+}
+
+/// A configured export with assembly layers builds its package once: the ZIP the Manufacturing
+/// reader accepts is the archive the caller saves, with the configured selection marker. Without
+/// the switch the archive is the same configured ZIP as before, and the default export is unchanged.
+#[test]
+fn configured_archive_is_built_once_and_reviewed_as_saved() {
+    let mut s = routed_fixture();
+    outline(&mut s);
+    let mut on = full_recipe(&s, "kit");
+    on["assembly_layers"] = json!(true);
+    let before = archive_builds();
+    let capture = s.export_fabrication_archive(&json!({"configuration": on})).unwrap();
+    assert_eq!(archive_builds() - before, 1, "the reviewed archive is the one returned, not a second compression");
+    let package = review::Package::read(capture.bytes()).unwrap();
+    assert!(package.selected_outputs);
+    assert_eq!(embedded_manifest(&capture)["selected_outputs"], true);
+    assert!(package.layers.iter().any(|layer| layer.role == review::LayerRole::TopAssembly));
+    // The file-only paths refuse the same way and also build the package once each.
+    s.export_fabrication(&json!({"configuration": on})).unwrap();
+    s.execute(EXPORT_FABRICATION, &json!({"configuration": on})).unwrap();
+    assert_eq!(archive_builds() - before, 3);
+    // Without the switch, the archive is the configured ZIP exactly as before.
+    let configuration = full_recipe(&s, "kit");
+    let files = s.export_fabrication(&json!({"configuration": configuration})).unwrap();
+    let plain = s.export_fabrication_archive(&json!({"configuration": configuration})).unwrap();
+    assert_eq!(archive_builds() - before, 4);
+    assert_eq!(plain.bytes(), &zip_selection(&files, true).unwrap()[..]);
+    assert!(!review::Package::read(plain.bytes()).unwrap().layers.iter().any(|layer| layer.name.contains("Assembly")));
+    // The default export is the legacy archive, byte for byte.
+    assert_eq!(s.export_fabrication_archive(&json!({})).unwrap().bytes(), &zip(&s.export_fabrication(&json!({})).unwrap()).unwrap()[..]);
 }

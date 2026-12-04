@@ -42,6 +42,16 @@ pub(super) struct Edit {
 }
 
 impl Edit {
+    /// The live target prefix `wire_cleanup:<view>:<sheet>` of this form's controls.
+    fn scope(&self) -> String {
+        format!("wire_cleanup:{}:{}", self.source.view().0, self.sheet.id())
+    }
+
+    /// The form's Cancel target, which `editor.inspect` reports as the dialog's dismiss.
+    pub(crate) fn dismiss_target(&self) -> String {
+        format!("{}:cancel", self.scope())
+    }
+
     /// Cleaning up is offered only for a plan that redraws at least one wire.
     fn can_clean_up(&self) -> bool {
         self.preview.as_ref().is_ok_and(|review| !review.cleanup.wires.is_empty())
@@ -131,6 +141,7 @@ impl PcbApp {
             self.refresh_wire_cleanup(&mut edit);
         }
         let paper = self.preferences.paper();
+        let scope = edit.scope();
         let (mut submit, mut cancel) = (false, false);
         let closing = shell::dialog_width(ctx, "wire_cleanup_dialog", "Clean Up Wires", 560.0, |ui| {
             match &edit.preview {
@@ -190,8 +201,8 @@ impl PcbApp {
                 ui.label(shell::error(error.as_str()));
             }
             ui.horizontal(|ui| {
-                submit = ui.add_enabled_ui(current && edit.can_clean_up(), |ui| pcbcraft_chrome::controls::button(ui, "Clean Up")).inner.clicked();
-                cancel = pcbcraft_chrome::controls::button(ui, "Cancel").clicked();
+                submit = pcbcraft_chrome::controls::named_button(ui, current && edit.can_clean_up(), "Clean Up", format!("{scope}:ok")).clicked();
+                cancel = pcbcraft_chrome::controls::named_button(ui, true, "Cancel", edit.dismiss_target()).clicked();
             });
         });
         if submit && current && edit.can_clean_up() {

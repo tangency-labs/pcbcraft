@@ -1,6 +1,11 @@
 //! Bounded native library I/O and lifecycle operations. Call from a worker, never the editor loop.
 use pcbcraft_engine::library::sources::{Documents, MAX_FILE_BYTES, MAX_FILES, MAX_SOURCE_BYTES, NativeSource, is_document_path};
-use std::{fs, io::Read, path::Path};
+use std::{
+    fs,
+    io::Read,
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+};
 pub mod deletion;
 pub mod publishing;
 
@@ -19,12 +24,50 @@ pub fn load(root: &Path) -> Result<NativeSource, String> {
     let (documents, problems) = read_documents(root)?;
     let mut source = NativeSource::load(&documents)?;
     source.add_adapter_problems(problems);
+    source.load_reference_images(|relative, limit| read_reference_image(root, relative, limit));
     Ok(source)
 }
 
-/// Retain bounded original text for pre-publication capacity checks without re-encoding prior revisions.
+/// Traverse only the declared relative path from a bound library directory.
+fn read_reference_image(root: &Path, relative: &str, limit: usize) -> Result<Vec<u8>, String> {
+    let (parents, name) = relative.rsplit_once('/').map_or(("", relative), |(parents, name)| (parents, name));
+    let mut folder = crate::bound::Directory::open(root).map_err(|e| e.to_string())?;
+    for part in parents.split('/').filter(|part| !part.is_empty()) {
+        folder = folder.child(part, false).map_err(|e| e.to_string())?.ok_or("missing reference image folder")?;
+    }
+    let file = folder.open_file(name).map_err(|e| e.to_string())?.ok_or("missing reference image file")?;
+    if file.metadata().map_err(|e| e.to_string())?.len() > limit as u64 {
+        return Err("reference image exceeds the read size limit".into());
+    }
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() > limit {
+        return Err("reference image exceeds the read size limit".into());
+    }
+    Ok(bytes)
+}
+
+/// Read a folder for the shared checker without installing it. A filesystem diagnostic
+/// refuses the report rather than letting omitted files appear clean. Call from a worker.
+pub fn documents_for_check(root: &Path, cancel: &AtomicBool) -> Result<Documents, String> {
+    let (documents, problems) = read_documents_with(root, &|| {
+        if cancel.load(Ordering::Relaxed) { Err("Library check canceled".into()) } else { Ok(()) }
+    })?;
+    if let Some(problem) = problems.first() {
+        return Err(format!("Cannot check this library: {problem}"));
+    }
+    Ok(documents)
+}
+
+/// Retain bounded original text without re-encoding prior revisions.
 /// A folder without `library.json` fails with [`NOT_A_LIBRARY`]; other read errors keep their detail.
 fn read_documents(root: &Path) -> Result<(Documents, Vec<String>), String> {
+    read_documents_with(root, &|| Ok(()))
+}
+
+/// Check for cancellation before directory and file operations. An individual OS read is not interruptible here.
+fn read_documents_with(root: &Path, checkpoint: &impl Fn() -> Result<(), String>) -> Result<(Documents, Vec<String>), String> {
+    checkpoint()?;
     let metadata = fs::symlink_metadata(root).map_err(|e| e.to_string())?;
     if !metadata.is_dir() {
         return Err("Library source must be a directory, not a symlink or special file".into());
@@ -35,10 +78,11 @@ fn read_documents(root: &Path) -> Result<(Documents, Vec<String>), String> {
         return Err(NOT_A_LIBRARY.into());
     }
     documents.insert("library.json".into(), read_file(&manifest)?);
-    let mut problems = recovery_problems(root)?;
+    let mut problems = recovery_problems(root, checkpoint)?;
     let mut total = documents["library.json"].len();
     let mut count = 1;
-    for directory in ["symbols", "footprints", "categories", "parts", "manufacturer-parts", "models"] {
+    for directory in ["symbols", "footprints", "categories", "parts", "manufacturer-parts", "models", "lifecycle-assertions"] {
+        checkpoint()?;
         let path = root.join(directory);
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
@@ -51,6 +95,7 @@ fn read_documents(root: &Path) -> Result<(Documents, Vec<String>), String> {
         }
         let mut paths = Vec::new();
         for entry in fs::read_dir(path).map_err(|e| e.to_string())? {
+            checkpoint()?;
             count += 1;
             if count > MAX_FILES {
                 return Err(format!("Library source exceeds {MAX_FILES} files"));
@@ -59,6 +104,7 @@ fn read_documents(root: &Path) -> Result<(Documents, Vec<String>), String> {
         }
         paths.sort();
         for path in paths {
+            checkpoint()?;
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
                 problems.push(format!("{directory}: non-UTF-8 filename is unsupported"));
                 continue;
@@ -89,17 +135,18 @@ fn read_documents(root: &Path) -> Result<(Documents, Vec<String>), String> {
 
 /// Surface interrupted/retained deletion archives instead of presenting an incomplete source
 /// as clean. Inspect only bounded root-entry metadata; never adopt or follow recovery links.
-fn recovery_problems(root: &Path) -> Result<Vec<String>, String> {
+fn recovery_problems(root: &Path, checkpoint: &impl Fn() -> Result<(), String>) -> Result<Vec<String>, String> {
     let mut problems = Vec::new();
     for (index, entry) in fs::read_dir(root).map_err(|e| e.to_string())?.enumerate() {
+        checkpoint()?;
         if index >= MAX_FILES {
-            problems.push("Library root entry limit reached; part-deletion recovery inspection is incomplete.".into());
+            problems.push("Library root entry limit reached; item-deletion recovery inspection is incomplete.".into());
             break;
         }
         let entry = entry.map_err(|e| e.to_string())?;
         if entry.file_name().to_str().is_some_and(|name| name.starts_with(deletion::RECOVERY_PREFIX)) {
             problems.push(format!(
-                "Pending part-deletion recovery: {}. Inspect and restore or move this recovery folder before publishing or deleting more parts.",
+                "Pending item-deletion recovery: {}. Inspect and restore or move this recovery folder before publishing or deleting more library items.",
                 entry.path().display()
             ));
         }
@@ -132,6 +179,76 @@ fn read_file(path: &Path) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folder_reference_image_is_verified_and_reopens_from_the_pinned_project() {
+        use pcbcraft_engine::{ASSIGN_FOOTPRINT, PLACE_RESISTOR, Session, persistence};
+        use serde_json::{Value, json};
+        use sha2::{Digest, Sha256};
+        use std::sync::Arc;
+
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path();
+        fs::create_dir(root.join("footprints")).unwrap();
+        fs::create_dir(root.join("images")).unwrap();
+        fs::write(root.join("library.json"), include_str!("../../../examples/native-parts/library.json")).unwrap();
+
+        let png: &[u8] = &[
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 4, 8, 2, 0, 0, 0, 43, 141, 121, 110, 0, 0, 0, 9, 112,
+            72, 89, 115, 0, 0, 15, 97, 0, 0, 15, 97, 1, 168, 63, 167, 105, 0, 0, 0, 18, 73, 68, 65, 84, 120, 156, 99, 80, 105, 168, 87, 48, 232, 100,
+            192, 70, 1, 0, 109, 232, 7, 241, 230, 141, 131, 244, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+        ];
+        let digest = format!("{:x}", Sha256::digest(png));
+        let mut definition: Value = serde_json::from_str(include_str!("../../../examples/native-parts/footprints/resistor-0603.json")).unwrap();
+        definition["format"] = json!("pcbcraft-footprint/14");
+        definition["assets"] =
+            json!([{"id":"photo","sha256":digest,"media_type":"image/png","storage":"library_relative","path":"images/photo.png"}]);
+        definition["reference_images"] = json!([{"asset":"photo","center":{"x_nm":0,"y_nm":0},"width_nm":2_000_000,"height_nm":4_000_000}]);
+        fs::write(root.join("footprints/resistor-0603.json"), serde_json::to_vec(&definition).unwrap()).unwrap();
+        let image = root.join("images/photo.png");
+        fs::write(&image, png).unwrap();
+        let source = load(root).unwrap();
+        assert!(source.problems().is_empty(), "{:?}", source.problems());
+        let original = source.items()[0].footprint().unwrap();
+
+        let mut session = Session::default();
+        session.install_library_source("photo-fixture", Arc::new(source)).unwrap();
+        assert_eq!(session.libraries().reference_image_payload(&digest), Some(png));
+        session.apply("project.new", &json!({})).unwrap();
+        session.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+        let component = session.inspect()["project"]["components"][0]["id"].clone();
+        session
+            .apply(
+                ASSIGN_FOOTPRINT,
+                &json!({"component":component,"library":"parts-demo","definition":"resistor-0603",
+            "definition_revision":1,"mapping":{"1":"1","2":"2"},"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let encoded = persistence::encode_packed(session.snapshot().unwrap()).unwrap();
+
+        let mut changed = png.to_vec();
+        changed[20] ^= 1;
+        fs::write(&image, changed).unwrap();
+        let source = load(root).unwrap();
+        assert!(source.problems().iter().any(|note| note.contains("SHA-256")));
+        session.install_library_source("photo-fixture", Arc::new(source)).unwrap();
+        assert!(session.libraries().reference_image_payload(&digest).is_none());
+
+        let reopened = persistence::decode_packed(&encoded).unwrap().project;
+        let pinned = reopened.footprint_catalog().into_iter().find(|d| d.library == "parts-demo").unwrap();
+        assert_eq!(pinned, original);
+        assert_eq!(reopened.reference_image_payload(&pinned.assets[0]), Some(png));
+        assert_eq!(persistence::encode_packed(reopened).unwrap(), encoded);
+
+        #[cfg(unix)]
+        {
+            fs::remove_file(&image).unwrap();
+            fs::write(root.join("photo.png"), png).unwrap();
+            std::os::unix::fs::symlink(root.join("photo.png"), &image).unwrap();
+            let linked = load(root).unwrap();
+            assert!(linked.problems().iter().any(|note| note.starts_with("images/photo.png:")));
+        }
+    }
 
     /// Categorized parts and a multi-unit part resolve through the real bounded folder adapter.
     #[test]
@@ -206,8 +323,53 @@ mod tests {
         assert!(load(&original).is_err());
     }
 
+    /// A checker must never call a partially readable folder clean, and cancellation
+    /// before filesystem access returns the cancellation rather than an I/O error.
+    #[test]
+    fn checker_folder_transport_refuses_partial_reads_and_cancellation() {
+        let root = tempfile::tempdir().unwrap();
+        fixture(root.path());
+        let cancel = AtomicBool::new(false);
+        assert_eq!(documents_for_check(root.path(), &cancel).unwrap().len(), 2);
+        let invalid = root.path().join("symbols/not-native.txt");
+        fs::write(&invalid, b"ignored by the source loader").unwrap();
+        let error = documents_for_check(root.path(), &cancel).unwrap_err();
+        assert!(error.contains("symbols/not-native.txt"));
+        assert_eq!(load(root.path()).unwrap().items().len(), 1);
+        cancel.store(true, Ordering::Relaxed);
+        assert_eq!(documents_for_check(&invalid, &cancel).unwrap_err(), "Library check canceled");
+    }
+
+    /// The folder adapter reads publisher assertions; invalid ones are diagnosed without hiding items or valid assertions.
+    #[test]
+    fn folder_loading_reads_lifecycle_assertions() {
+        use pcbcraft_engine::library::{parts::Reference, sources::Catalog};
+        use std::sync::Arc;
+        let root = tempfile::tempdir().unwrap();
+        fixture(root.path());
+        fs::create_dir(root.path().join("lifecycle-assertions")).unwrap();
+        fs::write(
+            root.path().join("lifecycle-assertions/resistor-review.json"),
+            r#"{"format":"pcbcraft-lifecycle-assertion/1","address":{"library":"local-demo","id":"resistor-review","revision":1},
+"target":{"library":"local-demo","kind":"symbol","id":"resistor","revision":3},"scheme":{"library":"pcbcraft","id":"lifecycle","revision":1},
+"state":"released","reason":"Drawing review completed","provenance":{"publisher":"Local demo"}}"#,
+        )
+        .unwrap();
+        fs::write(root.path().join("lifecycle-assertions/bad.json"), "bad").unwrap();
+        let documents = documents_for_check(root.path(), &AtomicBool::new(false)).unwrap();
+        assert!(documents.contains_key("lifecycle-assertions/resistor-review.json"));
+        let loaded = load(root.path()).unwrap();
+        assert_eq!(loaded.items().len(), 1);
+        assert_eq!(loaded.problems().len(), 1, "{:?}", loaded.problems());
+        assert!(loaded.problems()[0].starts_with("lifecycle-assertions/bad.json"));
+        let mut catalog = Catalog::default();
+        catalog.install("local", Arc::new(loaded)).unwrap();
+        let address = Reference { library: "local-demo".into(), id: "resistor-review".into(), revision: 1 };
+        assert_eq!(catalog.lifecycle_assertion(&address).unwrap().state, "released");
+    }
+
     /// Model records load from `models/`; the hash-named geometry folder beside them is not a
-    /// diagnostic, while any other stray entry in `models/` still is.
+    /// diagnostic for loading or checking, while any other stray entry in `models/` still is.
     #[test]
     fn model_records_load_and_the_geometry_folder_is_skipped() {
         let root = tempfile::tempdir().unwrap();
@@ -223,11 +385,16 @@ mod tests {
         assert!(loaded.problems().is_empty(), "{:?}", loaded.problems());
         assert_eq!(loaded.items().len(), 2);
         assert!(loaded.items().iter().any(|item| item.model().is_some_and(|model| model.geometry.size_bytes == 13)));
+        let cancel = AtomicBool::new(false);
+        let docs = documents_for_check(root.path(), &cancel).unwrap();
+        assert_eq!(docs.len(), 3);
+        assert!(docs.contains_key("models/sot-23.r1.json"));
         fs::create_dir(root.path().join("models/extra")).unwrap();
         fs::write(root.path().join("models/readme.txt"), "notes").unwrap();
         let loaded = load(root.path()).unwrap();
         assert_eq!(loaded.items().len(), 2);
         assert_eq!(loaded.problems().len(), 2, "{:?}", loaded.problems());
+        assert!(documents_for_check(root.path(), &cancel).unwrap_err().contains("models/extra"));
     }
 
     /// A symlink cannot make a source quietly ingest another folder's files.
