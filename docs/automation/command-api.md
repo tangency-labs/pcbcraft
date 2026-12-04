@@ -5,6 +5,9 @@
 `list_commands` returns full command descriptors, including titles, summaries
 and parameter schemas, as its first text part. Use `detail: false` for a
 compact list of command IDs, opening summary sentences and window scopes.
+In a headless session, a command its scope refuses also carries
+`"allowed": false`, and `allowed_only: true` leaves those commands out; see
+[read-only sessions](headless-mcp.md).
 The built-in Assistant requests the compact list to stay within its tool
 output limit and uses `describe_command` to get an individual command's full
 descriptor. Builds from before the `detail` option was added reject that
@@ -13,9 +16,9 @@ second text part reads
 `{"command_api_version": 1, "catalog_revision": "<64 hex digits>", "capabilities": ["command_api", "error_codes", "version_check", "deprecation_warnings"]}`,
 plus `scope` in a headless session. The result's `structuredContent` holds the
 same fields and the listed commands under `commands`, so a client that reads
-only `structuredContent` gets the same command list as the first text part: only
-the commands the `filter` matched, compact when `detail` is false. Only
-`catalog_revision` covers the unfiltered catalog. A headless `describe_command`
+only `structuredContent` gets the same list as the first text part. Both lists
+honor `filter`, `detail`, and `allowed_only`. The `catalog_revision` covers the
+unfiltered catalog. A headless `describe_command`
 likewise returns `{"command": <descriptor>, "scope": "edit"}` as
 `structuredContent`; its first text part is the descriptor and its second
 `{"scope": "edit"}`. A live editor's `describe_command` returns the descriptor

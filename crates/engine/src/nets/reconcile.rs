@@ -196,7 +196,22 @@ impl Project {
     /// even when they contain pairs but no net records. Rebuilt successors carry forward the
     /// effective appearance of their contributing sources; conflicting overrides resolve to the
     /// lowest source UUID (see [`inherited_appearance`]).
+    ///
+    /// Board zones and explicit via assignments on an identity this edit retires with a unique
+    /// active successor (a merge or an explicit ambiguity resolution) follow that successor in
+    /// the same transaction; ambiguous and removed identities keep their references for review.
     pub(crate) fn reconcile_nets(&mut self, before: Option<&Project>) -> Result<(), CommandError> {
+        self.reconcile_registry(before)?;
+        if let Some(before) = before.filter(|before| before.same_document(self))
+            && !Arc::ptr_eq(&before.net_registry, &self.net_registry)
+        {
+            self.follow_retired_nets(&before.net_registry);
+        }
+        Ok(())
+    }
+
+    /// Reconcile the registry itself; see [`Self::reconcile_nets`] for the contract.
+    fn reconcile_registry(&mut self, before: Option<&Project>) -> Result<(), CommandError> {
         let Some(before) = before.filter(|before| before.same_document(self)) else {
             return self.net_registry.validate(self).map_err(CommandError::InvalidParams);
         };
