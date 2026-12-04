@@ -372,12 +372,12 @@ fn save_after_a_drive_remap_updates_the_opened_share() {
     // The letter now names another share holding a byte-identical copy.
     fs::remove_file(&drive).unwrap();
     std::os::unix::fs::symlink(&share_b, &drive).unwrap();
-    let copy = read(&share_b.join("board.pc")).unwrap();
+    let copy = read(share_b.join("board.pc")).unwrap();
     move_symbol(&mut fixture.session, "symbol-2", 0, STEP);
     assert!(matches!(fixture.save(|| Ok(())), Some(Update::Message(_))));
 
     assert_eq!(positions(&load(&share_a.join("board.pc")).unwrap().snapshot)[0], Point { x_nm: 0, y_nm: STEP });
-    assert_eq!(read(&share_b.join("board.pc")).unwrap(), copy);
+    assert_eq!(read(share_b.join("board.pc")).unwrap(), copy);
     let saved = fixture.files.saved.as_ref().unwrap();
     assert_eq!(saved.target.path(), fs::canonicalize(&share_a).unwrap().join("board.pc"));
     assert_eq!(saved.target.shown_path(), drive.join("board.pc"));
