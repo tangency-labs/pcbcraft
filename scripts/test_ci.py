@@ -118,6 +118,91 @@ class ReleaseDraftTests(unittest.TestCase):
                 self.assertIn(message, result.stderr)
                 self.assertEqual(result.stdout, "")
 
+@unittest.skipUnless(os.name == "posix" and all(shutil.which(tool) for tool in ("bash", "jq", "sha256sum")),
+                     "requires Bash, jq and sha256sum")
+class NightlyPublicationTests(unittest.TestCase):
+    """Exercise publication order through the real script with recorded GitHub calls."""
+
+    def publish(self, *, tag="published", ordering="ahead", existing_release=True, reject_tag_move=False):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for platform, extensions in (("linux-x86_64", ("tar.gz", "deb", "rpm")),
+                                         ("windows-x64", ("zip",)), ("macos-aarch64", ("dmg",))):
+                packages = root / "packages" / f"pcbcraft-nightly-built-{platform}"
+                packages.mkdir(parents=True)
+                paths = [packages / f"pcbcraft-0.1.1-{platform}.{extension}" for extension in extensions]
+                for path in paths:
+                    path.write_text("fixture", encoding="utf-8")
+                (packages / "SHA256SUMS.txt").write_bytes(
+                    subprocess.check_output(["sha256sum", *(path.name for path in paths)], cwd=packages))
+            gh = root / "gh"
+            gh.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, sys\n"
+                "args = sys.argv[1:]\n"
+                "with open('calls', 'a') as calls:\n"
+                "    print(json.dumps(args), file=calls)\n"
+                "if args[:2] == ['api', '--paginate']:\n"
+                "    print(os.environ['FIXTURE_RELEASE'])\n"
+                "elif args[:2] == ['api', 'repos/tangency-labs/pcbcraft/git/matching-refs/tags/nightly']:\n"
+                "    print(os.environ['FIXTURE_TAG'])\n"
+                "elif args[:2] == ['api', 'repos/tangency-labs/pcbcraft/compare/published...built?per_page=1']:\n"
+                "    print(os.environ['FIXTURE_ORDERING'])\n"
+                "elif args[:4] == ['api', '--method', 'PATCH', 'repos/tangency-labs/pcbcraft/git/refs/tags/nightly']:\n"
+                "    if os.environ['FIXTURE_REJECT_TAG_MOVE'] == '1':\n"
+                "        sys.exit('Update is not a fast forward')\n"
+                "elif args[0] != 'release':\n"
+                "    sys.exit(f'Unexpected GitHub call: {args}')\n",
+                encoding="utf-8",
+            )
+            gh.chmod(0o755)
+            release = {"prerelease": True, "immutable": False, "assets": []} if existing_release else {}
+            env = {**os.environ, "PATH": f"{directory}{os.pathsep}{os.environ['PATH']}",
+                   "GITHUB_REPOSITORY": "tangency-labs/pcbcraft", "GITHUB_SHA": "built",
+                   "GITHUB_RUN_ID": "1", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_SERVER_URL": "https://github.com",
+                   "GITHUB_STEP_SUMMARY": str(root / "summary"), "FIXTURE_TAG": tag,
+                   "FIXTURE_RELEASE": json.dumps(release), "FIXTURE_ORDERING": ordering,
+                   "FIXTURE_REJECT_TAG_MOVE": str(int(reject_tag_move))}
+            result = subprocess.run(["bash", str(ROOT / "scripts/ci/publish-nightly.sh")], cwd=root,
+                                    env=env, capture_output=True, text=True)
+            calls = [json.loads(line) for line in (root / "calls").read_text().splitlines()]
+            return result, calls
+
+    def test_build_ahead_of_nightly_uploads_then_advances_tag_without_force(self):
+        result, calls = self.publish()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Published [PCBcraft Nightly]", result.stdout)
+        upload, move, edit = calls[-3:]
+        self.assertEqual(upload[:3], ["release", "upload", "nightly"])
+        self.assertEqual(move, ["api", "--method", "PATCH", "repos/tangency-labs/pcbcraft/git/refs/tags/nightly",
+                                "-f", "sha=built", "-F", "force=false"])
+        self.assertEqual(edit[:3], ["release", "edit", "nightly"])
+
+    def test_rejected_tag_move_keeps_previous_release_notes(self):
+        result, calls = self.publish(reject_tag_move=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Update is not a fast forward", result.stderr)
+        self.assertEqual(calls[-1][:3], ["api", "--method", "PATCH"])
+
+    def test_older_or_divergent_build_does_not_mutate_release(self):
+        for ordering, code, message in (("behind", 0, "already points to the newer commit"),
+                                        ("diverged", 1, "Cannot advance Nightly")):
+            with self.subTest(ordering=ordering):
+                result, calls = self.publish(ordering=ordering)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertIn(message, result.stdout + result.stderr)
+                self.assertEqual(len(calls), 3)
+                self.assertTrue(all(call[0] == "api" and "--method" not in call for call in calls))
+
+    def test_initial_release_and_retry_use_the_built_commit(self):
+        result, calls = self.publish(tag="", existing_release=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls[-1][:7], ["release", "create", "nightly", "--repo", "tangency-labs/pcbcraft", "--target", "built"])
+        result, calls = self.publish(tag="built")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([call[:3] for call in calls[2:]], [["release", "upload", "nightly"], ["release", "edit", "nightly"]])
+
+
 class GitComparisonTests(unittest.TestCase):
     """Renames/deletions and unusual filenames use Git data, never shell-interpolated paths."""
 
