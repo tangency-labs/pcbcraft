@@ -415,3 +415,16 @@ fn sheet_text_keeps_its_vertical_justification_and_text_boxes_their_frame() {
     assert_eq!((second.text.justify, second.text.vjustify), (Justify::Center, VJustify::Center));
     assert_eq!(s.notes.iter().collect::<Vec<_>>(), [("text box that is blank or out of range left out", 1)]);
 }
+
+#[test]
+fn a_text_box_in_the_legacy_corner_form_keeps_its_text_from_either_corner() {
+    // KiCad 10.0.6 upgrades `(start 20 20) (end 50 30)` to `(at 20 20 0) (size 30 10)`, and
+    // `(start 50 60) (end 20 50)` to `(at 50 60 0) (size -30 -10)`.
+    let s = read_schematic(include_str!("../../tests/fixtures/text-box-corners-kicad8.kicad_sch")).unwrap();
+    let boxes: Vec<_> = s.text_boxes.iter().map(|b| (b.text.text.as_str(), b.text.at, b.size, b.margins_nm)).collect();
+    assert_eq!(
+        boxes,
+        [("Corners in order", mm(20.0, 20.0), mm(30.0, 10.0), [952_500; 4]), ("Corners reversed", mm(50.0, 60.0), mm(-30.0, -10.0), [952_500; 4]),]
+    );
+    assert!(s.notes.is_empty(), "{:?}", s.notes);
+}
