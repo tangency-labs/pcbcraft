@@ -311,7 +311,9 @@ fn finding_selection(items: &[String], board: BoardView<'_>) -> BoardSelection {
 
 impl crate::PcbApp {
     /// Select a finding's objects in the active board view, which owns the results card, and
-    /// frame them with Zoom to selection's margin and zoom limits. When none of them has bounded
+    /// frame them with Zoom to selection's margin and zoom limits. The editable selection keeps
+    /// only what the view's selection filters allow, with the click path's status hint naming any
+    /// excluded categories; framing and the report highlight still cover every object. When none of them has bounded
     /// geometry on the board, center on the finding's representative point instead. While a
     /// canvas tool owns the view the selection is left to that tool and only the camera moves.
     /// Peer views keep their cameras. A result that is out of date, addresses another board or
@@ -330,8 +332,15 @@ impl crate::PcbApp {
                 return;
             }
         };
-        if !crate::board_clipboard::busy(&self.views.active.board) {
-            self.select_board_items(resolved.clone());
+        if !crate::board_clipboard::busy(&self.views.active.board)
+            && let Some(view) = self.session.project().and_then(|project| project.board_view(board))
+        {
+            // Framing and the highlight cover the whole finding; editing honours the filters.
+            let mut editable = resolved.clone();
+            let filters = self.views.active.filters;
+            let excluded = filters.retain_board(view, &mut editable);
+            self.select_board_items(editable);
+            self.views.active.board.filter_hint = filters.excluded_hint(crate::editor_view::Workspace::Board, excluded);
         }
         // The report highlight replaces the selection broadcast, so peers do not follow it.
         self.views.probe_drc_finding(source, board, index, &self.session);

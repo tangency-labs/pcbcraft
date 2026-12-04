@@ -1002,7 +1002,8 @@ to select its objects in the view that owns the card and frame them with the Zoo
 selection margin and zoom limit. Pads select their footprints. A finding without
 bounded objects, such as a missing outline, centers its marker instead. Split and
 detached views of the same board keep their cameras; schematic views still reveal the
-linked parts. Selection uses the ordinary path, so Properties follows it, and it never
+linked parts. Selection uses the ordinary path, so Properties follows it; it keeps only
+the objects the view's selection filters allow, while framing covers them all. It never
 changes the project, its revision or Undo history. Each row is a live target named
 `board_drc:{view}:finding:{index}`. The
 status bar shows the result, and an edit marks it out of date until **Run again**.
