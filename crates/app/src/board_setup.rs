@@ -377,43 +377,50 @@ impl PcbApp {
         let mut class_actions = None;
         let error = edit.error.clone();
         let mut page = edit.page;
-        let action = pcbcraft_chrome::catalog::settings_form(ctx, "Board setup", apply_label, can_apply, |ui| {
-            form::pages(ui, &mut page, error.as_deref(), edit.board.is_some(), |ui, page| {
-                if edit.initializing && edit.populated && !matches!(page, Page::BoardDefaults | Page::NetClasses) {
-                    ui.label("Applying setup resolves existing surface-mount pads to front copper and through-hole pads across the stack. Placements and package assignments are retained.");
-                }
-                match page {
-                    Page::Layers => edit.layers(ui),
-                    Page::Stackup => edit.stackup(ui),
-                    Page::Materials => edit.materials(ui),
-                    Page::Silkscreen => edit.silkscreen(ui),
-                    Page::Profiles => profile_action = edit.profiles(ui, profile_busy),
-                    Page::BoardDefaults => {
-                        if edit.rules.is_none() && valid {
-                            edit.rules = self.session.snapshot().and_then(|project| {
-                                edit.board
-                                    .and_then(|target| project.board_view(target))
-                                    .map(|board| Box::new(crate::board_rules::Edit::capture(edit.source, board, edit.unit)))
-                            });
-                        }
-                        if let Some(rules) = &mut edit.rules {
-                            rules.show(ui, valid);
-                        }
+        let action = pcbcraft_chrome::catalog::settings_form(
+            ctx,
+            crate::dialog_target!("board_setup"),
+            "Board setup",
+            apply_label,
+            can_apply,
+            |ui| {
+                form::pages(ui, &mut page, error.as_deref(), edit.board.is_some(), |ui, page| {
+                    if edit.initializing && edit.populated && !matches!(page, Page::BoardDefaults | Page::NetClasses) {
+                        ui.label("Applying setup resolves existing surface-mount pads to front copper and through-hole pads across the stack. Placements and package assignments are retained.");
                     }
-                    Page::NetClasses => {
-                        if edit.classes.is_none() && valid && edit.board.is_some() {
-                            match self.capture_class_rules(edit.source, edit.unit) {
-                                Ok(classes) => edit.classes = Some(Box::new(classes)),
-                                Err(error) => edit.error = Some(error),
+                    match page {
+                        Page::Layers => edit.layers(ui),
+                        Page::Stackup => edit.stackup(ui),
+                        Page::Materials => edit.materials(ui),
+                        Page::Silkscreen => edit.silkscreen(ui),
+                        Page::Profiles => profile_action = edit.profiles(ui, profile_busy),
+                        Page::BoardDefaults => {
+                            if edit.rules.is_none() && valid {
+                                edit.rules = self.session.snapshot().and_then(|project| {
+                                    edit.board
+                                        .and_then(|target| project.board_view(target))
+                                        .map(|board| Box::new(crate::board_rules::Edit::capture(edit.source, board, edit.unit)))
+                                });
+                            }
+                            if let Some(rules) = &mut edit.rules {
+                                rules.show(ui, valid);
                             }
                         }
-                        if let Some(classes) = &mut edit.classes {
-                            class_actions = Some(classes.show(ui, valid, None));
+                        Page::NetClasses => {
+                            if edit.classes.is_none() && valid && edit.board.is_some() {
+                                match self.capture_class_rules(edit.source, edit.unit) {
+                                    Ok(classes) => edit.classes = Some(Box::new(classes)),
+                                    Err(error) => edit.error = Some(error),
+                                }
+                            }
+                            if let Some(classes) = &mut edit.classes {
+                                class_actions = Some(classes.show(ui, valid, None));
+                            }
                         }
                     }
-                }
-            });
-        });
+                });
+            },
+        );
         if action.close {
             return;
         }
