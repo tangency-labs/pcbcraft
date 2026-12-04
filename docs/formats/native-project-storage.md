@@ -299,8 +299,9 @@ also travel with schematic clipboard fragments; diagnostic single-document
 export refuses to discard them.
 [Device supply ranges](../libraries/part-schema.md#device-supply-range) live in the same
 pinned generic part closure. Historical ratings use `pcbcraft-part/4` or
-`pcbcraft-part/5`, and current part revisions use `pcbcraft-part/6`. Folders
-and packed projects carry the same bytes.
+`pcbcraft-part/5`, and current part revisions use `pcbcraft-part/6`, or
+`pcbcraft-part/7` when a package binds a 3D model. Projects do not pin the bound
+model record yet. Folders and packed projects carry the same bytes.
 
 Board format `pcbcraft-board/17` extends the physical vocabulary through board/16
 with multi-pad terminal maps and explicitly `unconnected_pads`. Accepted input

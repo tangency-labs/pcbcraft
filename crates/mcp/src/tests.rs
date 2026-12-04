@@ -1428,6 +1428,7 @@ fn library_check_is_read_only_and_matches_engine_report() {
         part.packages.insert(
             "header".into(),
             Package {
+                model: None,
                 name: "Header".into(),
                 footprint: reference("header-1x02-254", 3),
                 mapping: [("1".into(), vec!["1".into()])].into(),

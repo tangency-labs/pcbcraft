@@ -659,3 +659,75 @@ fn part_description_and_keywords_are_searchable_but_links_are_not() {
     }
     assert_eq!(catalog.search("low-noise", Some(Kind::Symbol)).len(), 0);
 }
+
+/// A model binding on the `0603` package, aligned with a quarter turn and a seating offset.
+fn bound_model() -> ModelBinding {
+    serde_json::from_value(json!({"kind":"library","definition":{"library":"parts-demo","id":"resistor-0603-body","revision":1},
+        "alignment":{"offset":{"x_nm":0,"y_nm":0,"z_nm":-50000},"rotation_mdeg":{"x":0,"y":0,"z":90000}}}))
+    .unwrap()
+}
+
+/// Format 7 carries bindings beside metadata and ratings; writers return to format 6 once the
+/// last binding is removed, and older formats refuse a binding instead of dropping it.
+#[test]
+fn model_bindings_round_trip_as_format_seven() {
+    let mut part = read_json(&metadata_json()).unwrap();
+    part.set_supply_range("1", "4.5 V", "36 V").unwrap();
+    part.packages.get_mut("0603").unwrap().model = Some(bound_model());
+    part.use_authored_format();
+    assert_eq!(part.format, BOUND_PART_FORMAT);
+    let text = part.encode().unwrap();
+    let reread = PartDefinition::read(&text).unwrap();
+    assert_eq!(reread, part);
+    assert_eq!(reread.encode().unwrap(), text);
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(value["packages"]["0603"]["model"]["alignment"]["rotation_mdeg"]["z"], 90000);
+    assert_eq!(value["description"], "Precision thin-film resistor");
+
+    // Every older format refuses the binding, so a format-6 reader never silently loses it.
+    for format in [LEGACY_PART_FORMAT, PART_FORMAT, RATED_PART_FORMAT, METADATA_PART_FORMAT, CURRENT_PART_FORMAT] {
+        let mut older = value.clone();
+        older["format"] = json!(format);
+        assert!(read_json(&older).unwrap_err().contains("require pcbcraft-part/7"), "{format}");
+    }
+
+    // Removing the binding, then the range, keeps the metadata and writes format 6 each time.
+    part.packages.get_mut("0603").unwrap().model = None;
+    part.use_authored_format();
+    assert_eq!(part.format, CURRENT_PART_FORMAT);
+    part.set_supply_range("1", "", "").unwrap();
+    assert_eq!((part.format.as_str(), part.description.is_some()), (CURRENT_PART_FORMAT, true));
+    assert!(!part.encode().unwrap().contains("\"model\""));
+
+    // A format-7 record without a binding stays readable, and a format-6 revision stays format 6.
+    let mut unbound = value.clone();
+    unbound["packages"]["0603"].as_object_mut().unwrap().remove("model");
+    assert_eq!(read_json(&unbound).unwrap().format, BOUND_PART_FORMAT);
+    let six = PartDefinition::read(&part.encode().unwrap()).unwrap();
+    assert_eq!(six.format, CURRENT_PART_FORMAT);
+
+    // Explicit nulls and non-canonical alignments are refused rather than repaired.
+    for model in [json!(null), json!({"kind":"library","definition":{"library":"parts-demo","id":"body","revision":1},"alignment":{}})] {
+        let mut refused = value.clone();
+        refused["packages"]["0603"]["model"] = model.clone();
+        assert!(read_json(&refused).is_err(), "{model}");
+    }
+}
+
+/// A footprint-only part with no symbol and a deliberate `no_body` binding round-trips as format 7.
+#[test]
+fn footprint_only_part_with_no_body_round_trips() {
+    let mut value: serde_json::Value = serde_json::from_str(legacy_bytes()).unwrap();
+    value["format"] = json!(BOUND_PART_FORMAT);
+    let object = value.as_object_mut().unwrap();
+    object.remove("symbol");
+    object.remove("category");
+    value["packages"]["0603"]["mapping"] = json!({});
+    value["packages"]["0603"]["model"] = json!({"kind":"no_body"});
+    let part = read_json(&value).unwrap();
+    assert_eq!(part.packages["0603"].model, Some(ModelBinding::NoBody {}));
+    assert_eq!((part.authored_format(), part.symbol.is_none()), (BOUND_PART_FORMAT, true));
+    let text = part.encode().unwrap();
+    assert_eq!(PartDefinition::read(&text).unwrap().encode().unwrap(), text);
+    assert!(text.contains("\"kind\": \"no_body\""));
+}

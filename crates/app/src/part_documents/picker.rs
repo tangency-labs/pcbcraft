@@ -225,6 +225,7 @@ impl PcbApp {
             Kind::Symbol => "Choose symbol",
             Kind::Footprint => "Choose footprint",
             Kind::Category => "Choose category",
+            Kind::Model => "Choose 3D model",
             _ => "Choose generic part",
         };
         let action = chrome::chooser(ctx, title, !stale && candidate.is_ok(), |ui, height| {
@@ -235,6 +236,7 @@ impl PcbApp {
                     Kind::Symbol => "Search symbols",
                     Kind::Footprint => "Search footprints",
                     Kind::Category => "Search categories",
+                    Kind::Model => "Search 3D models",
                     _ => "Search generic parts",
                 },
             );
@@ -364,6 +366,20 @@ fn preview_item(ui: &mut egui::Ui, state: &mut State, catalog: &Catalog) {
         for (id, field) in &category.fields {
             properties::field(ui, &field.name, |ui| {
                 ui.label(id);
+            });
+        }
+    }
+    if let Some(model) = item.model() {
+        // No geometry is read yet; the record's own description of the file is shown instead.
+        let redistribution = match model.redistribution {
+            pcbcraft_engine::library::parts::Redistribution::Allowed => "Allowed",
+            pcbcraft_engine::library::parts::Redistribution::NotAllowed => "Not allowed",
+            pcbcraft_engine::library::parts::Redistribution::Unknown => "Unknown",
+        };
+        let size = format!("STEP · {} bytes", model.geometry.size_bytes);
+        for (label, value) in [("Geometry", size.as_str()), ("Redistribution", redistribution)] {
+            properties::field(ui, label, |ui| {
+                ui.label(value);
             });
         }
     }

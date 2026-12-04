@@ -49,7 +49,9 @@
 - Symbol/footprint/part/category/manufacturer search with file/conflict diagnostics, exact part
   resolution and canonical quantity normalization.
 - [3D model records](../design/3d-model-records.md) load from `models/` and appear in search
-  and the library list; parts cannot bind them yet and no geometry is read.
+  and the library list. A part's package can bind one with an alignment, or be marked
+  as having no body, in `pcbcraft-part/7`. Projects do not pin model records yet and
+  no geometry is read.
 - Native part placement and typed requirements.
 - External footprint assignment.
 - Complete project pinning and offline reopen after source relocation/removal.
