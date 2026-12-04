@@ -53,7 +53,8 @@ pub(in crate::board) fn analyze(
     let (projected, mut report) = project(track, &budget, Method::ProjectedTrackCapsuleFinishedMaterial)?;
     report.fill_basis = Some(if fill.is_some() { FillBasis::Ready } else { FillBasis::NotRequiredNoAuthoredZones });
     report.net_basis = Some(if view.project().board.baseline.is_some() { NetBasis::AcceptedBoard } else { NetBasis::LegacyLiveSchematic });
-    match prove(view, geometry, fill, reference, &projected, &mut report, &mut budget) {
+    let projection = Projection { track, region: &projected };
+    match prove(view, geometry, fill, reference, projection, &mut report, &mut budget) {
         Ok(()) => Ok(report),
         Err(Stop::WorkLimit) => {
             budget.sample().map_err(Stop::message)?;
@@ -63,6 +64,12 @@ pub(in crate::board) fn analyze(
         }
         Err(error) => Err(error.message()),
     }
+}
+
+/// The nominal straight capsule and its planar operand describe the same checked track.
+struct Projection<'a> {
+    track: &'a Track,
+    region: &'a Regions,
 }
 
 /// Clip stock and all openings independently of copper ownership. Each disjoint physical cut
@@ -75,10 +82,11 @@ fn prove(
     geometry: &BoardGeometry,
     fill: Option<&Fill>,
     reference: ReferenceTarget,
-    projected: &Regions,
+    projection: Projection<'_>,
     report: &mut Coverage,
     budget: &mut Budget<'_>,
 ) -> Checked<()> {
+    let Projection { track, region: projected } = projection;
     let (_, stock) = view.strict_stock().map_err(Stop::Unavailable)?;
     let outside = budget.boolean(projected, &stock, Operation::Difference)?;
     let mut inside = if outside.is_empty() { projected.clone() } else { budget.boolean(projected, &stock, Operation::Intersection)? };
@@ -179,7 +187,7 @@ fn prove(
         return budget.sample();
     }
     budget.sample()?;
-    let (ordinary, ordinary_complete) = match ordinary_candidates(geometry, bounds(&inside)?, reference.layer, budget) {
+    let (ordinary, ordinary_complete) = match ordinary_candidates(geometry, bounds(&inside)?, reference.layer, track, budget) {
         Ok(nodes) => (nodes, true),
         // Do not use an arbitrary prefix of ordinary copper. The deferred regions were
         // already admitted by the scan budget and can use the remaining Boolean budget.
@@ -254,15 +262,25 @@ fn prove(
 }
 
 /// Collect ordinary candidates in stable order under the shared scan bound. A failed
-/// collection has no usable prefix for coverage or attribution.
-fn ordinary_candidates(geometry: &BoardGeometry, envelope: [f64; 4], layer: Uuid, budget: &mut Budget<'_>) -> Checked<Vec<usize>> {
+/// collection has no usable prefix for coverage or attribution. A circular stroke proved
+/// clear of the entire nominal capsule cannot affect any of its clipped subsets, but may
+/// still affect inherited ownership of other local candidates in the original graph.
+fn ordinary_candidates(geometry: &BoardGeometry, envelope: [f64; 4], layer: Uuid, track: &Track, budget: &mut Budget<'_>) -> Checked<Vec<usize>> {
     let mut ordinary = Vec::new();
     for node in geometry.on_layer(envelope, layer, cuts::BOUND_RESERVE_NM) {
-        if !geometry.items[node].mechanical {
+        let item = &geometry.items[node];
+        if !item.mechanical {
             budget.scan()?;
-            if !barrel_only(geometry, node) {
-                ordinary.push(node);
+            if barrel_only(geometry, node) {
+                continue;
             }
+            if let Some(arc) = item.contour.arc_geometry() {
+                let gap = arc.distance_to_segment(track.start, track.end) - arc.half_width() - track.width_nm as f64 / 2.;
+                if gap.is_finite() && gap > TOLERANCE_NM {
+                    continue;
+                }
+            }
+            ordinary.push(node);
         }
     }
     Ok(ordinary)

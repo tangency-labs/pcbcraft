@@ -489,6 +489,76 @@ fn finished_foreign_arc_cannot_erase_proved_deficit() {
     assert!(row["reason"].as_str().unwrap().contains("circular routed copper"));
 }
 
+/// The empty interior of a quarter arc's AABB is not copper. Ignore that arc only
+/// when its actual stroke is clear of the entire projection, including the rounded caps.
+#[test]
+fn finished_excludes_a_disjoint_arc_inside_its_bounding_box() {
+    let (mut s, layers, nets) = fixture();
+    let board = view(&s).target.board;
+    let [front, inner, _, back] = layers;
+    let net = nets[0];
+    let outline = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let point = |x_nm, y_nm| json!({"x_nm":x_nm,"y_nm":y_nm});
+    edit(
+        &mut s,
+        ADD_DRAWING,
+        json!({"board":board,"layer":outline,"closed":true,"points":[point(0,0),point(20_000_000,0),point(20_000_000,20_000_000),point(0,20_000_000)]}),
+    );
+    edit(
+        &mut s,
+        ADD_TRACKS,
+        json!({"board":board,"layer":front,"width_nm":250_000,"points":[point(6_000_000,6_000_000),point(7_000_000,6_000_000)]}),
+    );
+    let signal = view(&s).tracks().iter().find(|track| track.layer == front).unwrap().id;
+    let p = s.project().unwrap();
+    let target = json!({"kind":"persistent","project":p.id,"scope":p.net_scope(),"net":net});
+    edit(
+        &mut s,
+        "pcb.add_via",
+        json!({"board":board,"at":point(5_000_000,15_000_000),"target":target,"via_diameter_nm":600_000,"via_drill_nm":300_000}),
+    );
+    let check = |s: &mut Session, method| {
+        let mut params = finished(s, signal, json!({"below":{"layer":inner,"net":net}}));
+        params["method"] = json!(method);
+        s.execute(CHECK, &params).unwrap()["reference_copper"]["references"][0].clone()
+    };
+    let expected = check(&mut s, Method::FinishedMaterial);
+    let zone_only = check(&mut s, Method::ZoneFill);
+    assert_eq!(expected["geometry"]["state"], "uncovered", "{expected}");
+    let [missing] = expected["geometry"]["findings"].as_array().unwrap().as_slice() else { panic!("only a single deficit: {expected}") };
+    assert_eq!(missing["bounds_nm"], json!([5_875_000., 5_875_000., 7_125_000., 6_125_000.]));
+    let area = 1_000_000. * 250_000. + std::f64::consts::PI * 125_000_f64.powi(2);
+    assert!((missing["area_nm2"].as_f64().unwrap() - area).abs() < 5_000.);
+    let put_arc = |s: &mut Session, layer, center, start, end| {
+        edit(
+            s,
+            SET_ARCS,
+            json!({"board":board,"arcs":[{"id":Uuid::from_u128(0x2343),"layer":layer,"width_nm":250_000,"direction":"counterclockwise","center":center,"start":start,"end":end}]}),
+        );
+    };
+    let quarter = |s: &mut Session, layer| put_arc(s, layer, point(5_000_000, 5_000_000), point(5_000_000, 15_000_000), point(15_000_000, 5_000_000));
+    quarter(&mut s, inner);
+    assert_eq!(check(&mut s, Method::ZoneFill), zone_only);
+    assert_eq!(check(&mut s, Method::FinishedMaterial), expected);
+    quarter(&mut s, back);
+    assert_eq!(check(&mut s, Method::FinishedMaterial), expected);
+
+    // The nominal circle comes within 1 nm of external tangency to the left cap.
+    // Moving only the authored endpoint outward by that permitted 1 nm closes the gap.
+    edit(&mut s, SET_ARCS, json!({"board":board,"arcs":[]}));
+    let center = point(3_750_000, 6_000_000);
+    let start = point(3_750_000, 7_999_999);
+    edit(&mut s, "pcb.add_via", json!({"board":board,"at":start,"target":target,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    put_arc(&mut s, inner, center.clone(), start.clone(), point(5_749_999, 6_000_000));
+    assert_eq!(check(&mut s, Method::FinishedMaterial), expected);
+    put_arc(&mut s, inner, center, start, point(5_750_000, 6_000_000));
+    let tangent = check(&mut s, Method::FinishedMaterial);
+    assert_eq!(tangent["status"], "unavailable", "{tangent}");
+    assert!(tangent["reason"].as_str().unwrap().contains("circular routed copper"));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(check(&mut s, Method::FinishedMaterial), expected);
+}
+
 /// A deferred retained zone and independently seeded strip can jointly prove coverage even
 /// with overlapping circular copper. A bore remains a deficit after proving its surroundings,
 /// but it cannot resolve a separate gap that might depend on the arc.
