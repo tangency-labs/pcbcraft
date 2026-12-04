@@ -47,6 +47,40 @@ fn an_unrouted_board_reports_outline_and_unconnected_items() {
     assert_eq!(report.total, count(&report, Kind::Unconnected), "{report:#?}");
 }
 
+/// Each unrouted connection names its accepted net: `nets` holds the ratsnest net index, the
+/// display name and both endpoint terminals, and the message reads "Unrouted connection on net
+/// <name>". The resumable job reports the same findings.
+#[test]
+fn unconnected_findings_name_their_net() {
+    let mut s = routed_fixture();
+    outline(&mut s);
+    let ratsnest = view(&s).ratsnest().unwrap();
+    assert!(!ratsnest.lines.is_empty());
+    let project = s.project().unwrap();
+    let baseline = project.board.baseline.as_ref().unwrap();
+    let report = check(&s);
+    for line in &ratsnest.lines {
+        let items = vec![
+            format!("{}:{}", line.from.footprint, line.from.pad.number.as_str()),
+            format!("{}:{}", line.to.footprint, line.to.pad.number.as_str()),
+        ];
+        let finding = report.violations.iter().find(|v| v.kind == Kind::Unconnected && v.items == items).unwrap();
+        let name = baseline.net_name(line.net).unwrap();
+        assert!(!name.is_empty() && name != "Unresolved net", "{name}");
+        assert_eq!(finding.message, format!("Unrouted connection on net {name}"));
+        let mut terminals: Vec<_> = [&line.from, &line.to]
+            .iter()
+            .map(|end| TerminalKey { component: end.terminal.component, terminal: end.terminal.terminal.clone() })
+            .collect();
+        terminals.sort();
+        terminals.dedup();
+        assert_eq!(finding.nets, vec![ShortNet { net: line.net, name: name.clone(), terminals }]);
+        let shown = &json!(finding)["nets"][0];
+        assert_eq!((shown["net"].as_u64(), shown["name"].as_str()), (Some(line.net as u64), Some(name.as_str())));
+    }
+    assert_eq!(json!(job_report(&s)), json!(report));
+}
+
 /// A thin track through the 0.45 mm gap between two nets' lands is 0.175 mm from each, below a
 /// 0.2 mm clearance, so both pairs are reported; a 0.15 mm rule accepts it.
 #[test]

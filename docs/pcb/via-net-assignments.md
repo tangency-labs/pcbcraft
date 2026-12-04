@@ -33,7 +33,8 @@ intent only: an unfilled zone outline makes no copper connection.
 
 An explicit target survives movement and physical disconnection. It does not
 create copper connections: an assigned island without a pad connection remains
-unconnected and is reported by DRC. Copper names, routing contacts, clearance
+unconnected and is reported by DRC, which names the via's net in the message and in
+the finding's `nets`. Copper names, routing contacts, clearance
 queries and dimensional class rules consume the same transient membership,
 including islands containing only vias and tracks.
 

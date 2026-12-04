@@ -84,7 +84,10 @@ maximums downward. The report includes per-property `sources`. Kinds are `short`
 `clearance`, `track_width`, `via_diameter`, `via_drill`, `annular_ring`, `unconnected`,
 `no_outline`, `ambiguous_outline`, `outside_board`, `edge_clearance`, `courtyard_overlap` and
 `silkscreen_clearance`. A `silkscreen_unavailable` finding indicates that an opening could
-not be resolved or measured.
+not be resolved or measured. `short` and `unconnected` findings also carry `nets`: each
+entry has a snapshot-local `net` index (not a saved ID), a display `name` and the involved
+component `terminals`. An unrouted connection lists its one net and both endpoint terminals,
+and its message names the net, such as "Unrouted connection on net GND".
 Closed Board Outline drawings whose boundaries cross, touch or share an edge are grouped into one
 union component and reported as `ambiguous_outline` (listing those drawings' UUIDs), while
 disjoint closed outlines still nest by even-odd parity so a cut-out away from an overlap remains

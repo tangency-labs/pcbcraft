@@ -310,17 +310,9 @@ impl CheckJob {
             6 => {
                 let copper = self.zone_fill.as_ref().map_or(&self.copper, |fill| &fill.copper);
                 if let Ok(r) = view.ratsnest_with_copper(copper) {
-                    for l in r.lines {
-                        self.found.push(Violation {
-                            kind: Kind::Unconnected,
-                            message: "Unrouted connection".into(),
-                            at: midpoint(l.from.position, l.to.position),
-                            items: vec![
-                                format!("{}:{}", l.from.footprint, l.from.pad.number.as_str()),
-                                format!("{}:{}", l.to.footprint, l.to.pad.number.as_str()),
-                            ],
-                            nets: Vec::new(),
-                        });
+                    let baseline = view.project().board.baseline.as_deref();
+                    for l in &r.lines {
+                        self.found.push(super::unrouted(baseline, l));
                     }
                 }
             }
