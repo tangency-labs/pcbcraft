@@ -649,7 +649,9 @@ mod tests {
     #[test]
     #[ignore = r"uses the real Recycle Bin and the administrative share \\localhost\C$"]
     fn windows_recycle_bin_or_restored_definition_records() {
-        for (temp, root, definition) in [symbol_fixture(false), footprint_fixture(None)].map(|(temp, root, key, _)| (temp, root, key)) {
+        // `_temp` outlives the loop body, so both plans close their directory handles before the
+        // fixture folder is removed; Windows refuses to remove a folder that is still open.
+        for (_temp, root, definition) in [symbol_fixture(false), footprint_fixture(None)].map(|(temp, root, key, _)| (temp, root, key)) {
             let before = super::super::read_documents(&root).unwrap().0;
             let local = root.to_str().unwrap();
             let unc = PathBuf::from(format!(r"\\localhost\{}${}", &local[..1], &local[2..]));
@@ -671,7 +673,6 @@ mod tests {
             for path in &plan.removal.files {
                 assert!(!root.join(path).exists());
             }
-            drop(temp);
         }
     }
     /// Exercise the real Linux trash adapter using only a test-owned isolated XDG trash folder.
