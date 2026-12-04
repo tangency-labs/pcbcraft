@@ -220,6 +220,8 @@ pub(super) struct BoardState {
     pub(super) router_settings_collapsed: bool,
     /// The last design rules check run from this view, with its card and focused finding.
     pub(super) drc: crate::board_drc::Drc,
+    /// A request-local voltage-drop trial and result, tied to this board view.
+    pub(super) voltage_drop: crate::board_voltage_drop::Card,
     /// The view-only ruler and whether its tool is armed.
     pub(super) measure: crate::board_measure::Measure,
     pub(super) draft: Option<crate::board_canvas::Draft>,
@@ -244,6 +246,8 @@ pub(super) struct BoardState {
     pub(super) hidden_layers: std::collections::BTreeSet<String>,
     pub(super) layer_defaults_applied: bool,
     pub(super) active_layer: Option<String>,
+    /// An outline chosen as the only default before copper is available.
+    pub(super) default_outline_active: bool,
     pub(super) layers_collapsed: bool,
     pub(super) browser_collapsed: bool,
     pub(super) properties_collapsed: bool,
@@ -358,6 +362,9 @@ impl BoardState {
     /// Apply view-local layer choices through the same handler for Layers and live control.
     /// Changing the active layer or hiding it cancels disposable drawing gestures.
     pub(super) fn set_layer(&mut self, id: &str, active: bool, visible: Option<bool>) {
+        if active {
+            self.default_outline_active = false;
+        }
         if active && self.active_layer.as_deref() != Some(id) {
             self.drawing.cancel();
             self.zones.cancel();
@@ -632,6 +639,7 @@ impl EditorView {
         view.board.hidden_layers = state.hidden_layers.clone();
         view.board.layer_defaults_applied = true;
         view.board.active_layer = state.active_layer.clone();
+        view.board.default_outline_active = false;
         view.board.layers_collapsed = state.layers_collapsed;
         view.board.browser_collapsed = state.browser_collapsed;
         view.board.properties_collapsed = state.properties_collapsed;
@@ -726,6 +734,7 @@ impl EditorView {
                 hidden_layers: self.board.hidden_layers.clone(),
                 layer_defaults_applied: self.board.layer_defaults_applied,
                 active_layer: self.board.active_layer.clone(),
+                default_outline_active: self.board.default_outline_active,
                 ..BoardState::default()
             },
             ..Self::new(id)
@@ -1055,7 +1064,9 @@ impl EditorView {
                 self.board.layer_defaults_applied = true;
             }
             self.board.hidden_layers.retain(|id| matches!(id.as_str(), RATSNEST_KEY | NET_NAMES_KEY | NET_COLORS_KEY) || layers.contains(id));
-            if self.board.active_layer.as_ref().is_none_or(|id| !layers.contains(id)) {
+            // Setup now preserves the outline ID. Release the temporary default when copper
+            // becomes available, while retaining an outline the user explicitly activated.
+            if (self.board.default_outline_active && setup.is_some()) || self.board.active_layer.as_ref().is_none_or(|id| !layers.contains(id)) {
                 self.board.active_layer = setup
                     .and_then(|setup| {
                         setup.stackup().strata.iter().find_map(|stratum| {
@@ -1071,6 +1082,7 @@ impl EditorView {
                             })
                             .map(|layer| layer.id.to_string())
                     });
+                self.board.default_outline_active = setup.is_none() && self.board.active_layer.is_some();
             }
         }
         changed

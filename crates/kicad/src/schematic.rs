@@ -125,6 +125,11 @@ pub struct LibSymbol {
     /// Whether the part joins pins that share a number (KiCad 10's
     /// `duplicate_pin_numbers_are_jumpers`), said by the symbol or any symbol up its chain.
     pub duplicate_pin_numbers_are_jumpers: bool,
+    /// Whether the symbol declares a De Morgan alternate body (KiCad 10's
+    /// `(body_styles demorgan)`), itself or any symbol up its chain. Its alternate body is drawn
+    /// by the units of style 2 in [`Self::units`]. A `body_styles` setting with any other value
+    /// isn't read: it is counted in [`Schematic::lost`] by its value.
+    pub de_morgan: bool,
 }
 
 impl LibSymbol {
@@ -474,7 +479,8 @@ pub enum Fill {
 ///
 /// - refuse a result whose `lost` isn't empty;
 /// - refuse a placed symbol whose library symbol isn't in [`Schematic::lib_symbols`];
-/// - check each placed symbol's [`PlacedSymbol::body_style`], which the reader only reports;
+/// - check each placed symbol's [`PlacedSymbol::body_style`], which the reader only reports,
+///   and decide what to do with a declared De Morgan body ([`LibSymbol::de_morgan`]);
 /// - decide what to do with [`Schematic::sheets`], buses and a library symbol's jumper
 ///   settings, which the reader carries without acting on them.
 ///
@@ -528,6 +534,8 @@ struct RawLibSymbol {
     /// The symbol's own jumper pin groups, shared with every symbol that extends it.
     jumper_pin_groups: Arc<Vec<Vec<String>>>,
     duplicate_pin_numbers_are_jumpers: bool,
+    /// Whether the symbol itself says `(body_styles demorgan)`.
+    de_morgan: bool,
 }
 
 impl State {
@@ -689,6 +697,14 @@ impl State {
                     self.schematic.notes.add("symbol drawing outside a unit left out")
                 }
                 Some("pin") => self.schematic.lost.add("pin outside a unit left out"),
+                // A De Morgan alternate body is read; any other list of body styles could give a
+                // placed part other pins, so it is named by its value.
+                Some("body_styles") if is_de_morgan(part) => {}
+                Some("body_styles") => {
+                    let value: Vec<&str> = part.args().iter().map(|arg| arg.word().unwrap_or("(…)")).collect();
+                    let value = if value.is_empty() { "body_styles".to_owned() } else { format!("body_styles {}", value.join(" ")) };
+                    self.schematic.lost.add(&format!("library symbol setting `{}` left out", short(&value)));
+                }
                 Some(other) => self.schematic.lost.add(&format!("library symbol setting `{}` left out", short(other))),
                 // The name and bare words such as `power`.
                 None if part.word().is_some() => {}
@@ -763,6 +779,7 @@ impl State {
             units: Arc::new(units),
             jumper_pin_groups: Arc::new(jumper_pin_groups),
             duplicate_pin_numbers_are_jumpers: node.all("duplicate_pin_numbers_are_jumpers").any(|n| n.text(0) == Some("yes")),
+            de_morgan: node.all("body_styles").any(is_de_morgan),
         })
     }
 
@@ -993,6 +1010,7 @@ impl State {
     /// A library symbol with its drawing taken from the end of its `extends` chain and its own
     /// fields kept. Jumper settings are gathered from every symbol on the chain: its jumper pin
     /// groups are all of theirs, and it joins duplicate pin numbers when any of them says so.
+    /// Likewise it has a De Morgan alternate body when any of them declares one.
     /// `None`, with a note, when the chain breaks or is longer than [`MAX_EXTENDS`]. Symbols
     /// extending one parent share its drawing and its jumper pin groups, so however many there
     /// are, each is held once: a derived symbol costs one pointer per symbol on its chain.
@@ -1004,11 +1022,13 @@ impl State {
         // Pins joined inside the part anywhere up the chain stay joined.
         let mut jumper_pin_groups = Vec::new();
         let mut duplicate_pin_numbers_are_jumpers = false;
+        let mut de_morgan = false;
         for _ in 0..=MAX_EXTENDS {
             if !drawn.jumper_pin_groups.is_empty() {
                 jumper_pin_groups.push(Arc::clone(&drawn.jumper_pin_groups));
             }
             duplicate_pin_numbers_are_jumpers |= drawn.duplicate_pin_numbers_are_jumpers;
+            de_morgan |= drawn.de_morgan;
             let Some(parent) = &drawn.extends else {
                 let power = own.power || drawn.power;
                 return Some(LibSymbol {
@@ -1023,6 +1043,7 @@ impl State {
                     units: Arc::clone(&drawn.units),
                     jumper_pin_groups,
                     duplicate_pin_numbers_are_jumpers,
+                    de_morgan,
                 });
             };
             // A parent is named by its full name, or by its entry name within the same library.
@@ -1090,6 +1111,13 @@ fn file_name(name: &str) -> String {
         rest = r;
     }
     rest.to_owned()
+}
+
+/// Whether a `body_styles` setting declares exactly a De Morgan alternate body:
+/// `(body_styles demorgan)`, the bare keyword with nothing else in the list. A quoted
+/// `"demorgan"` is a string, not the keyword, and does not count.
+fn is_de_morgan(node: &Node) -> bool {
+    matches!(node.args(), [Node::Atom(only)] if only == "demorgan")
 }
 
 /// At most the first 40 characters of a token, to name it in a note.

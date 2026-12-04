@@ -358,11 +358,32 @@ fn unknown_symbol_settings_and_pins_outside_units_are_lost() {
 }
 
 #[test]
-fn a_library_symbol_that_declares_body_styles_is_lost() {
-    // KiCad 10.0.8 writes `(body_styles demorgan)` on a symbol with a De Morgan style (#503). The
-    // setting isn't read yet, so it counts as lost and callers refuse the file.
-    let s = read_schematic(&file(r#"(lib_symbols (symbol "L:G" (body_styles demorgan) (symbol "G_1_1") (symbol "G_1_2")))"#)).unwrap();
-    assert_eq!(s.lost.iter().collect::<Vec<_>>(), [("library symbol setting `body_styles` left out", 1)]);
+fn a_library_symbol_that_declares_a_de_morgan_body_says_so() {
+    // KiCad 10.0.8 writes `(body_styles demorgan)` on a symbol with a De Morgan style (#503, #835).
+    let s = read_schematic(&file(
+        r#"(lib_symbols (symbol "L:G" (body_styles demorgan) (symbol "G_1_1") (symbol "G_1_2")) (symbol "L:H" (extends "G")) (symbol "L:N" (symbol "N_1_1")))"#,
+    ))
+    .unwrap();
+    assert_eq!(s.lost.iter().count(), 0);
+    assert!(s.lib_symbols["L:G"].de_morgan);
+    // A derived symbol draws with its parent's bodies, and so has its alternate one.
+    assert!(s.lib_symbols["L:H"].de_morgan);
+    assert!(!s.lib_symbols["L:N"].de_morgan);
+    assert_eq!(s.lib_symbols["L:G"].units.iter().map(|unit| (unit.unit, unit.style)).collect::<Vec<_>>(), [(1, 1), (1, 2)]);
+}
+
+#[test]
+fn a_library_symbol_with_other_body_styles_is_lost_by_value() {
+    // Any other list of body styles isn't read; it is named with its value.
+    for (setting, lost) in [
+        (r#"(body_styles "Open" "Closed")"#, "library symbol setting `body_styles Open Closed` left out"),
+        ("(body_styles demorgan extra)", "library symbol setting `body_styles demorgan extra` left out"),
+        ("(body_styles)", "library symbol setting `body_styles` left out"),
+    ] {
+        let s = read_schematic(&file(&format!(r#"(lib_symbols (symbol "L:G" {setting} (symbol "G_1_1")))"#))).unwrap();
+        assert_eq!(s.lost.iter().collect::<Vec<_>>(), [(lost, 1)], "{setting}");
+        assert!(!s.lib_symbols["L:G"].de_morgan);
+    }
 }
 
 #[test]

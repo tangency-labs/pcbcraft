@@ -8,8 +8,8 @@ self-contained sheet. The desktop importer and CLI also open standalone routed b
 
 The import is exact or refused: a project it produces connects the same pins
 the file describes. Anything that would change a connection refuses the whole
-file, listing up to 20 reasons; appearance the native model doesn't hold is left
-out and listed.
+file, listing up to 20 reasons and then how many more there are ("and N more");
+appearance the native model doesn't hold is left out and listed.
 
 ## Running it
 
@@ -268,10 +268,11 @@ file, sheet occurrence, and contact coordinates.
   use `convert` for this selector. Both spellings must specify a single positive
   integer, and a symbol with both spellings or repeated selectors is refused.
   Without a selector, the symbol is read as showing the normal style.
-- A KiCad 10 library symbol that declares body styles (`body_styles`, which
-  KiCad 10 writes for a symbol with a De Morgan style). The setting isn't read
-  yet, so the file is refused as having a library-symbol setting the reader
-  doesn't know, even when both styles have the same pins.
+- A KiCad 10 library symbol whose `body_styles` setting says anything but
+  `demorgan`, such as named custom body styles. The message names the setting
+  with its value. `(body_styles demorgan)`, which KiCad 10 writes for a symbol
+  with a De Morgan body, is read: such a symbol imports its normal body while
+  every part placed from it shows the normal body (see below).
 - Parts that join their own pins: a library symbol with a KiCad 10 jumper pin
   group of two or more pins, or with *duplicate pin numbers are jumpers* set
   (even if no number repeats), including through `extends`. The message names
@@ -280,7 +281,9 @@ file, sheet occurrence, and contact coordinates.
 - Missing sheet files, cycles, conflicting occurrence records, and parent pins
   without a matching child label. Sub-sheets or hierarchical labels supplied
   through the single-sheet headless command also fail.
-- Diagonal wires, and symbols turned by other than a quarter turn.
+- Diagonal wires, and symbols turned by other than a quarter turn. Every
+  diagonal wire piece is named by both its ends, in file order (wire by wire,
+  then along each wire), so all of them can be fixed in one pass.
 - One name used by more than one kind of named marker (local label, global label,
   power symbol, local power symbol), such as a global label `+3V3` beside a
   `+3V3` power symbol.
@@ -298,9 +301,11 @@ file, sheet occurrence, and contact coordinates.
   the symbol's origin on either axis, pin
   numbers other than 1 to 8 letters, digits, `+`, `-` or `_`, a number with a
   different name or type in different units, more than 32 units, hidden power
-  pins on ordinary symbols, which KiCad joins to a net by name, and an alternate
-  (De Morgan) body style that places, names, types or hides pins differently from
-  the normal one, or whose pin names are too long (over 512 bytes) to compare.
+  pins on ordinary symbols, which KiCad joins to a net by name, and, in a symbol
+  that doesn't declare `(body_styles demorgan)`, an alternate (De Morgan) body
+  style that places, names, types or hides pins differently from the normal one,
+  or whose pin names are too long (over 512 bytes) to compare. Such a file may
+  not say which body a part shows, so the two must connect alike.
 - More than 1,000 placed symbols (this slice's own limit; a sheet holds 4,096),
   4,000 straight wire pieces, 256 labels or 4,096 native wires, for now: the import runs every placement and wire through the ordinary commands
   and can't be cancelled, so this slice keeps it within seconds, and a sheet holds
@@ -336,7 +341,11 @@ Sheet drawings (lines, rectangles, circles, arcs and curves), which native sheet
 and tables; text markup and variables, kept as written; custom-field text positions,
 which use the native defaults; global label shapes; alternate (De Morgan) body
 styles that place, name, type and hide their pins like the normal one, and any further
-styles; power flags; no-connect marks that are not
+styles; the alternate (De Morgan) body of a symbol that declares
+`(body_styles demorgan)`, whatever its pins and drawing, reported per symbol as
+"alternate (De Morgan) body of `<symbol>` left out" (the symbol imports its
+normal body and the units drawn in every body; a part placed in the alternate
+body is still refused); power flags; no-connect marks that are not
 on a pin or wire end; and drawing details the native format holds differently.
 For other sizes, including A5, US and custom sizes, and A0, which extends past
 the schematic range when placed at the origin, the importer fits a replacement

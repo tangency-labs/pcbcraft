@@ -1899,7 +1899,7 @@ mod live_mcp {
         let settings = &config["mcpServers"]["pcbcraft-live"];
         let port: u16 = settings["args"][2].as_str().unwrap().parse().unwrap();
         let token = settings["env"][TOKEN_ENV].as_str().unwrap();
-        assert_eq!(settings["args"], json!(["mcp", "--connect", port.to_string()]));
+        assert_eq!(settings["args"], json!(["mcp", "--connect", port.to_string(), "--wait", "630"]));
         click(&mut harness, "Close");
 
         let connection = (port, token);
