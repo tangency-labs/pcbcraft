@@ -920,10 +920,29 @@ fn voltage_drop_shares_live_and_headless_reports() {
         "loads":[{"target":load,"current":{"value":"0.5","unit":"A"}}],
         "temperature_rise":{"value":"10","unit":"K"}
     }});
-    let mut headless = Headless::with_project(project.clone());
+    let selected = project.boards().next().unwrap().tracks()[0].id;
+    let mut headless = Headless::with_scope(pcbcraft_engine::SessionScope::ReadOnly, Some(project.clone()));
     let mut session = Session::default();
     session.open_snapshot(project);
     let mut live = OpenEditor { session, blocked: false };
+    let read_context = json!({"command":power::VOLTAGE_DROP_CONTEXT,"inspect":false,"params":{"board":board,"track":selected}});
+    let live_request = json!({"method":"engine.execute","params":read_context});
+    let context = call_editor(&mut live, &live_request).unwrap();
+    assert_eq!(headless.call("engine.execute", read_context).unwrap(), context);
+    assert_eq!(context["revision"], live.session.revision());
+    let context = &context["voltage_drop_context"];
+    assert_eq!(context["net"]["target"], query["params"]["target"]);
+    let pads = context["pads"].as_array().unwrap();
+    assert_eq!(pads.len(), 2);
+    assert!(pads.iter().all(|row| row["terminal"] == "1" && row["target"]["pad"] == "2"));
+    for catalog in
+        [headless.call("engine.commands", json!({})).unwrap(), call_editor(&mut live, &json!({"method":"engine.commands","params":{}})).unwrap()]
+    {
+        let context_cmd =
+            catalog.as_array().unwrap().iter().find(|entry| entry["id"] == power::VOLTAGE_DROP_CONTEXT).expect("the context is discoverable");
+        assert_eq!(context_cmd["params"]["required"], json!(["board", "track"]));
+        assert_eq!(context_cmd["params"]["properties"]["track"]["format"], "uuid");
+    }
     let report = call_editor(&mut live, &json!({"method":"engine.execute","params":query})).unwrap();
     assert_eq!(headless.call("engine.execute", query.clone()).unwrap(), report);
     let analysis = &report["voltage_drop"];
