@@ -107,6 +107,7 @@ impl Browse {
 
     /// Process navigation before the search field can consume its Enter key. The caller
     /// applies the action after filtering, so Enter cannot confirm a hidden stale row.
+    #[cfg(not(target_arch = "wasm32"))]
     fn input(&self, ui: &Ui) -> (Option<bool>, bool) {
         // Tab-focused page buttons and menu rows keep their ordinary Enter/Space behavior.
         if self.focus || !ui.memory(|memory| memory.has_focus(ui.scope_id().with("net_search"))) {
@@ -198,9 +199,11 @@ impl Browse {
 }
 
 /// Exact choices for a reference comparison. Opening, searching and accepting stay view-local.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Default)]
 pub(super) struct ReferencePicker(Option<Browse>);
 
+#[cfg(not(target_arch = "wasm32"))]
 impl ReferencePicker {
     /// Close a captured page before the owning card or catalog is replaced.
     pub(super) fn reset(&mut self) {

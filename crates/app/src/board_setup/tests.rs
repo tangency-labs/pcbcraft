@@ -954,4 +954,5 @@ fn first_board_setup_rejects_invalid_fields_without_creating_ownership() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_arch = "wasm32"))]
 mod reference;

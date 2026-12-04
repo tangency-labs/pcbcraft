@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 mod materials;
 pub(crate) mod profile_io;
 mod profiles;
+#[cfg(not(target_arch = "wasm32"))]
 mod reference;
 use pcbcraft_chrome::{properties, units};
 use pcbcraft_engine::board::{
@@ -197,6 +198,7 @@ pub(super) struct Edit {
     classes: Option<Box<crate::net_class_editor::Edit>>,
     silkscreen: [Length; 3],
     candidate: Candidate,
+    #[cfg(not(target_arch = "wasm32"))]
     reference: reference::Draft,
     initializing: bool,
     page: Page,
@@ -292,6 +294,7 @@ impl PcbApp {
             rules: None,
             classes: None,
             candidate: Candidate::new(setup, self.preferences.units),
+            #[cfg(not(target_arch = "wasm32"))]
             reference: reference::Draft::new(board.map(|board| board.reference_intent().clone()).unwrap_or_default()),
             silkscreen: [silkscreen.text_height_nm, silkscreen.stroke_width_nm, silkscreen.pad_clearance_nm]
                 .map(|n| Length::new(Some(n), self.preferences.units)),
@@ -330,6 +333,7 @@ impl PcbApp {
             return false;
         };
         edit.source = source;
+        #[cfg(not(target_arch = "wasm32"))]
         edit.reference.context_changed();
         if let Some(rules) = &mut edit.rules
             && rules.source() == previous
@@ -360,6 +364,7 @@ impl PcbApp {
         }
         let valid = self.views.view(edit.source.view()).is_some_and(|v| v.accepts(edit.source, &self.session));
         if !valid {
+            #[cfg(not(target_arch = "wasm32"))]
             edit.reference.invalidate_review();
             edit.error = Some("The project or view changed. Close Board setup and reopen it to edit the current board.".into());
         }
@@ -378,6 +383,7 @@ impl PcbApp {
             };
         let profile_busy = self.board_profile_files.busy();
         let mut profile_action = None;
+        #[cfg(not(target_arch = "wasm32"))]
         let mut reference_action = None;
         let apply_label = match edit.page {
             Page::BoardDefaults => "Apply board defaults",
@@ -405,6 +411,7 @@ impl PcbApp {
                         Page::Stackup => edit.stackup(ui),
                         Page::Materials => edit.materials(ui),
                         Page::Silkscreen => edit.silkscreen(ui),
+                        #[cfg(not(target_arch = "wasm32"))]
                         Page::ReferencePlanes => {
                             let board = self.session.project().and_then(|project| edit.board.and_then(|target| project.board_view(target)));
                             reference_action = edit.references(ui, board, valid);
@@ -485,6 +492,7 @@ impl PcbApp {
         if let Some(action) = profile_action {
             self.start_setup_profile(ctx, &mut edit, action);
         }
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(action) = reference_action
             && valid
             && edit.profile_ticket.is_none()
@@ -514,6 +522,7 @@ impl PcbApp {
                     value["stackup"]["layer_groups"] = json!([]);
                 }
                 let mut params = json!({"setup":value,"silkscreen":silkscreen});
+                #[cfg(not(target_arch = "wasm32"))]
                 if command == pcbcraft_engine::SET_BOARD_SETUP {
                     edit.reference.write_params(&mut params)?;
                 }
@@ -546,6 +555,7 @@ impl PcbApp {
                         if !edit.pending_rule_pages() {
                             return;
                         }
+                        #[cfg(not(target_arch = "wasm32"))]
                         let changed = self.session.revision() != edit.source.revision;
                         if self.refresh_setup_rule_context(&mut edit) {
                             // Keep the containing host open over remaining unsaved rule content.
@@ -553,6 +563,7 @@ impl PcbApp {
                                 && let Some(setup) = board.setup()
                             {
                                 edit.candidate = Candidate::new(setup.clone(), edit.unit);
+                                #[cfg(not(target_arch = "wasm32"))]
                                 if changed {
                                     edit.reference = reference::Draft::new(board.reference_intent().clone());
                                 }

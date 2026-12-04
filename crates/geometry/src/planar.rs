@@ -106,6 +106,8 @@ impl PartialEq for Regions {
 }
 
 impl Regions {
+    /// Move out the analytic profiles when a native proof consumes the result.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn into_profiles(self) -> Vec<Region2> {
         self.regions
     }

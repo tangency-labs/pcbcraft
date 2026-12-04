@@ -9,9 +9,7 @@ use crate::{
     },
 };
 use serde::Serialize;
-use serde_json::Value;
-#[cfg(test)]
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{self, Write},

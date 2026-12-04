@@ -1,6 +1,6 @@
 # Author board reference planes and inspect retained fill
 
-Use **Board Setup → Reference planes** to save board-local expectations. They are separate from physical copper and can be used on any copper role.
+In the native editor, use **Board Setup → Reference planes** to save board-local expectations. They are separate from physical copper and can be used on any copper role. The browser preserves these records when opening and saving projects, but does not show the reference-authoring page or its generation controls.
 
 - **Plane defaults** name one active registered net per selected copper layer. If ordinary zones on that layer specify a different net, Setup warns without changing those zones. A stackup role or a default never creates a zone, changes zone options, or establishes electrical continuity.
 - **Reference profiles** save named above/below layer and net choices for selected signal layers. Above means toward front and below means toward back, not necessarily the nearest layer. Names can change without changing identity. Saving a profile here does not assign it to signal nets, differential pairs or groups in the schematic, and does not check copper.
