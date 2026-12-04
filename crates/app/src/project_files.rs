@@ -224,6 +224,8 @@ struct Job {
 enum Outcome {
     Cancelled,
     Opened(Saved),
+    /// A fresh copy of a bundled example, adopted without a saved location.
+    Example(Arc<Project>),
     #[cfg(not(target_arch = "wasm32"))]
     Imported {
         data: pcbcraft_engine::kicad_import::Imported,
@@ -239,6 +241,8 @@ enum Outcome {
 
 pub(super) enum Update {
     Opened,
+    /// A bundled example opened as an unsaved copy with no location.
+    OpenedExample,
     #[cfg(not(target_arch = "wasm32"))]
     Imported {
         report: pcbcraft_engine::kicad_import::Report,
@@ -432,6 +436,47 @@ impl ProjectFiles {
             revision: session.revision(),
             operation: "open",
             destination: None,
+            #[cfg(target_arch = "wasm32")]
+            download: None,
+        });
+        Ok(())
+    }
+
+    /// Open a fresh copy of a bundled example through the ordinary job and revision check. The
+    /// copy is decoded from the compiled-in archive (on a worker on desktop, at once in the
+    /// browser) and adopted with no saved location, so the first Save asks for a destination and
+    /// the bundled bytes are never written. Refused while another file operation runs.
+    pub(super) fn open_example(
+        &mut self,
+        example: &'static crate::example_projects::Example,
+        revision: u64,
+        ctx: &egui::Context,
+    ) -> Result<(), String> {
+        if self.busy() {
+            return Err("A project file operation is already running".to_owned());
+        }
+        let (send, receiver) = mpsc::channel();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let ctx = ctx.clone();
+            std::thread::Builder::new()
+                .name("pcbcraft-open-example".to_owned())
+                .spawn(move || {
+                    let _ = send.send(example.decode().map(Outcome::Example));
+                    ctx.request_repaint();
+                })
+                .map_err(|error| format!("Could not start opening the example: {error}"))?;
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = send.send(example.decode().map(Outcome::Example));
+            ctx.request_repaint();
+        }
+        self.job = Some(Job {
+            receiver,
+            revision,
+            operation: "open_example",
+            destination: Some(format!("example:{}", example.id)),
             #[cfg(target_arch = "wasm32")]
             download: None,
         });
@@ -671,6 +716,15 @@ impl ProjectFiles {
             }
             Ok(Outcome::Opened(_)) => {
                 Some(Update::Error("Project changed while opening the file. Open it again to replace the current project.".to_owned()))
+            }
+            // Like an import, the copy has no saved baseline: it is unsaved and Save asks where.
+            Ok(Outcome::Example(project)) if session.revision() == revision => {
+                session.open_snapshot(project);
+                self.release_project();
+                Some(Update::OpenedExample)
+            }
+            Ok(Outcome::Example(_)) => {
+                Some(Update::Error("The current project changed while the example was opening. Open the example again to replace it.".to_owned()))
             }
             #[cfg(not(target_arch = "wasm32"))]
             Ok(Outcome::Imported { data, standalone_board }) if session.revision() == revision => {

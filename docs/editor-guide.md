@@ -25,6 +25,15 @@ and stays in the list until removed. Empty and unavailable previews have
 placeholders; previews load in the background without opening or changing a project. Browser uploads have no reusable local path,
 so recent projects are desktop-only. Home does not automatically reopen a project.
 
+**Example projects** shows the bundled demos, the sensor node and the dual LED
+flasher described in [`examples/`](../examples/README.md), with a schematic
+preview and a one-line description. They are built into the app, so they open
+offline on desktop and in the browser. Clicking a card opens a fresh, unsaved
+copy, after the usual unsaved-changes question if the open project has edits.
+The copy has no location: the first **Save** asks where to keep it (in the
+browser, **Download Project…** saves it as a `.pc`), and the bundled example is
+never changed. Opening the same example again starts from the original.
+
 ## Net labels and power symbols
 
 **Capture → Ground** starts an ordinary GND symbol placement. **P** opens the
