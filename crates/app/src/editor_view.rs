@@ -222,6 +222,8 @@ pub(super) struct BoardState {
     pub(super) drc: crate::board_drc::Drc,
     /// View-scoped reference geometry report and job.
     pub(super) reference_check: crate::board_reference_check::State,
+    /// A request-local voltage-drop trial and result, tied to this board view.
+    pub(super) voltage_drop: crate::board_voltage_drop::Card,
     /// The view-only ruler and whether its tool is armed.
     pub(super) measure: crate::board_measure::Measure,
     pub(super) draft: Option<crate::board_canvas::Draft>,

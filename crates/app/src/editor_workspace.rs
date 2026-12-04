@@ -1683,6 +1683,11 @@ impl PcbApp {
                 }
                 covered.push(self.views.active.board.reference_check.rect);
             }
+            if self.views.active.board.voltage_drop.open {
+                // Keep the trial next to the board without covering Width, Layers or DRC.
+                let trial_area = workspace::catalog::uncovered(area, &covered);
+                covered.push(self.voltage_drop_card(ui, trial_area, self.views.active.id()));
+            }
         }
         let mut previous_render_cards = None;
         if let Some(host) = self.views.hosts.get_mut(&self.views.host) {

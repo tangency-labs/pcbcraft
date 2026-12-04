@@ -33,6 +33,7 @@ mod board_rules;
 mod board_setup;
 mod board_tracks;
 mod board_update;
+mod board_voltage_drop;
 mod board_workspace;
 mod board_zones;
 mod canvas_camera;

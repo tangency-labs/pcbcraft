@@ -330,6 +330,7 @@ async fn plan(view: BoardView<'_>, from: &Value, to: &Value) -> Result<Cut, Comm
                 corners: rectangle_points(footprint, pad.center, pad.width_nm, pad.height_nm, pad.rotation),
                 layers,
                 net: None,
+                role_membership: None,
                 group: 0,
                 asymmetric_drill: None,
                 barrel_only: false,

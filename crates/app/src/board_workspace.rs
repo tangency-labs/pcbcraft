@@ -534,9 +534,10 @@ impl PcbApp {
         }
     }
 
-    /// Analysis keeps physical checks board-gated while shared class authoring needs only a project.
+    /// Analysis keeps physical checks board-gated; voltage drop opens on the addressed PCB view.
     fn board_analyze_tab(&mut self, ui: &mut Ui) {
         let enabled = self.session.project().and_then(|project| project.board_target()).is_some();
+        let view = self.views.active.id();
         let checks = [
             RibbonTool {
                 icon: ToolIcon::Drc,
@@ -557,9 +558,18 @@ impl PcbApp {
                 menu_check: None,
             },
             RibbonTool {
+                icon: ToolIcon::Power,
+                label: "Voltage Drop",
+                description: "Estimate DC voltage drop from a selected routed net",
+                shortcut: "",
+                enabled: self.straight_track_view_idle(view),
+                active: self.views.active.board.voltage_drop.open,
+                menu_check: None,
+            },
+            RibbonTool {
                 icon: ToolIcon::Drc,
                 label: "Reference copper",
-                description: "Check the selected track's reference copper",
+                description: "Check reference copper for the selected track or via",
                 shortcut: "",
                 enabled,
                 active: self.views.active.board.reference_check.open,
@@ -569,7 +579,8 @@ impl PcbApp {
         match workspace::ribbon_group(ui, "Checks", &checks) {
             Some(0) => self.run_drc(),
             Some(1) => self.begin_rules(),
-            Some(2) => {
+            Some(2) => self.begin_voltage_drop(view),
+            Some(3) => {
                 self.views.active.board.drc.cancel();
                 self.views.active.board.drc.open = false;
                 self.views.active.board.reference_check.open = true;

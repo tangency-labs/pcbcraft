@@ -267,6 +267,13 @@ key with `ui.handles` and keep it opaque. Fields include `width`,
 `lock:locked` and `lock:unlocked`. After changing the selection, discover
 its handles again.
 
+In PCB Layout, **Analyze → Checks → Voltage Drop** is available through
+`toolbar:Checks:Voltage Drop`. The trial publishes named controls under
+`voltage_drop:VIEW_ID`, including `source`, `add_load`, `rise`, `budget`,
+`conditions`, `run`, and `close`. Discover the current pad choices and result
+rows after opening the relevant chooser or running the trial. Their keys are
+opaque. For the semantic command path, see [DC voltage drop](../pcb/voltage-drop.md#commands).
+
 The Parts Catalog uses `catalog:search` in both presentations. A result
 uses `catalog:item:KIND:[LIBRARY,ID,REVISION]`, where the address after
 `KIND:` is a JSON array and `KIND` is `part` or `symbol`. For example,
