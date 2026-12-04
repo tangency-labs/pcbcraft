@@ -84,9 +84,10 @@ release of the same workspace version has a higher package revision.
 ## Prepare a release
 
 Run **Actions → Release PCBcraft → Run workflow** to build the current `release`
-branch on Blacksmith. Select **Publish release** to create the version tag and
-publish after packaging passes; leave it unchecked to stage a draft. Full CI
-runs separately. See [Releasing PCBcraft](../releasing.md) for versioning and the
+branch on Blacksmith. Native workspace tests run on Linux, Windows and macOS in
+parallel with packaging. Select **Publish release** to create the version tag and
+publish only after all tests and packages pass; leave it unchecked to stage a
+draft under the same test gate. No job in this workflow uses GitHub-hosted runners. See [Releasing PCBcraft](../releasing.md) for versioning and the
 complete process.
 
 ## Build locally

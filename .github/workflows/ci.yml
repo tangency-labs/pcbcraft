@@ -9,7 +9,7 @@ on:
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, labeled, unlabeled]
   merge_group:
   push:
-    branches: [main, release]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
