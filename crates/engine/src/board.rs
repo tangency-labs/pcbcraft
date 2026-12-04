@@ -528,14 +528,6 @@ impl Board {
     pub(crate) fn definition_for(&self, footprint: &Footprint) -> Option<&definition::FootprintDefinition> {
         self.definitions.get(&footprint.key()?).map(Arc::as_ref)
     }
-    /// Whether the board contains placed pads with different copper lands by layer.
-    pub(super) fn has_padstacks(&self) -> bool {
-        (self.footprints.iter().any(|footprint| !footprint.pad_overrides.is_empty())
-            || self.definitions.values().any(|definition| definition.has_padstacks()))
-            && self.footprints.iter().any(|footprint| {
-                !footprint.pad_overrides.is_empty() || self.definition_for(footprint).is_some_and(|definition| definition.has_padstacks())
-            })
-    }
     /// List real pad identities, retaining the legacy two-marker definition only for old records.
     pub(crate) fn pad_numbers(&self, footprint: &Footprint) -> Vec<PinNumber> {
         if footprint.library.is_none() {
