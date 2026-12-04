@@ -257,6 +257,28 @@
               "opposite_copper"
             ]
           }
+        },
+        {
+          "description": "A component-side pad has no opposite-face copper land, so only a pad on all copper layers can list opposite-face paste openings.",
+          "if": {
+            "required": [
+              "pad_stack"
+            ],
+            "properties": {
+              "pad_stack": {
+                "required": [
+                  "opposite_paste_openings"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "copper": {
+                "const": "all_copper"
+              }
+            }
+          }
         }
       ]
     },
@@ -322,6 +344,92 @@
               "opposite_paste",
               "opposite_paste_openings"
             ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "mounting_paste_openings"
+            ]
+          },
+          "then": {
+            "properties": {
+              "copper": {
+                "not": {
+                  "contains": {
+                    "required": [
+                      "layer",
+                      "feature"
+                    ],
+                    "properties": {
+                      "layer": {
+                        "required": [
+                          "side"
+                        ],
+                        "properties": {
+                          "side": {
+                            "const": "mounting"
+                          }
+                        }
+                      },
+                      "feature": {
+                        "required": [
+                          "kind"
+                        ],
+                        "properties": {
+                          "kind": {
+                            "const": "omitted"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "opposite_paste_openings"
+            ]
+          },
+          "then": {
+            "properties": {
+              "copper": {
+                "not": {
+                  "contains": {
+                    "required": [
+                      "layer",
+                      "feature"
+                    ],
+                    "properties": {
+                      "layer": {
+                        "required": [
+                          "side"
+                        ],
+                        "properties": {
+                          "side": {
+                            "const": "opposite"
+                          }
+                        }
+                      },
+                      "feature": {
+                        "required": [
+                          "kind"
+                        ],
+                        "properties": {
+                          "kind": {
+                            "const": "omitted"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       ]

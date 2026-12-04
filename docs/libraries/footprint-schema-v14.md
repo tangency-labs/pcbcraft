@@ -130,7 +130,8 @@ In `pcbcraft-footprint/15`, a pad's `pad_stack` can list them as `mounting_paste
 `geometry` and `offset` form as a single `mounting_paste` shape, with the
 offset measured from the pad centre in footprint-local nanometres. The
 openings carry no copper and add no pad numbers, so the terminal mapping is
-unchanged. For example, a 2×2 pattern on a 600 µm land:
+unchanged. For example, a 2×2 pattern on a 600 × 600 µm rectangular copper land
+(the outer window corners lie 230 µm from the centre along each axis):
 
 ```json
 "pad_stack": {
