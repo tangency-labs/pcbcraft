@@ -36,6 +36,22 @@ enum Fields {
 }
 
 impl Edit {
+    /// The live target prefix of this form's controls: `footprint_properties:<view>:<footprint>`,
+    /// or `pad_properties:<view>:<footprint>:<pad>` for a pad.
+    fn handle(&self) -> String {
+        let view = self.source.view().0;
+        match &self.fields {
+            Fields::Footprint { .. } => format!("footprint_properties:{view}:{}", self.footprint),
+            Fields::Pad { pad, .. } => format!("pad_properties:{view}:{}:{}", self.footprint, pad.number),
+        }
+    }
+
+    /// The form's Cancel target, which `editor.inspect` reports as the dialog's dismiss.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn dismiss_target(&self) -> String {
+        format!("{}:cancel", self.handle())
+    }
+
     /// Name the modal after the originally addressed object kind.
     fn title(&self) -> &'static str {
         match self.fields {
@@ -102,11 +118,7 @@ impl PcbApp {
         let current = view.accepts(edit.source, &self.session);
         let can_edit = current && !footprint.locked && !self.files.busy() && self.session.scope() == pcbcraft_engine::SessionScope::Edit;
         let unit = self.preferences.units;
-        let view = edit.source.view().0;
-        let handle = match &edit.fields {
-            Fields::Footprint { .. } => format!("footprint_properties:{view}:{}", edit.footprint),
-            Fields::Pad { pad, .. } => format!("pad_properties:{view}:{}:{}", edit.footprint, pad.number),
-        };
+        let handle = edit.handle();
         let mut apply = false;
         let mut cancel = false;
         let closing = shell::form_dialog_width(

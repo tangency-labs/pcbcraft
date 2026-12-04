@@ -201,6 +201,12 @@ impl<'a> Walker<'a> {
         Ok(self.check(point, point).await?.legal)
     }
 
+    /// Certify one altered leg against the current displacement overlay and hard rules.
+    pub(super) async fn displacement_leg(&mut self, a: Point, b: Point, original: [Point; 2]) -> Result<bool, Stop> {
+        let baseline = Contour::capsule(original[0], original[1], self.half);
+        Ok(self.check_with_baseline(a, b, Some(&baseline)).await?.legal)
+    }
+
     /// Probes charged so far; never more than the budget.
     pub(super) fn probes(&self) -> usize {
         self.probes
@@ -406,6 +412,12 @@ impl<'a> Walker<'a> {
     /// exempt unless it joins distinct nets; copper of the route's own single net never becomes
     /// a hull, though it still makes a leg illegal when a short widens the leg's membership.
     async fn check(&mut self, a: Point, b: Point) -> Result<Leg, Stop> {
+        self.check_with_baseline(a, b, None).await
+    }
+
+    /// A local slide can retain an existing tight gap within its own island.
+    /// Such a check depends on the original leg and cannot certify cached geometry alone.
+    async fn check_with_baseline(&mut self, a: Point, b: Point, original: Option<&Contour>) -> Result<Leg, Stop> {
         let key = (a.x_nm, a.y_nm, b.x_nm, b.y_nm);
         if self.clear.contains(&key) {
             return Ok(Leg { legal: true, edge_blocked: false, blockers: Vec::new() });
@@ -456,6 +468,13 @@ impl<'a> Walker<'a> {
             if !object.mechanical && !decision.conflicting_nets && permitted_contact {
                 continue;
             }
+            if !object.mechanical
+                && self.own_islands.contains(&object.island)
+                && !decision.touches
+                && original.is_some_and(|original| super::shove::retains_gap(original, &contour, &object.contour))
+            {
+                continue;
+            }
             legal = false;
             if !same_net || self.highlight {
                 blockers.push((decision.second, decision.clearance_nm));
@@ -470,7 +489,7 @@ impl<'a> Walker<'a> {
         use crate::board::footprint_rule_area::Restriction;
         let rule_blocked = self.query.authority().restricted_area(&contour, &self.layers, Restriction::Tracks).map_err(Stop::Failed)?.is_some();
         legal &= !edge_blocked && !rule_blocked;
-        if legal {
+        if legal && original.is_none() {
             self.clear.insert(key);
         }
         Ok(Leg { legal, edge_blocked, blockers })
