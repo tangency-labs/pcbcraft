@@ -16,7 +16,8 @@ aggregate `checks` result reports whether the selected stage passed.
 | Code PR with `approved-for-ci` | Repository checks, formatting, affected-package Clippy and unit/integration tests, plus command-contract comparison |
 | PR changing Cargo manifests, Cargo.lock or deny.toml | Dependency license/source/ban checks in addition to its selected stage |
 | Main code push, merge group or manual CI run | Full native workspace suite, doctests and opt-in harness; Windows and macOS tests, browser packaging, WASI and dependency checks |
-| Release branch push or manual run on `release` | Full CI, followed by desktop packaging and a GitHub release draft |
+| Release branch push or manual CI run on `release` | Full CI on Blacksmith, with the native Windows presentation smoke test on a GitHub-hosted desktop |
+| Manual Release PCBcraft run | Parallel Blacksmith packages, then a draft or publication and version tag; independent of CI |
 | Unrelated label change on an approved PR | Repository checks and reuse of an actual approved native pass for the identical head and merge commit; no new native build |
 
 Automatic PR triage labels run when GitHub requests PR CI. The triage workflow
@@ -121,6 +122,7 @@ The [desktop builds guide](desktop-builds-and-releases.md) covers the manual
 preview workflow and the standalone Nightly workflow. Nightly builds and
 publishes desktop packages from `main` independently of the full CI suite.
 
-On `release`, full CI qualifies the exact candidate commit and stages a draft
-with the same native packages. See [Releasing PCBcraft](../releasing.md) for
-versioning and publication.
+Versioned releases use the standalone **Release PCBcraft** workflow. It selects
+and pins the current `release` commit, builds the same native packages and stages
+a draft or publishes when requested. CI does not stage releases or block that
+workflow. See [Releasing PCBcraft](../releasing.md) for versioning and publication.

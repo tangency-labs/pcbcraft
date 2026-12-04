@@ -304,11 +304,3 @@ jobs:
           CI_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           CI_PR_NUMBER: ${{ github.event.pull_request.number }}
           GH_TOKEN: ${{ github.token }}
-
-  prepare-release:
-    name: Prepare desktop release
-    needs: [changes, checks]
-    if: ${{ !cancelled() && needs.checks.result == 'success' && needs.changes.outputs.mode == 'full' && github.ref == 'refs/heads/release' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
-    permissions:
-      contents: write
-    uses: ./.github/workflows/release.yml

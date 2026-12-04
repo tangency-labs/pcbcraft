@@ -1,7 +1,12 @@
-name: Prepare release
+name: Release PCBcraft
 
 on:
-  workflow_call:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the release and create its version tag (otherwise stage a draft)
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -18,16 +23,11 @@ jobs:
       contents: read
     outputs:
       version: ${{ steps.version.outputs.version }}
+      sha: ${{ steps.version.outputs.sha }}
     steps:
-      - name: Require release branch
-        run: |
-          if [[ "$GITHUB_REF" != refs/heads/release ]]; then
-            echo "Prepare release requires the release branch." >&2
-            exit 1
-          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ github.sha }}
+          ref: release
           persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
@@ -39,6 +39,7 @@ jobs:
           import os
           import re
           import tomllib
+          import subprocess
 
           with open("Cargo.toml", "rb") as manifest:
               version = tomllib.load(manifest)["workspace"]["package"]["version"]
@@ -47,6 +48,7 @@ jobs:
               raise SystemExit(f"Invalid workspace release version: {version}")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
               print(f"version={version}", file=output)
+              print("sha=" + subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(), file=output)
           PY
 
   packages:
@@ -56,6 +58,7 @@ jobs:
     uses: ./.github/workflows/desktop-preview.yml
     with:
       artifact-prefix: pcbcraft-release
+      ref: ${{ needs.version.outputs.sha }}
 
   draft:
     name: Stage draft release
@@ -66,10 +69,11 @@ jobs:
       contents: write
     env:
       RELEASE_VERSION: ${{ needs.version.outputs.version }}
+      RELEASE_SHA: ${{ needs.version.outputs.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ needs.version.outputs.sha }}
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
@@ -95,3 +99,25 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/ci/stage-release.sh
+
+  publish:
+    name: Publish release and version tag
+    needs: [version, draft]
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish }}
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      actions: write
+    env:
+      RELEASE_VERSION: ${{ needs.version.outputs.version }}
+      RELEASE_SHA: ${{ needs.version.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+          persist-credentials: false
+      - name: Publish the built revision and dispatch the browser deployment
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/ci/publish-release.sh
