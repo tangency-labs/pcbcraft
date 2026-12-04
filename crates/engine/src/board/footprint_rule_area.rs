@@ -234,6 +234,35 @@ impl CopperKeepouts {
     }
 }
 
+/// Refuse added tracks and vias that enter a footprint rule area forbidding them on their
+/// layer, as route planning does. The refusal names the area and its footprint. Commands
+/// that only move or resize existing copper leave it to the design check, so a violation
+/// already on the board can still be repaired step by step.
+pub(super) fn refuse_added_copper(view: BoardView<'_>, added: &BTreeSet<uuid::Uuid>) -> Result<(), crate::CommandError> {
+    use super::geometry::Contour;
+    use crate::CommandError;
+    let keepouts = CopperKeepouts::new(view).map_err(CommandError::Unavailable)?;
+    let refuse = |contour: &Contour, layers: &[uuid::Uuid], restriction, what: &str| match keepouts.matches(contour, layers, restriction, None).next()
+    {
+        Some(Ok((_, area))) => Err(CommandError::InvalidParams(format!("This {what} would enter {area}, which forbids {what}s."))),
+        Some(Err(error)) => Err(CommandError::Unavailable(error)),
+        None => Ok(()),
+    };
+    if keepouts.has(Restriction::Tracks) {
+        for track in view.tracks().iter().filter(|track| added.contains(&track.id)) {
+            refuse(&Contour::segment(track.start, track.end, track.width_nm)?, &[track.layer], Restriction::Tracks, "track")?;
+        }
+    }
+    if keepouts.has(Restriction::Vias) {
+        let copper: Vec<_> =
+            view.layers().into_iter().filter(|layer| layer.purpose == super::setup::LayerPurpose::Copper).map(|layer| layer.id).collect();
+        for via in view.vias().iter().filter(|via| added.contains(&via.id)) {
+            refuse(&Contour::segment(via.at, via.at, via.diameter_nm)?, &copper, Restriction::Vias, "via")?;
+        }
+    }
+    Ok(())
+}
+
 impl Restriction {
     pub(super) fn for_copper(kind: super::clearance::ObjectKind) -> Option<Self> {
         match kind {
