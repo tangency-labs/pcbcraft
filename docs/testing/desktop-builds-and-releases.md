@@ -44,12 +44,12 @@ The app bar shows the version and Git's abbreviated commit hash, for example
 `v0.1.1 nightly (a1b2c3d)`. Manual preview artifacts are also available for
 selected revisions.
 
-When all three platform package builds and their checksum checks succeed and
-the commit is still at the tip of `main`, the workflow updates the rolling
-[Nightly prerelease](https://github.com/tangency-labs/pcbcraft/releases/tag/nightly).
-Full platform tests run separately in CI. The run summary records whether
-publication succeeded or was skipped because `main` moved. The release notes
-link to the build run, packages and combined checksums. GitHub's Latest release
+When all three platform package builds and their checksum checks succeed, the
+workflow advances the [rolling Nightly prerelease](https://github.com/tangency-labs/pcbcraft/releases/tag/nightly)
+to the built commit if it descends from the published Nightly. A retry can refresh
+the same commit. Full platform tests run separately in CI. The run summary records
+successful publication or a skip when a newer Nightly is already published. The
+release notes link to the build run, packages and combined checksums. GitHub's Latest release
 continues to point to a stable version as the rolling `nightly` tag moves forward.
 Nightly RPMs and DEBs use a package revision tied to the Nightly run. The final
 release of the same workspace version has a higher package revision.

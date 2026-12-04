@@ -111,6 +111,16 @@ When you start the bridge yourself, with `--connect` or `--connection-file`, pas
 `--wait 630` too: with a shorter wait, a long design check can end in `no_reply` before the
 editor answers.
 
+Large Board Setup Preview and Apply requests work with an updated native editor and
+CLI. The CLI switches automatically when the complete request does not fit the
+legacy 64 KiB first frame. For these requests, pass `inspect: false` and inspect
+separately after Apply. The editor authenticates the small first frame before
+accepting a body of at most 16 MiB, with one large Setup request in progress per
+app. Preview and Apply still use their ordinary revision and review-token
+checks, and Apply is one Undo step. Older editors refuse this transfer; use an
+updated editor or a headless session. The CLI never retries an edit after a lost
+reply.
+
 ### Start a local connection from the command line
 
 For a script that needs the desktop editor, reserve a new connection file path
