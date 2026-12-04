@@ -488,10 +488,11 @@ mod tests {
     }
 
     /// A current-format copy of the two-resistor project at `root/project` (a folder) or
-    /// `root/project.pc` (an archive), written as `import-kicad` writes new projects.
+    /// `root/project.pc` (an archive), written as `import-kicad` writes new projects. The shared
+    /// fixture is read without its writer lock, so tests running at once do not refuse each other.
     fn current_project(root: &Path, encoding: Encoding) -> PathBuf {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/app/tests/fixtures/split/two-resistors");
-        let project = pcbcraft_storage::open(&fixture).unwrap();
+        let project = pcbcraft_storage::preview(&fixture).unwrap();
         let path = root.join(if encoding == Encoding::Zip { "project.pc" } else { "project" });
         pcbcraft_storage::conversion::create(project, &path, encoding).unwrap();
         path
