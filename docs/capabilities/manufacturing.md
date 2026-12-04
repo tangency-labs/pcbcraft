@@ -59,7 +59,8 @@ A collapsed tiny rectangle can emit a retraced path with zero area. Mask uses ou
 expansion. Paste inherited from the copper land excludes through-hole pads; an explicit
 paste opening is exported on any pad, and a pad with
 [windowed paste openings](../libraries/footprint-schema-v14.md#windowed-paste-openings)
-flashes each opening instead of its land. Persistent layer/width/via controls stay visible across PCB tabs, with
+writes each opening separately instead of its land: a flash at right angles,
+otherwise a filled region for a rectangle and a round-ended stroke for an oval. Persistent layer/width/via controls stay visible across PCB tabs, with
 routing in Layout and alignment in its Modify menu.
 
 [Output recipes](../formats/native-project-storage.md#authored-output-recipes) can be saved,
