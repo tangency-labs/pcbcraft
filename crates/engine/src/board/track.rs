@@ -60,6 +60,39 @@ pub(crate) struct Ends {
     pub(crate) track: Uuid,
     pub(crate) start: Point,
     pub(crate) end: Point,
+    #[serde(default)]
+    pub(crate) bends: Vec<Point>,
+}
+
+impl Ends {
+    /// The exact submitted stroke in source orientation, including its fixed endpoints.
+    pub(crate) fn points(&self) -> Vec<Point> {
+        std::iter::once(self.start).chain(self.bends.iter().copied()).chain(std::iter::once(self.end)).collect()
+    }
+}
+
+/// Identify the middle drag span by its original direction, even when one
+/// connector has an extra elbow because the pickup is off center.
+pub(crate) fn dragged_span(track: &Track, points: &[Point]) -> usize {
+    let dx = (track.end.x_nm - track.start.x_nm) as f64;
+    let dy = (track.end.y_nm - track.start.y_nm) as f64;
+    let score = |leg: &[Point]| {
+        let x = (leg[1].x_nm - leg[0].x_nm) as f64;
+        let y = (leg[1].y_nm - leg[0].y_nm) as f64;
+        let length = x.hypot(y);
+        // Quantize angular error below a microradian so nanometre rounding
+        // does not prefer a short connector over the span of an oblique track.
+        (-((dx * y - dy * x).abs() / (dx.hypot(dy) * length) * 1_000_000.).round(), length)
+    };
+    points
+        .windows(2)
+        .enumerate()
+        .max_by(|(_, a), (_, b)| {
+            let (error_a, length_a) = score(a);
+            let (error_b, length_b) = score(b);
+            error_a.total_cmp(&error_b).then(length_a.total_cmp(&length_b))
+        })
+        .map_or(0, |(index, _)| index)
 }
 
 pub(crate) use locks::protect_locked;
@@ -1660,6 +1693,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
     let mut tracks = project.board.tracks.clone();
     let mut vias = project.board.vias.clone();
     let mut added = BTreeSet::new();
+    let mut bent_drags = BTreeSet::new();
     if let Some(RouteAddition { mut layer, points, changes }) = route {
         let explicit_width = params.get("width_nm").map(|_| param(params, "width_nm")).transpose()?;
         let width_nm = match &policy {
@@ -1772,6 +1806,12 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
         let positions: BTreeMap<Uuid, usize> = tracks.iter().enumerate().map(|(position, track)| (track.id, position)).collect();
         for ends in &ends {
             let &position = positions.get(&ends.track).ok_or_else(|| CommandError::NotFound("unknown track".into()))?;
+            if !ends.bends.is_empty() {
+                if changes.is_none() {
+                    return Err(CommandError::InvalidParams("Track bends require a connected drag mode.".into()));
+                }
+                bent_drags.insert(ends.track);
+            }
             (tracks[position].start, tracks[position].end) = (ends.start, ends.end);
         }
         added.extend(unique);
@@ -1817,7 +1857,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
             vias[index].at = movement.at;
             added.insert(movement.via);
         }
-        Some(replacements::apply(&mut tracks, &changes.tracks, &mut added)?)
+        Some(replacements::apply(&mut tracks, &changes.tracks, &bent_drags, &mut added)?)
     } else {
         None
     };

@@ -31,6 +31,7 @@ mod walkaround;
 pub use preparation::{PlanningContext, PlanningJob};
 
 pub use posture::Posture;
+pub(in crate::board) use posture::elbow;
 
 /// Plan a route around existing copper without editing the board.
 pub const PLAN_ROUTE: &str = "pcb.plan_route";

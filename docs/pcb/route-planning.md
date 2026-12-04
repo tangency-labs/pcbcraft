@@ -192,7 +192,10 @@ straight-only copper.
 Open **Layout › Route › Router Settings**. **Routing new tracks** sets the
 policy for new routes, and **Dragging existing tracks** independently sets how
 connected copper moves. **Highlight collisions** is the default for dragging.
-Grab a track with the mouse, or point at it and press **D**. Grabbing
+Grab a track with the mouse, or point at it and press **D**. When both ends of a straight
+segment touch pads or vias, dragging its middle adds bends while both contacts
+stay in place. The canvas dims surrounding geometry so you can follow the
+proposed path. Grabbing
 a member of a connected, same-layer track selection moves the selected segments
 together and stretches the attached legs. Segments that form a continuous
 forward bend can share a clearance envelope. When the selected policy blocks
@@ -379,7 +382,8 @@ For MCP, use `pcb.plan_route` with `mode: "shove_vias"`. Pass both the returned
 `at` point. The replacement paths include the tracks that follow the via.
 `pcb.reshape_tracks` accepts `mode: "highlight"`, `"walkaround"`, `"shove"`, or `"shove_vias"` and requires
 `expected_revision` in either mode. Supply the new ends of the connected
-segments being dragged in `tracks`, starting with the selected segment.
+segments being dragged in `tracks`, starting with the selected segment. An optional
+`bends` array lists intermediate points in order from `start` to `end`.
 The command plans the neighboring displacements during its normal copper
 preparation and validates them before publication.
 With `mode: "highlight"`, `allow_clearance_violations: true` places the

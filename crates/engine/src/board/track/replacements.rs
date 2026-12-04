@@ -9,8 +9,9 @@ use std::{
     sync::{Arc, Mutex, TryLockError},
 };
 
-/// One original segment replaced by a connected path of the same width and layer. Its first
-/// resulting segment retains the original UUID; all other segments receive fresh UUIDs.
+/// One original segment replaced by a connected path of the same width and layer. The
+/// first resulting segment retains the original UUID, or the middle for a bent drag.
+/// Other segments receive fresh UUIDs.
 /// Ordinary degree-two joins may move together; final validation independently preserves
 /// trace continuity, free ends, branches and fixed pad/via/lock contacts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +61,7 @@ impl Changes {
 pub(super) fn apply(
     tracks: &mut Vec<Track>,
     replacements: &[Replacement],
+    bent_drags: &BTreeSet<Uuid>,
     changed: &mut BTreeSet<Uuid>,
 ) -> Result<BTreeMap<Uuid, Uuid>, CommandError> {
     let positions: BTreeMap<_, _> = tracks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
@@ -77,10 +79,11 @@ pub(super) fn apply(
     for replacement in replacements {
         let index = positions[&replacement.track];
         let original = tracks[index].clone();
+        let retained_leg = if bent_drags.contains(&replacement.track) { dragged_span(&original, &replacement.points) } else { 0 };
         for (leg, points) in replacement.points.windows(2).enumerate() {
-            let id = if leg == 0 { original.id } else { crate::fresh_id()? };
+            let id = if leg == retained_leg { original.id } else { crate::fresh_id()? };
             let track = Track { id, start: points[0], end: points[1], ..original.clone() };
-            if leg == 0 {
+            if leg == retained_leg {
                 tracks[index] = track;
             } else {
                 tracks.push(track);
@@ -138,6 +141,7 @@ pub(super) struct Validation {
     origin: Option<(Point, Uuid, i64)>,
     joints: BTreeSet<Uuid>,
     drag_ends: BTreeMap<String, [Point; 2]>,
+    bent_drags: BTreeSet<String>,
     query: Option<Arc<ClearanceQuery>>,
     final_query: Option<ClearanceQuery>,
     final_positions: ObjectPositions<String>,
@@ -176,6 +180,7 @@ impl Validation {
         let moves = &changes.vias;
         let dragged: Vec<Ends> = params.get("tracks").map(|_| param(params, "tracks")).transpose()?.unwrap_or_default();
         let drag_ends = dragged.iter().map(|row| (row.track.to_string(), [row.start, row.end])).collect();
+        let bent_drags = dragged.iter().filter(|row| !row.bends.is_empty()).map(|row| row.track.to_string()).collect();
         let mut joints: BTreeSet<_> = dragged.iter().map(|row| row.track).chain(moves.iter().map(|m| m.via)).collect();
         let allow_overlap = params["allow_copper_collisions"].as_bool() == Some(true);
         let allow_clearance = allow_overlap || params["allow_clearance_violations"].as_bool() == Some(true);
@@ -259,6 +264,7 @@ impl Validation {
             origin,
             joints,
             drag_ends,
+            bent_drags,
             query: None,
             final_query: None,
             groups: BTreeMap::new(),
@@ -513,6 +519,14 @@ impl Validation {
             // are local joins of one source track.
             return true;
         }
+        let (original_a, original_b) = (&source.objects()[old_a], &source.objects()[old_b]);
+        if self.bent_drags.contains(&original_a.name) && retains_bent_contact(original_a, original_b, shape_a, shape_b, clearance)
+            || self.bent_drags.contains(&original_b.name) && retains_bent_contact(original_b, original_a, shape_b, shape_a, clearance)
+        {
+            // Returning legs can share the original joint's clearance envelope.
+            // Phase zero has already verified the exact pad/via/branch contact.
+            return true;
+        }
         if !self.joints.is_empty()
             && [old_a, old_b].iter().any(|i| Uuid::parse_str(&source.objects()[*i].name).is_ok_and(|id| self.joints.contains(&id)))
         {
@@ -573,8 +587,10 @@ impl Validation {
         }
         let split_drag = |object: &Object| self.drag_ends.contains_key(&object.name) && self.split_fragments.contains_key(&object.name);
         if split_drag(old_a) || split_drag(old_b) {
-            if let (Some(first), Some(second), Some(leg_a), Some(leg_b)) =
-                (old_a.contour.track_centerline(), old_b.contour.track_centerline(), a.contour.track_centerline(), b.contour.track_centerline())
+            if old_a.kind == ObjectKind::Track
+                && old_b.kind == ObjectKind::Track
+                && let (Some(first), Some(second), Some(leg_a), Some(leg_b)) =
+                    (old_a.contour.track_centerline(), old_b.contour.track_centerline(), a.contour.track_centerline(), b.contour.track_centerline())
             {
                 let requested_a = self.drag_ends.get(&old_a.name).copied().unwrap_or(leg_a);
                 let requested_b = self.drag_ends.get(&old_b.name).copied().unwrap_or(leg_b);
@@ -657,6 +673,17 @@ impl Validation {
         }
         source.with_objects(items)
     }
+}
+
+/// Returning track fragments can clear an unchanged land together while they
+/// leave its original contact neighborhood. A stationary trace also has a
+/// direction of departure that the changed path must respect.
+fn retains_bent_contact(original: &Object, stationary: &Object, moved: &PadContour, other: &PadContour, clearance: f64) -> bool {
+    matches!(stationary.kind, ObjectKind::Pad | ObjectKind::Track | ObjectKind::Via)
+        && original.contour.touches(&stationary.contour)
+        && within_source(other, &stationary.contour)
+        && within_contact(moved, other, &original.contour, &stationary.contour, clearance)
+        && (stationary.kind != ObjectKind::Track || within_contact(other, moved, &stationary.contour, &original.contour, clearance))
 }
 
 /// Short continuation legs can bring two distinct track ends within copper contact.

@@ -1446,6 +1446,87 @@ fn via_shove_keeps_an_off_axis_oval_pad_contact() {
     commit(&mut s, &request, &plan);
 }
 
+/// A pad/via drag keeps both contacts and the source identity on the offset
+/// span. A protected endpoint cannot be moved by supplying substitute bends.
+#[test]
+fn drag_offsets_middle_between_a_pad_and_via() {
+    use crate::board::{definition::PadShape, drc::contour_tests::fixture, movement::TrackDrag};
+
+    let mut s = fixture(PadShape::Oval, 2_000_000, 1_000_000, p(100, 0), 200_000);
+    let pad = Point { x_nm: 0, y_nm: -250_000 };
+    let via = p(0, -50);
+    s.apply(crate::ADD_VIA, &json!({"at":via,"expected_revision":s.revision()})).unwrap();
+    let track = add(&mut s, vec![pad, via], 250_000)[0];
+    let pickup = p(0, -4);
+    let drag = TrackDrag::capture(view(&s), &BTreeSet::from([track]), track).unwrap();
+    assert!(drag.paths_at((0, 120_000), true, pickup).unwrap().is_empty());
+    let paths = drag.paths_at((400_000, 0), true, pickup).unwrap();
+    let path = &paths[0].points;
+    assert_eq!(path.first(), Some(&pad));
+    assert_eq!(path.last(), Some(&via));
+    assert!(path.windows(2).all(|leg| Posture::Diagonal.allows(leg[0], leg[1])));
+    let center = path.windows(2).find(|leg| leg[0].x_nm == 400_000 && leg[1].x_nm == 400_000).unwrap();
+    assert!((center[1].y_nm..=center[0].y_nm).contains(&pickup.y_nm));
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let rev = s.revision();
+    let row = json!({"track":track,"start":pad,"end":via,"bends":path[1..path.len()-1]});
+    let mut edit = json!({"mode":"highlight","tracks":[row],"expected_revision":rev});
+
+    let mut detached = edit.clone();
+    detached["tracks"][0]["end"] = json!(p(0, -51));
+    assert!(s.apply(crate::RESHAPE_TRACKS, &detached).is_err());
+    assert_eq!(s.revision(), rev);
+    for mode in ["highlight", "shove", "walkaround", "shove_vias"] {
+        edit["mode"] = json!(mode);
+        edit["expected_revision"] = json!(s.revision());
+        assert!(s.apply(crate::RESHAPE_TRACKS, &edit).map_err(|e| panic!("{mode}: {e:?}")).is_ok());
+        let tracks = view(&s).tracks();
+        assert_eq!(tracks.len(), path.len() - 1);
+        assert!(tracks.iter().any(|t| t.id == track && [t.start, t.end] == center));
+        assert_eq!(view(&s).vias()[0].at, via);
+        assert!(!query(&s).exhaustive_pairs().decisions.iter().any(|d| d.clearance_violation || d.conflicting_nets));
+        s.apply("edit.undo", &Value::Null).unwrap();
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    }
+}
+
+/// The two axis-aligned returns of an anchored 45-degree track can meet at a single corner.
+#[test]
+fn anchored_diagonal_drag_can_form_an_orthogonal_elbow() {
+    use crate::board::{definition::PadShape, drc::contour_tests::fixture, movement::TrackDrag};
+
+    let mut s = fixture(PadShape::Oval, 2_000_000, 1_000_000, p(100, 0), 200_000);
+    let pad = Point { x_nm: 0, y_nm: -250_000 };
+    let via = Point { x_nm: 3_000_000, y_nm: -3_250_000 };
+    s.apply(crate::ADD_VIA, &json!({"at":via,"expected_revision":s.revision()})).unwrap();
+    let track = add(&mut s, vec![pad, via], 250_000)[0];
+    let drag = TrackDrag::capture(view(&s), &BTreeSet::from([track]), track).unwrap();
+    let corner = Point { x_nm: via.x_nm, y_nm: pad.y_nm };
+    let path = drag.paths_at((1_500_000, 1_500_000), false, p(8, -10)).unwrap();
+    assert_eq!(path[0].points, [pad, corner, via]);
+    let farther = drag.paths_at((1_500_001, 1_500_001), false, p(8, -10)).unwrap();
+    let beyond = &farther[0].points[1..farther[0].points.len() - 1];
+    assert!(beyond.len() > 1);
+    assert!(beyond.iter().all(|point| point.x_nm.abs_diff(corner.x_nm) <= 2 && point.y_nm.abs_diff(corner.y_nm) <= 2));
+    s.apply(
+        crate::RESHAPE_TRACKS,
+        &json!({"mode":"highlight","tracks":[{"track":track,"start":pad,"end":via,"bends":[corner]}],
+            "expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let tracks = view(&s).tracks();
+    assert_eq!(tracks.len(), 2);
+    assert!(tracks.iter().any(|t| t.start == pad && t.end == corner));
+    assert!(tracks.iter().any(|t| t.start == corner && t.end == via));
+    s.apply("edit.undo", &Value::Null).unwrap();
+    s.apply(
+        crate::RESHAPE_TRACKS,
+        &json!({"mode":"highlight","tracks":[{"track":track,"start":pad,"end":via,"bends":beyond}],
+            "expected_revision":s.revision()}),
+    )
+    .unwrap();
+}
+
 /// A straight D-drag keeps its original angle even when neither routing elbow would hit the via.
 #[test]
 fn diagonal_drag_moves_a_via_on_the_actual_segment() {

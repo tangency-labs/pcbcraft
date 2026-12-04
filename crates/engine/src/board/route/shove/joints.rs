@@ -305,24 +305,50 @@ pub(in crate::board::route) async fn drag(
             .ok_or_else(|| CommandError::InvalidParams("Unknown dragged track.".into()))
     };
     let primary = source_track(first.track)?;
-    let primary_motion = if primary.start != first.start { (primary.start, first.start) } else { (primary.end, first.end) };
-    let mut moved = BTreeMap::new();
+    let first_points = first.points();
+    let active_leg = crate::board::track::dragged_span(primary, &first_points);
+    let (head, target) = (first_points[active_leg], first_points[active_leg + 1]);
+    let primary_motion = if !first.bends.is_empty() {
+        (midpoint(primary.start, primary.end), midpoint(head, target))
+    } else if primary.start != first.start {
+        (primary.start, first.start)
+    } else {
+        (primary.end, first.end)
+    };
+    let mut moved = BTreeSet::new();
     let mut fixed = Vec::new();
     let mut fixed_motion = Vec::new();
+    let mut requested = Vec::new();
     for (k, row) in ends.iter().enumerate() {
         super::super::search::yield_unit().await;
         let track = source_track(row.track)?;
-        if track.locked || track.layer != primary.layer || row.start == row.end || moved.insert(row.track, (row.start, row.end)).is_some() {
+        let points = row.points();
+        if track.locked || track.layer != primary.layer || !moved.insert(row.track) || points.windows(2).any(|leg| leg[0] == leg[1]) {
             return Err(CommandError::InvalidParams("Drag distinct unlocked segments on one layer without collapsing them.".into()));
         }
-        if k > 0 {
-            fixed.push(FixedCopper::Segment { start: row.start, end: row.end, layer: track.layer, width_nm: track.width_nm });
-            let motion = if track.start != row.start && track.end != row.end {
-                (midpoint(track.start, track.end), midpoint(row.start, row.end))
-            } else {
-                primary_motion
-            };
-            fixed_motion.push(motion);
+        if !row.bends.is_empty() {
+            if [row.start, row.end] != [track.start, track.end] {
+                return Err(CommandError::InvalidParams("A bent drag must retain both original ends.".into()));
+            }
+            let clearance = query.authority().clearance_nm() as f64;
+            if !chains::legal_stroke(&points, drag_return_spacing(&points, track.width_nm as f64 + clearance)).await {
+                return Err(CommandError::InvalidParams("A dragged path cannot fold back or cross itself.".into()));
+            }
+            requested.push(Replacement { track: row.track, points: points.clone() });
+        }
+        let motion = if track.start != row.start && track.end != row.end {
+            (midpoint(track.start, track.end), midpoint(row.start, row.end))
+        } else {
+            primary_motion
+        };
+        for (leg, pair) in points.windows(2).enumerate() {
+            if k != 0 || leg != active_leg {
+                fixed.push(FixedCopper::Segment { start: pair[0], end: pair[1], layer: track.layer, width_nm: track.width_nm });
+                fixed_motion.push(motion);
+            }
+        }
+        if fixed.len() >= crate::board::track::MAX_PATH_POINTS {
+            return Err(CommandError::InvalidParams("A routing drag supports at most 256 directly moved legs.".into()));
         }
     }
     let mut items = Vec::new();
@@ -331,7 +357,7 @@ pub(in crate::board::route) async fn drag(
     for object in query.objects() {
         super::super::search::yield_unit().await;
         if let Ok(id) = Uuid::parse_str(&object.name)
-            && moved.contains_key(&id)
+            && moved.contains(&id)
         {
             if mode == Mode::Walkaround {
                 originals.insert(id, object);
@@ -347,7 +373,7 @@ pub(in crate::board::route) async fn drag(
     let (island, nets) = membership.ok_or_else(|| CommandError::InvalidParams("Missing drag source.".into()))?;
     if mode == Mode::Highlight {
         // The compound validator tests the exact requested legs against fixed obstacles.
-        return Ok(fixed_drag_plan(Vec::new(), 0));
+        return Ok(fixed_drag_plan(requested, 0));
     }
     let origin = items.iter().position(|o| !o.mechanical && o.island == island);
     let projected = query.with_objects(items)?;
@@ -356,8 +382,8 @@ pub(in crate::board::route) async fn drag(
     }
     let chains = chains::capture(&projected).await?;
     let request = Request {
-        head: first.start,
-        target: first.end,
+        head,
+        target,
         width_nm: primary.width_nm,
         layer: primary.layer,
         origin: None,
@@ -370,7 +396,7 @@ pub(in crate::board::route) async fn drag(
     };
     let pickup = Pickup { source: origin, nets, islands: BTreeSet::from([island]) };
     let motion = if mode == Mode::ShoveVias {
-        let route = gesture_geometry(&projected, &request, &[first.start, first.end])?;
+        let route = gesture_geometry(&projected, &request, &[head, target])?;
         Motion::vias(&projected, &route, &chains, &pickup, budget, &progress).await?
     } else {
         Motion::default()
@@ -386,6 +412,7 @@ pub(in crate::board::route) async fn drag(
     let mut plan = search.solve_guides(&request, std::iter::once(Approach::Drag)).await?;
     if plan.outcome == Outcome::Reached {
         motion.finish(&mut plan);
+        plan.replacements.extend(requested);
     }
     Ok(plan)
 }
@@ -393,6 +420,25 @@ pub(in crate::board::route) async fn drag(
 /// Represent the motion of a pivoted or translated non-primary drag leg.
 fn midpoint(a: Point, b: Point) -> Point {
     Point { x_nm: a.x_nm.midpoint(b.x_nm), y_nm: a.y_nm.midpoint(b.y_nm) }
+}
+
+/// The short octilinear detour just outside a 45-degree track's elbow has a
+/// monotone projection along its source. Its nearby returns share one stroke,
+/// with crossings and reversals still checked by the exact centerline test.
+fn drag_return_spacing(points: &[Point], spacing: f64) -> f64 {
+    let (Some(start), Some(end)) = (points.first(), points.last()) else { return spacing };
+    let (dx, dy) = (end.x_nm - start.x_nm, end.y_nm - start.y_nm);
+    if dx != 0
+        && dx.abs() == dy.abs()
+        && points.len() <= 6
+        && points.windows(2).all(|leg| {
+            Posture::Diagonal.allows(leg[0], leg[1]) && (leg[1].x_nm - leg[0].x_nm) * dx.signum() + (leg[1].y_nm - leg[0].y_nm) * dy.signum() >= 0
+        })
+    {
+        0.
+    } else {
+        spacing
+    }
 }
 
 /// Route each reshaped leg around fixed obstacles, retaining its source membership and
@@ -417,45 +463,55 @@ async fn walk_drag(
                 contacts.insert(other.name.clone());
             }
         }
-        let request = Request {
-            head: row.start,
-            target: row.end,
-            width_nm: (old.contour.radius * 2.) as i64,
-            layer: old.layers[0],
-            origin: None,
-            fixed: Vec::new(),
-            merge_same_net: false,
-            mode: Mode::Walkaround,
-            posture: Posture::Diagonal,
-            flipped: false,
-            previous: Vec::new(),
-        };
-        let mut walker = Walker::new(projected, &request, budget, progress.clone())?;
-        walker.inherit(old, Some(contacts));
-        let result = async {
-            if walker.clear_drag_leg(row.start, row.end).await? {
-                return Ok(None);
+        let intended = row.points();
+        let mut points = vec![row.start];
+        for leg in intended.windows(2) {
+            let request = Request {
+                head: leg[0],
+                target: leg[1],
+                width_nm: (old.contour.radius * 2.) as i64,
+                layer: old.layers[0],
+                origin: None,
+                fixed: Vec::new(),
+                merge_same_net: false,
+                mode: Mode::Walkaround,
+                posture: Posture::Diagonal,
+                flipped: false,
+                previous: Vec::new(),
+            };
+            let mut walker = Walker::new(projected, &request, budget, progress.clone())?;
+            walker.inherit(old, Some(contacts.clone()));
+            let result = async {
+                if walker.clear_drag_leg(leg[0], leg[1]).await? {
+                    return Ok(None);
+                }
+                walker.run(&request).await.map(Some)
             }
-            walker.run(&request).await.map(Some)
+            .await;
+            match result {
+                Ok(None) => points.push(leg[1]),
+                Ok(Some(plan)) if plan.outcome == Outcome::Reached => points.extend(plan.points.into_iter().skip(1)),
+                Err(Stop::Failed(error)) => return Err(error),
+                Err(Stop::Exhausted) => return Err(CommandError::InvalidParams("Segment drag ran out of walkaround work.".into())),
+                Ok(Some(plan)) => {
+                    if let Some(blocker) = plan.blocker {
+                        return Err(CommandError::CopperCollision { blockers: BTreeSet::from([blocker]) });
+                    }
+                    return Err(CommandError::InvalidParams("Segment drag could not walk around the fixed copper.".into()));
+                }
+            }
+            if points.len() > crate::board::track::MAX_PATH_POINTS {
+                return Err(CommandError::InvalidParams("Segment drag detour has too many bends.".into()));
+            }
         }
-        .await;
-        match result {
-            Ok(None) => {}
-            Ok(Some(plan)) if plan.outcome == Outcome::Reached => {
-                let clearance = query.membership_clearance(&old.intended_nets, &old.intended_nets) as f64;
-                if !chains::legal_stroke(&plan.points, old.contour.radius * 2. + clearance).await {
-                    return Err(CommandError::InvalidParams("Segment drag detour overlaps or returns too close to itself.".into()));
-                }
-                paths.push(Replacement { track: row.track, points: plan.points });
+        if points != [row.start, row.end] {
+            let clearance = query.membership_clearance(&old.intended_nets, &old.intended_nets) as f64;
+            let spacing = old.contour.radius * 2. + clearance;
+            let spacing = if row.bends.is_empty() { spacing } else { drag_return_spacing(&points, spacing) };
+            if !chains::legal_stroke(&points, spacing).await {
+                return Err(CommandError::InvalidParams("Segment drag detour overlaps or returns too close to itself.".into()));
             }
-            Err(Stop::Failed(error)) => return Err(error),
-            Err(Stop::Exhausted) => return Err(CommandError::InvalidParams("Segment drag ran out of walkaround work.".into())),
-            Ok(Some(plan)) => {
-                if let Some(blocker) = plan.blocker {
-                    return Err(CommandError::CopperCollision { blockers: BTreeSet::from([blocker]) });
-                }
-                return Err(CommandError::InvalidParams("Segment drag could not walk around the fixed copper.".into()));
-            }
+            paths.push(Replacement { track: row.track, points });
         }
     }
     Ok(fixed_drag_plan(paths, progress.load(Ordering::Relaxed)))

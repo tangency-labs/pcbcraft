@@ -3847,7 +3847,7 @@ fn shove_drag_previews_connected_ends_and_publishes_the_neighbor() {
             h.step();
             let preview = &h.state().views.active.board.tracks;
             assert!(preview.replacements().iter().any(|r| r.track == rail), "the pushed rail stays displayed during the next solve");
-            assert_eq!(preview.displayed_drag_ends().iter().find(|e| e.0 == segment).unwrap().1.x_nm, joint.x_nm + 1_270_000);
+            assert_eq!(preview.displayed_drag_paths().iter().find(|e| e.track == segment).unwrap().points[0].x_nm, joint.x_nm + 1_270_000);
             h.key_press(Key::Escape);
             h.run();
             assert!(h.state().views.active.board.tracks.replacements().is_empty());
@@ -4258,6 +4258,80 @@ fn track_drag_keeps_its_via_endpoint_anchored() {
     assert_eq!((leg.start, leg.end), (fixed, p(end.x_nm, -6_350_000)));
 }
 
+/// Dragging the middle of a pad-to-via trace reroutes it without moving the
+/// original contacts. Both input methods publish the complete displayed path.
+#[test]
+fn anchored_pad_to_via_drag_publishes_displayed_bends() {
+    use crate::board_tracks::DragPolicy;
+    use pcbcraft_engine::board::route::Mode;
+    for (held, policy) in
+        [(true, DragPolicy::Free), (false, DragPolicy::Route(Mode::Highlight)), (true, DragPolicy::Stop), (false, DragPolicy::Route(Mode::Shove))]
+    {
+        let mut h = routable();
+        let pad = airwires(&h)[0].from.position;
+        let via = Point { x_nm: pad.x_nm, y_nm: pad.y_nm - 5_080_000 };
+        let track = add_track(&mut h, pad, via);
+        let revision = h.state().session.revision();
+        h.state_mut().run(pcbcraft_engine::ADD_VIA, &json!({"at":via,"expected_revision":revision}));
+        h.run();
+        assert_eq!(vias(&h)[0].at, via);
+        h.state_mut().views.active.board.tracks.drag_policy = policy;
+        let original = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+        let revision = h.state().session.revision();
+        let mid = Point { x_nm: pad.x_nm, y_nm: pad.y_nm - 2_540_000 };
+        let target = Point { x_nm: mid.x_nm + 1_270_000, ..mid };
+        let pickup = at(&h, mid);
+        if policy == DragPolicy::Free {
+            h.hover_at(pickup);
+            h.run();
+            h.key_press(Key::D);
+            h.run();
+            click_route(&mut h, Point { y_nm: mid.y_nm - 300_000, ..mid });
+            assert!(!h.state().views.active.board.tracks.busy());
+            assert_eq!(h.state().session.revision(), revision, "motion along the original centerline leaves no edit");
+        }
+        h.hover_at(pickup);
+        h.run();
+        if held {
+            h.drag_at(pickup);
+        } else {
+            h.key_press(Key::D);
+        }
+        h.run();
+        h.hover_at(at(&h, target));
+        h.run_steps(300);
+        let state = &h.state().views.active.board.tracks;
+        let path = &state
+            .displayed_drag_paths()
+            .iter()
+            .find(|r| r.track == track)
+            .unwrap_or_else(|| panic!("missing {policy:?} preview: {:?}", h.state().message))
+            .points;
+        assert!(path.len() >= 3);
+        assert_eq!((path.first(), path.last()), (Some(&pad), Some(&via)));
+        let legs = path.clone();
+        assert_eq!(h.state().session.revision(), revision);
+        if held {
+            h.drop_at(at(&h, target));
+        } else {
+            click_route(&mut h, target);
+        }
+        h.run_steps(300);
+        assert_eq!(h.state().session.revision(), revision + 1, "{policy:?}: {:?}", h.state().message);
+        assert!(!h.state().views.active.board.tracks.busy());
+        let placed = tracks(&h);
+        assert_eq!(placed.len(), legs.len() - 1);
+        assert!(placed.iter().any(|t| t.id == track));
+        for leg in legs.windows(2) {
+            assert!(placed.iter().any(|t| [t.start, t.end] == leg));
+        }
+        assert_eq!(vias(&h)[0].at, via);
+        h.state_mut().run("edit.undo", &json!({}));
+        h.run();
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), original);
+    }
+}
+
 /// A fine diagonal slide preserves the horizontal and vertical legs at its ends,
 /// including movements smaller than the display grid. Free drag can deliberately
 /// land on other copper with its exact preview and leaves both source IDs intact.
@@ -4286,8 +4360,8 @@ fn clearance_slide_and_free_drag_follow_subgrid_pointer_motion() {
         h.hover_at(at(&h, target));
         h.run_steps(240);
         let state = &h.state().views.active.board.tracks;
-        let ends = state.displayed_drag_ends().to_vec();
-        let primary = ends.iter().find(|e| e.0 == segment).unwrap_or_else(|| {
+        let ends = state.displayed_drag_paths().to_vec();
+        let primary = ends.iter().find(|e| e.track == segment).unwrap_or_else(|| {
             panic!(
                 "missing {policy:?} preview, selected={:?}, status={:?}, message={:?}, ends={ends:?}",
                 state.selected,
@@ -4296,19 +4370,19 @@ fn clearance_slide_and_free_drag_follow_subgrid_pointer_motion() {
             )
         });
         if policy == DragPolicy::Stop {
-            assert_eq!((primary.1.x_nm, primary.2.y_nm), (left.x_nm, right.y_nm));
-            assert!((primary.2.x_nm - right.x_nm - dx).abs() < 100);
+            assert_eq!((primary.points[0].x_nm, primary.points[1].y_nm), (left.x_nm, right.y_nm));
+            assert!((primary.points[1].x_nm - right.x_nm - dx).abs() < 100);
         } else {
-            assert!((primary.1.x_nm - left.x_nm - dx).abs() < 100);
+            assert!((primary.points[0].x_nm - left.x_nm - dx).abs() < 100);
             assert!(state.routing_collisions().is_some_and(|hit| hit.contains(&rail.to_string())));
         }
         click_route_with_modifiers(&mut h, target, Modifiers::NONE);
         h.run_steps(240);
         assert_eq!(h.state().session.revision(), revision + 1, "{:?}", h.state().message);
         let copper = tracks(&h);
-        for (id, start, end) in ends {
-            let t = copper.iter().find(|t| t.id == id).unwrap();
-            assert_eq!((t.start, t.end), (start, end));
+        for path in ends {
+            let t = copper.iter().find(|t| t.id == path.track).unwrap();
+            assert_eq!([t.start, t.end], path.points.as_slice());
         }
         for id in [vertical, horizontal, rail] {
             assert!(copper.iter().any(|t| t.id == id));
@@ -4359,8 +4433,9 @@ fn connected_multisegment_track_drag_uses_the_selected_policy() {
         h.run();
         h.hover_at(drop);
         h.run_steps(if stop { 800 } else { 240 });
-        let shown_y =
-            |h: &Harness<'_, PcbApp>| h.state().views.active.board.tracks.displayed_drag_ends().iter().find(|end| end.0 == a).map(|end| end.1.y_nm);
+        let shown_y = |h: &Harness<'_, PcbApp>| {
+            h.state().views.active.board.tracks.displayed_drag_paths().iter().find(|r| r.track == a).map(|r| r.points[0].y_nm)
+        };
         let landing = shown_y(&h).unwrap_or_else(|| {
             panic!(
                 "missing preview for held={held} mode={mode:?} stop={stop}, target={drop:?}, gesture={:?}, message={:?}",

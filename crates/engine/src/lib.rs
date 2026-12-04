@@ -447,7 +447,7 @@ impl ParamKind {
             Self::ViaMoves => board::track::replacements::via_moves_schema(),
             Self::TrackReplacements => board::track::replacements::schema(),
             Self::TrackEnds => {
-                json!({"type":"array","minItems":1,"maxItems":board::track::MAX_TRACKS,"items":{"type":"object","properties":{"track":{"type":"string","format":"uuid"},"start":point_schema(),"end":point_schema()},"required":["track","start","end"],"additionalProperties":false}})
+                json!({"type":"array","minItems":1,"maxItems":board::track::MAX_TRACKS,"items":{"type":"object","properties":{"track":{"type":"string","format":"uuid"},"start":point_schema(),"end":point_schema(),"bends":{"type":"array","maxItems":board::track::MAX_PATH_POINTS-2,"items":point_schema()}},"required":["track","start","end"],"additionalProperties":false}})
             }
             Self::AlignMode => json!({"type":"string","enum":ALIGN_MODES}),
             Self::FootprintPitch => json!({"type":"integer","minimum":1,"maximum":board::transform::MAX_FOOTPRINT_PITCH_NM}),
@@ -940,6 +940,12 @@ impl ParamKind {
                                 && Self::Point.validate(&item["start"]).is_ok()
                                 && Self::Point.validate(&item["end"]).is_ok()
                                 && Self::DrawingId.validate(&item["track"]).is_ok()
+                                && item.get("bends").is_none_or(|value| {
+                                    value.as_array().is_some_and(|points| {
+                                        points.len() <= board::track::MAX_PATH_POINTS - 2
+                                            && points.iter().all(|point| Self::Point.validate(point).is_ok())
+                                    })
+                                })
                         })
                 }) =>
             {
@@ -2744,7 +2750,12 @@ const CATALOG: &[Command] = &[
                 summary: "In highlight mode, allow copper-clearance violations while preserving locks, direct contacts and net isolation",
                 kind: ParamKind::Flag,
             },
-            Param { name: "tracks", required: true, summary: "Each track UUID with its new start and end", kind: ParamKind::TrackEnds },
+            Param {
+                name: "tracks",
+                required: true,
+                summary: "Each track UUID with its start, end and optional intermediate bends for a connected drag",
+                kind: ParamKind::TrackEnds,
+            },
         ],
     },
     Command {

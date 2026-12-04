@@ -348,7 +348,7 @@ impl PcbApp {
                     self.session.commit_copper_edit(edit).map_err(|e| e.to_string())
                 });
                 tracks.committed = None;
-                tracks.committed_ends.clear();
+                tracks.committed_paths.clear();
                 tracks.committed_move = None;
                 match result {
                     Ok(_) => {

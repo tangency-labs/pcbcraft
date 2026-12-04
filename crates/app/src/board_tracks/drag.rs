@@ -1,10 +1,9 @@
 //! Presentation and candidate selection for connected-track drags.
 //! Only the owning pane can publish a position accepted by copper preparation.
-use super::{BTreeSet, Point, Uuid};
+use super::{BTreeSet, Point, Replacement};
 use pcbcraft_engine::board::movement::TrackDrag;
 
 type Offset = (i64, i64);
-type Ends = (Uuid, Point, Point);
 
 #[derive(Clone, Debug)]
 pub(super) struct DragBoundary {
@@ -29,15 +28,15 @@ impl DragBoundary {
 pub(super) struct DragDrop {
     from: Offset,
     started: Option<f64>,
-    pub(super) preview: Vec<Ends>,
+    pub(super) preview: Vec<Replacement>,
 }
 
 impl DragDrop {
-    pub(super) fn new(from: Offset, preview: Vec<Ends>) -> Self {
+    pub(super) fn new(from: Offset, preview: Vec<Replacement>) -> Self {
         Self { from, started: None, preview }
     }
 
-    pub(super) fn settle(&mut self, ui: &egui::Ui, landing: Offset, geometry: &TrackDrag, slide: bool) -> bool {
+    pub(super) fn settle(&mut self, ui: &egui::Ui, landing: Offset, geometry: &TrackDrag, slide: bool, pickup: Point) -> bool {
         if landing == self.from {
             return true;
         }
@@ -49,8 +48,8 @@ impl DragDrop {
         }
         let t = 1. - (1. - (now - start) / duration).powi(3);
         let at = interpolate(self.from, landing, t);
-        if let Ok(ends) = if slide { geometry.slide(at) } else { geometry.at(at) } {
-            self.preview = ends;
+        if let Ok(paths) = geometry.paths_at(at, slide, pickup) {
+            self.preview = paths;
         }
         ui.ctx().request_repaint();
         false
@@ -69,7 +68,7 @@ pub(super) struct ClearanceStop {
     step_nm: f64,
     pub(super) target: Offset,
     clear: Offset,
-    pub(super) ends: Vec<Ends>,
+    pub(super) paths: Vec<Replacement>,
     pub(super) blockers: BTreeSet<String>,
     boundary: Option<DragBoundary>,
     pub(super) settled: bool,
@@ -81,7 +80,7 @@ impl ClearanceStop {
             step_nm: (width / 2).max(1) as f64,
             target: (0, 0),
             clear: (0, 0),
-            ends: Vec::new(),
+            paths: Vec::new(),
             blockers: BTreeSet::new(),
             boundary: None,
             settled: true,
@@ -99,14 +98,14 @@ impl ClearanceStop {
         &mut self,
         target: Offset,
         candidate: Offset,
-        ends: &[Ends],
+        paths: &[Replacement],
         ready: bool,
         refused: bool,
         collisions: &BTreeSet<String>,
     ) -> Offset {
         if (ready || candidate == (0, 0)) && self.clear != candidate {
             self.clear = candidate;
-            self.ends = ends.to_vec();
+            self.paths = paths.to_vec();
         }
         let retarget = target != self.target;
         if retarget {

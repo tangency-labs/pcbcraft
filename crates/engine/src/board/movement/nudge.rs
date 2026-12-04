@@ -64,6 +64,7 @@ fn merge(merged: &mut Point, original: Point, proposal: Point) -> Result<(), Com
 pub struct TrackDrag {
     members: Vec<(Track, Vec<Track>, [bool; 2])>,
     corners: Vec<SlideCorner>,
+    clearance_nm: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -75,6 +76,25 @@ struct SlideCorner {
 }
 
 impl TrackDrag {
+    /// Return source-owned paths for the current drag. A single segment fixed at both
+    /// pads or vias keeps its endpoints and moves its middle parallel to the source.
+    pub fn paths_at(
+        &self,
+        offset: (i64, i64),
+        slide: bool,
+        pickup: Point,
+    ) -> Result<Vec<crate::board::track::replacements::Replacement>, CommandError> {
+        use crate::board::track::replacements::Replacement;
+        if let [(track, _, [true, true])] = self.members.as_slice() {
+            return Ok(anchored_path(track, offset, pickup, self.clearance_nm)?
+                .map(|points| Replacement { track: track.id, points })
+                .into_iter()
+                .collect());
+        }
+        let ends = if slide { self.slide(offset)? } else { self.at(offset)? };
+        Ok(ends.into_iter().map(|(track, start, end)| Replacement { track, points: vec![start, end] }).collect())
+    }
+
     /// Keep the grabbed segment first so the shove solver uses its direction.
     pub fn capture(view: crate::board::view::BoardView<'_>, selected: &BTreeSet<Uuid>, grabbed: Uuid) -> Result<Self, CommandError> {
         let tracks = view.tracks();
@@ -126,7 +146,7 @@ impl TrackDrag {
                 corners.push(SlideCorner { joint, run, other, ends: [(track.id, end), (neighbor.id, neighbor.end == joint)] });
             }
         }
-        Ok(Self { members, corners })
+        Ok(Self { members, corners, clearance_nm: view.effective_rules().values.clearance_nm })
     }
 
     /// Both sides of the selected run have stationary legs that can preserve
@@ -177,6 +197,58 @@ impl TrackDrag {
         selected.extend(followers.into_iter().map(|(id, (start, end))| (id, start, end)));
         Ok(selected)
     }
+}
+
+/// An anchored track uses the normal component of pointer movement. Connect the offset
+/// span with approximately 45-degree returns while reserving its middle on short runs.
+fn anchored_path(track: &Track, (x, y): (i64, i64), pickup: Point, clearance_nm: i64) -> Result<Option<Vec<Point>>, CommandError> {
+    let dx = (track.end.x_nm - track.start.x_nm) as f64;
+    let dy = (track.end.y_nm - track.start.y_nm) as f64;
+    let length = dx.hypot(dy);
+    let (u, v) = (dx / length, dy / length);
+    let normal = y as f64 * u - x as f64 * v;
+    let (nx, ny) = ((-normal * v).round() as i64, (normal * u).round() as i64);
+    if (nx, ny) == (0, 0) {
+        return Ok(None);
+    }
+    let diagonal = dx.abs() == dy.abs();
+    let corner_offset = length / 2.;
+    if diagonal && (normal.abs() - corner_offset).abs() <= 0.5 {
+        let corner = if (dx * dy).signum() == normal.signum() {
+            Point { x_nm: track.start.x_nm, y_nm: track.end.y_nm }
+        } else {
+            Point { x_nm: track.end.x_nm, y_nm: track.start.y_nm }
+        };
+        return Ok(Some(vec![track.start, corner, track.end]));
+    }
+    let span = (track.width_nm + clearance_nm + 2) as f64;
+    let lead =
+        if diagonal { normal.abs().min((length - normal.abs()).max(0.)) } else { normal.abs().min(length / 3.).min((length - span).max(0.) / 2.) };
+    let (mut station, _) = super::segment::track_projection(pickup, track);
+    if diagonal {
+        // Both returns meet at the corner regardless of pickup. Fade the
+        // off-center bias as they approach that shared point.
+        station = 0.5 + (station - 0.5) * (1. - normal.abs() / corner_offset).max(0.);
+    }
+    let translated = |anchor: Point, along: f64| Point {
+        x_nm: anchor.x_nm.saturating_add((u * along).round() as i64).saturating_add(nx),
+        y_nm: anchor.y_nm.saturating_add((v * along).round() as i64).saturating_add(ny),
+    };
+    let front = translated(track.start, lead.min(length * station));
+    let back = translated(track.end, -lead.min(length * (1. - station)));
+    use crate::board::route::{Posture, elbow};
+    let mut points = if Posture::Diagonal.allows(track.start, track.end) {
+        let mut points = elbow(track.start, front, Posture::Diagonal, false);
+        points.extend(elbow(back, track.end, Posture::Diagonal, true));
+        points
+    } else {
+        vec![track.start, front, back, track.end]
+    };
+    points.dedup();
+    if points.iter().any(|p| !crate::wire::valid_point(p)) || points.windows(2).any(|leg| leg[0] == leg[1]) {
+        return Err(invalid("This offset cannot keep a bounded middle span between the fixed track ends."));
+    }
+    Ok(Some(points))
 }
 
 /// Intersect the offset run with the original adjoining line. Refuse
