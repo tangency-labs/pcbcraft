@@ -217,6 +217,10 @@ impl PcbApp {
         }
         self.apply_utilities(&ctx, picked);
         if enabled && matches!(self.dialog, Dialog::None) && ctx.input(|input| input.focused) && !ctx.egui_wants_keyboard_input() {
+            #[cfg(not(target_arch = "wasm32"))]
+            if ctx.input_mut(|input| input.consume_shortcut(&crate::COMMAND_SEARCH)) {
+                self.open_command_search(&ctx);
+            }
             if ctx.input_mut(|input| input.consume_shortcut(&crate::COMMAND_COMMA)) {
                 self.open_preferences();
             } else {
@@ -251,7 +255,7 @@ impl PcbApp {
             }
         });
         let dialog_host =
-            self.arrangement_dialog_host().or_else(|| self.rule_dialog_host()).or_else(|| self.report_dialog_host()).unwrap_or(self.views.main);
+            self.arrangement_dialog_host().or_else(|| self.rule_dialog_host()).or_else(|| self.window_dialog_host()).unwrap_or(self.views.main);
         if self.views.host == dialog_host {
             self.project_dialogs(&ctx);
         } else if !had_dialog && !matches!(self.dialog, Dialog::None) {
@@ -447,6 +451,10 @@ impl PcbApp {
         );
         if let Some(state) = self.views.active.library.as_mut() {
             state.tab = tab;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if response.search {
+            self.open_command_search(ui.ctx());
         }
         if let Some(pick) = response.workspace {
             self.pick_workspace(ui.ctx(), pick);
