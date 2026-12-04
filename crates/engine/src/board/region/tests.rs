@@ -267,3 +267,106 @@ fn measure_region_page_against_full_inspection() {
         calls
     );
 }
+
+/// Pads and footprints are selected and reported by their effective copper: a larger opposite
+/// land reaches a strip the default land does not, only on its own layer, and once that
+/// override omits copper the pad no longer meets the strip or the omitted layer.
+#[test]
+fn pads_use_effective_layer_copper_including_overrides_and_omissions() {
+    use crate::board::padstack::{LayerFeature, SET_PAD_PROPERTIES, tests::route_edit_fixture};
+
+    let mut session = route_edit_fixture();
+    let footprint = view(&session).footprints().next().unwrap();
+    let id = footprint.id.clone();
+    let pad = &footprint.pads[0];
+    let super::CopperLayers::Resolved { layers: order, .. } = pad.copper_layers.clone().unwrap() else { panic!("resolved copper") };
+    let (front, back) = (order[0], *order.last().unwrap());
+    let default = pad.default_copper_land().unwrap();
+    let opposite = pad.copper_land_on(back).unwrap();
+    assert!(opposite.size_nm.0 > default.size_nm.0, "the fixture's opposite land is the larger one");
+    // A thin strip beside the pad on the side away from pad 2, beyond the 1.5 mm default
+    // circle and inside the 2.5 mm opposite square.
+    let c = pad.center;
+    let away = footprint.pads[1].center;
+    let (dx, dy) = (away.x_nm - c.x_nm, away.y_nm - c.y_nm);
+    let strip = if dx.abs() >= dy.abs() {
+        let x = c.x_nm - dx.signum() * 1_025_000;
+        json!({"min":{"x_nm":x - 25_000,"y_nm":c.y_nm - 50_000},"max":{"x_nm":x + 25_000,"y_nm":c.y_nm + 50_000}})
+    } else {
+        let y = c.y_nm - dy.signum() * 1_025_000;
+        json!({"min":{"x_nm":c.x_nm - 50_000,"y_nm":y - 25_000},"max":{"x_nm":c.x_nm + 50_000,"y_nm":y + 25_000}})
+    };
+    let pads_in = |session: &mut Session, params: Value| -> Vec<Value> {
+        let reply = query(session, params).unwrap();
+        reply["region"]["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|o| o["kind"] == "pad" && o["footprint"] == json!(id) && o["pad"] == "1")
+            .cloned()
+            .collect()
+    };
+    let footprint_in = |session: &mut Session, params: Value| -> bool {
+        let reply = query(session, params).unwrap();
+        reply["region"]["objects"].as_array().unwrap().iter().any(|o| o["kind"] == "footprint" && o["id"] == json!(id))
+    };
+
+    let all = pads_in(&mut session, json!({"bounds":strip,"kinds":["pads"]}));
+    assert_eq!(all.len(), 1, "every effective land counts without a layer filter");
+    assert_eq!(all[0]["corners"], json!(default.corners), "the unfiltered record keeps the default land");
+    assert!(
+        all[0]["copper_overrides"].as_array().unwrap().iter().any(|o| o["layer"] == json!(back) && o["land"]["corners"] == json!(opposite.corners))
+    );
+    assert!(footprint_in(&mut session, json!({"bounds":strip,"kinds":["footprints"]})));
+    assert!(pads_in(&mut session, json!({"bounds":strip,"kinds":["pads"],"layer":front})).is_empty());
+    assert!(!footprint_in(&mut session, json!({"bounds":strip,"kinds":["footprints"],"layer":front})));
+    let on_back = pads_in(&mut session, json!({"bounds":strip,"kinds":["pads"],"layer":back}));
+    assert_eq!(on_back.len(), 1);
+    assert_eq!(on_back[0]["corners"], json!(opposite.corners), "a filtered record reports that layer's land");
+    assert!(footprint_in(&mut session, json!({"bounds":strip,"kinds":["footprints"],"layer":back})));
+
+    let mut properties = view(&session).pad_properties(&id, "1").unwrap().effective.clone();
+    properties.adopt_legacy_stack();
+    properties.pad_stack.as_mut().unwrap().copper[0].feature = LayerFeature::Omitted;
+    session.apply(SET_PAD_PROPERTIES, &json!({"footprint":id,"pad":"1","properties":properties,"expected_revision":session.revision()})).unwrap();
+    assert!(view(&session).footprint(&id).unwrap().pads[0].copper_land_on(back).is_none());
+    let around = bounds(c, c);
+    assert!(pads_in(&mut session, json!({"bounds":around,"kinds":["pads"],"layer":back})).is_empty(), "omitted copper is not on the layer");
+    assert!(!footprint_in(&mut session, json!({"bounds":around,"kinds":["footprints"],"layer":back})));
+    assert_eq!(pads_in(&mut session, json!({"bounds":around,"kinds":["pads"],"layer":front})).len(), 1);
+    assert!(pads_in(&mut session, json!({"bounds":strip,"kinds":["pads"]})).is_empty(), "an omission adds no copper");
+    let unfiltered = pads_in(&mut session, json!({"bounds":around,"kinds":["pads"]}));
+    assert!(unfiltered[0]["copper_overrides"].as_array().unwrap().iter().any(|o| o["layer"] == json!(back) && o["land"].is_null()));
+}
+
+/// A board with active teardrops is refused before any record is selected, like the other
+/// copper reads, instead of answering a page with unresolved nets.
+#[test]
+fn refuses_a_board_with_teardrops() {
+    use crate::board::teardrop::{Length, Parameters, Record};
+
+    let mut session = routed_fixture();
+    let front = copper_layers(&session)[0];
+    let at = mm(250., 250.);
+    session.apply(crate::ADD_VIA, &json!({"at":at,"via_diameter_nm":500_000,"via_drill_nm":300_000,"expected_revision":session.revision()})).unwrap();
+    let end = mm(250.6, 250.);
+    session.apply(ADD_TRACKS, &json!({"layer":front,"width_nm":100_000,"points":[at,end],"expected_revision":session.revision()})).unwrap();
+    let track = view(&session).tracks().iter().find(|t| t.start == at).unwrap().id;
+    let board = view(&session);
+    let record = Record {
+        id: Uuid::from_u128(1),
+        via: board.vias().iter().find(|via| via.at == at).unwrap().id,
+        track,
+        parameters: Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None },
+    };
+    // Store the intent in the snapshot directly: this test is about the read, and the edit
+    // command's outline prerequisite is covered by the teardrop tests.
+    let mut project = (*session.snapshot().unwrap()).clone();
+    std::sync::Arc::make_mut(&mut project.board).teardrops.push(record);
+    session.open_snapshot(std::sync::Arc::new(project));
+    assert!(!view(&session).teardrops().is_empty());
+    let refused = query(&mut session, json!({"bounds":bounds(mm(240., 240.), mm(260., 260.))}));
+    assert!(matches!(&refused, Err(CommandError::Unavailable(reason)) if reason == crate::board::teardrop::UNSUPPORTED), "{refused:?}");
+    let direct = session.region_query(&json!({"bounds":bounds(mm(240., 240.), mm(260., 260.))}));
+    assert!(matches!(direct, Err(CommandError::Unavailable(_))), "the query refuses on its own too");
+}

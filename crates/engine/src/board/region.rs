@@ -8,9 +8,10 @@
 //!
 //! Selection is a linear scan of the snapshot. Straight tracks and vias are tested exactly
 //! against the rectangle (round-ended copper of their width or diameter); footprints, pads,
-//! arcs and zones are selected when their conservative copper bounding box meets it.
+//! arcs and zones are selected when their conservative copper bounding box meets it; pad
+//! boxes cover the effective copper of the pad stack on the requested layer, or on every layer.
 
-use super::view::{BoardView, CopperLayers, FootprintView, PadView};
+use super::view::{BoardView, CopperLayers, FootprintView, PadLand, PadView};
 use crate::{CommandError, Session, schematic::Point};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -135,9 +136,25 @@ fn box_json(b: [f64; 4]) -> Value {
     json!({"min":{"x_nm":b[0].floor() as i64,"y_nm":b[1].floor() as i64},"max":{"x_nm":b[2].ceil() as i64,"y_nm":b[3].ceil() as i64}})
 }
 
-/// Copper bounding box of a resolved pad: its land corners, or its centre for a legacy marker.
-fn pad_box(pad: &PadView) -> [f64; 4] {
-    pad.copper.and_then(points_box).or_else(|| points_box([pad.center])).unwrap_or([0.; 4])
+/// Effective copper lands of a pad, resolved by the shared pad-stack view: the land on the
+/// requested layer (none when the pad has no copper there or its override omits it), or every
+/// distinct effective land when no layer is requested. Omitted overrides contribute nothing.
+fn pad_lands(pad: &PadView, layer: Option<Uuid>) -> Vec<PadLand> {
+    match layer {
+        Some(layer) => pad.copper_land_on(layer).into_iter().collect(),
+        None => pad.copper_lands().collect(),
+    }
+}
+
+/// Copper bounding box of a pad's effective lands, or None when it has no copper on the
+/// requested layer. A legacy center-only marker has no land and is boxed at its centre when no
+/// layer is requested, because its copper is not known to be on any particular layer.
+fn pad_box(pad: &PadView, layer: Option<Uuid>) -> Option<[f64; 4]> {
+    let lands = pad_lands(pad, layer);
+    if lands.is_empty() {
+        return (layer.is_none() && pad.copper.is_none()).then(|| points_box([pad.center])).flatten();
+    }
+    points_box(lands.iter().flat_map(|land| land.corners))
 }
 
 /// Resolved copper layers of a pad; None for an unconfigured or marker pad.
@@ -148,10 +165,29 @@ fn pad_layers(pad: &PadView) -> Option<&[Uuid]> {
     }
 }
 
-/// Whether a pad passes the layer filter. Pads without resolved layers pass only when no layer
-/// is requested, because their copper is not known to be on any particular layer.
-fn pad_on(pad: &PadView, layer: Option<Uuid>) -> bool {
-    layer.is_none_or(|layer| pad_layers(pad).is_some_and(|layers| layers.contains(&layer)))
+/// Pad geometry for the record. With a layer filter it is the effective land on that layer;
+/// otherwise it is the default land, followed by `copper_overrides` listing each layer whose
+/// land differs from it (null where the override omits copper).
+fn pad_geometry(pad: &PadView, layer: Option<Uuid>) -> Value {
+    let land = match layer {
+        Some(layer) => pad.copper_land_on(layer),
+        None => pad.default_copper_land(),
+    };
+    let mut value = match land {
+        Some(land) => json!({
+            "center": land.center,
+            "corners": land.corners,
+            "size_nm": [land.size_nm.0, land.size_nm.1],
+            "shape": land.shape,
+            "corner_radius_nm": land.corner_radius_nm,
+        }),
+        None => json!({"center": pad.center, "corners": null, "size_nm": [0, 0], "shape": pad.shape, "corner_radius_nm": 0}),
+    };
+    if layer.is_none() && !pad.copper_overrides().is_empty() {
+        value["copper_overrides"] =
+            json!(pad.copper_overrides().iter().map(|(layer, land)| json!({"layer": layer, "land": land})).collect::<Vec<_>>());
+    }
+    value
 }
 
 /// Parsed and validated request.
@@ -235,27 +271,21 @@ fn select<'v>(
     view: BoardView<'v>,
     request: &'v Request,
     footprints: &'v [FootprintView<'v>],
-    nets: &'v Result<BTreeMap<Uuid, String>, String>,
+    nets: &'v BTreeMap<Uuid, String>,
 ) -> Vec<Candidate<'v>> {
     let rect = request.rect;
     let layer = request.layer;
     let mut out: Vec<Candidate<'v>> = Vec::new();
-    let net_of = move |id: Uuid| -> Value {
-        match nets {
-            Ok(map) => json!(map.get(&id)),
-            Err(_) => Value::Null,
-        }
-    };
+    let net_of = move |id: Uuid| -> Value { json!(nets.get(&id)) };
     if request.wants("footprints") {
         for footprint in footprints {
-            let pads: Vec<&PadView> = footprint.pads.iter().filter(|pad| pad_on(pad, layer)).collect();
-            if layer.is_some() && pads.is_empty() {
-                continue;
-            }
-            let Some(b) = points_box(pads.iter().flat_map(|pad| pad.copper.map_or_else(|| vec![pad.center], Vec::from)).chain([footprint.position]))
-            else {
-                continue;
-            };
+            // The union of the pads' effective copper on the requested layer, or on every layer.
+            let b = footprint
+                .pads
+                .iter()
+                .filter_map(|pad| pad_box(pad, layer))
+                .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]);
+            let Some(b) = b.or_else(|| layer.is_none().then(|| points_box([footprint.position])).flatten()) else { continue };
             if rect.meets(b) {
                 out.push(Box::new(move || {
                     json!({
@@ -279,27 +309,26 @@ fn select<'v>(
     }
     if request.wants("pads") {
         for footprint in footprints {
-            for pad in footprint.pads.iter().filter(|pad| pad_on(pad, layer)) {
-                let b = pad_box(pad);
+            for pad in &footprint.pads {
+                let Some(b) = pad_box(pad, layer) else { continue };
                 if rect.meets(b) {
                     out.push(Box::new(move || {
-                        json!({
+                        let mut value = json!({
                             "kind": "pad",
                             "footprint": footprint.id,
                             "reference": footprint.reference,
                             "pad": pad.number,
-                            "center": pad.center,
-                            "corners": pad.copper,
-                            "size_nm": [pad.size_nm.0, pad.size_nm.1],
-                            "shape": pad.shape,
-                            "corner_radius_nm": pad.corner_radius_nm,
                             "layers": pad_layers(pad),
                             "through_hole": pad.through_hole,
                             "drill_nm": pad.drill_nm,
                             "net": pad.net,
                             "copper_bounds": box_json(b),
                             "relation": relation(&rect, b),
-                        })
+                        });
+                        if let (Some(record), Value::Object(geometry)) = (value.as_object_mut(), pad_geometry(pad, layer)) {
+                            record.extend(geometry);
+                        }
+                        value
                     }));
                 }
             }
@@ -378,14 +407,23 @@ impl Session {
     /// Pages hold at most `limit` records and at most `max_bytes` of serialized records, but
     /// always at least one record while any remain, so every page makes progress. `next` holds
     /// the parameters for the following page, including the revision it must still match.
+    /// Boards with active teardrops, or whose copper nets cannot be resolved, are refused with
+    /// `Unavailable` before any record is listed.
     pub(crate) fn region_query(&self, params: &Value) -> Result<Value, CommandError> {
         let project = self.open_project()?;
         let board = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         let view = project.board_view(board).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+        // Catalog validation already refuses teardrop boards for every copper read; refuse here
+        // too so a direct caller can never receive a partial page with unresolved nets.
+        view.require_no_teardrops().map_err(CommandError::Unavailable)?;
         let request = Request::parse(view, params)?;
         let footprints: Vec<FootprintView<'_>> =
             if request.wants("footprints") || request.wants("pads") { view.footprints().collect() } else { Vec::new() };
-        let nets = if request.wants("tracks") || request.wants("arcs") || request.wants("vias") { view.copper_nets() } else { Ok(BTreeMap::new()) };
+        let nets = if request.wants("tracks") || request.wants("arcs") || request.wants("vias") {
+            view.copper_nets().map_err(CommandError::Unavailable)?
+        } else {
+            BTreeMap::new()
+        };
         let selected = select(view, &request, &footprints, &nets);
         let total = selected.len();
         let start = request.offset.min(total);
@@ -408,7 +446,7 @@ impl Session {
         let end = start + objects.len();
         let revision = self.revision();
         let next = (end < total).then(|| json!({"offset": end, "expected_revision": revision}));
-        let mut reply = json!({
+        let reply = json!({
             "revision": revision,
             "region": {
                 "version": REPORT_VERSION,
@@ -425,9 +463,6 @@ impl Session {
                 "objects": objects,
             }
         });
-        if let Err(error) = &nets {
-            reply["region"]["net_error"] = json!(error);
-        }
         Ok(reply)
     }
 }

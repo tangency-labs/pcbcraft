@@ -289,6 +289,10 @@ otherwise `crossing`.
 - `pad`: `footprint`, `reference`, `pad` (the pad number; with `footprint` it
   is the pad address edit commands accept), `center`, `corners`, `size_nm`,
   `shape`, `corner_radius_nm`, `layers`, `through_hole`, `drill_nm` and `net`.
+  With `layer`, the geometry is the pad's effective land on that layer. Without
+  it, the geometry is the default land, and a pad whose pad stack overrides
+  copper adds `copper_overrides`: one `{layer, land}` per overridden layer, with
+  `land` null where the override omits copper.
 - `track`, `arc` and `via`: the same record as in project inspection, plus
   `net`.
 - `zone`: the stored zone with `net_state`, as in project inspection.
@@ -296,7 +300,10 @@ otherwise `crossing`.
 Straight tracks and vias are selected only when their round-ended copper
 reaches the rectangle. Footprints, pads, arcs and zones are selected when their
 copper bounding box meets it, which can include an object that only comes near
-a corner. Net names are the snapshot-local connectivity labels that project
-inspection reports. If they cannot be resolved, `net` is null and `net_error`
-explains why. Like the other copper reads, the command refuses a board with
-active teardrops.
+a corner. A pad's box covers its effective copper: the land on `layer`, or
+every land when no layer is given, including pad-stack overrides. A layer
+whose override omits copper contributes nothing, so the pad is not listed for
+that layer. A footprint's `copper_bounds` is the union of its pads' boxes.
+Net names are the snapshot-local connectivity labels that project inspection
+reports. Like the other copper reads, the command refuses a board with active
+teardrops with `unavailable` before listing anything.
