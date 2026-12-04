@@ -895,4 +895,32 @@ mod tests {
             assert_eq!(super::super::read_documents(&root).unwrap().0, before);
         }
     }
+    /// A part in another loaded library with a package using the footprint blocks deletion in
+    /// the catalog check, although the footprint's own folder has no such part (#707).
+    #[test]
+    #[allow(clippy::panic)]
+    fn part_packages_in_another_loaded_library_block_footprint_deletion() {
+        use pcbcraft_engine::library::parts::Package;
+        let (temp, root, footprint, _) = footprint_fixture(None);
+        let mut catalog = Catalog::bundled();
+        catalog.install("local", Arc::new(super::super::load(&root).unwrap())).unwrap();
+        let removal = catalog.item_removal("local", &footprint).unwrap();
+        let manifest = pcbcraft_engine::authoring::publishing::new_library("other-footprint-user", "Other", "MIT OR Apache-2.0").unwrap();
+        let other = temp.path().join("other");
+        super::super::publishing::create(&other, &manifest).unwrap();
+        let mut record = Record::new_part(None).unwrap();
+        let Record::Part(part) = &mut record else { panic!() };
+        part.name = "Packages the footprint".into();
+        let used = Reference { library: footprint.library.clone(), id: footprint.id.clone(), revision: 1 };
+        part.packages
+            .insert("default".into(), Package { name: "Default".into(), footprint: used, mapping: Default::default(), unconnected_pads: Vec::new() });
+        let publication = Session::new(record, false).unwrap().prepare(&catalog, &manifest, 0, false, false).unwrap();
+        super::super::publishing::publish(&other, &publication).unwrap();
+        catalog.install("other", Arc::new(super::super::load(&other).unwrap())).unwrap();
+        let error = catalog.check_item_removal(&removal).unwrap_err();
+        assert!(error.contains("Packages the footprint") && error.contains("other-footprint-user"), "{error}");
+        assert!(catalog.item_removal("local", &footprint).unwrap_err().contains("used by part packages"));
+        // Disk preparation sees only its own folder, so the catalog check is what blocks here.
+        assert!(prepare(&root, &footprint).is_ok());
+    }
 }

@@ -648,7 +648,8 @@ pub(crate) mod tests {
         assert!(app.session.libraries().item(&key).is_ok());
     }
     /// A part draft with a package using the footprint, or the footprint's own open document,
-    /// blocks deletion before a file worker starts, and disables **Delete footprint** (#707).
+    /// blocks deletion before a file worker starts (#707). The disabled tool is covered by
+    /// `delete_footprint_tooltip_names_the_refusal`.
     #[test]
     #[allow(clippy::panic)]
     fn open_footprint_document_and_part_drafts_block_footprint_deletion() {
