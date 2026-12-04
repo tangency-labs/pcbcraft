@@ -22,8 +22,6 @@ use std::{
 pub(crate) use updates::adoption::COMMAND as FOOTPRINT_REVISION_COMMAND;
 pub use updates::adoption::{APPLY_FOOTPRINT_REVISION, FootprintRevisionJob, PreparedFootprintRevision};
 
-/// Maximum loaded source registrations in one session, including bundled native libraries.
-pub const MAX_SOURCES: usize = 32;
 /// Maximum files in a source, including its manifest.
 pub const MAX_FILES: usize = 8192;
 /// Maximum UTF-8 bytes in one native file.
@@ -1025,10 +1023,6 @@ impl Catalog {
         self.check_writable(id).map_err(CommandError::InvalidParams)?;
         if !crate::board::definition::valid_id(id) {
             return Err(CommandError::InvalidParams("Invalid or reserved source ID".into()));
-        }
-        if !self.sources.contains_key(id) && self.sources.len() - usize::from(self.sources.contains_key(super::compatibility::SOURCE)) >= MAX_SOURCES
-        {
-            return Err(CommandError::InvalidParams("At most 32 native sources may be loaded".into()));
         }
         let mut observed = self.observed.get(id).map(|history| (**history).clone()).unwrap_or_default();
         for item in &source.items {

@@ -625,7 +625,7 @@ impl PcbApp {
             if self.session.libraries().inspect().as_array().into_iter().flatten().any(|source| source["library"] == library) {
                 return Err("This library ID already exists. Choose a new ID, or add another copy of the existing library.".into());
             }
-            if self.library_editors.busy() || self.library_mutation_busy() || !self.library_sources.can_add(&self.session) {
+            if self.library_editors.busy() || self.library_mutation_busy() || !self.library_sources.can_add() {
                 return Err("Finish the current library operation first.".into());
             }
             let source = self.library_sources.next_source(&self.session);

@@ -390,3 +390,25 @@ fn revision_history_limit_rejects_reload_atomically() {
     assert!(Arc::ptr_eq(&catalog.sources["personal"], &snapshot));
     assert_eq!(catalog.search("sot-23", Some(Kind::Model))[0].1.file, current_path);
 }
+
+/// The session has no source-count cap: forty distinct external libraries load and stay searchable.
+#[test]
+fn forty_native_sources_load_without_a_source_count_cap() {
+    let mut session = Session::default();
+    for index in 0..40 {
+        let library = format!("many-{index}");
+        let mut documents = documents();
+        documents.insert(
+            "library.json".into(),
+            json!({"format":"pcbcraft-library/1","id":library,"name":format!("Many {index}"),"license":"MIT OR Apache-2.0"}).to_string(),
+        );
+        for path in ["symbols/resistor.json", "footprints/resistor.json"] {
+            let mut item: Value = serde_json::from_str(&documents[path]).unwrap();
+            item["library"] = json!(library);
+            documents.insert(path.into(), item.to_string());
+        }
+        session.execute(LOAD, &json!({"source":format!("many-{index}"),"documents":documents})).unwrap();
+    }
+    let listed = session.execute(LIST, &json!({})).unwrap();
+    assert_eq!(listed.as_array().unwrap().iter().filter(|s| s["source"].as_str().is_some_and(|s| s.starts_with("many-"))).count(), 40);
+}
