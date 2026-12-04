@@ -79,6 +79,10 @@ Copper dimensions describe land bounds, not a 3D model. SMD revision 2 uses
 original rounded corners with radius 25% of the shorter land dimension; saved
 revision 1 definitions retain their rectangular copper and graphics.
 
+SOT-23 revision 5 breaks the body outline around the solder-mask openings, so
+the complete printed outline clears the flasher board's mask-clearance rule.
+The flasher pins revision 5, and older projects retain their pinned revision.
+
 | Definition | Pad width × height | Pad centers | Dimensional reference |
 |---|---|---|---|
 | `resistor-0402` | 0.60 × 0.60 | X ±0.525 | [Vishay D/CRCW e3](https://www.vishay.com/docs/20035/dcrcwe3.pdf), revision 14-Apr-2026, p. 11, reflow land pattern |
