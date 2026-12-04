@@ -127,6 +127,16 @@ it. To relocate a marked object, use Move, not Cut. This records intent only: it
 or generate a fixture report. [Native storage](../formats/native-project-storage.md#test-point-records)
 describes the saved records and compatibility.
 
+## Via protection
+
+Use `pcb.set_via_protection` with the board UUID, `expected_revision`, a
+`protection` of `open`, `tented_top`, `tented_bottom`, `tented`, `plugged`,
+`filled`, `filled_capped` or `null`, and either `vias` or `board_default: true`.
+It is one undo step, a repeat does not advance the revision, and locked vias
+accept it. Like other `pcb.*` edits it is refused on boards with stored `arcs` or
+`teardrops`. See [via protection](../pcb/via-protection.md) for the mask openings,
+the `-Via-Protection.csv` fabrication schedule and storage.
+
 ## Saved board defaults
 
 `pcb.set_rules` requires an explicit `board`, `expected_revision` and complete

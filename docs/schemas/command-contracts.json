@@ -11338,6 +11338,52 @@
         "type": "object"
       }
     },
+    "pcb.set_via_protection": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "board_default": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "protection": {
+            "enum": [
+              "open",
+              "tented_top",
+              "tented_bottom",
+              "tented",
+              "plugged",
+              "filled",
+              "filled_capped",
+              null
+            ]
+          },
+          "vias": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "maxItems": 65536,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "board",
+          "expected_revision",
+          "protection"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.set_via_size": {
       "params": {
         "additionalProperties": false,
