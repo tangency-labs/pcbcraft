@@ -123,12 +123,26 @@ fn cells(extent: Extent) -> Option<(i64, i64, i64, i64)> {
     (right - left + 1).checked_mul(bottom - top + 1).is_some_and(|count| count <= MAX_CELLS).then_some((left, top, right, bottom))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Geometry tests [`Index::new`] ran, so tests can bound the work without timing it.
+    static PAIR_TESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Take and reset the number of pair geometry tests run by [`Index::new`] on this thread.
+#[cfg(test)]
+pub(crate) fn take_pair_tests() -> usize {
+    PAIR_TESTS.replace(0)
+}
+
 /// Overlap groups over a set of bodies, indexed once. Every overlapping pair found through the
 /// cell index is joined, so bodies connected through any chain of overlaps form one group.
 /// The canvas badge and [`CHECK`] share this grouping.
 #[derive(Clone, Debug, Default)]
 pub struct Index {
     extents: Vec<Extent>,
+    /// Cell range of each body, or `None` for a body too large for the cell index.
+    ranges: Vec<Option<(i64, i64, i64, i64)>>,
     cells: BTreeMap<(i64, i64), Vec<usize>>,
     large: Vec<usize>,
     overlapping: Vec<usize>,
@@ -138,34 +152,58 @@ pub struct Index {
 impl Index {
     /// Index the bodies and group those that overlap another. Positions in `extents` are the
     /// indices used by [`Index::overlapping`] and [`Index::groups`].
+    ///
+    /// Work stays near linear for the common dense cases. A body identical to an earlier one
+    /// joins it directly and is not indexed, so a stack of copies costs no pair tests. Each
+    /// remaining pair is tested at most once, in the first cell the two bodies share, and a
+    /// pair already in one group is skipped before its geometry test. The worst case is many
+    /// distinct bodies that all share one cell, such as a stack offset by a few nanometers:
+    /// every pair is then still visited, at the cost of a group lookup per pair.
     pub fn new(extents: Vec<Extent>) -> Self {
-        let mut index = Self { extents, ..Self::default() };
-        for (i, extent) in index.extents.iter().enumerate() {
-            if let Some((left, top, right, bottom)) = cells(*extent) {
-                for x in left..=right {
-                    for y in top..=bottom {
-                        index.cells.entry((x, y)).or_default().push(i);
-                    }
+        let count = extents.len();
+        let ranges: Vec<_> = extents.iter().map(|extent| cells(*extent)).collect();
+        let mut index = Self { extents, ranges, ..Self::default() };
+        let mut parents: Vec<_> = (0..count).collect();
+        let mut overlapping = vec![false; count];
+        let mut first = BTreeMap::new();
+        for i in 0..count {
+            let extent = index.extents[i];
+            let key = (extent.min.x_nm, extent.min.y_nm, extent.max.x_nm, extent.max.y_nm);
+            if let Some(&twin) = first.get(&key) {
+                // A copy overlaps its twin exactly when it has an area, and shares its other pairs.
+                if extent.overlaps(&extent) {
+                    overlapping[i] = true;
+                    overlapping[twin] = true;
+                    union(&mut parents, i, twin);
                 }
-            } else {
-                index.large.push(i);
+                continue;
             }
-        }
-        let mut parents: Vec<_> = (0..index.extents.len()).collect();
-        let mut overlapping = vec![false; index.extents.len()];
-        for i in 0..index.extents.len() {
-            // Overlap detection is symmetric, so each pair is joined once, from its later body.
-            index.for_each_earlier_neighbor(i, |other| {
-                overlapping[i] = true;
-                overlapping[other] = true;
-                let a = root(&mut parents, i);
-                let b = root(&mut parents, other);
-                if a != b {
-                    parents[a] = b;
+            first.insert(key, i);
+            index.for_each_earlier_candidate(i, |other| {
+                if root(&mut parents, i) == root(&mut parents, other) {
+                    // Joining only follows overlaps, so both are already marked.
+                    return;
+                }
+                #[cfg(test)]
+                PAIR_TESTS.set(PAIR_TESTS.get() + 1);
+                if index.extents[other].overlaps(&extent) {
+                    overlapping[i] = true;
+                    overlapping[other] = true;
+                    union(&mut parents, i, other);
                 }
             });
+            match index.ranges[i] {
+                Some((left, top, right, bottom)) => {
+                    for x in left..=right {
+                        for y in top..=bottom {
+                            index.cells.entry((x, y)).or_default().push(i);
+                        }
+                    }
+                }
+                None => index.large.push(i),
+            }
         }
-        index.overlapping = (0..overlapping.len()).filter(|&i| overlapping[i]).collect();
+        index.overlapping = (0..count).filter(|&i| overlapping[i]).collect();
         let mut groups = BTreeMap::<usize, Vec<usize>>::new();
         for &i in &index.overlapping {
             groups.entry(root(&mut parents, i)).or_default().push(i);
@@ -195,24 +233,23 @@ impl Index {
         self.neighbor(extent, None).is_some()
     }
 
-    /// Call `visit` with every indexed body before `i` that overlaps body `i`: oversized bodies
-    /// and cell candidates, or every earlier body when `i` is oversized. A body sharing several
-    /// cells with `i` is visited once per shared cell; joining a pair twice is harmless.
-    fn for_each_earlier_neighbor(&self, i: usize, mut visit: impl FnMut(usize)) {
-        let extent = self.extents[i];
-        let mut check = |other: usize| {
-            if other < i && self.extents[other].overlaps(&extent) {
-                visit(other);
-            }
-        };
-        let Some((left, top, right, bottom)) = cells(extent) else {
-            (0..i).for_each(check);
+    /// Call `visit` once with each already indexed body that could overlap body `i`: every
+    /// oversized body, and each cell candidate in the first cell the two bodies share. When `i`
+    /// is oversized every indexed body is a candidate. Callers test the geometry themselves.
+    fn for_each_earlier_candidate(&self, i: usize, mut visit: impl FnMut(usize)) {
+        let Some((left, top, right, bottom)) = self.ranges[i] else {
+            self.cells.values().flatten().chain(&self.large).copied().collect::<std::collections::BTreeSet<_>>().into_iter().for_each(visit);
             return;
         };
-        self.large.iter().copied().for_each(&mut check);
+        self.large.iter().copied().for_each(&mut visit);
         for x in left..=right {
             for y in top..=bottom {
-                self.cells.get(&(x, y)).into_iter().flatten().copied().for_each(&mut check);
+                for &other in self.cells.get(&(x, y)).into_iter().flatten() {
+                    let Some((other_left, other_top, ..)) = self.ranges[other] else { continue };
+                    if (x, y) == (left.max(other_left), top.max(other_top)) {
+                        visit(other);
+                    }
+                }
             }
         }
     }
@@ -229,6 +266,14 @@ impl Index {
                 (top..=bottom).find_map(|y| self.cells.get(&(x, y)).and_then(|candidates| candidates.iter().copied().find(|&i| overlaps(i))))
             })
         })
+    }
+}
+
+/// Join the groups of `a` and `b`; joining two members of one group changes nothing.
+fn union(parents: &mut [usize], a: usize, b: usize) {
+    let (a, b) = (root(parents, a), root(parents, b));
+    if a != b {
+        parents[a] = b;
     }
 }
 

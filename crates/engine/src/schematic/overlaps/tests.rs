@@ -147,6 +147,63 @@ fn groups_join_every_overlapping_pair() {
     assert_eq!(index.overlapping(), &[0, 1, 2, 3]);
 }
 
+/// A dense stack of identical bodies, such as one symbol placed many times at one spot, forms
+/// one group of every copy without testing any pair: copies join their first twin directly.
+#[test]
+fn identical_stack_groups_every_copy_without_pair_tests() {
+    let body = Extent {
+        min: Point { x_nm: -FUSE_HALF_WIDTH_NM, y_nm: -FUSE_HALF_HEIGHT_NM },
+        max: Point { x_nm: FUSE_HALF_WIDTH_NM, y_nm: FUSE_HALF_HEIGHT_NM },
+    };
+    take_pair_tests();
+    let started = std::time::Instant::now();
+    let index = Index::new(vec![body; 4_096]);
+    let elapsed = started.elapsed();
+    assert_eq!(take_pair_tests(), 0);
+    assert_eq!(index.groups().len(), 1);
+    assert_eq!(index.groups()[0], (0..4_096).collect::<Vec<_>>());
+    assert_eq!(index.overlapping().len(), 4_096);
+    // A sample for the change description, not an assertion: wall time depends on the machine.
+    eprintln!("identical 4096-body index build: {elapsed:?}");
+    // Copies of a body without area overlap nothing, matching the pairwise rule.
+    let line = Extent { min: Point { x_nm: 0, y_nm: 0 }, max: Point { x_nm: 10, y_nm: 0 } };
+    let index = Index::new(vec![line; 3]);
+    assert!(index.groups().is_empty() && index.overlapping().is_empty());
+}
+
+/// Bodies that each span several cells are tested once per pair, in the first cell they share,
+/// and a pair already joined through a chain is not tested again.
+#[test]
+fn multi_cell_pairs_are_tested_once() {
+    let wide = |x: i64| Extent { min: Point { x_nm: x, y_nm: 0 }, max: Point { x_nm: x + 3 * CELL_NM, y_nm: 2 * CELL_NM } };
+    take_pair_tests();
+    let index = Index::new(vec![wide(0), wide(1)]);
+    // The two share eight cells but are tested once.
+    assert_eq!(take_pair_tests(), 1);
+    assert_eq!(index.groups(), &[vec![0, 1]]);
+    // A chain A-B-C in which A and C do not overlap still forms one group.
+    let strip = |left: i64, right: i64| Extent { min: Point { x_nm: left, y_nm: 0 }, max: Point { x_nm: right, y_nm: 100 } };
+    let index = Index::new(vec![strip(0, 100), strip(90, 190), strip(180, 280)]);
+    assert_eq!(index.groups(), &[vec![0, 1, 2]]);
+}
+
+/// A stack offset by one nanometer per body still forms one group. Each pair is tested at most
+/// once, and pairs already in one group are skipped, so only the first body's pairs are tested.
+#[test]
+fn offset_stack_skips_pairs_already_grouped() {
+    let n = 1_024;
+    let body = |i: i64| Extent { min: Point { x_nm: i, y_nm: 0 }, max: Point { x_nm: i + FUSE_HALF_WIDTH_NM, y_nm: FUSE_HALF_HEIGHT_NM } };
+    take_pair_tests();
+    let started = std::time::Instant::now();
+    let index = Index::new((0..n).map(body).collect());
+    let elapsed = started.elapsed();
+    let tests = take_pair_tests();
+    assert_eq!(index.groups().len(), 1);
+    assert_eq!(index.overlapping().len(), n as usize);
+    assert!(tests < n as usize, "{tests} pair tests for {n} bodies");
+    eprintln!("offset {n}-body index build: {elapsed:?}, {tests} pair tests");
+}
+
 /// Lettering drawn as a graphic counts by its anchor only, like plain drawing text.
 #[test]
 fn graphic_text_counts_by_its_anchor() {
