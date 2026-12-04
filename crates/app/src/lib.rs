@@ -1959,9 +1959,13 @@ impl PcbApp {
                     ui.label(match tool {
                         Tool::NoConnect { .. } => dim("No connect · Esc cancel"),
                         Tool::Field { .. } => dim("Move symbol field · Esc to cancel"),
-                        Tool::SheetGesture { drag, .. } => {
-                            dim(if drag.corner.is_some() { "Resize sheet · Esc to cancel" } else { "Move sheet · Esc to cancel" })
-                        }
+                        Tool::SheetGesture { drag, .. } => dim(if drag.pin.is_some() {
+                            "Move sheet pin · Esc to cancel"
+                        } else if drag.corner.is_some() {
+                            "Resize sheet · Esc to cancel"
+                        } else {
+                            "Move sheet · Esc to cancel"
+                        }),
                         Tool::NetLabel { .. } => dim("Place net label · R to rotate · Esc to cancel"),
                         Tool::Text { .. } => dim("Place text · R to rotate · Esc to cancel"),
                         Tool::Hierarchy { .. } => dim("Hierarchical sheet or label · Esc to cancel"),
@@ -2344,14 +2348,17 @@ impl PcbApp {
                 self.views.active.schematic.tool = None;
                 if let Some(geometry) = geometry {
                     let mut params = json!({"id":format!("sheet-symbol-{}",drag.block.id),"x_nm":geometry.at.x_nm,"y_nm":geometry.at.y_nm,"expected_revision":revision});
-                    if drag.corner.is_some() {
+                    let command = if let Some(pin) = drag.pin {
+                        params["pin"] = json!(format!("label-{pin}"));
+                        pcbcraft_engine::hierarchy::MOVE_SHEET_PIN
+                    } else if drag.corner.is_some() {
                         params["width_nm"] = json!(geometry.size.x_nm);
                         params["height_nm"] = json!(geometry.size.y_nm);
-                    }
-                    self.run(
-                        if drag.corner.is_some() { pcbcraft_engine::hierarchy::RESIZE_SHEET } else { pcbcraft_engine::hierarchy::MOVE_SHEET },
-                        &params,
-                    );
+                        pcbcraft_engine::hierarchy::RESIZE_SHEET
+                    } else {
+                        pcbcraft_engine::hierarchy::MOVE_SHEET
+                    };
+                    self.run(command, &params);
                 }
             }
             (Some(Tool::Hierarchy { kind, id, .. }), Click::HierarchyPlace(at)) => self.hierarchy_place(source, kind, id, at),

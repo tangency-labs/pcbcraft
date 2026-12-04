@@ -68,19 +68,27 @@ pub(super) struct Geometry {
 }
 
 /// View-local pickup state retains the original grab point and immutable document geometry.
+/// A gesture moves the body, resizes from a corner, or moves one pin along the outline.
 #[derive(Clone, Debug)]
 pub(super) struct Drag {
     pub block: engine::SheetSymbol,
     start: Point,
     size: Point,
     pub corner: Option<Corner>,
+    /// The label ID of the sheet pin being moved, if this gesture moves a pin.
+    pub pin: Option<u64>,
 }
 
 impl Drag {
     /// Snap pointer travel while retaining the initial offset. Resizing clamps at interface
     /// clearance instead of flipping the rectangle through its opposite edges.
+    /// A pin gesture puts `at` on the nearest grid point of the outline, so the preview slides
+    /// along an edge and jumps to another edge as the pointer crosses over.
     pub fn geometry(&self, project: &Project, camera: &Camera, rect: Rect, pointer: Pos2) -> Geometry {
         let point = camera.snap(pointer, rect);
+        if self.pin.is_some() {
+            return Geometry { at: project.sheet_pin_target(&self.block, point).unwrap_or(point), size: self.size };
+        }
         let Some(corner) = self.corner else {
             return Geometry {
                 at: Point { x_nm: self.block.at.x_nm + point.x_nm - self.start.x_nm, y_nm: self.block.at.y_nm + point.y_nm - self.start.y_nm },
@@ -100,7 +108,9 @@ impl Drag {
     /// Use the engine's validated geometry for preview, retaining electrical endpoint identity.
     pub fn preview(&self, project: &Project, geometry: Geometry) -> Option<Project> {
         let address = format!("sheet-symbol-{}", self.block.id);
-        if self.corner.is_some() {
+        if let Some(pin) = self.pin {
+            project.moved_sheet_pin(&address, &format!("label-{pin}"), geometry.at).ok()
+        } else if self.corner.is_some() {
             project.resized_sheet_symbol(&address, geometry.at, geometry.size).ok()
         } else {
             project.moved_hierarchy(&address, geometry.at).ok()
@@ -310,6 +320,23 @@ fn hits_sheet(painter: &Painter, bounds: Rect, name: &str, step: f32, pointer: P
             && title_layout(painter, bounds, name, step, color).0.contains(pointer))
 }
 
+/// The sheet symbol and pin label ID whose pin anchor is under `pointer`, topmost symbol first.
+fn pin_at<'a>(project: &'a Project, camera: &Camera, rect: Rect, pointer: Pos2) -> Option<(&'a engine::SheetSymbol, u64)> {
+    project.sheet_symbols().iter().rev().find_map(|block| {
+        project
+            .sheet_pins(block)
+            .find(|pin| camera.screen(pin.at, rect).distance_sq(pointer) <= theme::SCHEMATIC_PIN_HIT_RADIUS.powi(2))
+            .map(|pin| (block, pin.label.id))
+    })
+}
+
+/// A pin gesture grabbed at `pointer`, by a drag or the Move/Grab key.
+fn pin_drag(project: &Project, camera: &Camera, rect: Rect, pointer: Pos2) -> Option<Click> {
+    let (block, pin) = pin_at(project, camera, rect, pointer)?;
+    let drag = Drag { block: block.clone(), start: camera.snap(pointer, rect), size: project.sheet_symbol_size(block), corner: None, pin: Some(pin) };
+    Some(Click::GrabSheetGesture(Box::new(drag)))
+}
+
 /// All four corners use the same geometry for drawing and pointer hit testing.
 fn corners(rect: Rect) -> [(Pos2, Corner); 4] {
     [
@@ -416,7 +443,10 @@ pub(super) fn hit(
 /// Let a hovered hierarchy object handle its edit/delete shortcuts before an older component
 /// selection. The canvas repeats the hit test against current layout before issuing an action.
 pub(super) fn hovered(project: &Project, camera: &Camera, ctx: &egui::Context, pointer: Pos2, filters: crate::selection_filters::Filters) -> bool {
-    camera.schematic_rect().is_some_and(|rect| rect.contains(pointer) && hit(project, camera, ctx, rect, pointer, filters).is_some())
+    camera.schematic_rect().is_some_and(|rect| {
+        rect.contains(pointer)
+            && (hit(project, camera, ctx, rect, pointer, filters).is_some() || (filters.sheets && pin_at(project, camera, rect, pointer).is_some()))
+    })
 }
 
 /// Consume hierarchy placement, body/corner drags, shortcuts and menus before component selection.
@@ -480,10 +510,11 @@ pub(super) fn input(
                 .find(|(pos, _)| pos.distance_sq(origin) <= theme::SCHEMATIC_HANDLE_HIT_RADIUS.powi(2))
                 .map(|(_, corner)| corner);
             let pin = project.sheet_pins(block).any(|pin| camera.screen(pin.at, rect).distance_sq(origin) <= theme::SCHEMATIC_PIN_HIT_RADIUS.powi(2));
-            if corner.is_some()
-                || (!pin && hits_sheet(ui.painter(), bounds, project.child_name(block), camera.unit_step(), origin, Tokens::get().text))
-            {
-                let drag = Drag { block: block.clone(), start: camera.snap(origin, rect), size: project.sheet_symbol_size(block), corner };
+            if corner.is_none() && pin {
+                return Some(pin_drag(project, camera, rect, origin));
+            }
+            if corner.is_some() || hits_sheet(ui.painter(), bounds, project.child_name(block), camera.unit_step(), origin, Tokens::get().text) {
+                let drag = Drag { block: block.clone(), start: camera.snap(origin, rect), size: project.sheet_symbol_size(block), corner, pin: None };
                 return Some(Some(Click::GrabSheetGesture(Box::new(drag))));
             }
         }
@@ -555,6 +586,15 @@ pub(super) fn input(
         if let Some((_, corner)) = corner {
             ui.ctx().set_cursor_icon(if corner.left == corner.top { egui::CursorIcon::ResizeNwSe } else { egui::CursorIcon::ResizeNeSw });
         }
+    }
+    // Move (M) or Grab (G) over a sheet pin picks the pin up; a click places it. Wires always
+    // follow a sheet pin, so both keys act alike.
+    if filters.sheets
+        && let Some(pointer) = response.hover_pos()
+        && pin_at(project, camera, rect, pointer).is_some()
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::M) || i.consume_key(egui::Modifiers::NONE, Key::G))
+    {
+        return Some(pin_drag(project, camera, rect, pointer));
     }
     let hovered = response.hover_pos().and_then(|p| hit(project, camera, ui.ctx(), rect, p, filters));
     let (kind, id) =

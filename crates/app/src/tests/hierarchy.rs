@@ -313,7 +313,7 @@ fn hierarchical_label_anchor_starts_wiring_and_ribbon_moves_the_selected_label()
 }
 
 /// Build original geometry through commands and clear floating panels for coordinate gestures.
-fn movable_sheet(width: f32) -> Harness<'static, PcbApp> {
+pub(super) fn movable_sheet(width: f32) -> Harness<'static, PcbApp> {
     let mut h = hierarchy_harness(width);
     let revision = h.state().session.revision();
     h.state_mut().run(engine::CREATE_CHILD, &json!({"name":"Power","x_nm":0,"y_nm":0,"expected_revision":revision}));
@@ -324,7 +324,7 @@ fn movable_sheet(width: f32) -> Harness<'static, PcbApp> {
 }
 
 /// Project model points using this pane's current camera and actual canvas rectangle.
-fn screen(h: &Harness<'_, PcbApp>, point: Point) -> egui::Pos2 {
+pub(super) fn screen(h: &Harness<'_, PcbApp>, point: Point) -> egui::Pos2 {
     h.state().views.active.camera.screen(point, h.get_by_label("Schematic canvas").rect())
 }
 
@@ -504,4 +504,90 @@ fn a_reopened_label_form_takes_its_direction_pick() {
     let project = h.state().views.active.snapshot(&h.state().session).unwrap();
     let label = &project.hierarchical_labels()[0];
     assert_eq!((label.name.as_str(), format!("{:?}", label.direction).as_str()), ("ENABLE", "Bidirectional"));
+}
+
+/// A sheet with output pin `OUT` (right edge, 4 grid down) wired to a free point at (28, 4) grid.
+/// Returns the pin's label ID.
+pub(super) fn wired_sheet_pin(h: &mut Harness<'_, PcbApp>) -> u64 {
+    let grid = pcbcraft_engine::schematic::GRID_NM;
+    let child = h.state().session.project().unwrap().sheets().nth(1).unwrap().target;
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .run(engine::ADD_LABEL, &json!({"sheet":child.id(),"name":"OUT","direction":"output","x_nm":0,"y_nm":0,"expected_revision":revision}));
+    let p = h.state().session.project().unwrap();
+    let pin = p.sheet_pins(&p.sheet_symbols()[0]).next().unwrap().label.id;
+    let end = pcbcraft_engine::schematic::WireEndpoint::SheetPin(pin);
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::DRAW_WIRE,
+        &json!({"from":end.inspect(),"to":{"x_nm":28*grid,"y_nm":4*grid},"bends":[],"auto_heal":false,"expected_revision":revision}),
+    );
+    h.run();
+    pin
+}
+
+/// Dragging a sheet pin slides it onto another edge with a live wire preview; the release
+/// commits one undo step. The live MCP test compares it with `schematic.move_sheet_pin`.
+#[test]
+fn dragging_a_sheet_pin_moves_it_and_its_wire() {
+    let grid = pcbcraft_engine::schematic::GRID_NM;
+    let mut h = movable_sheet(1400.);
+    let pin = wired_sheet_pin(&mut h);
+    let end = pcbcraft_engine::schematic::WireEndpoint::SheetPin(pin);
+    let before = h.state().session.snapshot().unwrap();
+    let from = screen(&h, Point { x_nm: 16 * grid, y_nm: 4 * grid });
+    // Below the box: the pin follows to the nearest point of the bottom edge.
+    let to = screen(&h, Point { x_nm: 10 * grid, y_nm: 13 * grid });
+    h.drag_at(from);
+    h.run();
+    h.hover_at(to);
+    h.run();
+    assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::SheetGesture { .. })));
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    let preview_pin = screen(&h, Point { x_nm: 10 * grid, y_nm: 10 * grid });
+    assert!(
+        h.output().shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Path(path) if path.points[0].distance(preview_pin) < 0.1)),
+        "wire preview must start at the moved pin"
+    );
+    h.drop_at(to);
+    h.run();
+    let moved = h.state().session.snapshot().unwrap();
+    assert_eq!(moved.endpoint_position(end), Some(Point { x_nm: 10 * grid, y_nm: 10 * grid }));
+    assert_eq!(moved.wires()[0].endpoints()[0], end);
+    h.state_mut().run("edit.undo", &Value::Null);
+    h.run();
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
+
+/// Esc during a pin drag leaves the document untouched; hovering a pin and pressing M picks it
+/// up, and a click places it.
+#[test]
+fn a_sheet_pin_drag_cancels_with_escape_and_m_picks_it_up() {
+    let grid = pcbcraft_engine::schematic::GRID_NM;
+    let mut h = movable_sheet(1400.);
+    let pin = wired_sheet_pin(&mut h);
+    let end = pcbcraft_engine::schematic::WireEndpoint::SheetPin(pin);
+    let before = h.state().session.snapshot().unwrap();
+    let from = screen(&h, Point { x_nm: 16 * grid, y_nm: 4 * grid });
+    let to = screen(&h, Point { x_nm: 16 * grid, y_nm: 7 * grid });
+    h.drag_at(from);
+    h.run();
+    h.hover_at(to);
+    h.run();
+    h.key_press(Key::Escape);
+    h.run();
+    h.drop_at(to);
+    h.run();
+    assert!(h.state().views.active.schematic.tool.is_none());
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    // Just outside the outline, still on the pin.
+    h.hover_at(from + egui::vec2(3., 0.));
+    h.run();
+    h.key_press(Key::M);
+    h.run();
+    assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::SheetGesture { .. })));
+    let top = screen(&h, Point { x_nm: 6 * grid, y_nm: -2 * grid });
+    point_click(&mut h, top);
+    h.run();
+    assert_eq!(h.state().session.project().unwrap().endpoint_position(end), Some(Point { x_nm: 6 * grid, y_nm: 0 }));
 }
