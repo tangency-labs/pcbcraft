@@ -255,6 +255,11 @@ fn copy_verified(reader: impl Read, mut output: impl Write, size: u64, digest: &
 }
 
 #[cfg(test)]
+pub(super) fn test_release() -> Release {
+    Release { tag_name: "v9.0.0".to_owned(), draft: false, prerelease: false, assets: Vec::new() }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -307,9 +312,4 @@ mod tests {
         }
         assert!(trusted_cdn(&"https://release-assets.githubusercontent.com/assets/file?signed=1".parse().unwrap()));
     }
-}
-
-#[cfg(test)]
-pub(super) fn test_release() -> Release {
-    Release { tag_name: "v9.0.0".to_owned(), draft: false, prerelease: false, assets: Vec::new() }
 }
