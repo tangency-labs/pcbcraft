@@ -138,6 +138,20 @@ diameter and drill bounds. Omitted dimensions on track/via creation use the same
 preferred sizes as the GUI. See [board-rules.md](../pcb/board-rules.md) for the full
 property, precedence, compatibility and undo contract.
 
+## Overlapping symbols
+
+`schematic.check_overlaps` takes no parameters and returns a read-only,
+revision-qualified `overlap_check`, also with `inspect:false` and in read-only
+sessions. Its `sheets` array lists only sheets with overlaps; each entry names
+the `sheet`, its `name` and `groups`, and each group lists its `symbols` (stable
+`symbol` ID and displayed `reference`) with the `bounds` covering them in
+nanometres. `total_groups` and `total_symbols` count every group. A symbol's body
+is its own drawing after rotation, mirror and position; pin leads, fields and
+wires are excluded, and bodies that only touch do not overlap. Text inside the
+drawing counts by its anchor point only. This is the rule behind the editor's
+[overlap badge](../editor-guide.md#overlapping-symbols); free text, labels and pin
+names are not checked yet.
+
 ## Intentional no-connect targets
 
 `schematic.set_no_connect` uses `target: {"part":"component-N","terminal":"1"}`
@@ -233,8 +247,8 @@ Submit a reached plan's `replacements` and `via_moves` with the route and its
 captured revision.
 
 `pcb.reshape_tracks` accepts the same explicit modes and `expected_revision` for
-up to 256 directly dragged segments. Highlight validates the requested geometry,
+up to 256 directly dragged segments. A track row can include intermediate `bends`
+when rerouting between fixed contacts. Highlight validates the requested geometry,
 Walkaround can add detour legs, and Shove can also move eligible neighboring copper.
-When a board has an authored zone, `pcb.plan_route` keeps vias fixed and
-`pcb.reshape_tracks` refuses policy-driven drags. See the
+On boards with enabled pours, connected drags support Highlight and both Shove modes. See the
 [route planning and drag contract](../pcb/route-planning.md#through-vias-and-connected-segment-drags).

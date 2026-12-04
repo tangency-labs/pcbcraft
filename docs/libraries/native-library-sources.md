@@ -88,6 +88,14 @@ symbols, footprints, categories and existing project-pinned copies are retained.
 Known orderable references in loaded libraries and dependent open drafts block
 removal. Libraries that are not loaded cannot be checked.
 
+A symbol is deleted the same way with **Item › Delete symbol** (#707). Close its
+document in the Symbol Editor and any part drafts that use it first. A generic
+part in any loaded library, writable or read-only, that references any revision
+of the symbol blocks removal, and the error names those parts. The confirmation
+covers every revision of the symbol in the selected folder and says that only
+loaded libraries could be checked; parts, footprints, categories and existing
+project-pinned copies are retained. Footprints cannot be deleted individually yet.
+
 The host captures the native files, rechecks them under the publisher lock, and
 stages the reviewed records as a small native library folder before sending that
 folder to system trash. If trash fails, the host restores the reviewed bytes to
@@ -100,16 +108,18 @@ revisions before moving the folder.
 Source loading reports pending recovery folders, including after an
 interrupted process, and blocks further publication and deletion until the
 folder is moved out of the library. The library refreshes after the operation,
-including failure. Per-part deletion works on the Linux, macOS and Windows
+including failure. Per-item deletion works on the Linux, macOS and Windows
 desktop apps (#707). Windows binds the library root by volume serial number and
 file index, and a drive without a Recycle Bin reports an error and follows the
-same recovery process. The browser does not offer it. When the tool is disabled,
+same recovery process. Symbol deletion uses the same path. The browser does not offer it. When the tool is disabled,
 its tooltip says why. A folder
 restored from trash contains the original manifest and deleted native records;
 there is no in-app undelete or project-Undo operation for library deletion.
 
-Live clients prepare `app.library_delete_part` in the addressed Library pane,
-then read `library_item_deletion` from editor inspection. Confirmation requires
+Live clients prepare `app.library_delete_part` or `app.library_delete_symbol` in
+the addressed Library pane, then read `library_item_deletion` from editor
+inspection. Each command acts only on its own kind and confirms or cancels only
+its own review. Confirmation requires
 `phase: "confirm"` and the reviewed `token`; `phase: "cancel"` dismisses the
 review. The token binds the target, captured files and actual directory, and a
 catalog change requires a new review. These phases share GUI validation and the

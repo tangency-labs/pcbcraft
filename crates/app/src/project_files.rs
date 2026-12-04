@@ -111,6 +111,8 @@ pub(super) struct ProjectFiles {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) open_picker_directory: Option<std::path::PathBuf>,
     saved: Option<Saved>,
+    /// Clean initial content of a bundled example that has no user-selected location.
+    example_baseline: Option<Arc<Project>>,
     job: Option<Job>,
     /// How the last file operation ended, for editor inspection.
     last: Option<Finished>,
@@ -224,6 +226,8 @@ struct Job {
 enum Outcome {
     Cancelled,
     Opened(Saved),
+    /// A fresh copy of a bundled example, adopted without a saved location.
+    Example(Arc<Project>),
     #[cfg(not(target_arch = "wasm32"))]
     Imported {
         data: pcbcraft_engine::kicad_import::Imported,
@@ -239,6 +243,8 @@ enum Outcome {
 
 pub(super) enum Update {
     Opened,
+    /// A bundled example opened as an unsaved copy with no location.
+    OpenedExample,
     #[cfg(not(target_arch = "wasm32"))]
     Imported {
         report: pcbcraft_engine::kicad_import::Report,
@@ -249,6 +255,15 @@ pub(super) enum Update {
 }
 
 impl ProjectFiles {
+    /// The read-only folder/archive path of the open project, for display only. `None` for an
+    /// untitled project or when the open snapshot belongs to a different document than the last
+    /// open/save. The check compares document identity, so unsaved edits and renames keep it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn location(&self, session: &Session) -> Option<String> {
+        let saved = self.saved.as_ref().filter(|saved| session.project().is_some_and(|project| saved.snapshot.same_document(project)))?;
+        Some(saved.target.path().display().to_string())
+    }
+
     /// Return the current working folder only when it belongs to the open project.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn archive_source(&self, session: &Session) -> Option<&std::path::Path> {
@@ -362,14 +377,16 @@ impl ProjectFiles {
     /// Release the closed project's save baseline and location, retaining recent files and job IDs.
     pub(super) fn release_project(&mut self) {
         self.saved = None;
+        self.example_baseline = None;
     }
 
     /// Whether replacing the current project would discard edits since its last known saved snapshot.
     pub(super) fn dirty(&self, session: &Session) -> bool {
         session.snapshot().is_some_and(|project| {
-            !self.saved.as_ref().is_some_and(|saved| {
-                Arc::ptr_eq(&saved.snapshot, &project) || saved.opened.as_ref().is_some_and(|opened| Arc::ptr_eq(opened, &project))
-            })
+            !self.example_baseline.as_ref().is_some_and(|baseline| Arc::ptr_eq(baseline, &project))
+                && !self.saved.as_ref().is_some_and(|saved| {
+                    Arc::ptr_eq(&saved.snapshot, &project) || saved.opened.as_ref().is_some_and(|opened| Arc::ptr_eq(opened, &project))
+                })
         })
     }
 
@@ -432,6 +449,47 @@ impl ProjectFiles {
             revision: session.revision(),
             operation: "open",
             destination: None,
+            #[cfg(target_arch = "wasm32")]
+            download: None,
+        });
+        Ok(())
+    }
+
+    /// Open a fresh copy of a bundled example through the ordinary job and revision check. The
+    /// copy is decoded from the compiled-in archive (on a worker on desktop, at once in the
+    /// browser) and adopted with no saved location, so the first Save asks for a destination and
+    /// the bundled bytes are never written. Refused while another file operation runs.
+    pub(super) fn open_example(
+        &mut self,
+        example: &'static crate::example_projects::Example,
+        revision: u64,
+        ctx: &egui::Context,
+    ) -> Result<(), String> {
+        if self.busy() {
+            return Err("A project file operation is already running".to_owned());
+        }
+        let (send, receiver) = mpsc::channel();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let ctx = ctx.clone();
+            std::thread::Builder::new()
+                .name("pcbcraft-open-example".to_owned())
+                .spawn(move || {
+                    let _ = send.send(example.decode().map(Outcome::Example));
+                    ctx.request_repaint();
+                })
+                .map_err(|error| format!("Could not start opening the example: {error}"))?;
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = send.send(example.decode().map(Outcome::Example));
+            ctx.request_repaint();
+        }
+        self.job = Some(Job {
+            receiver,
+            revision,
+            operation: "open_example",
+            destination: Some(format!("example:{}", example.id)),
             #[cfg(target_arch = "wasm32")]
             download: None,
         });
@@ -666,11 +724,22 @@ impl ProjectFiles {
                     finished.path = Some(saved.target.path().display().to_string());
                 }
                 session.open_snapshot(Arc::clone(opened));
+                self.example_baseline = None;
                 self.saved = Some(saved);
                 Some(Update::Opened)
             }
             Ok(Outcome::Opened(_)) => {
                 Some(Update::Error("Project changed while opening the file. Open it again to replace the current project.".to_owned()))
+            }
+            // Keep a clean exploration baseline while explicit Save still asks for a location.
+            Ok(Outcome::Example(project)) if session.revision() == revision => {
+                self.release_project();
+                self.example_baseline = Some(Arc::clone(&project));
+                session.open_snapshot(project);
+                Some(Update::OpenedExample)
+            }
+            Ok(Outcome::Example(_)) => {
+                Some(Update::Error("The current project changed while the example was opening. Open the example again to replace it.".to_owned()))
             }
             #[cfg(not(target_arch = "wasm32"))]
             Ok(Outcome::Imported { data, standalone_board }) if session.revision() == revision => {
@@ -690,6 +759,7 @@ impl ProjectFiles {
                 let current = session.snapshot().is_some_and(|project| Arc::ptr_eq(&project, &saved.snapshot));
                 let added_manifest = saved.target.added_manifest();
                 let cleanup = saved.target.take_archive_cleanup();
+                self.example_baseline = None;
                 self.saved = Some(saved);
                 let text = if let Some(cleanup) = cleanup {
                     let notice = match cleanup {
