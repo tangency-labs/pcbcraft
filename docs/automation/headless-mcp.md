@@ -50,7 +50,9 @@ route tool. Each takes `board` and `expected_revision`. Routing also takes a cop
 2–256 ordered `points`; each neighboring pair becomes one straight segment, all in
 one undo step. Optional `layer_changes`, a list of `{at, layer}` in increasing
 vertex order after the first, places a through via at `points[at]` and continues on
-that copper layer; a change at the last vertex ends the route on a via. Omitted
+that copper layer; a change at the last vertex ends the route on a via. The route
+starts on `layer`, so no change may sit at vertex 0; a refusal names the change,
+its vertex and the vertices it could use. Omitted
 width, via diameter and drill use the board routing preferences, including layer
 changes; explicit drills must be smaller than their pads.
 
