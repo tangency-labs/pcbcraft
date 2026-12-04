@@ -195,6 +195,51 @@ fn separate_direct_witness_from_full_projection_and_global_connectivity() {
     assert_eq!(fixture.run()["return_contact"]["status"], "direct_both");
 }
 
+/// A stock cut can enter the empty corner of a via's bounding box without clipping its land.
+/// Keep the checked local evidence in that case, but refuse a real cut through the land.
+#[test]
+fn transition_checks_the_round_return_land_against_stock_cutouts() {
+    let mut fixture = fixture();
+    let board = view(&fixture.session).target.board;
+    let ret = fixture.ret;
+    let (x, y) = (16_000_000, 11_500_000);
+    edit(&mut fixture.session, "pcb.move_tracks", json!({"board":board,"vias":[ret],"dx_nm":x-RETURN_AT.0,"dy_nm":y-RETURN_AT.1}));
+    edit(&mut fixture.session, "pcb.set_via_size", json!({"board":board,"vias":[ret],"via_diameter_nm":2_000_000,"via_drill_nm":300_000}));
+    fixture.refill();
+    let baseline = fixture.run();
+    assert_eq!(baseline["topology"]["status"], "identified", "{baseline:#}");
+    assert_eq!(baseline["return_contact"]["status"], "direct_both", "{baseline:#}");
+    assert!(baseline["fill_generation"].is_u64(), "{baseline:#}");
+    let layer = view(&fixture.session).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    // The same 100 µm square misses the box, clips the disk by ~81 µm, is exactly
+    // tangent, or overlaps both box bounds by 50 µm with ~343 µm of true clearance.
+    // The last gap also exceeds the default fill edge clearance (300 µm plus 2 nm reserve).
+    for (dx, dy, unsafe_land) in [(1_500_000, 950_000, false), (650_000, 650_000, true), (1_000_000, -50_000, true), (950_000, 950_000, false)] {
+        let points = rectangle(x + dx, y + dy, x + dx + 100_000, y + dy + 100_000);
+        edit(&mut fixture.session, "pcb.add_drawing", json!({"board":board,"layer":layer,"points":points,"closed":true}));
+        fixture.refill();
+        let report = fixture.run();
+        assert!(report["fill_generation"].is_u64(), "{report:#}");
+        assert_eq!(report["topology"], baseline["topology"], "cut offset {dx},{dy}: {report:#}");
+        assert_eq!(report["legs"], baseline["legs"], "cut offset {dx},{dy}: {report:#}");
+        let contact = &report["return_contact"];
+        if unsafe_land {
+            assert_eq!(contact["status"], "unsupported", "{report:#}");
+            assert_eq!(contact["code"], "return_via_ineligible", "{report:#}");
+        } else {
+            assert_eq!(contact["status"], "direct_both", "cut offset {dx},{dy}: {report:#}");
+            for i in 0..2 {
+                let after = &contact["sides"][i];
+                let before = &baseline["return_contact"]["sides"][i];
+                assert_eq!(after["contact"], before["contact"], "cut offset {dx},{dy}, side {i}: {report:#}");
+                assert_eq!(after["piece"]["zone"], before["piece"]["zone"]);
+                assert_eq!(after["piece"]["projection_bounds_nm"], before["piece"]["projection_bounds_nm"]);
+            }
+        }
+        fixture.session.execute("edit.undo", &json!({})).unwrap();
+    }
+}
+
 /// A real same-net branch through a retained pour is outside the signal-leg identification scope.
 /// The command must still preserve the ordinary legs and independent nominated return contacts.
 #[test]

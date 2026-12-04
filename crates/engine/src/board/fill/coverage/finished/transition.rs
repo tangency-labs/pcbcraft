@@ -265,7 +265,15 @@ impl<'a> LocalMaterial<'a> {
         let contour = &self.geometry.items[node].contour;
         let envelope = contour.bounds();
         if !self.stock.covers_box(envelope).map_err(geometry_error)? {
-            return Err(unsupported("The via's complete land envelope is not inside proven board stock."));
+            // An empty box corner can meet a stock cut without affecting the round land.
+            // A strict center-to-boundary margin proves containment without Boolean snapping
+            // at tangency. The already resolved stock bounds this single boundary scan.
+            budget.scan()?;
+            let center = [via.at.x_nm as f64, via.at.y_nm as f64];
+            let margin = self.stock.signed_point_margin_nm(center).map_err(geometry_error)?;
+            if !margin.is_some_and(|margin| margin < -(via.diameter_nm as f64 / 2. + TOLERANCE_NM)) {
+                return Err(unsupported("The complete round via land is not strictly inside proven board stock."));
+            }
         }
         let via_name = &self.geometry.items[node].name;
         let disk = contour_region(contour)?;
