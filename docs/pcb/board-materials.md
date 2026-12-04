@@ -275,7 +275,7 @@ expansions, mask artwork and fabrication output are unchanged.
 
 | Field | Meaning and supported range |
 | --- | --- |
-| `thickness_nm` | Required. Finished mask thickness over the copper, 1 nm–100 mm |
+| `thickness_nm` | Required. Nominal finished thickness of that side's mask as its source states it, 1 nm–100 mm |
 | `dk_millionths` | Required. Relative permittivity in millionths, above 1,000,000 and at most 1,000,000,000 (Dk above 1, at most 1000) |
 | `df_millionths` | Optional loss tangent in millionths, 0–1,000,000 (Df 0–1) |
 | `material` | Optional descriptive label, 1–80 characters; it does not resolve a material definition |
@@ -287,6 +287,10 @@ unknown; it never means zero thickness or a default Dk. Explicit nulls, unknown
 fields, a nonpositive thickness, Dk at or below 1 and a negative or oversized Df are
 refused. A source documents provenance and does not certify a value; record the
 measurement frequency or conditions in it when they are known.
+
+Mask is usually thinner over a trace than over the laminate beside it. One nominal
+value per side is stored; a calculation that reads it, such as a coated microstrip
+estimate, states which coating height it assumes.
 
 The Physical stackup page shows **Front solder mask** and **Back solder mask** fields
 below the selected layer's details. Leave every field blank to keep a side unknown;

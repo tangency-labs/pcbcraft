@@ -15,13 +15,13 @@ const MAX_DK_MILLIONTHS: u32 = 1_000_000_000;
 const MAX_DF_MILLIONTHS: u32 = 1_000_000;
 
 /// One side's solder mask as a dielectric entry. Values are exact integers: `thickness_nm` is the
-/// finished mask thickness over the copper as stated by its source, and `dk_millionths` is the
+/// nominal finished thickness of that side's mask as stated by its source, and `dk_millionths` is the
 /// relative permittivity in millionths (3,800,000 means Dk 3.8). An absent entry means the mask
 /// is unknown, never zero thickness or a default Dk.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SolderMask {
-    /// Finished mask thickness over the copper, a positive whole number of nanometers.
+    /// Nominal finished mask thickness for this side, a positive whole number of nanometers.
     pub thickness_nm: i64,
     /// Relative permittivity in millionths; must be above 1 and at most 1000.
     pub dk_millionths: u32,
