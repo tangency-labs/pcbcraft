@@ -1,5 +1,10 @@
 # Headless MCP
 
+Each headless process is its own session: the project `revision` its results
+report, and that `expected_revision` checks, is that process's own counter and
+is not saved with the project, so it cannot be compared across sessions
+([command API](command-api.md#error-codes)).
+
 `nets.promote` and `nets.resolve_ambiguity` use the shared revision-checked
 transactions in headless and live sessions. Both take `expected_revision` and
 an `anchor`, using an existing terminal/label/port endpoint or a complete typed
@@ -45,7 +50,9 @@ route tool. Each takes `board` and `expected_revision`. Routing also takes a cop
 2–256 ordered `points`; each neighboring pair becomes one straight segment, all in
 one undo step. Optional `layer_changes`, a list of `{at, layer}` in increasing
 vertex order after the first, places a through via at `points[at]` and continues on
-that copper layer; a change at the last vertex ends the route on a via. Omitted
+that copper layer; a change at the last vertex ends the route on a via. The route
+starts on `layer`, so no change may sit at vertex 0; a refusal names the change,
+its vertex and the vertices it could use. Omitted
 width, via diameter and drill use the board routing preferences, including layer
 changes; explicit drills must be smaller than their pads.
 
@@ -247,7 +254,13 @@ pcbcraft-cli mcp --read-only --project path/to/project.pc
 The host sets this scope at startup; no MCP request can widen it. `inspect_project`
 reports `scope: "read_only"`. `describe_command` and `list_commands` report it
 in `structuredContent` and the second text part. The first text part keeps the
-unchanged command descriptor or catalog list.
+catalog's command descriptors, except that every command the session would
+refuse with `out_of_scope` carries `"allowed": false`, in the detailed and
+compact lists and in `describe_command`. Commands the session admits carry no
+`allowed` field, so an edit session's descriptors stay identical to the catalog.
+Pass `"allowed_only": true` to `list_commands` to list only the commands this
+session can run. The mark comes from the same check `execute` applies, and
+`catalog_revision` still covers the unmarked catalog.
 Queries, data exports and transient previews remain available; project edits,
 Undo/Redo, Cut and library-source changes return `out_of_scope` without changing
 the snapshot or the file. Startup does not recover an interrupted folder save;

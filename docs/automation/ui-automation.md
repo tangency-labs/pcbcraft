@@ -29,7 +29,13 @@ When a document or window command is refused because a dialog is open, its error
 `details.dialog` and `inspect_editor`'s `dialog` give the dialog's `kind`, `window`
 and, for dialogs that publish one, a `dismiss` target. Click that target in that
 window to close the dialog without applying it, or locate the dialog's own controls
-with `ui.handles`, then retry the command. See
+with `ui.handles`, then retry the command. Every dialog has a dismiss target except
+the Add library action menu, which Escape (`ui.key` in its window) closes, and a KiCad
+import while it loads: UI input waits for the file job, so stop it with `file.abandon`
+and the reported `abandon_operation`. Simple dialogs scope their buttons
+by kind, such as `dialog:rename_project:ok` and `dialog:rename_project:cancel`, so
+`ui.handles` with prefix `dialog:<kind>:` lists them; dialogs bound to a view or
+document name their Cancel from that identity. See
 [the MCP guide](../mcp.md#live-mcp-in-the-desktop-editor) for the fields.
 
 ## Locate a control
@@ -233,6 +239,13 @@ key with `ui.handles` and keep it opaque. Fields include `width`,
 `via_pad`, `via_drill`, `via_net`, and `lock`. The lock choices use
 `lock:locked` and `lock:unlocked`. After changing the selection, discover
 its handles again.
+
+In PCB Layout, **Analyze → Checks → Voltage Drop** is available through
+`toolbar:Checks:Voltage Drop`. The trial publishes named controls under
+`voltage_drop:VIEW_ID`, including `source`, `add_load`, `rise`, `budget`,
+`conditions`, `run`, and `close`. Discover the current pad choices and result
+rows after opening the relevant chooser or running the trial. Their keys are
+opaque. For the semantic command path, see [DC voltage drop](../pcb/voltage-drop.md#commands).
 
 The Parts Catalog uses `catalog:search` in both presentations. A result
 uses `catalog:item:KIND:[LIBRARY,ID,REVISION]`, where the address after

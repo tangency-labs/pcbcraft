@@ -483,6 +483,23 @@ pub(super) struct Edit {
 }
 
 impl Edit {
+    /// The live target prefix `board_color:<view>:<board>:layer:<layer>|net:<net>` of this
+    /// dialog's controls.
+    fn scope(&self) -> String {
+        let key = match &self.address.target {
+            ColorTarget::Layer(layer) => format!("layer:{layer}"),
+            ColorTarget::Net(net) => format!("net:{net}"),
+        };
+        format!("board_color:{}:{}:{key}", self.source.view().0, self.address.board.board)
+    }
+
+    /// The dialog's Cancel target, which `editor.inspect` reports as its dismiss. Cancelling a
+    /// color opened from the Rules dialog returns to that dialog.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn dismiss_target(&self) -> String {
+        format!("{}:cancel", self.scope())
+    }
+
     /// Keep the modal in the window that owns the input authority.
     pub(super) fn source(&self) -> ViewInput {
         self.source
@@ -667,11 +684,11 @@ impl PcbApp {
             }
             return;
         }
-        let (title, reset, key) = match &edit.address.target {
-            ColorTarget::Layer(layer) => ("Layer Color", "Reset to default", format!("layer:{layer}")),
-            ColorTarget::Net(net) => ("Net Color", "Use layer color", format!("net:{net}")),
+        let (title, reset) = match &edit.address.target {
+            ColorTarget::Layer(_) => ("Layer Color", "Reset to default"),
+            ColorTarget::Net(_) => ("Net Color", "Use layer color"),
         };
-        let scope = format!("board_color:{}:{}:{key}", edit.source.view().0, edit.address.board.board);
+        let scope = edit.scope();
         let action = board::color_dialog(ctx, title, &edit.label, reset, &mut edit.rgb, &mut edit.hex, edit.error.as_deref(), &scope);
         let value = match action {
             board::LayerColorAction::Cancel => {
