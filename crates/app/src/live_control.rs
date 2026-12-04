@@ -1081,7 +1081,7 @@ impl LiveEditor<'_> {
             return None;
         }
         let app = &*self.app;
-        let item_delete_review = command == "app.library_delete_part" && matches!(app.dialog, Dialog::DeleteLibraryItem(_));
+        let item_delete_review = matches!(&app.dialog, Dialog::DeleteLibraryItem(draft) if draft.command() == command);
         let pin_remap_review = command == "app.library_pin_remap" && matches!(app.dialog, Dialog::LibraryPinRemap(_));
         app.editor_blocker(item_delete_review || pin_remap_review)
     }
@@ -2629,7 +2629,19 @@ mod item_delete_tests {
         let editor = LiveEditor { app: &mut app, ctx: &ctx };
         assert!(editor.refusal("app.library_delete_part").is_none());
         assert!(editor.refusal("app.part_edit").is_some());
+        assert!(editor.refusal("app.library_delete_symbol").is_some(), "a part review holds the symbol command");
         editor.app.dialog = Dialog::About;
+        assert!(editor.refusal("app.library_delete_part").is_some());
+    }
+    /// A symbol review lets only `app.library_delete_symbol` through its modal guard (#707).
+    #[test]
+    fn symbol_review_passes_only_the_symbol_command() {
+        let (_temp, mut app, key) = crate::native_sources::items::tests::symbol_fixture();
+        let ctx = egui::Context::default();
+        app.begin_library_item_delete(&ctx, "deletable-symbol", &key).unwrap();
+        crate::native_sources::items::tests::finish(&mut app, &ctx);
+        let editor = LiveEditor { app: &mut app, ctx: &ctx };
+        assert!(editor.refusal("app.library_delete_symbol").is_none());
         assert!(editor.refusal("app.library_delete_part").is_some());
     }
 }

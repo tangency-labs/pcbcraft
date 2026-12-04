@@ -278,6 +278,10 @@ pub(super) fn show(
     }
     state.zones.zone = true;
     let hovered = response.hover_pos().and_then(hit);
+    // A click or the start of a drag replaces the hint left by the last gesture that selected nothing.
+    if response.clicked() || response.drag_started() {
+        state.filter_hint = None;
+    }
     let modifiers = ui.input(|i| i.modifiers);
     let extend_selection = modifiers.shift || modifiers.ctrl || modifiers.command;
     let pads_at =
@@ -645,6 +649,26 @@ pub(super) fn show(
             } else {
                 out.selection = Some(selection);
             }
+            // Copper, zone, graphic and pad picks consumed their click earlier, so nothing allowed was here.
+            if hovered.is_none()
+                && let Some(pointer) = response.interact_pointer_pos()
+            {
+                let excluded = excluded_at(
+                    ui.painter(),
+                    project,
+                    state,
+                    camera,
+                    rect,
+                    pointer,
+                    filters,
+                    footprints,
+                    &hit_bounds,
+                    interactive,
+                    !extend_selection,
+                    appearance,
+                );
+                state.filter_hint = filters.excluded_hint(crate::editor_view::Workspace::Board, excluded);
+            }
         }
     }
     if let Some(pick) = cycle_pick {
@@ -878,10 +902,16 @@ pub(super) fn show(
     {
         pcbcraft_chrome::selection::board_marquee(&p, window, crossing, hits.len());
         if released {
+            let excluded = if enabled && hits.is_empty() {
+                excluded_in_box(project, camera, rect, state, footprints, &hit_bounds, window, crossing, filters)
+            } else {
+                Vec::new()
+            };
             if enabled {
                 out.items = Some(combine_box(&drag.base, hits, drag.add, drag.toggle));
             }
             state.box_drag = None;
+            state.filter_hint = filters.excluded_hint(crate::editor_view::Workspace::Board, excluded);
         } else if !ui.input(|i| i.pointer.button_down(drag.button)) {
             state.box_drag = None;
         }
@@ -1131,6 +1161,102 @@ fn footprints_for_box(
         })
         .map(|(footprint, _)| footprint.id.clone())
         .collect()
+}
+
+/// The filter row that left out one object of an allowed or excluded kind: the kind's own row
+/// when it is off, otherwise Locked objects for a locked object.
+fn excluded_row(kind_selectable: bool, key: &'static str, locked: bool, filters: crate::selection_filters::Filters) -> Option<&'static str> {
+    if !kind_selectable {
+        Some(key)
+    } else if locked && !filters.include_locked {
+        Some("include_locked")
+    } else {
+        None
+    }
+}
+
+/// Name the filter rows that leave out objects under `pointer`, for the status-bar hint after a
+/// click that selected nothing. It uses the click's own hit areas; reference labels count only
+/// when `labels` is set, since Shift and Ctrl/Command clicks never pick a label. Pads are left
+/// out because a pad click inspects and never selects.
+#[allow(clippy::too_many_arguments)]
+fn excluded_at(
+    painter: &egui::Painter,
+    project: BoardView<'_>,
+    state: &BoardState,
+    camera: &Camera,
+    rect: Rect,
+    pointer: Pos2,
+    filters: crate::selection_filters::Filters,
+    footprints: &[FootprintView<'_>],
+    bounds: &[Rect],
+    interactive: impl Fn(&FootprintView<'_>) -> bool,
+    labels: bool,
+    appearance: &crate::board_appearance::Appearance,
+) -> Vec<&'static str> {
+    let hidden = &state.hidden_layers;
+    // A footprint is reached by its body or, as reference picking does, by its reference label.
+    let mut excluded: Vec<_> = footprints
+        .iter()
+        .zip(bounds)
+        .filter(|(footprint, bounds)| {
+            interactive(footprint) && bounds.contains(pointer)
+                || labels && reference_bounds(painter, camera, rect, project, state, footprint, **bounds, appearance).contains(pointer)
+        })
+        .filter_map(|(footprint, _)| excluded_row(filters.footprints, "footprints", footprint.locked, filters))
+        .collect();
+    let all = crate::board_tracks::Kinds::ALL;
+    // As selection does, vias are reachable only while some copper layer is shown.
+    let vias_visible = project.layers().iter().any(|layer| layer.purpose == LayerPurpose::Copper && !hidden.contains(&layer.id.to_string()));
+    for id in crate::board_tracks::copper_choices(pointer, camera, rect, project, hidden, all, state.active_layer.as_deref()) {
+        let via = project.vias().binary_search_by_key(&id, |via| via.id).ok().and_then(|index| project.vias().get(index));
+        let row = match via {
+            Some(_) if !vias_visible => None,
+            Some(via) => excluded_row(filters.vias, "vias", via.locked, filters),
+            None => {
+                let track = project.tracks().binary_search_by_key(&id, |track| track.id).ok().and_then(|index| project.tracks().get(index));
+                excluded_row(filters.tracks, "tracks", track.is_some_and(|track| track.locked), filters)
+            }
+        };
+        excluded.extend(row);
+    }
+    for (outline, allowed, key) in [(&state.zones, filters.zones, "zones"), (&state.drawing, filters.graphics, "graphics")] {
+        if !allowed && crate::board_drawing::edge_choices(outline, project, hidden, pointer, camera, rect).next().is_some() {
+            excluded.push(key);
+        }
+    }
+    excluded
+}
+
+/// Name the filter rows that leave out objects a box reached, for the status-bar hint after a
+/// box that selected nothing. Called only then, so every object it finds was filtered out: by
+/// its kind's row when that is off, otherwise by Locked objects.
+#[allow(clippy::too_many_arguments)]
+fn excluded_in_box(
+    project: BoardView<'_>,
+    camera: &Camera,
+    rect: Rect,
+    state: &BoardState,
+    footprints: &[FootprintView<'_>],
+    bounds: &[Rect],
+    window: Rect,
+    crossing: bool,
+    filters: crate::selection_filters::Filters,
+) -> Vec<&'static str> {
+    use crate::selection_filters::Filters;
+    let mut hits = geometry_for_box(project, camera, rect, state, Filters::ALL, window, crossing);
+    hits.footprints = footprints_for_box(footprints, bounds, window, crossing, Filters::ALL);
+    let row = |selectable, key| if selectable { "include_locked" } else { key };
+    [
+        (!hits.footprints.is_empty(), row(filters.footprints, "footprints")),
+        (!hits.tracks.is_empty(), row(filters.tracks, "tracks")),
+        (!hits.vias.is_empty(), row(filters.vias, "vias")),
+        (!hits.zones.is_empty(), "zones"),
+        (!hits.drawings.is_empty(), "graphics"),
+    ]
+    .into_iter()
+    .filter_map(|(hit, key)| hit.then_some(key))
+    .collect()
 }
 
 /// Whether a pad has visible copper; unconfigured bindings remain visible, while legacy markers
