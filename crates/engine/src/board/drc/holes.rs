@@ -7,6 +7,7 @@
 //! Zone fills are left to the copper clearance check; filled copper is not measured here.
 use super::{Findings, Item, Kind, Point, Violation, mm};
 use crate::board::{
+    arc::geometry::ArcGeometry,
     clearance::{BoardGeometry, ObjectKind, index::Tree},
     geometry::Contour,
     rules::HoleSpacing,
@@ -189,8 +190,96 @@ fn same_net(owner: &Item, copper: &Item) -> bool {
 }
 
 /// Name both objects in canonical order and mark the middle of the gap between them.
+/// Circular sweeps use [`arc_gap_midpoint`]; other copper keeps [`Contour::gap_midpoint`].
 fn violation(kind: Kind, message: String, a: (&str, &Contour), b: (&str, &Contour)) -> Violation {
     let (first, second) = if a.0 <= b.0 { (a, b) } else { (b, a) };
-    let at: Point = first.1.gap_midpoint(second.1);
+    let at: Point = match (first.1.arc_geometry(), second.1.arc_geometry()) {
+        (None, Some(arc)) => arc_gap_midpoint(first.1, arc),
+        (Some(arc), None) => arc_gap_midpoint(second.1, arc),
+        _ => first.1.gap_midpoint(second.1),
+    };
     Violation { kind, message, at, items: vec![first.0.to_owned(), second.0.to_owned()], nets: Vec::new() }
+}
+
+/// Mark the middle of the gap between a hole and a circular copper sweep. The hole core is
+/// its centre or, for a slot, its cap-centre segment; the nearest centreline points are found
+/// by alternating projections between that segment and the sweep, then each is moved out to
+/// its own boundary (drill edge and copper edge). Overlapping boundaries still give the
+/// midpoint of those two edge points, which lies inside the overlap.
+fn arc_gap_midpoint(hole: &Contour, arc: &ArcGeometry) -> Point {
+    let core = hole.vertices();
+    let (a, b) = (as_f64(core[0]), as_f64(core[1]));
+    let mut p = ((a.0 + b.0) / 2., (a.1 + b.1) / 2.);
+    let mut q = nearest_on_arc(arc, p);
+    for _ in 0..8 {
+        p = nearest_on_segment(a, b, q);
+        q = nearest_on_arc(arc, p);
+    }
+    let (dx, dy) = (q.0 - p.0, q.1 - p.1);
+    let length = dx.hypot(dy);
+    if length == 0. {
+        return Point { x_nm: q.0.round() as i64, y_nm: q.1.round() as i64 };
+    }
+    let (ux, uy) = (dx / length, dy / length);
+    let drill = (p.0 + ux * hole.radius, p.1 + uy * hole.radius);
+    let copper = (q.0 - ux * arc.half_width(), q.1 - uy * arc.half_width());
+    Point { x_nm: ((drill.0 + copper.0) / 2.).round() as i64, y_nm: ((drill.1 + copper.1) / 2.).round() as i64 }
+}
+
+/// The point of the sweep's centreline nearest `p`: the radial projection when its angle
+/// lies inside the sweep, otherwise the nearer authored endpoint.
+fn nearest_on_arc(arc: &ArcGeometry, p: (f64, f64)) -> (f64, f64) {
+    let (cx, cy) = arc.center();
+    let (dx, dy) = (p.0 - cx, p.1 - cy);
+    let distance = dx.hypot(dy);
+    if distance > 0. && arc.contains_angle(dy.atan2(dx)) {
+        return (cx + dx / distance * arc.radius(), cy + dy / distance * arc.radius());
+    }
+    let (start, end) = (as_f64(arc.start_point()), as_f64(arc.end_point()));
+    let squared = |t: (f64, f64)| (t.0 - p.0).powi(2) + (t.1 - p.1).powi(2);
+    if squared(start) <= squared(end) { start } else { end }
+}
+
+/// The point of segment `a`–`b` nearest `p`; a degenerate segment is the point `a`.
+fn nearest_on_segment(a: (f64, f64), b: (f64, f64), p: (f64, f64)) -> (f64, f64) {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let length = dx * dx + dy * dy;
+    if length == 0. {
+        return a;
+    }
+    let t = (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / length).clamp(0., 1.);
+    (a.0 + t * dx, a.1 + t * dy)
+}
+
+fn as_f64(point: Point) -> (f64, f64) {
+    (point.x_nm as f64, point.y_nm as f64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::board::arc::{ArcTrack, Direction};
+
+    /// A hole beside a quarter arc is marked in the gap, not at the arc's midpoint.
+    #[test]
+    fn hole_to_arc_marker_lies_in_the_gap() {
+        let at = |x_nm, y_nm| Point { x_nm, y_nm };
+        let arc = ArcTrack {
+            id: Uuid::from_u128(1),
+            layer: Uuid::from_u128(2),
+            width_nm: 200_000,
+            center: at(0, 0),
+            start: at(10_000_000, 0),
+            end: at(0, 10_000_000),
+            direction: Direction::Clockwise,
+        };
+        let copper = Contour::from_arc(ArcGeometry::from_track(&arc).unwrap());
+        let hole = Contour::capsule(at(10_500_000, 0), at(10_500_000, 0), 150_000.);
+        let marker = violation(Kind::HoleToCopper, String::new(), ("arc", &copper), ("hole", &hole)).at;
+        // Drill edge at 10.35 mm, copper edge at 10.1 mm.
+        assert_eq!(marker, at(10_225_000, 0));
+        let slot = Contour::capsule(at(10_500_000, -1_000_000), at(10_500_000, 1_000_000), 150_000.);
+        let marker = violation(Kind::HoleToCopper, String::new(), ("hole", &slot), ("arc", &copper)).at;
+        assert!((marker.x_nm - 10_225_000).abs() <= 2 && marker.y_nm.abs() <= 2, "{marker:?}");
+    }
 }
