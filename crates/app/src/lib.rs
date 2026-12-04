@@ -3120,6 +3120,7 @@ impl PcbApp {
         self.project_file_tick(ctx);
         self.autosave_tick(ctx, now);
         self.poll_remote_screenshots(ctx);
+        self.assistant.poll_chat_events(ctx);
     }
 
     /// Process explicit editor actions before timed Save on a painted pass. The framework

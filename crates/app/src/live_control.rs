@@ -23,13 +23,15 @@ use pcbcraft_engine::{
 };
 use pcbcraft_mcp::{
     Failure,
-    live::{Editor, TOKEN_ENV, call_editor_with_package_commit, check_deferred_version, normalize_request, success_reply},
+    live::{Editor, TOKEN_ENV, call_editor_with_package_commit, check_deferred_version, normalize_request, setup_upload::Upload, success_reply},
 };
 use serde_json::{Value, json};
 
 use crate::{Dialog, PcbApp, window_commands};
 
 mod connection_file;
+#[cfg(test)]
+mod setup_upload_tests;
 #[cfg(windows)]
 pub(crate) use connection_file::restrict_to_user;
 
@@ -71,25 +73,92 @@ enum RequestDecision {
 /// Serialize server cancellation and publication authorization. Never hold this lock while
 /// preparing an edit, publishing it, waiting for a response or talking to the peer.
 #[derive(Default)]
-struct RequestAuthority(Mutex<RequestDecision>);
+struct RequestAuthority {
+    decision: Mutex<RequestDecision>,
+    setup_upload: Mutex<Option<SetupUpload>>,
+}
+
+/// Until the editor accepts a request, the socket may retire its queued body without waiting
+/// for a paint pass. Once admitted, the editor alone releases the reservation after using it.
+enum SetupUpload {
+    Queued(Value, SetupUploadPermit),
+    Admitted { _permit: SetupUploadPermit },
+}
+
+// Both native endpoints share the same editor. Count one expanded request from before the
+// acknowledgment to the last receiver (including a pending Assistant approval or queue slot).
+static SETUP_UPLOAD_BUSY: AtomicBool = AtomicBool::new(false);
+
+struct SetupUploadPermit;
+
+impl SetupUploadPermit {
+    /// Do not queue behind another large request or let it prevent ordinary tool calls.
+    fn acquire() -> Result<Self, Failure> {
+        SETUP_UPLOAD_BUSY
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| Self)
+            .map_err(|_| Failure::new(ErrorCode::Busy, "A large Board Setup request is already in progress"))
+    }
+}
+
+impl Drop for SetupUploadPermit {
+    /// Release capacity on every exit, after the transport and editor let go of the request.
+    fn drop(&mut self) {
+        SETUP_UPLOAD_BUSY.store(false, Ordering::Release);
+    }
+}
 
 impl RequestAuthority {
+    /// Whether this request holds the shared expanded-request budget.
+    fn has_setup_upload(&self) -> bool {
+        self.setup_upload.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some()
+    }
+
+    /// Transfer the queued body once; an expired socket can no longer reclaim it afterward.
+    fn admit_setup_upload(&self) -> Option<Value> {
+        let mut upload = self.setup_upload.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match upload.take()? {
+            SetupUpload::Queued(body, permit) => {
+                *upload = Some(SetupUpload::Admitted { _permit: permit });
+                Some(body)
+            }
+            admitted @ SetupUpload::Admitted { .. } => {
+                *upload = Some(admitted);
+                None
+            }
+        }
+    }
+
+    /// Drop a body the editor never accepted. No paint pass is needed to free its memory or permit.
+    fn retire_queued_setup(&self) {
+        let retired = {
+            let mut upload = self.setup_upload.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if matches!(*upload, Some(SetupUpload::Queued(..))) { upload.take() } else { None }
+        };
+        drop(retired);
+    }
+
+    /// Release the expanded budget after its body is dropped, before the final reply is visible.
+    fn finish_setup_upload(&self) {
+        self.setup_upload.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    }
+
     /// A disconnect or listener stop can cancel only before the editor has acquired the grant.
     fn cancel(&self) {
-        let mut decision = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut decision = self.decision.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if *decision == RequestDecision::Pending {
             *decision = RequestDecision::Cancelled;
         }
     }
 
     fn cancelled(&self) -> bool {
-        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) == RequestDecision::Cancelled
+        *self.decision.lock().unwrap_or_else(std::sync::PoisonError::into_inner) == RequestDecision::Cancelled
     }
 
     /// Sample the deadline under the same lock used by the socket wait, including when its
     /// next poll has not yet run. Only the first decision can authorize publication.
     fn grant_commit(&self, deadline: Instant) -> bool {
-        let mut decision = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut decision = self.decision.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if *decision != RequestDecision::Pending {
             return false;
         }
@@ -104,7 +173,7 @@ impl RequestAuthority {
     /// Pending requests retain the original deadline. Once granted, wait for the editor's
     /// response or actual transport loss instead of abandoning at that deadline.
     fn next_wait(&self, deadline: Instant) -> Option<Duration> {
-        let mut decision = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut decision = self.decision.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         match *decision {
             RequestDecision::Cancelled => None,
             RequestDecision::Committing => Some(ACCEPT_POLL),
@@ -178,10 +247,14 @@ impl Request {
     /// Send the editor's answer. A failure keeps its message in `error` and adds its stable
     /// `code` and `details`. A peer that has already given up is ignored.
     pub(super) fn answer(self, result: Result<Value, Failure>) {
-        let _ = self.reply.try_send(match result {
+        let response = match result {
             Ok(result) => success_reply(&self.body, result),
             Err(failure) => failed_reply(&failure),
-        });
+        };
+        let Request { body, reply, authority, .. } = self;
+        drop(body);
+        authority.finish_setup_upload();
+        let _ = reply.try_send(response);
     }
 }
 
@@ -335,13 +408,20 @@ impl LiveControl {
         if self.stop.load(Ordering::Acquire) {
             return Err("The local MCP connection stopped".to_owned());
         }
-        let request = match self.requests.try_recv() {
+        let mut request = match self.requests.try_recv() {
             Ok(request) => request,
             Err(mpsc::TryRecvError::Empty) => return Ok(None),
             Err(mpsc::TryRecvError::Disconnected) => return Err("The local MCP connection stopped".to_owned()),
         };
-        if !request.expired() {
-            return Ok(Some(request));
+        if !request.expired() && (!request.body.is_null() || request.generation() == self.current()) {
+            if request.body.is_null()
+                && let Some(body) = request.authority.admit_setup_upload()
+            {
+                request.body = body;
+            }
+            if !request.body.is_null() && !request.expired() {
+                return Ok(Some(request));
+            }
         }
         request.answer(Err(Failure::new(ErrorCode::Cancelled, "The live request expired or disconnected before the editor received it")));
         Ok(None)
@@ -931,8 +1011,19 @@ impl PcbApp {
         let verdict = crate::assistant::gate(self.assistant.mode(), &method, command.as_deref(), |command| self.assistant.always_allowed(command));
         match (verdict, command) {
             (crate::assistant::Verdict::Ask, Some(command)) if !request.expired() => {
-                let params = request.body()["params"]["params"].to_string();
-                let detail = if params == "null" { String::new() } else { params.chars().take(300).collect() };
+                let detail = if request.authority.has_setup_upload() {
+                    let params = &request.body()["params"]["params"];
+                    let board = params["board"]
+                        .as_str()
+                        .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                        .map_or_else(|| "the active board".into(), |id| id.to_string());
+                    let revision = params["expected_revision"].as_u64().map_or_else(|| "invalid revision".into(), |n| n.to_string());
+                    let action = if command == pcbcraft_engine::SET_BOARD_SETUP { "Apply as one edit" } else { "Preview without editing" };
+                    format!("{action}: complete Board Setup for {board}, revision {revision}.")
+                } else {
+                    let params = request.body()["params"]["params"].to_string();
+                    if params == "null" { String::new() } else { params.chars().take(300).collect() }
+                };
                 self.assistant.hold(request, command, detail);
                 self.repaint_editors(ctx);
             }
@@ -1165,6 +1256,14 @@ fn deferred_reply(answer: Value, deadline: Instant, command: Option<&str>, wait:
     if answer["code"] == ErrorCode::Cancelled.as_str() && Instant::now() >= deadline { expired_reply(command, wait) } else { answer }
 }
 
+/// Reserve expanded request capacity after authentication and before accepting its body.
+fn receive_setup_upload(peer: &mut craft_control::loopback::Connection, body: &mut Value) -> Result<Option<SetupUploadPermit>, Failure> {
+    let Some(upload) = Upload::from_header(body)? else { return Ok(None) };
+    let permit = SetupUploadPermit::acquire()?;
+    *body = upload.receive(peer)?;
+    Ok(Some(permit))
+}
+
 /// Configure and authenticate one peer before submitting its request to the editor.
 /// Failed authentication, I/O or unexpected trailing input closes only this peer. A full editor
 /// queue gets a busy reply; the single-request exchange never leaves trailing bytes unread.
@@ -1185,10 +1284,28 @@ fn serve_peer(
     let Ok(mut body) = peer.authenticate(token) else {
         return;
     };
+    // Authentication anchors this exchange even while a separate body is in flight.
+    let authenticated_generation = generation.load(Ordering::Acquire);
     if stop.load(Ordering::Acquire) {
         return;
     }
+    let setup = match receive_setup_upload(&mut peer, &mut body) {
+        Ok(setup) => setup,
+        Err(failure) => {
+            let _ = peer.send(&failed_reply(&failure));
+            return;
+        }
+    };
+    if setup.is_some()
+        && (stop.load(Ordering::Acquire)
+            || authenticated_generation != generation.load(Ordering::Acquire)
+            || peer.peer_closed_or_pending_input().unwrap_or(true))
+    {
+        return;
+    }
     if let Err(failure) = normalize_request(&mut body) {
+        drop(body);
+        drop(setup);
         let _ = peer.send(&failed_reply(&failure));
         return;
     }
@@ -1197,16 +1314,18 @@ fn serve_peer(
     let deferred = is_deferred_job(&body);
     let command = body["params"]["command"].as_str().map(str::to_owned);
     let deadline = Instant::now() + budget;
-    // Stamped once authenticated: a request belongs to the generation it arrived in.
-    let generation = generation.load(Ordering::Acquire);
-    let authority = Arc::new(RequestAuthority::default());
-    if send.try_send(Request { body, deadline, reply, generation, authority: authority.clone() }).is_err() {
+    let staged = setup.is_some();
+    let upload = setup.map(|permit| SetupUpload::Queued(std::mem::take(&mut body), permit));
+    let authority = Arc::new(RequestAuthority { setup_upload: Mutex::new(upload), ..RequestAuthority::default() });
+    if let Err(rejected) = send.try_send(Request { body, deadline, reply, generation: authenticated_generation, authority: authority.clone() }) {
+        drop(rejected);
+        authority.finish_setup_upload();
         let _ = peer.send(&json!({"error": "The PCBCraft editor is busy", "code": ErrorCode::Busy.as_str(), "details": {}}));
         return;
     }
     ctx.request_repaint();
     while !stop.load(Ordering::Acquire) {
-        if peer.peer_closed_or_pending_input().unwrap_or(true) {
+        if (staged && authenticated_generation != generation.load(Ordering::Acquire)) || peer.peer_closed_or_pending_input().unwrap_or(true) {
             break;
         }
         let Some(wait) = authority.next_wait(deadline) else {
@@ -1231,6 +1350,7 @@ fn serve_peer(
         }
     }
     authority.cancel();
+    authority.retire_queued_setup();
     ctx.request_repaint();
 }
 
@@ -2343,7 +2463,7 @@ mod copper_tests {
             })
             .expect("preview completes");
         assert_eq!(preview["result"]["merge_tracks"]["changed"], json!(true));
-        assert_eq!(*preview_authority.0.lock().unwrap(), RequestDecision::Pending);
+        assert_eq!(*preview_authority.decision.lock().unwrap(), RequestDecision::Pending);
         assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
         assert_eq!(app.session.revision(), revision);
 
@@ -2352,7 +2472,7 @@ mod copper_tests {
         // publication is refused and board + undo history stay untouched.
         let (req, reply, lost_authority) = request(&app, make_body(revision, false));
         app.start_remote_copper(&ctx, req, false);
-        *lost_authority.0.lock().unwrap() = RequestDecision::Committing;
+        *lost_authority.decision.lock().unwrap() = RequestDecision::Committing;
         let refused = (0..500)
             .find_map(|_| {
                 app.poll_remote_copper(&ctx);
@@ -2385,7 +2505,7 @@ mod copper_tests {
             })
             .expect("live-grant apply completes");
         assert_eq!(applied["result"]["revision"], json!(cur_revision + 1), "{applied}");
-        assert_eq!(*live_authority.0.lock().unwrap(), RequestDecision::Committing);
+        assert_eq!(*live_authority.decision.lock().unwrap(), RequestDecision::Committing);
         assert_eq!(app.session.revision(), cur_revision + 1);
         assert_eq!(app.session.project().unwrap().board_view(target).unwrap().tracks().len(), 1);
         app.session.apply("edit.undo", &Value::Null).unwrap();
@@ -2441,7 +2561,7 @@ mod copper_tests {
         assert_eq!(preview_response["result"]["revision"], json!(cur_rev));
         assert_eq!(preview_response["result"]["merge_tracks"]["dry_run"], json!(true));
         assert_eq!(preview_response["result"]["merge_tracks"]["changed"], json!(true));
-        assert_eq!(*preview_authority.0.lock().unwrap(), RequestDecision::Pending);
+        assert_eq!(*preview_authority.decision.lock().unwrap(), RequestDecision::Pending);
         assert!(Arc::ptr_eq(&cur_snapshot, &app.session.snapshot().unwrap()));
         assert_eq!(app.session.revision(), cur_rev);
 
@@ -2466,7 +2586,7 @@ mod copper_tests {
         let result = &apply_response["result"];
         assert_eq!(result["revision"], json!(cur_rev + 1), "{apply_response}");
         assert_eq!(result["merge_tracks"]["dry_run"], json!(false));
-        assert_eq!(*apply_authority.0.lock().unwrap(), RequestDecision::Committing);
+        assert_eq!(*apply_authority.decision.lock().unwrap(), RequestDecision::Committing);
         for key in ["before", "after", "removed", "reshaped", "locked", "changed"] {
             assert_eq!(result["merge_tracks"][key], preview_response["result"]["merge_tracks"][key], "{key}");
         }
