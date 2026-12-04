@@ -154,6 +154,9 @@ opposite-face copper, so it cannot list opposite-face openings. The land must be
 compound, chamfered, trapezoid and concave lands cannot hold windows yet. Two
 openings must not overlap or touch. Process paste margins and ratios do not
 resize the openings.
+Footprint revision review (`library.preview_footprint_revision` and adoption)
+refuses a revision whose pads list openings, before or after the change, until
+it can describe a change to them.
 
 A definition that uses either list is written as `pcbcraft-footprint/15`,
 which keeps every format 14 feature; footprints without a list keep their
