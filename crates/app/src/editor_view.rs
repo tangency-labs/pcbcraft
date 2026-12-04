@@ -220,6 +220,8 @@ pub(super) struct BoardState {
     pub(super) router_settings_collapsed: bool,
     /// The last design rules check run from this view, with its card and focused finding.
     pub(super) drc: crate::board_drc::Drc,
+    /// A request-local voltage-drop trial and result, tied to this board view.
+    pub(super) voltage_drop: crate::board_voltage_drop::Card,
     /// The view-only ruler and whether its tool is armed.
     pub(super) measure: crate::board_measure::Measure,
     pub(super) draft: Option<crate::board_canvas::Draft>,

@@ -2,13 +2,13 @@
   "format": "pcbcraft-footprint/1",
   "library": "basic-components",
   "id": "sot23",
-  "revision": 4,
+  "revision": 5,
   "name": "SOT-23 (TO-236AB)",
   "license": "MIT OR Apache-2.0",
   "source": {
     "kind": "original",
     "reference": "https://assets.nexperia.com/documents/outline-drawing/SOT23.pdf",
-    "locator": "SOT23 package outline, 12 October 2022, p. 2; original demo lands 0.6 x 0.7 mm, row pitch 2.0 mm, same-side pitch 1.9 mm; original rounded corners, radius 25% of shorter pad dimension; original silk centerlines and pcbcraft-technical-1 reference lettering"
+    "locator": "SOT23 package outline, 12 October 2022, p. 2; original demo lands 0.6 x 0.7 mm, row pitch 2.0 mm, same-side pitch 1.9 mm; original rounded corners, radius 25% of shorter pad dimension; original silk centerlines and pcbcraft-technical-1 reference lettering; revision 5 breaks the body legend around the solder-mask openings"
   },
   "pads": [
     {
@@ -77,23 +77,49 @@
     {
       "points": [
         {
+          "x_nm": -800000,
+          "y_nm": -650000
+        },
+        {
           "x_nm": -1450000,
           "y_nm": -650000
         },
         {
+          "x_nm": -1450000,
+          "y_nm": 200000
+        }
+      ],
+      "closed": false
+    },
+    {
+      "points": [
+        {
+          "x_nm": 800000,
+          "y_nm": -650000
+        },
+        {
           "x_nm": 1450000,
           "y_nm": -650000
         },
         {
           "x_nm": 1450000,
+          "y_nm": 200000
+        }
+      ],
+      "closed": false
+    },
+    {
+      "points": [
+        {
+          "x_nm": -250000,
           "y_nm": 650000
         },
         {
-          "x_nm": -1450000,
+          "x_nm": 250000,
           "y_nm": 650000
         }
       ],
-      "closed": true
+      "closed": false
     },
     {
       "points": [

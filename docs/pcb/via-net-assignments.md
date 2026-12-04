@@ -21,10 +21,15 @@ inherited net class supplies the default diameter and drill, and preset sizes
 must still meet the class limits. Copper the via touches decides
 first: a via on a netted pad stays Automatic. When zones of different nets
 contain the point, or a zone's net is retired, missing or ambiguous, placement
-is refused with the net names and nothing changes; choose the via net in the
-ribbon (or pass `target` to `pcb.add_via`) and place it again. A via outside
-every zone keeps the behavior above. The assignment is intent only: an unfilled
-zone outline makes no copper connection.
+is refused and nothing changes; choose the via net in the ribbon (or pass
+`target` to `pcb.add_via`) and place it again. The refusal names each net with
+its UUID and shows the persistent `target` form filled in with the project and
+board scope, for example
+`{"kind":"persistent","project":"<project>","scope":{"kind":"board","id":"<board>"},"net":"<net>"}`;
+`pcb.add_via` has no `net` parameter. A retired, missing or ambiguous net has no
+current name, because registry records keep none, so it is named by its UUID
+alone. A via outside every zone keeps the behavior above. The assignment is
+intent only: an unfilled zone outline makes no copper connection.
 
 An explicit target survives movement and physical disconnection. It does not
 create copper connections: an assigned island without a pad connection remains
