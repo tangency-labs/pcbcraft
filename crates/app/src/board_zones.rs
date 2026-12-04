@@ -161,7 +161,13 @@ pub(super) fn properties(
 pub(super) fn edit_options(ui: &mut egui::Ui, options: &mut Options, handle: &str, unit: pcbcraft_chrome::units::Unit, source: (u64, bool)) -> bool {
     use crate::board_panels::properties::{discard_zone_length, zone_length};
     ui.label("Priority");
-    let (priority, mut pending) = scalar(ui, ("Priority", &format!("{handle}:priority")), u64::from(options.priority), 1, 1000, source);
+    let (priority, mut pending) = scalar(
+        ui,
+        ("Priority", &format!("{handle}:priority")),
+        u64::from(options.priority),
+        (0, 1000, "Enter a whole priority from 0 to 1000."),
+        source,
+    );
     if let Some(priority) = priority {
         options.priority = priority as u16;
     }
@@ -212,8 +218,7 @@ pub(super) fn edit_options(ui: &mut egui::Ui, options: &mut Options, handle: &st
         ui,
         ("Minimum island area", &format!("{handle}:minimum_island_area")),
         options.min_island_area_nm2,
-        1_000_000_000_000,
-        pcbcraft_engine::board::zones::MAX_ISLAND_AREA_NM2,
+        (12, pcbcraft_engine::board::zones::MAX_ISLAND_AREA_NM2, "Enter an area from 0 to 1000000 mm² in whole square nanometres."),
         source,
     );
     if let Some(area) = area {
@@ -247,11 +252,21 @@ struct Scalar {
 }
 /// Reuse the shared text control for priority and mm² area, preserving exact untouched model values.
 /// Focus-lock Escape belongs to the field so cancellation cannot commit or clear canvas selection.
-fn scalar(ui: &mut egui::Ui, field: (&str, &str), model: u64, scale: u64, max: u64, (revision, retain_hidden): (u64, bool)) -> (Option<u64>, bool) {
+fn scalar(
+    ui: &mut egui::Ui,
+    field: (&str, &str),
+    model: u64,
+    (places, max, invalid_message): (u32, u64, &str),
+    (revision, retain_hidden): (u64, bool),
+) -> (Option<u64>, bool) {
+    use pcbcraft_chrome::units::{format_fixed_u64, parse_fixed_u64};
     let (label, handle) = field;
     let id = ui.scope_id().with(field);
     let pass = ui.ctx().cumulative_pass_nr();
-    let shown = if scale == 1 { model.to_string() } else { format!("{}", model as f64 / scale as f64) };
+    let Some(shown) = format_fixed_u64(model, places) else {
+        ui.label(shell::error("This field's decimal scale is unsupported."));
+        return (None, true);
+    };
     let fresh = || Scalar { text: shown.clone(), revision, model, error: false, edited: false, pass };
     let mut draft = ui
         .data(|d| d.get_temp::<Scalar>(id))
@@ -275,14 +290,7 @@ fn scalar(ui: &mut egui::Ui, field: (&str, &str), model: u64, scale: u64, max: u
         response.surrender_focus();
         draft = fresh();
     } else if (response.lost_focus() || (retain_hidden && !draft.error && !response.has_focus())) && draft.edited && draft.text != shown {
-        let value = draft
-            .text
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|n| n.is_finite() && *n >= 0. && *n <= max as f64 / scale as f64 && (scale != 1 || n.fract() == 0.))
-            .map(|n| (n * scale as f64).round() as u64)
-            .filter(|n| *n <= max);
+        let value = parse_fixed_u64(&draft.text, places).filter(|n| *n <= max);
         if let Some(value) = value {
             result = (value != model).then_some(value);
             draft = fresh();
@@ -291,7 +299,7 @@ fn scalar(ui: &mut egui::Ui, field: (&str, &str), model: u64, scale: u64, max: u
         }
     }
     if draft.error {
-        ui.label(shell::error("Value is outside the supported range."));
+        ui.label(shell::error(invalid_message));
     }
     let pending = draft.edited && draft.text != shown;
     let keep = pending || response.has_focus();

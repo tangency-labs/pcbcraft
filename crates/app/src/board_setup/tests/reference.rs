@@ -401,7 +401,7 @@ fn named_plane_generation_reviews_nondefault_ordinary_options() {
         clearance_nm: Some(350_001),
         thermal_gap_nm: 508_000,
         spoke_width_nm: 275_000,
-        min_island_area_nm2: 125_000_000_000,
+        min_island_area_nm2: 999_999_999_999_999_999,
     };
     let args = json!({"board":f.board,"layer":layer,"expected_revision":revision,"options":options});
     let expected: PlaneZoneReview = serde_json::from_value(rpc(&mut h, PREVIEW_PLANE_ZONE, args.clone()).unwrap()).unwrap();
@@ -439,7 +439,7 @@ fn named_plane_generation_reviews_nondefault_ordinary_options() {
         ("clearance", "Clearance", "0.350001 mm"),
         ("thermal_gap", "Thermal gap", "20 mil"),
         ("spoke_width", "Spoke width", "0.275 mm"),
-        ("minimum_island_area", "Minimum island area", "0.125"),
+        ("minimum_island_area", "Minimum island area", "999999.999999999999"),
     ] {
         replace_option(&mut h, key, label, value);
         tab(&mut h);
@@ -458,7 +458,7 @@ fn named_plane_generation_reviews_nondefault_ordinary_options() {
     assert!(handles(&mut h, &create).is_empty());
     assert!(!handles(&mut h, &preview).iter().any(|row| row["name"] == preview && row["enabled"] == true));
     tab(&mut h);
-    h.get_by_label("Value is outside the supported range.");
+    h.get_by_label("Enter a whole priority from 0 to 1000.");
     h.get_by_label("Zone settings").scroll_to_me();
     h.run();
     named(&mut h, &scope);
@@ -466,10 +466,22 @@ fn named_plane_generation_reviews_nondefault_ordinary_options() {
     assert!(!handles(&mut h, &preview).iter().any(|row| row["name"] == preview && row["enabled"] == true));
     named(&mut h, &scope);
     assert_eq!(h.get_by_role_and_label(egui::Role::TextInput, "Priority").value().as_deref(), Some("1001"));
-    h.get_by_label("Value is outside the supported range.");
+    h.get_by_label("Enter a whole priority from 0 to 1000.");
     replace_option(&mut h, "priority", "Priority", "19");
     tab(&mut h);
+    for invalid in ["1000000.000000000001", "0.0000000000005"] {
+        replace_option(&mut h, "minimum_island_area", "Minimum island area", invalid);
+        tab(&mut h);
+        h.get_by_label("Enter an area from 0 to 1000000 mm² in whole square nanometres.");
+        assert!(!handles(&mut h, &preview).iter().any(|row| row["name"] == preview && row["enabled"] == true));
+        assert_eq!(h.state().session.revision(), revision);
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    }
+    replace_option(&mut h, "minimum_island_area", "Minimum island area", "999999.999999999999");
+    tab(&mut h);
+    assert_eq!(h.get_by_role_and_label(egui::Role::TextInput, "Minimum island area").value().as_deref(), Some("999999.999999999999"));
     preview_click(&mut h);
+    h.get_by_label("Minimum island area: 999999999999999999 nm²");
     h.get_by_label("Create plane zone").scroll_to_me();
     h.run();
     named(&mut h, &create);
