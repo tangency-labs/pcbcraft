@@ -794,6 +794,7 @@ fn finished_covering_zone_does_not_spend_budget_on_box_only_tracks() {
     let request = finished(&s, signal, json!({"below":{"layer":layers[2],"net":nets[0]}}));
     let result = s.execute(CHECK, &request).unwrap();
     assert_eq!(result["reference_copper"]["references"][0]["geometry"]["state"], "incomplete", "{result}");
+    assert_eq!(result["reference_copper"]["references"][0]["geometry"]["findings"], json!([]));
     edit(&mut s, SET_ZONE, json!({"board":board,"zone":second_zone,"points":second_half(10_000_000)}));
 
     // The same covering retained fill cannot patch a real plated circular bore placed exactly
@@ -814,6 +815,30 @@ fn finished_covering_zone_does_not_spend_budget_on_box_only_tracks() {
     assert!((opening["area_nm2"].as_f64().unwrap() - std::f64::consts::PI * 90_000_f64.powi(2)).abs() < 5_000.);
     assert_eq!(missing["bounds_nm"], opening["bounds_nm"]);
     assert_eq!(missing["area_nm2"], opening["area_nm2"]);
+
+    // Open the seam again with the independently measured bore still present at a
+    // different point. Exhaustion must not erase its exact proof or invent another.
+    edit(&mut s, SET_ZONE, json!({"board":board,"zone":second_zone,"points":second_half(11_500_000)}));
+    let fill = s.execute("pcb.refill_zones", &json!({"board":board})).unwrap();
+    assert_eq!(fill["zone_fill"]["result"]["state"], "ready", "{fill}");
+    let request = finished(&s, signal, json!({"below":{"layer":layers[2],"net":nets[0]}}));
+    let result = s.execute(CHECK, &request).unwrap();
+    let row = &result["reference_copper"]["references"][0];
+    assert_eq!(row["geometry"]["state"], "incomplete", "{row}");
+    assert_eq!(row["geometry"]["findings"], json!([opening]), "the bore is proved, not the seam");
+    assert_eq!(row["geometry"]["matching"], json!([]));
+    assert_eq!(row["geometry"]["evidence_truncated"], false);
+    assert_eq!(row["geometry"]["fill_basis"], "ready");
+    assert_eq!(row["geometry"]["net_basis"], cut["geometry"]["net_basis"]);
+    assert_eq!(result["reference_copper"]["fill_generation"], view(&s).completed_zone_fill().unwrap().0);
+    assert_eq!(row["reference"], cut["reference"]);
+    let mut canceled = s.reference_check_job(&request).unwrap();
+    assert!(canceled.step());
+    assert_eq!(canceled.progress().completed, 1);
+    canceled.cancellation().store(true, std::sync::atomic::Ordering::Release);
+    assert!(canceled.take_report().is_none(), "cancellation must suppress even proved physical findings");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(check(&mut s), cut);
 }
 
 /// Adding only reachable ordinary copper outside the projected track must not exhaust the

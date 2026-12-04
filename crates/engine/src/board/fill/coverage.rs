@@ -37,7 +37,8 @@ pub enum State {
     Covered,
     /// The difference contains positive-area material without the required material.
     Uncovered,
-    /// The proof work limit was reached before coverage could be determined.
+    /// The work limit prevented evaluating the entire projection. Native finished-material
+    /// rows may still carry independently proved stock or drill findings, never residual guesses.
     Incomplete,
 }
 
@@ -109,7 +110,7 @@ pub struct Coverage {
     pub projected_bounds_nm: [f64; 4],
     pub findings: Vec<Finding>,
     pub matching: Vec<MatchingComponent>,
-    /// Advisory work or presentation limits omitted witnesses or components from a proved verdict.
+    /// Advisory work or presentation limits omitted witnesses or components; the state describes proof completion.
     pub evidence_truncated: bool,
     /// Present only for finished-material evidence; zone-only serialization is unchanged.
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -742,6 +742,9 @@ fn show_reference(
                     "Expected finished copper is not proven under part of the track"
                 }
                 (CoverageState::Uncovered, _) => "Requested net's zone fill is missing under part of the track",
+                (CoverageState::Incomplete, GeometryMethod::ProjectedTrackCapsuleFinishedMaterial) if !geometry.findings.is_empty() => {
+                    "Coverage work limit reached; only confirmed physical gaps are shown."
+                }
                 (CoverageState::Incomplete, _) => "Coverage work limit reached; no verdict",
             };
             ui.label(label);
@@ -1071,6 +1074,46 @@ mod tests {
         assert_eq!(app.views.active.board.tracks.selected, [a].into());
         assert!(app.views.active.board.reference_check.result.is_some(), "a report published before switching is still current");
         assert_eq!(encode_documents(app.session.snapshot().unwrap()).unwrap(), bytes);
+    }
+
+    /// The real row renderer presents an incomplete finished-material proof and still
+    /// offers a locator for a confirmed bore, without presenting any uncertain range.
+    #[test]
+    fn incomplete_finished_row_keeps_only_the_reported_physical_locator() {
+        use egui_kittest::{Harness, kittest::Queryable};
+
+        let app = crate::tests::fill_harness();
+        let session = &app.state().session;
+        let board = session.project().unwrap().boards().next().unwrap();
+        let zone = &board.zones()[0];
+        let bounds = [9_910_000., 9_910_000., 10_090_000., 10_090_000.];
+        let row = ResultRow {
+            side: Side::Above,
+            reference: ReferenceTarget { layer: zone.layer, net: zone.net },
+            evidence: Evidence::Evaluated {
+                geometry: Coverage {
+                    method: GeometryMethod::ProjectedTrackCapsuleFinishedMaterial,
+                    state: CoverageState::Incomplete,
+                    projected_bounds_nm: [1_875_000., 1_875_000., 18_125_000., 18_125_000.],
+                    findings: vec![pcbcraft_engine::board::fill::coverage::Finding {
+                        kind: FindingKind::DrillOpening { object: "fixture bore".into() },
+                        bounds_nm: bounds,
+                        area_nm2: Some(std::f64::consts::PI * 90_000_f64.powi(2)),
+                    }],
+                    matching: vec![],
+                    evidence_truncated: false,
+                    fill_basis: Some(FillBasis::Ready),
+                    net_basis: Some(NetBasis::LegacyLiveSchematic),
+                },
+            },
+        };
+        let mut h = Harness::new_ui_state(|ui, focus| show_reference(ui, board, &row, "reference_copper", &|_| "GND".into(), focus), None);
+        h.run();
+        h.get_by_label("Coverage work limit reached; only confirmed physical gaps are shown.");
+        assert!(h.query_by_label("Show expected-copper deficit").is_none());
+        h.get_by_label("Show drill opening · fixture bore").click();
+        h.run();
+        assert_eq!(*h.state(), Some(Location { bounds_nm: bounds, layer: zone.layer, zone: None, marker: Marker::Finding }));
     }
 
     /// Equal counts (or equal numeric IDs from different namespaces) cannot stand in for a group.

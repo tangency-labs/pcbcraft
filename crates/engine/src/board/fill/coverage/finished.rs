@@ -58,8 +58,9 @@ pub(in crate::board) fn analyze(
         Ok(()) => Ok(report),
         Err(Stop::WorkLimit) => {
             budget.sample().map_err(Stop::message)?;
-            report.findings.clear();
-            report.evidence_truncated = false;
+            // A completed stock/drill subtraction is proof independent of any
+            // later copper candidate. The remainder is not a proved deficit.
+            report.findings.retain(|finding| matches!(finding.kind, FindingKind::OutsideStock | FindingKind::DrillOpening { .. }));
             Ok(report)
         }
         Err(error) => Err(error.message()),
@@ -76,7 +77,7 @@ struct Projection<'a> {
 /// contributes its own deficit witness. Only query ordinary copper if enclosing retained zones
 /// leave a residual in the stock outside every bore. If ordinary candidate collection hits
 /// its bound, the already collected retained islands can still prove the whole residual;
-/// a partial result cannot diagnose a gap. Attribution cannot spend the proof budget.
+/// a partial residual cannot diagnose a copper gap. Attribution cannot spend the proof budget.
 fn prove(
     view: BoardView<'_>,
     geometry: &BoardGeometry,
