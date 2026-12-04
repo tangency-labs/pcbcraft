@@ -1262,6 +1262,47 @@ fn net_appearance_commands_are_version_one_catalog_additions() {
     assert_ne!(catalog_revision(&without), catalog_revision(commands));
 }
 
+/// Discovery marks exactly the commands the session's scope refuses with `"allowed": false`
+/// (#874), in the detailed and compact lists and in `describe_command`, and `allowed_only`
+/// leaves them out. A read-only session refuses `pcb.refill_zones` and admits a netlist export;
+/// an edit session marks neither, so its descriptors stay identical to the catalog.
+#[test]
+fn discovery_marks_commands_the_session_scope_refuses() {
+    use pcbcraft_engine::{REFILL_ZONES, SessionScope};
+    let read = "project.export_netlist";
+    for scope in [SessionScope::ReadOnly, SessionScope::Edit] {
+        let mut editor = Session::default();
+        editor.apply("project.new", &json!({"name":"Scope fixture"})).unwrap();
+        let mut s = Server::new(Box::new(Headless::with_scope(scope, editor.snapshot())));
+        let refused = scope == SessionScope::ReadOnly;
+        for detail in [true, false] {
+            let listed = call(&mut s, "list_commands", json!({"detail":detail}));
+            assert_eq!(listed["structuredContent"]["scope"], scope.as_str());
+            let commands = body(&listed);
+            let commands = commands.as_array().unwrap();
+            let find = |id: &str| commands.iter().find(|command| command["id"] == id).unwrap().clone();
+            assert_eq!(find(REFILL_ZONES).get("allowed"), refused.then_some(&json!(false)), "detail {detail}");
+            assert!(find(read).get("allowed").is_none(), "detail {detail}");
+            for command in commands {
+                let admitted = scope.admits(command["id"].as_str().unwrap());
+                assert_eq!(command.get("allowed").is_none(), admitted, "{command}");
+            }
+            let allowed = body(&call(&mut s, "list_commands", json!({"detail":detail,"allowed_only":true})));
+            let allowed = allowed.as_array().unwrap();
+            assert!(allowed.iter().all(|command| command.get("allowed").is_none()));
+            assert_eq!(allowed.len(), commands.iter().filter(|command| command.get("allowed").is_none()).count());
+            assert_eq!(allowed.iter().any(|command| command["id"] == REFILL_ZONES), !refused);
+            assert!(allowed.iter().any(|command| command["id"] == read));
+        }
+        let described = call(&mut s, "describe_command", json!({"command":REFILL_ZONES}));
+        assert_eq!(body(&described).get("allowed"), refused.then_some(&json!(false)));
+        assert_eq!(described["structuredContent"], json!({"scope":scope.as_str()}));
+        assert!(body(&call(&mut s, "describe_command", json!({"command":read}))).get("allowed").is_none());
+        let executed = call(&mut s, "execute", json!({"command":REFILL_ZONES,"params":{}}));
+        assert_eq!(executed["structuredContent"]["error"]["code"] == "out_of_scope", refused, "{executed}");
+    }
+}
+
 /// Discovery and inspection expose the same immutable scope. Both return modes refuse the
 /// edit as a coded tool failure, and the same connection remains able to read afterwards.
 #[test]

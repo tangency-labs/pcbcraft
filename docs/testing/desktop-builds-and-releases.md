@@ -1,9 +1,9 @@
 # Desktop builds and releases
 
 Run **Desktop preview packages** from GitHub Actions once the workflow is on
-the default branch. It builds the selected revision on three native runners in
-parallel and uploads temporary workflow artifacts. The nightly and release
-jobs reuse this build.
+the default branch. It builds the selected revision on three Blacksmith runners
+in parallel and uploads temporary workflow artifacts. The Nightly and stable
+release workflows reuse the same packaging jobs.
 
 | Target | Package |
 | --- | --- |
@@ -34,29 +34,27 @@ from the app bundle.
 
 ## Nightlies
 
-The daily CI run scheduled for 06:23 UTC builds Nightly desktop packages on
-Blacksmith runners for Linux, Windows and macOS. The packages build from `main`
-alongside the platform checks for the same commit. To build a Nightly on demand,
-choose **Actions → CI → Run workflow** and select `main`. Download the
-`pcbcraft-nightly-<commit>-<platform>` artifacts from the CI run within 14 days.
+The **PCBcraft Nightly** workflow runs daily at 06:23 UTC and builds desktop
+packages from `main` on Blacksmith runners for Linux, Windows and macOS.
+To start it manually, open [PCBcraft Nightly in Actions](https://github.com/tangency-labs/pcbcraft/actions/workflows/nightly.yml),
+click **Run workflow**, select `main`, and click the green **Run workflow** button.
+GitHub shows the button to users with write access. The
+`pcbcraft-nightly-<commit>-<platform>` artifacts are available on the run for 14 days.
 The app bar shows the version and Git's abbreviated commit hash, for example
 `v0.1.1 nightly (a1b2c3d)`. Manual preview artifacts are also available for
 selected revisions.
 
-When all checks and all three platform package builds succeed and the commit
-is still at the tip of `main`, CI updates the rolling
+When all three platform package builds and their checksum checks succeed and
+the commit is still at the tip of `main`, the workflow updates the rolling
 [Nightly prerelease](https://github.com/tangency-labs/pcbcraft/releases/tag/nightly).
-Its notes link to the tested commit's CI run, the packages and their
-combined checksums. The page stays at the same address as the `nightly` tag
-moves forward. Nightly is marked as a prerelease so GitHub's Latest release
-continues to point to a stable version.
-Nightly RPMs and DEBs use a package revision tied to the CI run. The final
+Full platform tests run separately in CI. The run summary records whether
+publication succeeded or was skipped because `main` moved. The release notes
+link to the build run, packages and combined checksums. GitHub's Latest release
+continues to point to a stable version as the rolling `nightly` tag moves forward.
+Nightly RPMs and DEBs use a package revision tied to the Nightly run. The final
 release of the same workspace version has a higher package revision.
 
 ## Prepare a release
-
-Stable desktop release packages use the same Blacksmith runners as Nightly.
-Standalone desktop previews use GitHub-hosted runners.
 
 See [Releasing PCBcraft](../releasing.md) for workspace versioning, release
 branch qualification, and GitHub draft publication.

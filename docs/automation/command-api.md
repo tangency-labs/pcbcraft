@@ -5,6 +5,9 @@
 `list_commands` returns full command descriptors, including titles, summaries
 and parameter schemas, as its first text part. Use `detail: false` for a
 compact list of command IDs, opening summary sentences and window scopes.
+In a headless session, a command its scope refuses also carries
+`"allowed": false`, and `allowed_only: true` leaves those commands out; see
+[read-only sessions](headless-mcp.md).
 The built-in Assistant requests the compact list to stay within its tool
 output limit and uses `describe_command` to get an individual command's full
 descriptor. Builds from before the `detail` option was added reject that
@@ -207,6 +210,13 @@ edit reports `stale_revision`; a malformed revision is `invalid_params`. The rea
 query keeps its existing `stale` plan outcome for otherwise valid requests. The
 part and library document revisions that some window commands take are reported
 as `unavailable` when stale, for now.
+
+The project `revision` that results report and `expected_revision` checks is local
+to one session: a counter that advances with that session's edits and project
+lifecycle steps such as opening and closing a project. It is not saved with the
+project and never goes back, so two sessions can report different revisions for
+the same saved file. Use it only to order edits within one
+session; it does not identify a saved project version across sessions.
 At direct command and live control dispatch, catalog validation treats omitted
 or null parameters as an empty map; required keys still apply. Other non-object
 parameter values reaching that validation are `invalid_params`. At the outer

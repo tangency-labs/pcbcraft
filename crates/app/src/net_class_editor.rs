@@ -982,14 +982,15 @@ impl PcbApp {
         let primary = edit.primary();
         let valid = edit.can_apply();
         let mut actions = None;
-        let action = pcbcraft_chrome::catalog::settings_form_width(ctx, "Rules", 800., primary, current && valid, |ui| {
-            form::body(ui, |ui| {
-                egui::ScrollArea::vertical().id_salt("class_rule_body").auto_shrink([false, false]).show(ui, |ui| {
-                    pcbcraft_chrome::workspace::describe_scroll_viewport(ui);
-                    actions = Some(edit.show(ui, current, color_board));
+        let action =
+            pcbcraft_chrome::catalog::settings_form_width(ctx, crate::dialog_target!("rules"), "Rules", 800., primary, current && valid, |ui| {
+                form::body(ui, |ui| {
+                    egui::ScrollArea::vertical().id_salt("class_rule_body").auto_shrink([false, false]).show(ui, |ui| {
+                        pcbcraft_chrome::workspace::describe_scroll_viewport(ui);
+                        actions = Some(edit.show(ui, current, color_board));
+                    });
                 });
             });
-        });
         if action.close {
             return;
         }

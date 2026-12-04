@@ -321,9 +321,10 @@ fn outline_validates_simple_bounded_polygons() {
         .is_ok()
     );
 }
-/// Anchored splits preserve the zone's branch, while merges retain a visible retired target.
+/// Anchored splits preserve the zone's branch, and a merge moves the zone to the merged net in
+/// the same undoable edit (#853). The source stays retired with that recorded successor.
 #[test]
-fn zone_identity_follows_anchored_split_and_reports_merge() {
+fn zone_identity_follows_anchored_split_and_merge_successor() {
     let mut s = fixture();
     edit(&mut s, PLACE_RESISTOR, json!({"x_nm":75_000_000,"y_nm":0})).unwrap();
     let pins: Vec<_> = s.project().unwrap().symbols().iter().map(|symbol| json!({"symbol":symbol.id(),"terminal":"1"})).collect();
@@ -337,15 +338,27 @@ fn zone_identity_follows_anchored_split_and_reports_merge() {
     assert_eq!(s.project().unwrap().board.zones[0].net, original);
     assert_eq!(s.project().unwrap().zone_net_state(original), "active");
     assert!(s.project().unwrap().net_registry.records.iter().any(|r| r.id != original && matches!(r.state, State::Active {})));
+    let before_merge = s.snapshot().unwrap();
+    let split = encode_documents(before_merge.clone()).unwrap();
     edit(&mut s, CONNECT_PINS, json!({"from":pins[1],"to":pins[2]})).unwrap();
     let p = s.snapshot().unwrap();
-    assert_eq!(p.board.zones[0].net, original);
+    let merged = p.board.zones[0].net;
+    assert_ne!(merged, original);
     assert_eq!(p.zone_net_state(original), "retired");
-    assert_eq!(p.inspect_zones()[0]["net_state"], "retired");
+    assert!(matches!(&p.net_registry.record(original).unwrap().state, State::Retired { successors, .. } if successors == &vec![merged]));
+    assert_eq!(p.zone_net_state(merged), "active");
+    assert_eq!(p.inspect_zones()[0]["net_state"], "active");
     let docs = encode_documents(p).unwrap();
     let reopened = decode_documents(&docs).unwrap();
-    assert_eq!(reopened.zone_net_state(original), "retired");
+    assert_eq!(reopened.board.zones[0].net, merged);
     assert_eq!(encode_documents(reopened).unwrap(), docs);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(s.project().unwrap().board.zones[0].net, original);
+    assert!(Arc::ptr_eq(&s.snapshot().unwrap().board, &before_merge.board), "Undo restores the earlier board itself");
+    assert_eq!(s.project().unwrap().net_registry, before_merge.net_registry);
+    crate::board::net_successors::assert_restored_documents(&encode_documents(s.snapshot().unwrap()).unwrap(), &split);
+    s.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), docs);
 }
 /// Losing every stored anchor exposes ambiguity on the zone instead of choosing either branch.
 #[test]
@@ -369,6 +382,13 @@ fn ambiguous_zone_target_remains_explicit_and_undoable() {
     let p = s.snapshot().unwrap();
     assert_eq!(p.board.zones[0].net, net);
     assert_eq!(p.zone_net_state(net), "ambiguous");
+    // The finding text names the unresolved source and every current candidate.
+    let State::Ambiguous { branches, .. } = p.net_registry.record(net).unwrap().state.clone() else { panic!("expected an ambiguous source") };
+    assert_eq!(branches.len(), 2);
+    let detail = p.inactive_net_detail(net);
+    for id in std::iter::once(net).chain(branches.iter().copied()) {
+        assert!(detail.contains(&id.to_string()), "{detail}");
+    }
     let docs = encode_documents(p).unwrap();
     let reopened = decode_documents(&docs).unwrap();
     assert_eq!(reopened.zone_net_state(net), "ambiguous");
@@ -376,6 +396,52 @@ fn ambiguous_zone_target_remains_explicit_and_undoable() {
     assert_eq!(s.project().unwrap().zone_net_state(net), "active");
     s.apply("edit.redo", &Value::Null).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), docs);
+}
+
+/// Resolving an ambiguity retires the chosen branch's provisional identity with the resolved
+/// source as its successor; zones on that branch move to the source in the same undoable edit,
+/// and zones on the other branch keep their live identity.
+#[test]
+fn resolving_an_ambiguity_moves_provisional_branch_zones_to_the_source() {
+    let mut s = fixture();
+    let params = add_params(&s);
+    let layer = params["layer"].clone();
+    edit(&mut s, ADD_ZONE, params).unwrap();
+    let net = s.project().unwrap().board.zones[0].net;
+    for x in [75_000_000, 100_000_000, 125_000_000] {
+        edit(&mut s, PLACE_RESISTOR, json!({"x_nm":x,"y_nm":0})).unwrap();
+    }
+    let pins: Vec<_> = s.project().unwrap().symbols().iter().map(|symbol| json!({"symbol":symbol.id(),"terminal":"1"})).collect();
+    for (from, to) in [(0, 2), (2, 3), (0, 4), (4, 5)] {
+        edit(&mut s, CONNECT_PINS, json!({"from":pins[from],"to":pins[to]})).unwrap();
+    }
+    let selection = crate::selection::Selection {
+        symbols: [pins[0]["symbol"].as_str().unwrap().into(), pins[1]["symbol"].as_str().unwrap().into()].into(),
+        ..Default::default()
+    };
+    edit(&mut s, crate::DELETE_ITEMS, json!({"items":selection})).unwrap();
+    let State::Ambiguous { branches, .. } = s.project().unwrap().net_registry.record(net).unwrap().state.clone() else {
+        panic!("expected an ambiguous source")
+    };
+    for (offset, branch) in branches.iter().enumerate() {
+        let shift = 20_000_000 * (offset as i64 + 1);
+        let points: Vec<_> = points().into_iter().map(|p| Point { x_nm: p.x_nm + shift, ..p }).collect();
+        edit(&mut s, ADD_ZONE, json!({"layer":layer,"points":points,"net":branch})).unwrap();
+    }
+    let ambiguous = encode_documents(s.snapshot().unwrap()).unwrap();
+    edit(&mut s, crate::nets::RESOLVE_AMBIGUITY, json!({"net":net,"anchor":pins[2]})).unwrap();
+    let p = s.snapshot().unwrap();
+    let retired: Vec<_> = branches.iter().copied().filter(|branch| p.zone_net_state(*branch) == "retired").collect();
+    assert_eq!(retired.len(), 1);
+    let kept = branches.iter().copied().find(|branch| !retired.contains(branch)).unwrap();
+    let mut nets: Vec<_> = p.board.zones.iter().map(|zone| zone.net).collect();
+    nets.sort();
+    let mut expected = vec![net, net, kept];
+    expected.sort();
+    assert_eq!(nets, expected);
+    assert!(nets.iter().all(|id| p.zone_net_state(*id) == "active"));
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), ambiguous);
 }
 
 /// The cap is enforced on the transaction boundary, preserving the last accepted snapshot.
