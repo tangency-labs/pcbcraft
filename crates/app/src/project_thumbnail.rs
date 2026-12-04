@@ -2,6 +2,8 @@
 use egui::{Painter, Rect};
 use pcbcraft_engine::Project;
 
+#[cfg(not(target_arch = "wasm32"))]
+mod cache;
 mod layout;
 
 /// Cached presentation from one saved project snapshot. Preparation never opens a session.
@@ -17,10 +19,22 @@ impl Thumbnail {
     /// Use the first populated board in saved order. Unsupported 3D geometry falls back to
     /// layout, and projects without usable board content retain their schematic preview.
     pub(crate) fn new(project: &Project) -> Option<Self> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let cache = project.boards().find(|board| layout::has_content(*board)).and_then(|_| cache::Cache::for_project(project));
         for board in project.boards().filter(|board| layout::has_content(*board)) {
             #[cfg(not(target_arch = "wasm32"))]
-            if let Some(preview) = crate::render_workspace::Thumbnail::new(board) {
-                return Some(Self::ThreeD(preview));
+            {
+                if let Some(image) = cache.as_ref().and_then(|cache| cache.get(board.target.board)) {
+                    return Some(Self::ThreeD(crate::render_workspace::Thumbnail::from_pixels(image)));
+                }
+                if let Some(preview) = crate::render_workspace::Thumbnail::new(board) {
+                    if let Some(cache) = &cache
+                        && let Some(image) = preview.pixels_for_cache()
+                    {
+                        cache.put(board.target.board, &image);
+                    }
+                    return Some(Self::ThreeD(preview));
+                }
             }
             if let Some(preview) = layout::Thumbnail::new(board) {
                 return Some(Self::Layout(preview));

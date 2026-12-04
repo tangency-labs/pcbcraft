@@ -46,11 +46,28 @@ impl fmt::Debug for Thumbnail {
 }
 
 impl Thumbnail {
+    /// The fixed raster dimensions shared by Home's persistent image cache.
+    pub(crate) const IMAGE_SIZE: [usize; 2] = SIZE;
+
     /// Prepare a still from an addressed immutable board on a preview worker. Missing or invalid
     /// stock, scene errors, and oversized inputs yield no image so Home can try the layout.
     pub(crate) fn new(board: BoardView<'_>) -> Option<Self> {
         let pixels = Self::build(board).map_err(|error| log::debug!("3D project thumbnail unavailable: {error}")).ok()?;
         Some(Self(Mutex::new(Picture::Pixels(pixels))))
+    }
+
+    /// Adopt a validated still loaded from the persistent Home cache.
+    pub(crate) fn from_pixels(image: ColorImage) -> Self {
+        Self(Mutex::new(Picture::Pixels(image)))
+    }
+
+    /// Copy worker-owned pixels before the card uploads them to the GPU.
+    pub(crate) fn pixels_for_cache(&self) -> Option<ColorImage> {
+        let image = self.0.lock().ok()?;
+        match &*image {
+            Picture::Pixels(pixels) => Some(pixels.clone()),
+            Picture::Texture(_) => None,
+        }
     }
 
     /// Preserve the geometry provider or preview budget failure for diagnostics.
@@ -348,10 +365,17 @@ mod tests {
         let paths: Vec<String> = serde_json::from_str(&paths).unwrap();
         for (index, path) in paths.iter().enumerate() {
             let project = pcbcraft_storage::preview(std::path::Path::new(path)).unwrap();
-            let board = project.boards().next().unwrap();
             let started = std::time::Instant::now();
-            let image = Thumbnail::build(board).unwrap_or_else(|error| panic!("{path}: {error}"));
-            eprintln!("{path}: 3D {:?}, {} pixels", started.elapsed(), image.pixels.len());
+            let first = crate::project_thumbnail::Thumbnail::new(&project).unwrap();
+            let first_elapsed = started.elapsed();
+            let crate::project_thumbnail::Thumbnail::ThreeD(first) = first else { panic!("{path}: no 3D thumbnail") };
+            let image = first.pixels_for_cache().unwrap();
+            let started = std::time::Instant::now();
+            let second = crate::project_thumbnail::Thumbnail::new(&project).unwrap();
+            let second_elapsed = started.elapsed();
+            let crate::project_thumbnail::Thumbnail::ThreeD(second) = second else { panic!("{path}: cache did not return 3D") };
+            assert_eq!(image, second.pixels_for_cache().unwrap());
+            eprintln!("{path}: first {:?}, cached {:?}", first_elapsed, second_elapsed);
             if let Some(dir) = std::env::var_os("PCBCRAFT_THUMBNAIL_TEST_DIR") {
                 let file = std::path::PathBuf::from(dir).join(format!("recent-{index}.png"));
                 let rgba: Vec<_> = image.pixels.iter().flat_map(|color| color.to_array()).collect();

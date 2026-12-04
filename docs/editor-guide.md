@@ -28,7 +28,8 @@ so recent projects are desktop-only. Home does not automatically reopen a projec
 **Example projects** shows the bundled demos, the sensor node and the dual LED
 flasher described in [`examples/`](../examples/README.md), with a schematic
 preview and a one-line description. Home previews prefer a 3D board view when
-available, then a populated PCB layout, then the schematic. They are built into the app, so they open
+available, then a populated PCB layout, then the schematic. Desktop 3D thumbnails
+are cached on disk for later launches and regenerate when the project changes. They are built into the app, so they open
 offline on desktop and in the browser. Clicking a card opens a fresh, unsaved
 copy, after the usual unsaved-changes question if the open project has edits.
 Opening it starts clean, so browsing or closing it requires no save. After an
