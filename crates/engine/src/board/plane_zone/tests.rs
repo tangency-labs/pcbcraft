@@ -401,6 +401,14 @@ fn strict_outline_refuses_missing_open_touching_and_invalid_stock() {
     drawing(&mut s, &crossing, true);
     let args = params(&s, layer, Options::default());
     assert!(refuses(&mut s, PREVIEW_PLANE_ZONE, &args).to_string().contains("Invalid Board Outline"));
+    s.apply("edit.undo", &Value::Null).unwrap();
+    // A single self-crossing contour with nonzero signed area passes the pairwise ambiguity
+    // check, which only compares different contours, and the single-region union path.
+    let bowtie = [[0, 0], [6_000_000, 4_000_000], [0, 4_000_000], [4_000_000, 0]];
+    drawing(&mut s, &bowtie, true);
+    let args = params(&s, layer, Options::default());
+    let diagnostic = refuses(&mut s, PREVIEW_PLANE_ZONE, &args).to_string();
+    assert!(diagnostic.contains("Invalid Board Outline") && diagnostic.contains("cross or touch"), "{diagnostic}");
 }
 
 /// Add an explicit region through the ordinary paths, including optional authored holes.

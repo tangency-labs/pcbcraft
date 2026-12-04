@@ -11,7 +11,7 @@ fn fixture() -> (PcbApp, egui::Context, BoardTarget, Value) {
     let board = app.session.project().unwrap().board_target().unwrap();
     let edit = |session: &mut Session, command, mut params: Value| {
         params["expected_revision"] = json!(session.revision());
-        session.apply(command, &params).unwrap();
+        session.apply(command, &params).unwrap_or_else(|error| panic!("{command}: {error}"));
     };
     edit(&mut app.session, INITIALIZE_BOARD_SETUP, json!({"board":board.board,"copper_layers":2}));
     for x in [0, 25_400_000] {

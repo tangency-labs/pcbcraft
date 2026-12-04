@@ -2581,7 +2581,12 @@ const CATALOG: &[Command] = &[
             EXPECTED_REVISION,
             Param { name: "layer", required: true, summary: "Reviewed copper layer UUID", kind: ParamKind::DrawingId },
             Param { name: "options", required: false, summary: "Identical zone options to the reviewed preview", kind: ParamKind::ZoneOptions },
-            Param { name: "acceptance", required: true, summary: "Exact acceptance digest from pcb.preview_plane_zone", kind: ParamKind::Text },
+            Param {
+                name: "acceptance",
+                required: true,
+                summary: "Exact acceptance digest from pcb.preview_plane_zone",
+                kind: ParamKind::LibraryDigest,
+            },
         ],
     },
     Command {

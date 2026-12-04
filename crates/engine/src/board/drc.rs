@@ -17,7 +17,7 @@ use super::{
     view::BoardView,
 };
 use crate::{CommandError, Session, schematic::Point};
-use pcbcraft_geometry::planar::Regions;
+use pcbcraft_geometry::{planar::Regions, substrate};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -1107,6 +1107,19 @@ impl BoardView<'_> {
         if !outline.ambiguous.is_empty() {
             return Err("The Board Outline has touching or crossing contours. Separate them before generating a full-board zone.".into());
         }
+        // The ambiguity check only compares different contours, and a single self-crossing
+        // contour keeps a nonzero signed area, so the material union alone cannot catch it.
+        // The substrate contour validator rejects self-crossings and doubled-back edges while
+        // still accepting simple, nested and disjoint stock contours.
+        let paths: Vec<_> = outline
+            .polygons
+            .iter()
+            .map(|polygon| substrate::OutlinePath {
+                points: polygon.iter().map(|point| substrate::BoardPoint([point.x_nm, point.y_nm])).collect(),
+                closed: true,
+            })
+            .collect();
+        substrate::outline_contours(&paths).map_err(|error| format!("Invalid Board Outline: {error}"))?;
         let (stock, _) = outline.closed_material().map_err(|error| format!("Invalid Board Outline: {error}"))?;
         if stock.is_empty() {
             return Err("Draw a closed Board Outline before generating a full-board zone.".into());
