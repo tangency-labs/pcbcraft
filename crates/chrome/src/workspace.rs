@@ -1172,6 +1172,15 @@ pub fn layer_choice<T: Copy + PartialEq>(ui: &mut Ui, label: &str, value: &mut T
     let selected = options.iter().find(|(option, _, _)| option == value);
     let selected_name = selected.map_or("Layer", |(_, name, _)| *name);
     let mut response = solidcraft_ui_kit::bounded_dropdown_menu(ui, label, "", ui.available_width(), |ui| {
+        // The toolkit caps the popup at the trigger width; widen it to the longest row, within the
+        // viewport, so a long authored name is not cut in the open list.
+        let longest = options.iter().map(|(_, name, _)| ui.painter().layout_job(layer_choice_label(ui, name)).size().x).fold(0.0_f32, f32::max);
+        let room = (ui.ctx().content_rect().width() - Tokens::get().space_24 * 2.0).max(0.0);
+        let row_width = (longest + ui.spacing().button_padding.x * 2.0).min(room);
+        if row_width > ui.max_rect().width() {
+            ui.set_max_width(row_width);
+            ui.set_min_width(row_width);
+        }
         describe_scroll_viewport(ui);
         for (option, name, color) in options {
             let text = layer_choice_label(ui, name);
