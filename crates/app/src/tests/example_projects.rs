@@ -58,7 +58,7 @@ fn opening_an_example_gives_an_unsaved_copy_that_save_asks_to_place() {
     assert!(!h.state().home);
     assert!(matches!(h.state().dialog, Dialog::None));
     assert_eq!(h.state().session.project().unwrap().name, "Sensor node · MCU and I²C");
-    assert!(h.state().files.dirty(&h.state().session));
+    assert!(!h.state().files.dirty(&h.state().session));
     assert!(!h.state().files.has_location(&h.state().session));
     assert_eq!(h.state().file_notice.as_deref(), Some(example_projects::notice()));
     let files = h.state().files.inspect(&h.state().session);
@@ -72,6 +72,8 @@ fn opening_an_example_gives_an_unsaved_copy_that_save_asks_to_place() {
     let refused = h.state_mut().run_window_command(&ctx, "file.save", &json!({})).unwrap_err();
     assert!(refused.contains("hasn't been saved"), "{refused}");
 
+    h.state_mut().run("project.rename", &json!({"name":"My edited sensor node"}));
+    assert!(h.state().files.dirty(&h.state().session));
     let copy = h.state().session.snapshot().unwrap();
     h.state_mut().files.use_stand_in();
     h.state_mut().save_project_file(None, &ctx);
@@ -85,8 +87,11 @@ fn opening_an_example_gives_an_unsaved_copy_that_save_asks_to_place() {
     assert!(!h.state().files.dirty(&h.state().session));
     assert!(h.state().files.has_location(&h.state().session));
     let saved = pcbcraft_storage::open(&output).unwrap();
-    assert_eq!(saved.name, "Sensor node · MCU and I²C");
+    assert_eq!(saved.name, "My edited sensor node");
     crate::tests::assert_same_content(&copy, &saved);
+    assert_eq!(example_projects::find("sensor-node").unwrap().decode().unwrap().name, "Sensor node · MCU and I²C");
+    h.state_mut().run("edit.undo", &json!({}));
+    assert!(h.state().files.dirty(&h.state().session), "Undo after saving differs from the saved user copy");
 }
 
 /// Over unsaved work an example card asks first: Cancel keeps the project and Home, and Don't
@@ -99,7 +104,17 @@ fn reopening_an_example_over_edits_asks_then_restores_the_original() {
     finish_file(&mut h);
     let original = example_projects::find("dual-led").unwrap().decode().unwrap();
     crate::tests::assert_same_content(&original, &h.state().session.snapshot().unwrap());
+    assert!(!h.state().files.dirty(&h.state().session));
+    h.state_mut().run_window_command(&ctx, "file.open_example", &json!({"example":"sensor-node"})).unwrap();
+    finish_file(&mut h);
+    h.state_mut().run_window_command(&ctx, "file.open_example", &json!({"example":"dual-led"})).unwrap();
+    finish_file(&mut h);
     h.state_mut().run("project.rename", &json!({"name": "Edited flasher"}));
+    assert!(h.state().files.dirty(&h.state().session));
+    h.state_mut().run("edit.undo", &json!({}));
+    assert!(!h.state().files.dirty(&h.state().session));
+    h.state_mut().run("edit.redo", &json!({}));
+    assert!(h.state().files.dirty(&h.state().session));
     let edited = h.state().session.snapshot().unwrap();
     assert_eq!(edited.name, "Edited flasher");
 
@@ -123,7 +138,7 @@ fn reopening_an_example_over_edits_asks_then_restores_the_original() {
     assert!(!Arc::ptr_eq(&reopened, &edited));
     assert_eq!(reopened.name, "Dual LED · transistor flasher");
     crate::tests::assert_same_content(&original, &reopened);
-    assert!(h.state().files.dirty(&h.state().session));
+    assert!(!h.state().files.dirty(&h.state().session));
     assert!(!h.state().files.has_location(&h.state().session));
 }
 
