@@ -227,6 +227,7 @@ enum ParamKind {
     TrackPath,
     PreviousRoute,
     TrackWidth,
+    TrackId,
     TrackIds,
     LayerChanges,
     TrackEnds,
@@ -437,6 +438,7 @@ impl ParamKind {
                 }})
             }
             Self::DrawingId => json!({"type":"string","format":"uuid"}),
+            Self::TrackId => non_nil_uuid_schema(),
             Self::TrackPath => board::track::path_schema(),
             Self::ArcTracks => board::arc::schema(),
             Self::TeardropEdits => board::teardrop::schema(),
@@ -775,7 +777,7 @@ impl ParamKind {
             {
                 Ok(())
             }
-            Self::DrawingId if value.as_str().is_some_and(|v| uuid::Uuid::parse_str(v).is_ok_and(|id| !id.is_nil())) => Ok(()),
+            Self::DrawingId | Self::TrackId if value.as_str().is_some_and(|v| uuid::Uuid::parse_str(v).is_ok_and(|id| !id.is_nil())) => Ok(()),
             Self::Closed | Self::Locked if value.is_boolean() => Ok(()),
             Self::DragMode => {
                 if matches!(value.as_str(), Some("shove" | "shove_vias" | "walkaround" | "highlight")) {
@@ -972,6 +974,7 @@ impl ParamKind {
                 serde_json::from_value::<board::drawing::Text>(value.clone()).map(|_| ()).map_err(|_| "must contain board text metrics")
             }
             Self::DrawingId => Err("must identify a drawing or layer by non-nil UUID"),
+            Self::TrackId => Err("must identify a straight track by non-nil UUID"),
             Self::Closed | Self::Locked => Err("must be a boolean"),
             Self::RoutePosture => Err("must be diagonal or orthogonal"),
             Self::RouteBudget => Err("must be a probe budget from 1 to 65536"),
@@ -2922,6 +2925,15 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: board::power::VOLTAGE_DROP_CONTEXT,
+        title: "Inspect Voltage Drop Context",
+        summary: "Resolve one straight track to its scoped net and at most 512 distinct physical pad candidates without editing or inferring roles. Refuses competing net intent, placed net ties, resolved pad regions and authored zones on that net; does not check pad reachability or solve a voltage drop.",
+        params: &[
+            Param { required: true, summary: "Explicit physical board UUID from inspection", ..BOARD },
+            Param { name: "track", required: true, summary: "Existing straight track UUID on that board", kind: ParamKind::TrackId },
+        ],
+    },
+    Command {
         id: board::power::VOLTAGE_DROP,
         title: "Analyze Voltage Drop",
         summary: "Accumulate the DC drop from one source pad to load pads over the addressed net's routed tree, straight and arc tracks at true lengths and via barrels bounded by the published plating range, without editing. Unknown inputs, parallel copper and zone crossings are explicit statuses with reasons.",
@@ -4286,6 +4298,7 @@ impl Session {
             | board::class_rules::ROUTE_RULES
             | board::power::TRACK_CAPACITY
             | board::power::VOLTAGE_DROP
+            | board::power::VOLTAGE_DROP_CONTEXT
             | board::route::PLAN_ROUTE
             | EXPORT_FABRICATION
             | netlist::EXPORT_BOARD_NETLIST
@@ -4578,6 +4591,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.voltage_drop_query(params);
         }
+        if id == board::power::VOLTAGE_DROP_CONTEXT {
+            self.validate_project_command(id, params)?;
+            return self.voltage_drop_context(params);
+        }
         if id == board::route::PLAN_ROUTE {
             self.validate_project_command(id, params)?;
             return self.route_plan_query(params);
@@ -4831,6 +4848,7 @@ impl Session {
                 | board::class_rules::ROUTE_RULES
                 | board::power::TRACK_CAPACITY
                 | board::power::VOLTAGE_DROP
+                | board::power::VOLTAGE_DROP_CONTEXT
                 | board::route::PLAN_ROUTE
                 | EXPORT_FABRICATION
                 | netlist::EXPORT_BOARD_NETLIST
@@ -5222,6 +5240,9 @@ impl Session {
             }
             board::power::VOLTAGE_DROP => {
                 self.voltage_drop_query(params)?;
+            }
+            board::power::VOLTAGE_DROP_CONTEXT => {
+                self.voltage_drop_context(params)?;
             }
             board::route::PLAN_ROUTE => {
                 self.route_plan_query(params)?;
