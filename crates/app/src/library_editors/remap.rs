@@ -325,7 +325,7 @@ impl PcbApp {
         let review = Review { token, document, revision, project, project_revision: self.session.revision(), source, pins, report };
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let inspection = crate::window_commands::inspect_editor_with_remap(self, Some(review.inspect()), true);
+            let inspection = crate::window_commands::inspect_editor_with_remap(self, Some(review.inspect()));
             pcbcraft_mcp::live::check_reply_size(&inspection).map_err(|error| format!("Pin remap review cannot be captured: {error}"))?;
         }
         self.library_editors.pin_remap = Some(review);
