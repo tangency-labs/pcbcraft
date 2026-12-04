@@ -3441,6 +3441,8 @@ mod tests {
         session.open_snapshot(project);
         let view = session.project().unwrap().boards().next().unwrap();
         let layers: Vec<_> = view.setup().unwrap().copper_stack().map(|layer| layer.layer).collect();
+        let owner = view.footprints().find(|footprint| footprint.reference == "H1").unwrap().id.clone();
+        let area = format!("rule area Track and via exclusion (owner {owner})");
         let route = |layer| {
             serde_json::json!({
                 "layer": layer, "width_nm": 200_000,
@@ -3455,13 +3457,58 @@ mod tests {
             error
         };
         let error = refuse(board::track::ADD_TRACKS, route(layers[0]));
-        assert!(error.contains("track would enter") && error.contains("Track and via exclusion"), "{error}");
+        assert!(error.starts_with("This track would enter") && error.contains(&area), "{error}");
         let via = serde_json::json!({"at": {"x_nm": 11_000_000, "y_nm": 8_300_000}, "via_diameter_nm": 600_000, "via_drill_nm": 300_000});
         let error = refuse(board::track::ADD_VIA, via);
-        assert!(error.contains("via would enter") && error.contains("Track and via exclusion"), "{error}");
+        assert!(error.starts_with("This via would enter") && error.contains(&area), "{error}");
         let mut back = route(*layers.last().unwrap());
         back["expected_revision"] = session.revision().into();
         session.apply(board::track::ADD_TRACKS, &back).expect("the area forbids only the front layer");
+    }
+
+    /// #922: areas that forbid only pads do not count toward the keepout geometry limit
+    /// for added tracks, so they cannot block a legal track elsewhere on the board.
+    #[test]
+    fn pad_only_rule_areas_do_not_block_added_tracks() {
+        use board::{
+            footprint_rule_area::{Restriction, RuleArea},
+            padstack::CopperSelector,
+        };
+        let source = format!(
+            "{}{OUTLINE})",
+            ROUTED_BOARD.strip_suffix(')').unwrap().replacen("(arc (start 10 10) (mid 11 9) (end 12 10)", "(segment (start 10 10) (end 12 10)", 1)
+        );
+        let mut project = import(super::super::import(SCHEMATIC, "Pad-only areas").unwrap(), &source).unwrap().project;
+        // Two placements of 17 areas with 250 points each exceed the 8,192-point placed limit.
+        let ring: Vec<Point> = (0..250)
+            .map(|i| {
+                let angle = std::f64::consts::TAU * f64::from(i) / 250.0;
+                Point { x_nm: (300_000.0 * angle.cos()).round() as i64, y_nm: 2_000_000 + (300_000.0 * angle.sin()).round() as i64 }
+            })
+            .collect();
+        let board = std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut project).board);
+        assert_eq!(board.footprints().len(), 2);
+        for definition in board.definitions.values_mut() {
+            std::sync::Arc::make_mut(definition).rule_areas = (0..17)
+                .map(|i| RuleArea {
+                    id: format!("pads-{i}"),
+                    name: None,
+                    boundary: ring.clone(),
+                    holes: Vec::new(),
+                    layers: vec![CopperSelector::Mounting],
+                    disallow: vec![Restriction::Pads],
+                })
+                .collect();
+        }
+        let mut session = crate::Session::default();
+        session.open_snapshot(project);
+        let view = session.project().unwrap().boards().next().unwrap();
+        let layer = view.setup().unwrap().copper_stack().last().unwrap().layer;
+        let route = serde_json::json!({
+            "layer": layer, "width_nm": 200_000, "expected_revision": session.revision(),
+            "points": [{"x_nm": 8_000_000, "y_nm": 8_300_000}, {"x_nm": 11_000_000, "y_nm": 8_300_000}],
+        });
+        session.apply(board::track::ADD_TRACKS, &route).expect("pad-only areas do not block a track");
     }
 
     #[test]
