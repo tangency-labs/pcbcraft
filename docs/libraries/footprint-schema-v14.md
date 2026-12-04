@@ -8,7 +8,9 @@ board-visible and private artwork. KiCad board import preserves supported
 footprint artwork on user layers and creates matching board layers. The shared
 `app.library_edit` action `set_user_artwork` replaces both arrays in one
 revision-checked, undoable operation. Editor drafts carrying these records use
-`pcbcraft-library-item/10`.
+`pcbcraft-library-item/10`. The [format 15 schema](../schemas/footprint-v15.schema.json)
+is format 14 plus [windowed paste openings](#windowed-paste-openings); format 14 itself
+stays closed to them.
 
 The [extended candidate](../schemas/footprint-v14-candidate.schema.json)
 describes the additional data discussed below. Validate it offline with
@@ -118,6 +120,64 @@ paste openings along both axes. Compound paste offsets the merged outline
 by the anchor's width-based margin. When erosion would remove too much of
 the rectangular anchor along its other axis, the stencil opening retains
 that centered rectangle at its separately calculated height.
+
+### Windowed paste openings
+
+An exposed thermal pad usually needs a windowed stencil: several smaller paste
+openings with webs between them instead of one opening over the whole land.
+In `pcbcraft-footprint/15`, a pad's `pad_stack` can list them as `mounting_paste_openings` and
+`opposite_paste_openings`. Each list holds 2 to 64 openings in the same
+`geometry` and `offset` form as a single `mounting_paste` shape, with the
+offset measured from the pad centre in footprint-local nanometres. The
+openings carry no copper and add no pad numbers, so the terminal mapping is
+unchanged. For example, a 2×2 pattern on a 600 × 600 µm rectangular copper land
+(the outer window corners lie 230 µm from the centre along each axis):
+
+```json
+"pad_stack": {
+  "mounting_paste_openings": [
+    {"geometry": {"width_nm": 200000, "height_nm": 200000, "rotation": 0, "shape": "rectangle"}, "offset": {"x_nm": -130000, "y_nm": -130000}},
+    {"geometry": {"width_nm": 200000, "height_nm": 200000, "rotation": 0, "shape": "rectangle"}, "offset": {"x_nm": 130000, "y_nm": -130000}},
+    {"geometry": {"width_nm": 200000, "height_nm": 200000, "rotation": 0, "shape": "rectangle"}, "offset": {"x_nm": -130000, "y_nm": 130000}},
+    {"geometry": {"width_nm": 200000, "height_nm": 200000, "rotation": 0, "shape": "rectangle"}, "offset": {"x_nm": 130000, "y_nm": 130000}}
+  ]
+}
+```
+
+The reader refuses a list with fewer than two or more than 64 openings, so a
+pad with one opening keeps its format 9 `mounting_paste` or `opposite_paste`
+encoding. A face lists either one opening or several, not both. Each opening
+is a rectangle, rounded rectangle, circle or oval with a positive size. Its
+bounding rectangle must lie on the copper land of the same face: that face's
+copper override, otherwise the shared land. A component-side pad has no
+opposite-face copper, so it cannot list opposite-face openings. The land must be convex, so
+compound, chamfered, trapezoid and concave lands cannot hold windows yet. Two
+openings must not overlap or touch. Process paste margins and ratios do not
+resize the openings.
+Footprint revision review (`library.preview_footprint_revision` and adoption)
+refuses a revision whose pads list openings, before or after the change, until
+it can describe a change to them.
+
+A definition that uses either list is written as `pcbcraft-footprint/15`,
+which keeps every format 14 feature; footprints without a list keep their
+format and bytes. The reader refuses a list under format 14 or earlier, and
+refuses format 15 without one. Editor drafts with a list use
+`pcbcraft-library-item/11`. A board-local **Pad Properties** override carries
+its own copy of the pad stack, openings included; a board with such an
+override is saved as `pcbcraft-board/67` (see
+[native project storage](../formats/native-project-storage.md#current-board-records)).
+
+Placement, rotation and flips move the openings with the pad. The paste
+Gerber of the face writes each opening as a separate paste opening, and that
+face gets no full-land paste opening. At right-angle placements a rectangle
+or oval opening is a standard R or O flash. At other angles a rectangle is
+written as a filled region with its exact corners and an oval as a stroke
+with round ends; a circle is always a flash. The other paste face and the
+copper layers get none of them.
+The Footprint Editor and Pad Properties do not edit the lists yet;
+library sources and `pcb.set_pad_properties` can set them. PCB Layout
+does not draw paste openings; the Manufacturing review shows them in the paste
+layer.
 
 `mechanical_slots` carries non-plated obround openings independent of the
 electrical pads. The centre, width, length and rotation of a finished slot are

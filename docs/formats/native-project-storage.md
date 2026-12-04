@@ -365,6 +365,17 @@ same historical records.
 
 ### Current board records
 
+Boards with a board-local pad override that lists
+[windowed paste openings](../libraries/footprint-schema-v14.md#windowed-paste-openings)
+use `pcbcraft-board/67`. The override's `pad_stack` carries
+`mounting_paste_openings` or `opposite_paste_openings` with the same rules as
+a `pcbcraft-footprint/15` definition. Format 67 also accepts every format 66
+record. A board whose overrides list no openings keeps its earlier format, an
+older board header that carries a list is refused, and format 67 without one
+is refused. Pinned footprints keep their own format, so a library footprint
+with windows is stored as `pcbcraft-footprint/15` without changing the board
+format.
+
 Boards with board-owned copper net assignments use `pcbcraft-board/66`. The
 `local_nets` array declares a positive numeric net ID and its display name, then
 assigns nets to existing board-owned pads by placement and pad number or to

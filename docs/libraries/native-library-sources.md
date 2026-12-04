@@ -223,7 +223,9 @@ board faces with a pad opening, including mask and paste overrides from a
 expansions or separate technical-layer artwork. A change to an override alone
 reports `mask` or `paste` without a copper contact check. A revision whose pinned
 or candidate footprint has layer-specific copper (an opposite-face land or a pad
-stack copper entry) is refused as `unavailable`. On a board without Board Setup,
+stack copper entry), or separate paste openings
+([windowed paste](footprint-schema-v14.md#windowed-paste-openings)), is refused
+as `unavailable`. On a board without Board Setup,
 a revision that adds any pad stack is refused as `unavailable` by both the review
 and `pcb.apply_footprint_revision`, naming `pcb.initialize_board_setup`, because a
 placed pad stack needs a copper stackup. A geometry-identical revision
