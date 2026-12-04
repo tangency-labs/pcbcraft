@@ -391,6 +391,12 @@ rotation in millidegrees, horizontal and vertical justification, and a
 mirror flag. Format 65 also accepts keepouts, zone holes, and earlier
 board records.
 
+Formats 59 through 67 accept optional `front_solder_mask` and `back_solder_mask`
+entries in `setup.stackup`, with no board format change: a stackup without them writes
+no field and keeps its bytes, and headers before 59 refuse them. Builds that predate the
+entries refuse a board that has one as an unknown field rather than dropping it. See
+[solder mask entries](../pcb/board-materials.md#solder-mask-entries).
+
 Normal board saves and packed exports use `pcbcraft-board/59`, even when
 no zones are present. Board-local Pad Properties use `pcbcraft-board/60`
 and store a `pad_overrides` object on each affected footprint, keyed by its

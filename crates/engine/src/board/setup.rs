@@ -16,7 +16,9 @@ pub mod groups;
 mod presets;
 pub mod preview;
 pub mod profile;
+mod solder_mask;
 pub use presets::StackupPreset;
+pub use solder_mask::SolderMask;
 
 /// Resource limits for the first format, not identities or fixed layer-number assignments.
 const MAX_LAYERS: usize = 128;
@@ -183,7 +185,8 @@ impl Stratum {
     }
 }
 
-/// One rigid stackup profile, ordered from front to back. Surface coatings are not included.
+/// One rigid stackup profile, ordered from front to back. Surface coatings are not strata: the
+/// optional front and back solder mask entries sit outside the alternating copper/dielectric list.
 /// The finished board thickness is declared separately from the strata: it covers plating,
 /// coatings and fabrication variation, so it is never derived from the laminate sum.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -203,6 +206,12 @@ pub struct Stackup {
     /// Lowest finished thickness the board is declared to have, independent of the tolerance.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     pub declared_minimum_thickness_nm: Option<i64>,
+    /// Solder mask over the front copper; omitted when unknown.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pub front_solder_mask: Option<SolderMask>,
+    /// Solder mask over the back copper; omitted when unknown.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    pub back_solder_mask: Option<SolderMask>,
 }
 
 impl Stackup {
@@ -215,6 +224,8 @@ impl Stackup {
             finished_thickness_nm: None,
             finished_thickness_tolerance_nm: None,
             declared_minimum_thickness_nm: None,
+            front_solder_mask: None,
+            back_solder_mask: None,
         }
     }
 
@@ -403,6 +414,11 @@ impl TryFrom<SetupRecords> for BoardSetup {
         {
             return Err("declared minimum board thickness cannot exceed the nominal finished thickness".to_owned());
         }
+        for (side, mask) in [("front", &stackup.front_solder_mask), ("back", &stackup.back_solder_mask)] {
+            if let Some(mask) = mask {
+                mask.validate(side)?;
+            }
+        }
         if ply_count > materials::MAX_TOTAL_PLIES {
             return Err(format!("board setup supports at most {} prepreg plies", materials::MAX_TOTAL_PLIES));
         }
@@ -446,7 +462,8 @@ impl BoardSetup {
     /// Resize the physical copper stack while retaining surface IDs, surviving inner-layer IDs,
     /// finished dimensions and dielectric construction. Removing authored strata is refused,
     /// including a copper layer with only a role or base copper; callers can clear their metadata
-    /// deliberately before reduction. The declared board thickness is kept. Adoption validates drawings.
+    /// deliberately before reduction. The declared board thickness and solder mask entries are kept.
+    /// Adoption validates drawings.
     pub fn with_copper_count(&self, count: u64) -> Result<Self, CommandError> {
         let mut preset = Self::preset(count)?;
         let old: Vec<_> = self.stackup.strata.iter().step_by(2).cloned().collect();
@@ -568,6 +585,20 @@ impl BoardSetup {
                 matches!(stratum, Stratum::Copper { role, base_copper, thickness_tolerance_nm, thickness_basis, .. }
                     if role.is_some() || base_copper.is_some() || thickness_tolerance_nm.is_some() || thickness_basis.is_some())
             })
+    }
+
+    /// Whether either surface records a solder mask entry. Board and setup-profile readers accept
+    /// the entries only under their current headers.
+    pub(crate) fn has_solder_mask(&self) -> bool {
+        self.stackup.front_solder_mask.is_some() || self.stackup.back_solder_mask.is_some()
+    }
+
+    /// The solder mask recorded over one surface's copper, or `None` when it is unknown.
+    pub fn solder_mask(&self, side: Side) -> Option<&SolderMask> {
+        match side {
+            Side::Front => self.stackup.front_solder_mask.as_ref(),
+            Side::Back => self.stackup.back_solder_mask.as_ref(),
+        }
     }
 
     /// Stack facts of one copper layer, or `None` when the layer is not copper in this stackup.
@@ -730,6 +761,7 @@ impl BoardSetup {
             "stackup":{"type":"object", "additionalProperties":false, "required":["id","strata"], "properties":{
                 "layer_groups":groups::schema(),
                 "finished_thickness_nm":stack_thickness, "finished_thickness_tolerance_nm":stack_tolerance, "declared_minimum_thickness_nm":stack_thickness,
+                "front_solder_mask":solder_mask::schema(), "back_solder_mask":solder_mask::schema(),
                 "id":id, "strata":{"type":"array", "minItems":3, "maxItems":2*MAX_COPPER-1, "items":{"oneOf":[
                     copper,
                     {"type":"object", "additionalProperties":false, "required":["kind","id"], "properties":{
