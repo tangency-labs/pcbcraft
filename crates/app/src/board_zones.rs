@@ -223,6 +223,7 @@ pub(super) fn edit_options(ui: &mut egui::Ui, options: &mut Options, handle: &st
 }
 
 /// Clear transient input when the generator first opens or chooses a different layer.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn discard_options_input(ui: &egui::Ui, handle: &str) {
     use crate::board_panels::properties::discard_zone_length;
     for (label, suffix) in [("Priority", "priority"), ("Minimum island area", "minimum_island_area")] {

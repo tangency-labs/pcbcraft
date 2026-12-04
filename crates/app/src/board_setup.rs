@@ -521,11 +521,15 @@ impl PcbApp {
                 if command == pcbcraft_engine::SET_BOARD_SETUP && setup.stackup().layer_groups.is_empty() {
                     value["stackup"]["layer_groups"] = json!([]);
                 }
-                let mut params = json!({"setup":value,"silkscreen":silkscreen});
+                let params = json!({"setup":value,"silkscreen":silkscreen});
                 #[cfg(not(target_arch = "wasm32"))]
-                if command == pcbcraft_engine::SET_BOARD_SETUP {
+                let params = if command == pcbcraft_engine::SET_BOARD_SETUP {
+                    let mut params = params;
                     edit.reference.write_params(&mut params)?;
-                }
+                    params
+                } else {
+                    params
+                };
                 Ok(params)
             });
             match result {
