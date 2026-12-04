@@ -88,7 +88,7 @@ fn check_dependents<'a>(plan: &ItemRemoval, items: impl Iterator<Item = &'a Item
         Ok(())
     } else if plan.kind == Kind::Symbol {
         Err(format!(
-            "This symbol is referenced by parts in loaded libraries: {}. Delete those parts or change their symbol first.",
+            "This symbol is referenced by parts in loaded libraries: {}. Delete those parts first; every published revision of a part keeps its symbol.",
             names.into_iter().collect::<Vec<_>>().join(", ")
         ))
     } else {

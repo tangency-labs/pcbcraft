@@ -43,7 +43,9 @@ impl PcbApp {
     fn check_item_delete_documents(&self, removal: &ItemRemoval) -> Result<(), String> {
         self.session.libraries().check_item_removal(removal)?;
         if removal.kind == sources::Kind::Symbol {
-            if self.library_editors.definition_open(removal.kind, &removal.library, &removal.id) {
+            let identity = Key { library: removal.library.clone(), kind: removal.kind, id: removal.id.clone(), revision: 0 };
+            // Any document holding the identity counts, published or opened from a saved file.
+            if self.library_editors.open_definition_with_key(&identity).is_some() {
                 return Err("Close this symbol's open document in the Symbol Editor before deleting it.".into());
             }
             let dependent = self.library_editors.parts.values().any(|doc| {
@@ -70,7 +72,7 @@ impl PcbApp {
     pub(crate) fn item_drafts_open(&self, key: &Key) -> bool {
         let same = |reference: &pcbcraft_engine::library::parts::Reference| reference.library == key.library && reference.id == key.id;
         if key.kind == sources::Kind::Symbol {
-            return self.library_editors.definition_open(key.kind, &key.library, &key.id)
+            return self.library_editors.open_definition_with_key(key).is_some()
                 || self
                     .library_editors
                     .parts
