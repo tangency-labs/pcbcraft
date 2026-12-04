@@ -107,6 +107,47 @@ impl Editors {
         ))
     }
 
+    /// Runtime ID of the open part document with the same kind, library and id as `record`,
+    /// whatever its revision. Used to switch to it instead of opening a second copy.
+    pub(crate) fn open_part_with(&self, record: &pcbcraft_engine::part_authoring::Record) -> Option<u64> {
+        self.parts
+            .iter()
+            .find(|(_, doc)| {
+                let open = doc.session.record();
+                open.kind() == record.kind() && open.reference().library == record.reference().library && open.reference().id == record.reference().id
+            })
+            .map(|(id, _)| *id)
+    }
+
+    /// Runtime ID of the open definition document with the same kind, library and id as `item`,
+    /// whatever its revision. Used to switch to it instead of opening a second copy.
+    pub(crate) fn open_definition_with(&self, item: &Item) -> Option<u64> {
+        self.documents
+            .iter()
+            .find(|(_, doc)| {
+                let old = doc.session.snapshot();
+                old.kind == item.kind && old.library == item.library && old.id == item.id
+            })
+            .map(|(id, _)| *id)
+    }
+
+    /// Like [`Self::open_definition_with`], for a catalog key that names a symbol or footprint.
+    pub(crate) fn open_definition_with_key(&self, key: &pcbcraft_engine::library::sources::Key) -> Option<u64> {
+        use pcbcraft_engine::library::sources::Kind as Sort;
+        let kind = match key.kind {
+            Sort::Symbol => Kind::Symbol,
+            Sort::Footprint => Kind::Footprint,
+            _ => return None,
+        };
+        self.documents
+            .iter()
+            .find(|(_, doc)| {
+                let old = doc.session.snapshot();
+                old.kind == kind && old.library == key.library && old.id == key.id
+            })
+            .map(|(id, _)| *id)
+    }
+
     /// Part and drawing documents share a bounded runtime ID namespace.
     pub(crate) fn open_part(
         &mut self,
@@ -117,11 +158,7 @@ impl Editors {
         if self.parts.len() + self.documents.len() >= 8 {
             return Err("Close a library document before opening another (maximum eight).".into());
         }
-        if self.parts.values().any(|doc| {
-            doc.session.record().kind() == record.kind()
-                && doc.session.record().reference().library == record.reference().library
-                && doc.session.record().reference().id == record.reference().id
-        }) {
+        if self.open_part_with(&record).is_some() {
             return Err("This part is already open; its current edits were kept.".into());
         }
         let id = self.next_id.checked_add(1).ok_or("Library document ID limit reached.")?;
@@ -314,10 +351,7 @@ impl Editors {
         if self.documents.len() >= 4 || self.documents.len() + self.parts.len() >= 8 {
             return Err("Close a library document before opening another (maximum four).".into());
         }
-        if self.documents.values().any(|doc| {
-            let old = doc.session.snapshot();
-            old.kind == item.kind && old.library == item.library && old.id == item.id
-        }) {
+        if self.open_definition_with(&item).is_some() {
             return Err("This library item is already open; its current edits were kept.".into());
         }
         let id = self.next_id.checked_add(1).ok_or("Library document ID limit reached.")?;
@@ -406,7 +440,15 @@ impl Editors {
         let picker_open = self.open_target.is_some();
         let admitted = self.pending_document;
         let result = match result {
-            Ok(io::Outcome::Opened(item)) => self.open(*item, true).map(|_| "Opened library item".into()),
+            Ok(io::Outcome::Opened(item)) => match self.open_definition_with(&item) {
+                // The identity is already open: show that document and leave the file unloaded,
+                // so its edits, history and view are untouched. The document limits do not apply.
+                Some(id) => self.focus(Some(id)).map(|()| {
+                    self.pending_document = Some(id);
+                    "This library item is already open; switched to it. The file was not loaded.".into()
+                }),
+                None => self.open(*item, true).map(|_| "Opened library item".into()),
+            },
             #[cfg(not(target_arch = "wasm32"))]
             Ok(io::Outcome::Saved(id, snapshot)) => {
                 if let Some(doc) = self.documents.get_mut(&id) {
@@ -1172,7 +1214,7 @@ impl PcbApp {
             ui.horizontal(|ui| {
                 review = pcbcraft_chrome::controls::button(ui, "Review edits").clicked();
                 discard = pcbcraft_chrome::controls::enabled_button(ui, !busy, "Discard library edits").clicked();
-                cancel = pcbcraft_chrome::controls::button(ui, "Cancel").clicked();
+                cancel = pcbcraft_chrome::controls::named_button(ui, true, "Cancel", crate::dialog_target!("library_close", "cancel")).clicked();
             });
         });
         if discard {
