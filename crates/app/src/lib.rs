@@ -176,11 +176,21 @@ const SWITCH_UNITS: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND,
 /// A browser keeps Ctrl+N and Ctrl+Q for itself, and has no window of ours to quit.
 const IN_BROWSER: bool = cfg!(target_arch = "wasm32");
 
-/// Escape a file path for the status bar's fixed UI font: non-ASCII characters become `?` so an
-/// otherwise valid Unicode path cannot make the label fail to rasterise. Kept local to display.
+/// Escape a file path for the status bar's fixed UI font: each non-ASCII character becomes a
+/// distinct `\u{...}` escape, so two paths that differ only in those characters stay
+/// distinguishable and the label still rasterises. Kept local to display.
 #[cfg(not(target_arch = "wasm32"))]
 fn status_path(path: &str) -> String {
-    path.chars().map(|c| if c.is_ascii() { c } else { '?' }).collect()
+    use std::fmt::Write as _;
+    let mut escaped = String::with_capacity(path.len());
+    for c in path.chars() {
+        if c.is_ascii() {
+            escaped.push(c);
+        } else {
+            let _ = write!(escaped, "\\u{{{:x}}}", c as u32);
+        }
+    }
+    escaped
 }
 
 /// The Help rows, in SolidCraft's order. Returns the row picked this frame.
@@ -1661,9 +1671,9 @@ impl PcbApp {
         let name = self.session.project().map_or("No project open", |p| p.name.as_str()).to_owned();
         // Show which local copy is open, so two folders/archives of the same project can be told
         // apart without leaving the editor. Read-only: this never derives document identity.
-        // The status bar uses a fixed UI font without CJK glyphs; escape anything outside ASCII
-        // so a path such as `電路.pc` cannot make the label fail to rasterise. The full path is
-        // still kept by `ProjectFiles::location` for logic and tests.
+        // The status bar uses a fixed UI font without CJK glyphs, so non-ASCII characters become
+        // distinct `\u{...}` escapes: the label rasterises and two paths that differ only there
+        // stay distinguishable. `ProjectFiles::location` still keeps the real path for logic.
         #[cfg(not(target_arch = "wasm32"))]
         let location = self.files.location(&self.session).map(|path| status_path(&path));
         #[cfg(target_arch = "wasm32")]

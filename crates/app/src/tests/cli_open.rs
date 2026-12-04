@@ -396,10 +396,22 @@ fn an_open_project_reports_its_location_for_display() {
     assert!(!state.files.has_location(&state.session));
 }
 
-/// The status bar escapes non-ASCII path characters so a CJK path cannot fail to rasterise in the
-/// fixed UI font, while the recorded location itself stays untouched.
+/// The status bar escapes non-ASCII path characters into ASCII `\u{...}` escapes so a CJK path
+/// cannot fail to rasterise in the fixed UI font, while the recorded location stays untouched.
 #[test]
 fn a_unicode_path_is_escaped_only_for_status_display() {
-    assert_eq!(super::status_path("/tmp/電路/board.pc"), "/tmp/??/board.pc");
+    assert_eq!(super::status_path("/tmp/電路/board.pc"), "/tmp/\\u{96fb}\\u{8def}/board.pc");
     assert_eq!(super::status_path("/tmp/plain/board.pc"), "/tmp/plain/board.pc");
+}
+
+/// Two paths that differ only in characters the fixed font cannot render must stay
+/// distinguishable after the display escape, in the status bar and the project-name tooltip.
+#[test]
+fn unicode_paths_stay_distinguishable_in_the_status_display() {
+    let tokyo = super::status_path("/projects/東京/board.pc");
+    let osaka = super::status_path("/projects/大阪/board.pc");
+    assert_ne!(tokyo, osaka, "the escape must keep different Unicode folders apart");
+    assert!(tokyo.is_ascii() && osaka.is_ascii(), "the fixed UI font receives ASCII escapes");
+    assert_eq!(tokyo, "/projects/\\u{6771}\\u{4eac}/board.pc");
+    assert_eq!(osaka, "/projects/\\u{5927}\\u{962a}/board.pc");
 }
