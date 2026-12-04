@@ -86,8 +86,12 @@ deterministic order (kind, then position, then items). Optional `offset` (0 to 4
 and gives `next_offset`, the offset of the next page, or `null` once the page reaches the
 last finding. Repeat the request with `offset` set to `next_offset` to read every finding;
 pages of the same revision and rules never overlap or skip while the copper pours stay as
-they are. `pcb.unfill_zones` and `pcb.refill_zones` keep the revision but change the
-findings, so start again from offset 0 after either. An offset at or past `total`
+they are. Each report also gives `fingerprint`, 32 hex digits that digest every finding,
+listed or not, so all pages of one finding set share it. `pcb.unfill_zones` and
+`pcb.refill_zones` keep the revision but can change the findings: pass the first page's
+`fingerprint` with each later page request, and the report adds `stale`, which is `true`
+when this check's findings differ from that page's. Read again from offset 0 then. A
+`fingerprint` that is not 32 lowercase hex digits is refused as `invalid_params`. An offset at or past `total`
 returns an empty page. A non-integer, negative or out-of-range `offset` or `limit` is
 refused as `invalid_params`. For pads, tracks, vias and holes, a `clearance` finding's `at` is the
 middle of the gap between the nearest copper of its two objects, an `outside_board`

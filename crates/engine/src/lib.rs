@@ -248,6 +248,8 @@ enum ParamKind {
     FindingOffset,
     /// Most findings one design-check page lists, from 1 to its listing cap.
     FindingLimit,
+    /// An earlier design-check report's fingerprint, 32 lowercase hex digits.
+    FindingFingerprint,
     BoardRules,
     PlacementOrigin,
     TestPointTarget,
@@ -497,6 +499,7 @@ impl ParamKind {
             Self::RuleLength => json!({"type":"integer","minimum":0,"maximum":MAX_CENTER_NM}),
             Self::FindingOffset => json!({"type":"integer","minimum":0,"maximum":board::drc::MAX_PAGE_OFFSET}),
             Self::FindingLimit => json!({"type":"integer","minimum":1,"maximum":board::drc::MAX_LISTED}),
+            Self::FindingFingerprint => json!({"type":"string","pattern":"^[0-9a-f]{32}$"}),
             Self::ViaDiameter => json!({"type":"integer","minimum":board::track::MIN_VIA_DRILL_NM + 1,"maximum":board::track::MAX_VIA_DIAMETER_NM}),
             Self::ViaDrill => json!({"type":"integer","minimum":board::track::MIN_VIA_DRILL_NM,"maximum":board::track::MAX_VIA_DIAMETER_NM - 1}),
             Self::TrackWidth => json!({"type":"integer","minimum":board::track::MIN_WIDTH_NM,"maximum":board::track::MAX_WIDTH_NM}),
@@ -946,6 +949,8 @@ impl ParamKind {
             Self::FindingOffset => Err("must be an integer finding offset from 0 to 4294967295"),
             Self::FindingLimit if value.as_u64().is_some_and(|n| (1..=board::drc::MAX_LISTED as u64).contains(&n)) => Ok(()),
             Self::FindingLimit => Err("must be an integer page size from 1 to 1000"),
+            Self::FindingFingerprint if value.as_str().and_then(board::drc::Fingerprint::parse).is_some() => Ok(()),
+            Self::FindingFingerprint => Err("must be the 32 lowercase hex digits of an earlier report's fingerprint"),
             Self::BoardSide if matches!(value.as_str(), Some("front" | "back")) => Ok(()),
             Self::BoardSide => Err("must be front or back"),
             Self::ViaMoves => {
@@ -3138,6 +3143,12 @@ const CATALOG: &[Command] = &[
                 kind: ParamKind::FindingOffset,
             },
             Param { name: "limit", required: false, summary: "Most findings to list, 1 to 1000; defaults to 1000", kind: ParamKind::FindingLimit },
+            Param {
+                name: "fingerprint",
+                required: false,
+                summary: "The first page's report fingerprint; the report's stale is then true when the findings changed since, for example after removing or refilling pours, so read again from offset 0",
+                kind: ParamKind::FindingFingerprint,
+            },
             Param {
                 name: "clearance_nm",
                 required: false,
