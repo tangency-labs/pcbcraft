@@ -750,7 +750,7 @@ fn junction(
     let (cx, cy) = arc.center();
     // Two same-net arcs can share an endpoint and cross again inside both sweeps:
     // that second junction makes the span between them parallel copper the tree
-    // must refuse. Concentric overlaps surface as parallel edges in the solve.
+    // must refuse. Arcs overlapping along one circle are refused in `join_pair`.
     if let Some(other_arc) = other.contour.arc_geometry() {
         let (ox, oy) = other_arc.center();
         let (dx, dy) = (ox - cx, oy - cy);
@@ -856,6 +856,24 @@ fn clamp_to_sweep(arc: &ArcGeometry, angle: f64) -> f64 {
     if shortest(angle, start) <= shortest(angle, end) { start } else { end }
 }
 
+/// Whether two arcs lie on one circle and share a positive span of it. Arcs that
+/// only meet end to end, such as an arc split in two, do not overlap.
+fn arcs_overlap_on_one_circle(first: &ArcGeometry, second: &ArcGeometry) -> bool {
+    let ((ax, ay), (bx, by)) = (first.center(), second.center());
+    if (ax - bx).hypot(ay - by) > CENTERLINE_MEET_NM || (first.radius() - second.radius()).abs() > CENTERLINE_MEET_NM {
+        return false;
+    }
+    // A point of one arc strictly inside the other's sweep, away from its ends.
+    let strictly_inside = |arc: &ArcGeometry, point: Point| {
+        let (cx, cy) = arc.center();
+        let (px, py) = (point.x_nm as f64, point.y_nm as f64);
+        let away = |end: Point| (end.x_nm as f64 - px).hypot(end.y_nm as f64 - py) > CENTERLINE_MEET_NM;
+        arc.contains_angle((py - cy).atan2(px - cx)) && away(arc.start_point()) && away(arc.end_point())
+    };
+    [second.start_point(), second.end_point(), second.midpoint()].into_iter().any(|point| strictly_inside(first, point))
+        || [first.start_point(), first.end_point(), first.midpoint()].into_iter().any(|point| strictly_inside(second, point))
+}
+
 /// The two boundaries of a positive-length overlap between two collinear straight
 /// tracks, on the first track's core; `None` for any other pair, including collinear
 /// tracks that only touch end to end.
@@ -929,6 +947,14 @@ fn join_pair(
     arcs: &BTreeMap<Uuid, &ArcTrack>,
 ) -> Result<(), CommandError> {
     let (left, right) = (&geometry.items[a], &geometry.items[b]);
+    // Two arcs overlapping along one circle share a positive span: one contact would
+    // leave the overlapped copper as a dead end, so refuse the pair as parallel copper.
+    if let (Some(first), Some(second)) = (left.contour.arc_geometry(), right.contour.arc_geometry())
+        && arcs_overlap_on_one_circle(first, second)
+    {
+        builder.refusal("two arcs overlap along the same circle, forming parallel copper paths");
+        return Ok(());
+    }
     let ((left_point, right_point), witness_gap, parallel_pair) = junction(left, right, tracks, arcs);
     if parallel_pair {
         builder.refusal("a pair of copper objects crosses at two junctions, forming parallel copper paths");

@@ -317,11 +317,13 @@ fn path_report(topology: &mut Topology, from: &str, to: &str, layers: &[(Uuid, S
                 }
             }
             parallel |= reconnects;
+            // Every branch joins the zone check: two end-pad branches touching one
+            // pour connect the pads around the path, though they are not stubs.
+            stub_objects.extend(objects.iter().map(Uuid::to_string));
+            stub_objects.extend(reached_pads.iter().cloned());
             if position == 0 || position == last {
                 continue;
             }
-            stub_objects.extend(objects.iter().map(Uuid::to_string));
-            stub_objects.extend(reached_pads.iter().cloned());
             stub_count += 1;
             if stubs.len() < MAX_STUBS {
                 reached_pads.sort();
@@ -352,7 +354,7 @@ fn path_report(topology: &mut Topology, from: &str, to: &str, layers: &[(Uuid, S
     let path_pads = path_nodes.iter().flat_map(|(_, node)| pad_names.get(node).into_iter().flatten().map(|name| (*name).to_owned()));
     let zone_check: Vec<String> = path_objects.iter().map(Uuid::to_string).chain(path_pads).chain(stub_objects).collect();
     if touches_zone(&zone_check) {
-        return Ok(unmeasured("ambiguous", vec!["the path's copper touches a filled zone, which has no routed length".into()]));
+        return Ok(unmeasured("ambiguous", vec!["the path or copper branching from it touches a filled zone, which has no routed length".into()]));
     }
 
     // Measured: per-layer lengths and the vias crossed, in walking order.

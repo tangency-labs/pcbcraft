@@ -53,11 +53,12 @@ The reply carries `revision` and `route_length` with `version` 1, `board`,
   order from `from` to `to`, up to 1000, with `object_total`) and `stubs`.
 - `not_connected`: no routed copper joins the pads.
 - `ambiguous`: the length is not unique. Copper outside the path joins two of
-  its points (a second route, or a duplicated or overlapping collinear segment), or the path, a stub or
-  the pads touch a filled same-net zone, or the pads are joined only through a
-  pour.
+  its points (a second route, or a duplicated or overlapping collinear segment), or the path, a stub,
+  a branch from an end pad or the pads touch a filled same-net zone, or the pads
+  are joined only through a pour.
 - `unsupported`: the copper model refuses a contact it cannot place, such as a
-  track crossing an arc twice, or the net has more than 4096 copper objects.
+  track crossing an arc twice or two arcs overlapping along one circle, or the
+  net has more than 4096 copper objects.
 
 Every status other than `measured` carries `reasons` and no lengths.
 

@@ -401,3 +401,79 @@ fn refused_contacts_leave_barrel_totals_unknown() {
     assert!(totals["with_vias_nm"].is_null());
     assert!(nm(&totals["length_nm"]) > 0);
 }
+
+/// A sub-arc lying on part of the path's arc overlaps it along one circle: the
+/// pair is refused as parallel copper, never measured with the sub-arc as a stub.
+#[test]
+fn arcs_overlapping_on_one_circle_are_unsupported() {
+    let mut session = routed_fixture();
+    let board = view(&session).target.board;
+    let layer = copper_layers(&session)[0];
+    let (_, pads, target) = net_pads(&session);
+    let (from, to) = (pads[0].1.clone(), pads[2].1.clone());
+    let (a, b) = (center(&session, &from), center(&session, &to));
+    let middle = Point { x_nm: (a.x_nm + b.x_nm) / 2, y_nm: a.y_nm };
+    let whole = crate::board::arc::ArcTrack {
+        id: uuid::Uuid::from_u128(0x726c656e_0000_4000_8000_000000000003),
+        layer,
+        width_nm: 200_000,
+        center: middle,
+        start: a,
+        end: b,
+        direction: crate::board::arc::Direction::Clockwise,
+    };
+    let geometry = crate::board::arc::geometry::ArcGeometry::from_track(&whole).unwrap();
+    let at = |share: f64| {
+        let (x, y) = geometry.point_at_angle(geometry.start_angle() + share * geometry.sweep());
+        Point { x_nm: x.round() as i64, y_nm: y.round() as i64 }
+    };
+    let part = crate::board::arc::ArcTrack {
+        id: uuid::Uuid::from_u128(0x726c656e_0000_4000_8000_000000000004),
+        start: at(0.25),
+        end: at(0.75),
+        ..whole.clone()
+    };
+    session.apply(crate::board::arc::SET_ARCS, &json!({"board":board,"arcs":[whole, part],"expected_revision":session.revision()})).unwrap();
+    let reply = measure(&mut session, &target, Some((&from, &to))).unwrap();
+    let path = &reply["route_length"]["path"];
+    assert_eq!(path["status"], "unsupported", "{path}");
+    assert!(path["reasons"][0].as_str().unwrap().contains("same circle"));
+}
+
+/// Branches from both end pads into one filled pour join the pads around the
+/// routed path, so the path is ambiguous although its own copper avoids the zone.
+#[test]
+fn end_pad_branches_into_one_zone_make_the_path_ambiguous() {
+    let (mut session, from, to, target, _) = routed_path();
+    let board = view(&session).target.board;
+    let layer = copper_layers(&session)[0];
+    let (a, b) = (center(&session, &from), center(&session, &to));
+    let net: uuid::Uuid = target["net"].as_str().unwrap().parse().unwrap();
+    let edge = view(&session).layers().into_iter().find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Outline).unwrap().id;
+    session
+        .apply(
+            crate::ADD_DRAWING,
+            &json!({"board":board,"layer":edge,"points":[
+                {"x_nm":-20_000_000,"y_nm":-20_000_000},{"x_nm":20_000_000,"y_nm":-20_000_000},
+                {"x_nm":20_000_000,"y_nm":20_000_000},{"x_nm":-20_000_000,"y_nm":20_000_000}],
+                "closed":true,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let up = a.y_nm + 5_000_000;
+    route(&mut session, layer, &[a, Point { x_nm: a.x_nm, y_nm: up }]);
+    route(&mut session, layer, &[b, Point { x_nm: b.x_nm, y_nm: up }]);
+    session
+        .apply(
+            crate::board::zones::ADD_ZONE,
+            &json!({"board":board,"layer":layer,"points":[
+                {"x_nm":a.x_nm - 1_000_000,"y_nm":up - 1_000_000},{"x_nm":b.x_nm + 1_000_000,"y_nm":up - 1_000_000},
+                {"x_nm":b.x_nm + 1_000_000,"y_nm":up + 1_000_000},{"x_nm":a.x_nm - 1_000_000,"y_nm":up + 1_000_000}],
+                "net":net,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    session.apply(crate::REFILL_ZONES, &json!({"board":board})).unwrap();
+    let reply = measure(&mut session, &target, Some((&from, &to))).unwrap();
+    let path = &reply["route_length"]["path"];
+    assert_eq!(path["status"], "ambiguous", "{path}");
+    assert!(path["reasons"][0].as_str().unwrap().contains("zone"));
+}
