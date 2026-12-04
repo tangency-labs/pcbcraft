@@ -384,7 +384,12 @@ fn teardrop_refusal_is_local_to_fill_dependent_evidence() {
     let applied = s.execute(EDIT_TEARDROPS, &json!({"board":board,"expected_revision":s.revision(),"edits":{"add":[record],"remove":[]}})).unwrap();
     assert_eq!(applied["teardrops"]["added"], json!([record]), "{applied}");
     assert_eq!(view(&s).teardrops(), &[record]);
-    let params = manual(&s, json!({"above":{"layer":layers[0],"net":nets[0]},"below":{"layer":layers[3],"net":nets[0]}}));
+    // The teardrop track's fresh UUID may sort before the fixture's track, so name the
+    // teardrop-free track explicitly instead of relying on `tracks()[0]`.
+    let plain = view(&s).tracks().iter().find(|track| track.start.y_nm == 0).unwrap().id;
+    let mut params = request(&s);
+    params["track"] = json!(plain);
+    params["references"] = json!({"above":{"layer":layers[0],"net":nets[0]},"below":{"layer":layers[3],"net":nets[0]}});
     let report = s.execute(CHECK, &params).unwrap();
     assert_known_empty(&report["reference_copper"]["references"][0]);
     let row = &report["reference_copper"]["references"][1];
