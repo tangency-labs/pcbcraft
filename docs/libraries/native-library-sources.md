@@ -661,6 +661,7 @@ engine to read a path.
 | `library.search` | Optional `query` and `kind` (`symbol`, `footprint`, `category` or `part`). Returns current unambiguous items, their exact keys, formats, provenance and content digests. |
 | `library.remove_source` | `source`. Removes an external catalog source without changing pinned definitions; bundled sources are read-only. Use `app.library_source` in the live editor to also forget a personal registration. |
 | `library.read_symbol` | Either `library`, `definition` and `definition_revision`, or a placed `symbol` ID. Returns one symbol definition's pins, drawings and default fields; see [reading a symbol definition](#reading-a-symbol-definition). |
+| `library.prepare_model_import` | Destination `documents`, model `metadata` and `step_base64`. Returns a validated model record and its asset identity without writing; headless only. See [importing a 3D model](#importing-a-3d-model). |
 
 Part search also matches authored description and keyword text, but not link
 labels or URLs; see [descriptive metadata](part-schema.md#descriptive-metadata-and-search)
@@ -736,6 +737,39 @@ in read-only sessions and through live MCP, and keeps its reply with
 `inspect: false`. A reply over 4 MiB is refused with `cap_exceeded`. An unknown
 placed symbol or unavailable record gives `not_found`; a record with
 conflicting loaded copies gives `unavailable`.
+
+### Importing a 3D model
+
+`library.prepare_model_import` turns one STEP file into a
+[`pcbcraft-model/1`](../design/3d-model-records.md) record for a native library.
+It takes the destination `documents` (including `library.json`, as for
+`library.prepare_publication`), `metadata`, `step_base64`, and optional
+`base_revision` and `allow_older`. It writes nothing and accepts no path.
+
+| `metadata` field | Meaning |
+| --- | --- |
+| `name`, `license` | Required, as for other records |
+| `redistribution` | Required: `allowed`, `not_allowed` or `unknown`; there is no default |
+| `source` | Required provenance: `kind`, `reference`, `locator` |
+| `id` | Optional portable ID. Omitted, it is derived from `name` like a file name stem, and must be new to the library |
+| `up_axis` | Optional `z` (default) or `y` |
+| `origin_offset` | Optional `{x_nm, y_nm, z_nm}`, each within ±100,000,000 |
+
+- **File.** 1 byte to 8 MiB inline, so the base64 request fits the 16 MiB MCP
+  frame; a model record allows 64 MiB, which the desktop imports from a path.
+  The STEP reader must accept every solid: a file it rejects, one with no
+  solid, or one with any refused solid is refused, and the error names the
+  geometry code and the first refused entity.
+- **Revisions.** A new ID is `r1`. A known ID gets the next revision and, as
+  for other publications, needs `base_revision` equal to the latest revision
+  or `allow_older`. Identical content is refused as already published.
+- **Result.** `address`, the record in `documents` (`models/<name>-r<N>.json`),
+  `asset` with its `path` (`models/assets/<sha256>.step`), `sha256` and
+  `size_bytes`, and `saved: false`. The bytes are not echoed; the result is
+  kept with `inspect: false`.
+
+It runs in headless and read-only sessions. An open editor refuses it with
+`unavailable`, because reading STEP would block the editor.
 
 ## Part definitions and categories
 

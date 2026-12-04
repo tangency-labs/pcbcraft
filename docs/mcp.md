@@ -316,6 +316,12 @@ definition pinned in the open project. It keeps its reply with `inspect:false`
 and changes nothing; see
 [reading a symbol definition](libraries/native-library-sources.md#reading-a-symbol-definition).
 
+`library.prepare_model_import` prepares a 3D model record and its asset
+identity from STEP bytes sent as `step_base64` (at most 8 MiB decoded). It
+keeps its reply with `inspect:false`, never echoes the bytes and writes nothing.
+It is headless only; an open editor refuses it as `unavailable`; see
+[importing a 3D model](libraries/native-library-sources.md#importing-a-3d-model).
+
 It also lists presentation commands, marked `"scope": "window"`, which run through
 the same handlers as the editor's own controls without editing the project, its
 revision or undo history. `file.save` and `file.save_as` change the unsaved
