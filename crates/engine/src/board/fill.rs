@@ -21,6 +21,7 @@ mod arcs;
 mod cache;
 pub(in crate::board) mod coverage;
 mod cuts;
+pub(crate) mod inspect;
 pub(crate) mod reference;
 mod templates;
 pub mod worker;
@@ -195,7 +196,7 @@ fn clip(a: &Regions, b: &Regions, operation: Operation) -> Result<Regions, Strin
 /// Resolve raw intended memberships against current persistent terminals. An accepted net
 /// containing missing or competing terminal identities stays unknown, rather than being
 /// silently assigned the first name or UUID found on its copper island.
-fn persistent_memberships(view: BoardView<'_>) -> Result<BTreeMap<usize, Option<Uuid>>, String> {
+pub(super) fn persistent_memberships(view: BoardView<'_>) -> Result<BTreeMap<usize, Option<Uuid>>, String> {
     let project = view.project();
     let current = project.persistent_terminal_nets().map_err(|e| e.to_string())?;
     let mut membership = BTreeMap::<usize, Option<Uuid>>::new();
@@ -280,7 +281,7 @@ fn board_region(view: BoardView<'_>) -> Result<Regions, String> {
 }
 
 /// Keep the simple-polygon fast path for zones with no internal cutouts.
-fn zone_material(zone: &Zone) -> Result<Regions, String> {
+pub(super) fn zone_material(zone: &Zone) -> Result<Regions, String> {
     if zone.holes.is_empty() {
         return Regions::polygon(&zone.points.iter().map(|point| [point.x_nm, point.y_nm]).collect::<Vec<_>>()).map_err(|e| e.to_string());
     }

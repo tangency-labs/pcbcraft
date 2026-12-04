@@ -994,6 +994,55 @@ fn an_overlay_cancels_a_coordinate_press_only_if_it_covers_the_target() {
     }
 }
 
+/// Routing and dragging can select different policies through the shared menus in either theme.
+#[test]
+fn named_router_settings_keep_routing_and_dragging_independent() {
+    use crate::board_tracks::DragPolicy;
+    use pcbcraft_chrome::workspace::panels::Position;
+    use pcbcraft_engine::board::route::Mode;
+    let combo_box = egui::accesskit::Role::ComboBox;
+
+    for theme in ["dark", "light"] {
+        for (width, position) in [(1600., Position::Floating), (820., Position::Right)] {
+            let mut h = ready_board();
+            h.set_size(egui::vec2(width, 950.));
+            let ctx = h.ctx.clone();
+            h.state_mut().run_window_command(&ctx, "app.set_preferences", &json!({"theme":theme})).unwrap();
+            let view = &mut h.state_mut().views.active;
+            view.panels[crate::workspace_panels::ROUTER].set_position(position, None);
+            view.board.tracks.select_mode(Mode::Walkaround);
+            assert_eq!(view.board.tracks.drag_policy, DragPolicy::Route(Mode::Highlight));
+            h.run();
+            click_handle(&mut h, "tab:Layout");
+            click_handle(&mut h, "toolbar:Route:Router Settings");
+            let revision = h.state().session.revision();
+            assert_eq!(h.get_by_role_and_label(combo_box, "Routing new tracks").value().as_deref(), Some("Walkaround"));
+            assert_eq!(h.get_by_role_and_label(combo_box, "Dragging existing tracks").value().as_deref(), Some("Highlight collisions"));
+
+            click_handle(&mut h, "router:new_track_policy");
+            click_handle(&mut h, "router:new_track_policy:shove");
+            assert_eq!(h.state().views.active.board.tracks.policy().0, Mode::Shove);
+            assert_eq!(h.state().views.active.board.tracks.drag_policy, DragPolicy::Route(Mode::Highlight));
+
+            click_handle(&mut h, "router:track_drag_policy");
+            click_handle(&mut h, "router:track_drag_policy:free");
+            assert_eq!(h.state().views.active.board.tracks.drag_policy, DragPolicy::Free);
+            click_handle(&mut h, "router:track_drag_policy");
+            click_handle(&mut h, "router:track_drag_policy:stop_at_clearance");
+            assert_eq!(h.state().views.active.board.tracks.drag_policy, DragPolicy::Stop);
+            assert_eq!(h.state().views.active.board.tracks.policy().0, Mode::Shove);
+            assert_eq!(h.get_by_role_and_label(combo_box, "Routing new tracks").value().as_deref(), Some("Shove"));
+            assert_eq!(h.get_by_role_and_label(combo_box, "Dragging existing tracks").value().as_deref(), Some("Stop at clearance"));
+            click_handle(&mut h, "toolbar:Route:Router Settings");
+            assert!(!h.state().views.active.board.router_settings_open);
+            click_handle(&mut h, "toolbar:Route:menu");
+            click_handle(&mut h, "toolbar:Route:menu:Router Settings");
+            assert_eq!(h.get_by_role_and_label(combo_box, "Dragging existing tracks").value().as_deref(), Some("Stop at clearance"));
+            assert_eq!(h.state().session.revision(), revision);
+        }
+    }
+}
+
 /// Exercise view-scoped filter and physical-layer targets through ordinary editor input.
 #[test]
 fn named_board_layers_and_filters_work_at_both_widths_and_themes() {

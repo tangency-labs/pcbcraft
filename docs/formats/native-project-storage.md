@@ -1569,6 +1569,14 @@ manifest, and their asset filenames still authenticate the payload bytes.
 A present manifest is authoritative. Missing parts, unlisted files, duplicate
 claims, malformed manifests, unknown versions and size/digest mismatches fail
 the open. A broken manifest never falls back to manifest-less loading.
+A ZIP whose manifest names no PCBCraft container format, such as a fabrication
+output ZIP, or that has no `project.json` at its top level or in one top-level
+folder, is refused with a message that starts "This ZIP is not a PCBCraft
+project" and names what is missing. When a manifest at the top level, or alone
+in one top-level folder, names the PCBCraft container format but `project.json`
+is missing, the project is damaged instead: the message says "This PCBCraft
+project is incomplete" and names the missing file, such as
+`my-board/project.json`.
 
 A hand-zipped project **without a manifest** is accepted when it contains exactly
 a valid project layout. An optional single top-level folder, such as

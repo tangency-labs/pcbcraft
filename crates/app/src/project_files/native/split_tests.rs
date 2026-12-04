@@ -377,7 +377,7 @@ fn startup_home_enters_the_workspace_only_after_a_successful_open() {
         assert_eq!(harness.state().home, !opened);
         assert_eq!(harness.state().session().project().is_some(), opened);
     }
-    harness.get_by_label("Toggle Net Inspector");
+    harness.get_by_label("Fit schematic");
     assert!(harness.query_by_label("Close Parts Catalog").is_none());
     harness.key_press(egui::Key::A);
     harness.run();

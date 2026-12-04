@@ -407,7 +407,7 @@ fn live_commands_inspection_names_and_stale_form() {
     );
     assert!(result.is_ok(), "{result:?}");
     h.run();
-    click(&mut h, "Toggle Net Inspector");
+    toggle_net_inspector(&mut h);
     h.get_by_label("+3V3");
     let label = h.state().session.project().unwrap().net_labels()[0].clone();
     let p = at(&h, label.at);

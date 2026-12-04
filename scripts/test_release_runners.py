@@ -1,0 +1,66 @@
+"""Release qualification uses Blacksmith without moving normal CI or its desktop oracle."""
+import ast
+import re
+import unittest
+
+from test_pages_gate import jobs, WORKFLOW, WEB_BUILD
+
+
+def runner(block, ref, variables, stage_pages=False):
+    """Evaluate the workflow's literal or bounded branch/variable runner expression."""
+    value = re.search(r"^    runs-on: (.+)$", block, re.MULTILINE)[1]
+    if not value.startswith("${{"):
+        return value
+    expression = value[3:-2].strip().replace("github.ref", repr(ref)).replace("inputs.stage-pages", repr(stage_pages))
+    expression = re.sub(r"vars\.([A-Z_]+)", lambda match: repr(variables.get(match[1], "")), expression)
+    expression = expression.replace("&&", " and ").replace("||", " or ")
+    tree = ast.parse(expression, mode="eval")
+    allowed = (ast.Expression, ast.BoolOp, ast.And, ast.Or, ast.Compare, ast.Eq, ast.Constant)
+    if any(not isinstance(node, allowed) for node in ast.walk(tree)):
+        raise ValueError("Unsupported runner expression")
+    return eval(compile(tree, str(WORKFLOW), "eval"), {"__builtins__": {}}, {})
+
+
+class ReleaseRunnerTests(unittest.TestCase):
+    """Exercise actual runner expressions with release, main and pull-request contexts."""
+
+    def test_release_uses_blacksmith_except_native_desktop_smoke(self):
+        for workflow in (WORKFLOW, WEB_BUILD, WORKFLOW.with_name("release.yml"), WORKFLOW.with_name("pages-release.yml")):
+            for name, block in jobs(workflow).items():
+                if "runs-on:" not in block:
+                    continue
+                with self.subTest(workflow=workflow.name, job=name):
+                    if "runs-on: ${{ matrix.runner }}" in block:
+                        labels = re.findall(r"^            runner: (\S+)$", block, re.MULTILINE)
+                        self.assertEqual(len(labels), 3)
+                        self.assertTrue(all(label.startswith("blacksmith-") for label in labels))
+                        continue
+                    selected = runner(block, "refs/heads/release", {"CI_RUNNER": "custom-linux",
+                                      "CI_RUNNER_WINDOWS": "custom-windows", "CI_RUNNER_MACOS": "custom-macos"})
+                    if name == "windows-smoke":
+                        self.assertEqual(selected, "windows-latest")
+                    else:
+                        self.assertTrue(selected.startswith("blacksmith-"), selected)
+
+    def test_published_browser_build_uses_blacksmith(self):
+        block = jobs(WEB_BUILD)["build"]
+        self.assertTrue(runner(block, "refs/tags/v0.2.0", {}, stage_pages=True).startswith("blacksmith-"))
+
+    def test_normal_ci_preserves_defaults_and_custom_runner_variables(self):
+        variable = {"windows-tests": "CI_RUNNER_WINDOWS", "macos-tests": "CI_RUNNER_MACOS"}
+        default = {"windows-tests": "windows-latest", "macos-tests": "macos-latest",
+                   "windows-smoke": "windows-latest"}
+        for ref in ("refs/heads/main", "refs/pull/973/merge", "refs/heads/topic", "refs/tags/v0.2.0"):
+            for workflow in (WORKFLOW, WEB_BUILD):
+                for name, block in jobs(workflow).items():
+                    if "runs-on:" not in block:
+                        continue
+                    with self.subTest(ref=ref, workflow=workflow.name, job=name):
+                        self.assertEqual(runner(block, ref, {}), default.get(name, "ubuntu-latest"))
+                        variables = {variable.get(name, "CI_RUNNER"): "custom-runner"}
+                        self.assertEqual(runner(block, ref, variables),
+                                         "windows-latest" if name == "windows-smoke" else "custom-runner")
+
+
+if __name__ == "__main__":
+    unittest.main()

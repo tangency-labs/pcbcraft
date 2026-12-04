@@ -201,6 +201,8 @@ pub(super) struct SchematicState {
     pub(super) text_edit: Option<crate::inline_text::Edit>,
     pub(super) datasheet_requested: bool,
     pub(super) move_requested: bool,
+    /// Status-bar hint after the last click or box reached only objects the filters exclude.
+    pub(super) filter_hint: Option<String>,
 }
 
 /// Board interaction state. Layer visibility and selection are local, never authored edits.
@@ -232,6 +234,8 @@ pub(super) struct BoardState {
     pub(super) reference: crate::board_reference::State,
     pub(super) placement: Option<crate::board_canvas::Placement>,
     pub(super) box_drag: Option<crate::board_canvas::BoxDrag>,
+    /// Status-bar hint after the last click or box reached only objects the filters exclude.
+    pub(super) filter_hint: Option<String>,
     /// Only an idle secondary press may open a context menu on release; tool cancellation cannot.
     pub(super) context_menu_allowed: bool,
     pub(super) vertex_menu: Option<crate::board_drawing::VertexMenu>,
@@ -904,7 +908,7 @@ impl EditorView {
     }
 
     /// Invalidate captured input and stop wheel animation on focus or host transitions,
-    /// retaining the displayed transforms of both cameras.
+    /// retaining the displayed transforms of both cameras. Excluded-object hints are dropped.
     pub(super) fn release_input(&mut self) {
         self.cancel_gesture();
         self.camera.cancel_zoom();
@@ -912,6 +916,9 @@ impl EditorView {
         for panel in &mut self.panels {
             panel.cancel_drag();
         }
+        // A filter, workspace or document change makes the last gesture's hint stale.
+        self.schematic.filter_hint = None;
+        self.board.filter_hint = None;
         self.input_epoch += 1;
     }
 
