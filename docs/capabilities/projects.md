@@ -9,6 +9,8 @@
 - rename, open, save/save-as folders or `.pc`.
 - Desktop `pcbcraft <path>` opens a project folder, `project.json` or `.pc` at startup and a failed
   open keeps Home usable.
+- Home's Example projects cards open fresh, unsaved copies of the bundled sensor-node and
+  dual-LED demos on desktop and in the browser; the first Save asks for a destination.
 - Desktop Home remembers 12 recent projects with compact rendered schematic cards with previews
   sized to the card width and reopen/remove/clear actions across restarts.
 - Save/Don't Save/Cancel before closing, New or Open replaces unsaved work.
@@ -66,7 +68,8 @@
   Sheets/Boards and their symbols, nets and footprints, navigation and selection within the focused
   pane.
 - Ordinary Browser clicks retain the current workspace, with explicit context actions for
-  cross-workspace opening.
+  cross-workspace opening. Symbol, net and footprint rows frame their object on double click or
+  through Zoom to Selection in their context menu.
 - Shared tree-row metrics and disclosure controls in Symbol/Footprint editors, and a closable,
   draggable header per split or detached pane, with no document tab strip in the main single view.
 - Drag-out creates a window in the same running instance, with same-window pane reordering that

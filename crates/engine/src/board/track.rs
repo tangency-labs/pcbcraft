@@ -47,6 +47,32 @@ pub const MERGE_TRACKS: &str = "pcb.merge_tracks";
 /// Largest encoded `merge_tracks` report, checked before anything is published. It leaves
 /// 1 MiB of the 16 MiB live editor reply limit for the reply wrapper and the revision.
 pub const MERGE_REPORT_MAX_BYTES: usize = 15 << 20;
+/// Most dragged tracks one footprint-move result lists. `count` still reports them all and
+/// `truncated` says the list stopped here; read the board back for the rest.
+pub const MAX_REPORTED_DRAGGED_TRACKS: usize = 256;
+
+/// The tracks whose ends followed moved pads in one footprint move, as committed, in track-ID
+/// order. Produced by the same pass that installs them in the candidate board.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DraggedTracks {
+    /// The board whose copper was carried, or `None` when the project has no board to carry on.
+    pub board: Option<Uuid>,
+    /// Every dragged track with its new ends; layer, width and identity are unchanged.
+    pub tracks: Vec<Track>,
+}
+
+impl DraggedTracks {
+    /// The command-result form: `board`, the total `count`, whether the list was `truncated`,
+    /// and at most [`MAX_REPORTED_DRAGGED_TRACKS`] `tracks` in the board inspection's track shape.
+    pub fn report(&self) -> Value {
+        json!({
+            "board": self.board,
+            "count": self.tracks.len(),
+            "truncated": self.tracks.len() > MAX_REPORTED_DRAGGED_TRACKS,
+            "tracks": self.tracks.iter().take(MAX_REPORTED_DRAGGED_TRACKS).map(Track::inspect).collect::<Vec<_>>(),
+        })
+    }
+}
 
 pub(crate) mod chains;
 mod locks;
@@ -60,6 +86,47 @@ pub(crate) struct Ends {
     pub(crate) track: Uuid,
     pub(crate) start: Point,
     pub(crate) end: Point,
+    #[serde(default)]
+    pub(crate) bends: Vec<Point>,
+}
+
+impl Ends {
+    /// The exact submitted stroke in source orientation, including its fixed endpoints.
+    pub(crate) fn points(&self) -> Vec<Point> {
+        std::iter::once(self.start).chain(self.bends.iter().copied()).chain(std::iter::once(self.end)).collect()
+    }
+}
+
+/// Resolve a drag member or follower in its captured, UUID-sorted copper.
+pub(crate) fn drag_source(tracks: &[Track], id: Uuid) -> Result<&Track, CommandError> {
+    tracks
+        .binary_search_by_key(&id, |track| track.id)
+        .map(|index| &tracks[index])
+        .map_err(|_| CommandError::InvalidParams("Unknown dragged track.".into()))
+}
+
+/// Identify the drag span by its alignment with the original segment, even when one
+/// connector has an extra elbow because the pickup is off center.
+pub(crate) fn dragged_span(track: &Track, points: &[Point]) -> usize {
+    let dx = (track.end.x_nm - track.start.x_nm) as f64;
+    let dy = (track.end.y_nm - track.start.y_nm) as f64;
+    let score = |leg: &[Point]| {
+        let x = (leg[1].x_nm - leg[0].x_nm) as f64;
+        let y = (leg[1].y_nm - leg[0].y_nm) as f64;
+        let length = x.hypot(y);
+        // Quantize angular error below a microradian so nanometre rounding
+        // does not prefer a short connector over the span of an oblique track.
+        (-((dx * y - dy * x).abs() / (dx.hypot(dy) * length) * 1_000_000.).round(), length)
+    };
+    points
+        .windows(2)
+        .enumerate()
+        .max_by(|(_, a), (_, b)| {
+            let (error_a, length_a) = score(a);
+            let (error_b, length_b) = score(b);
+            error_a.total_cmp(&error_b).then(length_a.total_cmp(&length_b))
+        })
+        .map_or(0, |(index, _)| index)
 }
 
 pub(crate) use locks::protect_locked;
@@ -1465,33 +1532,36 @@ pub(super) fn carried_ends(view: BoardView<'_>, moved: &BTreeSet<String>) -> BTr
 /// Bring routed copper along with the `moved` footprints (by footprint ID) of `next`, which
 /// differs from `before` only in their placements; see [`carry`]. Refuses the edit when a
 /// carried track would collapse or leave the coordinate range, or when the moved pads or the
-/// carried tracks would join two nets.
-pub(super) fn carry_copper(before: &Project, next: &mut Project, moved: &BTreeSet<String>) -> Result<(), CommandError> {
-    let added = install_carried_tracks(before, next, moved)?;
+/// carried tracks would join two nets. On success returns the tracks it installed, which is
+/// what the footprint-move commands report to their callers.
+pub(super) fn carry_copper(before: &Project, next: &mut Project, moved: &BTreeSet<String>) -> Result<DraggedTracks, CommandError> {
+    let dragged = install_carried_tracks(before, next, moved)?;
+    let added: BTreeSet<Uuid> = dragged.tracks.iter().map(|track| track.id).collect();
     if let Some((a, b)) = short_for_copper_edit(next, &added, moved).map_err(CommandError::InvalidParams)? {
         return Err(CommandError::InvalidParams(format!("this move would connect nets {a} and {b}")));
     }
-    Ok(())
+    Ok(dragged)
 }
 
 /// Update attached track ends in a private placement candidate before validating its contacts.
-fn install_carried_tracks(before: &Project, next: &mut Project, moved: &BTreeSet<String>) -> Result<BTreeSet<Uuid>, CommandError> {
-    let Some(target) = before.board_target() else { return Ok(BTreeSet::new()) };
-    let (Some(old), Some(new)) = (before.board_view(target), next.board_view(target)) else { return Ok(BTreeSet::new()) };
+/// Returns the installed tracks; without a board view nothing is carried and the list is empty.
+fn install_carried_tracks(before: &Project, next: &mut Project, moved: &BTreeSet<String>) -> Result<DraggedTracks, CommandError> {
+    let Some(target) = before.board_target() else { return Ok(DraggedTracks::default()) };
+    let none = DraggedTracks { board: Some(target.board), tracks: Vec::new() };
+    let (Some(old), Some(new)) = (before.board_view(target), next.board_view(target)) else { return Ok(none) };
     let carried = carry(old, new, moved).map_err(|reason| CommandError::InvalidParams(reason.into()))?;
     for track in &carried {
         track.validate().map_err(|_| CommandError::InvalidParams("this move would collapse or overextend an attached track".into()))?;
     }
-    let added: BTreeSet<Uuid> = carried.iter().map(|track| track.id).collect();
     if !carried.is_empty() {
         let tracks = &mut std::sync::Arc::make_mut(&mut next.board).tracks;
-        for track in carried {
+        for track in &carried {
             if let Ok(index) = tracks.binary_search_by_key(&track.id, |t| t.id) {
-                tracks[index] = track;
+                tracks[index] = track.clone();
             }
         }
     }
-    Ok(added)
+    Ok(DraggedTracks { tracks: carried, ..none })
 }
 
 /// Parse a JSON value into a typed parameter, reporting serde's message as invalid input.
@@ -1531,7 +1601,8 @@ impl Session {
     /// consecutive points becomes N-1 segments with one width, starting on `layer`. Each layer
     /// change places one via at a vertex after the first, in strictly increasing order, and later
     /// segments continue on its layer; a change at the last vertex ends the route on a via. The whole candidate is validated first: unknown layers or IDs,
-    /// invalid geometry or via sizes, and copper that would join two different nets leave the
+    /// invalid geometry or via sizes, copper that would join two different nets, and added
+    /// tracks or vias inside a footprint rule area that forbids them leave the
     /// board, revision and undo history unchanged. Omitted creation dimensions use the shared
     /// board preferences; explicit dimensions remain authored geometry checked by DRC.
     pub(crate) fn edit_tracks(&mut self, command: &str, params: &Value) -> Result<(), CommandError> {
@@ -1605,7 +1676,9 @@ fn route_addition(project: &Project, params: &Value) -> Result<RouteAddition, Co
     Ok(RouteAddition { layer, points, changes })
 }
 
-/// Edit a private candidate without publishing. Refuse inevitable count overflow before
+/// Return an unpublished candidate and its fragment-to-source mapping. A reshape row with
+/// bends leaves the original segment in place until `changes` supplies its replacement path.
+/// Refuse inevitable count overflow before
 /// resolving source-contact defaults (which may build connectivity) or allocating identities.
 /// Preparation validates final membership and explicit hard limits before publication.
 fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Option<&replacements::Changes>) -> Result<CandidateEdit, CommandError> {
@@ -1660,6 +1733,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
     let mut tracks = project.board.tracks.clone();
     let mut vias = project.board.vias.clone();
     let mut added = BTreeSet::new();
+    let mut bent_drags = BTreeSet::new();
     if let Some(RouteAddition { mut layer, points, changes }) = route {
         let explicit_width = params.get("width_nm").map(|_| param(params, "width_nm")).transpose()?;
         let width_nm = match &policy {
@@ -1772,7 +1846,16 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
         let positions: BTreeMap<Uuid, usize> = tracks.iter().enumerate().map(|(position, track)| (track.id, position)).collect();
         for ends in &ends {
             let &position = positions.get(&ends.track).ok_or_else(|| CommandError::NotFound("unknown track".into()))?;
-            (tracks[position].start, tracks[position].end) = (ends.start, ends.end);
+            if !ends.bends.is_empty() {
+                if changes.is_none() {
+                    return Err(CommandError::InvalidParams("Track bends require a connected drag mode.".into()));
+                }
+                // The replacement owns this whole stroke. Keep the source direction
+                // available when choosing which resulting leg keeps its identity.
+                bent_drags.insert(ends.track);
+            } else {
+                (tracks[position].start, tracks[position].end) = (ends.start, ends.end);
+            }
         }
         added.extend(unique);
     } else if command == SET_TRACK_WIDTH {
@@ -1817,7 +1900,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
             vias[index].at = movement.at;
             added.insert(movement.via);
         }
-        Some(replacements::apply(&mut tracks, &changes.tracks, &mut added)?)
+        Some(replacements::apply(&mut tracks, &changes.tracks, &bent_drags, &mut added)?)
     } else {
         None
     };
