@@ -219,10 +219,11 @@ impl Session {
         };
         let target = BoardTarget { project: review.project, board: review.board };
         let fill_state = self.project().and_then(|project| project.board_view(target)).map_or(PlaneZoneFillState::Unavailable, |view| {
-            match view.observe_zone_fill() {
+            let (_, observation) = view.observe_zone_fill();
+            match observation {
                 FillObservation::Suppressed => PlaneZoneFillState::Unfilled,
                 FillObservation::Pending => PlaneZoneFillState::Pending,
-                FillObservation::Ready(fill) if fill.zones.iter().any(|filled| filled.id == zone) => PlaneZoneFillState::Ready,
+                FillObservation::Ready { fill, .. } if fill.zones.iter().any(|filled| filled.id == zone) => PlaneZoneFillState::Ready,
                 _ => PlaneZoneFillState::Unavailable,
             }
         });

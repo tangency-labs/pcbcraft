@@ -25,11 +25,12 @@ pub(in crate::board) struct CheckerFill {
 }
 
 /// Read-only state of one addressed board's current fill, without calculating or claiming it.
-pub(in crate::board) enum Observation {
+/// Pending describes the observation only; a worker may still complete the same slot.
+pub(crate) enum Observation {
     Suppressed,
     Pending,
-    Failed(String),
-    Ready(Arc<Fill>),
+    Failed { stamp: SlotStamp, message: String },
+    Ready { stamp: SlotStamp, fill: Arc<Fill> },
 }
 
 /// Weak allocation identities prevent ABA while allowing old project history to be released.
@@ -126,19 +127,21 @@ impl BoardView<'_> {
         cache.current_result(self.project()).cloned()
     }
 
-    /// Observe suppression and the matching completed result under one lock. This does not
-    /// start work, wait on a worker, or give an obsolete result authority for the addressed board.
-    pub(in crate::board) fn observe_zone_fill(self) -> Observation {
+    /// Observe explicit pour/unfill authority and current fill together, without starting work
+    /// or waiting for a worker. Ready material is stamped only for this exact source slot.
+    pub(crate) fn observe_zone_fill(self) -> (Arc<()>, Observation) {
         let cache = self.project().board_fill.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if cache.suppressed {
-            return Observation::Suppressed;
-        }
-        match cache.current_result(self.project()) {
-            None => Observation::Pending,
-            Some(Err(message)) => Observation::Failed(message.clone()),
-            Some(Ok(fill)) if fill.board == self.target => Observation::Ready(fill.clone()),
-            Some(Ok(_)) => Observation::Failed("Completed fill belongs to a different board.".into()),
-        }
+        let observation = if cache.suppressed {
+            Observation::Suppressed
+        } else {
+            match cache.current_result(self.project()) {
+                None => Observation::Pending,
+                Some(Err(message)) => Observation::Failed { stamp: cache.stamp(), message: message.clone() },
+                Some(Ok(fill)) if fill.board == self.target => Observation::Ready { stamp: cache.stamp(), fill: fill.clone() },
+                Some(Ok(_)) => Observation::Failed { stamp: cache.stamp(), message: "Completed fill belongs to a different board.".into() },
+            }
+        };
+        (cache.authority.clone(), observation)
     }
 
     /// Capture a successful fill and its slot generation together. The generation changes on
@@ -228,11 +231,12 @@ impl Session {
     pub fn zone_fill_status(&self, target: BoardTarget) -> Result<serde_json::Value, CommandError> {
         let project = self.open_project()?;
         let view = project.board_view(target).ok_or_else(|| CommandError::InvalidParams("Unknown board.".into()))?;
-        let fill = match view.observe_zone_fill() {
+        let (_, observation) = view.observe_zone_fill();
+        let fill = match observation {
             Observation::Suppressed => serde_json::json!({"state":"unfilled"}),
             Observation::Pending => serde_json::json!({"state":"pending"}),
-            Observation::Failed(message) => serde_json::json!({"state":"unavailable","message":message}),
-            Observation::Ready(fill) => {
+            Observation::Failed { message, .. } => serde_json::json!({"state":"unavailable","message":message}),
+            Observation::Ready { fill, .. } => {
                 serde_json::json!({"state":"ready","zones":fill.zones.iter().map(|z|serde_json::json!({"id":z.id,"net":z.net,"layer":z.layer,"islands":z.islands.len(),"dropped":z.dropped,"removed":z.removed})).collect::<Vec<_>>(),"problems":fill.problems})
             }
         };

@@ -359,6 +359,49 @@ fn intersection_within_kernel_zone_tolerance_of_an_arc_end_reads_back_closed() {
     assert_eq!(again.region_count(), 2);
 }
 
+/// The profile-basis Boolean must not depend on the native kernel body retained when
+/// a 2 nm arc-end crossing was snapped during readback.
+#[test]
+fn zone_profile_fallback_ignores_readback_cache_history() {
+    let land =
+        Regions::rounded_core(&[[81_150_000, 98_525_000], [81_550_000, 98_525_000], [81_550_000, 99_075_000], [81_150_000, 99_075_000]], 500_002.)
+            .unwrap();
+    let track = Regions::rounded_core(&[[81_000_000, 99_150_000], [81_000_000, 111_720_000]], 550_002.).unwrap();
+    let mask = kernel::boolean(&land, &track, Operation::Union).unwrap();
+    let stock = rectangle(70 * MM, 90 * MM, 20 * MM, 30 * MM);
+    let warm = kernel::boolean(&stock, &mask, Operation::Difference).unwrap();
+    let cold_profile = |regions: &Regions| Regions { regions: regions.regions.clone(), assembled: regions.assembled, ..Regions::default() };
+    let cold = cold_profile(&warm);
+    assert!(warm.prepared.get().is_some());
+    assert!(cold.prepared.get().is_none());
+    let oblique = Regions::rounded_core(&[[81_450_000, 99_550_000], [81_730_000, 99_650_000]], 80_000.5).unwrap();
+    let horizontal = Regions::rounded_core(&[[81_450_000, 99_495_002], [81_730_000, 99_495_002]], 80_000.5).unwrap();
+    for op in [Operation::Difference, Operation::Intersection] {
+        // Direct kernel control proves the historical difference and the common profile fallback.
+        assert_ne!(kernel::boolean(&oblique, &warm, op).unwrap(), kernel::boolean(&oblique, &cold, op).unwrap());
+        assert_eq!(kernel::profile_boolean(&oblique, &warm, op).unwrap(), kernel::profile_boolean(&oblique, &cold, op).unwrap());
+        // Compare the first use of a cold profile and reuse of its profile cache.
+        let fresh = cold_profile(&warm);
+        let expected = horizontal.boolean_from_profiles(&fresh, op).unwrap();
+        assert!(fresh.prepared.get().is_some(), "the public overlay must exercise the fallback");
+        assert!(expected.prepared.get().is_none(), "a profile-basis result must not retain raw kernel output");
+        for operand in [&warm, &cold, &fresh] {
+            assert_eq!(horizontal.boolean_from_profiles(operand, op).unwrap(), expected);
+        }
+    }
+}
+
+/// Simple public profile clipping stays entirely on the analytic arrangement.
+#[test]
+fn zone_profile_overlay_leaves_operands_unprepared() {
+    let stock = rectangle(0, 0, 3 * MM, 3 * MM);
+    let cut = rectangle(2 * MM, 0, 2 * MM, MM);
+    let result = stock.boolean_from_profiles(&cut, Operation::Difference).unwrap();
+    area_is(&result, 8.);
+    assert!(stock.prepared.get().is_none());
+    assert!(cut.prepared.get().is_none());
+}
+
 /// Individually proven curved holes use one oriented face and retain the same material,
 /// winding, and visible voids as the general Boolean operation.
 #[test]

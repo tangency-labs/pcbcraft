@@ -4546,6 +4546,126 @@
         "type": "object"
       }
     },
+    "pcb.check_reference_copper": {
+      "params": {
+        "additionalProperties": false,
+        "oneOf": [
+          {
+            "required": [
+              "profile"
+            ]
+          },
+          {
+            "required": [
+              "references"
+            ]
+          }
+        ],
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "method": {
+            "default": "zone_fill",
+            "enum": [
+              "zone_fill"
+            ],
+            "type": "string"
+          },
+          "profile": {
+            "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
+            "type": "string"
+          },
+          "references": {
+            "additionalProperties": false,
+            "anyOf": [
+              {
+                "required": [
+                  "above"
+                ]
+              },
+              {
+                "required": [
+                  "below"
+                ]
+              }
+            ],
+            "properties": {
+              "above": {
+                "additionalProperties": false,
+                "properties": {
+                  "layer": {
+                    "format": "uuid",
+                    "not": {
+                      "const": "00000000-0000-0000-0000-000000000000"
+                    },
+                    "type": "string"
+                  },
+                  "net": {
+                    "format": "uuid",
+                    "not": {
+                      "const": "00000000-0000-0000-0000-000000000000"
+                    },
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "layer",
+                  "net"
+                ],
+                "type": "object"
+              },
+              "below": {
+                "additionalProperties": false,
+                "properties": {
+                  "layer": {
+                    "format": "uuid",
+                    "not": {
+                      "const": "00000000-0000-0000-0000-000000000000"
+                    },
+                    "type": "string"
+                  },
+                  "net": {
+                    "format": "uuid",
+                    "not": {
+                      "const": "00000000-0000-0000-0000-000000000000"
+                    },
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "layer",
+                  "net"
+                ],
+                "type": "object"
+              }
+            },
+            "type": "object"
+          },
+          "track": {
+            "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
+            "type": "string"
+          }
+        },
+        "required": [
+          "board",
+          "track",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.copy": {
       "params": {
         "additionalProperties": false,

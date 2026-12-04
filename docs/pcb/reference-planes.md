@@ -1,4 +1,4 @@
-# Author board reference planes
+# Author board reference planes and inspect retained fill
 
 Use **Board Setup → Reference planes** to save board-local expectations. They are separate from physical copper and can be used on any copper role.
 
@@ -15,3 +15,9 @@ Generation refuses to create on a layer with existing zones. When the same recta
 Confirmation does not fill copper or certify connectivity. The editor follows its usual automatic fill policy; after **Remove pours**, use **Pour copper** to resume. The setup edit and actual zone creation are separate Undo steps. An unchanged confirmation does not add an Undo step.
 
 For automation use `pcb.preview_plane_zone`, then `pcb.apply_plane_zone` with the same board, layer, options and expected revision plus the returned acceptance value. The review is tied to the current opening and source; it is not reusable across sessions or revisions. See [native project storage](../formats/native-project-storage.md#current-board-records) for the persisted records and [ordinary zones](copper-zone-outlines.md) for editing and refill.
+
+## Inspect retained zones with headless MCP
+
+Use `pcb.check_reference_copper` with the board ID, a straight track ID, the expected revision, and exactly one of a saved `profile` or explicit `references` with `above`, `below`, or both. An explicit side is an object with `layer` and `net` IDs. The only supported method is `zone_fill`, also the default.
+
+An evaluated row projects the track footprint onto the named layer. A known zone-free layer needs no refill; a layer with zones requires current retained fill. Pending describes the observed state, not a future verdict. Suppressed, failed, or unresolved fill is not evidence that copper is absent. Reported bounds and component witnesses describe the modeled retained regions, not terminal continuity or high-frequency return. This command is headless-only until the desktop checker and publication path are wired.

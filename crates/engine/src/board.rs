@@ -56,6 +56,7 @@ pub mod post_machining;
 pub mod power;
 pub mod ratsnest;
 pub mod reference;
+pub mod reference_check;
 pub mod reference_intent;
 pub mod route;
 pub mod rules;

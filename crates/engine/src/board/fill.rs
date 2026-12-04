@@ -19,13 +19,14 @@ use uuid::Uuid;
 
 mod arcs;
 mod cache;
+pub(in crate::board) mod coverage;
 mod cuts;
 pub(crate) mod reference;
 mod templates;
 pub mod worker;
+pub(super) use cache::CheckerFill;
 pub use cache::FillJob;
-pub(crate) use cache::{Cache, SlotStamp};
-pub(super) use cache::{CheckerFill, Observation as FillObservation};
+pub(crate) use cache::{Cache, Observation as FillObservation, SlotStamp};
 use cuts::{Cuts, near};
 use templates::{Keepout, Memo, Thermal};
 
@@ -107,6 +108,17 @@ pub struct ZoneFill {
     pub clearance_nm: i64,
 }
 
+/// A modeled group in the completed fill graph. IDs are local to this result and give neither
+/// stable identity nor proof of finished copper continuity or an electrical return path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IslandComponent {
+    /// The canonical component also used by `Fill::copper` for pads, tracks, vias and arcs.
+    Copper(usize),
+    /// A graph component with no represented non-zone copper root. Several islands can share it.
+    Floating(usize),
+}
+
 /// One complete derived result for one immutable board input. Snapshot authority lives in
 /// the job/cache owner, so the result cannot keep a project/cache reference cycle alive.
 #[derive(Clone, Debug)]
@@ -116,6 +128,15 @@ pub struct Fill {
     pub problems: Vec<Problem>,
     pub copper: Copper,
     pub(crate) members: Vec<Vec<usize>>,
+    island_components: Vec<Vec<IslandComponent>>,
+}
+
+impl Fill {
+    /// Return the completed graph component at these positions in `zones` and `ZoneFill::islands`.
+    /// Missing positions and browser v1 results, which do not carry this partition, return `None`.
+    pub fn island_component(&self, zone: usize, island: usize) -> Option<IslandComponent> {
+        self.island_components.get(zone)?.get(island).copied()
+    }
 }
 
 /// Prepared raw physical objects retain their existing contour vocabulary and exact logical
@@ -422,7 +443,7 @@ fn compute_cancellable(view: BoardView<'_>, canceled: Option<&AtomicBool>, repor
     let (geometry, copper, members) = BoardGeometry::try_with_physical_islands(view)?;
     let root = |node: usize| geometry.items[node].island;
     let objects = obstacles(view, &geometry)?;
-    let mut fill = Fill { board: view.target, zones: Vec::new(), problems: Vec::new(), copper, members };
+    let mut fill = Fill { board: view.target, zones: Vec::new(), problems: Vec::new(), copper, members, island_components: Vec::new() };
     if view.zones().is_empty() {
         join_contacts(&geometry.members, root, &mut fill, canceled)?;
         return Ok(Arc::new(fill));
@@ -518,6 +539,29 @@ fn join_contacts(members: &[Vec<usize>], island_of: impl Fn(usize) -> usize, fil
         let next = canonical.len();
         canonical.entry(*root).or_insert(next);
     }
+    // Read the partition that already defined canonical copper, without another contact pass.
+    // Floating IDs are assigned in retained-island order only for roots absent from that partition.
+    let mut floating = BTreeMap::new();
+    let mut next_island = base;
+    fill.island_components = fill
+        .zones
+        .iter()
+        .map(|zone| {
+            zone.islands
+                .iter()
+                .map(|_| {
+                    let root = find(&mut parent, next_island);
+                    next_island += 1;
+                    if let Some(&id) = canonical.get(&root) {
+                        IslandComponent::Copper(id)
+                    } else {
+                        let next = floating.len();
+                        IslandComponent::Floating(*floating.entry(root).or_insert(next))
+                    }
+                })
+                .collect()
+        })
+        .collect();
     for value in
         fill.copper.pads.values_mut().chain(fill.copper.tracks.values_mut()).chain(fill.copper.vias.values_mut()).chain(fill.copper.arcs.values_mut())
     {

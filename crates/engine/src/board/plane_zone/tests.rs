@@ -549,10 +549,7 @@ fn ambiguous_foreign_zone_refuses_both_preview_and_apply() {
         connect(&mut s, a, b);
     }
     let remove_old_anchors = |s: &mut Session| {
-        let items = crate::selection::Selection {
-            symbols: [2, 3].map(|i| pins[i]["symbol"].as_str().unwrap().into()).into(),
-            ..Default::default()
-        };
+        let items = crate::selection::Selection { symbols: [2, 3].map(|i| pins[i]["symbol"].as_str().unwrap().into()).into(), ..Default::default() };
         s.apply(crate::DELETE_ITEMS, &json!({"items":items,"expected_revision":s.revision()})).unwrap();
     };
     let (board, setup) = (view(&s).target.board, view(&s).setup().unwrap().clone());

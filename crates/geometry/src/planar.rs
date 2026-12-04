@@ -80,8 +80,8 @@ pub struct Boundary {
 
 /// A set of planar regions with holes. No kernel type crosses this boundary.
 ///
-/// Cloning copies profile data and shares a lazily prepared operand. Operations copy that
-/// operand under a short lock into their own kernel; they never edit the cached body.
+/// Cloning copies profile data and shares the preparation cache. Kernel operations copy the
+/// selected operand under a short lock into their own kernel; they never edit the cached body.
 /// The cache follows this derived value's lifetime and is excluded from worker transport.
 #[derive(Clone, Default)]
 pub struct Regions {
@@ -567,6 +567,13 @@ impl Regions {
             kernel::check_operand_health(other)?;
             overlay::boolean(self, other, operation)
         })
+    }
+
+    /// Clip two checked analytic profiles, preserving their enclosed-loop preparation mode.
+    /// Kernel fallback uses only bodies built from those profiles, so the result does not
+    /// depend on whether an operand still retains its original pre-readback topology.
+    pub fn boolean_from_profiles(&self, other: &Self, operation: Operation) -> Result<Self> {
+        guard("planar profile Boolean", || overlay::profile_boolean(self, other, operation))
     }
 
     /// Subtract the union of cutters using one analytic boundary arrangement when its
