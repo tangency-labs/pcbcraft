@@ -4913,12 +4913,17 @@ impl Session {
     /// same way. Plane-zone review defers the arc check to its plan so it can confirm an exact
     /// existing zone without editing. The zone-only reference check classifies each side's
     /// availability itself, so unsupported teardrops do not mask a known zone-free side.
+    /// Setup requests with reference metadata defer copper compatibility to the prepared
+    /// candidate, which must leave every other board field unchanged to retain unsupported copper.
     /// Fabrication checks copper support in the writer because a configured run can leave copper out.
     fn validate_project_command(&self, id: &str, params: &Value) -> Result<(), CommandError> {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
         check_params(command, params)?;
-        let check_copper_geometry =
-            id.starts_with("pcb.") && !matches!(id, INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY | EXPORT_FABRICATION);
+        let reviews_reference_intent = matches!(id, SET_BOARD_SETUP | PREVIEW_BOARD_SETUP)
+            && (params.get(REFERENCE_INTENT.name).is_some() || params.get(REVIEW_REFERENCE_BINDINGS.name).is_some());
+        let check_copper_geometry = id.starts_with("pcb.")
+            && !reviews_reference_intent
+            && !matches!(id, INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY | EXPORT_FABRICATION | CANCEL_BOARD_SETUP_PREVIEW);
         if check_copper_geometry
             && !matches!(
                 id,
@@ -5976,11 +5981,11 @@ impl Session {
                 Arc::make_mut(&mut project.board).local_nets = Arc::new(nets);
             }
             board::track::protect_locked(previous, &project)?;
-            if !previous.board.arcs.is_empty() && previous.board.arcs == project.board.arcs && previous.board != project.board {
-                return Err(CommandError::Unavailable(board::arc::UNSUPPORTED.into()));
-            }
-            if !previous.board.teardrops.is_empty() && previous.board.teardrops == project.board.teardrops && previous.board != project.board {
-                return Err(CommandError::Unavailable(board::teardrop::UNSUPPORTED.into()));
+            let retains_arcs = !previous.board.arcs.is_empty() && previous.board.arcs == project.board.arcs;
+            let retains_teardrops = !previous.board.teardrops.is_empty() && previous.board.teardrops == project.board.teardrops;
+            if (retains_arcs || retains_teardrops) && Self::board_changed_beyond_reference_intent(&previous.board, &mut project.board) {
+                let reason = if retains_arcs { board::arc::UNSUPPORTED } else { board::teardrop::UNSUPPORTED };
+                return Err(CommandError::Unavailable(reason.into()));
             }
         }
         // Materialize the legacy board address on the first physical edit, preserving
@@ -6064,6 +6069,23 @@ impl Session {
             board::teardrop::validate(&project).map_err(CommandError::InvalidParams)?;
         }
         Ok((project, highest))
+    }
+
+    /// The compatibility guard still rejects all other board changes when it cannot revalidate
+    /// existing arc or teardrop geometry. Reference intent does not affect physical copper, so
+    /// compare the complete candidate with only that field temporarily restored to its old value.
+    fn board_changed_beyond_reference_intent(before: &Arc<board::Board>, after: &mut Arc<board::Board>) -> bool {
+        if Arc::ptr_eq(before, after) {
+            return false;
+        }
+        if before.reference_intent == after.reference_intent {
+            return before != after;
+        }
+        let candidate = Arc::make_mut(after);
+        let intent = std::mem::replace(&mut candidate.reference_intent, before.reference_intent.clone());
+        let changed = before.as_ref() != &*candidate;
+        candidate.reference_intent = intent;
+        changed
     }
 
     /// Prepare and publish an edit, retaining the allocation watermark and bounded undo history.

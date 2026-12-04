@@ -98,6 +98,98 @@ fn round_trip_keeps_board_scope_and_preserves_unused_bytes() {
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
 }
 
+/// Install one arc or one teardrop through its public command. The latter needs a closed
+/// outline and an isolated track attached to a via to pass the real clearance evaluator.
+fn add_retained_geometry(s: &mut Session, board: Uuid, layer: Uuid, arc: bool) -> &'static str {
+    use crate::{
+        ADD_DRAWING, ADD_TRACKS, ADD_VIA,
+        board::{arc, teardrop},
+        schematic::Point,
+    };
+    if arc {
+        let arc = arc::ArcTrack {
+            id: Uuid::from_u128(0xa11c),
+            layer,
+            width_nm: 250_000,
+            center: Point { x_nm: 0, y_nm: 0 },
+            start: Point { x_nm: 5_000_000, y_nm: 0 },
+            end: Point { x_nm: 0, y_nm: 5_000_000 },
+            direction: arc::Direction::Clockwise,
+        };
+        edit(s, arc::SET_ARCS, json!({"board":board,"arcs":[arc]}));
+        return arc::UNSUPPORTED;
+    }
+    let outline = s.project().unwrap().board_setup().unwrap().layers().iter().find(|layer| layer.purpose == setup::LayerPurpose::Outline).unwrap().id;
+    let corners =
+        [(-5_000_000, -5_000_000), (5_000_000, -5_000_000), (5_000_000, 5_000_000), (-5_000_000, 5_000_000)].map(|(x_nm, y_nm)| Point { x_nm, y_nm });
+    edit(s, ADD_DRAWING, json!({"board":board,"layer":outline,"points":corners,"closed":true,"stroke_nm":10_000}));
+    let via_at = Point { x_nm: 0, y_nm: 0 };
+    let end = Point { x_nm: 600_000, y_nm: 0 };
+    edit(s, ADD_VIA, json!({"board":board,"at":via_at,"via_diameter_nm":500_000,"via_drill_nm":300_000}));
+    edit(s, ADD_TRACKS, json!({"board":board,"layer":layer,"width_nm":100_000,"points":[via_at,end]}));
+    let physical = s.project().unwrap().boards().next().unwrap();
+    let record = teardrop::Record {
+        id: Uuid::from_u128(0xd20f),
+        via: physical.vias()[0].id,
+        track: physical.tracks()[0].id,
+        parameters: teardrop::Parameters { length: teardrop::Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None },
+    };
+    edit(s, teardrop::EDIT_TEARDROPS, json!({"board":board,"edits":{"add":[record],"remove":[]}}));
+    assert_eq!(s.project().unwrap().boards().next().unwrap().teardrops(), &[record]);
+    teardrop::UNSUPPORTED
+}
+
+/// Reference metadata has no copper effect. Preserve the old refusal for a combined physical
+/// change, then accept reference-only Preview/Apply and retain exact geometry through history.
+#[test]
+fn reference_only_setup_keeps_arcs_and_teardrops() {
+    for arc in [true, false] {
+        let (mut s, layers, nets) = fixture();
+        let board = s.project().unwrap().board_target().unwrap().board;
+        let refusal = add_retained_geometry(&mut s, board, layers[0], arc);
+        let before = s.snapshot().unwrap();
+        let bytes = encode_documents(before.clone()).unwrap();
+        let path = before.board_document_path().unwrap();
+        let stack = json!(before.board_setup().unwrap());
+        let intent = candidate(&layers, &nets);
+        let mut params = json!({"board":board,"setup":stack,"reference_intent":intent,"expected_revision":s.revision()});
+
+        params["setup"]["stackup"]["strata"][0]["role"] = json!("signal");
+        let preview = s.execute(PREVIEW_BOARD_SETUP, &params).unwrap();
+        assert_eq!(preview["board_setup_preview"]["can_apply"], false);
+        params["plan_token"] = preview["board_setup_preview"]["plan_token"].clone();
+        let error = s.apply(SET_BOARD_SETUP, &params).unwrap_err();
+        assert!(matches!(&error, crate::CommandError::Unavailable(message) if message == refusal), "{error}");
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+
+        params.as_object_mut().unwrap().remove("plan_token");
+        params["setup"] = stack;
+        let preview = s.execute(PREVIEW_BOARD_SETUP, &params).unwrap();
+        assert_eq!(preview["board_setup_preview"]["can_apply"], true, "{preview}");
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+        let token = preview["board_setup_preview"]["plan_token"].clone();
+        s.apply(crate::CANCEL_BOARD_SETUP_PREVIEW, &json!({"board":board,"plan_token":token})).unwrap();
+        assert!(s.board_setup_preview().is_none());
+        let preview = s.execute(PREVIEW_BOARD_SETUP, &params).unwrap();
+        params["plan_token"] = preview["board_setup_preview"]["plan_token"].clone();
+        let revision = s.revision();
+        assert_eq!(s.apply(SET_BOARD_SETUP, &params).unwrap(), revision + 1);
+        let after = encode_documents(s.snapshot().unwrap()).unwrap();
+        let mut board_doc: Value = serde_json::from_slice(&after[&path]).unwrap();
+        let before_doc: Value = serde_json::from_slice(&bytes[&path]).unwrap();
+        assert_eq!(board_doc["format"], "pcbcraft-board/67");
+        assert_eq!(board_doc["reference_intent"]["plane_defaults"].as_array().unwrap().len(), 2);
+        board_doc.as_object_mut().unwrap().remove("reference_intent");
+        board_doc["format"] = before_doc["format"].clone();
+        assert_eq!(board_doc, before_doc);
+        assert_eq!(encode_documents(decode_documents(&after).unwrap()).unwrap(), after);
+        s.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
+        s.apply("edit.redo", &json!({})).unwrap();
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), after);
+    }
+}
+
 /// Preview and Apply use the same canonical candidate; a token cannot authorize omission,
 /// a different default, or an obsolete revision. Canonical reorder alone keeps redo.
 #[test]
