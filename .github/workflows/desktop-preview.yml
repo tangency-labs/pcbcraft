@@ -56,8 +56,12 @@ jobs:
       - run: cargo build --locked --release -p pcbcraft -p pcbcraft-cli
         env:
           MACOSX_DEPLOYMENT_TARGET: '11.0'
+          PCBCRAFT_PACKAGED_BUILD: "1"
           PCBCRAFT_BUILD_SHA: ${{ github.sha }}
           PCBCRAFT_NIGHTLY_REVISION: ${{ steps.nightly.outputs.revision }}
+      - name: Build the Linux AppImage packager
+        if: matrix.platform == 'linux-x86_64'
+        run: cargo build --locked --release -p pcbcraft-appimage
       - name: Install nFPM for Linux packages
         if: matrix.platform == 'linux-x86_64'
         shell: bash

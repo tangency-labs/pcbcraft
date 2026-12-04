@@ -61,7 +61,7 @@ if [[ -n "$tag_sha" && "$tag_sha" != "$GITHUB_SHA" ]]; then
 fi
 
 mkdir nightly-assets
-collect linux-x86_64 'pcbcraft-*-linux-x86_64.tar.gz' 'pcbcraft-*-linux-x86_64.deb' 'pcbcraft-*-linux-x86_64.rpm'
+collect linux-x86_64 'pcbcraft-*-linux-x86_64.AppImage' 'pcbcraft-*-linux-x86_64.tar.gz' 'pcbcraft-*-linux-x86_64.deb' 'pcbcraft-*-linux-x86_64.rpm'
 collect windows-x64 'pcbcraft-*-windows-x64.zip'
 collect macos-aarch64 'pcbcraft-*-macos-aarch64.dmg'
 (cd nightly-assets && sha256sum -- * > "$prefix-SHA256SUMS.txt")

@@ -126,7 +126,7 @@ class NightlyPublicationTests(unittest.TestCase):
     def publish(self, *, tag="published", ordering="ahead", existing_release=True, reject_tag_move=False):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            for platform, extensions in (("linux-x86_64", ("tar.gz", "deb", "rpm")),
+            for platform, extensions in (("linux-x86_64", ("AppImage", "tar.gz", "deb", "rpm")),
                                          ("windows-x64", ("zip",)), ("macos-aarch64", ("dmg",))):
                 packages = root / "packages" / f"pcbcraft-nightly-built-{platform}"
                 packages.mkdir(parents=True)
@@ -174,6 +174,7 @@ class NightlyPublicationTests(unittest.TestCase):
         self.assertIn("Published [PCBcraft Nightly]", result.stdout)
         upload, move, edit = calls[-3:]
         self.assertEqual(upload[:3], ["release", "upload", "nightly"])
+        self.assertTrue(any(name.endswith("-linux-x86_64.AppImage") for name in upload))
         self.assertEqual(move, ["api", "--method", "PATCH", "repos/tangency-labs/pcbcraft/git/refs/tags/nightly",
                                 "-f", "sha=built", "-F", "force=false"])
         self.assertEqual(edit[:3], ["release", "edit", "nightly"])
