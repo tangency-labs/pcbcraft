@@ -2360,7 +2360,11 @@ mod live {
                 ("view.open_sheet", Some((view, _)), _) => {
                     let project = self.session.project().ok_or("no project is open")?;
                     let sheet = project.resolve_sheet(params["sheet"].as_str()).map_err(|e| e.to_string())?;
-                    self.apply_browser_action(view, crate::project_browser::Action::OpenDocument(crate::editor_view::DocumentTarget::Sheet(sheet)));
+                    self.apply_browser_action(
+                        ctx,
+                        view,
+                        crate::project_browser::Action::OpenDocument(crate::editor_view::DocumentTarget::Sheet(sheet)),
+                    );
                 }
                 ("view.set_workspace", Some((view, _)), _) => {
                     let workspace = if params["workspace"].as_str() == Some("board") { Workspace::Board } else { Workspace::Schematic };

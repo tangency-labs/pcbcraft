@@ -1591,22 +1591,26 @@ impl PcbApp {
 
     /// Select and center a Browser pick only in its originating view and revision. Selection is
     /// view state, so the project and its revision are unchanged; stale picks do not move a camera.
-    fn show_pick(&mut self, source: ViewInput, pick: project_browser::Pick) {
+    /// Returns whether the pick was selected; selection filters can exclude it.
+    fn show_pick(&mut self, source: ViewInput, pick: project_browser::Pick) -> bool {
         if self.views.active.workspace != Workspace::Schematic
             || self.home
             || !matches!(self.dialog, Dialog::None)
             || !self.views.active.accepts(source, &self.session)
         {
-            return;
+            return false;
         }
         self.select(if pick.wire { Selection::one_wire(pick.id) } else { Selection::one_symbol(pick.id) });
         self.views.active.camera.center_on(pick.at);
+        !self.views.active.schematic.selection.is_empty()
     }
 
     /// Apply a Browser intent after deferred view validation. Only the originating pane
     /// navigates; object picks then use the existing selection coordinator and camera methods.
-    /// Invalid targets select nothing, and native render slots return to the main host.
-    fn apply_browser_action(&mut self, source: ViewId, action: project_browser::Action) {
+    /// Invalid targets select nothing, and native render slots return to the main host. A zoomed
+    /// pick that was selected asks the view's camera to frame it once its canvas geometry settles;
+    /// navigation before then cancels that request.
+    fn apply_browser_action(&mut self, ctx: &egui::Context, source: ViewId, action: project_browser::Action) {
         use project_browser::Action;
         if let Action::ManageSheet { command, sheet } = action {
             self.begin_sheet_edit(source, command, sheet);
@@ -1641,7 +1645,7 @@ impl PcbApp {
                     project.board_view(target.board).and_then(|board| crate::inspection_selection::pad(board, target.pad)).is_some()
                 }
             },
-            Action::Schematic { sheet, pick } => project.for_sheet(*sheet).is_some_and(|project| {
+            Action::Schematic { sheet, pick, .. } => project.for_sheet(*sheet).is_some_and(|project| {
                 if pick.wire {
                     project.wires().iter().any(|wire| wire.id() == pick.id)
                 } else {
@@ -1666,20 +1670,50 @@ impl PcbApp {
             | Action::SetPage { .. }
             | Action::SetTemplate { .. }
             | Action::UpdatePcb => {}
-            Action::Schematic { pick, .. } => {
+            Action::Schematic { pick, zoom, .. } => {
                 if let Some(source) = self.views.active.input(&self.session) {
                     let at = pick.at;
-                    self.show_pick(source, pick);
+                    let selected = self.show_pick(source, pick);
                     self.views.active.camera.request_center(at);
+                    if zoom && selected {
+                        self.frame_browser_pick(ctx);
+                    }
                 }
             }
             Action::Inspection { source, modifiers } => self.pick_browser_inspection(source, modifiers),
-            Action::Footprint { id, at, .. } => {
-                self.views.select_board(std::collections::BTreeSet::from([id]), &self.session, self.preferences.selection_follow);
+            Action::Footprint { id, at, zoom, .. } => {
+                self.views.select_board(std::collections::BTreeSet::from([id.clone()]), &self.session, self.preferences.selection_follow);
                 self.views.active.camera.request_center(at);
+                // Selection filters can refuse a locked footprint and keep another selection,
+                // which Zoom to selection must not frame instead.
+                if zoom && self.views.active.board.selection.contains(&id) {
+                    self.frame_browser_pick(ctx);
+                }
             }
         }
         self.views.bind_main();
+    }
+
+    /// Frame the active view's new Browser pick once its canvas settles. The selected objects'
+    /// extent is captured now, so a document the pane just opened frames against its own new
+    /// geometry, and navigation before then cancels the request like a deferred center.
+    fn frame_browser_pick(&mut self, ctx: &egui::Context) {
+        let view = &mut self.views.active;
+        let bounds = if view.workspace == Workspace::Board {
+            let Some(project) = self.session.snapshot() else {
+                return;
+            };
+            let selection = board_clipboard::selection(&view.board, &project);
+            view.board
+                .target
+                .and_then(|target| project.board_view(target))
+                .map_or(egui::Rect::NOTHING, |board| view.camera.board_selection_bounds(board, &selection))
+        } else {
+            view.snapshot(&self.session).map_or(egui::Rect::NOTHING, |project| view.camera.selection_bounds(&project, &view.schematic.selection))
+        };
+        if view.camera.request_frame(bounds) {
+            ctx.request_repaint();
+        }
     }
 
     /// Show the command error or placement hint alongside the project name, and at the right
