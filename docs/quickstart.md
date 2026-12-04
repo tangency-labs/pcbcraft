@@ -708,7 +708,8 @@ unfinished work; **Run again** replaces it with a check of the current revision.
 Edits and project reopening invalidate unfinished reports. Click a current finding
 to select its footprints, tracks, vias, zones or board graphics and frame them in
 that view; a finding without such objects centers its marker instead. Other views
-keep their cameras, and reported parts are highlighted in open schematic views.
+of the board keep their cameras, and open schematic views highlight and reveal the
+reported parts.
 Selecting a finding never edits the project. An out-of-date result does not
 navigate; run the check again first.
 
