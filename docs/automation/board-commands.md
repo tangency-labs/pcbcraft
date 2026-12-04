@@ -238,3 +238,65 @@ Walkaround can add detour legs, and Shove can also move eligible neighboring cop
 When a board has an authored zone, `pcb.plan_route` keeps vias fixed and
 `pcb.reshape_tracks` refuses policy-driven drags. See the
 [route planning and drag contract](../pcb/route-planning.md#through-vias-and-connected-segment-drags).
+
+## Region inspection
+
+`pcb.inspect_region` lists what lies in one rectangle of one board, so an agent
+planning or checking a local edit can read the copper there instead of the whole
+project inspection. It is a read: the revision, Undo history and saved files do
+not change. It works headless and in a live editor, is admitted by read-only
+sessions, and keeps its result with `inspect: false`.
+
+Send `bounds` as `{"min":{"x_nm":…,"y_nm":…},"max":{"x_nm":…,"y_nm":…}}` in
+integer nanometres, edges included; `min` may not exceed `max` on either axis.
+Optional parameters:
+
+- `board`: the board UUID. Omitting it uses the single-board compatibility
+  default, and an unknown ID is refused with `not_found`.
+- `layer`: one copper layer UUID of that board. Other layers are refused.
+  Tracks, arcs and zones must be on the layer and pads must have copper on it.
+  Through vias span every layer and are always included. A footprint is
+  included when one of its pads is.
+- `kinds`: a nonempty list from `footprints`, `pads`, `tracks`, `arcs`, `vias`
+  and `zones`. Omit it for all of them.
+- `limit`: at most this many records per page, 1 to 1000, default 200.
+- `max_bytes`: at most this many bytes of serialized records per page, 16000 to
+  1000000, default 32000. A page always holds at least one record while any
+  remain, and the rest of the reply adds less than 1 KiB, so a default page stays
+  well below 50,000 characters and far below the live editor's 16 MiB reply
+  limit.
+- `offset` and `expected_revision`: continue from a previous page.
+
+The reply is `{"revision":…, "region":{…}}`. `region` carries `version` (1),
+`board`, the echoed `bounds`, `layer` and `kinds`, the `total` number of
+matching records, this page's `offset`, `returned`, `returned_by_kind` and
+`bytes`, the `objects`, and `next`. `next` is null on the last page. Otherwise
+it is `{"offset":…, "expected_revision":…}`: copy both fields into the request
+for the next page. A nonzero `offset` without `expected_revision` is refused
+with `invalid_params`. If the project has changed since the first page, the
+continuation is refused with `stale_revision` and the current revision; start
+again from offset 0.
+
+Records are ordered by kind (footprints, pads, tracks, arcs, vias, zones), then
+in board order: footprints in placement order, pads by footprint and pad, and
+tracks, arcs, vias and zones in their stored order. All pages read at one revision
+together give the full result once each. Every record has a `kind` and a
+`relation`: `inside` when its copper bounds lie wholly in the rectangle,
+otherwise `crossing`.
+
+- `footprint`: `id`, `component`, `reference`, `value`, `definition`,
+  `position`, `rotation`, `bottom`, `locked`, `pad_count` and `copper_bounds`.
+- `pad`: `footprint`, `reference`, `pad` (the pad number; with `footprint` it
+  is the pad address edit commands accept), `center`, `corners`, `size_nm`,
+  `shape`, `corner_radius_nm`, `layers`, `through_hole`, `drill_nm` and `net`.
+- `track`, `arc` and `via`: the same record as in project inspection, plus
+  `net`.
+- `zone`: the stored zone with `net_state`, as in project inspection.
+
+Straight tracks and vias are selected only when their round-ended copper
+reaches the rectangle. Footprints, pads, arcs and zones are selected when their
+copper bounding box meets it, which can include an object that only comes near
+a corner. Net names are the snapshot-local connectivity labels that project
+inspection reports. If they cannot be resolved, `net` is null and `net_error`
+explains why. Like the other copper reads, the command refuses a board with
+active teardrops.

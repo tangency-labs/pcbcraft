@@ -55,6 +55,7 @@ pub mod post_machining;
 pub mod power;
 pub mod ratsnest;
 pub mod reference;
+pub mod region;
 pub mod route;
 pub mod rules;
 pub mod setup;
