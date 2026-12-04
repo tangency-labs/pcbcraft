@@ -446,7 +446,7 @@ mod command {
         use crate::{
             ADD_TRACKS, REFILL_ZONES, SET_BOARD_SETUP,
             board::{
-                power::resolve_net_membership,
+                power::{TRACK_CAPACITY, VOLTAGE_DROP, resolve_net_membership},
                 track::tests::{copper_layers, routed_fixture, view},
             },
             nets::{ClassTarget, State},
@@ -532,6 +532,529 @@ mod command {
                 &json!({"target":target,"source":source,"loads":load_values,
                     "temperature_rise":{"value":"10","unit":"K"},"max_drop":{"value":"0.01","unit":"V"}}),
             )
+        }
+
+        /// Discovery shows how to supply canonical inputs. Refusals identify the value to
+        /// normalize without silently accepting alternate spellings or modifying history.
+        #[test]
+        fn power_quantity_discovery_and_refusal_preserve_canonical_inputs() {
+            use crate::{CommandError, command, library::sources::PARSE_QUANTITY};
+
+            let drop = command(VOLTAGE_DROP).unwrap().to_json();
+            let params = &drop["params"]["properties"];
+            let capacity = command(TRACK_CAPACITY).unwrap().to_json();
+            let capacity_params = &capacity["params"]["properties"];
+            let current = &params["loads"]["items"]["properties"]["current"];
+            assert_eq!(current["examples"], capacity_params["current"]["examples"]);
+            assert_eq!(params["temperature_rise"]["examples"], capacity_params["temperature_rise"]["examples"]);
+            for (schema, unit, value) in [(current, "A", "0.3"), (&params["max_drop"], "V", "0.02"), (&params["temperature_rise"], "K", "10")] {
+                assert_eq!(schema["examples"], json!([{"value":value, "unit":unit}]));
+                let guidance = schema["properties"]["value"]["description"].as_str().unwrap();
+                assert!(
+                    guidance.contains("canonical decimal string")
+                        && guidance.contains("trailing fractional zeros")
+                        && guidance.contains(PARSE_QUANTITY)
+                );
+            }
+
+            let (mut session, source, load, target, _) = routed_path();
+            let before = session.inspect();
+            let mut request = json!({
+                "target": target, "source": source, "loads": [{"target":load,"current":{"value":"0.300","unit":"A"}}],
+                "temperature_rise":{"value":"10","unit":"K"}, "max_drop":{"value":"0.020","unit":"V"}
+            });
+            let assert_refused = |session: &mut crate::Session, request: &Value, field: &str| {
+                let Err(CommandError::InvalidParams(reason)) = session.execute(VOLTAGE_DROP, request) else {
+                    panic!("expected invalid power input for {field}: {request}");
+                };
+                assert!(reason.contains(field) && reason.contains(PARSE_QUANTITY), "{reason}");
+                assert_eq!(session.inspect(), before);
+            };
+            assert_refused(&mut session, &request, "`loads`");
+            for invalid in [json!(0.3), json!("0.30"), json!("3e-1"), json!("+0.3"), json!("00.3"), json!("-0")] {
+                request["loads"][0]["current"]["value"] = invalid;
+                assert_refused(&mut session, &request, "`current`");
+            }
+            request["loads"][0]["current"] = json!({"value":"300","unit":"mA"});
+            assert_refused(&mut session, &request, "`current`");
+
+            let normalize = |session: &mut crate::Session, quantity: &str, text: &str| {
+                let parsed = session.execute(PARSE_QUANTITY, &json!({"quantity":quantity,"value":text})).unwrap();
+                json!({"value":parsed["value"],"unit":parsed["unit"]})
+            };
+            request["loads"][0]["current"] = normalize(&mut session, "current", "0.300 A");
+            assert_refused(&mut session, &request, "`max_drop`");
+            request["max_drop"] = normalize(&mut session, "voltage", "20 mV");
+            request["temperature_rise"]["value"] = json!("10.0");
+            assert_refused(&mut session, &request, "`temperature_rise`");
+            request["temperature_rise"] = normalize(&mut session, "temperature", "10.0 K");
+
+            let reply = session.execute(VOLTAGE_DROP, &request).unwrap();
+            let report = &reply["voltage_drop"];
+            assert_eq!(report["status"], "calculated");
+            assert_eq!(report["loads"][0]["current"], json!({"value":"0.3", "unit":"A", "provenance":"request"}));
+            assert_eq!(report["max_drop"], json!({"value":"0.02", "unit":"V", "provenance":"request"}));
+            assert_eq!(session.inspect(), before);
+        }
+
+        /// A context supplies accepted pad identities, even for an unrouted pad. Its returned
+        /// target and pad addresses feed the released solver without a name or physical-pad guess.
+        #[test]
+        fn voltage_drop_context_returns_same_net_physical_pads_and_keeps_history() {
+            use crate::board::power::VOLTAGE_DROP_CONTEXT;
+            let (mut session, source, load, target, spare) = routed_path();
+            let board = view(&session).target;
+            let track = view(&session).tracks()[0].id;
+            let params = json!({"board":board.board,"track":track});
+            let before = session.inspect();
+            let snapshot = session.snapshot().unwrap();
+            let reply = session.execute(VOLTAGE_DROP_CONTEXT, &params).unwrap();
+            assert_eq!(reply["revision"], session.revision());
+            let context = &reply["voltage_drop_context"];
+            assert_eq!(context["board"], json!(board));
+            assert_eq!(context["track"], json!(track));
+            assert_eq!(context["net"], json!({"target":target,"name":"ACCEPTED"}));
+            let pads = context["pads"].as_array().unwrap();
+            assert_eq!(pads.len(), 3);
+            for key in [&source, &load, &spare] {
+                let candidate = pads.iter().find(|row| row["target"] == *key).unwrap();
+                assert_eq!(candidate["target"]["pad"], "2");
+                assert_eq!(candidate["terminal"], "1", "this fixture deliberately swaps the pads");
+                assert!(candidate["reference"].as_str().unwrap().starts_with('R'));
+                assert!(candidate["component"].as_str().unwrap().starts_with("component-"));
+            }
+            let address = |key: &Value| pads.iter().find(|row| row["target"] == *key).unwrap()["target"].clone();
+            let report = drop_query(&mut session, &context["net"]["target"], &address(&source), &[(address(&load), "0.5")]).unwrap();
+            assert_eq!(report["voltage_drop"]["status"], "calculated");
+            assert_eq!(session.apply(VOLTAGE_DROP_CONTEXT, &params).unwrap(), session.revision());
+            assert_eq!(session.inspect(), before);
+            assert!(std::sync::Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+        }
+
+        /// Whole-net identity is not a UUID promotion requirement. Net and physical pad
+        /// membership can be rediscovered from a derived scoped anchor without changing storage.
+        #[test]
+        fn voltage_drop_context_preserves_derived_address_and_track_identity() {
+            use crate::board::power::VOLTAGE_DROP_CONTEXT;
+            let (session, _, _, _, _) = routed_path();
+            let board = view(&session).target.board;
+            let track = view(&session).tracks()[0].id;
+            // Exercise an already-routed initial snapshot with no promoted identities.
+            let mut unregistered = session.project().unwrap().clone();
+            std::sync::Arc::make_mut(&mut unregistered.net_registry).records.clear();
+            let mut reader = crate::Session::with_scope(crate::SessionScope::ReadOnly);
+            reader.open_snapshot(std::sync::Arc::new(unregistered));
+            let reply = reader.execute(VOLTAGE_DROP_CONTEXT, &json!({"board":board,"track":track})).unwrap();
+            let context = &reply["voltage_drop_context"];
+            assert_eq!(context["net"]["target"]["kind"], "derived");
+            assert_eq!(context["track"], json!(track));
+            assert_eq!(context["pads"].as_array().unwrap().len(), 3);
+            assert_eq!(
+                reader.execute(VOLTAGE_DROP_CONTEXT, &json!({"track":track})).unwrap_err().code(),
+                crate::error_codes::ErrorCode::InvalidParams
+            );
+            assert_eq!(
+                reader.execute(VOLTAGE_DROP_CONTEXT, &json!({"board":board,"track":"not a uuid"})).unwrap_err().code(),
+                crate::error_codes::ErrorCode::InvalidParams
+            );
+            assert_eq!(
+                reader.execute(VOLTAGE_DROP_CONTEXT, &json!({"board":board,"track":uuid::Uuid::nil()})).unwrap_err().code(),
+                crate::error_codes::ErrorCode::InvalidParams
+            );
+            assert_eq!(
+                reader.execute(VOLTAGE_DROP_CONTEXT, &json!({"board":uuid::Uuid::from_u128(91),"track":track})).unwrap_err().code(),
+                crate::error_codes::ErrorCode::NotFound
+            );
+            assert_eq!(
+                reader.execute(VOLTAGE_DROP_CONTEXT, &json!({"board":board,"track":uuid::Uuid::from_u128(92)})).unwrap_err().code(),
+                crate::error_codes::ErrorCode::NotFound
+            );
+        }
+
+        /// An unfilled authored zone is already outside this entry's contract. Adding one for
+        /// another net must not change the selected net or force the layout to wait for fill.
+        #[test]
+        fn voltage_drop_context_refuses_only_target_net_authored_zones() {
+            use crate::board::{power::VOLTAGE_DROP_CONTEXT, zones::ADD_ZONE};
+            let (mut session, source, load, target, _) = routed_path();
+            let board = view(&session).target.board;
+            let track = view(&session).tracks()[0].id;
+            let layer = copper_layers(&session)[0];
+            let other = session
+                .project()
+                .unwrap()
+                .net_registry
+                .records
+                .iter()
+                .find(|record| matches!(record.state, State::Active {}) && json!(record.id) != target["net"])
+                .unwrap()
+                .id;
+            let points = json!([{ "x_nm":0,"y_nm":6_000_000 },{ "x_nm":5_000_000,"y_nm":6_000_000 },{ "x_nm":5_000_000,"y_nm":10_000_000 },{ "x_nm":0,"y_nm":10_000_000 }]);
+            let params = json!({"board":board,"track":track});
+            let baseline = session.execute(VOLTAGE_DROP_CONTEXT, &params).unwrap();
+            session
+                .apply(ADD_ZONE, &json!({"board":board,"layer":layer,"net":other,"points":points,"expected_revision":session.revision()}))
+                .unwrap();
+            let unaffected = session.execute(VOLTAGE_DROP_CONTEXT, &params).unwrap();
+            assert_eq!(unaffected["voltage_drop_context"], baseline["voltage_drop_context"]);
+            session
+                .apply(ADD_ZONE, &json!({"board":board,"layer":layer,"net":target["net"],"points":points,"expected_revision":session.revision()}))
+                .unwrap();
+            let error = session.execute(VOLTAGE_DROP_CONTEXT, &params).unwrap_err();
+            assert!(matches!(error, crate::CommandError::Unavailable(ref reason) if reason.contains("has an authored zone")));
+            assert_eq!(drop_query(&mut session, &target, &source, &[(load, "0.5")]).unwrap()["voltage_drop"]["status"], "unknown");
+        }
+
+        /// The loop refuses a board with uneditable arc copper under Width's preflight,
+        /// without tightening the standalone analyzer's arc support.
+        #[test]
+        fn voltage_drop_context_refuses_arcs_even_if_pick_is_straight() {
+            use crate::board::{arc, power::VOLTAGE_DROP_CONTEXT};
+            let (mut session, source, load, target, _) = routed_path();
+            let board = view(&session).target.board;
+            let straight = view(&session).tracks()[0].id;
+            let layer = copper_layers(&session)[0];
+            let arc_track = json!({"id":uuid::Uuid::from_u128(123),"layer":layer,"width_nm":200_000,"direction":"clockwise",
+                "center":{"x_nm":5_000_000,"y_nm":9_000_000},"start":{"x_nm":4_000_000,"y_nm":9_000_000},"end":{"x_nm":6_000_000,"y_nm":9_000_000}});
+            session.apply(arc::SET_ARCS, &json!({"board":board,"arcs":[arc_track],"expected_revision":session.revision()})).unwrap();
+            for id in [json!(straight), arc_track["id"].clone()] {
+                let error = session.execute(VOLTAGE_DROP_CONTEXT, &json!({"board":board,"track":id})).unwrap_err();
+                assert!(matches!(error, crate::CommandError::Unavailable(ref reason) if reason.contains("circular copper arcs")));
+            }
+            assert_eq!(drop_query(&mut session, &target, &source, &[(load, "0.5")]).unwrap()["voltage_drop"]["status"], "calculated");
+        }
+
+        /// An accepted split turns previously legal copper into an actual conflicting island.
+        #[test]
+        fn voltage_drop_context_rejects_competing_intended_nets() {
+            use crate::board::{
+                drc::short_tests::{Bridge, bridged_split},
+                power::VOLTAGE_DROP_CONTEXT,
+            };
+            let mut session = bridged_split(Bridge::Track);
+            let board = view(&session).target.board;
+            let track = view(&session).tracks()[0].id;
+            let error = session.execute(VOLTAGE_DROP_CONTEXT, &json!({"board":board,"track":track})).unwrap_err();
+            assert!(matches!(error, crate::CommandError::Unavailable(ref reason) if reason.contains("distinct intended nets")));
+        }
+
+        /// The picked track can have a unique net even when a separate island on that net
+        /// has a direct pad-to-pad short. Their individual object rows each name only one net.
+        #[test]
+        fn voltage_drop_context_rejects_remote_pad_only_short_on_target_net() {
+            use crate::board::{
+                clearance::{BoardGeometry, ObjectKind},
+                drc::short_tests::{Bridge, bridged_split},
+                power::VOLTAGE_DROP_CONTEXT,
+                track::tests::route,
+            };
+            use std::collections::BTreeSet;
+            let mut session = bridged_split(Bridge::Pads);
+            let board = view(&session).target.board;
+            let layer = copper_layers(&session)[0];
+            let geometry = BoardGeometry::try_with_arcs(view(&session)).unwrap();
+            let memberships =
+                |nodes: &[usize]| nodes.iter().flat_map(|&node| geometry.items[node].intended_nets.iter().copied()).collect::<BTreeSet<_>>();
+            let short = geometry.members.iter().find(|nodes| memberships(nodes).len() > 1).expect("the fixture has an accepted pad-only short");
+            assert!(short.iter().all(|&node| geometry.items[node].intended_nets.len() == 1));
+            let competing = memberships(short);
+            let (member, start) = geometry
+                .members
+                .iter()
+                .filter_map(|nodes| {
+                    let group = memberships(nodes);
+                    let member = *group.first()?;
+                    if group.len() != 1 || !competing.contains(&member) {
+                        return None;
+                    }
+                    let land = nodes.iter().filter_map(|&node| geometry.lands.get(node)).find(|land| land.layers.contains(&layer))?;
+                    Some((member, land.center))
+                })
+                .next()
+                .expect("a separate clean pad on one shorted net");
+            let end = crate::schematic::Point { x_nm: start.x_nm, y_nm: start.y_nm - 2_000_000 };
+            route(&mut session, layer, &[start, end]).unwrap();
+            let track = view(&session).tracks()[0].id;
+            let geometry = BoardGeometry::try_with_arcs(view(&session)).unwrap();
+            let track_address = track.to_string();
+            let selected = geometry.items.iter().find(|item| item.kind == ObjectKind::Track && item.name == track_address).unwrap();
+            assert_eq!(selected.intended_nets, [member], "the selected segment does not belong to the shorted island");
+            let error = session.execute(VOLTAGE_DROP_CONTEXT, &json!({"board":board,"track":track})).unwrap_err();
+            assert!(matches!(error, crate::CommandError::Unavailable(ref reason) if reason.contains("shares a copper island")));
+        }
+
+        /// A validated tie is deliberately absent from ordinary logical islands. Even
+        /// when the source and load remain on their one net, this entry must not ignore it.
+        #[test]
+        fn voltage_drop_context_refuses_placed_net_tie() {
+            use crate::{
+                board::{
+                    clearance::BoardGeometry,
+                    definition::USER_ARTWORK_FORMAT,
+                    pad_groups::Group,
+                    power::VOLTAGE_DROP_CONTEXT,
+                    user_artwork::{Artwork, CopperOwner, LayerRef, LocalSide},
+                },
+                library_graphics::{Fill, Geometry, Graphic},
+                schematic::Point,
+            };
+            use std::sync::Arc;
+            let (mut session, _, _, _, _) = routed_path();
+            let board = view(&session).target.board;
+            let track = view(&session).tracks()[0].id;
+            let params = json!({"board":board,"track":track});
+            session.execute(VOLTAGE_DROP_CONTEXT, &params).unwrap();
+
+            let mut snapshot = session.snapshot().unwrap();
+            let physical = Arc::make_mut(&mut Arc::make_mut(&mut snapshot).board);
+            let key = physical.footprints()[0].key().unwrap();
+            let definition = Arc::make_mut(physical.definitions.get_mut(&key).unwrap());
+            definition.format = USER_ARTWORK_FORMAT.into();
+            let [a, b] = [definition.pads[0].center, definition.pads[1].center];
+            definition.net_ties = vec![Group { id: "bridge".into(), pads: vec!["1".into(), "2".into()] }];
+            definition.layer_artwork.push(Artwork::Shape {
+                layer: LayerRef::Copper { side: LocalSide::Mounting, owner: CopperOwner::NetTie { id: "bridge".into() } },
+                shape: Graphic {
+                    geometry: Geometry::Rectangle {
+                        min: Point { x_nm: a.x_nm.min(b.x_nm) - 10_000, y_nm: a.y_nm.min(b.y_nm) - 10_000 },
+                        max: Point { x_nm: a.x_nm.max(b.x_nm) + 10_000, y_nm: a.y_nm.max(b.y_nm) + 10_000 },
+                    },
+                    stroke_nm: 0,
+                    fill: Fill::Solid,
+                },
+            });
+            session.open_snapshot(snapshot);
+            let geometry = BoardGeometry::try_with_arcs(view(&session)).unwrap();
+            assert!((0..geometry.items.len()).any(|node| geometry.is_tie_bridge(node)), "local geometry proved the bridge");
+            let error = session.execute(VOLTAGE_DROP_CONTEXT, &params).unwrap_err();
+            assert!(matches!(error, crate::CommandError::Unavailable(ref reason) if reason.contains("placed net tie")), "{error}");
+        }
+
+        /// Resolved contours can be placed with a display anchor far from the actual
+        /// trace contact. Reject the selected net only, including pad-local overrides.
+        #[test]
+        fn voltage_drop_context_refuses_only_target_net_resolved_pad_regions() {
+            use crate::board::{definition::PadShape, power::VOLTAGE_DROP_CONTEXT};
+            use std::sync::Arc;
+            let (mut session, _, _, _, _) = routed_path();
+            let board = view(&session).target.board;
+            let track = view(&session).tracks()[0].id;
+            let params = json!({"board":board,"track":track});
+            session.execute(VOLTAGE_DROP_CONTEXT, &params).unwrap();
+            // The shared fixture maps physical pad 2 to the chosen ACCEPTED net;
+            // changing only pad 1 must not suppress the ordinary pad loop.
+            let original = session.snapshot().unwrap();
+            for (pad, refused) in [("1", false), ("2", true)] {
+                let mut snapshot = original.clone();
+                let physical = Arc::make_mut(&mut Arc::make_mut(&mut snapshot).board);
+                let key = physical.footprints()[0].key().unwrap();
+                let definition = Arc::make_mut(physical.definitions.get_mut(&key).unwrap());
+                let land = definition.pads.iter_mut().find(|row| row.number == pad).unwrap();
+                land.corner_radius_nm = 0;
+                land.shape = PadShape::Trapezoid { delta_nm: [100_000, 0], offset_nm: 0 };
+                session.open_snapshot(snapshot);
+                match session.execute(VOLTAGE_DROP_CONTEXT, &params) {
+                    Err(crate::CommandError::Unavailable(reason)) if refused => assert!(reason.contains("resolved region outline"), "{reason}"),
+                    actual => assert!(!refused && actual.is_ok(), "pad {pad}: {actual:?}"),
+                }
+            }
+        }
+
+        /// Failed artwork leaves ordinary pads present, but cancels the whole placement's
+        /// overlay projection. Use the selected net's actual pad membership, not the owner
+        /// text in the first error, and keep a separate valid net usable.
+        #[test]
+        fn voltage_drop_context_refuses_failed_pad_copper_only_on_target_placements() {
+            use crate::{
+                board::{
+                    definition::USER_ARTWORK_FORMAT,
+                    power::VOLTAGE_DROP_CONTEXT,
+                    track::tests::route,
+                    user_artwork::{Artwork, CopperOwner, LayerRef, LocalSide},
+                },
+                library_graphics::{Fill, Geometry, Graphic},
+                schematic::Point,
+            };
+            use std::sync::Arc;
+
+            let (mut session, source, load, target, _) = routed_path();
+            let board = view(&session).target.board;
+            let target_track = view(&session).tracks()[0].id;
+            let layer = copper_layers(&session)[0];
+            let first = view(&session).footprints().next().unwrap();
+            let footprint = first.id.clone();
+            let target_membership = first.pads.iter().find(|pad| pad.number == "2").unwrap().net_membership.unwrap();
+            assert_eq!(first.pads.iter().find(|pad| pad.number == "1").unwrap().net_membership, None);
+            let other_pad = view(&session)
+                .footprints()
+                .skip(1)
+                .flat_map(|placed| placed.pads)
+                .find(|pad| pad.net_membership.is_some_and(|membership| membership != target_membership))
+                .expect("the fixture has two connected pad memberships");
+            let start = other_pad.center;
+            let end = Point { x_nm: start.x_nm, y_nm: start.y_nm + 3_000_000 };
+            route(&mut session, layer, &[start, end]).unwrap();
+            let other_track = view(&session).tracks().iter().find(|track| track.start == start || track.end == start).unwrap().id;
+            let params = |track| json!({"board":board,"track":track});
+            session.execute(VOLTAGE_DROP_CONTEXT, &params(target_track)).unwrap();
+            let other_before = session.execute(VOLTAGE_DROP_CONTEXT, &params(other_track)).unwrap();
+
+            // Pin a new definition only on this placement; put disconnected artwork far
+            // from its owner pad so the actual projection produces a deterministic error.
+            let mut snapshot = session.snapshot().unwrap();
+            let physical = Arc::make_mut(&mut Arc::make_mut(&mut snapshot).board);
+            let key = physical.footprints()[0].key().unwrap();
+            let mut definition = physical.definitions[&key].as_ref().clone();
+            definition.revision += 1;
+            definition.format = USER_ARTWORK_FORMAT.into();
+            definition.layer_artwork.push(Artwork::Shape {
+                layer: LayerRef::Copper { side: LocalSide::Mounting, owner: CopperOwner::Pad { number: "1".into() } },
+                shape: Graphic {
+                    geometry: Geometry::Rectangle { min: Point { x_nm: 0, y_nm: 5_000_000 }, max: Point { x_nm: 500_000, y_nm: 5_500_000 } },
+                    stroke_nm: 0,
+                    fill: Fill::Solid,
+                },
+            });
+            physical.footprints[0].definition_revision = definition.revision;
+            physical.definitions.insert((key.0, key.1, definition.revision), Arc::new(definition));
+            session.open_snapshot(snapshot);
+
+            let placed = view(&session).footprint(&footprint).unwrap();
+            let expected = placed.pad_copper_error.unwrap();
+            assert!(expected.contains("pad 1: the artwork and pad land must form one connected copper region"), "{expected}");
+            let before = session.snapshot().unwrap();
+            let error = session.execute(VOLTAGE_DROP_CONTEXT, &params(target_track)).unwrap_err();
+            assert!(matches!(error, crate::CommandError::Unavailable(ref reason) if reason == &expected), "{error}");
+            let other_after = session.execute(VOLTAGE_DROP_CONTEXT, &params(other_track)).unwrap();
+            assert_eq!(other_after["voltage_drop_context"], other_before["voltage_drop_context"]);
+            assert_eq!(drop_query(&mut session, &target, &source, &[(load, "0.5")]).unwrap()["voltage_drop"]["status"], "calculated");
+            assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        }
+
+        /// The straight-only path must honor a plated recess that can sever a target pad's
+        /// barrel connection. A shallower cut in the same pad leaves the context usable.
+        #[test]
+        fn voltage_drop_context_checks_post_machining_on_linear_boards() {
+            use crate::board::{
+                definition::{CopperBinding, USER_ARTWORK_FORMAT},
+                post_machining::Operation,
+                power::VOLTAGE_DROP_CONTEXT,
+                setup::{Stratum, ThicknessBasis},
+                user_artwork::LocalSide,
+            };
+            use std::sync::Arc;
+
+            let (mut session, source, load, target, _) = routed_path();
+            let board = view(&session).target.board;
+            let track = view(&session).tracks()[0].id;
+            let params = json!({"board":board,"track":track});
+            let baseline = session.execute(VOLTAGE_DROP_CONTEXT, &params).unwrap();
+            let original = session.snapshot().unwrap();
+            let pad_number = source["pad"].as_str().unwrap();
+            for depth_nm in [20_000, 40_000] {
+                let mut snapshot = original.clone();
+                let physical = Arc::make_mut(&mut Arc::make_mut(&mut snapshot).board);
+                let setup = physical.setup.as_ref().unwrap();
+                let mut stack = setup.stackup().clone();
+                for stratum in &mut stack.strata {
+                    if let Stratum::Copper { thickness_basis, .. } = stratum {
+                        *thickness_basis = Some(ThicknessBasis::Minimum);
+                    }
+                }
+                physical.setup = Some(setup.with_physical_stackup(stack, setup.materials().to_vec()).unwrap());
+                let key = physical.footprints()[0].key().unwrap();
+                let definition = Arc::make_mut(physical.definitions.get_mut(&key).unwrap());
+                definition.format = USER_ARTWORK_FORMAT.into();
+                let pad = definition.pads.iter_mut().find(|pad| pad.number == pad_number).unwrap();
+                pad.copper = CopperBinding::AllCopper;
+                pad.drill_nm = Some(200_000);
+                pad.machining = vec![Operation::Counterbore { side: LocalSide::Mounting, diameter_nm: 300_000, depth_nm }];
+                assert!(pad.valid(), "the operation is structurally valid before checking the board's copper depth");
+                assert!(!definition.pads.iter().any(|pad| pad.has_analytic_lands()));
+                session.open_snapshot(snapshot);
+                assert!(view(&session).arc_tracks().is_empty());
+
+                let before = session.snapshot().unwrap();
+                let revision = session.revision();
+                let machining = view(&session).require_post_machining_support();
+                let context = session.execute(VOLTAGE_DROP_CONTEXT, &params);
+                if depth_nm == 20_000 {
+                    machining.unwrap();
+                    assert_eq!(context.unwrap()["voltage_drop_context"], baseline["voltage_drop_context"]);
+                } else {
+                    let reason = machining.unwrap_err();
+                    assert!(reason.contains("the recess may cut through the copper layer and disconnect it from the plated barrel"), "{reason}");
+                    let error = context.expect_err("the layout context must not use a pad whose recess can disconnect its barrel");
+                    assert!(matches!(error, crate::CommandError::Unavailable(ref actual) if actual == &reason), "{error}");
+                }
+                let standalone = drop_query(&mut session, &target, &source, &[(load.clone(), "0.5")]).unwrap();
+                assert_eq!(standalone["voltage_drop"]["status"], "calculated");
+                assert_eq!(session.revision(), revision);
+                assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+            }
+        }
+
+        /// The pilot clears the entire route, but a front counterbore removes the full
+        /// thickness of a remote segment on the selected net. Its back-side counterpart
+        /// and an equally deep but distant front cut do not affect the route.
+        #[test]
+        fn voltage_drop_context_rejects_mechanical_contact_on_the_target_net() {
+            use crate::{
+                board::{
+                    definition::{CircularNpth, USER_ARTWORK_FORMAT},
+                    drc::{Kind, Rules},
+                    post_machining::Operation,
+                    power::VOLTAGE_DROP_CONTEXT,
+                    user_artwork::LocalSide,
+                },
+                schematic::Point,
+            };
+            use std::sync::Arc;
+
+            let (mut session, source, load, target, _) = routed_path();
+            let board = view(&session).target.board;
+            let tracks = view(&session).tracks();
+            let crossed = tracks.iter().find(|track| track.start.y_nm == track.end.y_nm).unwrap();
+            let selected = tracks.iter().find(|track| track.id != crossed.id).unwrap().id;
+            let params = json!({"board":board,"track":selected});
+            let crossed_id = crossed.id.to_string();
+            // All three placements share the definition. A quarter-point keeps
+            // every repeated opening away from the two vertical end segments.
+            let center = Point { x_nm: (3 * crossed.start.x_nm + crossed.end.x_nm) / 4, y_nm: crossed.start.y_nm + 330_000 };
+            let original = session.snapshot().unwrap();
+            let baseline = session.execute(VOLTAGE_DROP_CONTEXT, &params).unwrap();
+            for (side, offset, cut) in [(LocalSide::Mounting, 0, true), (LocalSide::Opposite, 0, false), (LocalSide::Mounting, -2_000_000, false)] {
+                let mut snapshot = original.clone();
+                let physical = Arc::make_mut(&mut Arc::make_mut(&mut snapshot).board);
+                let placed = &physical.footprints()[0];
+                let key = placed.key().unwrap();
+                assert_eq!((placed.rotation, placed.bottom), (0, false));
+                let local = Point { x_nm: center.x_nm - placed.x_nm, y_nm: center.y_nm + offset - placed.y_nm };
+                let definition = Arc::make_mut(physical.definitions.get_mut(&key).unwrap());
+                definition.format = USER_ARTWORK_FORMAT.into();
+                definition.non_plated_holes.push(CircularNpth {
+                    center: local,
+                    diameter_nm: 400_000,
+                    machining: vec![Operation::Counterbore { side, diameter_nm: 1_000_000, depth_nm: 300_000 }],
+                });
+                session.open_snapshot(snapshot);
+                view(&session).require_post_machining_support().unwrap();
+                let design = view(&session).check_design(Rules { clearance_nm: 0, ..Rules::default() });
+                assert_eq!(design.violations.iter().any(|v| v.kind == Kind::Clearance && v.items.contains(&crossed_id)), cut);
+                let before = session.snapshot().unwrap();
+                let revision = session.revision();
+                let context = session.execute(VOLTAGE_DROP_CONTEXT, &params);
+                if cut {
+                    let error = context.expect_err("must refuse a remote segment cut by a non-plated recess");
+                    assert!(matches!(error, crate::CommandError::Unavailable(ref reason) if reason.contains("non-plated opening")), "{error}");
+                } else {
+                    assert_eq!(context.unwrap()["voltage_drop_context"], baseline["voltage_drop_context"]);
+                }
+                let standalone = drop_query(&mut session, &target, &source, &[(load.clone(), "0.5")]).unwrap();
+                assert_eq!(standalone["voltage_drop"]["status"], "calculated");
+                assert_eq!(session.revision(), revision);
+                assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+            }
         }
 
         /// The outer pad centers of the chosen net, for building routes.
