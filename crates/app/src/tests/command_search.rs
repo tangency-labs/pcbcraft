@@ -381,20 +381,28 @@ fn a_successful_shift_enter_retry_clears_the_earlier_refusal() {
 }
 
 /// Fit stays one click away beside Search commands at a narrow window width too, in both
-/// editors, and fits the focused view.
+/// editors, including on the View tab. It fits the focused view without scrolling the ribbon.
 #[test]
 fn fit_and_search_stay_visible_at_narrow_widths() {
     for workspace in [Workspace::Schematic, Workspace::Board] {
-        for width in [1400.0, 420.0] {
+        let sizes = [1400.0, 420.0, crate::MAIN_WINDOW_MIN_SIZE[0], crate::editor_windows::DETACHED_WINDOW_MIN_SIZE[0]];
+        for (width, view_tab) in sizes.into_iter().flat_map(|width| [(width, false), (width, true)]) {
             let mut app = PcbApp::default();
             app.start_new_project_in(workspace);
+            if view_tab {
+                app.ribbon_tab = crate::VIEW_TAB;
+            }
             let mut h = Harness::builder().with_size(egui::vec2(width, 850.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
             h.run();
+            assert_eq!(h.state().ribbon_tab == crate::VIEW_TAB, view_tab);
             let fit = if workspace == Workspace::Schematic { "Fit schematic" } else { "Fit board" };
             let screen = h.ctx.content_rect();
             let (button, search) = (h.get_by_label(fit).rect(), control(&h).expect("Search commands is shown").rect());
-            assert!(screen.contains_rect(button) && screen.contains_rect(search), "{workspace:?} {width}: {button:?} {search:?} in {screen:?}");
-            assert!(!button.intersects(search), "{workspace:?} {width}: Fit and Search commands do not overlap");
+            assert!(
+                screen.contains_rect(button) && screen.contains_rect(search),
+                "{workspace:?} {width}, View tab={view_tab}: {button:?} {search:?} in {screen:?}"
+            );
+            assert!(!button.intersects(search), "{workspace:?} {width}, View tab={view_tab}: Fit and Search commands do not overlap");
             let view = h.state().views.active.id();
             let zoom = h.state().views.active.camera.zoom() * 4.0;
             h.state_mut().views.active.camera.set_zoom(zoom);
@@ -402,7 +410,7 @@ fn fit_and_search_stay_visible_at_narrow_widths() {
             h.get_by_label(fit).click();
             h.run();
             assert_eq!(h.state().views.active.id(), view);
-            assert_ne!(h.state().views.active.camera.zoom(), zoomed, "{workspace:?} {width}: Fit fits the focused view");
+            assert_ne!(h.state().views.active.camera.zoom(), zoomed, "{workspace:?} {width}, View tab={view_tab}: Fit fits the focused view");
         }
     }
 }

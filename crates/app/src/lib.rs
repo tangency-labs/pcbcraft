@@ -1427,19 +1427,16 @@ impl PcbApp {
         let entries = self.workspace_entries();
         let tabs: &[&str] = if board { &BOARD_RIBBON_TABS } else { &RIBBON_TABS };
         let has_project = self.session.project().is_some();
-        let mut quick = Vec::new();
-        // Fit stays one click away beside Search commands; the Net Inspector toggle lives on View.
-        if self.ribbon_tab != VIEW_TAB {
-            quick.push(RibbonTool {
-                icon: ToolIcon::Fit,
-                label: "Fit",
-                description: if board { "Fit board" } else { "Fit schematic" },
-                shortcut: "",
-                enabled: has_project,
-                active: false,
-                menu_check: None,
-            });
-        }
+        // Keep Fit beside Search commands when the active tab's commands scroll.
+        let quick = [RibbonTool {
+            icon: ToolIcon::Fit,
+            label: "Fit",
+            description: if board { "Fit board" } else { "Fit schematic" },
+            shortcut: "",
+            enabled: has_project,
+            active: false,
+            menu_check: None,
+        }];
         let response = workspace::ribbon_with_controls(
             ui,
             current.title(),
@@ -1567,12 +1564,10 @@ impl PcbApp {
         let selected = canvas && active.any_selected();
         let tool =
             |icon, label, description, shortcut, enabled| RibbonTool { icon, label, description, shortcut, enabled, active: false, menu_check: None };
-        let mut navigate = vec![
+        let mut navigate = vec![tool(ToolIcon::ZoomSelection, "Zoom to selection", "Zoom to selection", "", selected)];
+        // Fit stays in the Navigate menu as well as the fixed ribbon header.
+        let menu = [
             tool(ToolIcon::Fit, "Fit", if schematic { "Fit schematic" } else { "Fit board" }, "", has_project),
-            tool(ToolIcon::ZoomSelection, "Zoom to selection", "Zoom to selection", "", selected),
-        ];
-        // The zoom steps live in the group's menu, so the ribbon keeps its width in narrow windows.
-        let steps = [
             tool(ToolIcon::ZoomIn, "Zoom in", "Zoom in", if schematic { "+" } else { "" }, canvas),
             tool(ToolIcon::ZoomOut, "Zoom out", "Zoom out", if schematic { "-" } else { "" }, canvas),
         ];
@@ -1588,14 +1583,14 @@ impl PcbApp {
             });
         }
         let shown = navigate.len();
-        match workspace::ribbon_group_with_menu(ui, "Navigate", &navigate, &steps) {
-            Some(0) => self.fit_view(self.views.active.id()),
-            Some(1) => self.message = self.zoom_to_selection(ui.ctx(), self.views.active.id()).err(),
-            Some(2) if !schematic => {
+        match workspace::ribbon_group_with_menu(ui, "Navigate", &navigate, &menu) {
+            Some(0) => self.message = self.zoom_to_selection(ui.ctx(), self.views.active.id()).err(),
+            Some(1) if !schematic => {
                 let camera = &mut self.views.active.camera;
                 camera.set_mirrored(!camera.mirrored());
             }
-            Some(step) if step >= shown => self.views.active.camera.zoom_step(if step == shown { 1 } else { -1 }),
+            Some(index) if index == shown => self.fit_view(self.views.active.id()),
+            Some(index) if index > shown => self.views.active.camera.zoom_step(if index == shown + 1 { 1 } else { -1 }),
             _ => {}
         }
         workspace::ribbon_separator(ui);

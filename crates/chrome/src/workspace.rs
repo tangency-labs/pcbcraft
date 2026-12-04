@@ -362,8 +362,7 @@ impl RibbonBackground {
 /// index of the one shown; clicking another tab selects it. `add` draws the actions of the tab
 /// shown, whose index it receives, including a tab clicked this frame. The workspace tile yields
 /// space to longer tab lists at narrow widths; actions scroll with a gutter below the captions.
-/// Narrow headers tighten and wrap tabs; quick controls yield on View, which holds their full
-/// controls. The Search commands control sits at the right end of the tab row, with the quick
+/// Narrow headers tighten and wrap tabs. Search commands sits at the right end of the tab row, with the quick
 /// controls beside it; when tabs leave too little room, both move to a row of their own, so
 /// neither is ever hidden. Extra header rows reserve space above the action strip.
 ///
@@ -422,7 +421,6 @@ pub fn ribbon_with_controls(
     let t = Tokens::get();
     // Search and the quick controls share the tab row's right end; they always keep the room of
     // a compact search and every quick control, wrapping onto their own row when tabs take it.
-    let quick = if tabs.get(*tab) == Some(&"View") { &[][..] } else { quick };
     let search_shortcut = workspaces.search.map(|shortcut| ui.ctx().format_shortcut(&shortcut));
     let quick_width = quick.len() as f32 * (t.space_24 + ui.spacing().item_spacing.x);
     let trailing_min = quick_width + if search_shortcut.is_some() { solidcraft_ui_kit::CommandSearch::compact_width(t.space_24) } else { 0.0 };
