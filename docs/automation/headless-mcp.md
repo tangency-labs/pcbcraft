@@ -91,7 +91,15 @@ maximums downward. The report includes per-property `sources`. Kinds are `short`
 `clearance`, `track_width`, `via_diameter`, `via_drill`, `annular_ring`, `unconnected`,
 `no_outline`, `ambiguous_outline`, `outside_board`, `edge_clearance`, `courtyard_overlap` and
 `silkscreen_clearance`. A `silkscreen_unavailable` finding indicates that an opening could
-not be resolved or measured.
+not be resolved or measured. `short` and `unconnected` findings also carry `nets`: each
+entry has a snapshot-local `net` index (not a saved ID), a display `name` and the involved
+component `terminals`. An unrouted connection lists its one net and both endpoint terminals,
+and its message names the net, such as "Unrouted connection on net GND". When the net has no
+resolvable name, its `name` is empty and the message stays "Unrouted connection". An
+`unconnected` finding for an assigned via island with no pad connection lists the via's net
+without terminals and names it in the message. When the via's net index cannot be resolved,
+the finding has no `nets` entry; when the index resolves but its name does not, the `nets`
+entry has an empty `name`. In both cases the message names no net.
 Closed Board Outline drawings whose boundaries cross, touch or share an edge are grouped into one
 union component and reported as `ambiguous_outline` (listing those drawings' UUIDs), while
 disjoint closed outlines still nest by even-odd parity so a cut-out away from an overlap remains
@@ -202,8 +210,8 @@ vias and their attached track ends. Submit the reached plan's `replacements`
 and `via_moves` together with the route and its captured revision. For a
 connected drag, `pcb.reshape_tracks` accepts the same shove modes and computes
 the displacements during preparation. A shove drag accepts up to 256 directly
-dragged segments. If the board has an authored zone, `pcb.plan_route` keeps vias
-fixed in `shove_vias` mode and `pcb.reshape_tracks` rejects both shove modes. See the
+dragged segments. With pours enabled, `pcb.plan_route` keeps vias fixed.
+Connected drags can shove eligible tracks and vias on the same board. See the
 [route planning and drag contract](../pcb/route-planning.md#through-vias-and-connected-segment-drags).
 
 Live `view.set_layer` uses the same Layers handler for `active` and `visible` changes on an addressed view; those
