@@ -219,7 +219,9 @@ fn preflight_placements(view: BoardView<'_>, sources: &mut usize, check: &mut im
 /// Project the authored profile and footprint-owned paths through the one shared resolver,
 /// then bound the resolved path total before the strict material resolution. An open or
 /// ambiguous profile is rejected here rather than using the older closed-only DRC/fill
-/// compatibility representation.
+/// compatibility representation. A profile above the point limit refuses with the shared
+/// resolver's own diagnostic when footprint-owned paths take part, and with this module's
+/// material-budget refusal otherwise; both are bounded and fail closed.
 fn strict_stock(view: BoardView<'_>, check: &mut impl FnMut() -> Result<(), String>) -> Result<Regions, String> {
     let outline = view.profile_drawings()?;
     let mut points = 0;
