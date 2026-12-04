@@ -91,8 +91,13 @@ pub(super) fn selection_with_vias(state: &BoardState, vias: impl IntoIterator<It
 pub(super) fn any_selected(state: &BoardState) -> bool {
     !state.selection.is_empty() || !state.tracks.selected.is_empty() || state.drawing.any_selected() || state.zones.any_selected()
 }
-/// A single actionable straight track, not a via, mixed editing selection, or pad inspection.
+/// A single actionable straight track for width editing. Its lock is not a read-only constraint.
 pub(super) fn selected_straight_track(view: &EditorView, board: BoardView<'_>) -> Option<Uuid> {
+    selected_visible_track(view, board).filter(|track| !track.locked).map(|track| track.id)
+}
+
+/// One visible, enabled straight track, not a via, mixed editing selection, or pad inspection.
+pub(super) fn selected_visible_track<'a>(view: &EditorView, board: BoardView<'a>) -> Option<&'a Track> {
     let state = &view.board;
     if view.workspace != Workspace::Board
         || state.target != Some(board.target)
@@ -106,7 +111,9 @@ pub(super) fn selected_straight_track(view: &EditorView, board: BoardView<'_>) -
         return None;
     }
     let id = *state.tracks.selected.first()?;
-    editable_straight_track(board, &state.hidden_layers, view.filters.tracks, id).ok().map(|_| id)
+    let index = board.tracks().binary_search_by_key(&id, |track| track.id).ok()?;
+    let track = &board.tracks()[index];
+    (view.filters.tracks && !state.hidden_layers.contains(&track.layer.to_string())).then_some(track)
 }
 
 /// Resolve one editable straight track from the immutable sorted records, without geometry work.
@@ -459,7 +466,7 @@ impl PcbApp {
             self.preferences.board_grid_style,
             label,
             &[],
-            &[],
+            Default::default(),
             self.preferences.units,
         );
         if pointer.is_some() {

@@ -201,6 +201,7 @@ async fn delete_candidate(project: &Project, tracks: &[Uuid], vias: &[Uuid]) -> 
         outline: source.outline,
         drawings: copy_drawings(source.drawings.as_ref()).await,
         setup: source.setup.clone(),
+        reference_intent: source.reference_intent.clone(),
         silkscreen: source.silkscreen,
         rules: source.rules.clone(),
         placement_origin: source.placement_origin.clone(),

@@ -62,11 +62,12 @@ impl Session {
 /// returns data without setting a system clipboard. Export/publication preparation does
 /// not write files, and netlist comparison only reads the text it is given. Annotation
 /// preview keeps its proposal and Apply token only in the session. Sheet split and wire
-/// cleanup previews cache no proposal, and zone fill inspection starts no pour. The symbol
-/// overlap check only measures drawings in the open snapshot.
+/// cleanup previews cache no proposal. Plane-zone preview issues a session-bound review
+/// without editing, zone fill inspection starts no pour, and the symbol overlap check only
+/// measures drawings in the open snapshot.
 /// Library checks only report findings. Lifecycle lookup and inspection, and symbol definition reads, only read exact pinned or loaded content.
-/// Applying annotation, splitting a sheet, cleaning up wires, loading or removing library
-/// sources, adopting lifecycle assertions, pouring or removing zone fill, and Cut mutate state.
+/// Applying annotation or a plane zone, splitting a sheet, cleaning up wires, loading or removing
+/// library sources, adopting lifecycle assertions, pouring or removing zone fill, and Cut require edit access.
 /// MCP also returns these read commands' own replies when a caller suppresses inspection.
 pub fn is_read_command(id: &str) -> bool {
     matches!(
@@ -98,6 +99,8 @@ pub fn is_read_command(id: &str) -> bool {
             | board::power::VOLTAGE_DROP_CONTEXT
             | board::route::PLAN_ROUTE
             | board::fill::INSPECT_FILL
+            | board::reference_check::CHECK
+            | board::plane_zone::PREVIEW_PLANE_ZONE
             | CHECK_DESIGN
             | CHECK_ASSEMBLY
             | EXPORT_FABRICATION

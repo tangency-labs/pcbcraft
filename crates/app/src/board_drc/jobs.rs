@@ -73,6 +73,29 @@ impl Work for pcbcraft_engine::board::fill::FillJob {
         CheckProgress { completed: completed.min(progress.total), ..progress }
     }
 }
+#[cfg(not(target_arch = "wasm32"))]
+impl Work for pcbcraft_engine::board::reference_check::Job {
+    type Output = pcbcraft_engine::board::reference_check::Report;
+
+    fn source(&self) -> &CheckSource {
+        self.source()
+    }
+    fn progress(&self) -> CheckProgress {
+        self.progress()
+    }
+    /// The engine advances one reference side per step.
+    fn step(&mut self, _budget: usize) -> bool {
+        self.step()
+    }
+    /// No output is produced by a canceled or obsolete capture.
+    fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
+        Ok(self.take_report())
+    }
+    fn cancellation(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        Some(self.cancellation())
+    }
+}
+
 impl Work for CheckJob {
     type Output = Report;
     #[cfg(target_arch = "wasm32")]

@@ -276,6 +276,20 @@ fn committed_length(
     revision: u64,
     mixed: bool,
 ) -> Option<i64> {
+    length_edit(ui, field, model_nm, range, unit, (revision, false), mixed).0
+}
+
+/// Return both the committed value and whether visible input is still uncommitted or invalid.
+/// An explicit form can retain a draft across hidden passes, unlike immediate canvas properties.
+fn length_edit(
+    ui: &mut Ui,
+    field: (&str, impl std::hash::Hash + std::fmt::Debug, Option<&str>),
+    model_nm: i64,
+    range: std::ops::RangeInclusive<i64>,
+    unit: units::Unit,
+    (revision, retain_hidden): (u64, bool),
+    mixed: bool,
+) -> (Option<i64>, bool) {
     let (label, salt, handle) = field;
     let id = ui.scope_id().with((label, salt));
     let shown = units::edit_label(model_nm, unit);
@@ -283,11 +297,13 @@ fn committed_length(
     let fresh = || LengthDraft { text: shown.clone(), model_nm, unit, revision, pass, edited: false, error: None };
     let mut draft = ui
         .data(|data| data.get_temp::<LengthDraft>(id))
-        .filter(|d| (d.model_nm, d.unit, d.revision) == (model_nm, unit, revision) && d.pass + 1 >= pass)
+        .filter(|d| (d.model_nm, d.unit, d.revision) == (model_nm, unit, revision) && (retain_hidden || d.pass + 1 >= pass))
         .unwrap_or_else(fresh);
     draft.pass = pass;
     let mut committed = None;
-    ui.vertical(|ui| {
+    let child = egui::UiBuilder::new().layout(egui::Layout::top_down(egui::Align::Min));
+    let child = if retain_hidden { child.scope_id(id.with("input")) } else { child };
+    ui.scope_builder(child, |ui| {
         let response = pcbcraft_chrome::controls::text(ui, &mut draft.text).accessible_name(label);
         if let Some(handle) = handle {
             pcbcraft_chrome::automation::publish(ui, &response, handle);
@@ -311,7 +327,7 @@ fn committed_length(
         if escaped {
             response.surrender_focus();
             draft = fresh();
-        } else if response.lost_focus() {
+        } else if response.lost_focus() || (retain_hidden && draft.edited && draft.error.is_none() && !response.has_focus()) {
             if !draft.edited || (draft.text == shown && !mixed) {
                 draft = fresh();
             } else {
@@ -336,19 +352,25 @@ fn committed_length(
             ui.data_mut(|data| data.remove::<LengthDraft>(id));
         }
     });
-    committed
+    (committed, draft.edited && (draft.text != shown || mixed))
 }
 
-/// Zone dimensions reuse the same unit-aware, revision-bound commit policy as copper widths.
-pub(crate) fn zone_length(ui: &mut Ui, field: (&str, uuid::Uuid, &str), value: i64, unit: units::Unit, revision: u64) -> Option<i64> {
-    let (label, zone, handle) = field;
-    committed_length(
+/// Zone dimensions reuse the same parser and report when a field is not ready for a review.
+pub(crate) fn zone_length(ui: &mut Ui, field: (&str, &str), value: i64, unit: units::Unit, source: (u64, bool)) -> (Option<i64>, bool) {
+    let (label, handle) = field;
+    length_edit(
         ui,
-        (label, zone, Some(handle)),
+        (label, handle, Some(handle)),
         value,
         pcbcraft_engine::board::track::MIN_WIDTH_NM..=pcbcraft_engine::board::track::MAX_WIDTH_NM,
         unit,
-        revision,
+        source,
         false,
     )
+}
+
+/// A disabled clearance override no longer has an applicable input or validation error.
+pub(crate) fn discard_zone_length(ui: &Ui, field: (&str, &str)) {
+    let id = ui.scope_id().with(field);
+    ui.data_mut(|data| data.remove::<LengthDraft>(id));
 }
