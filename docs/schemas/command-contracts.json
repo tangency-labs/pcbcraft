@@ -15805,6 +15805,22 @@
       },
       "scope": "window"
     },
+    "app.library_document_browse": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "view"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
     "app.library_browse": {
       "params": {
         "additionalProperties": false,

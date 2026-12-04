@@ -53,6 +53,30 @@ impl State {
     pub(crate) fn source_id(&self) -> Option<&str> {
         self.source.as_deref()
     }
+    /// Show `key` from `source` in Browse, as choosing it in the item list does: the list shows
+    /// its kind with no search and a narrow pane shows Preview. Without a key, show `source` with
+    /// nothing selected; without either, keep the current view. A project-pin view switches to
+    /// the sources.
+    pub(crate) fn show_item(&mut self, source: Option<String>, key: Option<Key>) {
+        if source.is_none() && key.is_none() {
+            return;
+        }
+        self.project = None;
+        self.project_library = None;
+        self.part_document = None;
+        if source.is_some() {
+            self.source = source;
+        }
+        if let Some(key) = &key {
+            self.kind = kind_index(key.kind);
+            self.query.clear();
+            self.compact = 2;
+        } else {
+            self.compact = 1;
+        }
+        self.selected = key;
+        self.sync_preview();
+    }
     /// Selection changes clear usage results and reset both independent cameras exactly once,
     /// including when a command selects an item and configures its camera in the same request.
     fn sync_preview(&mut self) {
@@ -150,13 +174,20 @@ impl PcbApp {
     }
     /// Open Library through the normal pane/window ownership path without requiring a project.
     pub(super) fn place_library_workspace(&mut self, ctx: &egui::Context, placement: Placement) -> Result<(), String> {
+        self.place_library_view(ctx, self.views.active.id(), placement).map(|_| ())
+    }
+    /// Show Parts Library in `source`, beside it or in a new window, as the workspace picker
+    /// does, and return the pane that shows it. The pane becomes active when it is in the bound
+    /// window; documents shown in other panes stay open and unchanged.
+    pub(crate) fn place_library_view(&mut self, ctx: &egui::Context, source: ViewId, placement: Placement) -> Result<ViewId, String> {
         if placement == Placement::Window && crate::IN_BROWSER {
             return Err("Native windows are unavailable in the browser.".into());
         }
-        let source = self.views.active.id();
+        // The pane stays in the window that shows `source`, which is not always the bound one.
+        let owner = self.views.owner(source).ok_or("Unknown view ID")?;
         let (view, host) = match placement {
-            Placement::Here => (source, self.views.host),
-            Placement::Beside => (self.views.open_beside(source).ok_or("Could not create a Library pane")?, self.views.host),
+            Placement::Here => (source, owner),
+            Placement::Beside => (self.views.open_beside(source).ok_or("Could not create a Library pane")?, owner),
             Placement::Window => {
                 let host = self.views.open_window(source).ok_or("Could not create a Library window")?;
                 (self.views.hosts[&host].focused, host)
@@ -176,7 +207,7 @@ impl PcbApp {
         }
         ctx.send_viewport_cmd_to(crate::editor_windows::viewport(host), egui::ViewportCommand::Focus);
         self.repaint_editors(ctx);
-        Ok(())
+        Ok(view)
     }
     /// Share the project File menu and title while the catalog retains its own canvas input.
     /// Opening Home or a dialog in another window asks that window to take focus.
