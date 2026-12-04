@@ -9,7 +9,7 @@ use pcbcraft_engine::{
     persistence::{decode_packed, prepare_opened},
 };
 
-use crate::schematic_canvas::Thumbnail;
+use crate::project_thumbnail::Thumbnail;
 
 /// One bundled example: a stable ID for commands and named targets, what Home shows, and the
 /// packed project archive.
