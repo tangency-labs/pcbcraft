@@ -232,6 +232,29 @@ fn version_gate_preserves_local_nets_and_refuses_invalid_native_fields() {
     check(&invalid, "invalid type");
     invalid["reference_intent"] = json!([valid["reference_intent"]["plane_defaults"], [], []]);
     check(&invalid, "object with named fields");
+    let stored = &valid["reference_intent"];
+    let default = &stored["plane_defaults"][0];
+    let profile = &stored["profiles"][0];
+    let (signal_index, signal) = profile["signals"].as_array().unwrap().iter().enumerate().find(|(_, row)| row.get("below").is_some()).unwrap();
+    let above = &signal["above"];
+    let row = format!("/profiles/0/signals/{signal_index}");
+    for (pointer, positional) in [
+        ("/plane_defaults/0".into(), json!([default["layer"], default["net"]])),
+        ("/profiles/0".into(), json!([profile["id"], profile["name"], profile["signals"]])),
+        (row.clone(), json!([signal["signal_layer"], signal["above"], signal["below"]])),
+        (format!("{row}/above"), json!([above["layer"], above["net"]])),
+    ] {
+        let mut malformed = valid.clone();
+        *malformed["reference_intent"].pointer_mut(&pointer).unwrap() = positional;
+        check(&malformed, "object with named fields");
+        let snapshot = s.snapshot().unwrap();
+        let params = json!({"setup":setup,"reference_intent":malformed["reference_intent"],"expected_revision":s.revision()});
+        for command in [PREVIEW_BOARD_SETUP, SET_BOARD_SETUP] {
+            let err = s.apply(command, &params).unwrap_err();
+            assert!(err.to_string().contains("object with named fields"), "{pointer}, {command}: {err}");
+            assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+        }
+    }
     invalid = valid.clone();
     invalid["reference_intent"]["plane_defaults"][0]["net"] = json!(Uuid::from_u128(888));
     check(&invalid, "not registered on this board");
@@ -394,6 +417,25 @@ fn surviving_uuid_requires_explicit_per_binding_reaffirmation() {
     let legacy = decode_documents(&old_docs).unwrap();
     assert_eq!(encode_documents(legacy.clone()).unwrap(), old_docs);
     assert_eq!(pair(&legacy), (Split, Split));
+
+    let mut positional_count: Value = serde_json::from_slice(&old_docs[&board_path]).unwrap();
+    positional_count["reference_intent"]["reviewed_lineage"][0] = json!([default, 1]);
+    let mut positional_binding = native.clone();
+    positional_binding["reference_intent"]["reviewed_lineage"][0]["binding"] = json!(["plane_default", layers[1]]);
+    for invalid in [positional_count, positional_binding] {
+        let mut bad = acknowledged.clone();
+        bad.insert(board_path.clone(), serde_json::to_vec(&invalid).unwrap());
+        let err = decode_documents(&bad).err().expect("positional review data must not load");
+        assert!(err.contains("object with named fields"), "{err}");
+    }
+    let snapshot = s.snapshot().unwrap();
+    let positional_selector = json!({"board":board,"setup":setup,"expected_revision":s.revision(),
+        "review_reference_bindings":[["plane_default",layers[1]]]});
+    for command in [PREVIEW_BOARD_SETUP, SET_BOARD_SETUP] {
+        let err = s.apply(command, &positional_selector).unwrap_err();
+        assert!(err.to_string().contains("must list distinct valid reference binding selectors"), "{command}: {err}");
+        assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+    }
     let mut legacy_session = Session::default();
     legacy_session.open_snapshot(legacy);
     assert!(legacy_session.execute(PREVIEW_PLANE_ZONE, &generation_args(&legacy_session)).unwrap_err().to_string().contains("split"));

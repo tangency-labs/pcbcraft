@@ -364,8 +364,11 @@ same historical records.
 Boards with authored plane defaults or signal reference profiles use
 `pcbcraft-board/67`, or `pcbcraft-board/68` when at least one binding has an
 exact split review. The nonempty `reference_intent` object lives alongside
-`setup`, not inside it. The project board registry and instance document formats
-are unchanged. Boards without exact reviews keep their previous write format.
+`setup`, not inside it, and its nested rows and binding selectors are named JSON
+objects, not positional arrays. Without an exact review, nonempty intent uses
+board/67; without reference intent, the writer chooses the format required by the
+other authored board records. The project board registry and instance document
+formats are unchanged.
 
 - `plane_defaults` contains `{ "layer": UUID, "net": UUID }` rows sorted by
   copper layer UUID, with at most one row per layer. A default does not create,

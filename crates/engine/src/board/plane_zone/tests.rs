@@ -626,4 +626,20 @@ fn retired_foreign_zone_refuses_both_preview_and_apply() {
     let args = params(&s, layer, Options::default());
     let diagnostic = occupied_layer(&mut s, args, &initial.acceptance, id);
     assert!(!diagnostic.contains("retired"));
+
+    let exact = add_region(&mut s, layer, net, STOCK, &[], Options::default());
+    let args = params(&s, layer, Options::default());
+    let active = preview(&mut s, &args);
+    assert_eq!(active.plan.existing_zone, Some(exact));
+    assert!(!accept(&mut s, args, &active).created);
+    connect(&mut s, 3, 4);
+    assert_eq!(view(&s).zone_net_state(foreign), "retired");
+    let args = params(&s, layer, Options::default());
+    let diagnostic = occupied_layer(&mut s, args, &active.acceptance, id);
+    assert!(diagnostic.contains(&foreign.to_string()) && diagnostic.contains("retired") && diagnostic.contains("Properties"));
+    s.apply("edit.undo", &Value::Null).unwrap();
+    let args = params(&s, layer, Options::default());
+    let recovered = preview(&mut s, &args);
+    assert_eq!(recovered.plan.existing_zone, Some(exact));
+    assert!(!accept(&mut s, args, &recovered).created);
 }

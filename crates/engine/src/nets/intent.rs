@@ -215,9 +215,14 @@ fn named_or_null<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(de: D) -
     Option::<Named<T>>::deserialize(de).map(|value| value.map(|Named(value)| value))
 }
 
+/// Decode an array of named records without permitting positional arrays for its elements.
+pub(crate) fn named_rows<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<Vec<T>, D::Error> {
+    Vec::<Named<T>>::deserialize(de).map(|rows| rows.into_iter().map(|Named(row)| row).collect())
+}
+
 /// Decode a saved field that is present only when authored; null is refused and the value must be
 /// an object.
-fn present_named<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<Option<T>, D::Error> {
+pub(crate) fn present_named<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(de: D) -> Result<Option<T>, D::Error> {
     named(de).map(Some)
 }
 

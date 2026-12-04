@@ -67,7 +67,8 @@ pub struct PlaneZoneChange {
 impl PlaneZonePlan {
     /// Resolve one layer's explicit active default and valid stock. A new whole-board zone needs
     /// an empty layer and the ordinary zone edit's geometry support. An exact existing match
-    /// changes nothing and does not require an arc-free board.
+    /// changes nothing and does not require an arc-free board, but unresolved same-layer nets
+    /// must be reviewed before that match can be confirmed.
     fn on_board(view: BoardView<'_>, layer: Uuid, options: Options) -> Result<Self, CommandError> {
         if !view.setup().is_some_and(|setup| setup.copper_stack().any(|copper| copper.layer == layer)) {
             return Err(CommandError::InvalidParams("Choose a copper layer on this board.".into()));
@@ -100,10 +101,10 @@ impl PlaneZonePlan {
         let plan = Self { layer, net, points, options, existing_zone: None };
         let on_layer = view.zones().iter().filter(|zone| zone.layer == layer);
         let coincident = on_layer.clone().filter(|zone| plan.same_envelope(zone));
-        if let Some(id) = coincident.clone().filter(|zone| zone.options == plan.options).map(|zone| zone.id).min() {
-            return Ok(Self { existing_zone: Some(id), ..plan });
-        }
-        if let Some(zone) = coincident.min_by_key(|zone| zone.id) {
+        let exact = coincident.clone().filter(|zone| zone.options == plan.options).map(|zone| zone.id).min();
+        if exact.is_none()
+            && let Some(zone) = coincident.min_by_key(|zone| zone.id)
+        {
             return Err(CommandError::InvalidParams(format!(
                 "An ordinary zone ({}) already uses this full-board outline and net with different settings. Edit it in Properties instead.",
                 zone.id
@@ -112,6 +113,11 @@ impl PlaneZonePlan {
         // Retained fill cannot authorize overwriting an authored region: same-net zones may
         // connect pads differently, and another net's islands may be removed before this pours.
         let mut blockers: Vec<_> = on_layer.map(|zone| (zone, view.zone_net_state(zone.net))).collect();
+        if let Some(id) = exact
+            && blockers.iter().all(|&(_, state)| state == "active")
+        {
+            return Ok(Self { existing_zone: Some(id), ..plan });
+        }
         if !blockers.is_empty() {
             blockers.sort_unstable_by_key(|(zone, _)| zone.id);
             let ids = blockers

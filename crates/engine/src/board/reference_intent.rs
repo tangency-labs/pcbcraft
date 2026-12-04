@@ -42,9 +42,9 @@ pub struct ReferenceTarget {
 #[serde(deny_unknown_fields)]
 pub struct SignalReferences {
     pub signal_layer: Uuid,
-    #[serde(default, deserialize_with = "setup::present", skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "crate::nets::intent::present_named", skip_serializing_if = "Option::is_none")]
     pub above: Option<ReferenceTarget>,
-    #[serde(default, deserialize_with = "setup::present", skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "crate::nets::intent::present_named", skip_serializing_if = "Option::is_none")]
     pub below: Option<ReferenceTarget>,
 }
 
@@ -55,6 +55,7 @@ pub struct SignalReferences {
 pub struct ReferenceProfile {
     pub id: Uuid,
     pub name: String,
+    #[serde(deserialize_with = "crate::nets::intent::named_rows")]
     pub signals: Vec<SignalReferences>,
 }
 
@@ -126,7 +127,7 @@ impl ReferenceBinding {
     pub(crate) fn parse_reviews(value: &Value) -> Result<Vec<Self>, String> {
         let values =
             value.as_array().filter(|values| values.len() <= Self::MAX_BINDINGS).ok_or("Expected a bounded list of reference bindings to review.")?;
-        let mut bindings = values.iter().map(Self::deserialize).collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())?;
+        let mut bindings = values.iter().map(crate::nets::intent::named).collect::<Result<Vec<_>, _>>().map_err(|error| error.to_string())?;
         if bindings.iter().any(|binding| match *binding {
             Self::PlaneDefault { layer } => layer.is_nil(),
             Self::ProfileSide { profile, signal_layer, .. } => profile.is_nil() || signal_layer.is_nil(),
@@ -179,9 +180,9 @@ pub struct ReferenceIntent {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct IntentRecords {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::nets::intent::named_rows")]
     plane_defaults: Vec<PlaneDefault>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::nets::intent::named_rows")]
     profiles: Vec<ReferenceProfile>,
 }
 
@@ -354,6 +355,7 @@ impl ReferenceIntent {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReviewedLineage {
+    #[serde(deserialize_with = "crate::nets::intent::named")]
     binding: ReferenceBinding,
     #[serde(default, deserialize_with = "setup::present", skip_serializing_if = "Option::is_none")]
     splits_seen: Option<u32>,
@@ -383,11 +385,11 @@ pub(crate) struct StoredReferenceIntent {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredIntentRecords {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::nets::intent::named_rows")]
     plane_defaults: Vec<PlaneDefault>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::nets::intent::named_rows")]
     profiles: Vec<ReferenceProfile>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::nets::intent::named_rows")]
     reviewed_lineage: Vec<ReviewedLineage>,
 }
 
