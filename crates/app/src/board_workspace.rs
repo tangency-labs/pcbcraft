@@ -348,20 +348,18 @@ impl PcbApp {
                 active: self.views.active.board.tracks.via_tool,
                 menu_check: None,
             },
-        ];
-        let menu = [
             RibbonTool {
                 icon: ToolIcon::Settings,
                 label: "Router Settings",
-                description: "Interactive Router Settings",
+                description: "Choose how to route new tracks and drag existing tracks",
                 shortcut: "",
                 enabled,
                 active: self.views.active.board.router_settings_open,
                 menu_check: Some(pcbcraft_chrome::menu::CheckKind::Toggle),
             },
-            planned(ToolIcon::Pair, "Pair", "Route differential pairs (planned)"),
-            planned(ToolIcon::Tune, "Tune", "Tune track length (planned)"),
         ];
+        let menu =
+            [planned(ToolIcon::Pair, "Pair", "Route differential pairs (planned)"), planned(ToolIcon::Tune, "Tune", "Tune track length (planned)")];
         match workspace::ribbon_group_with_menu(ui, "Route", &tools, &menu) {
             Some(0) => self.start_route(),
             Some(1) => self.start_via(),

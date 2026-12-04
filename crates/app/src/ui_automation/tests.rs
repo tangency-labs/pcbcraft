@@ -1001,8 +1001,9 @@ fn named_router_settings_keep_routing_and_dragging_independent() {
     let combo_box = egui::accesskit::Role::ComboBox;
 
     for theme in ["dark", "light"] {
-        for position in [Position::Floating, Position::Right] {
+        for (width, position) in [(1600., Position::Floating), (820., Position::Right)] {
             let mut h = ready_board();
+            h.set_size(egui::vec2(width, 950.));
             let ctx = h.ctx.clone();
             h.state_mut().run_window_command(&ctx, "app.set_preferences", &json!({"theme":theme})).unwrap();
             let view = &mut h.state_mut().views.active;
@@ -1011,8 +1012,7 @@ fn named_router_settings_keep_routing_and_dragging_independent() {
             assert_eq!(view.board.tracks.drag_policy, DragPolicy::Route(Mode::Highlight));
             h.run();
             click_handle(&mut h, "tab:Layout");
-            click_handle(&mut h, "toolbar:Route:menu");
-            click_handle(&mut h, "toolbar:Route:menu:Router Settings");
+            click_handle(&mut h, "toolbar:Route:Router Settings");
             let revision = h.state().session.revision();
             assert_eq!(h.get_by_role_and_label(combo_box, "Routing new tracks").value().as_deref(), Some("Walkaround"));
             assert_eq!(h.get_by_role_and_label(combo_box, "Dragging existing tracks").value().as_deref(), Some("Highlight collisions"));
@@ -1030,6 +1030,11 @@ fn named_router_settings_keep_routing_and_dragging_independent() {
             assert_eq!(h.state().views.active.board.tracks.drag_policy, DragPolicy::Stop);
             assert_eq!(h.state().views.active.board.tracks.policy().0, Mode::Shove);
             assert_eq!(h.get_by_role_and_label(combo_box, "Routing new tracks").value().as_deref(), Some("Shove"));
+            assert_eq!(h.get_by_role_and_label(combo_box, "Dragging existing tracks").value().as_deref(), Some("Stop at clearance"));
+            click_handle(&mut h, "toolbar:Route:Router Settings");
+            assert!(!h.state().views.active.board.router_settings_open);
+            click_handle(&mut h, "toolbar:Route:menu");
+            click_handle(&mut h, "toolbar:Route:menu:Router Settings");
             assert_eq!(h.get_by_role_and_label(combo_box, "Dragging existing tracks").value().as_deref(), Some("Stop at clearance"));
             assert_eq!(h.state().session.revision(), revision);
         }

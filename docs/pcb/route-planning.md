@@ -189,7 +189,7 @@ straight-only copper.
 
 ## Track shove
 
-Open **Layout › Route › Router Settings**. **Routing new tracks** sets the
+On the **Layout** ribbon, select **Router Settings** beside **Track** and **Via**. **Routing new tracks** sets the
 policy for new routes, and **Dragging existing tracks** independently sets how
 connected copper moves. **Highlight collisions** is the default for dragging.
 Grab a track with the mouse, or point at it and press **D**. On a horizontal,
