@@ -524,17 +524,17 @@ fn exact_existing_proposal_wins_without_mutating_an_occupied_layer() {
     assert_eq!((s.undo.len(), s.redo.len()), (undo, redo));
 }
 
-/// A retired same-layer zone reports its unresolved identity and the Properties recovery path.
+/// An ambiguous same-layer zone reports its unresolved identity and the Properties recovery path.
 /// The same zone on an unselected layer is outside the shortcut's admission decision.
 #[test]
-fn retired_foreign_zone_refuses_both_preview_and_apply() {
+fn ambiguous_foreign_zone_refuses_both_preview_and_apply() {
     let mut s = Session::default();
     s.apply("project.new", &json!({"create_board":true})).unwrap();
     s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
     drawing(&mut s, &STOCK, true);
     let [layer, other] = copper_layers(&s).try_into().unwrap();
     let mut pins = Vec::new();
-    for x in 0..6 {
+    for x in 0..8 {
         s.apply(crate::PLACE_RESISTOR, &json!({"x_nm":x*25_400_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
         pins.push(json!({"symbol":s.project().unwrap().symbols().last().unwrap().id(),"terminal":"1"}));
     }
@@ -545,7 +545,16 @@ fn retired_foreign_zone_refuses_both_preview_and_apply() {
     let net = s.project().unwrap().net_registry.records[0].id;
     connect(&mut s, 2, 3);
     let foreign = s.project().unwrap().net_registry.records.iter().find(|record| record.id != net).unwrap().id;
-    connect(&mut s, 4, 5);
+    for (a, b) in [(2, 4), (4, 5), (2, 6), (6, 7)] {
+        connect(&mut s, a, b);
+    }
+    let remove_old_anchors = |s: &mut Session| {
+        let items = crate::selection::Selection {
+            symbols: [2, 3].map(|i| pins[i]["symbol"].as_str().unwrap().into()).into(),
+            ..Default::default()
+        };
+        s.apply(crate::DELETE_ITEMS, &json!({"items":items,"expected_revision":s.revision()})).unwrap();
+    };
     let (board, setup) = (view(&s).target.board, view(&s).setup().unwrap().clone());
     s.apply(
         SET_BOARD_SETUP,
@@ -559,13 +568,13 @@ fn retired_foreign_zone_refuses_both_preview_and_apply() {
     let id = add_region(&mut s, layer, foreign, CUTOUT, &[], Options { priority: 10, ..Options::default() });
     let authored = view(&s).zones().to_vec();
 
-    connect(&mut s, 3, 4);
-    assert_eq!(view(&s).zone_net_state(foreign), "retired");
+    remove_old_anchors(&mut s);
+    assert_eq!(view(&s).zone_net_state(foreign), "ambiguous");
     for priority in [0, 10, 11] {
         let args = params(&s, layer, Options { priority, ..Options::default() });
         let diagnostic = occupied_layer(&mut s, args, &initial.acceptance, id);
         assert!(diagnostic.contains(&foreign.to_string()));
-        assert!(diagnostic.contains("retired") && diagnostic.contains("Properties"));
+        assert!(diagnostic.contains("ambiguous") && diagnostic.contains("Properties"));
         assert_eq!(view(&s).zones(), authored);
     }
     let args = params(&s, other, Options::default());
@@ -577,18 +586,18 @@ fn retired_foreign_zone_refuses_both_preview_and_apply() {
     s.apply("edit.undo", &Value::Null).unwrap();
     let args = params(&s, layer, Options::default());
     let diagnostic = occupied_layer(&mut s, args, &initial.acceptance, id);
-    assert!(!diagnostic.contains("retired"));
+    assert!(!diagnostic.contains("ambiguous"));
 
     let exact = add_region(&mut s, layer, net, STOCK, &[], Options::default());
     let args = params(&s, layer, Options::default());
     let active = preview(&mut s, &args);
     assert_eq!(active.plan.existing_zone, Some(exact));
     assert!(!accept(&mut s, args, &active).created);
-    connect(&mut s, 3, 4);
-    assert_eq!(view(&s).zone_net_state(foreign), "retired");
+    remove_old_anchors(&mut s);
+    assert_eq!(view(&s).zone_net_state(foreign), "ambiguous");
     let args = params(&s, layer, Options::default());
     let diagnostic = occupied_layer(&mut s, args, &active.acceptance, id);
-    assert!(diagnostic.contains(&foreign.to_string()) && diagnostic.contains("retired") && diagnostic.contains("Properties"));
+    assert!(diagnostic.contains(&foreign.to_string()) && diagnostic.contains("ambiguous") && diagnostic.contains("Properties"));
     s.apply("edit.undo", &Value::Null).unwrap();
     let args = params(&s, layer, Options::default());
     let recovered = preview(&mut s, &args);
