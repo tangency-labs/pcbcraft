@@ -37,6 +37,8 @@ mod board_workspace;
 mod board_zones;
 mod canvas_camera;
 mod clipboard;
+#[cfg(not(target_arch = "wasm32"))]
+mod command_search;
 mod component_table;
 mod definition_graphics;
 #[cfg(not(target_arch = "wasm32"))]
@@ -175,6 +177,9 @@ const EDIT_FIELDS: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key
 const COMMAND_COMMA: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Comma);
 /// KiCad's key for switching the display units.
 const SWITCH_UNITS: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::U);
+/// Opens command search, the key other editors use for finding a command by name.
+#[cfg(not(target_arch = "wasm32"))]
+const COMMAND_SEARCH: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::K);
 
 /// A browser keeps Ctrl+N and Ctrl+Q for itself, and has no window of ours to quit.
 const IN_BROWSER: bool = cfg!(target_arch = "wasm32");
@@ -398,6 +403,9 @@ enum Dialog {
         copied: bool,
     },
     Preferences(preferences::PreferencesWindow),
+    /// Finds a command of the live catalog by name and runs it.
+    #[cfg(not(target_arch = "wasm32"))]
+    CommandSearch(Box<command_search::Search>),
     /// Add an agent. `return_to` is the Preferences window to go back to, when it opened from there.
     #[cfg(not(target_arch = "wasm32"))]
     Agent {
@@ -593,6 +601,10 @@ const WORKSPACES: workspace::Workspaces<'static> = workspace::Workspaces {
     ],
     footer: "Symbol and footprint definitions keep their own histories while schematic and PCB views share the project.",
     native_windows: !IN_BROWSER,
+    #[cfg(not(target_arch = "wasm32"))]
+    search: Some(COMMAND_SEARCH),
+    #[cfg(target_arch = "wasm32")]
+    search: None,
 };
 
 impl PcbApp {
@@ -693,18 +705,7 @@ impl PcbApp {
     fn run_project_command(&mut self, id: &str, params: &Value, nudge: Option<&mut Option<pcbcraft_engine::board::movement::NudgeBurst>>) {
         self.file_notice = None;
         let mut params = params.clone();
-        if pcbcraft_engine::command(id).is_some_and(|c| c.params.iter().any(|p| p.name == "auto_heal"))
-            && let Some(params) = params.as_object_mut()
-        {
-            params.entry("auto_heal").or_insert(json!(self.preferences.auto_heal_wires));
-        }
-        if pcbcraft_engine::sheets::scoped_command(id)
-            && let Some(object) = params.as_object_mut()
-            && !object.contains_key("sheet")
-            && let Some(crate::editor_view::DocumentTarget::Sheet(sheet)) = self.views.active.target()
-        {
-            object.insert("sheet".into(), json!(sheet.id()));
-        }
+        self.window_defaults(id, &mut params);
         #[cfg(not(target_arch = "wasm32"))]
         let (started, revision) = (std::time::Instant::now(), self.session.revision());
         let selected_pad = if id == pcbcraft_engine::board::padstack::SET_PAD_PROPERTIES
@@ -736,6 +737,25 @@ impl PcbApp {
             && let Some((view, pad)) = selected_pad
         {
             let _ = self.select_inspection(view, vec![pad], "replace");
+        }
+    }
+
+    /// Add the values the window's own controls give a project command in an object of
+    /// parameters, keeping any already given: the wire auto-heal preference for a command that
+    /// takes one, and the focused view's sheet for a sheet-scoped command. Other values and
+    /// non-object parameters are left as they are.
+    fn window_defaults(&self, id: &str, params: &mut Value) {
+        if pcbcraft_engine::command(id).is_some_and(|c| c.params.iter().any(|p| p.name == "auto_heal"))
+            && let Some(params) = params.as_object_mut()
+        {
+            params.entry("auto_heal").or_insert(json!(self.preferences.auto_heal_wires));
+        }
+        if pcbcraft_engine::sheets::scoped_command(id)
+            && let Some(object) = params.as_object_mut()
+            && !object.contains_key("sheet")
+            && let Some(crate::editor_view::DocumentTarget::Sheet(sheet)) = self.views.active.target()
+        {
+            object.insert("sheet".into(), json!(sheet.id()));
         }
     }
 
@@ -995,6 +1015,13 @@ impl PcbApp {
         if MenuItem::new("Keyboard Shortcuts…").named("file:keyboard_shortcuts").icon(MenuIcon::Keyboard).show(ui) {
             self.dialog = Dialog::Preferences(preferences::PreferencesWindow::at_shortcuts(self.preferences));
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let search_shortcut = ui.ctx().format_shortcut(&COMMAND_SEARCH);
+            if MenuItem::new("Search Commands…").icon(MenuIcon::Search).shortcut(&search_shortcut).show(ui) {
+                self.open_command_search(ui.ctx());
+            }
+        }
         if !IN_BROWSER {
             let quit_shortcut = ui.ctx().format_shortcut(&COMMAND_Q);
             if MenuItem::new("Quit").named("file:quit").icon(MenuIcon::Close).shortcut(&quit_shortcut).show(ui) {
@@ -1221,10 +1248,13 @@ impl PcbApp {
         self.dialog = Dialog::Report(Box::new(draft));
     }
 
-    /// The editor window that owns the open reporter.
-    fn report_dialog_host(&self) -> Option<editor_layout::HostId> {
+    /// The editor window that owns the open reporter or command search: the one that opened it.
+    /// Command search falls back to the main window once its originating editor is closed.
+    fn window_dialog_host(&self) -> Option<editor_layout::HostId> {
         match &self.dialog {
             Dialog::Report(draft) => Some(draft.host),
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::CommandSearch(search) => search.view.and_then(|view| self.views.owner(view)),
             _ => None,
         }
     }
@@ -1397,29 +1427,16 @@ impl PcbApp {
         let entries = self.workspace_entries();
         let tabs: &[&str] = if board { &BOARD_RIBBON_TABS } else { &RIBBON_TABS };
         let has_project = self.session.project().is_some();
-        let mut quick = Vec::new();
-        if self.ribbon_tab != VIEW_TAB {
-            if !board {
-                quick.push(RibbonTool {
-                    icon: ToolIcon::Nets,
-                    label: "Nets",
-                    description: "Toggle Net Inspector",
-                    shortcut: "",
-                    enabled: has_project,
-                    active: has_project && self.net_inspector.open,
-                    menu_check: Some(CheckKind::Toggle),
-                });
-            }
-            quick.push(RibbonTool {
-                icon: ToolIcon::Fit,
-                label: "Fit",
-                description: if board { "Fit board" } else { "Fit schematic" },
-                shortcut: "",
-                enabled: has_project,
-                active: false,
-                menu_check: None,
-            });
-        }
+        // Keep Fit beside Search commands when the active tab's commands scroll.
+        let quick = [RibbonTool {
+            icon: ToolIcon::Fit,
+            label: "Fit",
+            description: if board { "Fit board" } else { "Fit schematic" },
+            shortcut: "",
+            enabled: has_project,
+            active: false,
+            menu_check: None,
+        }];
         let response = workspace::ribbon_with_controls(
             ui,
             current.title(),
@@ -1446,14 +1463,12 @@ impl PcbApp {
             },
         );
         self.ribbon_tab = order[tab];
-        if let Some(action) = response.quick {
-            if !board && action == 0 {
-                if let Err(error) = self.set_panel(ui.ctx(), Panel::Nets, !self.net_inspector.open) {
-                    self.message = Some(error);
-                }
-            } else {
-                self.fit_view(self.views.active.id());
-            }
+        if response.quick.is_some() {
+            self.fit_view(self.views.active.id());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if response.search {
+            self.open_command_search(ui.ctx());
         }
         if let Some(pick) = response.workspace {
             self.pick_workspace(ui.ctx(), pick);
@@ -1549,12 +1564,10 @@ impl PcbApp {
         let selected = canvas && active.any_selected();
         let tool =
             |icon, label, description, shortcut, enabled| RibbonTool { icon, label, description, shortcut, enabled, active: false, menu_check: None };
-        let mut navigate = vec![
+        let mut navigate = vec![tool(ToolIcon::ZoomSelection, "Zoom to selection", "Zoom to selection", "", selected)];
+        // Fit stays in the Navigate menu as well as the fixed ribbon header.
+        let menu = [
             tool(ToolIcon::Fit, "Fit", if schematic { "Fit schematic" } else { "Fit board" }, "", has_project),
-            tool(ToolIcon::ZoomSelection, "Zoom to selection", "Zoom to selection", "", selected),
-        ];
-        // The zoom steps live in the group's menu, so the ribbon keeps its width in narrow windows.
-        let steps = [
             tool(ToolIcon::ZoomIn, "Zoom in", "Zoom in", if schematic { "+" } else { "" }, canvas),
             tool(ToolIcon::ZoomOut, "Zoom out", "Zoom out", if schematic { "-" } else { "" }, canvas),
         ];
@@ -1570,14 +1583,14 @@ impl PcbApp {
             });
         }
         let shown = navigate.len();
-        match workspace::ribbon_group_with_menu(ui, "Navigate", &navigate, &steps) {
-            Some(0) => self.fit_view(self.views.active.id()),
-            Some(1) => self.message = self.zoom_to_selection(ui.ctx(), self.views.active.id()).err(),
-            Some(2) if !schematic => {
+        match workspace::ribbon_group_with_menu(ui, "Navigate", &navigate, &menu) {
+            Some(0) => self.message = self.zoom_to_selection(ui.ctx(), self.views.active.id()).err(),
+            Some(1) if !schematic => {
                 let camera = &mut self.views.active.camera;
                 camera.set_mirrored(!camera.mirrored());
             }
-            Some(step) if step >= shown => self.views.active.camera.zoom_step(if step == shown { 1 } else { -1 }),
+            Some(index) if index == shown => self.fit_view(self.views.active.id()),
+            Some(index) if index > shown => self.views.active.camera.zoom_step(if index == shown + 1 { 1 } else { -1 }),
             _ => {}
         }
         workspace::ribbon_separator(ui);
@@ -1771,6 +1784,7 @@ impl PcbApp {
             None
         };
         let mut cancel_pour = false;
+        let mut reset_filters = false;
         let grid_view = (!self.home && self.session.project().is_some()).then(|| self.views.active.id());
         let mut spacing = self.views.active.camera.snap_nm();
         let mut snap = self.views.active.camera.snap_enabled();
@@ -1819,6 +1833,25 @@ impl PcbApp {
                 if ratsnest.lines.len() == 1 { "" } else { "s" }
             ));
         }
+        // One shared place for every tool and paste entry point: once a tool, a paste preview or a
+        // pending board gesture owns the canvas, an earlier excluded-click hint no longer applies.
+        let view = &mut self.views.active;
+        if view.schematic.tool.is_some() || view.schematic.clipboard.active() {
+            view.schematic.filter_hint = None;
+        }
+        if board_clipboard::busy(&view.board) {
+            view.board.filter_hint = None;
+        }
+        // The hint shows where its view's message would; an error, paste or placement takes that place.
+        let filter_hint = if message.is_some() || view.board.clipboard.active() {
+            None
+        } else if view.workspace == Workspace::Board {
+            view.board.filter_hint.clone().filter(|_| view.board.placement.is_none())
+        } else if view.schematic.clipboard.active() {
+            None
+        } else {
+            view.schematic.filter_hint.clone()
+        };
         shell::status_bar(
             ui,
             |ui| {
@@ -1842,6 +1875,9 @@ impl PcbApp {
                 } else if self.views.active.workspace == Workspace::Board {
                     let empty = self.session.project().is_some_and(|project| project.board_target().is_none());
                     ui.label(dim(board_status.as_deref().unwrap_or(if empty { "No board" } else { "Board" })));
+                    if let Some(hint) = &filter_hint {
+                        ui.label(dim(hint.as_str()));
+                    }
                     if self.views.active.board.measure.tool {
                         ui.label(dim("Measure · Click a start point, then an end point · Esc clears"));
                     }
@@ -1868,6 +1904,9 @@ impl PcbApp {
                     } else {
                         "Paste · Click to place · Esc cancel"
                     }));
+                } else if let Some(hint) = &filter_hint {
+                    // A Shift or Ctrl click keeps its selection, so the hint comes before the selection summaries.
+                    ui.label(dim(hint.as_str()));
                 } else if self.views.active.schematic.tool.is_none()
                     && !self.views.active.schematic.selection.no_connects.is_empty()
                     && self.views.active.schematic.selection.len() == self.views.active.schematic.selection.no_connects.len()
@@ -1948,6 +1987,10 @@ impl PcbApp {
                 if self.live_control.is_some() {
                     ui.label(dim("Local MCP enabled"));
                 }
+                // Laid out with the right end, so a long name or hint truncates before it rather than hide it.
+                if filter_hint.is_some() {
+                    reset_filters = pcbcraft_chrome::controls::small_button(ui, "Reset filters").clicked();
+                }
             },
         );
         if let Some(id) = grid_view.filter(|_| grid_changed) {
@@ -1958,6 +2001,12 @@ impl PcbApp {
         }
         if let Some(target) = cancelable.filter(|_| cancel_pour) {
             self.cancel_copper_pour(ui.ctx(), target);
+        }
+        if reset_filters {
+            if let Err(error) = self.reset_selection_filters(self.views.active.id()) {
+                self.message = Some(error);
+            }
+            self.repaint_editors(ui.ctx());
         }
         self.preferences.units = unit;
     }
@@ -2157,6 +2206,7 @@ impl PcbApp {
 
     /// Apply canvas input only to its originating view, sheet and revision. The shared session
     /// remains the sole mutation authority; stale input cannot alter selection or a new preview.
+    /// Each accepted click replaces the excluded-objects hint of the one before.
     fn view_click(&mut self, source: ViewInput, click: Click) {
         if self.views.active.workspace != Workspace::Schematic
             || self.home
@@ -2165,6 +2215,12 @@ impl PcbApp {
         {
             return;
         }
+        if let Click::Excluded(click, excluded) = click {
+            self.view_click(source, *click);
+            self.views.active.schematic.filter_hint = self.views.active.filters.excluded_hint(Workspace::Schematic, excluded);
+            return;
+        }
+        self.views.active.schematic.filter_hint = None;
         if let Click::WirePoint(anchor, _) | Click::StartWire(anchor) = &click
             && let Some(project) = self.views.active.snapshot(&self.session)
             && let Some(at) = anchor.position(&project)
@@ -2589,6 +2645,7 @@ impl PcbApp {
                         && self.views.active.board.placement.take().is_none()
                         && self.views.active.board.box_drag.take().is_none()))
             {
+                self.views.active.board.filter_hint = None;
                 self.select_board_items(Default::default());
             }
             // Backspace deletes like Delete (it is the delete key on Mac keyboards), except while a
@@ -2792,6 +2849,10 @@ impl PcbApp {
         if pressed(&COMMAND_COMMA) {
             self.open_preferences();
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if pressed(&COMMAND_SEARCH) {
+            self.open_command_search(ctx);
+        }
         if pressed(&SWITCH_UNITS) {
             self.preferences.units = self.preferences.units.toggled();
         }
@@ -2960,6 +3021,8 @@ impl PcbApp {
             }
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::LocalMcp { error, copied } => self.local_mcp_dialog(ctx, error, copied),
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::CommandSearch(search) => self.command_search_dialog(ctx, search),
             Dialog::Preferences(mut window) => {
                 let shortcuts = shortcut_list(ctx, self.preferences.navigation);
                 #[cfg(not(target_arch = "wasm32"))]
@@ -3224,6 +3287,12 @@ impl PcbApp {
         self.poll_library_sources(&ctx);
         let before = (self.session.revision(), self.preferences, std::mem::discriminant(&self.dialog), self.home, self.library_editors.stamp());
         self.sync_style(&ctx);
+        // The window showing open command search draws it in place of its ribbon control.
+        #[cfg(not(target_arch = "wasm32"))]
+        pcbcraft_chrome::controls::set_command_search_window(
+            &ctx,
+            matches!(self.dialog, Dialog::CommandSearch(_)).then(|| editor_windows::viewport(self.window_dialog_host().unwrap_or(self.views.main))),
+        );
         let _language_scope = pcbcraft_chrome::i18n::scope(self.preferences.language);
         self.checkpoint_arrangements();
         self.library_editors.poll();
@@ -3320,6 +3389,19 @@ impl PcbApp {
         self.editor_pointer_focus(&ctx);
         self.sync_library_focus();
         self.pending_clipboard_response(&ctx);
+        // Manufacturing and the 3D render return before `shortcuts`, but their ribbon shows Ctrl+K.
+        #[cfg(not(target_arch = "wasm32"))]
+        if (self.views.active.render.is_some() || self.views.active.manufacturing.is_some())
+            && !(main && self.home)
+            && matches!(self.dialog, Dialog::None)
+            && !self.files.busy()
+            && !self.project_action_pending()
+            && ctx.input(|input| input.focused)
+            && !ctx.egui_wants_keyboard_input()
+            && ctx.input_mut(|input| input.consume_shortcut(&COMMAND_SEARCH))
+        {
+            self.open_command_search(&ctx);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if self.views.active.render.is_some() && !(main && self.home) {
             self.render_frame(ui, integrated_titlebar);
@@ -3351,7 +3433,7 @@ impl PcbApp {
         let integrated = std::mem::replace(&mut self.integrated_titlebar, integrated_titlebar);
         let enabled = !self.project_action_pending()
             && (main || (!self.home && !had_dialog))
-            && self.report_dialog_host().is_none()
+            && self.window_dialog_host().is_none()
             && self.arrangement_dialog_host().is_none()
             && self.rule_dialog_host().is_none();
         self.app_bar(ui, enabled);
@@ -3395,7 +3477,7 @@ impl PcbApp {
             .or_else(|| self.paste_options_host())
             .or_else(|| self.board_paste_options_host())
             .or_else(|| self.external_paste_options_host())
-            .or_else(|| self.report_dialog_host())
+            .or_else(|| self.window_dialog_host())
             .unwrap_or(self.views.main);
         if self.views.host == dialog_host {
             self.project_dialogs(&ctx);
@@ -3437,6 +3519,8 @@ fn shortcut_list(ctx: &egui::Context, navigation: Navigation) -> Vec<(&'static s
         list.push(("Project", "Save project as", key(&SAVE_AS)));
     }
     list.push(("Project", "Preferences", key(&COMMAND_COMMA)));
+    #[cfg(not(target_arch = "wasm32"))]
+    list.push(("Project", "Search commands", key(&COMMAND_SEARCH)));
     if !IN_BROWSER {
         list.push(("Project", "Quit", key(&COMMAND_Q)));
     }
