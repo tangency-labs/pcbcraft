@@ -1,4 +1,5 @@
 use super::*;
+use crate::hierarchy::PinEdge;
 
 const ROOT: &str = "30000000-0000-4000-8000-000000000000";
 const A: &str = "30000000-0000-4000-8000-000000000001";
@@ -503,4 +504,43 @@ fn sheet_text_and_explicit_parent_pins_share_one_sheet() {
     assert_eq!(crate::persistence::encode_documents(crate::persistence::decode_documents(&docs).unwrap()).unwrap(), docs);
     session.apply("edit.undo", &serde_json::Value::Null).unwrap();
     assert_eq!(crate::persistence::encode_documents(session.snapshot().unwrap()).unwrap()[&path], before[&path]);
+}
+
+/// An imported KiCad pin position and `schematic.move_sheet_pin` share one record: moving an
+/// imported pin to its own point is a no-op, and moving it to a point on the top edge stores
+/// the same edge and offset that importing a KiCad pin at that point does.
+#[test]
+fn imported_sheet_pins_and_the_move_command_agree() {
+    let child = r#"(kicad_sch (hierarchical_label "OUT" (shape output) (at 40 45 180)))"#;
+    let import = |pin_at: &str| {
+        let root = project(&format!(
+            r#"(sheet (uuid "{A}") (at 10.16 20.32) (size 25.4 25.4)
+              (property "Sheetname" "Child") (property "Sheetfile" "child.kicad_sch")
+              (pin "OUT" output (at {pin_at} 0)))"#
+        ));
+        let occurrences = load("root.kicad_sch", |file, _| Ok(if file == "root.kicad_sch" { root.clone() } else { child.to_owned() })).unwrap();
+        let mut session = crate::Session::default();
+        session.open_snapshot(Arc::new(build_sheet_structure(&occurrences, "Interfaces").unwrap()));
+        session
+    };
+    let mut session = import("35.56 27.94");
+    let project = session.project().unwrap();
+    let block = format!("sheet-symbol-{}", project.sheet_symbols()[0].id);
+    let pin = project.sheet_pins(&project.sheet_symbols()[0]).next().unwrap();
+    let (label, at, sheet) = (format!("label-{}", pin.label.id), pin.at, project.sheet_target().id());
+    assert_eq!(pin.edge, PinEdge::Right);
+    let revision = session.revision();
+    let params =
+        |x: i64, y: i64, revision: u64| serde_json::json!({"sheet":sheet,"id":block,"pin":label,"x_nm":x,"y_nm":y,"expected_revision":revision});
+    session.apply(crate::hierarchy::MOVE_SHEET_PIN, &params(at.x_nm, at.y_nm, revision)).unwrap();
+    assert_eq!(session.revision(), revision);
+    session.apply(crate::hierarchy::MOVE_SHEET_PIN, &params(20_320_000, 20_320_000, revision)).unwrap();
+    let moved = session.project().unwrap();
+    let target = moved.child_sheet(moved.sheet_symbols()[0].id).unwrap();
+    let imported = import("20.32 20.32");
+    let reference = imported.project().unwrap();
+    let reference_target = reference.child_sheet(reference.sheet_symbols()[0].id).unwrap();
+    let parent_pin = |p: &Project, t| p.for_sheet(t).unwrap().hierarchical_labels()[0].parent_pin;
+    assert_eq!(parent_pin(moved, target), Some(ParentPin { edge: PinEdge::Top, offset_nm: 10_160_000 }));
+    assert_eq!(parent_pin(moved, target), parent_pin(reference, reference_target));
 }
