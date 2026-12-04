@@ -20,7 +20,7 @@ pub(super) async fn obstruction(
     let mut remaining = MAX_BUDGET;
     for row in ends {
         super::search::yield_unit().await;
-        let track = &tracks[tracks.binary_search_by_key(&row.track, |track| track.id).expect("drag has a captured source")];
+        let track = crate::board::track::drag_source(tracks, row.track)?;
         let points = row.points();
         let points = paths.get(&row.track).copied().unwrap_or(&points);
         let leg = crate::board::track::dragged_span(track, points);

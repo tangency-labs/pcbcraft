@@ -329,14 +329,7 @@ pub(in crate::board::route) async fn drag(
     }
     let first = ends.first().ok_or_else(|| CommandError::InvalidParams("Empty drag.".into()))?;
     let tracks = view.tracks();
-    let source_track = |id| {
-        tracks
-            .binary_search_by_key(&id, |t| t.id)
-            .ok()
-            .map(|i| &tracks[i])
-            .ok_or_else(|| CommandError::InvalidParams("Unknown dragged track.".into()))
-    };
-    let primary = source_track(first.track)?;
+    let primary = crate::board::track::drag_source(tracks, first.track)?;
     let first_points = first.points();
     let active_leg = crate::board::track::dragged_span(primary, &first_points);
     let (head, target) = (first_points[active_leg], first_points[active_leg + 1]);
@@ -353,7 +346,7 @@ pub(in crate::board::route) async fn drag(
     let mut requested = Vec::new();
     for (k, row) in ends.iter().enumerate() {
         super::super::search::yield_unit().await;
-        let track = source_track(row.track)?;
+        let track = crate::board::track::drag_source(tracks, row.track)?;
         let points = row.points();
         if track.locked || track.layer != primary.layer || !moved.insert(row.track) || points.windows(2).any(|leg| leg[0] == leg[1]) {
             return Err(CommandError::InvalidParams("Drag distinct unlocked segments on one layer without collapsing them.".into()));
@@ -558,10 +551,11 @@ async fn solve_stitched_drag(
     if remaining < 512 {
         return Ok(None);
     }
+    let [head, .., target] = points else { return Ok(None) };
     let mut route = request.clone();
     route.fixed.drain(..primary_fixed);
-    route.head = points[0];
-    route.target = *points.last().expect("stitched drag has two ends");
+    route.head = *head;
+    route.target = *target;
     let fixed = search.fixed.split_off(primary_fixed);
     let mut old_fixed = std::mem::replace(&mut search.fixed, fixed);
     let old_directions = search.drag_directions.take();

@@ -58,22 +58,23 @@ impl Search {
     /// Reuse the obstacle index across attempts and retain the best complete edit for publication.
     /// Each new probe yields to the scheduler so web batching and cancellation bound the work.
     pub(super) fn advance(mut self: Box<Self>, job: &mut CopperEditJob) -> bool {
-        match job.result.take() {
-            Some(Err(CommandError::CopperCollision { blockers })) if !blockers.is_empty() => {
+        let blocked = match (job.result.take(), self.blocked) {
+            (Some(Err(CommandError::CopperCollision { blockers })), _) if !blockers.is_empty() => {
                 self.blockers = blockers;
-                self.blocked = Some(self.candidate);
+                self.candidate
             }
-            Some(Ok(mut edit)) if self.blocked.is_some() => {
+            (Some(Ok(mut edit)), Some(blocked)) => {
                 edit.shove_landing = Some(ShoveLanding { offset: self.candidate, paths: std::mem::take(&mut self.paths) });
                 self.best = Some(edit);
                 self.clear = self.candidate;
+                blocked
             }
-            result => {
+            (result, _) => {
                 job.result = result;
                 return true;
             }
-        }
-        let blocked = self.blocked.expect("refinement starts at a collision");
+        };
+        self.blocked = Some(blocked);
         let mid = (self.clear.0.midpoint(blocked.0), self.clear.1.midpoint(blocked.1));
         let distance = ((blocked.0 - self.clear.0) as f64).hypot((blocked.1 - self.clear.1) as f64);
         let next = if self.remaining > 0 && distance > self.cursor.pixel_nm.max(1) as f64 && mid != self.clear && mid != blocked {
@@ -114,7 +115,10 @@ impl Search {
                 })
                 .collect::<Vec<_>>()
         );
-        if let Err(error) = crate::check_params(crate::command(RESHAPE_TRACKS).expect("registered copper command"), &params) {
+        let validation = crate::command(RESHAPE_TRACKS)
+            .ok_or_else(|| CommandError::Unknown(RESHAPE_TRACKS.into()))
+            .and_then(|spec| crate::check_params(spec, &params));
+        if let Err(error) = validation {
             job.result = Some(Err(error));
             return true;
         }

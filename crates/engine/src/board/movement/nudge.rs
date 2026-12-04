@@ -239,7 +239,7 @@ impl TrackDrag {
             let primary = edits.next().ok_or_else(|| invalid("Both ends of this segment are anchored."))?;
             selected.push(primary);
             for (id, start, end) in edits {
-                let source = &neighbors[neighbors.binary_search_by_key(&id, |t| t.id).expect("drag follower belongs to the sorted source")];
+                let source = crate::board::track::drag_source(neighbors, id)?;
                 let ends = followers.entry(id).or_insert((source.start, source.end));
                 merge(&mut ends.0, source.start, start)?;
                 merge(&mut ends.1, source.end, end)?;
@@ -268,7 +268,7 @@ fn local_drag(
     let mut legs = Vec::new();
     let mut incidence = [0; 2];
     for (id, start, end) in edits {
-        let source = &neighbors[neighbors.binary_search_by_key(&id, |track| track.id).expect("sorted drag neighbors")];
+        let source = crate::board::track::drag_source(neighbors, id)?;
         let Some((joint, far, reverse)) = endpoint_follower(original, source, start, end) else { return Ok(None) };
         if source.locked {
             return Ok(None);

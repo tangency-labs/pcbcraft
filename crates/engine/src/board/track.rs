@@ -97,6 +97,14 @@ impl Ends {
     }
 }
 
+/// Resolve a drag member or follower in its captured, UUID-sorted copper.
+pub(crate) fn drag_source(tracks: &[Track], id: Uuid) -> Result<&Track, CommandError> {
+    tracks
+        .binary_search_by_key(&id, |track| track.id)
+        .map(|index| &tracks[index])
+        .map_err(|_| CommandError::InvalidParams("Unknown dragged track.".into()))
+}
+
 /// Identify the middle drag span by its original direction, even when one
 /// connector has an extra elbow because the pickup is off center.
 pub(crate) fn dragged_span(track: &Track, points: &[Point]) -> usize {
