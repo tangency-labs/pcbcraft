@@ -45,6 +45,62 @@ pub fn plain_path_if_equivalent(path: PathBuf) -> PathBuf {
     path
 }
 
+/// Canonicalize `path` so every instance agrees on it. Returns the path to read, write and lock,
+/// then the spelling to show people: a mapped network drive keeps its drive letter there, as for
+/// [`canonical_target`]. The first is [`plain_path_if_equivalent`] of the canonical path.
+pub fn canonical_path(path: &Path) -> std::io::Result<(PathBuf, PathBuf)> {
+    let canonical = fs::canonicalize(path)?;
+    // A final link opens as its target, so only the target's share spelling applies.
+    let given = if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_symlink()) { canonical.as_path() } else { path };
+    let shown = share_spelling(given, &canonical, &|candidate| fs::canonicalize(candidate).is_ok_and(|found| found == canonical));
+    let resolved = plain_path_if_equivalent(canonical);
+    Ok((resolved.clone(), shown.unwrap_or(resolved)))
+}
+
+/// `name` in the canonical form of `parent`, so instances agree on one target and its lock.
+/// Returns the path to read, write and lock, then the spelling to show people. Keep using the
+/// first for file operations: a drive letter can be remapped to another share later (#931).
+/// A folder on a mapped network drive canonicalizes to `\\?\UNC\server\share\…`, which
+/// [`plain_path_if_equivalent`] keeps. The shown spelling is then the drive spelling the person
+/// gave (`N:\…`), or else `\\server\share\…`, when that spelling resolves to the same folder
+/// and Windows reads `name` in it unchanged. Otherwise both are the same path.
+pub fn canonical_target(parent: &Path, name: &std::ffi::OsStr) -> std::io::Result<(PathBuf, PathBuf)> {
+    let canonical = fs::canonicalize(parent)?;
+    let shown = share_spelling(parent, &canonical, &|candidate| fs::canonicalize(candidate).is_ok_and(|found| found == canonical))
+        .map(|folder| folder.join(name))
+        .filter(|path| std::path::absolute(path).is_ok_and(|parsed| parsed == *path));
+    let resolved = plain_path_if_equivalent(canonical.join(name));
+    Ok((resolved.clone(), shown.unwrap_or(resolved)))
+}
+
+/// Name the shown spelling instead of the resolved one in an `error` about `resolved` or a
+/// file near it. The pair comes from [`canonical_target`] or [`canonical_path`]; the two differ
+/// only in their leading folders, which this swaps.
+pub fn spell_as_shown(error: String, resolved: &Path, shown: &Path) -> String {
+    let (resolved, shown) = (resolved.to_string_lossy(), shown.to_string_lossy());
+    let common: usize = resolved.chars().rev().zip(shown.chars().rev()).take_while(|(a, b)| a == b).map(|(a, _)| a.len_utf8()).sum();
+    let (from, to) = (&resolved[..resolved.len() - common], &shown[..shown.len() - common]);
+    if from.is_empty() { error } else { error.replace(from, to) }
+}
+
+/// For a canonical `\\?\UNC\server\share\…` path, the first of these that `same_folder` accepts:
+/// `given` when it is a drive root, or a drive path without dot segments that ends in the same
+/// name (a mapped drive, not a link to the path), then `\\server\share\…`. `None` for any other path.
+fn share_spelling(given: &Path, canonical: &Path, same_folder: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
+    let share = canonical.to_str()?.strip_prefix(r"\\?\UNC\")?;
+    let last = |path: &str| path.trim_end_matches('\\').rsplit('\\').next().map(str::to_ascii_lowercase);
+    let drive = given.to_str().map(|text| text.replace('/', r"\")).filter(|text| {
+        let bytes = text.as_bytes();
+        bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\'
+            && !text.split('\\').any(|segment| segment == "." || segment == "..")
+            && (text.trim_end_matches('\\').len() == 2 || last(text) == last(share))
+    });
+    drive.into_iter().chain([format!(r"\\{share}")]).map(PathBuf::from).find(|candidate| same_folder(candidate))
+}
+
 /// Windows' `FILE_ATTRIBUTE_HIDDEN`, which Explorer uses to hide a file.
 #[cfg(windows)]
 const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
@@ -96,13 +152,22 @@ fn open_with(path: &Path, folder: fn(&Path) -> Result<pcbcraft_engine::persisten
 fn read_project_with(path: &Path, folder: fn(&Path) -> Result<pcbcraft_engine::persistence::Documents, String>) -> Result<Arc<Project>, String> {
     let name = path.file_name().ok_or("Project path has no filename")?;
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    // Canonical so the desktop and CLI agree on one path, then plain where Windows reads it the
-    // same, so errors name the path people chose rather than its `\\?\` form (#154).
-    let path = plain_path_if_equivalent(fs::canonicalize(parent).map_err(|e| e.to_string())?.join(name));
+    // Canonical so the desktop and CLI agree on one path. Errors name the spelling people chose
+    // rather than the `\\?\` form (#154, #929).
+    let (path, shown) = canonical_target(parent, name).map_err(|e| e.to_string())?;
+    read_resolved(&path, name, folder).map_err(|error| spell_as_shown(error, &path, &shown))
+}
+
+/// Read the project at the canonical `path` that [`read_project_with`] resolved for `name`.
+fn read_resolved(
+    path: &Path,
+    name: &std::ffi::OsStr,
+    folder: fn(&Path) -> Result<pcbcraft_engine::persistence::Documents, String>,
+) -> Result<Arc<Project>, String> {
     let parent = path.parent().ok_or("Project path has no parent folder")?.to_path_buf();
     // Recent history may still point at the entry removed by a completed migration.
     if name == "project.pc"
-        && matches!(fs::symlink_metadata(&path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        && matches!(fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
         && parent.join(ENTRY_POINT).try_exists().map_err(|e| e.to_string())?
     {
         return decode_documents(&folder(&parent)?);
@@ -110,14 +175,14 @@ fn read_project_with(path: &Path, folder: fn(&Path) -> Result<pcbcraft_engine::p
     if (name == ENTRY_POINT || name == "project.pc") && parent.join(".pcbcraft-save").try_exists().map_err(|e| e.to_string())? {
         return decode_documents(&folder(&parent)?);
     }
-    let metadata = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+    let metadata = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     if metadata.is_dir() {
-        return decode_documents(&folder(&path)?);
+        return decode_documents(&folder(path)?);
     }
     if !metadata.is_file() {
         return Err("Project path is not a regular file or directory.".to_owned());
     }
-    let bytes = read_bytes(File::open(&path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let bytes = read_bytes(File::open(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     if Encoding::detect(&bytes) == Encoding::Json {
         if name == ENTRY_POINT || name == "project.pc" {
             return decode_documents(&folder(&parent)?);
@@ -353,5 +418,57 @@ mod tests {
         let error = open(&root).unwrap_err();
         assert!(error.ends_with("board.json: exceeds size limit"), "{error}");
         assert!(!error.contains(r"\\?\"), "{error}");
+    }
+
+    /// A mapped network drive canonicalizes to `\\?\UNC\server\share\…`, which dunce keeps.
+    /// The folder is shown as the drive path people chose, or else as `\\server\share\…`.
+    #[test]
+    fn share_folders_keep_the_mapped_drive_or_plain_share_spelling() {
+        let canonical = Path::new(r"\\?\UNC\nas\projects\Boards\Relay");
+        let same = |accepted: &'static [&'static str]| move |candidate: &Path| accepted.iter().any(|path| Path::new(path) == candidate);
+        let mapped = same(&[r"N:\Boards\Relay", r"\\nas\projects\Boards\Relay"]);
+        let spelled = |given: &str, same_folder: &dyn Fn(&Path) -> bool| share_spelling(Path::new(given), canonical, same_folder);
+
+        assert_eq!(spelled(r"N:\Boards\Relay", &mapped), Some(PathBuf::from(r"N:\Boards\Relay")));
+        assert_eq!(spelled("N:/Boards/Relay", &mapped), Some(PathBuf::from(r"N:\Boards\Relay")));
+        // Dot segments, a final symlink and an unmapped drive fall back to the share spelling.
+        assert_eq!(spelled(r"N:\Boards\..\Boards\Relay", &mapped), Some(PathBuf::from(r"\\nas\projects\Boards\Relay")));
+        assert_eq!(spelled(r"N:\Boards\Link", &mapped), Some(PathBuf::from(r"\\nas\projects\Boards\Relay")));
+        assert_eq!(spelled(r"N:\Boards\Relay", &same(&[r"\\nas\projects\Boards\Relay"])), Some(PathBuf::from(r"\\nas\projects\Boards\Relay")));
+        assert_eq!(spelled(r"\\nas\projects\Boards\Relay", &mapped), Some(PathBuf::from(r"\\nas\projects\Boards\Relay")));
+        assert_eq!(spelled("Relay", &mapped), Some(PathBuf::from(r"\\nas\projects\Boards\Relay")));
+        // Neither spelling reads as the same folder (very long or unusual names): keep `\\?\UNC\`.
+        assert_eq!(spelled(r"N:\Boards\Relay", &same(&[])), None);
+        // A drive mapped straight to the share keeps its letter at the root.
+        let share_root = Path::new(r"\\?\UNC\nas\projects");
+        let root_mapped = same(&[r"N:\", r"\\nas\projects"]);
+        assert_eq!(share_spelling(Path::new(r"N:\"), share_root, &root_mapped), Some(PathBuf::from(r"N:\")));
+        assert_eq!(share_spelling(Path::new("N:/"), share_root, &root_mapped), Some(PathBuf::from(r"N:\")));
+        // Local and non-Windows paths are left to `plain_path_if_equivalent`.
+        assert_eq!(share_spelling(Path::new(r"C:\Boards"), Path::new(r"\\?\C:\Boards"), &|_| true), None);
+        assert_eq!(share_spelling(Path::new("/srv/boards"), Path::new("/srv/boards"), &|_| true), None);
+    }
+
+    /// A local target is the canonical parent joined with the name, in its plain spelling,
+    /// both for file operations and for display.
+    #[test]
+    fn canonical_target_is_the_plain_canonical_parent_and_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let canonical = fs::canonicalize(dir.path()).unwrap();
+        let target = plain_path_if_equivalent(canonical.join("board.pc"));
+        assert_eq!(canonical_target(&dir.path().join("."), "board.pc".as_ref()).unwrap(), (target.clone(), target));
+        let folder = plain_path_if_equivalent(canonical);
+        assert_eq!(canonical_path(&dir.path().join(".")).unwrap(), (folder.clone(), folder));
+        assert!(canonical_target(&dir.path().join("missing"), "board.pc".as_ref()).is_err());
+    }
+
+    /// Errors about the resolved share name the drive spelling people chose instead.
+    #[test]
+    fn errors_name_the_shown_spelling() {
+        let resolved = Path::new(r"\\?\UNC\nas\projects\Relay\board.pc");
+        let shown = Path::new(r"N:\Relay\board.pc");
+        let error = r"\\?\UNC\nas\projects\Relay\board.json: exceeds size limit".to_owned();
+        assert_eq!(spell_as_shown(error.clone(), resolved, shown), r"N:\Relay\board.json: exceeds size limit");
+        assert_eq!(spell_as_shown(error.clone(), resolved, resolved), error);
     }
 }

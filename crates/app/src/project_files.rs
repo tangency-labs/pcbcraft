@@ -261,7 +261,7 @@ impl ProjectFiles {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn location(&self, session: &Session) -> Option<String> {
         let saved = self.saved.as_ref().filter(|saved| session.project().is_some_and(|project| saved.snapshot.same_document(project)))?;
-        Some(saved.target.path().display().to_string())
+        Some(saved.target.shown_path().display().to_string())
     }
 
     /// Return the current working folder only when it belongs to the open project.
@@ -359,8 +359,15 @@ impl ProjectFiles {
         std::thread::Builder::new()
             .name("pcbcraft-open-recent".to_owned())
             .spawn(move || {
-                let path = if resolve { std::fs::canonicalize(&path).unwrap_or(path) } else { path };
-                let result = native::load(&path).map(Outcome::Opened).map_err(|error| format!("Could not open {}: {error}", path.display()));
+                // Load the resolved path, so a drive remapped after this lookup can't swap the share;
+                // the shown spelling is for display only.
+                let result = match resolve.then(|| pcbcraft_storage::canonical_path(&path).ok()).flatten() {
+                    Some((resolved, shown)) => {
+                        native::load_as(&resolved, &shown).map_err(|error| format!("Could not open {}: {error}", shown.display()))
+                    }
+                    None => native::load(&path).map_err(|error| format!("Could not open {}: {error}", path.display())),
+                }
+                .map(Outcome::Opened);
                 let _ = send.send(result);
                 ctx.request_repaint();
             })
@@ -577,7 +584,7 @@ impl ProjectFiles {
         #[cfg(not(target_arch = "wasm32"))]
         let previous = self.previous(&snapshot);
         #[cfg(not(target_arch = "wasm32"))]
-        let destination = previous.as_ref().filter(|_| encoding.is_none()).map(|(_, target)| target.path().display().to_string());
+        let destination = previous.as_ref().filter(|_| encoding.is_none()).map(|(_, target)| target.shown_path().display().to_string());
         #[cfg(not(target_arch = "wasm32"))]
         {
             #[cfg(test)]
@@ -720,8 +727,8 @@ impl ProjectFiles {
                     {
                         self.open_picker_directory = Some(directory.to_owned());
                     }
-                    self.recent.remember_project(Arc::clone(opened), saved.target.path().to_owned());
-                    finished.path = Some(saved.target.path().display().to_string());
+                    self.recent.remember_project(Arc::clone(opened), saved.target.shown_path().to_owned());
+                    finished.path = Some(saved.target.shown_path().display().to_string());
                 }
                 session.open_snapshot(Arc::clone(opened));
                 self.example_baseline = None;
@@ -754,8 +761,8 @@ impl ProjectFiles {
             #[cfg(not(target_arch = "wasm32"))]
             Ok(Outcome::Saved(mut saved, original)) => {
                 session.adopt_saved_metadata(&original, &saved.snapshot);
-                self.recent.remember_project(Arc::clone(&saved.snapshot), saved.target.path().to_owned());
-                finished.path = Some(saved.target.path().display().to_string());
+                self.recent.remember_project(Arc::clone(&saved.snapshot), saved.target.shown_path().to_owned());
+                finished.path = Some(saved.target.shown_path().display().to_string());
                 let current = session.snapshot().is_some_and(|project| Arc::ptr_eq(&project, &saved.snapshot));
                 let added_manifest = saved.target.added_manifest();
                 let cleanup = saved.target.take_archive_cleanup();
