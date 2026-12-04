@@ -208,6 +208,8 @@ fn overrides(pad: &RectPad) -> [Option<&LayerFeature>; 4] {
 /// Compare exact pad numbers; renumbering appears as an addition and a removal, not an inferred
 /// pairing. Visit changed old lands only and do not move endpoints or report net connectivity.
 /// Refuse over-budget replies without returning a partial result, even for a single pad.
+/// Refuse layer-specific copper, and any pad stack on a board without a copper stackup, since
+/// Apply could not encode it; the refusal names Board Setup.
 pub(crate) fn compare<'a>(
     board: &Board,
     placement: &Footprint,
@@ -217,6 +219,14 @@ pub(crate) fn compare<'a>(
 ) -> Result<Delta<'a>, CommandError> {
     if [pinned, candidate].into_iter().flat_map(|definition| &definition.pads).any(has_layer_specific_copper) {
         return Err(CommandError::Unavailable("Footprint replacement review does not yet support pads with layer-specific copper.".into()));
+    }
+    // A placed pad stack needs a copper stackup even when it only changes mask or paste, so a
+    // legacy board without Board Setup cannot adopt such a revision; preview and Apply say so.
+    if board.setup.is_none() && candidate.has_padstacks() {
+        return Err(CommandError::Unavailable(
+            "Initialize Board Setup (pcb.initialize_board_setup) before adopting this revision: its pad stacks need a configured copper stackup."
+                .into(),
+        ));
     }
     let old: BTreeMap<_, _> = pinned.pads.iter().map(|pad| (pad.number.as_str(), pad)).collect();
     let new: BTreeMap<_, _> = candidate.pads.iter().map(|pad| (pad.number.as_str(), pad)).collect();

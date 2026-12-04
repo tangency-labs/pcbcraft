@@ -416,6 +416,29 @@ fn footprint_preview_reviews_paste_and_mask_only_overrides_on_surface_pads() {
     assert_eq!(pad["after"]["paste_sides"], json!(["front"]));
 }
 
+/// A legacy board without Board Setup cannot hold a placed pad stack, so a paste-only revision
+/// is refused by the review before any acceptance token is issued, and Apply refuses it with the
+/// same prerequisite instead of failing while the project is encoded (#839).
+#[test]
+fn footprint_revision_with_a_pad_stack_needs_board_setup() {
+    let (mut session, _, mut params) =
+        fixture(|pad| pad.pad_stack = Some(Box::new(PadStack { mounting_paste: Some(inset_feature()), ..PadStack::default() })), false);
+    Arc::make_mut(&mut Arc::make_mut(session.project.as_mut().unwrap()).board).setup = None;
+    let before = session.snapshot().unwrap();
+    let revision = session.revision();
+    let needs_setup = |error: crate::CommandError| {
+        assert_eq!(error.code(), crate::error_codes::ErrorCode::Unavailable, "{error}");
+        assert!(error.to_string().contains("Initialize Board Setup"), "{error}");
+    };
+    needs_setup(session.execute(PREVIEW_FOOTPRINT_REVISION, &params).unwrap_err());
+    params["acceptance"] = json!("0".repeat(64));
+    params["expected_revision"] = json!(revision);
+    params["mapping"] = json!({"1":"1","2":"2"});
+    needs_setup(session.execute(crate::APPLY_FOOTPRINT_REVISION, &params).unwrap_err());
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    assert_eq!(session.revision(), revision);
+}
+
 /// A pad stack with a copper entry still changes copper by layer, so the review refuses it and
 /// names layer-specific copper rather than plated pads.
 #[test]
