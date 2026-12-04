@@ -1194,7 +1194,13 @@ fn discovery_reports_the_api_version_and_catalog_revision() {
     assert_eq!(listed, call(&mut s, "list_commands", json!({"detail": true})));
     let commands = body(&listed);
     let compact = call(&mut s, "list_commands", json!({"detail": false}));
-    assert_eq!(compact["structuredContent"], listed["structuredContent"]);
+    let without_commands = |result: &Value| {
+        let mut structured = result["structuredContent"].clone();
+        structured.as_object_mut().unwrap().remove("commands");
+        structured
+    };
+    assert_eq!(without_commands(&compact), without_commands(&listed));
+    assert_eq!(compact["structuredContent"]["commands"], body(&compact));
     let compact = body(&compact);
     assert_eq!(compact.as_array().unwrap().len(), commands.as_array().unwrap().len());
     for (brief, full) in compact.as_array().unwrap().iter().zip(commands.as_array().unwrap()) {
@@ -1204,7 +1210,8 @@ fn discovery_reports_the_api_version_and_catalog_revision() {
         assert!(full["summary"].as_str().unwrap().starts_with(summary) && summary.ends_with('.') && !summary.contains(". "), "{brief}");
     }
     let about: Value = serde_json::from_str(listed["content"][1]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(about, listed["structuredContent"]);
+    assert_eq!(about, without_commands(&listed));
+    assert_eq!(listed["structuredContent"]["commands"], commands);
     let revision = catalog_revision(commands.as_array().unwrap());
     assert_eq!(
         about,
@@ -1218,7 +1225,8 @@ fn discovery_reports_the_api_version_and_catalog_revision() {
         assert!(command.get("version").is_none(), "{command}");
         let described = call(&mut s, "describe_command", json!({"command": command["id"]}));
         assert_eq!(&body(&described), command);
-        assert_eq!(described["structuredContent"], json!({"scope":"edit"}));
+        assert_eq!(described["structuredContent"], json!({"command": command, "scope":"edit"}));
+        assert_eq!(described["content"][1]["text"], json!({"scope":"edit"}).to_string());
     }
     let snapshot: Value = serde_json::from_str(include_str!("../../../docs/schemas/command-contracts.json")).unwrap();
     assert_eq!(check_snapshot(&snapshot, "commands", commands.as_array().unwrap(), COMMAND_API_VERSION), Ok(()));
@@ -1279,6 +1287,7 @@ fn discovery_marks_commands_the_session_scope_refuses() {
             let listed = call(&mut s, "list_commands", json!({"detail":detail}));
             assert_eq!(listed["structuredContent"]["scope"], scope.as_str());
             let commands = body(&listed);
+            assert_eq!(listed["structuredContent"]["commands"], commands);
             let commands = commands.as_array().unwrap();
             let find = |id: &str| commands.iter().find(|command| command["id"] == id).unwrap().clone();
             assert_eq!(find(REFILL_ZONES).get("allowed"), refused.then_some(&json!(false)), "detail {detail}");
@@ -1287,7 +1296,9 @@ fn discovery_marks_commands_the_session_scope_refuses() {
                 let admitted = scope.admits(command["id"].as_str().unwrap());
                 assert_eq!(command.get("allowed").is_none(), admitted, "{command}");
             }
-            let allowed = body(&call(&mut s, "list_commands", json!({"detail":detail,"allowed_only":true})));
+            let allowed_reply = call(&mut s, "list_commands", json!({"detail":detail,"allowed_only":true}));
+            let allowed = body(&allowed_reply);
+            assert_eq!(allowed_reply["structuredContent"]["commands"], allowed);
             let allowed = allowed.as_array().unwrap();
             assert!(allowed.iter().all(|command| command.get("allowed").is_none()));
             assert_eq!(allowed.len(), commands.iter().filter(|command| command.get("allowed").is_none()).count());
@@ -1295,8 +1306,9 @@ fn discovery_marks_commands_the_session_scope_refuses() {
             assert!(allowed.iter().any(|command| command["id"] == read));
         }
         let described = call(&mut s, "describe_command", json!({"command":REFILL_ZONES}));
-        assert_eq!(body(&described).get("allowed"), refused.then_some(&json!(false)));
-        assert_eq!(described["structuredContent"], json!({"scope":scope.as_str()}));
+        let command = body(&described);
+        assert_eq!(command.get("allowed"), refused.then_some(&json!(false)));
+        assert_eq!(described["structuredContent"], json!({"command": command, "scope": scope.as_str()}));
         assert!(body(&call(&mut s, "describe_command", json!({"command":read}))).get("allowed").is_none());
         let executed = call(&mut s, "execute", json!({"command":REFILL_ZONES,"params":{}}));
         assert_eq!(executed["structuredContent"]["error"]["code"] == "out_of_scope", refused, "{executed}");
@@ -1315,7 +1327,7 @@ fn headless_read_only_reports_scope_and_refuses_edits_in_both_modes() {
     let described = call(&mut s, "describe_command", json!({"command":"project.rename"}));
     assert_eq!(body(&described), body(&listed)[0]);
     let scope = json!({"scope":"read_only"});
-    assert_eq!(described["structuredContent"], scope);
+    assert_eq!(described["structuredContent"], json!({"command": body(&listed)[0], "scope":"read_only"}));
     assert_eq!(described["content"][1]["text"], scope.to_string());
     let before = body(&call(&mut s, "inspect_project", json!({})));
     assert_eq!(before["scope"], "read_only");

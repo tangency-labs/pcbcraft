@@ -13,7 +13,7 @@ use pcbcraft_engine::{
     Project, UNTITLED,
     persistence::{Documents, Encoding},
 };
-use pcbcraft_storage::in_place::{self, Baseline, normalize};
+use pcbcraft_storage::in_place::{self, Baseline};
 
 use super::{Outcome, SaveFormat, Saved, Upgrades, file_name_for};
 use pcbcraft_storage as folder;
@@ -33,14 +33,16 @@ use std::io;
 #[derive(Clone, Debug)]
 pub(super) struct Target {
     baseline: Baseline,
+    shown: PathBuf,
     added_manifest: bool,
     archive_cleanup: Option<Result<PathBuf, String>>,
 }
 
 impl Target {
     /// A location just opened or published, with nothing to report yet.
-    fn new(baseline: Baseline) -> Self {
-        Self { baseline, added_manifest: false, archive_cleanup: None }
+    /// `shown` is the location as people chose it (see [`Self::shown_path`]).
+    fn new(baseline: Baseline, shown: PathBuf) -> Self {
+        Self { baseline, shown, added_manifest: false, archive_cleanup: None }
     }
 
     /// Distinguish local copies without deriving project or document identity from the path.
@@ -48,9 +50,16 @@ impl Target {
         self.path().as_os_str().as_encoded_bytes().iter().map(|byte| format!("{byte:02x}")).collect()
     }
 
-    /// The normalized folder or archive that the worker successfully opened/saved.
+    /// The normalized folder or archive that the worker successfully opened/saved. Every later
+    /// read, save and lock uses this resolved path, never [`Self::shown_path`].
     pub(super) fn path(&self) -> &Path {
         self.baseline.path()
+    }
+
+    /// The same location as people chose it, for Recent projects and file reports: a mapped
+    /// network drive keeps its letter here (#929). Display only: the letter can be remapped.
+    pub(super) fn shown_path(&self) -> &Path {
+        &self.shown
     }
 
     /// Resolve the project folder for external file dialogs without probing the filesystem.
@@ -86,7 +95,8 @@ impl Target {
         self.baseline.needs_upgrade()
     }
 
-    /// Report the source disposition once, when the editor adopts the new archive.
+    /// Report the source disposition once, when the editor adopts the new archive. The path is
+    /// the source folder's shown spelling, as Recent projects store it.
     pub(super) fn take_archive_cleanup(&mut self) -> Option<Result<PathBuf, String>> {
         self.archive_cleanup.take()
     }
@@ -150,8 +160,28 @@ pub(super) fn pick_kicad_schematic(project: &Path) -> Option<PathBuf> {
 /// Load a project from a chosen path without changing the active editor, through the shared
 /// storage reader (see [`in_place::open`]), then prepare its opening upgrades in memory.
 pub(super) fn load(path: &Path) -> Result<Saved, String> {
+    let (path, shown) = if path.file_name().is_none() { folder::canonical_path(path).map_err(|error| error.to_string())? } else { normalize(path)? };
+    load_resolved(&path, &shown).map_err(|error| folder::spell_as_shown(error, &path, &shown))
+}
+
+/// Load a target already resolved by `pcbcraft_storage::canonical_path`, keeping `shown` for display.
+pub(super) fn load_as(path: &Path, shown: &Path) -> Result<Saved, String> {
+    load_resolved(path, shown).map_err(|error| folder::spell_as_shown(error, path, shown))
+}
+
+/// Load the project at the resolved `path` through the shared storage reader, keeping `shown`
+/// as its display spelling. When the reader opens the parent folder of an entry-point path,
+/// the shown spelling follows it to that parent.
+fn load_resolved(path: &Path, shown: &Path) -> Result<Saved, String> {
     let (snapshot, baseline) = in_place::open(path)?;
-    Saved { snapshot, opened: None, upgrades: Upgrades::default(), target: Target::new(baseline) }.prepare_open()
+    let shown = if baseline.path() == path {
+        shown.to_owned()
+    } else if path.parent() == Some(baseline.path()) {
+        shown.parent().unwrap_or(shown).to_owned()
+    } else {
+        baseline.path().to_owned()
+    };
+    Saved { snapshot, opened: None, upgrades: Upgrades::default(), target: Target::new(baseline, shown) }.prepare_open()
 }
 
 /// Save the existing target in place when no format is requested. Otherwise ask for a new
@@ -206,7 +236,7 @@ fn save_new_with(
     path: PathBuf,
     trash: impl FnOnce(&Path, &Documents) -> Result<(), String>,
 ) -> Result<Outcome, String> {
-    let path = normalize(&with_extension(format, path)?)?;
+    let (path, shown) = normalize(&with_extension(format, path)?)?;
     let archive_source = if let SaveFormat::ArchiveFolder { .. } = format {
         let (_, source) =
             previous.filter(|(_, target)| target.baseline.encoding() == Encoding::Json).ok_or("Open a project folder to archive it.")?;
@@ -224,7 +254,7 @@ fn save_new_with(
     let encoding = if format == SaveFormat::Folder { Encoding::Json } else { Encoding::Zip };
     let baseline = previous.map(|(old, target)| (old, &target.baseline));
     let (snapshot, baseline) = in_place::create(snapshot, baseline, path, encoding, archive_source.is_some())?;
-    let mut target = Target::new(baseline);
+    let mut target = Target::new(baseline, shown);
     if let Some(source) = archive_source {
         let _lock = target.baseline.lock_archive()?;
         if !target.baseline.archive_unchanged()? {
@@ -232,7 +262,7 @@ fn save_new_with(
         }
         if matches!(format, SaveFormat::ArchiveFolder { trash_source: true }) {
             let baseline = source.baseline.documents().ok_or("Missing original project documents.")?;
-            target.archive_cleanup = Some(trash(source.path(), baseline).map(|()| source.path().to_owned()));
+            target.archive_cleanup = Some(trash(source.path(), baseline).map(|()| source.shown.clone()));
         }
     }
     Ok(Outcome::Saved(Saved { snapshot, opened: None, upgrades: Upgrades::default(), target }, original))
@@ -278,8 +308,20 @@ fn save_target(
     // Only archives can lack a manifest, and their save always adds it.
     let added_manifest = target.baseline.needs_manifest();
     let (snapshot, baseline) = target.baseline.save(snapshot, previous, checkpoint)?;
-    let target = Target { baseline, added_manifest, archive_cleanup: target.archive_cleanup };
+    let target = Target { baseline, shown: target.shown, added_manifest, archive_cleanup: target.archive_cleanup };
     Ok(Outcome::Saved(Saved { snapshot, opened: None, upgrades: Upgrades::default(), target }, original))
+}
+
+/// Canonicalize the parent directory so application instances use the same lock for the destination.
+/// Returns that resolved target for file operations, then the spelling Recent projects show and
+/// store (see [`Target::shown_path`]). A Windows target comes back in its plain `C:\…` spelling,
+/// not `\\?\C:\…` (#154), whenever Windows reads that spelling as the same file. Otherwise, for
+/// example a name ending in a dot, or `CON.pc` on Windows 10 and earlier, it keeps `\\?\`. A
+/// mapped network drive resolves to `\\?\UNC\server\share\…` and is shown with its letter.
+fn normalize(path: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let parent = path.parent().ok_or("Project file has no parent directory")?;
+    let name = path.file_name().ok_or("Project file has no name")?;
+    pcbcraft_storage::canonical_target(parent, name).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

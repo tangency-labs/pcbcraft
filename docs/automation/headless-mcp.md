@@ -337,7 +337,9 @@ compact lists and in `describe_command`. Commands the session admits carry no
 `allowed` field, so an edit session's descriptors stay identical to the catalog.
 Pass `"allowed_only": true` to `list_commands` to list only the commands this
 session can run. The mark comes from the same check `execute` applies, and
-`catalog_revision` still covers the unmarked catalog.
+`catalog_revision` still covers the unmarked catalog. The result also includes
+the descriptor or filtered list in `structuredContent.command` or
+`structuredContent.commands`, with the same `allowed` markings.
 Queries, data exports and transient previews remain available; project edits,
 Undo/Redo, Cut, library-source changes, `file.save` and `file.save_as` return `out_of_scope`
 without changing the snapshot or writing a file. Startup does not recover an interrupted folder save;

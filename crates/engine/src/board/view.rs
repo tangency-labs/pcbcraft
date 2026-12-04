@@ -550,6 +550,20 @@ impl<'a> BoardView<'a> {
         self.project.board.definition_for(self.placement(id)?)
     }
 
+    /// Resolved UTF-8 bytes of artwork text and visible positioned fields on installed layers.
+    /// Unknown and unresolved placements contribute zero. This does not project any paths.
+    pub fn footprint_artwork_text_bytes(self, id: &str) -> usize {
+        let Some(footprint) = self.placement(id) else { return 0 };
+        let Some(definition) = self.project.board.definition_for(footprint) else { return 0 };
+        if definition.layer_artwork.is_empty() && definition.fields.is_empty() {
+            return 0;
+        }
+        let Some(reference) = footprint.reference_on(self.project) else { return 0 };
+        let value = footprint.display_value(self.project);
+        let resolve = user_artwork_layers(self.project, footprint, definition);
+        super::user_artwork::text_bytes(&definition.layer_artwork, &definition.fields, (reference, &value), |layer| resolve(layer).is_some())
+    }
+
     /// Resolve canonical selected IDs in their set order, omitting unknown or unresolved IDs.
     /// The selection shares one accepted-net index instead of rebuilding it per placement.
     pub fn footprints_for_ids<'s>(self, ids: &'s BTreeSet<String>) -> impl Iterator<Item = FootprintView<'a>> + 's
@@ -631,13 +645,7 @@ impl<'a> BoardView<'a> {
         placements.filter_map(move |footprint| {
             #[cfg(test)]
             super::PLACEMENT_GEOMETRY_VISITS.set(super::PLACEMENT_GEOMETRY_VISITS.get() + 1);
-            let component = self.project.components.get(&footprint.component);
-            let historical = self.project.board.baseline.as_ref().and_then(|baseline| baseline.components.get(&footprint.component));
-            let reference = footprint
-                .board_reference
-                .as_deref()
-                .or_else(|| component.map(|component| component.reference()))
-                .or_else(|| historical.map(|component| component.reference.as_str()))?;
+            let reference = footprint.reference_on(self.project)?;
             let definition = self.project.board.definition_for(footprint);
             let value = footprint.display_value(self.project);
             let pins = footprint.terminals_by_pad();
@@ -913,7 +921,26 @@ fn attach_pad_copper(placed: &mut FootprintView<'_>) -> Result<(), String> {
     Ok(())
 }
 
-/// Project documentation paths using the same footprint transform as all other local artwork.
+/// Resolve board-visible documentation layers and technical sides against the installed stack.
+fn user_artwork_layers<'a>(
+    project: &'a Project,
+    footprint: &super::Footprint,
+    definition: &'a super::definition::FootprintDefinition,
+) -> impl Fn(&super::user_artwork::LayerRef) -> Option<Uuid> + use<'a> {
+    let layers: std::collections::BTreeMap<_, _> = definition
+        .user_layers
+        .iter()
+        .filter(|layer| layer.visibility == super::user_artwork::Visibility::Board)
+        .filter_map(|layer| super::user_artwork::bound_layer(project, layer).map(|id| (layer.id.as_str(), id)))
+        .collect();
+    let installed = project.board.setup.as_ref().map(|setup| setup.layers()).unwrap_or_default();
+    let bottom = footprint.bottom;
+    move |layer| match layer {
+        super::user_artwork::LayerRef::User { id } => layers.get(id.as_str()).copied(),
+        _ => layer.sided_layer(installed, bottom),
+    }
+}
+
 /// Project owned paths to physical layers and retain their source ownership.
 fn user_graphics(
     project: &Project,
@@ -923,17 +950,7 @@ fn user_graphics(
     value: &str,
 ) -> Vec<UserGraphicView> {
     let Some(definition) = definition else { return Vec::new() };
-    let layers: std::collections::BTreeMap<_, _> = definition
-        .user_layers
-        .iter()
-        .filter(|layer| layer.visibility == super::user_artwork::Visibility::Board)
-        .filter_map(|layer| super::user_artwork::bound_layer(project, layer).map(|id| (layer.id.as_str(), id)))
-        .collect();
-    let installed = project.board.setup.as_ref().map(|setup| setup.layers()).unwrap_or_default();
-    let resolve = |layer: &super::user_artwork::LayerRef| match layer {
-        super::user_artwork::LayerRef::User { id } => layers.get(id.as_str()).copied(),
-        _ => layer.sided_layer(installed, footprint.bottom),
-    };
+    let resolve = user_artwork_layers(project, footprint, definition);
     let mut graphics: Vec<_> =
         super::user_artwork::paths(&definition.layer_artwork, &definition.fields, Some((reference, value)), |layer| resolve(layer).is_some())
             .filter_map(|(local_layer, path)| {
