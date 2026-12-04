@@ -109,10 +109,11 @@ pub(super) fn profile_pad_connections(
             .filter(|(_, ready)| fill.is_some_and(|requested| std::ptr::eq(requested, ready.as_ref())))
             .map(|(generation, _)| generation)
     };
-    let generation = if view.zones().is_empty() {
-        None
-    } else {
-        Some(ready_generation().ok_or("Profile connectivity requires the exact current Ready zone fill")?)
+    let generation = match (fill, view.zones().is_empty()) {
+        // A supplied fill binds the Ready slot at both ends. Without one, zone copper is
+        // simply omitted and there is no slot to bind.
+        (Some(_), false) => Some(ready_generation().ok_or("Profile connectivity requires the exact current Ready zone fill")?),
+        _ => None,
     };
     let material = profile_material::prepare(view, fill, &mut check)?;
     let results = connected_vias(material, &mut check)?;
@@ -198,7 +199,8 @@ fn connected_vias(
         check()?;
         let answer = if nodes.iter().any(|&node| definite_pad_roots.contains(&find(&mut definite, node))) {
             Some(true)
-        } else if nodes.iter().any(|&node| possible_pad_roots.contains(&find(&mut possible, node))) {
+        } else if nodes.iter().any(|&node| possible_pad_roots.contains(&find(&mut possible, node))) || material.zones_omitted {
+            // With zone copper omitted, an apparent disconnect it might heal is unknown.
             None
         } else {
             Some(false)

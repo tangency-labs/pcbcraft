@@ -119,7 +119,8 @@ fn stock_connectivity_intact_severed_and_bypass() {
     let before_intact = encode_documents(session.snapshot().unwrap()).unwrap();
     let unfilled = session.project().unwrap().board_view(target).unwrap();
     assert!(unfilled.completed_zone_fill().is_none());
-    assert!(super::profile_pad_connections(unfilled, None, || Ok(())).is_err(), "unfilled authored zones cannot prove connectivity");
+    let zones_free = super::profile_pad_connections(unfilled, None, || Ok(())).unwrap();
+    assert_eq!(zones_free[&via], Some(true), "a connection proven without zone copper stays proven without fill");
     assert!(unfilled.completed_zone_fill().is_none(), "the private report must not implicitly refill");
 
     let intact = observe(&mut session, target, via, "intact", true);
@@ -191,6 +192,36 @@ fn stock_connectivity_requires_real_plating_between_layers() {
     assert_eq!(report(&session).unwrap()[&end], Some(true));
     edit(&mut session, ADD_DRAWING, json!({"board":board,"layer":outline,"points":rect(12_950_000, 7_000_000, 13_050_000, 9_000_000),"closed":true}));
     assert!(report(&session).unwrap_err().contains("intact plated land and bore"));
+}
+
+/// Without a current fill, zone copper is omitted: a disconnect it might heal is unknown,
+/// never a proven false, and becomes decidable again once the fill is Ready.
+#[test]
+fn omitted_zone_copper_suppresses_unproven_disconnects() {
+    let (mut session, target, [_, top, inner_2, _], net) = stock_fixture();
+    let board = target.board;
+    let net_target = json!({"kind":"persistent","project":target.project,"scope":{"kind":"board","id":board},"net":net});
+    edit(&mut session, ADD_VIA, json!({"board":board,"at":VIA_AT,"target":net_target,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    for (layer, points) in [(top, rect(2_000_000, 7_000_000, 15_000_000, 12_000_000)), (inner_2, rect(10_000_000, 7_000_000, 24_000_000, 12_000_000))]
+    {
+        edit(
+            &mut session,
+            ADD_ZONE,
+            json!({"board":board,"layer":layer,"net":net,"points":points,"options":{
+                "connection":"solid","priority":0,"thermal_gap_nm":300_000,"spoke_width_nm":300_000,
+                "min_island_area_nm2":0,"remove_unconnected_islands":false
+            }}),
+        );
+    }
+    let via = session.project().unwrap().board_view(target).unwrap().vias()[0].id;
+    let unfilled = session.project().unwrap().board_view(target).unwrap();
+    let report = super::profile_pad_connections(unfilled, None, || Ok(())).unwrap();
+    assert_eq!(report[&via], None, "unseen zone copper could bridge the pad and via");
+    session.execute(REFILL_ZONES, &json!({"board":board})).unwrap();
+    let ready = session.project().unwrap().board_view(target).unwrap();
+    let (_, fill) = ready.completed_zone_fill().expect("refill produces a Ready fill");
+    let report = super::profile_pad_connections(ready, Some(&fill), || Ok(())).unwrap();
+    assert_eq!(report[&via], Some(false), "with zone copper visible the separate pours stay separate");
 }
 
 /// A bottom track that overshoots the board edge still connects the pad and via inside its

@@ -39,6 +39,9 @@ pub(super) struct Material {
     pub(super) pad_nodes: Vec<usize>,
     /// Certified vertical joins between surviving layers of an intact plated through opening.
     pub(super) plated: Vec<(usize, usize)>,
+    /// Zone copper was omitted because no current Ready fill exists. Zone copper can only
+    /// add connections, so any apparent disconnect it might heal stays unknown, never false.
+    pub(super) zones_omitted: bool,
 }
 
 /// Prepare physical copper for one immutable board without altering its authored representation.
@@ -63,7 +66,7 @@ pub(super) fn prepare(view: BoardView<'_>, fill: Option<&Fill>, check: &mut impl
     if layers.is_empty() {
         return Err("Board profile copper requires a physical copper layer.".into());
     }
-    let zones = ready_zones(view, fill)?;
+    let (zones, zones_omitted) = ready_zones(view, fill)?;
     let mut sources = view.tracks().len() + view.arc_tracks().len() + view.vias().len();
     charge(&mut sources, view.project().board.footprints().len(), MAX_SOURCES)?;
     for zone in zones {
@@ -166,14 +169,18 @@ pub(super) fn prepare(view: BoardView<'_>, fill: Option<&Fill>, check: &mut impl
         }
     }
     check()?;
-    Ok(candidate.material)
+    let mut material = candidate.material;
+    material.zones_omitted = zones_omitted;
+    Ok(material)
 }
 
-/// Match every complete supplied zone to its authored layer and net. Do not use fill's old
-/// contact roots or translate incomplete or unavailable zone copper into an empty plane.
-fn ready_zones<'a>(view: BoardView<'_>, fill: Option<&'a Fill>) -> Result<&'a [ZoneFill], String> {
+/// Match every complete supplied zone to its authored layer and net, or omit zone copper
+/// when no current fill exists. Zone copper is additive, so a connection proven without it
+/// stays proven, while a disconnect it could heal is only unknown. A supplied fill that does
+/// not cover the authored zones is a consistency error, not an omission.
+fn ready_zones<'a>(view: BoardView<'_>, fill: Option<&'a Fill>) -> Result<(&'a [ZoneFill], bool), String> {
     let Some(fill) = fill else {
-        return if view.zones().is_empty() { Ok(&[]) } else { Err("Board profile copper requires Ready zone fill for this board source.".into()) };
+        return Ok((&[], !view.zones().is_empty()));
     };
     if fill.board != view.target || fill.zones.len() != view.zones().len() {
         return Err("Supplied Ready fill does not cover this board's authored zones.".into());
@@ -187,7 +194,7 @@ fn ready_zones<'a>(view: BoardView<'_>, fill: Option<&'a Fill>) -> Result<&'a [Z
             return Err(format!("Supplied Ready fill does not match authored zone {}.", zone.id));
         }
     }
-    Ok(&fill.zones)
+    Ok((&fill.zones, false))
 }
 
 /// Reject unsupported authored cuts before projection can omit an out-of-range slot. Bound
