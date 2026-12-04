@@ -182,6 +182,11 @@ files or Undo.
 In PCB layout, wheel and pinch zoom go up to 64× for close inspection of copper
 and clearances. **Fit board** returns to the whole board.
 
+In desktop builds, the left end of the status bar names the open project and, for a saved
+project, its folder or archive path; hovering the name shows the full path. Two copies of the
+same project in different folders are therefore distinguishable without leaving the editor.
+An untitled project shows only its name, and the browser build always shows only its name.
+
 The right end of the bottom status bar shows the grid point under the pointer (**X**, **Y**,
 with Y increasing down), the **Grid** button and the display unit. Click the unit, or press
 **Ctrl+U** (**⌘U** on macOS), to switch between **mil** and **mm**; the Appearance page
