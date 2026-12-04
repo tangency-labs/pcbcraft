@@ -1559,6 +1559,25 @@ struct RouteAddition {
     changes: Vec<LayerChange>,
 }
 
+/// Explain why layer change `number` (zero-based) at vertex `at` is misplaced on a route of `count`
+/// points whose previous change is at `previous` (0 when it is the first), so a lone change at
+/// the first vertex is not read as a list-order fault (#868). The usable vertices run from
+/// `previous + 1` to `count - 1`; when that range is empty, the message says no vertex is left
+/// instead of naming an empty range. Changes after this one must stay after it.
+fn misplaced_layer_change(number: usize, at: usize, previous: usize, count: usize) -> String {
+    let first = previous + 1;
+    let last = count - 1;
+    let place = if first > last {
+        format!(
+            "no vertex is left after the previous change at vertex {previous} of the {count} points; remove or move an earlier change, or add points"
+        )
+    } else {
+        format!("each change must be at a vertex from {first} to {last} of the {count} points, after any earlier change")
+    };
+    let start = if at == 0 { " A via cannot sit on the first vertex: set the starting layer with `layer`." } else { "" };
+    format!("layer change {} is at vertex {at}; {place}. Later changes must stay after it.{start}", number + 1)
+}
+
 /// Parse a route's ordered points and layer changes, counting even a final-vertex via
 /// before defaults or source geometry are queried.
 fn route_addition(project: &Project, params: &Value) -> Result<RouteAddition, CommandError> {
@@ -1573,9 +1592,9 @@ fn route_addition(project: &Project, params: &Value) -> Result<RouteAddition, Co
         return Err(CommandError::InvalidParams("tracks must stay on a copper layer of the board setup".into()));
     }
     let (mut previous, mut current) = (0, layer);
-    for change in &changes {
+    for (number, change) in changes.iter().enumerate() {
         if change.at <= previous || change.at >= points.len() {
-            return Err(CommandError::InvalidParams("layer changes need strictly increasing vertex indices after the first".into()));
+            return Err(CommandError::InvalidParams(misplaced_layer_change(number, change.at, previous, points.len())));
         }
         if !copper.contains(&change.layer) {
             return Err(CommandError::InvalidParams("a layer change must move to a copper layer of the board setup".into()));
