@@ -1241,6 +1241,7 @@ fn named_reference_copper_check_locates_and_rejects_a_stale_fill() {
     let finished = execute(&mut h, CHECK, finished_request);
     let geometry = &finished["reference_copper"]["references"][0]["geometry"];
     assert_eq!(geometry["method"], "projected_track_capsule_finished_material", "{finished}");
+    assert_eq!(geometry["fill_basis"], "ready", "{finished}");
     assert_eq!(geometry["state"], "uncovered", "{finished}");
     click_handle(&mut h, "reference_copper:check");
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -1255,10 +1256,13 @@ fn named_reference_copper_check_locates_and_rejects_a_stale_fill() {
     assert_eq!(json!(marker.bounds_nm), geometry["findings"][0]["bounds_nm"]);
     assert_eq!(state.session.revision(), revision);
     assert_eq!(encode_documents(state.session.snapshot().unwrap()).unwrap(), before);
-    click_handle(&mut h, "reference_copper:method");
-    click_handle(&mut h, "reference_copper:method:zone_fill");
+    h.get_by_label("Modeled finished copper only. Return connections are not checked.");
+
+    // Keep the finished-material method and the selected track active through unfill.
     execute(&mut h, UNFILL_ZONES, json!({"board":board}));
     let state = h.state();
+    assert!(state.views.active.board.reference_check.open);
+    assert_eq!(state.views.active.board.tracks.selected, [track].into());
     assert!(state.views.active.board.reference_check.location(&state.session, target, selection).is_none());
     h.run();
     assert!(command(&mut h, "ui.at", json!({"window":0,"handle":locate})).is_err());
@@ -1266,6 +1270,8 @@ fn named_reference_copper_check_locates_and_rejects_a_stale_fill() {
     assert_eq!(unfilled["reference_copper"]["references"][0]["status"], "unavailable");
     assert_eq!(h.state().session.revision(), revision);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    click_handle(&mut h, "reference_copper:method");
+    click_handle(&mut h, "reference_copper:method:zone_fill");
 
     // Repair the authored zone, not the requirement or the track. The next named click
     // reuses the visible layer/net selection instead of asking for input again.
@@ -1317,13 +1323,17 @@ fn named_reference_copper_check_locates_and_rejects_a_stale_fill() {
     assert_eq!(encode_documents(state.session.snapshot().unwrap()).unwrap(), before_unfill);
 }
 
-/// A successful pour can retain no copper. Editing one zone's policy must retire its old
-/// witness and distinguish the new empty result from an explicit Remove pours.
+/// Properties distinguishes a successful pour with no retained copper from Remove pours.
+/// A policy edit also retires its old witness while the same track stays selected.
 #[test]
 fn named_zone_policy_reports_empty_ready_fill_and_retires_reference_witness() {
     use pcbcraft_engine::{
         ADD_TRACKS, REFILL_ZONES, UNFILL_ZONES,
-        board::{fill::RemovalReason, reference_check::CHECK, zones::SET_ZONE},
+        board::{
+            fill::RemovalReason,
+            reference_check::CHECK,
+            zones::{Options, SET_ZONE},
+        },
         persistence::encode_documents,
     };
 
@@ -1333,6 +1343,7 @@ fn named_zone_policy_reports_empty_ready_fill_and_retires_reference_witness() {
     let target = project.board_target().unwrap();
     let view = project.board_view(target).unwrap();
     let zone = view.zones()[0].id;
+    let remove_unconnected = Options { remove_unconnected_islands: true, ..view.zones()[0].options.clone() };
     let (front, net) = (view.zones()[0].layer, view.zones()[0].net);
     let back = view.setup().unwrap().copper_stack().last().unwrap().layer;
     let edit = |h: &mut Harness<'_, PcbApp>, id, mut params: Value| {
@@ -1415,7 +1426,7 @@ fn named_zone_policy_reports_empty_ready_fill_and_retires_reference_witness() {
     };
     assert_eq!(json!(location(&h).unwrap().bounds_nm), group["bounds_nm"]);
 
-    // Leave the card open so Close cannot clear the marker before the edit does.
+    // Exercise the Properties control with the zone selected, as a user would.
     select_zone(&mut h);
     let toggle = format!("zone_properties:{}:{zone}:remove_unconnected_islands", h.state().views.active.id().0);
     click_handle(&mut h, &toggle);
@@ -1492,13 +1503,31 @@ fn named_zone_policy_reports_empty_ready_fill_and_retires_reference_witness() {
     assert_eq!(h.state().session.revision(), revision + 2);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 
+    // Repeat the Properties policy edit via the shared command without switching selection.
+    // Before rendering, only the source change can invalidate the just-located witness.
+    edit(&mut h, SET_ZONE, json!({"board":target.board,"zone":zone,"options":remove_unconnected}));
+    let state = h.state();
+    let board = state.session.project().unwrap().board_view(target).unwrap();
+    assert_eq!(
+        PcbApp::reference_check_selection(&state.views.active.board, board),
+        Some(crate::board_reference_check::Selection::Track { id: track, layer: back })
+    );
+    assert_eq!(state.session.revision(), revision + 3);
+    assert!(location(&h).is_none());
+    h.run();
+    retired(&mut h);
+    h.get_by_label("The board or fill changed. Check again before using the result.");
+
+    // Restore the retained fill to finish the Properties comparison with Remove pours.
+    h.state_mut().session.apply("edit.undo", &json!({})).unwrap();
+    refill(&mut h);
     click_handle(&mut h, "reference_copper:close");
     select_zone(&mut h);
     h.get_by_label("Filled copper");
     edit(&mut h, UNFILL_ZONES, json!({"board":target.board}));
     h.run();
     h.get_by_label("Unfilled");
-    assert_eq!(h.state().session.revision(), revision + 2);
+    assert_eq!(h.state().session.revision(), revision + 4);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
