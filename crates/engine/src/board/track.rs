@@ -78,6 +78,8 @@ pub(crate) mod chains;
 mod locks;
 mod merge;
 pub mod preparation;
+#[cfg(test)]
+mod profile_pieces;
 pub mod replacements;
 /// A directly dragged segment retains its source UUID, layer and width.
 #[derive(Clone, Debug, Serialize, Deserialize)]
