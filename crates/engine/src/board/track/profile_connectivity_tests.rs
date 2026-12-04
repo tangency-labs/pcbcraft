@@ -218,10 +218,20 @@ fn omitted_zone_copper_suppresses_unproven_disconnects() {
             }}),
         );
     }
-    let via = session.project().unwrap().board_view(target).unwrap().vias()[0].id;
+    let outside = {
+        let before: std::collections::BTreeSet<_> = session.project().unwrap().board_view(target).unwrap().vias().iter().map(|v| v.id).collect();
+        edit(
+            &mut session,
+            ADD_VIA,
+            json!({"board":board,"at":point(40_000_000, 8_000_000),"target":net_target,"via_diameter_nm":600_000,"via_drill_nm":300_000}),
+        );
+        session.project().unwrap().board_view(target).unwrap().vias().iter().find(|v| !before.contains(&v.id)).unwrap().id
+    };
+    let via = session.project().unwrap().board_view(target).unwrap().vias().iter().find(|v| v.at == VIA_AT).unwrap().id;
     let unfilled = session.project().unwrap().board_view(target).unwrap();
     let report = super::profile_pad_connections(unfilled, None, || Ok(())).unwrap();
     assert_eq!(report[&via], None, "unseen zone copper could bridge the pad and via");
+    assert_eq!(report[&outside], Some(false), "zone copper is clipped to stock and cannot heal an outside land");
     let row = unfilled.inspect_vias().into_iter().find(|row| row["id"] == json!(via)).unwrap();
     assert_eq!(row["connected_to_pad"], Value::Null, "the public row carries the same unknown");
     assert!(row.get("geometry_error").is_none(), "an omission is not an error");
@@ -311,4 +321,48 @@ fn stock_connectivity_around_cutter_tips_needs_a_neck() {
             }
         }
     }
+}
+
+/// A zone the pour could not make ready is omitted like an unfilled one, and a failed pour
+/// slot reports its message on the row instead of silently reading as a merely unfilled board.
+#[test]
+fn unavailable_zones_are_omitted_and_failed_slots_report_their_message() {
+    let (mut session, target, [_, top, inner_2, _], net) = stock_fixture();
+    let board = target.board;
+    let net_target = json!({"kind":"persistent","project":target.project,"scope":{"kind":"board","id":board},"net":net});
+    edit(&mut session, ADD_VIA, json!({"board":board,"at":VIA_AT,"target":net_target,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    for (layer, points) in [(top, rect(2_000_000, 7_000_000, 15_000_000, 12_000_000)), (inner_2, rect(10_000_000, 7_000_000, 24_000_000, 12_000_000))]
+    {
+        edit(
+            &mut session,
+            ADD_ZONE,
+            json!({"board":board,"layer":layer,"net":net,"points":points,"options":{
+                "connection":"solid","priority":0,"thermal_gap_nm":300_000,"spoke_width_nm":300_000,
+                "min_island_area_nm2":0,"remove_unconnected_islands":false
+            }}),
+        );
+    }
+    session.execute(REFILL_ZONES, &json!({"board":board})).unwrap();
+    // Hand-built fills cannot pass the slot identity binding; the omission semantics are
+    // unit-tested in profile_material. Fail the current pour slot: the row reports the failure instead of reading as unfilled.
+    let (mut session, target, [_, top, inner_2, _], net) = stock_fixture();
+    let board = target.board;
+    let net_target = json!({"kind":"persistent","project":target.project,"scope":{"kind":"board","id":board},"net":net});
+    edit(&mut session, ADD_VIA, json!({"board":board,"at":VIA_AT,"target":net_target,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    for (layer, points) in [(top, rect(2_000_000, 7_000_000, 15_000_000, 12_000_000)), (inner_2, rect(10_000_000, 7_000_000, 24_000_000, 12_000_000))]
+    {
+        edit(
+            &mut session,
+            ADD_ZONE,
+            json!({"board":board,"layer":layer,"net":net,"points":points,"options":{
+                "connection":"solid","priority":0,"thermal_gap_nm":300_000,"spoke_width_nm":300_000,
+                "min_island_area_nm2":0,"remove_unconnected_islands":false
+            }}),
+        );
+    }
+    let job = session.prepare_zone_fill(target, false).unwrap();
+    assert!(session.fail_zone_fill(job.source(), "Worker could not load".into()));
+    let row = session.project().unwrap().board_view(target).unwrap().inspect_vias().into_iter().find(|row| row["at"] == json!(VIA_AT)).unwrap();
+    assert_eq!(row["connected_to_pad"], Value::Null);
+    assert!(row["geometry_error"].as_str().unwrap().contains("Worker could not load"), "{}", row["geometry_error"]);
 }

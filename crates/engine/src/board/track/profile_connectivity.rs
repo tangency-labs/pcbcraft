@@ -219,8 +219,9 @@ fn connected_vias(
         check()?;
         let answer = if nodes.iter().any(|&node| definite_pad_roots.contains(&find(&mut definite, node))) {
             Some(true)
-        } else if nodes.iter().any(|&node| possible_pad_roots.contains(&find(&mut possible, node))) || material.zones_omitted {
-            // With zone copper omitted, an apparent disconnect it might heal is unknown.
+        } else if nodes.iter().any(|&node| possible_pad_roots.contains(&find(&mut possible, node))) || (material.zones_omitted && !nodes.is_empty()) {
+            // With zone copper omitted, an apparent disconnect it might heal is unknown. A via
+            // with no in-stock land stays decidable: zone copper is itself clipped to stock.
             None
         } else {
             Some(false)

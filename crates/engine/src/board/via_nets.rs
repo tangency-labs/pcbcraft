@@ -85,14 +85,21 @@ impl BoardView<'_> {
         }
         let membership = self.copper_with_nets();
         let pad_islands: BTreeSet<_> = membership.as_ref().map(|(copper, _)| copper.pads.values().copied().collect()).unwrap_or_default();
-        let profile = match (&membership, self.authored_outline().is_empty()) {
-            // The authored channel decides the whole row when it cannot resolve; footprint-owned
-            // cutouts cannot exist without an authored outline, so this gate covers them too.
+        let profile = match (&membership, self.authored_outline().is_empty() && self.footprint_outline().next().is_none()) {
+            // The authored channel decides the whole row when it cannot resolve. Footprint-owned
+            // cutouts cannot exist without an authored outline; footprint-owned outline segments
+            // can, so both count towards the physical gate.
             (Err(_), _) | (Ok(_), true) => None,
-            (Ok(_), false) => {
-                let fill = self.filled_zones().and_then(Result::ok);
-                Some(super::track::profile_pad_connections(self, fill.as_deref(), || Ok(())))
-            }
+            (Ok(_), false) => match self.filled_zones() {
+                // A failed pour slot is an error to report, not an absence to omit: the board's
+                // zone copper state is broken and the message says why, instead of silently
+                // reading as a merely unfilled board.
+                Some(Err(message)) => Some(Err(message)),
+                other => {
+                    let fill = other.and_then(Result::ok);
+                    Some(super::track::profile_pad_connections(self, fill.as_deref(), || Ok(())))
+                }
+            },
         };
         self.vias()
             .iter()

@@ -83,11 +83,14 @@ cutout reports `false` even when a bypass would repair it, and a bridge that
 survives only as a fragment still reports `true`. Three row shapes exist: `true`
 or `false` for proven contact or severance, `null` without `geometry_error` for
 an unknown (boundary-sensitive contact such as a point pinch, or, when authored
-zones have no current Ready fill, a disconnect that unseen zone copper could
-heal — a connection proven without zone copper stays `true`), and `null` with
-`geometry_error` when the physical geometry cannot be resolved: an open or
-crossing outline, an unconfigured stackup, teardrops, unsupported footprint
-cuts, or boards past the source budget. `net` still comes from the authored
+zones have no current Ready fill or a zone could not pour, a disconnect that
+unseen zone copper could heal — a connection proven without zone copper stays
+`true`, and a via with no land inside the stock stays decidable because zone
+copper is clipped to the stock), and `null` with `geometry_error` when the
+physical geometry cannot be resolved: an open or crossing outline, an
+unconfigured stackup, teardrops, unsupported footprint cuts, boards past the
+source budget, or a failed zone pour slot, whose message says why the pour broke
+instead of reading as a merely unfilled board. `net` still comes from the authored
 channel, so on an unfilled zones board it can be resolved while
 `connected_to_pad` is `null`. Ratsnest and design checks keep the authored
 island model during this transition, so a severed bridge may report `false`
