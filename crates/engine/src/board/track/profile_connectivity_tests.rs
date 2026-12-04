@@ -1,0 +1,221 @@
+use crate::{
+    ADD_DRAWING, ADD_TRACKS, ADD_VIA, CHECK_DESIGN, INITIALIZE_BOARD_SETUP, INITIALIZE_UPDATE_BASELINE, PLACE_FOOTPRINT, PLACE_SYMBOL, REFILL_ZONES,
+    Session,
+    board::{view::BoardTarget, zones::ADD_ZONE},
+    net_labels,
+    nets::PROMOTE,
+    persistence::encode_documents,
+    schematic::Point,
+};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use uuid::Uuid;
+
+const PAD_AT: Point = point(4_000_000, 8_000_000);
+const VIA_AT: Point = point(23_000_000, 8_000_000);
+
+const fn point(x_nm: i64, y_nm: i64) -> Point {
+    Point { x_nm, y_nm }
+}
+
+fn rect(x0: i64, y0: i64, x1: i64, y1: i64) -> [Point; 4] {
+    [point(x0, y0), point(x1, y0), point(x1, y1), point(x0, y1)]
+}
+
+/// Author through the same revision-checked command path as the public replay.
+fn edit(session: &mut Session, command: &str, mut params: Value) {
+    params["expected_revision"] = json!(session.revision());
+    session.apply(command, &params).unwrap_or_else(|error| panic!("{command}: {error:?}"));
+}
+
+/// Explicitly refill the current board and compare private profile connectivity with public
+/// inspection. Return the ordinary DRC report; none of these calls may change the authored bytes.
+fn observe(session: &mut Session, target: BoardTarget, via: Uuid, case: &str, expected: bool) -> Value {
+    let revision = session.revision();
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    let board_params = json!({"board":target.board});
+    let refill = session.execute(REFILL_ZONES, &board_params).unwrap();
+    assert_eq!(refill["zone_fill"]["result"]["state"], "ready", "{case}: {refill}");
+
+    let view = session.project().unwrap().board_view(target).unwrap();
+    let completed = view.completed_zone_fill();
+    let fill = completed.as_ref().map(|(_, fill)| fill.as_ref());
+    let active_fill = fill.expect("the explicit refill must provide current zones");
+    assert_eq!(active_fill.zones.len(), 2, "{case}");
+    assert!(active_fill.zones.iter().all(|zone| !zone.islands.is_empty()), "{case}");
+    let physical = super::profile_pad_connections(view, fill, || Ok(())).unwrap_or_else(|error| panic!("{case}: {error}"));
+    assert_eq!(physical, BTreeMap::from([(via, Some(expected))]), "{case}: nominal profile connectivity");
+
+    // The opt-in report must not replace the public modeled result, even for this same snapshot.
+    let inspection = session.inspect();
+    let board_id = json!(target.board);
+    let board = inspection["project"]["boards"].as_array().unwrap().iter().find(|row| row["id"] == board_id).unwrap();
+    let vias = board["vias"].as_array().unwrap();
+    assert_eq!(vias.len(), 1, "{case}");
+    assert_eq!(vias[0]["id"], json!(via), "{case}");
+    assert_eq!(vias[0]["at"], json!(VIA_AT), "{case}");
+    assert_eq!(vias[0]["connected_to_pad"], true, "{case}: public modeled connectivity");
+
+    let mut drc = session.execute(CHECK_DESIGN, &board_params).unwrap();
+    assert_eq!(session.revision(), revision, "{case}: derived calls must not create edits");
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before, "{case}: derived calls must not change authored documents");
+    drc["design_check"].take()
+}
+
+/// Prepare the same command-authored accepted through land and four-layer rectangular stock.
+fn stock_fixture() -> (Session, BoardTarget, [Uuid; 4], Uuid) {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name":"Stock connectivity replay","create_board":true})).unwrap();
+    let project = session.project().unwrap();
+    let target = project.board_target().unwrap();
+    let board = target.board;
+    let sheet = project.sheet_target().sheet;
+    edit(&mut session, INITIALIZE_BOARD_SETUP, json!({"board":board,"copper_layers":4}));
+    let layers = session.project().unwrap().board_setup().unwrap().layers();
+    let layer = |name| layers.iter().find(|layer| layer.name == name).unwrap().id;
+    let (outline, top, inner_2, bottom) = (layer("Board Outline"), layer("Top"), layer("Inner 2"), layer("Bottom"));
+    edit(&mut session, ADD_DRAWING, json!({"board":board,"layer":outline,"points":rect(0, 0, 30_000_000, 20_000_000),"closed":true}));
+    edit(&mut session, PLACE_SYMBOL, json!({"sheet":sheet,"definition":"resistor","x_nm":0,"y_nm":0}));
+    let symbol = session.project().unwrap().symbols()[0].id();
+    edit(
+        &mut session,
+        PLACE_FOOTPRINT,
+        json!({"board":board,"sheet":sheet,"symbol":symbol,"definition":"header-1x02-254","mapping":{"1":"2","2":"1"},
+               "x_nm":2_730_000,"y_nm":8_000_000}),
+    );
+    edit(&mut session, net_labels::ADD, json!({"sheet":sheet,"style":"local","name":"GND","x_nm":-5_080_000,"y_nm":0}));
+    edit(&mut session, PROMOTE, json!({"board":board,"sheet":sheet,"anchor":{"symbol":symbol,"terminal":"1"}}));
+    let nets = session.project().unwrap().inspect_net_registry().unwrap();
+    let net = Uuid::parse_str(nets["nets"][0]["id"].as_str().unwrap()).unwrap();
+    edit(&mut session, INITIALIZE_UPDATE_BASELINE, json!({"board":board}));
+    (session, target, [outline, top, inner_2, bottom], net)
+}
+
+/// Port the public #937 replay: an inner profile cut severs the only Bottom bridge, and a
+/// separate Bottom bypass restores contact without repairing the original edge violation.
+#[test]
+fn stock_connectivity_intact_severed_and_bypass() {
+    let (mut session, target, [outline, top, inner_2, bottom], net) = stock_fixture();
+    let board = target.board;
+    edit(&mut session, ADD_TRACKS, json!({"board":board,"layer":bottom,"points":[PAD_AT,VIA_AT],"width_nm":250_000}));
+    let original_track = session.project().unwrap().board_view(target).unwrap().tracks()[0].id;
+    let net_target = json!({"kind":"persistent","project":target.project,"scope":{"kind":"board","id":board},"net":net});
+    edit(&mut session, ADD_VIA, json!({"board":board,"at":VIA_AT,"target":net_target,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    let via = session.project().unwrap().board_view(target).unwrap().vias()[0].id;
+    // The same-net pours overlap in projection, but never share a layer or a plated contact.
+    for (layer, points) in [(top, rect(2_000_000, 7_000_000, 15_000_000, 12_000_000)), (inner_2, rect(10_000_000, 7_000_000, 24_000_000, 12_000_000))]
+    {
+        edit(
+            &mut session,
+            ADD_ZONE,
+            json!({"board":board,"layer":layer,"net":net,"points":points,"options":{
+                "connection":"solid","priority":0,"thermal_gap_nm":300_000,"spoke_width_nm":300_000,
+                "min_island_area_nm2":0,"remove_unconnected_islands":false
+            }}),
+        );
+    }
+
+    let revision = session.revision();
+    let before_intact = encode_documents(session.snapshot().unwrap()).unwrap();
+    let unfilled = session.project().unwrap().board_view(target).unwrap();
+    assert!(unfilled.completed_zone_fill().is_none());
+    assert!(super::profile_pad_connections(unfilled, None, || Ok(())).is_err(), "unfilled authored zones cannot prove connectivity");
+    assert!(unfilled.completed_zone_fill().is_none(), "the private report must not implicitly refill");
+
+    let intact = observe(&mut session, target, via, "intact", true);
+    assert_eq!(intact["counts"], json!({}));
+    assert_eq!(intact["violations"], json!([]));
+
+    let ready = session.project().unwrap().board_view(target).unwrap();
+    let (_, fill) = ready.completed_zone_fill().unwrap();
+    let mut checks = 0;
+    let cancelled = super::profile_pad_connections(ready, Some(&fill), || {
+        checks += 1;
+        if checks >= 3 { Err("fixture cancelled".into()) } else { Ok(()) }
+    });
+    assert_eq!(cancelled.unwrap_err(), "fixture cancelled");
+    assert_eq!(checks, 3, "cancellation must stop work at the requesting check");
+    // Revoking and replacing the Ready slot at a checkpoint cannot publish the older answer
+    // even when neither the source snapshot nor its authored revision changes.
+    let replacement = super::profile_pad_connections(ready, Some(&fill), || {
+        if ready.completed_zone_fill().is_some_and(|(_, active)| std::sync::Arc::ptr_eq(&active, &fill)) {
+            session.unfill_zones(&json!({"board":board})).unwrap();
+            session.refill_zones(&json!({"board":board})).unwrap();
+        }
+        Ok(())
+    });
+    assert!(replacement.unwrap_err().contains("changed during calculation"));
+    assert!(ready.completed_zone_fill().is_some_and(|(_, active)| !std::sync::Arc::ptr_eq(&active, &fill)));
+    assert_eq!(session.revision(), revision);
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before_intact);
+
+    edit(&mut session, ADD_DRAWING, json!({"board":board,"layer":outline,"points":rect(16_900_000, 7_400_000, 17_100_000, 8_600_000),"closed":true}));
+    let after_cut = session.project().unwrap().board_view(target).unwrap();
+    // The edit leaves zone IDs, layers and nets unchanged while invalidating the retained slot.
+    assert!(super::profile_pad_connections(after_cut, Some(&fill), || Ok(())).unwrap_err().contains("exact current Ready"));
+    let severed = observe(&mut session, target, via, "severed", false);
+    let re_poured = session.project().unwrap().board_view(target).unwrap();
+    assert!(super::profile_pad_connections(re_poured, Some(&fill), || Ok(())).unwrap_err().contains("exact current Ready"));
+    assert_eq!(severed["counts"], json!({"edge_clearance":1}));
+    assert_eq!(
+        severed["violations"],
+        json!([{"kind":"edge_clearance","at":point(17_100_000, 8_000_000),"items":[original_track],"message":"Copper crosses the Board Outline"}]),
+    );
+
+    edit(
+        &mut session,
+        ADD_TRACKS,
+        json!({"board":board,"layer":bottom,"points":[PAD_AT,point(12_000_000, 9_300_000),point(22_000_000, 9_300_000),VIA_AT],"width_nm":250_000}),
+    );
+    let bypass = observe(&mut session, target, via, "bypass", true);
+    assert_eq!(bypass["counts"], severed["counts"]);
+    assert_eq!(bypass["violations"], severed["violations"]);
+}
+
+/// The same XY endpoint on Top and Bottom is not an edge; a supported intact plated opening
+/// supplies the missing vertical edge. Cutting that land cannot certify an intact barrel.
+#[test]
+fn stock_connectivity_requires_real_plating_between_layers() {
+    let (mut session, target, [outline, top, _, bottom], net) = stock_fixture();
+    let board = target.board;
+    let transition = point(13_000_000, 8_000_000);
+    let via_args = |at| json!({"board":board,"at":at,"target":{"kind":"persistent","project":target.project,"scope":{"kind":"board","id":board},"net":net},"via_diameter_nm":600_000,"via_drill_nm":300_000});
+    edit(&mut session, ADD_TRACKS, json!({"board":board,"layer":top,"points":[PAD_AT,transition],"width_nm":250_000}));
+    edit(&mut session, ADD_TRACKS, json!({"board":board,"layer":bottom,"points":[transition,VIA_AT],"width_nm":250_000}));
+    edit(&mut session, ADD_VIA, via_args(VIA_AT));
+    let view = |s: &Session| s.project().unwrap().board_view(target).unwrap().vias()[0].id;
+    let end = view(&session);
+    let report = |s: &Session| super::profile_pad_connections(s.project().unwrap().board_view(target).unwrap(), None, || Ok(()));
+    assert_eq!(report(&session).unwrap()[&end], Some(false));
+    edit(&mut session, ADD_VIA, via_args(transition));
+    assert_eq!(report(&session).unwrap()[&end], Some(true));
+    edit(&mut session, ADD_DRAWING, json!({"board":board,"layer":outline,"points":rect(12_950_000, 7_000_000, 13_050_000, 9_000_000),"closed":true}));
+    assert!(report(&session).unwrap_err().contains("intact plated land and bore"));
+}
+
+/// A diamond meeting both track rims at points does not prove the positive-width neck seen
+/// when the diamond is slightly shorter. Extending it severs the track unambiguously.
+#[test]
+fn stock_connectivity_around_cutter_tips_needs_a_neck() {
+    for tip in [80_000, 100_000, 120_000] {
+        let (mut session, target, [outline, _, _, bottom], net) = stock_fixture();
+        let board = target.board;
+        edit(&mut session, ADD_TRACKS, json!({"board":board,"layer":bottom,"points":[PAD_AT,VIA_AT],"width_nm":200_000}));
+        edit(
+            &mut session,
+            ADD_VIA,
+            json!({"board":board,"at":VIA_AT,"target":{"kind":"persistent","project":target.project,"scope":{"kind":"board","id":board},"net":net},"via_diameter_nm":600_000,"via_drill_nm":300_000}),
+        );
+        let [x, y] = [13_000_000, 8_000_000];
+        let diamond = [point(x, y - tip), point(x + 250_000, y), point(x, y + tip), point(x - 250_000, y)];
+        edit(&mut session, ADD_DRAWING, json!({"board":board,"layer":outline,"points":diamond,"closed":true}));
+        let view = session.project().unwrap().board_view(target).unwrap();
+        let via = view.vias()[0].id;
+        let observed = super::profile_pad_connections(view, None, || Ok(())).map(|map| map[&via]);
+        match tip {
+            80_000 => assert_eq!(observed.unwrap(), Some(true)),
+            120_000 => assert_eq!(observed.unwrap(), Some(false)),
+            _ => assert_ne!(observed.ok(), Some(Some(true)), "point pinch is not definite copper"),
+        }
+    }
+}

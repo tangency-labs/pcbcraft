@@ -1,0 +1,415 @@
+//! Layer-local copper after applying a strict board profile and supported through openings.
+//! This adapter does not read or produce copper islands, assign nets, or schedule fill work.
+
+use super::{BoardView, CopperLayers, PadContour, profile_pieces::fragments};
+use crate::{
+    board::{
+        clearance::index::Tree,
+        definition::PadShape,
+        fill::{Fill, ProblemKind, ZoneFill},
+        setup::Stratum,
+    },
+    schematic::Point,
+};
+use pcbcraft_geometry::{
+    planar::{Operation, Regions},
+    substrate::{BoardPoint, OutlinePath, planar_outline},
+};
+use std::{collections::BTreeMap, sync::Arc};
+use uuid::Uuid;
+
+const MAX_SOURCES: usize = 32_768;
+const MAX_NODES: usize = 65_536;
+const MAX_PROFILE_POINTS: usize = 4_096;
+const MAX_NEARBY_BORES: usize = 256;
+const MAX_BORE_COMPARISONS: usize = 65_536;
+/// Plating requires positive separation from another cutter and from the land rim.
+const PROOF_MARGIN_NM: f64 = 2.;
+const RESOURCE_LIMIT: &str = "Board profile copper exceeds the candidate material budget.";
+
+/// Candidate input for the shared contact walk. Indices address individual contours in this
+/// result, not persistent copper IDs or the pre-profile connectivity projection.
+#[derive(Default)]
+pub(super) struct Material {
+    /// Each tuple identifies one physical copper layer and one surviving material fragment.
+    pub(super) contours: Vec<(Uuid, PadContour)>,
+    /// Surviving via land indices, in physical stack order, by authored via ID.
+    pub(super) via_nodes: BTreeMap<Uuid, Vec<usize>>,
+    /// Actual pad land fragments; excludes drills, via lands and logical terminal ties.
+    pub(super) pad_nodes: Vec<usize>,
+    /// Certified vertical joins between surviving layers of an intact plated through opening.
+    pub(super) plated: Vec<(usize, usize)>,
+}
+
+/// Prepare physical copper for one immutable board without altering its authored representation.
+/// The caller certifies that `fill`, when supplied, is the Ready result of this exact source;
+/// board and zone records are checked here as a consistency guard, not as a revision check.
+/// A board with authored zones requires that result even if some retained zone fills are empty.
+/// Unsupported machinery, uncertain plating, cancellation, and geometry errors return no input.
+pub(super) fn prepare(view: BoardView<'_>, fill: Option<&Fill>, check: &mut impl FnMut() -> Result<(), String>) -> Result<Material, String> {
+    check()?;
+    view.require_no_teardrops()?;
+    let layers: Vec<_> = view
+        .setup()
+        .ok_or("Board profile copper requires a configured physical stackup.")?
+        .stackup()
+        .strata
+        .iter()
+        .filter_map(|stratum| match stratum {
+            Stratum::Copper { layer, .. } => Some(*layer),
+            _ => None,
+        })
+        .collect();
+    if layers.is_empty() {
+        return Err("Board profile copper requires a physical copper layer.".into());
+    }
+    let zones = ready_zones(view, fill)?;
+    let mut sources = view.tracks().len() + view.arc_tracks().len() + view.vias().len();
+    charge(&mut sources, view.project().board.footprints().len(), MAX_SOURCES)?;
+    for zone in zones {
+        charge(&mut sources, zone.islands.len(), MAX_SOURCES)?;
+    }
+    preflight_placements(view, &mut sources, check)?;
+    let stock = strict_stock(view, check)?;
+    check()?;
+
+    let mut bores = Vec::new();
+    let mut through = Vec::new();
+    for via in view.vias() {
+        check()?;
+        let label = format!("via {}", via.id);
+        let bore = push_bore(&mut bores, via.at, via.drill_nm, &label)?;
+        let outer = PadContour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.);
+        through.push(Plated { label, bore, outer, via: Some(via.id) });
+    }
+    let mut surface = Vec::new();
+    let mut placed_count = 0;
+    let expected = view.project().board.footprints().len();
+    for footprint in view.footprints() {
+        check()?;
+        placed_count += 1;
+        if let Some(error) = footprint.pad_copper_error {
+            return Err(error);
+        }
+        for hole in footprint.non_plated_holes {
+            check()?;
+            push_bore(&mut bores, hole.center, hole.diameter_nm, &footprint.id)?;
+        }
+        for pad in footprint.pads {
+            check()?;
+            let Some(CopperLayers::Resolved { layers: pad_layers, .. }) = &pad.copper_layers else {
+                // Legacy markers have neither a physical land nor a drill.
+                if pad.copper.is_none() {
+                    continue;
+                }
+                return Err(format!("Could not resolve the physical layers of {} pad {}.", footprint.id, pad.number));
+            };
+            let label = format!("{} pad {}", footprint.id, pad.number);
+            if pad.through_hole {
+                if pad_layers != &layers || !pad.copper_overrides().is_empty() {
+                    return Err(format!("Board profile copper does not yet support layer-specific plated lands on {label}."));
+                }
+                let land = pad.default_copper_land().ok_or_else(|| format!("Could not resolve the plated land on {label}."))?;
+                if !matches!(land.shape, PadShape::Circle | PadShape::Rectangle | PadShape::Oval | PadShape::RoundedRectangle)
+                    || land.analytic_material().is_some()
+                {
+                    return Err(format!("Board profile copper requires a simple plated land on {label}."));
+                }
+                let diameter = pad.drill_nm.ok_or_else(|| format!("Board profile copper requires a round plated drill on {label}."))?;
+                let bore = push_bore(&mut bores, pad.center, diameter, &label)?;
+                through.push(Plated { label, bore, outer: land.contour(), via: None });
+            } else {
+                let [layer] = pad_layers.as_slice() else {
+                    return Err(format!("Board profile copper requires a unique physical layer for {label}."));
+                };
+                // Authored omission means no copper on this layer, not an empty plated land.
+                if let Some(land) = pad.copper_land_on(*layer) {
+                    surface.push((*layer, label, land.contour()));
+                }
+            }
+        }
+    }
+    if placed_count != expected {
+        return Err("Could not resolve all placed footprints for board profile copper.".into());
+    }
+
+    let mut candidate = Candidate::new(stock, bores);
+    for plated in through {
+        check()?;
+        candidate.add_plated(&layers, plated, check)?;
+    }
+    for (layer, label, contour) in surface {
+        check()?;
+        let start = candidate.material.contours.len();
+        candidate.add_surface(layer, &label, &contour, check)?;
+        candidate.material.pad_nodes.extend(start..candidate.material.contours.len());
+    }
+    for track in view.tracks() {
+        check()?;
+        ensure_layer(&layers, track.layer)?;
+        let contour = PadContour::capsule(track.start, track.end, track.width_nm as f64 / 2.);
+        candidate.add_surface(track.layer, &format!("track {}", track.id), &contour, check)?;
+    }
+    for arc in view.arc_tracks() {
+        check()?;
+        ensure_layer(&layers, arc.layer)?;
+        let contour = PadContour::circular(arc).map_err(|error| error.to_string())?;
+        candidate.add_surface(arc.layer, &format!("arc {}", arc.id), &contour, check)?;
+    }
+    for zone in zones {
+        ensure_layer(&layers, zone.layer)?;
+        let label = format!("zone {}", zone.id);
+        for island in &zone.islands {
+            check()?;
+            let contour = PadContour::from_regions(Arc::new(island.region.clone()), Point { x_nm: 0, y_nm: 0 });
+            candidate.add_surface(zone.layer, &label, &contour, check)?;
+        }
+    }
+    check()?;
+    Ok(candidate.material)
+}
+
+/// Match every complete supplied zone to its authored layer and net. Do not use fill's old
+/// contact roots or translate incomplete or unavailable zone copper into an empty plane.
+fn ready_zones<'a>(view: BoardView<'_>, fill: Option<&'a Fill>) -> Result<&'a [ZoneFill], String> {
+    let Some(fill) = fill else {
+        return if view.zones().is_empty() { Ok(&[]) } else { Err("Board profile copper requires Ready zone fill for this board source.".into()) };
+    };
+    if fill.board != view.target || fill.zones.len() != view.zones().len() {
+        return Err("Supplied Ready fill does not cover this board's authored zones.".into());
+    }
+    if let Some(problem) = fill.problems.iter().find(|problem| matches!(problem.kind, ProblemKind::NetUnavailable | ProblemKind::Unavailable)) {
+        return Err(format!("Zone {} is not Ready for board profile copper: {}", problem.zone, problem.message));
+    }
+    let mut authored: BTreeMap<_, _> = view.zones().iter().map(|zone| (zone.id, (zone.layer, zone.net))).collect();
+    for zone in &fill.zones {
+        if authored.remove(&zone.id) != Some((zone.layer, zone.net)) {
+            return Err(format!("Supplied Ready fill does not match authored zone {}.", zone.id));
+        }
+    }
+    Ok(&fill.zones)
+}
+
+/// Reject unsupported authored cuts before projection can omit an out-of-range slot. Bound
+/// pad and cutter expansion before asking the view to resolve placements and their artwork.
+fn preflight_placements(view: BoardView<'_>, sources: &mut usize, check: &mut impl FnMut() -> Result<(), String>) -> Result<(), String> {
+    let board = &view.project().board;
+    for placement in board.footprints() {
+        check()?;
+        let Some(definition) = board.definition_for(placement) else {
+            if placement.library.is_none() {
+                continue;
+            }
+            return Err(format!("Could not resolve the pinned definition of footprint-{}.", placement.id));
+        };
+        charge(sources, definition.pads.len() + definition.non_plated_holes.len(), MAX_SOURCES)?;
+        if !definition.mechanical_slots.is_empty()
+            || definition.non_plated_holes.iter().any(|hole| !hole.machining.is_empty())
+            || placement.projected_pads(Some(definition)).any(|(_, _, pad)| pad.is_some_and(|p| p.plated_slot.is_some() || !p.machining.is_empty()))
+        {
+            return Err(format!("Board profile copper does not yet support slots or secondary drill machining on footprint-{}.", placement.id));
+        }
+        if !definition.net_ties.is_empty() {
+            return Err(format!("Board profile copper does not yet support net-tie artwork on footprint-{}.", placement.id));
+        }
+    }
+    Ok(())
+}
+
+/// Include footprint-owned cuts and joined centerlines, but reject an open or ambiguous
+/// profile rather than using the older closed-only DRC/fill compatibility representation.
+fn strict_stock(view: BoardView<'_>, check: &mut impl FnMut() -> Result<(), String>) -> Result<Regions, String> {
+    let mut outline = view.authored_outline();
+    let mut points = outline.iter().map(|drawing| drawing.points.len()).sum();
+    charge(&mut points, 0, MAX_PROFILE_POINTS)?;
+    let mut owned = Vec::new();
+    for drawing in view.footprint_outline() {
+        check()?;
+        charge(&mut points, drawing.points.len(), MAX_PROFILE_POINTS)?;
+        owned.push(drawing);
+    }
+    check()?;
+    view.resolve_profile(&mut outline, &owned)?;
+    let paths: Vec<_> = outline
+        .into_iter()
+        .map(|drawing| OutlinePath { points: drawing.points.into_iter().map(|p| BoardPoint([p.x_nm, p.y_nm])).collect(), closed: drawing.closed })
+        .collect();
+    check()?;
+    let stock = planar_outline(&paths).map_err(|error| format!("Cannot resolve strict Board Outline: {error}"))?;
+    if stock.is_empty() {
+        return Err("Board profile copper requires a nonempty closed Board Outline.".into());
+    }
+    Ok(stock)
+}
+
+/// Stable physical layers must exist in the captured stack, not just a layer's display catalog.
+fn ensure_layer(layers: &[Uuid], layer: Uuid) -> Result<(), String> {
+    if !layers.contains(&layer) {
+        return Err(format!("Board profile copper references non-stack copper layer {layer}."));
+    }
+    Ok(())
+}
+
+struct Bore {
+    center: Point,
+    diameter_nm: i64,
+    cut: Regions,
+}
+
+impl Bore {
+    /// Simple disk used for analytic distance proofs, not copper occupancy.
+    fn disk(&self) -> PadContour {
+        PadContour::capsule(self.center, self.center, self.diameter_nm as f64 / 2.)
+    }
+}
+
+/// Retain exact half-nanometer drill radii and reject unresolvable cutter geometry.
+fn push_bore(bores: &mut Vec<Bore>, center: Point, diameter_nm: i64, label: &str) -> Result<usize, String> {
+    let cut =
+        Regions::circle([center.x_nm, center.y_nm], diameter_nm).map_err(|error| format!("Cannot resolve the round bore for {label}: {error}"))?;
+    let index = bores.len();
+    bores.push(Bore { center, diameter_nm, cut });
+    Ok(index)
+}
+
+struct Plated {
+    label: String,
+    bore: usize,
+    outer: PadContour,
+    via: Option<Uuid>,
+}
+
+struct Candidate {
+    stock: Regions,
+    bores: Vec<Bore>,
+    bore_index: Tree,
+    bore_comparisons: usize,
+    material: Material,
+}
+
+impl Candidate {
+    /// Immutable broad phase for the cutters, not a copper contact graph.
+    fn new(stock: Regions, bores: Vec<Bore>) -> Self {
+        let bore_index = Tree::new(bores.iter().map(|bore| bore.disk().bounds()).collect());
+        Self { stock, bores, bore_index, bore_comparisons: 0, material: Material::default() }
+    }
+
+    /// Limit even false-positive cutter lookups before any Boolean work. The reserve lets
+    /// the exact predicate decide near/equal contacts, not the index's rounded extents.
+    fn nearby_bores(&mut self, bounds: [f64; 4]) -> Result<Vec<usize>, String> {
+        let possible = self.bore_index.candidates(bounds, PROOF_MARGIN_NM);
+        if possible.len() > MAX_NEARBY_BORES {
+            return Err(RESOURCE_LIMIT.into());
+        }
+        charge(&mut self.bore_comparisons, possible.len(), MAX_BORE_COMPARISONS)?;
+        Ok(possible)
+    }
+
+    /// A full concentric bore enclosed by an intact, uniform convex land guarantees exactly
+    /// one annulus per copper layer. No shared object UUID can bridge a clipped or uncertain bore.
+    fn add_plated(&mut self, layers: &[Uuid], plated: Plated, check: &mut impl FnMut() -> Result<(), String>) -> Result<(), String> {
+        let Plated { label, bore, outer, via } = plated;
+        let bounds = outer.bounds();
+        if !self.stock.covers_box(bounds).map_err(|error| format!("{label}: {error}"))? {
+            if !self.stock.may_intersect_box(bounds).map_err(|error| format!("{label}: {error}"))? {
+                if let Some(via) = via {
+                    self.material.via_nodes.insert(via, Vec::new());
+                }
+                return Ok(());
+            }
+            return Err(format!("Cannot prove an intact plated land and bore inside the Board Outline for {label}."));
+        }
+        for other in self.nearby_bores(bounds)? {
+            check()?;
+            if other != bore && outer.gap(&self.bores[other].disk()) <= PROOF_MARGIN_NM {
+                return Err(format!("Another through opening may disturb the plated land on {label}."));
+            }
+        }
+        let bore = &self.bores[bore];
+        if outer.boundary_margin_nm(bore.center) - bore.diameter_nm as f64 / 2. <= PROOF_MARGIN_NM {
+            return Err(format!("Cannot prove continuous copper around the bore on {label}."));
+        }
+        check()?;
+        let annulus = planar_copper(&outer)
+            .and_then(|copper| copper.boolean(&bore.cut, Operation::Difference))
+            .map_err(|error| format!("Cannot derive an intact plated annulus for {label}: {error}"))?;
+        if annulus.region_count() != 1 || annulus.boundaries().map_err(|error| error.to_string())?[0].holes.len() != 1 {
+            return Err(format!("Cannot prove a single annulus for {label}."));
+        }
+        let contour = PadContour::from_regions(Arc::new(annulus), bore.center);
+        let first = self.material.contours.len();
+        for &layer in layers {
+            check()?;
+            let node = self.add_node(layer, contour.clone())?;
+            if node != first {
+                self.material.plated.push((first, node));
+            }
+        }
+        let nodes = first..self.material.contours.len();
+        if let Some(via) = via {
+            self.material.via_nodes.insert(via, nodes.collect());
+        } else {
+            self.material.pad_nodes.extend(nodes);
+        }
+        Ok(())
+    }
+
+    /// Apply the board profile before same-layer joins. Round openings remove material from
+    /// every intersected layer, including track or fill extending into a plated drill bore.
+    fn add_surface(&mut self, layer: Uuid, label: &str, contour: &PadContour, check: &mut impl FnMut() -> Result<(), String>) -> Result<(), String> {
+        for fragment in fragments(&self.stock, contour).map_err(|error| format!("Cannot clip {label} to the Board Outline: {error}"))? {
+            check()?;
+            let nearby = self.nearby_bores(fragment.bounds())?;
+            if nearby.is_empty() {
+                self.add_node(layer, fragment)?;
+                continue;
+            }
+            if fragment.arc_geometry().is_some() {
+                for bore in nearby {
+                    check()?;
+                    if fragment.gap(&self.bores[bore].disk()) <= PROOF_MARGIN_NM {
+                        return Err(format!("Board profile copper cannot clip the native arc at a through opening: {label}."));
+                    }
+                }
+                self.add_node(layer, fragment)?;
+                continue;
+            }
+            let mut remaining = planar_copper(&fragment).map_err(|error| format!("Cannot resolve {label} material: {error}"))?;
+            for bore in nearby {
+                check()?;
+                let bore = &self.bores[bore];
+                if remaining.may_intersect_box(bore.disk().bounds()).map_err(|error| format!("{label}: {error}"))? {
+                    remaining = remaining
+                        .boolean(&bore.cut, Operation::Difference)
+                        .map_err(|error| format!("Cannot subtract a through opening from {label}: {error}"))?;
+                }
+            }
+            for face in remaining.islands() {
+                check()?;
+                self.add_node(layer, PadContour::from_regions(Arc::new(face), fragment.core[0]))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Each emitted item is an individual face, with an explicit layer and bounded index.
+    fn add_node(&mut self, layer: Uuid, contour: PadContour) -> Result<usize, String> {
+        let node = self.material.contours.len();
+        if node == MAX_NODES {
+            return Err(RESOURCE_LIMIT.into());
+        }
+        self.material.contours.push((layer, contour));
+        Ok(node)
+    }
+}
+
+/// Keep existing resolved analytic faces; use the shared exact non-arc contour adapter otherwise.
+fn planar_copper(contour: &PadContour) -> pcbcraft_geometry::Result<Regions> {
+    if let Some(regions) = contour.resolved_regions() { Ok(regions.clone()) } else { contour.planar_region(|p| [p.x_nm, p.y_nm], 0) }
+}
+
+/// Charge cumulative candidate work before adding another allocation or batch of operations.
+fn charge(used: &mut usize, amount: usize, limit: usize) -> Result<(), String> {
+    *used = used.saturating_add(amount);
+    if *used > limit { Err(RESOURCE_LIMIT.into()) } else { Ok(()) }
+}

@@ -251,7 +251,7 @@ impl Contour {
     }
 
     /// Compare physical material in nanometres. Missing material or an unsupported query returns an error.
-    fn gap_to_region(&self, regions: &Regions) -> pcbcraft_geometry::Result<f64> {
+    pub(super) fn gap_to_region(&self, regions: &Regions) -> pcbcraft_geometry::Result<f64> {
         let gap = if let Some(other) = self.resolved_regions() {
             regions.material_gap_nm(other)?
         } else if let Some(arc) = self.arc_geometry() {
