@@ -1,7 +1,13 @@
 //! Disposable review of a complete setup candidate through the ordinary setup validator.
 
 use super::{BoardSetup, Layer, SetupRequest};
-use crate::{CommandError, Project, Session, board::view::CopperLayers};
+use crate::{
+    CommandError, Project, Session,
+    board::{
+        reference_intent::ReferenceTarget,
+        view::{BoardView, CopperLayers},
+    },
+};
 use serde::Serialize;
 use serde_json::Value;
 #[cfg(test)]
@@ -38,6 +44,25 @@ pub struct SetupChanges {
     /// Unchanged binding targets whose current net lineage this candidate explicitly reaffirms.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub review_reference_bindings: Vec<crate::board::reference_intent::ReferenceBinding>,
+    /// Advisory differences between effective defaults and unchanged authored zones.
+    /// Empty or refused candidates omit this field; this never disallows Apply.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub plane_default_zone_differences: Vec<PlaneDefaultZoneDifference>,
+}
+
+/// One proposed default differing from ordinary zone assignments on its layer.
+#[derive(Debug, Serialize)]
+pub struct PlaneDefaultZoneDifference {
+    pub layer: Uuid,
+    pub default_net: Uuid,
+    pub zones: Vec<DifferingZone>,
+}
+
+/// An unchanged authored zone and its exact assigned net, independent of retained fill.
+#[derive(Debug, Serialize)]
+pub struct DifferingZone {
+    pub zone: Uuid,
+    pub net: Uuid,
 }
 
 /// A surviving copper layer whose one-based physical position changes.
@@ -109,12 +134,16 @@ impl Session {
         let (request, pruned) = SetupRequest::parse(&snapshot, params)?;
         let before = snapshot.board_setup().ok_or_else(|| CommandError::Unavailable("initialize board setup first".into()))?;
         let target = snapshot.resolve_board(params.get("board").and_then(Value::as_str))?;
-        let changes = changes(&snapshot, before, &request, pruned)?;
+        let mut changes = changes(&snapshot, before, &request, pruned)?;
         let refusal = self
             .board_setup_candidate(&snapshot, &request)
             .and_then(|candidate| candidate.map(|project| self.prepare_change(project)).transpose())
             .err()
             .map(refusal);
+        if refusal.is_none() {
+            let view = snapshot.board_view(target).ok_or_else(|| CommandError::NotFound("Unknown board.".into()))?;
+            changes.plane_default_zone_differences = default_zone_differences(view, &request);
+        }
         let report = SetupPreview {
             plan_token: crate::fresh_id()?,
             revision: self.revision(),
@@ -201,6 +230,24 @@ fn append(objects: &mut Vec<AffectedObject>, budget: &mut ReportSize, kind: &'st
     Ok(())
 }
 
+/// Compare all effective defaults on a validated candidate; omitted intent keeps the
+/// saved values. Only UUIDs are copied. Each authored zone can appear in at most one row,
+/// since the candidate has at most one default per copper layer. Both inputs are UUID ordered.
+fn default_zone_differences(board: BoardView<'_>, request: &SetupRequest) -> Vec<PlaneDefaultZoneDifference> {
+    request
+        .reference_intent
+        .as_ref()
+        .unwrap_or_else(|| board.reference_intent())
+        .plane_defaults()
+        .iter()
+        .filter_map(|default| {
+            let target = ReferenceTarget { layer: default.layer, net: default.net };
+            let zones: Vec<_> = board.plane_default_zone_differences(target).map(|zone| DifferingZone { zone: zone.id, net: zone.net }).collect();
+            (!zones.is_empty()).then_some(PlaneDefaultZoneDifference { layer: target.layer, default_net: target.net, zones })
+        })
+        .collect()
+}
+
 /// Enumerate layer-addressed authored objects without computing geometry or electrical connectivity.
 /// Through vias and all-copper pads are affected when their resolved physical spans change.
 fn changes(
@@ -236,6 +283,7 @@ fn changes(
         pruned_group_memberships,
         reference_intent: None,
         review_reference_bindings: Vec::new(),
+        plane_default_zone_differences: Vec::new(),
     };
     let mut budget = ReportSize::new(MAX_CHANGES_BYTES);
     serde_json::to_writer(&mut budget, &report).map_err(report_budget)?;

@@ -335,7 +335,7 @@ impl Edit {
 /// Describe authored net differences for the selected draft. This advisory neither reads pour
 /// results nor predicts whether the shared plane-zone generator will accept the layer.
 fn show_existing_zone_difference(ui: &mut Ui, board: BoardView<'_>, target: ReferenceTarget) {
-    let count = board.zones().iter().filter(|zone| zone.layer == target.layer && zone.net != target.net).count();
+    let count = board.plane_default_zone_differences(target).count();
     if count != 0 {
         let summary = if count == 1 {
             "1 authored zone on this layer assigns a different net.".to_owned()

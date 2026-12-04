@@ -477,6 +477,41 @@ fn named_plane_review_refuses_split_mixed_layer_and_confirms_exact_match_without
     let target = h.state().session.project().unwrap().board_target().unwrap();
     let unfilled = h.state().session.zone_fill_status(target).unwrap();
     assert_eq!(unfilled["zone_fill"]["result"]["state"], "unfilled");
+    let setup = json!(h.state().session.project().unwrap().board_setup().unwrap());
+    let ground_zone = zones.iter().find(|zone| zone.net == f.ground).unwrap().id;
+    let supply_zone = zones.iter().find(|zone| zone.net == f.supply).unwrap().id;
+    let preview_args = |rev, intent: Option<Value>| {
+        let mut args = json!({"board":f.board,"expected_revision":rev,"setup":setup});
+        if let Some(intent) = intent {
+            args["reference_intent"] = intent;
+        }
+        args
+    };
+    let changed_intent = json!({"plane_defaults":[{"layer":layer,"net":f.supply},{"layer":f.layers[2],"net":f.ground}]});
+    let mcp = |h: &mut Harness<'_, PcbApp>, args| rpc(h, pcbcraft_engine::PREVIEW_BOARD_SETUP, args).unwrap()["board_setup_preview"].clone();
+    let proposed = mcp(&mut h, preview_args(revision, Some(changed_intent.clone())));
+    assert_eq!(proposed["can_apply"], true, "{proposed}");
+    assert_eq!(
+        proposed["changes"]["plane_default_zone_differences"],
+        json!([{"layer":layer,"default_net":f.supply,"zones":[{"zone":ground_zone,"net":f.ground}]}]),
+        "{proposed}"
+    );
+    let saved = mcp(&mut h, preview_args(revision, None));
+    assert_eq!(saved["can_apply"], true, "{saved}");
+    assert!(saved["changes"].get("reference_intent").is_none());
+    assert_eq!(
+        saved["changes"]["plane_default_zone_differences"],
+        json!([{"layer":layer,"default_net":f.ground,"zones":[{"zone":supply_zone,"net":f.supply}]}])
+    );
+    let cleared = mcp(&mut h, preview_args(revision, Some(json!({}))));
+    assert_eq!(cleared["can_apply"], true, "{cleared}");
+    assert!(cleared["changes"].get("plane_default_zone_differences").is_none());
+    let invalid = mcp(&mut h, preview_args(revision, Some(json!({"plane_defaults":[{"layer":layer,"net":Uuid::from_u128(0x26345)}]}))));
+    assert_eq!(invalid["can_apply"], false, "{invalid}");
+    assert!(invalid["changes"].get("plane_default_zone_differences").is_none());
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), original);
+    assert_eq!(h.state().session.zone_fill_status(target).unwrap(), unfilled);
     open(&mut h);
     select(&mut h, &format!("{REF}:default:layer"), layer);
     h.get_by_label(warning);
