@@ -262,7 +262,14 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                         | pcbcraft_engine::library::check::CHECK
                 )
             {
-                session.apply(id, &params["params"]).map(|revision| json!({"revision": revision})).map_err(Failure::from)
+                let revision = session.apply(id, &params["params"]).map_err(Failure::from)?;
+                let mut result = json!({"revision": revision});
+                if id == pcbcraft_engine::board::identity::CREATE_BOARD
+                    && let Some(next) = session.create_board_next()
+                {
+                    result["next"] = next;
+                }
+                Ok(result)
             } else {
                 session.execute(id, &params["params"]).map_err(Failure::from)
             }
