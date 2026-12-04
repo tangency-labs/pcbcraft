@@ -142,7 +142,9 @@ fn convert(
     let mut pad_nets = BTreeMap::new();
     let mut next = project.allocation_high_water();
     let mut asset_payloads = (*project.asset_payloads).clone();
-    let library = format!("kicad-{}", project.id().simple());
+    // Drawn under the board seed, not taken from the schematic-derived project ID, so a
+    // board-only edit that changes a saved definition also changes its library pin.
+    let library = format!("kicad-{}", crate::fresh_id()?.simple());
     for footprint in &source.footprints {
         let error = |why: String| CommandError::InvalidParams(format!("KiCad footprint {}: {why}", footprint.reference));
         let owner = if standalone || footprint.board_only {
@@ -1840,6 +1842,27 @@ mod tests {
         let (other_board, _) = run(&board.replace("(end 25 25)", "(end 25 26)"));
         assert_ne!(first_board, other_board);
         assert_ne!(crate::fresh_id().unwrap(), crate::fresh_id().unwrap());
+    }
+
+    /// A board-only edit that changes a footprint's pads gives that footprint a different
+    /// library pin, while the schematic-derived project ID stays the same.
+    #[test]
+    fn a_board_only_pad_edit_changes_the_imported_footprint_pin() {
+        let pins = |board: &str| {
+            let schematic = super::super::import(SCHEMATIC, "Repeatable").unwrap();
+            let project = import(schematic, board).unwrap().project;
+            let pins: Vec<_> = project.board.footprints().iter().map(|footprint| (footprint.library.clone(), footprint.definition.clone())).collect();
+            (project.id(), pins)
+        };
+        let wide = ROUTED_BOARD.replacen("(at 0 -4) (size 0.8 0.8)", "(at 0 -4) (size 0.9 0.9)", 1);
+        assert_ne!(wide, ROUTED_BOARD);
+        let (project, original) = pins(ROUTED_BOARD);
+        let (same_project, edited) = pins(&wide);
+        assert_eq!(project, same_project);
+        assert_eq!(original, pins(ROUTED_BOARD).1);
+        for (before, after) in original.iter().zip(&edited) {
+            assert_ne!(before.0, after.0, "a changed board must not reuse the library pin {before:?}");
+        }
     }
 
     /// A front arc, through via and back track share the schematic net after offline reopen.
