@@ -4573,8 +4573,9 @@ impl Session {
 
     /// Run a shared command. Document edits normally answer [`Self::inspect`]; footprint moves
     /// that drag attached track ends add a bounded `dragged_tracks` report to it. Circular
-    /// record replacement and track merging return their full authored diff. Library
-    /// queries return catalog data and board-update preview returns its bounded
+    /// record replacement and track merging return their full authored diff. `pcb.transform_arc_tracks`
+    /// returns `arc_tracks.before` and `arc_tracks.after`; a dry run returns that diff without publishing an edit.
+    /// Library queries return catalog data and board-update preview returns its bounded
     /// review report. Queries never change authored project state or history.
     /// Fabrication queries generate their file data once, after shared command validation.
     /// Board copy and cut return clipboard text bounded by the shared clipboard limit.
