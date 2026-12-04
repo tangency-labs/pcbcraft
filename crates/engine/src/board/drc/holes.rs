@@ -1,0 +1,196 @@
+//! Optional drill-spacing rules shared by the synchronous checker and the resumable job.
+//!
+//! Holes are via drills, plated pad drills and slots, and non-plated holes and slots, all
+//! taken from the checked snapshot. Every hole passes through every copper layer, so the
+//! hole-to-copper rule also applies on layers where the hole has no land. Both rules measure
+//! from the finished drill edge and use the shared bounds index, never an all-pairs scan.
+//! Zone fills are left to the copper clearance check; filled copper is not measured here.
+use super::{Findings, Item, Kind, Point, Violation, mm};
+use crate::board::{
+    clearance::{BoardGeometry, ObjectKind, index::Tree},
+    geometry::Contour,
+    rules::HoleSpacing,
+    view::{BoardView, FootprintView},
+};
+use std::collections::{BTreeMap, HashMap};
+use uuid::Uuid;
+
+/// One drilled opening. `name` uses the item names reported for the same object elsewhere:
+/// a via UUID, `footprint-N:pad`, `footprint-N:npth:index` or `footprint-N:np_slot:index`.
+pub(super) struct Hole {
+    name: String,
+    contour: Contour,
+}
+
+/// The drilled openings of one projected footprint: plated pad drills and slots first, then
+/// non-plated holes and slots, numbered as in the clearance items (1-based).
+pub(super) fn footprint_holes<'a>(footprint: &'a FootprintView<'_>) -> impl Iterator<Item = Hole> + 'a {
+    let id = &footprint.id;
+    let pads = footprint.pads.iter().filter_map(move |pad| {
+        let contour = match (pad.plated_slot, pad.drill_nm) {
+            (Some(slot), _) => slot.contour(),
+            (None, Some(drill)) if drill > 0 => Contour::capsule(pad.center, pad.center, drill as f64 / 2.),
+            _ => return None,
+        };
+        Some(Hole { name: format!("{id}:{}", pad.number), contour })
+    });
+    let npth = footprint.non_plated_holes.iter().enumerate().map(move |(index, hole)| Hole {
+        name: format!("{id}:npth:{}", index + 1),
+        contour: Contour::capsule(hole.center, hole.center, hole.diameter_nm as f64 / 2.),
+    });
+    let slots = footprint
+        .mechanical_slots
+        .iter()
+        .enumerate()
+        .map(move |(index, slot)| Hole { name: format!("{id}:np_slot:{}", index + 1), contour: slot.contour() });
+    pads.chain(npth).chain(slots)
+}
+
+/// Every via drill of the board, in authored via order.
+fn via_holes(view: BoardView<'_>) -> impl Iterator<Item = Hole> + '_ {
+    view.vias().iter().map(|via| Hole { name: via.id.to_string(), contour: Contour::capsule(via.at, via.at, via.drill_nm as f64 / 2.) })
+}
+
+/// Collect every hole of the board for the synchronous checker; empty when both rules are unset.
+pub(super) fn board_holes(view: BoardView<'_>, rules: &HoleSpacing) -> Vec<Hole> {
+    if rules.is_empty() {
+        return Vec::new();
+    }
+    view.footprints().flat_map(|footprint| footprint_holes(&footprint).collect::<Vec<_>>()).collect()
+}
+
+/// A resumable drill-spacing pass. Each step inspects a bounded number of holes against their
+/// local neighbours; a pass with both rules unset finishes on its first step with no findings.
+pub(super) struct HoleCheck {
+    holes: Vec<Hole>,
+    tree: Tree,
+    hole_to_hole: Option<i64>,
+    hole_to_copper: Option<i64>,
+    copper_layers: Vec<Uuid>,
+    /// Copper items of each hole's own object (via land, pad lands and barrels), by name.
+    owners: HashMap<String, Vec<usize>>,
+    next: usize,
+}
+
+impl HoleCheck {
+    /// Capture footprint holes already collected by the caller, add the via drills and index
+    /// them. With both rules unset nothing is collected or indexed.
+    pub(super) fn new(view: BoardView<'_>, geometry: &BoardGeometry, mut holes: Vec<Hole>, rules: &HoleSpacing) -> Self {
+        let (hole_to_hole, hole_to_copper) = (rules.hole_to_hole_nm, rules.hole_to_copper_nm);
+        if hole_to_hole.is_none() && hole_to_copper.is_none() {
+            holes.clear();
+        } else {
+            holes.extend(via_holes(view));
+        }
+        let tree = Tree::new(if hole_to_hole.is_some() { holes.iter().map(|hole| hole.contour.bounds()).collect() } else { Vec::new() });
+        let mut owners = HashMap::<String, Vec<usize>>::new();
+        let mut copper_layers = Vec::new();
+        if hole_to_copper.is_some() && !holes.is_empty() {
+            for (index, item) in geometry.items.iter().enumerate() {
+                if matches!(item.kind, ObjectKind::Pad | ObjectKind::Via) {
+                    owners.entry(item.name.clone()).or_default().push(index);
+                }
+            }
+            copper_layers =
+                view.layers().into_iter().filter(|layer| layer.purpose == crate::board::setup::LayerPurpose::Copper).map(|layer| layer.id).collect();
+        }
+        Self { holes, tree, hole_to_hole, hole_to_copper, copper_layers, owners, next: 0 }
+    }
+
+    /// Holes this pass inspects, for progress reporting.
+    pub(super) fn len(&self) -> usize {
+        self.holes.len()
+    }
+
+    /// Holes already inspected, for progress reporting.
+    pub(super) fn done(&self) -> usize {
+        self.next
+    }
+
+    /// Inspect up to `budget` further holes, returning true once every hole has been inspected.
+    pub(super) fn step(&mut self, geometry: &BoardGeometry, budget: usize, found: &mut Findings) -> bool {
+        let end = self.next.saturating_add(budget).min(self.holes.len());
+        for index in self.next..end {
+            if let Some(limit) = self.hole_to_hole {
+                self.check_hole_pairs(index, limit, found);
+            }
+            if let Some(limit) = self.hole_to_copper {
+                self.check_hole_copper(index, limit, geometry, found);
+            }
+        }
+        self.next = end;
+        end == self.holes.len()
+    }
+
+    /// Report each later hole closer than `limit` to hole `index`, so every pair is visited
+    /// once. Overlapping or touching holes always violate, even with a zero limit; holes of
+    /// the same object are never compared.
+    fn check_hole_pairs(&self, index: usize, limit: i64, found: &mut Findings) {
+        let hole = &self.holes[index];
+        for other in self.tree.candidates(hole.contour.bounds(), limit as f64) {
+            let near = &self.holes[other];
+            if other <= index || near.name == hole.name {
+                continue;
+            }
+            let gap = hole.contour.gap(&near.contour);
+            if violates(gap, limit) {
+                let message = if gap <= 0. {
+                    format!("Drilled holes overlap or touch; distance {} is below the {} rule", mm(0.), mm(limit as f64))
+                } else {
+                    format!("Hole-to-hole distance {} is below the {} rule", mm(gap), mm(limit as f64))
+                };
+                found.push(violation(Kind::HoleToHole, message, (&hole.name, &hole.contour), (&near.name, &near.contour)));
+            }
+        }
+    }
+
+    /// Report copper of another net, or of no net, closer than `limit` to hole `index` on any
+    /// copper layer. The hole's own lands and barrel, and copper on the same physical island
+    /// or the same single resolved net as them, are excluded. Each copper object is reported
+    /// once per hole, at its nearest land.
+    fn check_hole_copper(&self, index: usize, limit: i64, geometry: &BoardGeometry, found: &mut Findings) {
+        let hole = &self.holes[index];
+        let owners = self.owners.get(&hole.name).map_or(&[][..], Vec::as_slice);
+        let mut nearest = BTreeMap::<&str, (f64, usize)>::new();
+        for candidate in geometry.candidates_near(hole.contour.bounds(), limit as f64, &self.copper_layers) {
+            let item = &geometry.items[candidate];
+            if item.mechanical
+                || !matches!(item.kind, ObjectKind::Pad | ObjectKind::Track | ObjectKind::Via)
+                || item.name == hole.name
+                || owners.iter().any(|&owner| same_net(&geometry.items[owner], item))
+            {
+                continue;
+            }
+            let gap = hole.contour.clearance_gap(&item.contour, hole.contour.gap(&item.contour), limit as f64);
+            if violates(gap, limit) && nearest.get(item.name.as_str()).is_none_or(|(best, _)| gap < *best) {
+                nearest.insert(&item.name, (gap, candidate));
+            }
+        }
+        for (name, (gap, candidate)) in nearest {
+            let message = if gap <= 0. {
+                format!("Drilled hole touches copper of another net; distance {} is below the {} rule", mm(0.), mm(limit as f64))
+            } else {
+                format!("Hole-to-copper distance {} is below the {} rule", mm(gap), mm(limit as f64))
+            };
+            found.push(violation(Kind::HoleToCopper, message, (&hole.name, &hole.contour), (name, &geometry.items[candidate].contour)));
+        }
+    }
+}
+
+/// A strict minimum: equality passes, while contact or overlap fails even at a zero limit.
+fn violates(gap: f64, limit: i64) -> bool {
+    gap <= 0. || gap < limit as f64
+}
+
+/// Copper on the hole owner's physical island, or on its one resolved net, is the same net.
+/// Unknown or conflicting membership never proves it.
+fn same_net(owner: &Item, copper: &Item) -> bool {
+    owner.island == copper.island || (owner.intended_nets.len() == 1 && owner.intended_nets == copper.intended_nets)
+}
+
+/// Name both objects in canonical order and mark the middle of the gap between them.
+fn violation(kind: Kind, message: String, a: (&str, &Contour), b: (&str, &Contour)) -> Violation {
+    let (first, second) = if a.0 <= b.0 { (a, b) } else { (b, a) };
+    let at: Point = first.1.gap_midpoint(second.1);
+    Violation { kind, message, at, items: vec![first.0.to_owned(), second.0.to_owned()], nets: Vec::new() }
+}

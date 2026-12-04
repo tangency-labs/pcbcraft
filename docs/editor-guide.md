@@ -971,7 +971,9 @@ different intended nets, copper of different nets closer than the clearance
 connection, a missing closed Board Outline, copper outside the outline or inside a
 cut-out (the finding also names the cut-out drawing, and the same applies to non-plated
 holes), copper within 0.3 mm of any
-edge, and overlapping footprint courtyards. Courtyards on the same side are
+edge, and overlapping footprint courtyards. When Board defaults set the optional
+[drill-spacing rules](pcb/board-rules.md#drill-spacing), it also reports holes too close
+to each other or to copper of another net. Courtyards on the same side are
 compared by their actual rectangle and closed-polyline shapes after rotation and flip,
 so empty space between separate courtyard elements or inside a concave outline is free.
 Courtyards that only touch at an edge or corner pass; overlap and containment are

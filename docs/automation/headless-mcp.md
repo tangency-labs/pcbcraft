@@ -88,7 +88,9 @@ it. Findings about a filled zone use the zone's first outline point, or the othe
 object's reference point for a zone-to-object clearance. Saved board defaults apply unless a request supplies a
 supported hard-limit override; authored minimums can only tighten upward and
 maximums downward. The report includes per-property `sources`. Kinds are `short`,
-`clearance`, `track_width`, `via_diameter`, `via_drill`, `annular_ring`, `unconnected`,
+`clearance`, `track_width`, `via_diameter`, `via_drill`, `annular_ring`, `hole_to_hole` and
+`hole_to_copper` (only when the optional [drill-spacing rules](../pcb/board-rules.md#drill-spacing)
+are set), `unconnected`,
 `no_outline`, `ambiguous_outline`, `outside_board`, `edge_clearance`, `courtyard_overlap` and
 `silkscreen_clearance`. A `silkscreen_unavailable` finding indicates that an opening could
 not be resolved or measured.
