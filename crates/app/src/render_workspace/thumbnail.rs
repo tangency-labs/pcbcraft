@@ -128,13 +128,14 @@ fn thumbnail_detail(board: BoardView<'_>, layers: &[Layer]) -> Option<Detail> {
     let footprint_ids = board.footprint_ids();
     let cost = board.tracks().len() + 4 * board.arc_tracks().len() + 4 * board.vias().len() + footprint_ids.len();
     let mut remaining = MAX_BOARD_INPUT.checked_sub(cost)?;
-    let mut board_silk = 0;
+    let mut board_silk = 0usize;
     let front_mask = layers.iter().find(|layer| layer.side == Some(Side::Front) && layer.purpose == LayerPurpose::Mask).map(|layer| layer.id);
     let front_silk = layers.iter().find(|layer| layer.side == Some(Side::Front) && layer.purpose == LayerPurpose::Silkscreen).map(|layer| layer.id);
     let outline = board.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Outline).map(|layer| layer.id).collect::<Vec<_>>();
     for drawing in board.drawings() {
         if Some(drawing.layer) == front_silk {
-            board_silk += drawing.points.len() + drawing.text.as_ref().map_or(0, |text| 8 * text.content.len());
+            board_silk =
+                board_silk.saturating_add(drawing.points.len()).saturating_add(drawing.text.as_ref().map_or(0, |text| text_cost(text.content.len())));
         } else if Some(drawing.layer) == front_mask || outline.contains(&drawing.layer) {
             remaining = remaining.checked_sub(drawing.points.len())?;
         }
@@ -151,10 +152,12 @@ fn thumbnail_detail(board: BoardView<'_>, layers: &[Layer]) -> Option<Detail> {
             .iter()
             .map(|art| match art {
                 Artwork::Shape { shape, .. } => graphic_cost(&shape.geometry),
-                _ => 8,
+                Artwork::Text { .. } => 0,
+                Artwork::Dimension(_) => 8,
             })
             .sum::<usize>();
         remaining = remaining.checked_sub(cost)?;
+        remaining = remaining.checked_sub(text_cost(board.footprint_artwork_text_bytes(&id)))?;
     }
     Some(Detail { chord_nm: CHORD_NM, footprint_references: false, board_silkscreen: board_silk <= MAX_BOARD_SILK_INPUT })
 }
@@ -167,8 +170,13 @@ fn graphic_cost(geometry: &Geometry) -> usize {
         Geometry::Arc { .. } => 65,
         Geometry::Circle { .. } => 97,
         Geometry::Polyline { points, .. } => points.len(),
-        Geometry::Text { text, .. } => 8 * text.len(),
+        Geometry::Text { text, .. } => text_cost(text.len()),
     }
+}
+
+/// Charge the same bounded work estimate for every source of lettering.
+fn text_cost(bytes: usize) -> usize {
+    bytes.saturating_mul(8)
 }
 
 /// Bounds in the supplied frame, ignoring any non-finite vertices.
@@ -331,6 +339,37 @@ mod tests {
         let decorated = pcbcraft_engine::kicad_import::board::import(project, &source).unwrap().project;
         let board = decorated.boards().next().unwrap();
         assert!(!thumbnail_detail(board, &scene::layers(board)).unwrap().board_silkscreen);
+    }
+
+    /// Count placed annotations at their resolved length and reject excessive text before
+    /// generating board or footprint geometry.
+    #[test]
+    fn thumbnail_budget_counts_placed_footprint_text() {
+        let schematic = "(kicad_sch (version 20231120) (lib_symbols))";
+        let project = pcbcraft_engine::kicad_import::import(schematic, "Thumbnail lettering").unwrap();
+        for (literal, admitted) in [("X".to_owned(), true), ("X".repeat(128), false)] {
+            let annotation = |text: &str, layer: &str| {
+                format!(r#"(fp_text user "{text}" (at 0 0) (layer "{layer}") (effects (font (size 0.5 0.5) (thickness 0.1))))"#)
+            };
+            let literals = annotation(&literal, "Dwgs.User").repeat(16);
+            let private = annotation(&"X".repeat(128), "User.1").repeat(16);
+            let source = format!(
+                r#"(kicad_pcb (version 20260206)
+                    (gr_rect (start 0 0) (end 50 40) (layer "Edge.Cuts"))
+                    (footprint "Original:Label" (layer "F.Cu") (at 25 20) (attr board_only)
+                        (property "Reference" "H1")
+                        (property "Value" "Holder" (at 0 0) (layer "Dwgs.User") (effects (font (size 0.5 0.5) (thickness 0.1))))
+                        (private_layers "User.1") {} {} {literals} {private}))"#,
+                annotation("${REFERENCE}", "Dwgs.User"),
+                annotation("${VALUE}", "Dwgs.User"),
+            );
+            let imported = pcbcraft_engine::kicad_import::board::import(project.clone(), &source).unwrap().project;
+            let board = imported.boards().next().unwrap();
+            let id = board.footprint_ids().next().unwrap();
+            assert_eq!(board.footprint_definition(&id).unwrap().layer_artwork.len(), 34);
+            assert_eq!(board.footprint_artwork_text_bytes(&id), "H1HolderHolder".len() + 16 * literal.len());
+            assert_eq!(thumbnail_detail(board, &scene::layers(board)).is_some(), admitted);
+        }
     }
 
     /// Both original bundled boards produce visible material and transparent margins. Asset
