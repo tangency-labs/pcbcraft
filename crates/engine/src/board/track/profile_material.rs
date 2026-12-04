@@ -216,20 +216,17 @@ fn preflight_placements(view: BoardView<'_>, sources: &mut usize, check: &mut im
     Ok(())
 }
 
-/// Include footprint-owned cuts and joined centerlines, but reject an open or ambiguous
-/// profile rather than using the older closed-only DRC/fill compatibility representation.
+/// Project the authored profile and footprint-owned paths through the one shared resolver,
+/// then bound the resolved path total before the strict material resolution. An open or
+/// ambiguous profile is rejected here rather than using the older closed-only DRC/fill
+/// compatibility representation.
 fn strict_stock(view: BoardView<'_>, check: &mut impl FnMut() -> Result<(), String>) -> Result<Regions, String> {
-    let mut outline = view.authored_outline();
-    let mut points = outline.iter().map(|drawing| drawing.points.len()).sum();
-    charge(&mut points, 0, MAX_PROFILE_POINTS)?;
-    let mut owned = Vec::new();
-    for drawing in view.footprint_outline() {
+    let outline = view.profile_drawings()?;
+    let mut points = 0;
+    for drawing in &outline {
         check()?;
         charge(&mut points, drawing.points.len(), MAX_PROFILE_POINTS)?;
-        owned.push(drawing);
     }
-    check()?;
-    view.resolve_profile(&mut outline, &owned)?;
     let paths: Vec<_> = outline
         .into_iter()
         .map(|drawing| OutlinePath { points: drawing.points.into_iter().map(|p| BoardPoint([p.x_nm, p.y_nm])).collect(), closed: drawing.closed })

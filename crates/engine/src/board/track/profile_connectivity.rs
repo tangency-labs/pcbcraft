@@ -6,10 +6,35 @@ use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 // Both exact comparisons and spatial-index visits are bounded. No partly connected result
-// escapes if the overall candidate cap, preparation cap, or cancellation is reached.
+// escapes if the overall candidate cap, per-pair work cap, preparation cap, or cancellation
+// is reached.
 const MAX_PAIR_VISITS: usize = 2_000_000;
 const MAX_OVERLAYS: usize = 4096;
 const PAIR_BATCH: usize = 2048;
+/// Total boundary comparisons one walk may spend across all candidate pairs. The kernel caps
+/// a single gap query at 4,194,304 edge pairs; this aggregate cap stops thousands of complex
+/// fragments from multiplying that per-query cap by the whole visit budget.
+const MAX_PAIR_WORK: usize = 1 << 28;
+
+/// Debit one candidate pair's worst-case comparison count from the shared work budget.
+/// Saturating multiplication keeps a degenerate count from wrapping into a cheap pass.
+fn charge_work(work: &mut usize, left: usize, right: usize) -> Result<(), String> {
+    let cost = left.saturating_mul(right).max(1);
+    *work = work.checked_sub(cost).ok_or("Profile connectivity exceeded its pair work budget")?;
+    Ok(())
+}
+
+/// A node's boundary complexity drives the worst-case cost of one gap query against it:
+/// resolved faces count every outer and hole edge, an analytic arc collapses to one operand,
+/// and an unresolved core counts its own edges.
+fn complexity(contour: &PadContour) -> Result<usize, String> {
+    if let Some(regions) = contour.resolved_regions() {
+        let boundaries = regions.boundaries().map_err(|error| format!("Cannot count conductor boundary edges: {error}"))?;
+        Ok(boundaries.iter().map(|boundary| boundary.outer.len() + boundary.holes.iter().map(Vec::len).sum::<usize>()).sum())
+    } else {
+        Ok(contour.edges().count().max(1))
+    }
+}
 
 /// A contact-only or numerically indistinguishable boundary may connect but cannot establish
 /// a positive-area path. Preserve it for refusing a negative result when it could matter.
@@ -120,6 +145,8 @@ fn connected_vias(
     }
     let mut overlays = MAX_OVERLAYS;
     let mut visits = MAX_PAIR_VISITS;
+    let edges: Vec<usize> = material.contours.iter().map(|(_, contour)| complexity(contour)).collect::<Result<_, _>>()?;
+    let mut pair_work = MAX_PAIR_WORK;
     for nodes in layers.values() {
         let shapes: Vec<_> = nodes.iter().map(|&index| CopperShape::Linear(material.contours[index].1.clone())).collect();
         let bounds = shapes.iter().map(CopperShape::bounds).collect();
@@ -138,6 +165,7 @@ fn connected_vias(
                     return Ok(false);
                 }
                 check()?;
+                charge_work(&mut pair_work, edges[nodes[i]], edges[nodes[j]])?;
                 let (CopperShape::Linear(a), CopperShape::Linear(b)) = (&builder.shapes[i], &builder.shapes[j]) else {
                     return Err("Profile connectivity must use prepared contours".to_owned());
                 };
@@ -216,6 +244,19 @@ mod tests {
         assert!(contact(&left, &corner, &mut budget).unwrap_err().contains("overlay budget"));
     }
 
+    /// Two fragments sharing a whole edge also have no pairwise area to certify, even though
+    /// that shared edge can lie in the interior of their union and carry a full-width crossing.
+    #[test]
+    fn a_shared_edge_between_fragments_is_not_definite_contact() {
+        let contour = |points| PadContour::from_regions(std::sync::Arc::new(Regions::polygon(points).unwrap()), Point { x_nm: 0, y_nm: 0 });
+        let left = contour(&[[-1_000_000, -1_000_000], [0, -1_000_000], [0, 1_000_000], [-1_000_000, 1_000_000]]);
+        let abutting = contour(&[[0, -1_000_000], [1_000_000, -1_000_000], [1_000_000, 1_000_000], [0, 1_000_000]]);
+        let overlapping = contour(&[[-10, -1_000_000], [1_000_000, -1_000_000], [1_000_000, 1_000_000], [-10, 1_000_000]]);
+        let mut budget = 2;
+        assert_eq!(contact(&left, &abutting, &mut budget).unwrap(), Contact::Possible);
+        assert_eq!(contact(&left, &overlapping, &mut budget).unwrap(), Contact::Definite);
+    }
+
     /// An arc endpoint carried inside a rectangular land either proves its whole round cap
     /// overlaps that land with positive area, or, when the cap straddles the land's boundary,
     /// stays an unproven contact. The same arc passing through the land is definite by gap.
@@ -284,5 +325,47 @@ mod tests {
         let results = connected_vias(material, || Ok(())).unwrap();
         assert_eq!(results.len(), VIAS);
         assert!(results.values().all(|answer| *answer == Some(false)), "a separated land must prove no pad contact");
+    }
+
+    /// The shared work budget debits each candidate pair by its operand edge product and
+    /// refuses, rather than wrapping, when a degenerate count saturates the multiplication.
+    #[test]
+    fn pair_work_charges_edge_products_and_refuses_on_exhaustion() {
+        let mut work = 100;
+        assert!(charge_work(&mut work, 5, 5).is_ok());
+        assert_eq!(work, 75);
+        assert!(charge_work(&mut work, 0, 9).is_ok());
+        assert_eq!(work, 74, "an empty complexity still costs one comparison");
+        assert_eq!(charge_work(&mut work, 10, 10).unwrap_err(), "Profile connectivity exceeded its pair work budget");
+        assert_eq!(work, 74, "a refused charge must not debit");
+        assert!(charge_work(&mut work, usize::MAX, usize::MAX).is_err(), "saturation must not wrap into a cheap pass");
+    }
+
+    /// A single pair of ~2,100-edge polygons exceeds the kernel's own per-query comparison
+    /// cap and fails closed before any comparison runs, rather than returning a verdict.
+    #[test]
+    fn one_oversized_pair_fails_closed_on_the_kernel_budget() {
+        // One sawtooth comb holds 234 vertices within the polygon limit; nine disjoint rows
+        // union into one face set of 2,106 boundary edges.
+        let comb = |offset: i64, row: i64| {
+            let mut points = vec![[offset, row * 1_000_000], [offset, row * 1_000_000 + 400_000]];
+            for tooth in 1..=231 {
+                let height = if tooth % 2 == 1 { 100_000 } else { 400_000 };
+                points.push([offset + tooth * 100_000, row * 1_000_000 + height]);
+            }
+            points.push([offset + 23_100_000, row * 1_000_000]);
+            Regions::polygon(&points).unwrap()
+        };
+        let face_set = |offset: i64| {
+            let rows: Vec<_> = (0..9).map(|row| comb(offset, row)).collect();
+            Regions::union_all(&rows).unwrap()
+        };
+        let (left, right) = (face_set(0), face_set(10_000_000));
+        let contour = |regions: Regions| PadContour::from_regions(std::sync::Arc::new(regions), Point { x_nm: 0, y_nm: 0 });
+        let (left, right) = (contour(left), contour(right));
+        assert!(left.bounds()[2] > right.bounds()[0] && right.bounds()[2] > left.bounds()[0], "the two sets must be real candidates");
+        let mut budget = 4;
+        let error = contact(&left, &right, &mut budget).unwrap_err();
+        assert!(error.contains("boundary comparison budget"), "{error}");
     }
 }

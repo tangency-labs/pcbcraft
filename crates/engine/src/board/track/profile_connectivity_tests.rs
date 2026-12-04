@@ -193,6 +193,53 @@ fn stock_connectivity_requires_real_plating_between_layers() {
     assert!(report(&session).unwrap_err().contains("intact plated land and bore"));
 }
 
+/// A bottom track that overshoots the board edge still connects the pad and via inside its
+/// surviving in-stock fragment: pruning every crossing primitive would answer wrong, and the
+/// ordinary edge violation stays a separate finding.
+#[test]
+fn a_track_overshooting_the_stock_still_connects_within_its_fragment() {
+    let (mut session, target, [_, _, _, bottom], net) = stock_fixture();
+    let board = target.board;
+    edit(&mut session, ADD_TRACKS, json!({"board":board,"layer":bottom,"points":[PAD_AT,point(35_000_000,8_000_000)],"width_nm":250_000}));
+    let net_target = json!({"kind":"persistent","project":target.project,"scope":{"kind":"board","id":board},"net":net});
+    edit(&mut session, ADD_VIA, json!({"board":board,"at":VIA_AT,"target":net_target,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    let view = session.project().unwrap().board_view(target).unwrap();
+    let via = view.vias()[0].id;
+    let report = super::profile_pad_connections(view, None, || Ok(())).unwrap();
+    assert_eq!(report[&via], Some(true), "the surviving fragment still carries pad to via");
+    let drc = session.execute(CHECK_DESIGN, &json!({"board":board})).unwrap();
+    assert_eq!(drc["design_check"]["counts"]["outside_board"], json!(1), "the overshoot stays an ordinary outline finding");
+}
+
+/// A via land wholly outside the stock proves no contact, while a land whose annular rim
+/// cannot be proved continuous, or that a neighboring opening may disturb, refuses outright.
+#[test]
+fn plated_lands_outside_stock_or_unprovably_annular_fail_closed() {
+    let place = |session: &mut Session, board: Uuid, at: Point, drill: i64| {
+        edit(session, ADD_VIA, json!({"board":board,"at":at,"via_diameter_nm":600_000,"via_drill_nm":drill}));
+    };
+    // A land wholly outside the 30 mm stock has no copper on any layer.
+    let (mut session, target, _, _) = stock_fixture();
+    place(&mut session, target.board, point(40_000_000, 8_000_000), 300_000);
+    let view = session.project().unwrap().board_view(target).unwrap();
+    let outside = view.vias().last().unwrap().id;
+    let report = super::profile_pad_connections(view, None, || Ok(())).unwrap();
+    assert_eq!(report[&outside], Some(false));
+
+    // A 0.599999 mm drill in a 0.6 mm land leaves a half-nanometre rim nobody can prove.
+    let (mut session, target, _, _) = stock_fixture();
+    place(&mut session, target.board, point(12_000_000, 15_000_000), 599_999);
+    let error = super::profile_pad_connections(session.project().unwrap().board_view(target).unwrap(), None, || Ok(())).unwrap_err();
+    assert!(error.contains("Cannot prove continuous copper around the bore"), "{error}");
+
+    // A second via whose bore ends one nanometre from the first land may disturb its plating.
+    let (mut session, target, _, _) = stock_fixture();
+    place(&mut session, target.board, point(12_000_000, 15_000_000), 300_000);
+    place(&mut session, target.board, point(12_450_001, 15_000_000), 300_000);
+    let error = super::profile_pad_connections(session.project().unwrap().board_view(target).unwrap(), None, || Ok(())).unwrap_err();
+    assert!(error.contains("may disturb the plated land"), "{error}");
+}
+
 /// A diamond meeting both track rims at points does not prove the positive-width neck seen
 /// when the diamond is slightly shorter. Extending it severs the track unambiguously.
 #[test]
@@ -215,7 +262,7 @@ fn stock_connectivity_around_cutter_tips_needs_a_neck() {
         match tip {
             80_000 => assert_eq!(observed.unwrap(), Some(true)),
             120_000 => assert_eq!(observed.unwrap(), Some(false)),
-            _ => assert_ne!(observed.ok(), Some(Some(true)), "point pinch is not definite copper"),
+            _ => assert_eq!(observed.unwrap(), None, "a point pinch is boundary ambiguity, not a verdict"),
         }
     }
 }
