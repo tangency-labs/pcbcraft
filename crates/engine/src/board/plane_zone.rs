@@ -66,7 +66,8 @@ pub struct PlaneZoneChange {
 
 impl PlaneZonePlan {
     /// Resolve one layer's explicit active default and valid stock. A new whole-board zone needs
-    /// a layer without authored zones; an exact existing match is safe because it changes nothing.
+    /// an empty layer and the ordinary zone edit's geometry support. An exact existing match
+    /// changes nothing and does not require an arc-free board.
     fn on_board(view: BoardView<'_>, layer: Uuid, options: Options) -> Result<Self, CommandError> {
         if !view.setup().is_some_and(|setup| setup.copper_stack().any(|copper| copper.layer == layer)) {
             return Err(CommandError::InvalidParams("Choose a copper layer on this board.".into()));
@@ -123,6 +124,7 @@ impl PlaneZonePlan {
                 "Cannot generate a full-board zone on a layer that already has copper zones. In Layout, use Place → Zone to draw the intended regions, or edit ordinary zones with explicit boundaries or holes.{properties} Existing zones: {ids}."
             )));
         }
+        view.require_no_arcs().map_err(CommandError::Unavailable)?;
         zones::validate_addition_capacity(view.zones(), points.len()).map_err(CommandError::InvalidParams)?;
         Ok(plan)
     }

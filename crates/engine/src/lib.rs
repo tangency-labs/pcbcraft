@@ -4904,8 +4904,9 @@ impl Session {
     /// settings, and placements with their references and positions). Track capacity reads the
     /// arc-aware copper presentation, which accounts for circular arcs, so it also runs on arc
     /// boards; design checking, zone refill, removal and status support circular tracks the
-    /// same way. Those geometry operations still refuse active teardrops. Reference inspection
-    /// observes completed fill or a known empty layer, without interpreting unrelated copper.
+    /// same way. Plane-zone review checks arcs only when its plan would create copper intent.
+    /// Those geometry operations still refuse active teardrops. Reference inspection observes
+    /// completed fill or a known empty layer, without interpreting unrelated copper.
     /// Fabrication checks its copper support in the writer because a configured run can leave copper out.
     fn validate_project_command(&self, id: &str, params: &Value) -> Result<(), CommandError> {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
@@ -4924,6 +4925,8 @@ impl Session {
             && !matches!(
                 id,
                 board::arc::SET_ARCS
+                    | board::plane_zone::PREVIEW_PLANE_ZONE
+                    | board::plane_zone::APPLY_PLANE_ZONE
                     | CHECK_DESIGN
                     | REFILL_ZONES
                     | UNFILL_ZONES

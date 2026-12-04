@@ -378,6 +378,57 @@ fn named_plane_review_is_read_only_and_creation_matches_the_command() {
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
+/// The actual Board Setup action confirms an exact existing zone on a board with an
+/// off-layer arc, but a new-zone action is not shown for the other saved layer.
+#[test]
+fn named_plane_review_confirms_existing_zone_with_a_remote_arc() {
+    use pcbcraft_engine::board::arc::SET_ARCS;
+
+    let (mut h, f) = fixture(1600.);
+    let board = f.board;
+    let [top, existing, empty, _] = f.layers;
+    let setup = h.state().session.project().unwrap().board_setup().unwrap().clone();
+    let revision = h.state().session.revision();
+    rpc(&mut h, SET_BOARD_SETUP, json!({"board":board,"expected_revision":revision,"setup":setup,"reference_intent":{"plane_defaults":[{"layer":existing,"net":f.ground},{"layer":empty,"net":f.ground}]}})).unwrap();
+    let args = |revision| json!({"board":board,"layer":existing,"expected_revision":revision});
+    let mut create = args(h.state().session.revision());
+    let review = rpc(&mut h, PREVIEW_PLANE_ZONE, create.clone()).unwrap();
+    create["acceptance"] = review["acceptance"].clone();
+    let created = rpc(&mut h, APPLY_PLANE_ZONE, create).unwrap();
+    assert_eq!(created["created"], true);
+    let zone = &created["zone"];
+    let revision = h.state().session.revision();
+    rpc(&mut h, SET_ARCS, json!({"board":board,"expected_revision":revision,"arcs":[{"id":Uuid::from_u128(0x26338),"layer":top,"width_nm":200000,"direction":"clockwise","center":{"x_nm":18000000,"y_nm":8000000},"start":{"x_nm":19000000,"y_nm":8000000},"end":{"x_nm":18000000,"y_nm":9000000}}]})).unwrap();
+    let session = &h.state().session;
+    let revision = session.revision();
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    let mut confirm = args(revision);
+    let review = rpc(&mut h, PREVIEW_PLANE_ZONE, confirm.clone()).unwrap();
+    assert_eq!(&review["plan"]["existing_zone"], zone);
+    confirm["acceptance"] = review["acceptance"].clone();
+    let confirmed = rpc(&mut h, APPLY_PLANE_ZONE, confirm).unwrap();
+    assert_eq!(confirmed["created"], false);
+    assert_eq!(&confirmed["zone"], zone);
+    h.run();
+
+    open(&mut h);
+    named(&mut h, &format!("{REF}:tab:generate"));
+    let layer = format!("{REF}:generate:layer");
+    let preview = format!("{REF}:generate:preview");
+    let confirm = format!("{REF}:generate:create");
+    select(&mut h, &layer, empty);
+    named(&mut h, &preview);
+    assert!(handles(&mut h, &confirm).is_empty());
+    assert!(matches!(&h.state().dialog, Dialog::BoardSetup(edit) if edit.error.as_deref().is_some_and(|error| error.contains("circular copper"))));
+    select(&mut h, &layer, existing);
+    named(&mut h, &preview);
+    h.get_by_label("Confirm existing zone");
+    named(&mut h, &confirm);
+    h.get_by_label("The reviewed zone already exists. No change made.");
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
 /// A named default change must not retarget either region on an already split Mixed layer.
 /// GUI and direct live MCP refuse both authored blockers, but can confirm an exact existing zone.
 #[test]

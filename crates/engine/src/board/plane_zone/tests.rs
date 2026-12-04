@@ -124,6 +124,72 @@ fn reviewed_replay_uses_ordinary_fill_history_and_native_reopen() {
     assert_eq!(view(&s).zones().len(), 1);
 }
 
+/// A distant arc does not invalidate an exact authored match. It does not grant this
+/// generator permission to write a new zone, or let Apply reuse a stale review.
+#[test]
+fn circular_board_confirms_an_exact_existing_zone_without_editing() {
+    use crate::board::arc::{SET_ARCS, UNSUPPORTED};
+
+    let (mut s, layer, _, _) = fixture();
+    let [_, other]: [Uuid; 2] = copper_layers(&s).try_into().unwrap();
+    drawing(&mut s, &STOCK, true);
+    let board = view(&s).target.board;
+    let options = Options { connection: Connection::Solid, ..Options::default() };
+    let args = params(&s, layer, options.clone());
+    let create = preview(&mut s, &args);
+    let original = accept(&mut s, args, &create);
+    assert!(original.created);
+    let mut stale = params(&s, layer, options.clone());
+    let before_arc = preview(&mut s, &stale);
+    stale["acceptance"] = json!(before_arc.acceptance);
+    let empty_before_arc = params(&s, other, options.clone());
+    let would_create = preview(&mut s, &empty_before_arc);
+    assert!(would_create.plan.existing_zone.is_none());
+    s.execute(
+        SET_ARCS,
+        &json!({"board":board,"expected_revision":s.revision(),"arcs":[{
+            "id":Uuid::from_u128(0x26338), "layer":other,"width_nm":200_000,"direction":"clockwise",
+            "center":{"x_nm":20_000_000,"y_nm":30_000_000},"start":{"x_nm":21_000_000,"y_nm":30_000_000},"end":{"x_nm":20_000_000,"y_nm":31_000_000}
+        }]}),
+    )
+    .unwrap();
+    assert_eq!(view(&s).arc_tracks().len(), 1);
+    let fill = s.execute(REFILL_ZONES, &json!({"board":board})).unwrap();
+    assert_eq!(fill["zone_fill"]["result"]["state"], "ready", "{fill}");
+    let (stamp, retained) = view(&s).completed_zone_fill().unwrap();
+    let snapshot = s.snapshot().unwrap();
+    let bytes = encode_documents(snapshot.clone()).unwrap();
+    let revision = s.revision();
+    let history = (s.undo.len(), s.redo.len());
+
+    let args = params(&s, layer, options.clone());
+    let exact = preview(&mut s, &args);
+    assert_eq!(exact.plan, before_arc.plan);
+    assert_eq!(exact.plan.existing_zone, Some(original.zone));
+    assert_ne!(exact.acceptance, before_arc.acceptance);
+    assert!(matches!(refuses(&mut s, APPLY_PLANE_ZONE, &stale), CommandError::StaleRevision { .. }));
+    stale["expected_revision"] = json!(revision);
+    assert!(refuses(&mut s, APPLY_PLANE_ZONE, &stale).to_string().contains("Preview again"));
+    assert_eq!(
+        accept(&mut s, args, &exact),
+        PlaneZoneChange { revision, zone: original.zone, created: false, fill_state: PlaneZoneFillState::Ready }
+    );
+
+    let mismatch = params(&s, layer, Options { priority: options.priority + 1, ..options.clone() });
+    assert!(refuses(&mut s, PREVIEW_PLANE_ZONE, &mismatch).to_string().contains(&original.zone.to_string()));
+    let mut empty = params(&s, other, options);
+    assert!(matches!(refuses(&mut s, PREVIEW_PLANE_ZONE, &empty), CommandError::Unavailable(reason) if reason == UNSUPPORTED));
+    empty["acceptance"] = json!(would_create.acceptance);
+    assert!(matches!(refuses(&mut s, APPLY_PLANE_ZONE, &empty), CommandError::Unavailable(reason) if reason == UNSUPPORTED));
+    assert_eq!(s.revision(), revision);
+    assert_eq!((s.undo.len(), s.redo.len()), history);
+    assert!(Arc::ptr_eq(&s.snapshot().unwrap(), &snapshot));
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
+    let (generation, current) = view(&s).completed_zone_fill().unwrap();
+    assert_eq!(generation, stamp);
+    assert!(Arc::ptr_eq(&current, &retained));
+}
+
 /// Expanding stock changes edge clipping, not the generated zone's authored envelope.
 /// Explicitly resizing the zone covers the outboard track; a same-bounds notch then clips
 /// that fill without changing the zone or making a reviewed generation necessary.
