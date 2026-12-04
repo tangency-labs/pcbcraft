@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Publish the current main commit's checksummed desktop artifacts as Nightly.
+# Publish checksummed desktop artifacts without moving the Nightly tag backward.
 set -euo pipefail
 shopt -s nullglob
 
@@ -9,15 +9,6 @@ release_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/nightly"
 
 report_publication() {
     printf '%s\n' "$1" | tee -a "$GITHUB_STEP_SUMMARY"
-}
-
-current_main() {
-    local main_sha
-    main_sha="$(gh api "$repo/git/ref/heads/main" --jq '.object.sha')" || exit 1
-    if [[ "$main_sha" != "$GITHUB_SHA" ]]; then
-        report_publication "Nightly was not published because \`main\` advanced beyond \`$GITHUB_SHA\`."
-        return 1
-    fi
 }
 
 collect() {
@@ -36,13 +27,6 @@ collect() {
     done
 }
 
-current_main || exit 0
-mkdir nightly-assets
-collect linux-x86_64 'pcbcraft-*-linux-x86_64.tar.gz' 'pcbcraft-*-linux-x86_64.deb' 'pcbcraft-*-linux-x86_64.rpm'
-collect windows-x64 'pcbcraft-*-windows-x64.zip'
-collect macos-aarch64 'pcbcraft-*-macos-aarch64.dmg'
-(cd nightly-assets && sha256sum -- * > "$prefix-SHA256SUMS.txt")
-
 release="$(gh api --paginate "$repo/releases?per_page=100" --jq '.[] | select(.tag_name == "nightly")' |
     jq -cs 'if length > 1 then error("Multiple releases use the nightly tag") else .[0] // {} end')"
 if [[ "$release" != '{}' ]]; then
@@ -59,6 +43,29 @@ if [[ "$release" == '{}' && -n "$tag_sha" && "$tag_sha" != "$GITHUB_SHA" ]]; the
     exit 1
 fi
 
+# The publish job is serialized. A retry at the same commit can repair a release
+# whose tag moved before its notes were updated.
+if [[ -n "$tag_sha" && "$tag_sha" != "$GITHUB_SHA" ]]; then
+    ordering="$(gh api "$repo/compare/$tag_sha...$GITHUB_SHA?per_page=1" --jq '.status')"
+    case "$ordering" in
+        ahead) ;;
+        behind)
+            report_publication "Nightly was not published because the [rolling prerelease]($release_url) already points to the newer commit \`$tag_sha\`."
+            exit 0
+            ;;
+        *)
+            echo "Cannot advance Nightly from $tag_sha to $GITHUB_SHA (GitHub comparison: $ordering)." >&2
+            exit 1
+            ;;
+    esac
+fi
+
+mkdir nightly-assets
+collect linux-x86_64 'pcbcraft-*-linux-x86_64.AppImage' 'pcbcraft-*-linux-x86_64.tar.gz' 'pcbcraft-*-linux-x86_64.deb' 'pcbcraft-*-linux-x86_64.rpm'
+collect windows-x64 'pcbcraft-*-windows-x64.zip'
+collect macos-aarch64 'pcbcraft-*-macos-aarch64.dmg'
+(cd nightly-assets && sha256sum -- * > "$prefix-SHA256SUMS.txt")
+
 {
     printf 'Desktop packages built from commit `%s` on `main`.\n\n' "$GITHUB_SHA"
     printf '[Nightly workflow run](%s/%s/actions/runs/%s)\n\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
@@ -68,7 +75,6 @@ fi
     done
 } > nightly-notes.md
 
-current_main || exit 0
 if [[ "$release" == '{}' ]]; then
     target=(--verify-tag)
     if [[ -z "$tag_sha" ]]; then
@@ -82,11 +88,10 @@ fi
 
 # Keep the previous downloads intact until all replacement files are uploaded.
 gh release upload nightly --repo "$GITHUB_REPOSITORY" nightly-assets/*
-current_main || exit 0
 if [[ -z "$tag_sha" ]]; then
     gh api "$repo/git/refs" -f ref=refs/tags/nightly -f sha="$GITHUB_SHA" > /dev/null
 elif [[ "$tag_sha" != "$GITHUB_SHA" ]]; then
-    gh api --method PATCH "$repo/git/refs/tags/nightly" -f sha="$GITHUB_SHA" -F force=true > /dev/null
+    gh api --method PATCH "$repo/git/refs/tags/nightly" -f sha="$GITHUB_SHA" -F force=false > /dev/null
 fi
 
 gh release edit nightly --repo "$GITHUB_REPOSITORY" --draft=false --prerelease --latest=false \

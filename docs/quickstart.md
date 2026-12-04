@@ -478,7 +478,8 @@ extends a little beyond its markers, so leave some space around them when
 dragging left to right. Hold Shift to add to the current selection,
 or Ctrl/Command to toggle footprints in or out of it. If nothing can be selected,
 check the **Selection filters** card described below; **Reset** enables every
-object type again.
+object type again. When a click or box reaches only objects the filters leave
+out, the status bar says so, with a **Reset filters** button that does the same.
 To keep the schematic visible, click the split icon inside the PCB layout card
 (tooltip: **Open PCB layout beside current view**). On desktop, the adjacent
 window icon opens the board directly in another native window; repeat it to open
@@ -491,8 +492,10 @@ Both workspaces use the same **Browser**, with **Sheets** and **Boards** under t
 project. Ordinary clicks stay in the current workspace: document rows from the
 other workspace expand or collapse for inspection. To switch from a Browser row,
 right-click and choose **Open in Schematic** or **Open in PCB layout**. Object
-rows select and center within their workspace; their **Show in…** context action
-explicitly opens another workspace. The workspace picker remains available.
+rows select and center within their workspace. On symbol, net and footprint rows, a
+double click or the **Zoom to Selection** context action also frames the object (a net
+row frames one of its wires, if the net has a wire on the sheet). Their **Show in…** context action explicitly opens another
+workspace. The workspace picker remains available.
 In the board workspace, Properties shows its stored reference, value, definition
 and unit-aware coordinate readouts.
 
@@ -770,7 +773,11 @@ without changing the revision or Undo history. See the [JSON netlist guide](form
 for accepted-board files, net identity and input limits.
 
 For the new layer/stackup foundation, use `describe_command` with
-`pcb.initialize_board_setup` and `pcb.set_board_setup`. On a project with no
+`pcb.initialize_board_setup` and `pcb.set_board_setup`. A board made by
+`pcb.create_board` without `setup` has no copper layers yet, and its reply's
+`next` field names `pcb.initialize_board_setup`; initialize before adding tracks,
+zones or footprints that require a stackup. Existing technical layers, such as Board Outline, keep their
+IDs. On a project with no
 footprints, initialize with any even `copper_layers` from 2 through 64 and the current
 `expected_revision`. With existing footprints, also pass
 `resolve_existing_footprints: true` to explicitly adopt front/all-copper pad

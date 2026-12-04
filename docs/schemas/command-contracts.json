@@ -12066,6 +12066,14 @@
         "type": "object"
       }
     },
+    "schematic.check_overlaps": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
     "schematic.clean_up_wires": {
       "params": {
         "additionalProperties": false,
@@ -15932,6 +15940,34 @@
       "scope": "window"
     },
     "app.library_delete_part": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "phase": {
+            "enum": [
+              "prepare",
+              "confirm",
+              "cancel"
+            ],
+            "type": "string"
+          },
+          "token": {
+            "maxLength": 512,
+            "type": "string"
+          },
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "view"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "app.library_delete_symbol": {
       "params": {
         "additionalProperties": false,
         "properties": {

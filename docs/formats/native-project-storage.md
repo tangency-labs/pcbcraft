@@ -365,6 +365,17 @@ same historical records.
 
 ### Current board records
 
+Boards with a board-local pad override that lists
+[windowed paste openings](../libraries/footprint-schema-v14.md#windowed-paste-openings)
+use `pcbcraft-board/67`. The override's `pad_stack` carries
+`mounting_paste_openings` or `opposite_paste_openings` with the same rules as
+a `pcbcraft-footprint/15` definition. Format 67 also accepts every format 66
+record. A board whose overrides list no openings keeps its earlier format, an
+older board header that carries a list is refused, and format 67 without one
+is refused. Pinned footprints keep their own format, so a library footprint
+with windows is stored as `pcbcraft-footprint/15` without changing the board
+format.
+
 Boards with board-owned copper net assignments use `pcbcraft-board/66`. The
 `local_nets` array declares a positive numeric net ID and its display name, then
 assigns nets to existing board-owned pads by placement and pad number or to
@@ -1496,6 +1507,14 @@ manifest, and their asset filenames still authenticate the payload bytes.
 A present manifest is authoritative. Missing parts, unlisted files, duplicate
 claims, malformed manifests, unknown versions and size/digest mismatches fail
 the open. A broken manifest never falls back to manifest-less loading.
+A ZIP whose manifest names no PCBCraft container format, such as a fabrication
+output ZIP, or that has no `project.json` at its top level or in one top-level
+folder, is refused with a message that starts "This ZIP is not a PCBCraft
+project" and names what is missing. When a manifest at the top level, or alone
+in one top-level folder, names the PCBCraft container format but `project.json`
+is missing, the project is damaged instead: the message says "This PCBCraft
+project is incomplete" and names the missing file, such as
+`my-board/project.json`.
 
 A hand-zipped project **without a manifest** is accepted when it contains exactly
 a valid project layout. An optional single top-level folder, such as

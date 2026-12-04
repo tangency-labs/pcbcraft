@@ -32,6 +32,7 @@ original formats and addresses.
 | Footprint definition with per-layer pad stacks | `pcbcraft-footprint/9` | [Format 9 schema](../schemas/footprint-v9.schema.json) |
 | Footprint definition with polygon pads | `pcbcraft-footprint/10` | [Format 10 schema](../schemas/footprint-v10.schema.json) |
 | Footprint definition with user-layer artwork | `pcbcraft-footprint/14` | [Format 14 schema](../schemas/footprint-v14.schema.json) |
+| Format 14 definition with windowed paste openings | `pcbcraft-footprint/15` | [Format 15 schema](../schemas/footprint-v15.schema.json) |
 | Physical placement inside a board | Enclosing `pcbcraft-board/15` | [Placement schema](../schemas/footprint-placement-v15.schema.json) |
 
 The schemas use [JSON Schema Draft 2020-12](https://json-schema.org/draft/2020-12/json-schema-core).
@@ -411,7 +412,9 @@ Mask and paste each accept independent mounting-face and opposite-face
 openings. An omitted opening closes the derived aperture, and an unspecified
 opening uses the usual pad-derived geometry. PCB Layout uses board-local Pad
 Properties overrides keyed by the placed footprint and pad number. Footprint
-Editor changes define reusable defaults.
+Editor changes define reusable defaults. Several paste openings on one face,
+for a windowed thermal-pad stencil, need format 15; see
+[windowed paste openings](footprint-schema-v14.md#windowed-paste-openings).
 
 ## Semantic validation
 

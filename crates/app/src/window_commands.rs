@@ -700,6 +700,26 @@ mod live {
             ],
         },
         WindowCommand {
+            id: "app.library_delete_symbol",
+            title: "Delete Library Symbol",
+            summary: "Prepare deletion of all revisions of a selected symbol in a writable folder. Parts in loaded libraries that use it block deletion; libraries that are not loaded cannot be checked. Inspect the token, then explicitly confirm; project pins, parts and footprints are retained.",
+            params: &[
+                VIEW,
+                Param {
+                    name: "phase",
+                    summary: "Prepare, confirm the reviewed token, or cancel without deleting",
+                    required: false,
+                    kind: Kind::Choice(&["prepare", "confirm", "cancel"]),
+                },
+                Param {
+                    name: "token",
+                    summary: "Exact confirmation token from inspect_editor.library_item_deletion",
+                    required: false,
+                    kind: Kind::Query,
+                },
+            ],
+        },
+        WindowCommand {
             id: "app.library_browse",
             title: "Browse Library",
             summary: "Browse registered sources or exact project pins without changing project revision/history. Inspect its selection through inspect_editor.",
@@ -2016,7 +2036,10 @@ mod live {
                 self.bind_editor_host(self.views.main);
                 return result;
             }
-            if matches!(id, "app.library_source" | "app.library_browse" | "app.library_catalog_edit" | "app.library_delete_part") {
+            if matches!(
+                id,
+                "app.library_source" | "app.library_browse" | "app.library_catalog_edit" | "app.library_delete_part" | "app.library_delete_symbol"
+            ) {
                 return self.library_workspace_command(ctx, id, params);
             }
             if id.starts_with("app.part_") {
@@ -2360,7 +2383,11 @@ mod live {
                 ("view.open_sheet", Some((view, _)), _) => {
                     let project = self.session.project().ok_or("no project is open")?;
                     let sheet = project.resolve_sheet(params["sheet"].as_str()).map_err(|e| e.to_string())?;
-                    self.apply_browser_action(view, crate::project_browser::Action::OpenDocument(crate::editor_view::DocumentTarget::Sheet(sheet)));
+                    self.apply_browser_action(
+                        ctx,
+                        view,
+                        crate::project_browser::Action::OpenDocument(crate::editor_view::DocumentTarget::Sheet(sheet)),
+                    );
                 }
                 ("view.set_workspace", Some((view, _)), _) => {
                     let workspace = if params["workspace"].as_str() == Some("board") { Workspace::Board } else { Workspace::Schematic };

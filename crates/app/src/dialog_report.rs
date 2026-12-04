@@ -144,6 +144,10 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::AddLibrary(_) => (ADD_LIBRARY, None, None),
         Dialog::DeleteLibrary(_) => ("delete_library", Some("Delete library"), fixed(dialog_target!("delete_library", "cancel"))),
         #[cfg(not(target_arch = "wasm32"))]
+        Dialog::DeleteLibraryItem(draft) if draft.command() == "app.library_delete_symbol" => {
+            ("delete_library_item", Some("Delete symbol"), fixed("delete_library_symbol:cancel"))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         Dialog::DeleteLibraryItem(_) => ("delete_library_item", Some("Delete part"), fixed("delete_library_part:cancel")),
         Dialog::NativePart(_) => ("part_selection", Some("Part selection"), fixed("native_part_selection:cancel")),
         Dialog::PasteOptions(_) => ("paste_options", Some("Paste Options"), fixed(dialog_target!("paste_options", "cancel"))),
@@ -205,6 +209,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::Preferences(_) => ("preferences", Some("Preferences"), fixed("preferences:cancel")),
         #[cfg(not(target_arch = "wasm32"))]
         Dialog::Agent { .. } => ("agent", None, fixed(dialog_target!("agent", "cancel"))),
+        Dialog::Updates => ("updates", Some(crate::desktop_update::TITLE), fixed(crate::desktop_update::CLOSE)),
         Dialog::About => ("about", Some("About PCBCraft"), fixed(dialog_target!("about", "close"))),
     })
 }
@@ -321,7 +326,7 @@ mod tests {
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::KiCadImport(crate::kicad_import_ui::Status::Loading) => Checked::FileJob,
             #[cfg(not(target_arch = "wasm32"))]
-            Dialog::KiCadImport(_) | Dialog::ArchiveFolder { .. } | Dialog::LocalMcp { .. } => Checked::Constructed,
+            Dialog::KiCadImport(_) | Dialog::ArchiveFolder { .. } | Dialog::LocalMcp { .. } | Dialog::Updates => Checked::Constructed,
             Dialog::Preferences(_)
             | Dialog::ComponentTable(_)
             | Dialog::NoConnects(_)
@@ -380,6 +385,7 @@ mod tests {
             Dialog::NewLibrary(Default::default()),
             Dialog::Report(Box::default()),
         ];
+        dialogs.push(Dialog::Updates);
         #[cfg(not(target_arch = "wasm32"))]
         dialogs.extend([
             Dialog::KiCadImport(crate::kicad_import_ui::Status::Failed("Unreadable file".into())),

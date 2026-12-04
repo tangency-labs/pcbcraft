@@ -210,6 +210,8 @@ fn overrides(pad: &RectPad) -> [Option<&LayerFeature>; 4] {
 /// Refuse over-budget replies without returning a partial result, even for a single pad.
 /// Refuse layer-specific copper, and any pad stack on a board without a copper stackup, since
 /// Apply could not encode it; the refusal names Board Setup.
+/// Refuse a revision with separate paste openings on either side: the comparison cannot yet
+/// describe a change to them, so preview and Apply both say so rather than report no change.
 pub(crate) fn compare<'a>(
     board: &Board,
     placement: &Footprint,
@@ -217,6 +219,11 @@ pub(crate) fn compare<'a>(
     candidate: &'a FootprintDefinition,
     pad_filter: Option<&str>,
 ) -> Result<Delta<'a>, CommandError> {
+    if [pinned, candidate].into_iter().flat_map(|definition| &definition.pads).any(RectPad::has_paste_openings) {
+        return Err(CommandError::Unavailable(
+            "Footprint revision review does not yet support pads with separate paste openings (paste windows).".into(),
+        ));
+    }
     if [pinned, candidate].into_iter().flat_map(|definition| &definition.pads).any(has_layer_specific_copper) {
         return Err(CommandError::Unavailable("Footprint replacement review does not yet support pads with layer-specific copper.".into()));
     }
