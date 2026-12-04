@@ -1172,6 +1172,15 @@ pub fn layer_choice<T: Copy + PartialEq>(ui: &mut Ui, label: &str, value: &mut T
     let selected = options.iter().find(|(option, _, _)| option == value);
     let selected_name = selected.map_or("Layer", |(_, name, _)| *name);
     let mut response = solidcraft_ui_kit::bounded_dropdown_menu(ui, label, "", ui.available_width(), |ui| {
+        // The toolkit caps the popup at the trigger width; widen it to the longest row, within the
+        // viewport, so a long authored name is not cut in the open list.
+        let longest = options.iter().map(|(_, name, _)| ui.painter().layout_job(layer_choice_label(ui, name)).size().x).fold(0.0_f32, f32::max);
+        let room = (ui.ctx().content_rect().width() - Tokens::get().space_24 * 2.0).max(0.0);
+        let row_width = (longest + ui.spacing().button_padding.x * 2.0).min(room);
+        if row_width > ui.max_rect().width() {
+            ui.set_max_width(row_width);
+            ui.set_min_width(row_width);
+        }
         describe_scroll_viewport(ui);
         for (option, name, color) in options {
             let text = layer_choice_label(ui, name);
@@ -1185,6 +1194,9 @@ pub fn layer_choice<T: Copy + PartialEq>(ui: &mut Ui, label: &str, value: &mut T
     let mut text = layer_choice_label(ui, selected_name);
     text.wrap.max_width = (text_rect.width() - t.space_24).max(0.0);
     text.wrap.max_rows = 1;
+    // Elide within a word too: a one-word name wider than the field ("Bottom") would otherwise
+    // wrap whole onto the cut-off second row and leave the visible row empty.
+    text.wrap.break_anywhere = true;
     let galley = ui.painter().layout_job(text);
     ui.painter().with_clip_rect(text_rect).galley(pos2(text_rect.left(), text_rect.center().y - galley.size().y / 2.0), galley, t.text);
     if let Some((_, _, color)) = selected {
@@ -1225,8 +1237,21 @@ fn layer_choice_patch(ui: &Ui, rect: Rect, color: Color32) {
 /// Compact fields place the caption above the control for a wrapping persistent settings row.
 /// The caption uses the rendered control's center, including any host-imposed size constraints.
 pub fn ribbon_field(ui: &mut Ui, title: &str, compact: bool, add: impl FnOnce(&mut Ui) -> Response) -> Response {
+    ribbon_field_with_extra_width(ui, title, compact, 0.0, add)
+}
+
+/// A [`ribbon_field`] widened by `extra_controls` control heights, for a field whose control
+/// shares its slot with a companion button or shows long names, such as the active layer
+/// picker beside its **Color…** button. Negative values are treated as zero.
+pub fn ribbon_field_with_extra_width(
+    ui: &mut Ui,
+    title: &str,
+    compact: bool,
+    extra_controls: f32,
+    add: impl FnOnce(&mut Ui) -> Response,
+) -> Response {
     let t = Tokens::get();
-    let width = t.control_height * if compact { 5.5 } else { 6.0 };
+    let width = t.control_height * (if compact { 5.5 } else { 6.0 } + extra_controls.max(0.0));
     let height =
         if compact { t.control_height + t.font_small + t.space_8 } else { RIBBON_TOOL_HEIGHT + RIBBON_CAPTION_GAP + t.font_small + t.space_4 };
     let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
