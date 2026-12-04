@@ -161,6 +161,30 @@ pub fn form_button(ui: &mut Ui, enabled: bool, label: &str, handle: impl Into<St
     response
 }
 
+/// A square, control-height button filled with `color`, for a "change this colour" action
+/// beside the thing it colours. `label` stays its accessible name and its live MCP handle
+/// (`button:{label}`, as [`bounded_button`] publishes), so it can replace a text button without
+/// changing its automation target. Callers add their own hover text.
+pub fn swatch_button(ui: &mut Ui, enabled: bool, label: &str, color: egui::Color32) -> Response {
+    let t = crate::Tokens::get();
+    let side = t.control_height.min(ui.available_width().max(0.0));
+    let (_, rect) = ui.allocate_space(egui::vec2(side, t.control_height));
+    ui.push_id(label, |ui| {
+        ui.add_enabled_ui(enabled, |ui| {
+            let response = kit::button_at(ui, "swatch", rect, "", Button::Normal);
+            let patch = rect.shrink(t.space_6);
+            let fill = if enabled { color } else { color.gamma_multiply(0.4) };
+            ui.painter().rect_filled(patch, t.space_2 as u8, fill);
+            ui.painter().rect_stroke(patch, t.space_2 as u8, egui::Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+            crate::automation::publish(ui, &response, format!("button:{label}"));
+            response
+        })
+        .inner
+    })
+    .inner
+}
+
 /// Width-bounded command field with full accessible text; long labels truncate visually.
 pub fn bounded_button(ui: &mut Ui, id: impl egui::AsIdSalt, label: &str, width: f32, enabled: bool) -> Response {
     ui.push_id(id, |ui| {
