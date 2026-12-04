@@ -853,10 +853,9 @@ fn first_picked(h: &mut Harness<'static, PcbApp>, points: impl IntoIterator<Item
     panic!("no point picked");
 }
 
-/// With Footprints off, a click on a footprint's reference label, outside its body, names
-/// Footprints like a click on the body does.
-#[test]
-fn a_click_on_a_filtered_out_footprint_reference_label_says_so() {
+/// The board fixture with the footprint's reference label moved above its body, and the screen
+/// point where a plain click with every filter on selects only that label.
+fn labelled_board() -> (Harness<'static, PcbApp>, egui::Pos2) {
     let mut h = board_fixture();
     let board = h.state().session.project().and_then(|p| p.board_target()).map(|target| target.board);
     let footprint = h.state().session.project().and_then(|p| p.boards().next()).and_then(|b| b.footprints().next()).map(|f| f.id);
@@ -872,10 +871,75 @@ fn a_click_on_a_filtered_out_footprint_reference_label_says_so() {
     let label = first_picked(&mut h, (0..30).map(|step| egui::pos2(origin.x, top.y + 12. - 3. * step as f32)), |app| {
         app.views.active.board.reference.selected.is_some() && app.views.active.board.selection.is_empty()
     });
+    (h, label)
+}
+
+/// Press and release the primary button at `point` while `modifiers` are held.
+fn modified_click(h: &mut Harness<'_, PcbApp>, point: egui::Pos2, modifiers: Modifiers) {
+    h.event(egui::Event::ModifiersChanged(modifiers));
+    h.event(egui::Event::PointerMoved(point));
+    h.run();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: point, button: egui::PointerButton::Primary, pressed, modifiers });
+        h.run();
+    }
+    h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+    h.run();
+}
+
+/// With Footprints off, a click on a footprint's reference label, outside its body, names
+/// Footprints like a click on the body does.
+#[test]
+fn a_click_on_a_filtered_out_footprint_reference_label_says_so() {
+    let (mut h, label) = labelled_board();
     click(&mut h, "Select footprints");
     click_canvas_at(&mut h, label);
     assert!(h.state().views.active.board.reference.selected.is_none());
     assert!(shows_hint(&h, "Selection filters exclude footprints"));
+}
+
+/// Shift and Ctrl/Command clicks never pick a reference label, so with Footprints off the same
+/// clicks name no filter; a plain click on the label still does.
+#[test]
+fn a_modified_click_on_a_filtered_out_reference_label_follows_the_label_pick_rules() {
+    let (mut h, label) = labelled_board();
+    for modifiers in [Modifiers::SHIFT, Modifiers::COMMAND] {
+        modified_click(&mut h, label, modifiers);
+        let board = &h.state().views.active.board;
+        assert!(board.reference.selected.is_none() && board.selection.is_empty(), "{modifiers:?} does not pick the label");
+    }
+    click(&mut h, "Select footprints");
+    for modifiers in [Modifiers::SHIFT, Modifiers::COMMAND] {
+        modified_click(&mut h, label, modifiers);
+        assert!(!shows_any_hint(&h), "{modifiers:?} reached nothing a filter excludes: {:?}", h.state().views.active.board.filter_hint);
+    }
+    click_canvas_at(&mut h, label);
+    assert!(shows_hint(&h, "Selection filters exclude footprints"));
+}
+
+/// In a 760-point window a long project name and the hint truncate before Reset filters, which
+/// stays whole inside the status bar, clear of the grid control, and answers a real pointer click.
+#[test]
+fn reset_filters_stays_reachable_in_a_crowded_status_bar() {
+    let mut h = board_fixture();
+    h.state_mut().run("project.rename", &json!({"name":"A deliberately long project name that fills the status bar ".repeat(3).trim()}));
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    click(&mut h, "Select footprints");
+    let origin = at(&h, 0, 0);
+    click_canvas_at(&mut h, origin);
+    assert!(shows_hint(&h, "Selection filters exclude footprints"));
+    let size = egui::vec2(760., 560.);
+    h.set_size(size);
+    h.run();
+    let button = h.get_by_label("Reset filters").rect();
+    let grid = h.get_by(|node| node.label().is_some_and(|label| label.starts_with("Grid "))).rect();
+    let canvas = h.get_by_label("PCB canvas").rect();
+    assert!(egui::Rect::from_min_size(egui::Pos2::ZERO, size).contains_rect(button), "{button:?}");
+    assert!(button.min.y >= canvas.max.y, "in the status bar: {button:?} vs {canvas:?}");
+    assert!(button.right() <= grid.left(), "clear of the grid control: {button:?} vs {grid:?}");
+    click_canvas_at(&mut h, button.center());
+    assert!(h.state().views.active.filters.footprints, "the pointer click reset the filters");
+    assert!(!shows_any_hint(&h));
 }
 
 /// A Shift-click on a filtered-out wire keeps the selected symbol and still shows the hint,

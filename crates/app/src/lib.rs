@@ -1829,6 +1829,16 @@ impl PcbApp {
         if board_clipboard::busy(&view.board) {
             view.board.filter_hint = None;
         }
+        // The hint shows where its view's message would; an error, paste or placement takes that place.
+        let filter_hint = if message.is_some() || view.board.clipboard.active() {
+            None
+        } else if view.workspace == Workspace::Board {
+            view.board.filter_hint.clone().filter(|_| view.board.placement.is_none())
+        } else if view.schematic.clipboard.active() {
+            None
+        } else {
+            view.schematic.filter_hint.clone()
+        };
         shell::status_bar(
             ui,
             |ui| {
@@ -1852,9 +1862,8 @@ impl PcbApp {
                 } else if self.views.active.workspace == Workspace::Board {
                     let empty = self.session.project().is_some_and(|project| project.board_target().is_none());
                     ui.label(dim(board_status.as_deref().unwrap_or(if empty { "No board" } else { "Board" })));
-                    if let Some(hint) = &self.views.active.board.filter_hint {
+                    if let Some(hint) = &filter_hint {
                         ui.label(dim(hint.as_str()));
-                        reset_filters = pcbcraft_chrome::controls::small_button(ui, "Reset filters").clicked();
                     }
                     if self.views.active.board.measure.tool {
                         ui.label(dim("Measure · Click a start point, then an end point · Esc clears"));
@@ -1882,10 +1891,9 @@ impl PcbApp {
                     } else {
                         "Paste · Click to place · Esc cancel"
                     }));
-                } else if let Some(hint) = &self.views.active.schematic.filter_hint {
+                } else if let Some(hint) = &filter_hint {
                     // A Shift or Ctrl click keeps its selection, so the hint comes before the selection summaries.
                     ui.label(dim(hint.as_str()));
-                    reset_filters = pcbcraft_chrome::controls::small_button(ui, "Reset filters").clicked();
                 } else if self.views.active.schematic.tool.is_none()
                     && !self.views.active.schematic.selection.no_connects.is_empty()
                     && self.views.active.schematic.selection.len() == self.views.active.schematic.selection.no_connects.len()
@@ -1965,6 +1973,10 @@ impl PcbApp {
                 #[cfg(not(target_arch = "wasm32"))]
                 if self.live_control.is_some() {
                     ui.label(dim("Local MCP enabled"));
+                }
+                // Laid out with the right end, so a long name or hint truncates before it rather than hide it.
+                if filter_hint.is_some() {
+                    reset_filters = pcbcraft_chrome::controls::small_button(ui, "Reset filters").clicked();
                 }
             },
         );

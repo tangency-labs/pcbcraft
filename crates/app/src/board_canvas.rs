@@ -653,8 +653,20 @@ pub(super) fn show(
             if hovered.is_none()
                 && let Some(pointer) = response.interact_pointer_pos()
             {
-                let excluded =
-                    excluded_at(ui.painter(), project, state, camera, rect, pointer, filters, footprints, &hit_bounds, interactive, appearance);
+                let excluded = excluded_at(
+                    ui.painter(),
+                    project,
+                    state,
+                    camera,
+                    rect,
+                    pointer,
+                    filters,
+                    footprints,
+                    &hit_bounds,
+                    interactive,
+                    !extend_selection,
+                    appearance,
+                );
                 state.filter_hint = filters.excluded_hint(crate::editor_view::Workspace::Board, excluded);
             }
         }
@@ -1164,8 +1176,9 @@ fn excluded_row(kind_selectable: bool, key: &'static str, locked: bool, filters:
 }
 
 /// Name the filter rows that leave out objects under `pointer`, for the status-bar hint after a
-/// click that selected nothing. It uses the click's own hit areas, reference labels included;
-/// pads are left out because a pad click inspects and never selects.
+/// click that selected nothing. It uses the click's own hit areas; reference labels count only
+/// when `labels` is set, since Shift and Ctrl/Command clicks never pick a label. Pads are left
+/// out because a pad click inspects and never selects.
 #[allow(clippy::too_many_arguments)]
 fn excluded_at(
     painter: &egui::Painter,
@@ -1178,6 +1191,7 @@ fn excluded_at(
     footprints: &[FootprintView<'_>],
     bounds: &[Rect],
     interactive: impl Fn(&FootprintView<'_>) -> bool,
+    labels: bool,
     appearance: &crate::board_appearance::Appearance,
 ) -> Vec<&'static str> {
     let hidden = &state.hidden_layers;
@@ -1187,7 +1201,7 @@ fn excluded_at(
         .zip(bounds)
         .filter(|(footprint, bounds)| {
             interactive(footprint) && bounds.contains(pointer)
-                || reference_bounds(painter, camera, rect, project, state, footprint, **bounds, appearance).contains(pointer)
+                || labels && reference_bounds(painter, camera, rect, project, state, footprint, **bounds, appearance).contains(pointer)
         })
         .filter_map(|(footprint, _)| excluded_row(filters.footprints, "footprints", footprint.locked, filters))
         .collect();
