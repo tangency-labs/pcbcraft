@@ -25,6 +25,22 @@ fn registry_validation_keeps_aliases_out_of_canonical_records() {
     assert_eq!(Quantity::Capacitance.parse("1fF").unwrap().into_parts(), ("0.000000000000001".into(), "F".into()));
 }
 
+/// Alternate spellings of a canonical decimal are refused with the canonical spelling to store,
+/// and an unknown unit is reported separately from the value (#877).
+#[test]
+fn noncanonical_quantity_errors_name_the_rule_and_the_canonical_spelling() {
+    let error = validate_quantity("1.0", "V").unwrap_err();
+    assert!(error.contains("\"1.0\" is not a canonical decimal") && error.contains("write \"1\""), "{error}");
+    assert!(error.contains("no trailing fractional zeros"), "{error}");
+    assert!(validate_quantity("2.50", "V").unwrap_err().contains("write \"2.5\""));
+    assert!(validate_quantity("1e3", "V").unwrap_err().contains("write \"1000\""));
+    let malformed = validate_quantity("NaN", "V").unwrap_err();
+    assert!(malformed.contains("\"NaN\" is not a canonical decimal") && !malformed.contains("write"), "{malformed}");
+    let unit = validate_quantity("1", "volts").unwrap_err();
+    assert!(unit.contains("\"volts\" is not a known base-unit identifier"), "{unit}");
+    assert!(validate_quantity("1", "V").is_ok() && validate_quantity("2.5", "V").is_ok());
+}
+
 /// The Ohm sign (U+2126) and Kelvin sign (U+212A) are Unicode canonical equivalents of Ω and
 /// K. Datasheet text and character pickers produce them, so they parse like the letters,
 /// alone or after an SI prefix and with or without a space.
