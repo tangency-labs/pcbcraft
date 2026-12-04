@@ -14,6 +14,7 @@ WORKFLOW = ROOT / ".github/workflows/ci.yml"
 PAGES_RELEASE = WORKFLOW.with_name("pages-release.yml")
 WEB_BUILD = WORKFLOW.with_name("web-build.yml")
 NIGHTLY = WORKFLOW.with_name("nightly.yml")
+DESKTOP_PREVIEW = WORKFLOW.with_name("desktop-preview.yml")
 
 
 def jobs(workflow=WORKFLOW):
@@ -147,7 +148,6 @@ class PagesGateTests(unittest.TestCase):
         package = jobs(NIGHTLY)["nightly-packages"]
         self.assertFalse(needs(package))
         self.assertIn("uses: ./.github/workflows/desktop-preview.yml", package)
-        self.assertIn("use-blacksmith: true", package)
         for event in ("schedule", "workflow_dispatch"):
             with self.subTest(event=event):
                 self.assertTrue(job_allowed("nightly-packages", workflow=NIGHTLY, **{
@@ -166,6 +166,18 @@ class PagesGateTests(unittest.TestCase):
                     "needs.nightly-packages.result": result,
                 }))
         self.assertFalse(job_allowed("nightly-release", workflow=NIGHTLY, cancelled=True))
+
+    def test_desktop_packaging_uses_blacksmith_for_manual_runs_and_callers(self):
+        source = DESKTOP_PREVIEW.read_text(encoding="utf-8")
+        self.assertIn("  workflow_dispatch:\n  workflow_call:", source)
+        package = jobs(DESKTOP_PREVIEW)["package"]
+        self.assertIn("runs-on: ${{ matrix.runner }}", package)
+        self.assertEqual(dict(re.findall(r"^          - platform: (\S+)\n            runner: (\S+)$",
+                                         package, re.MULTILINE)), {
+            "linux-x86_64": "blacksmith-8vcpu-ubuntu-2204",
+            "windows-x64": "blacksmith-8vcpu-windows-2025",
+            "macos-aarch64": "blacksmith-6vcpu-macos-15",
+        })
 
     def revision_check(self, *, latest="42\tv0.1.1", tagged="a" * 40, failed=""):
         """Exercise the final release check with a local stand-in for GitHub."""

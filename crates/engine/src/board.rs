@@ -33,6 +33,7 @@ mod library_migration;
 pub(crate) mod local_nets;
 #[cfg(test)]
 mod lock_storage_tests;
+pub(crate) mod net_successors;
 pub mod user_artwork;
 
 #[cfg(test)]

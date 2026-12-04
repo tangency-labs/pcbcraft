@@ -1,9 +1,9 @@
 # Desktop builds and releases
 
 Run **Desktop preview packages** from GitHub Actions once the workflow is on
-the default branch. It builds the selected revision on three native runners in
-parallel and uploads temporary workflow artifacts. The nightly and release
-jobs reuse this build.
+the default branch. It builds the selected revision on three Blacksmith runners
+in parallel and uploads temporary workflow artifacts. The Nightly and stable
+release workflows reuse the same packaging jobs.
 
 | Target | Package |
 | --- | --- |
@@ -55,9 +55,6 @@ Nightly RPMs and DEBs use a package revision tied to the Nightly run. The final
 release of the same workspace version has a higher package revision.
 
 ## Prepare a release
-
-Stable desktop release packages use the same Blacksmith runners as Nightly.
-Standalone desktop previews use GitHub-hosted runners.
 
 See [Releasing PCBcraft](../releasing.md) for workspace versioning, release
 branch qualification, and GitHub draft publication.

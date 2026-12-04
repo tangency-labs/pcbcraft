@@ -1566,7 +1566,7 @@ mod copper_tests {
             } else {
                 let reason = if mode == 5 {
                     format!(
-                        "The About PCBCraft dialog is open in window {}; close it or finish it before running `{}`",
+                        "The About PCBCraft dialog is open in window {}; close it (`dialog:about:close`) or finish it before running `{}`",
                         app.views.main.0,
                         pcbcraft_engine::ADD_TRACKS
                     )
