@@ -451,7 +451,14 @@ impl State {
     #[cfg(feature = "performance-harness")]
     pub(super) fn held_drag_previewed(&self) -> bool {
         self.preparation.ready_generation().is_some_and(|generation| {
-            self.segment.as_ref().is_some_and(|drag| drag.held && (!drag.shoving() || drag.preview.generation == Some(generation)))
+            self.segment.as_ref().is_some_and(|drag| {
+                drag.held
+                    && if let Some(stop) = &drag.stop {
+                        stop.generation == Some(generation)
+                    } else {
+                        !drag.shoving() || drag.preview.generation == Some(generation)
+                    }
+            })
         })
     }
     /// Retain an explicit ribbon width across pickups until board/default-rule replacement.
@@ -1428,7 +1435,7 @@ pub(super) fn interact(
                 preview: DragPreview::default(),
                 pickup: camera.unsnapped(origin, rect),
                 path_error: None,
-                anchor: grid_target(origin, camera, rect, !slide && state.drag_policy != DragPolicy::Free && !ui.input(|i| i.modifiers.ctrl)),
+                anchor: grid_target(origin, camera, rect, !slide && state.drag_policy != DragPolicy::Free),
                 offset: (0, 0),
                 paths: Vec::new(),
             });
@@ -1445,8 +1452,10 @@ pub(super) fn interact(
         let offset = target.filter(|_| !segment.placing).map_or_else(
             || segment.stop.as_ref().map_or(segment.offset, |stop| stop.target),
             |(pointer, modifiers)| {
-                let at = grid_target(pointer, camera, rect, !segment.free && !segment.slide && !modifiers.ctrl);
-                (at.x_nm - segment.anchor.x_nm, at.y_nm - segment.anchor.y_nm)
+                let snap = !segment.free && !segment.slide && !modifiers.ctrl;
+                let at = grid_target(pointer, camera, rect, snap);
+                let anchor = if snap { segment.anchor } else { segment.pickup };
+                (at.x_nm - anchor.x_nm, at.y_nm - anchor.y_nm)
             },
         );
         let released = release.is_some();
@@ -1481,12 +1490,12 @@ pub(super) fn interact(
         let shove = segment.shoving();
         // A latched drop keeps its offset even when a ribbon size change invalidates
         // the request. Reprepare that offset just as we would a new pointer target.
-        let needs_shove_preview = shove && !segment.paths.is_empty() && !state.preparation.requested_with_sizes(sizes);
+        let needs_preview = !segment.paths.is_empty() && !state.preparation.requested_with_sizes(sizes);
         if shove {
-            if !needs_shove_preview {
+            if !needs_preview {
                 segment.show_prepared_shove(&state.preparation);
             }
-        } else if (offset != segment.offset || drop_requested) && state.preparation.ready() && !segment.placing {
+        } else if !needs_preview && (offset != segment.offset || drop_requested) && state.preparation.ready() && !segment.placing {
             let (paths, vias) = state.preparation.drag_displacements();
             segment.preview.tracks = paths.iter().filter(|r| !segment.paths.iter().any(|path| path.track == r.track)).cloned().collect();
             segment.preview.vias = vias.to_vec();
@@ -1504,7 +1513,7 @@ pub(super) fn interact(
         // pointer, while release always validates its own captured position.
         if shove
             && !segment.placing
-            && !needs_shove_preview
+            && !needs_preview
             && !segment.paths.is_empty()
             && offset != segment.offset
             && offset != (0, 0)
@@ -1514,8 +1523,8 @@ pub(super) fn interact(
             return out;
         }
         let no_change = segment.paths.is_empty() && segment.path_error.is_none();
-        let ready = !needs_shove_preview && state.preparation.ready() || no_change;
-        let refusal = segment.path_error.as_deref().or_else(|| (!needs_shove_preview).then(|| state.preparation.refusal()).flatten());
+        let ready = !needs_preview && state.preparation.ready() || no_change;
+        let refusal = segment.path_error.as_deref().or_else(|| (!needs_preview).then(|| state.preparation.refusal()).flatten());
         let offset = if segment.placing
             && offset == segment.offset
             && (shove || segment.free || state.preparation.collisions.is_empty())
@@ -1567,7 +1576,7 @@ pub(super) fn interact(
             state.preparation.cancel();
             return out;
         }
-        if commit || changed || needs_shove_preview {
+        if commit || changed || needs_preview {
             if segment.paths.is_empty() {
                 state.preparation.cancel();
                 if shove && segment.path_error.is_none() {

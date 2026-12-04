@@ -1270,6 +1270,51 @@ fn shove_cursor_retries_previous_clear_when_the_midpoint_is_zero() {
     assert!(view(&s).tracks().iter().any(|track| track.id == grabbed && [track.start, track.end] == [p(25, -20), p(75, -20)]));
 }
 
+/// A midpoint along a via-anchored track leaves its geometry unchanged, so a
+/// blocked shove still needs to try the previous clear offset.
+#[test]
+fn shove_cursor_retries_previous_clear_when_the_midpoint_is_tangential() {
+    use crate::board::{
+        movement::TrackDrag,
+        track::{Ends, preparation::ShoveCursor},
+    };
+
+    let mut s = board();
+    let anchors = [p(0, 0), p(0, 100)];
+    let grabbed = add(&mut s, anchors.to_vec(), 250_000)[0];
+    for at in anchors {
+        via_with_followers(&mut s, at, &[]);
+    }
+    let rail_points = [Point { x_nm: -650_000, y_nm: 2_500_000 }, Point { x_nm: -650_000, y_nm: 7_500_000 }];
+    let rail = add(&mut s, rail_points.to_vec(), 250_000)[0];
+    s.apply(SET_COPPER_LOCKED, &json!({"board":view(&s).target.board,"tracks":[rail],"locked":true,"expected_revision":s.revision()})).unwrap();
+
+    let geometry = Arc::new(TrackDrag::capture(view(&s), &BTreeSet::from([grabbed]), grabbed).unwrap());
+    let pickup = p(0, 50);
+    let target = (-1_270_000, 300_000);
+    let previous_clear = (1_270_000, 300_000);
+    assert!(geometry.paths_at((0, 300_000), true, pickup).unwrap().is_empty());
+    let blocked = geometry.paths_at(target, true, pickup).unwrap();
+    let [path] = blocked.as_slice() else { panic!("expected one path for the blocked offset") };
+    let row =
+        Ends { track: grabbed, start: path.points[0], end: *path.points.last().unwrap(), bends: path.points[1..path.points.len() - 1].to_vec() };
+    let params = json!({"tracks":[row],"mode":"shove","expected_revision":s.revision()});
+    let context = s.copper_preparation(view(&s).target).unwrap();
+    let cursor = ShoveCursor { geometry, pickup, target, slide: true, previous_clear, pixel_nm: 10_000 };
+    let mut job = s.prepare_shove_cursor_with(&context, &params, cursor).unwrap();
+    while !job.step(64) {}
+    let prepared = job.take_result().unwrap().unwrap();
+    let landing = prepared.shove_landing().unwrap();
+    assert_eq!(landing.offset, previous_clear);
+    assert!(prepared.drag_clearance_collisions().contains(&rail.to_string()));
+    s.commit_copper_edit(prepared).unwrap();
+
+    let board = view(&s);
+    let copper = board.copper().unwrap();
+    assert!(board.vias().iter().all(|via| copper.vias[&via.id] == copper.tracks[&grabbed]));
+    assert!(board.tracks().iter().any(|track| track.start.x_nm == previous_clear.0 && track.end.x_nm == previous_clear.0));
+}
+
 /// Compare the same fast move against an unlocked, locked and other-layer
 /// rail. A recent clear hover does not replace the gesture's source copper.
 fn check_fast_shove(mode: &str, locked: bool, other_layer: bool) {

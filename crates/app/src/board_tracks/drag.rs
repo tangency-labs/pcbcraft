@@ -66,7 +66,7 @@ fn interpolate(from: Offset, to: Offset, t: f64) -> Offset {
 pub(super) struct ClearanceStop {
     pub(super) target: Offset,
     clear: Offset,
-    generation: Option<u64>,
+    pub(super) generation: Option<u64>,
     pub(super) paths: Vec<Replacement>,
     pub(super) blockers: BTreeSet<String>,
 }

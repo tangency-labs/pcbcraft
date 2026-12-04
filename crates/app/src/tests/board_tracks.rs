@@ -3938,14 +3938,18 @@ fn moving_pointer_keeps_shove_work_alive_and_places_the_release() {
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
-/// A ribbon size change during final preparation keeps the shove latched at the release.
+/// A ribbon size change during final preparation keeps the drop latched at the release.
 #[test]
-fn shove_drop_reprepares_after_ribbon_size_changes() {
+fn drop_reprepares_after_ribbon_size_changes() {
+    use crate::board_tracks::DragPolicy;
     use pcbcraft_engine::board::route::Mode;
     let p = |x_nm, y_nm| Point { x_nm, y_nm };
-    for change_via in [false, true] {
+    for (policy, change_via) in [DragPolicy::Route(Mode::Shove), DragPolicy::Route(Mode::Highlight), DragPolicy::Free]
+        .into_iter()
+        .flat_map(|policy| [(policy, false), (policy, true)])
+    {
         let mut h = routable();
-        h.state_mut().views.active.board.tracks.drag_policy = crate::board_tracks::DragPolicy::Route(Mode::Shove);
+        h.state_mut().views.active.board.tracks.drag_policy = policy;
         let start = p(2_540_000, -5_080_000);
         let end = p(7_620_000, start.y_nm);
         let track = add_track(&mut h, start, end);
@@ -3954,6 +3958,15 @@ fn shove_drop_reprepares_after_ribbon_size_changes() {
         let pickup = at(&h, p(5_080_000, start.y_nm));
         let preview = at(&h, p(5_080_000, -6_350_000));
         let released = at(&h, p(5_080_000, -7_620_000));
+        let rect = h.get_by_label("PCB canvas").rect();
+        let camera = &h.state().views.active.camera;
+        let (dx, dy) = if policy == DragPolicy::Free {
+            let from = camera.unsnapped(pickup, rect);
+            let to = camera.unsnapped(released, rect);
+            (to.x_nm - from.x_nm, to.y_nm - from.y_nm)
+        } else {
+            (0, -2_540_000)
+        };
         h.hover_at(pickup);
         h.run();
         h.drag_at(pickup);
@@ -3974,11 +3987,11 @@ fn shove_drop_reprepares_after_ribbon_size_changes() {
         h.hover_at(preview);
         h.run_steps(200);
         assert_eq!(h.state().message, None);
-        assert!(!h.state().views.active.board.tracks.busy(), "the latched shove should release canvas input");
-        assert_eq!(h.state().session.revision(), revision + 1);
+        assert!(!h.state().views.active.board.tracks.busy(), "the latched {policy:?} drop should release canvas input");
+        assert_eq!(h.state().session.revision(), revision + 1, "{policy:?}");
         let copper = tracks(&h);
         assert_eq!(copper.len(), 1);
-        assert_eq!((copper[0].id, copper[0].start, copper[0].end), (track, p(start.x_nm, -7_620_000), p(end.x_nm, -7_620_000)));
+        assert_eq!((copper[0].id, copper[0].start, copper[0].end), (track, p(start.x_nm + dx, start.y_nm + dy), p(end.x_nm + dx, end.y_nm + dy)));
         h.state_mut().run("edit.undo", &json!({}));
         assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), original);
     }
@@ -4203,12 +4216,47 @@ fn held_track_drag_validates_the_release_position() {
     }
 }
 
-/// Highlight drop snapping follows Ctrl on the release even if Ctrl is lifted in the same frame.
+/// A Stop completion from the post-canvas poll cannot release replay input until the canvas adopts it.
+#[cfg(feature = "performance-harness")]
+#[test]
+fn held_stop_replay_waits_for_the_displayed_landing() {
+    let mut h = routable();
+    let start = Point { x_nm: 2_540_000, y_nm: -5_080_000 };
+    let end = Point { x_nm: 7_620_000, ..start };
+    add_track(&mut h, start, end);
+    h.state_mut().views.active.board.tracks.drag_policy = crate::board_tracks::DragPolicy::Stop;
+    let pickup = at(&h, Point { x_nm: 5_080_000, ..start });
+    let target = at(&h, Point { x_nm: 5_080_000, y_nm: -6_350_000 });
+    h.hover_at(pickup);
+    h.run();
+    h.drag_at(pickup);
+    h.hover_at(target);
+    h.step();
+
+    let ctx = h.ctx.clone();
+    for _ in 0..120 {
+        if h.state().views.active.board.tracks.preparation_status().as_deref() == Some("Route prepared") {
+            break;
+        }
+        h.state_mut().poll_copper_preparations(&ctx);
+    }
+    let state = &h.state().views.active.board.tracks;
+    assert_eq!(state.preparation_status().as_deref(), Some("Route prepared"));
+    assert!(state.displayed_drag_paths().is_empty());
+    assert!(!state.held_drag_previewed());
+
+    h.step();
+    let state = &h.state().views.active.board.tracks;
+    assert!(!state.displayed_drag_paths().is_empty());
+    assert!(state.held_drag_previewed());
+}
+
+/// Ctrl release measures from the actual off-grid pickup, even when Ctrl is lifted in the same frame.
 #[test]
 fn highlight_drag_uses_the_release_events_ctrl_modifier() {
     let mut h = routable();
     let p = |x_nm, y_nm| Point { x_nm, y_nm };
-    let pickup = p(5_080_000, -5_080_000);
+    let pickup = p(5_080_000, -4_980_000);
     let start = p(2_540_000, pickup.y_nm);
     let end = p(7_620_000, pickup.y_nm);
     add_track(&mut h, start, end);
@@ -4219,24 +4267,33 @@ fn highlight_drag_uses_the_release_events_ctrl_modifier() {
     let camera = &h.state().views.active.camera;
     let snapped = camera.snap(release, rect);
     let raw = camera.unsnapped(release, rect);
+    let snapped_pickup = camera.snap(press, rect);
+    let raw_pickup = camera.unsnapped(press, rect);
     assert_ne!(raw.y_nm, snapped.y_nm);
+    assert_ne!(raw_pickup.y_nm, snapped_pickup.y_nm);
     assert!(camera.screen(snapped, rect).distance(release) <= 8.);
+    assert!(camera.screen(snapped_pickup, rect).distance(press) <= 8.);
 
     h.hover_at(press);
     h.run();
     h.drag_at(press);
     h.hover_at(release);
     h.run_steps(100);
-    assert_eq!(h.state().views.active.board.tracks.preparation_status().as_deref(), Some("Route prepared"));
-    h.event(egui::Event::ModifiersChanged(Modifiers::CTRL));
-    h.event(egui::Event::PointerButton { pos: release, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::CTRL });
-    h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+    let state = &h.state().views.active.board.tracks;
+    assert_eq!(state.preparation_status().as_deref(), Some("Route prepared"));
+    assert_eq!(state.displayed_drag_paths()[0].points[0].y_nm, start.y_nm + snapped.y_nm - snapped_pickup.y_nm);
+    h.input_mut().events.extend([
+        egui::Event::ModifiersChanged(Modifiers::CTRL),
+        egui::Event::PointerButton { pos: release, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::CTRL },
+        egui::Event::ModifiersChanged(Modifiers::NONE),
+    ]);
     h.run_steps(200);
     assert_eq!(h.state().message, None);
     assert_eq!(h.state().session.revision(), revision + 1);
     let copper = tracks(&h);
-    let dx = raw.x_nm - pickup.x_nm;
-    assert_eq!((copper[0].start, copper[0].end), (p(start.x_nm + dx, raw.y_nm), p(end.x_nm + dx, raw.y_nm)));
+    let dx = raw.x_nm - raw_pickup.x_nm;
+    let dy = raw.y_nm - raw_pickup.y_nm;
+    assert_eq!((copper[0].start, copper[0].end), (p(start.x_nm + dx, start.y_nm + dy), p(end.x_nm + dx, end.y_nm + dy)));
 }
 
 /// Mouse and D drags can both move a connected segment once Remove pours leaves its

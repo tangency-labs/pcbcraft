@@ -69,7 +69,7 @@ impl Session {
 impl Search {
     /// Reuse the obstacle index across attempts and retain the best complete edit for publication.
     /// Each new probe yields to the scheduler so web batching and cancellation bound the work.
-    /// A zero midpoint has no edit to prepare, so retry the retained clear offset.
+    /// A probe with no changed geometry retries the retained clear offset.
     pub(super) fn advance(mut self: Box<Self>, job: &mut CopperEditJob) -> bool {
         let blocked = match (job.result.take(), self.blocked) {
             (Some(Err(CommandError::CopperCollision { blockers })), _) if !blockers.is_empty() => {
@@ -109,7 +109,18 @@ impl Search {
         let paths = match self.cursor.geometry.paths_at(next, self.cursor.slide, self.cursor.pickup) {
             Ok(paths) if !paths.is_empty() => paths,
             Ok(_) => {
-                job.result = Some(Err(CommandError::CopperCollision { blockers: self.blockers }));
+                if next != self.clear {
+                    self.remaining = 0;
+                    job.result = Some(Err(CommandError::CopperCollision { blockers: self.blockers.clone() }));
+                    return self.advance(job);
+                }
+                job.result = Some(match self.best {
+                    Some(mut edit) => {
+                        edit.clearance_collisions = self.blockers;
+                        Ok(edit)
+                    }
+                    None => Err(CommandError::CopperCollision { blockers: self.blockers }),
+                });
                 return true;
             }
             Err(error) => {

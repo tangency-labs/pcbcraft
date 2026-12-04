@@ -2,6 +2,8 @@
 use super::*;
 use crate::board::{clearance::ClearanceQuery, footprint_rule_area::Restriction, geometry::Contour, movement::TrackDrag};
 
+mod sweep;
+
 type Offset = (i64, i64);
 
 /// Captured geometry and interval for a connected Stop drag.
@@ -14,6 +16,7 @@ pub struct StopCursor {
 }
 
 impl PartialEq for StopCursor {
+    /// Coalesce requests only when they refer to the same capture and verified interval.
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.geometry, &other.geometry)
             && self.pickup == other.pickup
@@ -33,6 +36,8 @@ pub(super) struct Search {
     clear: Offset,
     candidate: Offset,
     current: Option<CopperEditJob>,
+    sweep: Option<sweep::Sweep>,
+    query: Option<Arc<ClearanceQuery>>,
     best: Option<PreparedCopperEdit>,
     paths: Vec<replacements::Replacement>,
     blocked: Option<Offset>,
@@ -65,6 +70,8 @@ impl Session {
             width_nm: cursor.geometry.minimum_width_nm(),
             cursor,
             current: None,
+            sweep: None,
+            query: None,
             best: None,
             paths: Vec::new(),
             blocked: None,
@@ -80,7 +87,7 @@ impl Session {
 impl Search {
     /// Test larger moves as a single landing only when rigid translation's enclosing rectangle
     /// has no stationary candidate, forbidden area or unsafe outline clearance anywhere in it.
-    /// If the enclosing rectangle cannot be checked, use the ordinary sampled validation.
+    /// Otherwise certify each shorter interval and validate its landing.
     fn clear_corridor(&self, query: &ClearanceQuery) -> bool {
         let Some(track) = self.cursor.geometry.isolated_track() else { return false };
         let (mut left, mut right, mut top, mut bottom) = (track.start.x_nm, track.start.x_nm, track.start.y_nm, track.start.y_nm);
@@ -127,8 +134,20 @@ impl Search {
         }
     }
 
-    /// Finish a child, refine a blocked interval, or start the next probe in the same job.
+    /// Finish a sweep or child, refine a blocked interval, or start the next probe.
     fn advance(&mut self, job: &mut CopperEditJob, budget: usize) -> Result<bool, CommandError> {
+        if let Some(sweep) = &mut self.sweep {
+            let Some(result) = sweep.step(budget) else { return Ok(false) };
+            self.sweep = None;
+            return match result {
+                Ok(()) => self.prepare_landing(job),
+                Err(error @ CommandError::CopperCollision { .. }) => {
+                    self.record(Err(error))?;
+                    Ok(false)
+                }
+                Err(error) => Err(error),
+            };
+        }
         if let Some(child) = &mut self.current {
             if !child.step(budget) {
                 return Ok(false);
@@ -137,19 +156,23 @@ impl Search {
             self.current = None;
             self.record(result)?;
         }
-        if !self.checked_corridor
-            && self.cursor.geometry.isolated_track().is_some()
-            && step_toward(self.clear, self.cursor.target, self.width_nm) != self.cursor.target
-        {
-            let query = match job.context.replacement_source.try_lock() {
+        if self.query.is_none() && self.clear != self.cursor.target {
+            self.query = match job.context.replacement_source.try_lock() {
                 Ok(mut state) => state.step(budget)?,
                 Err(TryLockError::WouldBlock) => return Ok(false),
                 Err(TryLockError::Poisoned(_)) => return Err(CommandError::Unavailable("Drag obstacle preparation failed.".into())),
             };
-            let Some(query) = query else { return Ok(false) };
+            if self.query.is_none() {
+                return Ok(false);
+            }
+        }
+        if !self.checked_corridor
+            && let Some(query) = &self.query
+            && step_toward(self.clear, self.cursor.target, self.width_nm) != self.cursor.target
+        {
             self.checked_corridor = true;
-            if self.clear_corridor(&query) {
-                return self.begin(job, self.cursor.target);
+            if self.clear_corridor(query) {
+                return self.begin(job, self.cursor.target, false);
             }
         }
         self.checked_corridor = true;
@@ -166,11 +189,11 @@ impl Search {
             Some(step_toward(self.clear, self.cursor.target, self.width_nm))
         };
         if let Some(next) = next {
-            return self.begin(job, next);
+            return self.begin(job, next, true);
         }
         if self.clear != (0, 0) && self.best.is_none() && !self.fallback {
             self.fallback = true;
-            return self.begin(job, self.clear);
+            return self.begin(job, self.clear, false);
         }
         job.finish_prepared()?;
         if let Some(best) = self.best.take() {
@@ -193,8 +216,10 @@ impl Search {
                 edit.stop_landing = Some(StopLanding { offset: self.clear, paths: std::mem::take(&mut self.paths) });
                 self.best = Some(edit);
             }
-            Err(CommandError::CopperCollision { blockers }) if !self.fallback && !blockers.is_empty() => {
-                self.blockers = blockers;
+            Err(CommandError::CopperCollision { blockers }) if !self.fallback => {
+                if !blockers.is_empty() {
+                    self.blockers = blockers;
+                }
                 self.blocked = Some(self.candidate);
             }
             Err(error) if self.fallback || self.clear == (0, 0) => return Err(error),
@@ -207,28 +232,43 @@ impl Search {
         Ok(())
     }
 
-    /// Compute the exact drag geometry for a probe. Returning to the pickup is a verified
-    /// no-op. Every moved candidate goes through the ordinary reshape preparation.
-    fn begin(&mut self, job: &CopperEditJob, next: Offset) -> Result<bool, CommandError> {
+    /// Compute the exact drag geometry for a probe and start checking the motion.
+    fn begin(&mut self, job: &CopperEditJob, next: Offset, check_sweep: bool) -> Result<bool, CommandError> {
         self.candidate = next;
-        let paths = match self.cursor.geometry.paths_at(next, true, self.cursor.pickup) {
+        self.paths = match self.cursor.geometry.paths_at(next, true, self.cursor.pickup) {
             Ok(paths) => paths,
             Err(error) => {
                 self.record(Err(error))?;
                 return Ok(false);
             }
         };
-        if paths.is_empty() {
-            self.clear = next;
+        if check_sweep {
+            let from = if let Some(landing) = self.best.as_ref().and_then(PreparedCopperEdit::stop_landing) {
+                landing.paths.clone()
+            } else {
+                self.cursor.geometry.paths_at(self.clear, true, self.cursor.pickup)?
+            };
+            let query = self.query.as_ref().ok_or_else(|| CommandError::Unavailable("Missing Stop sweep query.".into()))?;
+            self.sweep = Some(sweep::Sweep::new(query.clone(), from, self.paths.clone()));
+            return Ok(false);
+        }
+        self.prepare_landing(job)
+    }
+
+    /// Prepare the landing with ordinary reshape validation once its interval is clear.
+    /// Empty paths represent an unchanged pickup and need no reshape command.
+    fn prepare_landing(&mut self, job: &CopperEditJob) -> Result<bool, CommandError> {
+        if self.paths.is_empty() {
+            self.clear = self.candidate;
             self.best = None;
-            if next != (0, 0) && next == self.cursor.target {
+            if self.clear != (0, 0) && self.clear == self.cursor.target {
                 self.fallback = true;
             }
             return Ok(false);
         }
         let mut params = (*job.params).clone();
         params["tracks"] = json!(
-            paths
+            self.paths
                 .iter()
                 .map(|r| Ends {
                     track: r.track,
@@ -240,7 +280,6 @@ impl Search {
         );
         let spec = crate::command(RESHAPE_TRACKS).ok_or_else(|| CommandError::Unknown(RESHAPE_TRACKS.into()))?;
         crate::check_params(spec, &params)?;
-        self.paths = paths;
         self.current = Some(Session::copper_job(job.defer_net_reconciliation, &job.context, RESHAPE_TRACKS, Arc::new(params)));
         Ok(false)
     }
@@ -345,5 +384,72 @@ mod tests {
         let boundary = 530_000 - 250_000 - clearance;
         assert!((boundary - 500..=boundary).contains(&landing.1), "unexpected boundary: {landing:?}, expected {boundary}");
         assert!(!edit.drag_clearance_collisions().is_empty());
+    }
+
+    /// Both endpoint poses clear the via. The interval must stop at its shallow
+    /// clearance violation, including when the track has a fixed return at its other end.
+    #[test]
+    fn stop_sweep_cannot_pass_between_clear_via_poses() {
+        for anchored in [false, true] {
+            let (mut s, _, cursor, id) = fixture(None);
+            let board = view(&s).target.board;
+            let rules = crate::board::rules::Values { clearance_nm: 100_000, ..Default::default() };
+            s.apply(crate::SET_RULES, &json!({"board":board,"rules":rules,"expected_revision":s.revision()})).unwrap();
+            let track = view(&s).tracks()[0].clone();
+            let grazing = Point { x_nm: track.end.x_nm + 374_999, y_nm: 62_500 };
+            let via = |s: &mut Session, at| {
+                s.apply(ADD_VIA, &json!({"board":board,"at":at,"via_diameter_nm":300_000,"via_drill_nm":150_000,"expected_revision":s.revision()}))
+                    .unwrap();
+            };
+            if anchored {
+                via(&mut s, track.start);
+            }
+            via(&mut s, grazing);
+            let view = view(&s);
+            let via = view.vias().iter().find(|via| via.at == grazing).unwrap();
+            let blocker = via.id.to_string();
+            let obstacle = Contour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.);
+            let geometry = Arc::new(TrackDrag::capture(view, &BTreeSet::from([id]), id).unwrap());
+            for (y, clear) in [(0, true), (62_500, false), (125_000, true)] {
+                let paths = geometry.paths_at((0, y), true, cursor.pickup).unwrap();
+                let original = [track.start, track.end];
+                let points = paths.first().map_or(original.as_slice(), |path| path.points.as_slice());
+                let gap = points
+                    .windows(2)
+                    .fold(f64::INFINITY, |gap, leg| gap.min(Contour::capsule(leg[0], leg[1], track.width_nm as f64 / 2.).gap(&obstacle)));
+                assert_eq!(gap >= rules.clearance_nm as f64, clear, "anchored={anchored}, offset={y}, gap={gap}");
+            }
+            let context = s.copper_preparation(view.target).unwrap();
+            let cursor = StopCursor { geometry, target: (0, 125_000), ..cursor };
+            let revision = s.revision();
+            let mut abandoned = s.prepare_stop_cursor_with(&context, cursor.clone()).unwrap();
+            while abandoned.stop.as_ref().unwrap().sweep.is_none() {
+                assert!(!abandoned.step(1));
+            }
+            assert!(!abandoned.step(1));
+            drop(abandoned);
+
+            let (edit, probes) = finish(s.prepare_stop_cursor_with(&context, cursor).unwrap());
+            let landing = edit.stop_landing().unwrap().offset;
+            assert!((61_000..=61_634).contains(&landing.1), "anchored={anchored}, unexpected landing {landing:?}");
+            assert_eq!(edit.drag_clearance_collisions(), &BTreeSet::from([blocker]));
+            assert!(probes <= 9, "anchored={anchored}, unexpected number of tested poses {probes}");
+            assert_eq!(s.revision(), revision);
+            s.commit_copper_edit(edit).unwrap();
+            assert_eq!(s.revision(), revision + 1);
+        }
+    }
+
+    /// An existing narrow gap can open but cannot get tighter, even for a pointer
+    /// target that would land completely beyond the rail.
+    #[test]
+    fn stop_sweep_opens_existing_tight_clearance() {
+        let (s, context, cursor, _) = fixture(Some(270_000));
+        let goal = (0, -125_000);
+        let (edit, _) = finish(s.prepare_stop_cursor_with(&context, StopCursor { target: goal, ..cursor.clone() }).unwrap());
+        assert_eq!(edit.stop_landing().unwrap().offset, goal);
+        let (edit, _) = finish(s.prepare_stop_cursor_with(&context, cursor).unwrap());
+        assert_eq!(edit.stop_landing().unwrap().offset, (0, 0));
+        assert_eq!(edit.drag_clearance_collisions().len(), 1);
     }
 }

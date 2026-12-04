@@ -103,7 +103,7 @@ impl PreparedCopperEdit {
     pub fn drag_vias(&self) -> &[replacements::ViaMove] {
         self.displacements.as_ref().map_or(&[], |c| c.vias.as_slice())
     }
-    /// Existing copper highlighted by a legal drag with the clearance override enabled.
+    /// Highlighted source obstacles at a blocked drag boundary or under the clearance override.
     pub fn drag_clearance_collisions(&self) -> &BTreeSet<String> {
         &self.clearance_collisions
     }

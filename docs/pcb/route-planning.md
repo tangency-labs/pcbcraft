@@ -228,9 +228,9 @@ edit before changing its policy.
   the next pointer position. If fixed copper limits the move, the obstacle
   highlights. Release there to place the displayed bend.
 
-Release a held drag on the canvas or click to finish a **D** drag. PCBcraft
-uses the release position and any Ctrl held at release to determine where the
-track may land. When a lock or fixed connection prevents placement, the drag
+Release a held drag on the canvas or click to finish a **D** drag. Holding Ctrl
+at release bypasses the grid and measures the move from the original pointer
+position. When a lock or fixed connection prevents placement, the drag
 ends and the status bar reports the reason. Each placement is one undo step.
 Esc cancels, and **M** translates the selection.
 

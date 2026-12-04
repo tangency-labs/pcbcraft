@@ -707,6 +707,66 @@ fn retains_bent_contact(original: &Object, stationary: &Object, moved: &PadConto
         && (stationary.kind != ObjectKind::Track || within_contact(other, moved, &stationary.contour, &original.contour, clearance))
 }
 
+/// Keep a pre-existing stationary contact only when both ends of the Stop interval
+/// preserve its local geometry. The swept clearance neighborhood must also stay
+/// inside the original contact's departure allowance.
+pub(super) fn retains_swept_contact(
+    original: &Object,
+    stationary: &Object,
+    sweep: &PadContour,
+    from: &PadContour,
+    to: &PadContour,
+    clearance: f64,
+) -> bool {
+    let retained = |leg| {
+        retained_joint(original, stationary, leg, &stationary.contour, clearance)
+            || retains_bent_contact(original, stationary, leg, &stationary.contour, clearance)
+    };
+    if !retained(from) || !retained(to) {
+        return false;
+    }
+    let Some([a, b]) = original.contour.track_centerline() else { return false };
+    let other = &stationary.contour;
+    let Some((start, end)) = other.track_proximity([a, b], original.contour.radius) else { return false };
+    let at = |t| (a.x_nm as f64 + (b.x_nm - a.x_nm) as f64 * t, a.y_nm as f64 + (b.y_nm - a.y_nm) as f64 * t);
+    let (p, q) = (at(start), at(end));
+    let (dx, dy) = (q.0 - p.0, q.1 - p.1);
+    let length = dx.hypot(dy);
+    let reach = (original.contour.radius + other.radius + clearance) * std::f64::consts::SQRT_2;
+    let bounds = other.bounds();
+    // Only the portion of the swept centerline inside these conservative bounds
+    // can violate spacing. The contact capsule is convex, so checking the clipped
+    // vertices proves that the entire potentially affected portion stays local.
+    let margin = sweep.radius + clearance;
+    let mut points: Vec<_> = sweep.vertices().iter().map(|p| [p.x_nm as f64, p.y_nm as f64]).collect();
+    for (axis, sign, limit) in [(0, 1., bounds[0] - margin), (1, 1., bounds[1] - margin), (0, -1., bounds[2] + margin), (1, -1., bounds[3] + margin)]
+    {
+        points = clip_contact_core(&points, axis, sign, limit);
+    }
+    points.into_iter().all(|[x, y]| {
+        let (x, y) = (x - p.0, y - p.1);
+        let along = if length > 0. { ((x * dx + y * dy) / (length * length)).clamp(0., 1.) } else { 0. };
+        (x - along * dx).hypot(y - along * dy) <= reach
+    })
+}
+
+/// Clip a closed centerline hull against one side of a conservative obstacle box.
+fn clip_contact_core(points: &[[f64; 2]], axis: usize, sign: f64, limit: f64) -> Vec<[f64; 2]> {
+    let mut clipped = Vec::new();
+    for (&a, &b) in points.iter().zip(points.iter().cycle().skip(1)) {
+        let da = sign * (a[axis] - limit);
+        let db = sign * (b[axis] - limit);
+        if da >= 0. {
+            clipped.push(a);
+        }
+        if (da >= 0.) != (db >= 0.) {
+            let t = da / (da - db);
+            clipped.push([a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]);
+        }
+    }
+    clipped
+}
+
 /// Short continuation legs can bring two distinct track ends within copper contact.
 /// Preserve that contact when both ends stay fixed and both legs still depart from it.
 fn retained_end_caps(old_a: [Point; 2], old_b: [Point; 2], new_a: [Point; 2], new_b: [Point; 2]) -> bool {
