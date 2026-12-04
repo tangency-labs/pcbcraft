@@ -110,6 +110,57 @@ fn compound_route_matches_the_land_on_each_face() {
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
 }
 
+/// A route attached to a pad with distinct lands on each side can be dragged
+/// after removing pours. The fixed land contact and the zone outline both survive.
+#[test]
+fn padstack_track_drag_after_removing_pours_preserves_contact() {
+    use super::super::tests::route;
+
+    let mut s = crate::board::padstack::tests::route_edit_fixture();
+    s.apply(crate::PLACE_RESISTOR, &json!({"x_nm":20_000_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let [first, second]: [String; 2] =
+        s.project().unwrap().symbols.iter().map(|symbol| symbol.id().to_owned()).collect::<Vec<_>>().try_into().unwrap();
+    s.apply(
+        crate::CONNECT_PINS,
+        &json!({"from":{"symbol":first,"terminal":"1"},"to":{"symbol":second,"terminal":"1"},
+        "expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let footprint = view(&s).footprints().next().unwrap();
+    let pad = &footprint.pads[0];
+    let center = pad.center;
+    let key = (footprint.id, pad.number.clone());
+    let layer = copper_layers(&s)[0];
+    let offset = |x_nm, y_nm| Point { x_nm: center.x_nm + x_nm, y_nm: center.y_nm + y_nm };
+    let joint = offset(0, -3_000_000);
+    route(&mut s, layer, &[center, joint, offset(5_000_000, -3_000_000)]).unwrap();
+    let follower = view(&s).tracks().iter().find(|track| track.start == center).unwrap().id;
+    let dragged = view(&s).tracks().iter().find(|track| track.start == joint).unwrap().id;
+    let anchor = s.snapshot().unwrap().inspect_net_registry().unwrap()["nets"][0]["anchor"].clone();
+    s.apply(
+        crate::board::zones::ADD_ZONE,
+        &json!({"layer":layer,"target":{"kind":"derived","anchor":anchor},
+        "points":[p(18,15),p(24,15),p(24,25)],"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let zones = view(&s).zones().to_vec();
+    s.apply(crate::UNFILL_ZONES, &json!({})).unwrap();
+    let new_joint = offset(0, -5_000_000);
+    s.apply(
+        crate::RESHAPE_TRACKS,
+        &json!({"mode":"highlight","expected_revision":s.revision(),"tracks":[
+            {"track":dragged,"start":new_joint,"end":offset(5_000_000,-5_000_000)},
+            {"track":follower,"start":center,"end":new_joint},
+        ]}),
+    )
+    .unwrap();
+    let board = view(&s);
+    let copper = board.copper().unwrap();
+    assert_eq!(copper.tracks[&dragged], copper.pads[&key]);
+    assert_eq!(copper.tracks[&follower], copper.pads[&key]);
+    assert_eq!(board.zones(), zones);
+}
+
 /// Every split fragment retains imported net intent after its copper island separates.
 #[test]
 fn standalone_track_replacement_retains_net_after_deletion_and_reopen() {

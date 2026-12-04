@@ -4022,6 +4022,72 @@ fn held_track_drag_validates_the_release_position() {
     }
 }
 
+/// Mouse and D drags can both move a connected segment once Remove pours leaves its
+/// authored zone intact. Each completes one edit and keeps the attached leg connected.
+#[test]
+fn connected_track_drags_work_after_removing_pours() {
+    let mut h = routable();
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let joint = p(2_540_000, -5_080_000);
+    let fixed = p(2_540_000, -2_540_000);
+    let segment = add_track(&mut h, joint, p(7_620_000, -5_080_000));
+    let attached = add_track(&mut h, fixed, joint);
+    let anchor = h.state().session.snapshot().unwrap().inspect_net_registry().unwrap()["nets"][0]["anchor"].clone();
+    let layer = layer_named(&h, "Top");
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::board::zones::ADD_ZONE,
+        &json!({
+            "layer":layer,"target":{"kind":"derived","anchor":anchor},"expected_revision":revision,
+            "points":[p(0, 10_160_000),p(10_160_000, 10_160_000),p(10_160_000, 20_320_000)],
+        }),
+    );
+    h.run();
+    let snapshot = h.state().session.snapshot().unwrap();
+    let zone = snapshot.boards().next().unwrap().zones()[0].clone();
+    let before = encode_documents(snapshot).unwrap();
+    let pickup = at(&h, p(5_080_000, -5_080_000));
+    let target = p(5_080_000, -7_620_000);
+    h.hover_at(pickup);
+    h.run();
+    h.key_press_modifiers(Modifiers::COMMAND, Key::B);
+    h.run();
+    assert!(!h.state().session.snapshot().unwrap().boards().next().unwrap().zone_fill_enabled());
+    for held in [true, false] {
+        let revision = h.state().session.revision();
+        h.hover_at(pickup);
+        h.run();
+        if held {
+            h.drag_at(pickup);
+        } else {
+            h.key_press(Key::D);
+        }
+        h.run();
+        let end = at(&h, target);
+        h.hover_at(end);
+        h.run_steps(200);
+        assert_eq!(h.state().views.active.board.tracks.preparation_status().as_deref(), Some("Route prepared"));
+        if held {
+            h.drop_at(end);
+        } else {
+            click_route(&mut h, target);
+        }
+        h.run_steps(200);
+        assert_eq!(h.state().message, None);
+        assert_eq!(h.state().session.revision(), revision + 1);
+        let snapshot = h.state().session.snapshot().unwrap();
+        let board = snapshot.boards().next().unwrap();
+        let moved = board.tracks().iter().find(|t| t.id == segment).unwrap();
+        let follower = board.tracks().iter().find(|t| t.id == attached).unwrap();
+        assert_eq!(moved.start, p(joint.x_nm, target.y_nm));
+        assert_eq!((follower.start, follower.end), (fixed, moved.start));
+        assert_eq!(board.zones(), std::slice::from_ref(&zone));
+        h.state_mut().run("edit.undo", &json!({}));
+        h.run();
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    }
+}
+
 /// A first click outside copper but inside a corner's clearance cannot become an inescapable
 /// draft. Keep X armed so the next clear click starts an ordinary route without Escape/relaunch.
 #[test]

@@ -1505,10 +1505,10 @@ fn add_on(s: &mut Session, layer: Uuid, points: Vec<Point>, width: i64) -> Vec<U
     view(s).tracks().iter().filter(|t| !old.contains(&t.id)).map(|t| t.id).collect()
 }
 
-/// An authored zone keeps through vias fixed during via-enabled route planning and refuses a
-/// shove-aware connected drag. The refused drag leaves copper, the revision and Undo history alone.
+/// A zoned board keeps through vias fixed. Connected track drags require suppressed
+/// pours, preserve zone outlines, and lose publication authority when repouring begins.
 #[test]
-fn an_authored_zone_keeps_vias_fixed_and_refuses_shove_drag() {
+fn a_zoned_board_keeps_vias_fixed_and_allows_track_drag_after_removing_pours() {
     let mut s = crate::board::track::tests::routed_fixture();
     let layers = copper_layers(&s);
     // The fixture footprints sit near the origin; the joint fixture stays 20 mm below them.
@@ -1543,7 +1543,7 @@ fn an_authored_zone_keeps_vias_fixed_and_refuses_shove_drag() {
         let params = json!({"tracks":[{"track":a,"start":p(20,y+1),"end":p(80,y+1)},{"track":b,"start":p(20,y+60),"end":p(20,y+1)}],
             "mode":mode,"expected_revision":revision});
         let error = s.apply(crate::RESHAPE_TRACKS, &params).unwrap_err().to_string();
-        assert!(error.contains("zones"), "{mode}: {error}");
+        assert!(error.contains("Remove pours"), "{mode}: {error}");
         assert_eq!(s.revision(), revision);
         assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), zoned);
     }
@@ -1552,6 +1552,35 @@ fn an_authored_zone_keeps_vias_fixed_and_refuses_shove_drag() {
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), unzoned);
     s.apply("edit.redo", &Value::Null).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), zoned);
+
+    s.apply(crate::UNFILL_ZONES, &json!({})).unwrap();
+    let revision = s.revision();
+    let params = json!({"tracks":[{"track":a,"start":p(20,y+30),"end":p(80,y+30)},{"track":b,"start":p(20,y+60),"end":p(20,y+30)}],
+        "mode":"shove_vias","expected_revision":revision});
+    let mut job = s.prepare_copper_edit(crate::RESHAPE_TRACKS, &params).unwrap();
+    while !job.step(256) {}
+    let prepared = job.take_result().unwrap().unwrap();
+    assert!(prepared.drag_vias().is_empty());
+    let refill = s.prepare_zone_refill(&json!({})).unwrap();
+    assert!(s.commit_copper_edit(prepared).unwrap_err().to_string().contains("stale"));
+    assert_eq!(s.revision(), revision);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), zoned);
+    drop(refill);
+
+    s.apply(crate::UNFILL_ZONES, &json!({})).unwrap();
+    let zones = view(&s).zones().to_vec();
+    s.apply(crate::RESHAPE_TRACKS, &params).unwrap();
+    assert_eq!(s.revision(), revision + 1);
+    assert_eq!(view(&s).zones(), zones);
+    assert!(!view(&s).zone_fill_enabled());
+    assert_eq!(view(&s).vias().iter().find(|v| v.id == via).unwrap().at, at);
+    let moved = view(&s).tracks().iter().find(|t| t.id == a).unwrap();
+    assert_eq!((moved.start, moved.end), (p(20, y + 30), p(80, y + 30)));
+    let after = encode_documents(s.snapshot().unwrap()).unwrap();
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), zoned);
+    s.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), after);
 }
 
 /// On four copper layers a moved through via carries followers of three widths on outer and

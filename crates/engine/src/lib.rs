@@ -2729,7 +2729,7 @@ const CATALOG: &[Command] = &[
             Param {
                 name: "mode",
                 required: false,
-                summary: "Use highlight, walkaround, shove or shove_vias for a connected drag of up to 256 segments on a board without authored zones",
+                summary: "Use highlight, walkaround, shove or shove_vias for a connected drag of up to 256 segments. Remove pours first on a board with zones. Vias stay fixed on zoned boards.",
                 kind: ParamKind::DragMode,
             },
             Param { name: "tracks", required: true, summary: "Each track UUID with its new start and end", kind: ParamKind::TrackEnds },

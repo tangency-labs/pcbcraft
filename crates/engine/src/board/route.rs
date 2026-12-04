@@ -39,6 +39,15 @@ pub const DEFAULT_BUDGET: usize = 4096;
 /// The largest accepted probe budget.
 pub const MAX_BUDGET: usize = 65_536;
 
+/// Track drags use the routed-copper query. Require explicit removal of pours before a
+/// drag on a zoned board, including while an enabled pour is still pending.
+pub(super) fn check_track_drag_pours(view: super::view::BoardView<'_>) -> Result<(), CommandError> {
+    if !view.zones().is_empty() && view.zone_fill_enabled() {
+        return Err(CommandError::Unavailable("Use Remove pours before dragging tracks on a board with zones.".into()));
+    }
+    Ok(())
+}
+
 /// One planning request on one copper layer. `previous` is the caller's last result for the
 /// same gesture, if any: an unchanged, still-legal result is kept as is, and otherwise the walk
 /// prefers going round on the same side, so nearly equivalent routes do not alternate.
