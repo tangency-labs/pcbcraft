@@ -45,28 +45,42 @@ pub fn plain_path_if_equivalent(path: PathBuf) -> PathBuf {
     path
 }
 
-/// Canonicalize `path` so every instance agrees on it, spelled as people read it: a mapped
-/// network drive keeps its drive letter, as for [`canonical_target`], and other Windows paths
-/// lose `\\?\` where [`plain_path_if_equivalent`] allows.
-pub fn canonical_path(path: &Path) -> std::io::Result<PathBuf> {
+/// Canonicalize `path` so every instance agrees on it. Returns the path to read, write and lock,
+/// then the spelling to show people: a mapped network drive keeps its drive letter there, as for
+/// [`canonical_target`]. The first is [`plain_path_if_equivalent`] of the canonical path.
+pub fn canonical_path(path: &Path) -> std::io::Result<(PathBuf, PathBuf)> {
     let canonical = fs::canonicalize(path)?;
     // A final link opens as its target, so only the target's share spelling applies.
     let given = if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_symlink()) { canonical.as_path() } else { path };
-    let readable = share_spelling(given, &canonical, &|candidate| fs::canonicalize(candidate).is_ok_and(|found| found == canonical));
-    Ok(readable.unwrap_or_else(|| plain_path_if_equivalent(canonical)))
+    let shown = share_spelling(given, &canonical, &|candidate| fs::canonicalize(candidate).is_ok_and(|found| found == canonical));
+    let resolved = plain_path_if_equivalent(canonical);
+    Ok((resolved.clone(), shown.unwrap_or(resolved)))
 }
 
-/// `name` in the canonical form of `parent`, so instances agree on one target and its lock,
-/// spelled as people read it. A folder on a mapped network drive canonicalizes to
-/// `\\?\UNC\server\share\…`, which [`plain_path_if_equivalent`] keeps. The target then takes
-/// the drive spelling the person gave (`N:\…`), or else `\\server\share\…`, when that spelling
-/// resolves to the same folder and Windows reads `name` in it unchanged.
-pub fn canonical_target(parent: &Path, name: &std::ffi::OsStr) -> std::io::Result<PathBuf> {
+/// `name` in the canonical form of `parent`, so instances agree on one target and its lock.
+/// Returns the path to read, write and lock, then the spelling to show people. Keep using the
+/// first for file operations: a drive letter can be remapped to another share later (#931).
+/// A folder on a mapped network drive canonicalizes to `\\?\UNC\server\share\…`, which
+/// [`plain_path_if_equivalent`] keeps. The shown spelling is then the drive spelling the person
+/// gave (`N:\…`), or else `\\server\share\…`, when that spelling resolves to the same folder
+/// and Windows reads `name` in it unchanged. Otherwise both are the same path.
+pub fn canonical_target(parent: &Path, name: &std::ffi::OsStr) -> std::io::Result<(PathBuf, PathBuf)> {
     let canonical = fs::canonicalize(parent)?;
-    let readable = share_spelling(parent, &canonical, &|candidate| fs::canonicalize(candidate).is_ok_and(|found| found == canonical))
+    let shown = share_spelling(parent, &canonical, &|candidate| fs::canonicalize(candidate).is_ok_and(|found| found == canonical))
         .map(|folder| folder.join(name))
         .filter(|path| std::path::absolute(path).is_ok_and(|parsed| parsed == *path));
-    Ok(readable.unwrap_or_else(|| plain_path_if_equivalent(canonical.join(name))))
+    let resolved = plain_path_if_equivalent(canonical.join(name));
+    Ok((resolved.clone(), shown.unwrap_or(resolved)))
+}
+
+/// Name the shown spelling instead of the resolved one in an `error` about `resolved` or a
+/// file near it. The pair comes from [`canonical_target`] or [`canonical_path`]; the two differ
+/// only in their leading folders, which this swaps.
+pub fn spell_as_shown(error: String, resolved: &Path, shown: &Path) -> String {
+    let (resolved, shown) = (resolved.to_string_lossy(), shown.to_string_lossy());
+    let common: usize = resolved.chars().rev().zip(shown.chars().rev()).take_while(|(a, b)| a == b).map(|(a, _)| a.len_utf8()).sum();
+    let (from, to) = (&resolved[..resolved.len() - common], &shown[..shown.len() - common]);
+    if from.is_empty() { error } else { error.replace(from, to) }
 }
 
 /// For a canonical `\\?\UNC\server\share\…` path, the first of these that `same_folder` accepts:
@@ -138,13 +152,22 @@ fn open_with(path: &Path, folder: fn(&Path) -> Result<pcbcraft_engine::persisten
 fn read_project_with(path: &Path, folder: fn(&Path) -> Result<pcbcraft_engine::persistence::Documents, String>) -> Result<Arc<Project>, String> {
     let name = path.file_name().ok_or("Project path has no filename")?;
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    // Canonical so the desktop and CLI agree on one path, spelled as people read it, so errors
-    // name the path they chose rather than its `\\?\` form (#154).
-    let path = canonical_target(parent, name).map_err(|e| e.to_string())?;
+    // Canonical so the desktop and CLI agree on one path. Errors name the spelling people chose
+    // rather than the `\\?\` form (#154, #929).
+    let (path, shown) = canonical_target(parent, name).map_err(|e| e.to_string())?;
+    read_resolved(&path, name, folder).map_err(|error| spell_as_shown(error, &path, &shown))
+}
+
+/// Read the project at the canonical `path` that [`read_project_with`] resolved for `name`.
+fn read_resolved(
+    path: &Path,
+    name: &std::ffi::OsStr,
+    folder: fn(&Path) -> Result<pcbcraft_engine::persistence::Documents, String>,
+) -> Result<Arc<Project>, String> {
     let parent = path.parent().ok_or("Project path has no parent folder")?.to_path_buf();
     // Recent history may still point at the entry removed by a completed migration.
     if name == "project.pc"
-        && matches!(fs::symlink_metadata(&path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        && matches!(fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
         && parent.join(ENTRY_POINT).try_exists().map_err(|e| e.to_string())?
     {
         return decode_documents(&folder(&parent)?);
@@ -152,14 +175,14 @@ fn read_project_with(path: &Path, folder: fn(&Path) -> Result<pcbcraft_engine::p
     if (name == ENTRY_POINT || name == "project.pc") && parent.join(".pcbcraft-save").try_exists().map_err(|e| e.to_string())? {
         return decode_documents(&folder(&parent)?);
     }
-    let metadata = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+    let metadata = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     if metadata.is_dir() {
-        return decode_documents(&folder(&path)?);
+        return decode_documents(&folder(path)?);
     }
     if !metadata.is_file() {
         return Err("Project path is not a regular file or directory.".to_owned());
     }
-    let bytes = read_bytes(File::open(&path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let bytes = read_bytes(File::open(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     if Encoding::detect(&bytes) == Encoding::Json {
         if name == ENTRY_POINT || name == "project.pc" {
             return decode_documents(&folder(&parent)?);
@@ -426,13 +449,26 @@ mod tests {
         assert_eq!(share_spelling(Path::new("/srv/boards"), Path::new("/srv/boards"), &|_| true), None);
     }
 
-    /// A local target is the canonical parent joined with the name, in its plain spelling.
+    /// A local target is the canonical parent joined with the name, in its plain spelling,
+    /// both for file operations and for display.
     #[test]
     fn canonical_target_is_the_plain_canonical_parent_and_name() {
         let dir = tempfile::tempdir().unwrap();
         let canonical = fs::canonicalize(dir.path()).unwrap();
-        assert_eq!(canonical_target(&dir.path().join("."), "board.pc".as_ref()).unwrap(), plain_path_if_equivalent(canonical.join("board.pc")));
-        assert_eq!(canonical_path(&dir.path().join(".")).unwrap(), plain_path_if_equivalent(canonical));
+        let target = plain_path_if_equivalent(canonical.join("board.pc"));
+        assert_eq!(canonical_target(&dir.path().join("."), "board.pc".as_ref()).unwrap(), (target.clone(), target));
+        let folder = plain_path_if_equivalent(canonical);
+        assert_eq!(canonical_path(&dir.path().join(".")).unwrap(), (folder.clone(), folder));
         assert!(canonical_target(&dir.path().join("missing"), "board.pc".as_ref()).is_err());
+    }
+
+    /// Errors about the resolved share name the drive spelling people chose instead.
+    #[test]
+    fn errors_name_the_shown_spelling() {
+        let resolved = Path::new(r"\\?\UNC\nas\projects\Relay\board.pc");
+        let shown = Path::new(r"N:\Relay\board.pc");
+        let error = r"\\?\UNC\nas\projects\Relay\board.json: exceeds size limit".to_owned();
+        assert_eq!(spell_as_shown(error.clone(), resolved, shown), r"N:\Relay\board.json: exceeds size limit");
+        assert_eq!(spell_as_shown(error.clone(), resolved, resolved), error);
     }
 }
