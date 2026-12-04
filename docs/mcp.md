@@ -98,6 +98,19 @@ isn't on your PATH, set its command to the full path of the binary in
 `target/debug`. Close the setup dialog before editing. The copied configuration
 grants access to this window until you disable the connection or close the app.
 
+The editor answers most requests within two seconds. Work it runs on a background
+worker while the window keeps responding gets up to ten minutes: `pcb.check_design`,
+prepared copper edits, `pcb.apply_footprint_revision` and `schematic.complete_packages`.
+The copied configuration passes `--wait 630`, so the client outlasts that wait. If such a job
+has not started applying its result when the wait ends, the reply is `cancelled` with the wait
+in `details.wait_s`, and nothing changed. A job that was already applying its result when the
+wait ended is allowed to finish, so a later `no_reply` from the client does not mean nothing
+changed: inspect the project before retrying. Any other request that runs out of time closes
+without a reply, which the client reports as `no_reply`, because it may already have run.
+When you start the bridge yourself, with `--connect` or `--connection-file`, pass
+`--wait 630` too: with a shorter wait, a long design check can end in `no_reply` before the
+editor answers.
+
 ### Start a local connection from the command line
 
 For a script that needs the desktop editor, reserve a new connection file path

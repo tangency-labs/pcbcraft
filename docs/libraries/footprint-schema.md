@@ -143,10 +143,10 @@ never stored in the footprint. Nominal mask openings derive from the copper on
 each outer face, and the pad has no paste opening.
 
 A version 8 footprint pins and reopens offline like a version 7 footprint.
-Layer-specific pads require a configured board stackup. The Footprint Editor,
-package replacement review, Unroute Connection and route replacement refuse
-these pads until they can handle both contours. Simple pads keep their existing
-formats and bytes.
+Layer-specific pads require a configured board stackup. Unroute Connection
+and route replacement use the resolved contour on each copper layer. Package
+replacement review still refuses layer-specific pads. Simple pads keep their
+existing formats and bytes.
 
 Parameterized artwork uses the existing shared drawing geometry, with physical
 stroke width and `fill` equal to `none`.

@@ -113,6 +113,11 @@ fn placed_padstack(default: LandGeometry, opposite: LandGeometry) -> crate::Sess
     session
 }
 
+/// A command-authored through-hole footprint with distinct front and back contours.
+pub(in crate::board) fn route_edit_fixture() -> crate::Session {
+    placed_padstack(FRONT_LAND, LandGeometry { rotation: 0, ..OPPOSITE_LAND })
+}
+
 /// The local via contact scan includes wider opposite copper, also when an explicit layer
 /// override offsets the land beyond the reach of either unshifted pad.
 #[test]
