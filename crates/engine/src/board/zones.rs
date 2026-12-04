@@ -280,7 +280,9 @@ impl ZoneValidation {
     }
 }
 impl Project {
-    /// Report historical net state instead of silently redirecting a zone after a merge or split.
+    /// Report a zone net's registry state. The edit that retires a net moves its zones to a
+    /// unique recorded successor (see `Project::reconcile_nets`); ambiguous, removed and older
+    /// historical identities stay on the zone and are reported here rather than guessed.
     pub fn zone_net_state(&self, net: Uuid) -> &'static str {
         match self.net_registry.record(net).map(|r| &r.state) {
             Some(State::Active {}) => "active",

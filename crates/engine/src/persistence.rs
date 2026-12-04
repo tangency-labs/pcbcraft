@@ -27,8 +27,8 @@ mod part_group_storage;
 pub use documents::{
     CURRENT_BOARD_FORMAT, CURRENT_INSTANCES_FORMAT, CURRENT_PROJECT_FORMAT, CURRENT_SHEET_FORMAT, Documents, DocumentsEncoder, ENTRY_POINT,
     MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, OLDEST_READABLE_PROJECT_FORMAT, convert_legacy_documents, decode_documents,
-    encode_documents, is_document_path, migrate_board_layout, project_board_path, project_instances_path, project_layout_root,
-    project_registered_board_id,
+    document_format, encode_documents, has_current_write_formats, is_document_path, migrate_board_layout, project_board_path, project_instances_path,
+    project_layout_root, project_registered_board_id,
 };
 mod packed;
 mod power_migration;
@@ -38,7 +38,7 @@ pub use packed::{
 pub use power_migration::migrate_power_markers;
 mod retention;
 pub(crate) use power_migration::reject_duplicate_json_keys;
-pub use retention::{has_current_write_formats, retain_unchanged_documents};
+pub use retention::retain_unchanged_documents;
 
 /// Prepare an opened native project for current bundled addresses without touching source bytes.
 /// Raw codecs remain byte-preserving for journal validation and other migrations. Hosts retain
