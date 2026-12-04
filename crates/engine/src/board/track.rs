@@ -290,6 +290,8 @@ pub(super) struct Land {
     /// Physical layer group within one electrical pad.
     group: usize,
     pub(super) asymmetric_drill: Option<(Point, i64)>,
+    /// Connectivity proxy for an explicitly omitted land, not positive planar copper.
+    pub(super) barrel_only: bool,
     pub(super) center: Point,
     shape: PadShape,
     analytic: Option<super::view::AnalyticLand>,
@@ -481,7 +483,7 @@ fn split_lands(id: &str, pad: super::view::PadView) -> impl Iterator<Item = Land
     let net = pad.net;
     let center = pad.center;
     let plated_slot = pad.plated_slot;
-    let make = move |key, net, group, land: super::view::PadLand, layers, asymmetric_drill| Land {
+    let make = move |key, net, group, land: super::view::PadLand, layers, asymmetric_drill, barrel_only| Land {
         key,
         corners: land.corners,
         layers,
@@ -489,6 +491,7 @@ fn split_lands(id: &str, pad: super::view::PadView) -> impl Iterator<Item = Land
         plated_slot,
         group,
         asymmetric_drill,
+        barrel_only,
         center: land.center,
         shape: land.shape,
         analytic: land.analytic,
@@ -497,17 +500,17 @@ fn split_lands(id: &str, pad: super::view::PadView) -> impl Iterator<Item = Land
     };
     let secondary_key = (!entries.is_empty()).then(|| key.clone());
     let secondary_net = (!entries.is_empty()).then(|| net.clone()).flatten();
-    let primary = base.filter(|_| !layers.is_empty()).map(|land| make(key, net, 0, land, layers, drill));
+    let primary = base.filter(|_| !layers.is_empty()).map(|land| make(key, net, 0, land, layers, drill, false));
     primary.into_iter().chain(entries.into_iter().enumerate().filter_map(move |(index, (layer, land))| {
         let key = secondary_key.as_ref()?.clone();
         if let Some(land) = land {
-            return Some(make(key, secondary_net.clone(), index + 1, land, vec![layer], drill));
+            return Some(make(key, secondary_net.clone(), index + 1, land, vec![layer], drill, false));
         }
         let (_, diameter) = drill?;
         let barrel =
             super::padstack::LandGeometry { width_nm: diameter, height_nm: diameter, rotation: 0, shape: PadShape::Circle, corner_radius_nm: 0 }
                 .place(center, &|point| point);
-        Some(make(key, secondary_net.clone(), index + 1, barrel, vec![layer], None))
+        Some(make(key, secondary_net.clone(), index + 1, barrel, vec![layer], None, true))
     }))
 }
 

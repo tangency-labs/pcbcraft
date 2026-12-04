@@ -7,6 +7,7 @@ use crate::board::{
     view::BoardView,
     work::Source,
 };
+use pcbcraft_geometry::planar::TOLERANCE_NM;
 use std::{cell::OnceCell, collections::BTreeMap, sync::Arc};
 
 pub(in crate::board) mod transition;
@@ -81,6 +82,7 @@ fn prove(
     let mut inside = if outside.is_empty() { projected.clone() } else { budget.boolean(projected, &stock, Operation::Intersection)? };
     let mut any_physical_deficit = !outside.is_empty();
     let mut plated = Vec::new();
+    let mut plated_owners = Vec::new();
     let mut recesses = Vec::new();
     record_deficit(report, budget, FindingKind::OutsideStock, &outside)?;
     if !inside.is_empty() {
@@ -122,12 +124,13 @@ fn prove(
             let contour = opening.contour();
             if near(envelope, contour.bounds()) {
                 budget.scan()?;
-                any_physical_deficit |= cut_opening(&mut inside, &contour, opening.object, report, budget)?;
+                any_physical_deficit |= cut_opening(&mut inside, &contour, opening.object.clone(), report, budget)?;
                 if inside.is_empty() {
                     break;
                 }
             }
             plated.push(contour);
+            plated_owners.push(opening.object);
         }
     }
     if inside.is_empty() {
@@ -178,12 +181,15 @@ fn prove(
     for node in geometry.on_layer(bounds(&inside)?, reference.layer, cuts::BOUND_RESERVE_NM) {
         if !geometry.items[node].mechanical {
             budget.scan()?;
-            ordinary.push(node);
+            if !barrel_only(geometry, node) {
+                ordinary.push(node);
+            }
         }
     }
     let mut ownership = Ownership {
         stock: &stock,
         plated: &plated,
+        plated_owners: &plated_owners,
         recesses: &recesses,
         geometry,
         view,
@@ -305,12 +311,18 @@ fn attribute_conductor(
     append_findings(report, budget, kind, &overlap)
 }
 
+/// Only the pad resolver can tell a barrel proxy from real planar copper at this index.
+fn barrel_only(geometry: &BoardGeometry, node: usize) -> bool {
+    geometry.lands.get(node).is_some_and(|land| land.barrel_only)
+}
+
 /// Accepted ordinary intent plus a conservative check on its original contact groups. This does
 /// not infer new edges or create a second graph. If any affected vertex or edge loses its proof,
 /// the inherited group cannot provide material ownership; intrinsic pad/via intent is distinct.
 struct Ownership<'a> {
     stock: &'a Regions,
     plated: &'a [Contour],
+    plated_owners: &'a [String],
     recesses: &'a [Contour],
     geometry: &'a BoardGeometry,
     view: BoardView<'a>,
@@ -364,23 +376,31 @@ impl Ownership<'_> {
             budget.scan()?;
             let item = &self.geometry.items[node];
             let envelope = item.contour.bounds();
+            let proxy = barrel_only(self.geometry, node);
+            let cut_tolerance = if proxy { TOLERANCE_NM } else { 0. };
             for mouth in self.recesses {
                 budget.scan()?;
-                if near(envelope, mouth.bounds()) && item.contour.touches(mouth) {
+                if near(envelope, mouth.bounds()) && item.contour.gap(mouth) <= cut_tolerance {
                     return Ok(false);
                 }
             }
-            let needs_stock = !self.stock.covers_box(envelope).map_err(|error| Stop::Unavailable(error.to_string()))?;
             let index = self.plated_index.get_or_init(|| Tree::new(self.plated.iter().map(Contour::bounds).collect()));
             let openings = index.candidates(envelope, cuts::BOUND_RESERVE_NM);
             for opening in self.geometry.mechanical_candidates(envelope, &item.layers, cuts::BOUND_RESERVE_NM) {
                 budget.scan()?;
-                if item.contour.touches(&opening.contour) {
+                if item.contour.gap(&opening.contour) <= cut_tolerance {
                     // A mechanical cut makes membership potentially layer-dependent; do
                     // not re-solve the contact graph for that group in this bounded method.
                     return Ok(false);
                 }
             }
+            if proxy {
+                if !self.barrel_proxy_intact(node, members, &openings, budget)? {
+                    return Ok(false);
+                }
+                continue;
+            }
+            let needs_stock = !self.stock.covers_box(envelope).map_err(|error| Stop::Unavailable(error.to_string()))?;
             if !needs_stock && openings.is_empty() {
                 continue;
             }
@@ -437,6 +457,41 @@ impl Ownership<'_> {
                 if contact.is_empty() {
                     return Ok(false);
                 }
+            }
+        }
+        Ok(true)
+    }
+
+    /// A proxy needs its own unchanged barrel and no same-layer contact that would require
+    /// a barrel-to-copper proof. The pre-cut graph supplies only the pad's through join.
+    fn barrel_proxy_intact(&self, node: usize, members: &[usize], openings: &[usize], budget: &mut Budget<'_>) -> Checked<bool> {
+        let item = &self.geometry.items[node];
+        let envelope = item.contour.bounds();
+        if !self.stock.covers_box(envelope).map_err(|error| Stop::Unavailable(error.to_string()))? {
+            let land = &self.geometry.lands[node];
+            let center = [land.center.x_nm as f64, land.center.y_nm as f64];
+            let margin = self.stock.signed_point_margin_nm(center).map_err(|error| Stop::Unavailable(error.to_string()))?;
+            if !margin.is_some_and(|margin| margin < -(item.contour.radius + TOLERANCE_NM)) {
+                return Ok(false);
+            }
+        }
+        let mut own = false;
+        for &opening in openings {
+            budget.scan()?;
+            let hole = &self.plated[opening];
+            if self.plated_owners[opening] == item.name && *hole == item.contour && !own {
+                own = true;
+            } else if item.contour.gap(hole) <= TOLERANCE_NM {
+                return Ok(false);
+            }
+        }
+        if !own {
+            return Ok(false);
+        }
+        for other in self.geometry.contact_candidates(envelope, &item.layers, cuts::BOUND_RESERVE_NM) {
+            budget.scan()?;
+            if other != node && members.binary_search(&other).is_ok() && item.contour.touches(&self.geometry.items[other].contour) {
+                return Ok(false);
             }
         }
         Ok(true)

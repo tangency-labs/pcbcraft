@@ -36,6 +36,86 @@ fn place_opening(s: &mut Session, definition: &FootprintDefinition, x_nm: i64, y
     view(s).footprints().find(|footprint| footprint.component == component).unwrap().id
 }
 
+/// An explicitly omitted land on a remote layer is not a failed annular cut on the
+/// layer that still carries the accepted reference strip.
+#[test]
+fn omitted_unused_pad_land_preserves_reference_strip() {
+    use crate::{
+        board::padstack::{CopperOverride, CopperSelector, LayerFeature, SET_PAD_PROPERTIES},
+        persistence::encode_documents,
+    };
+
+    let (mut s, layers, nets, signal, _) = strip_fixture();
+    let board = view(&s).target.board;
+    let baseline = strip_geometry(&mut s, signal, layers[1], nets[0]);
+    assert_eq!(baseline["state"], "covered");
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let footprint = view(&s).footprints().find(|fp| fp.position == Point { x_nm: 4_000_000, y_nm: 4_000_000 }).unwrap().id;
+    let pad = |s: &Session| view(s).footprint(&footprint).unwrap().pads.into_iter().find(|pad| pad.number == "1").unwrap();
+    let original = pad(&s);
+    assert_eq!(original.center, Point { x_nm: 2_730_000, y_nm: 4_000_000 });
+    assert_eq!(original.drill_nm, Some(1_000_000));
+    assert!(original.copper_land_on(layers[2]).is_some());
+    let inner = original.copper_land_on(layers[1]).unwrap();
+    let mut properties = view(&s).pad_properties(&footprint, "1").unwrap().default.clone();
+    properties.adopt_legacy_stack();
+    properties
+        .pad_stack
+        .get_or_insert_with(Default::default)
+        .copper
+        .push(CopperOverride { layer: CopperSelector::Inner { index: 2 }, feature: LayerFeature::Omitted });
+    edit(&mut s, SET_PAD_PROPERTIES, json!({"board":board,"footprint":footprint,"pad":"1","properties":properties}));
+    let omitted = pad(&s);
+    assert!(omitted.copper_land_on(layers[2]).is_none());
+    assert_eq!(omitted.drill_nm, original.drill_nm);
+    assert_eq!(omitted.copper_land_on(layers[1]).unwrap().corners, inner.corners);
+    assert_eq!(strip_geometry(&mut s, signal, layers[1], nets[0]), baseline);
+    let omitted_bytes = encode_documents(s.snapshot().unwrap()).unwrap();
+
+    // One track on the omitted plane reaches only the pilot; the pre-cut group still
+    // joins it to the pad. A reference projection above it is wholly outside the bore.
+    let point = |x_nm, y_nm| Point { x_nm, y_nm };
+    for (layer, from, to, width) in [
+        (layers[2], omitted.center, point(2_730_000, 6_000_000), 500_000),
+        (layers[0], point(2_730_000, 5_100_000), point(2_730_000, 5_700_000), 250_000),
+    ] {
+        edit(&mut s, crate::ADD_TRACKS, json!({"board":board,"layer":layer,"points":[from,to],"width_nm":width}));
+    }
+    let local = view(&s);
+    let remote = local.tracks().iter().find(|t| t.layer == layers[2]).unwrap().id;
+    let selected = local.tracks().iter().find(|t| t.start == point(2_730_000, 5_100_000)).unwrap().id;
+    let copper = local.copper().unwrap();
+    assert_eq!(copper.pads[&(footprint.clone(), "1".into())], copper.tracks[&remote]);
+    let unproved = strip_geometry(&mut s, selected, layers[2], nets[0]);
+    assert_eq!(unproved["state"], "uncovered", "{unproved}");
+    let findings = unproved["findings"].as_array().unwrap();
+    assert!(findings.iter().any(|f| f["kind"] == "unresolved_copper" && f["object"] == json!(remote)), "{unproved}");
+    assert!(findings.iter().all(|f| f["kind"] != "drill_opening" && f["kind"] != "wrong_net_copper"), "{unproved}");
+    for _ in 0..2 {
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), omitted_bytes);
+    assert_eq!(strip_geometry(&mut s, signal, layers[1], nets[0]), baseline);
+
+    // The through opening still cuts the projection on the omitted layer and is
+    // reported by its authored pad identity, never as foreign planar material.
+    edit(
+        &mut s,
+        crate::ADD_TRACKS,
+        json!({"board":board,"layer":layers[0],"points":[point(2_730_000, 3_800_000),point(2_730_000,4_200_000)],"width_nm":250_000}),
+    );
+    let bore_track = view(&s).tracks().iter().find(|t| t.start == point(2_730_000, 3_800_000)).unwrap().id;
+    let through = strip_geometry(&mut s, bore_track, layers[2], nets[0]);
+    let findings = through["findings"].as_array().unwrap();
+    assert_eq!(through["state"], "uncovered", "{through}");
+    assert!(findings.iter().any(|f| f["kind"] == "drill_opening" && f["object"] == format!("{footprint}:1")), "{through}");
+    assert!(findings.iter().all(|f| !matches!(f["kind"].as_str(), Some("unresolved_copper" | "wrong_net_copper"))), "{through}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    assert_eq!(strip_geometry(&mut s, signal, layers[1], nets[0]), baseline);
+}
+
 /// The same through hole can be irrelevant, invalidate inherited ownership outside the
 /// projection, or cut a directly witnessed opening. The mounting lands stay off the inner layer.
 #[test]

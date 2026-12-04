@@ -320,6 +320,7 @@ impl<'a> LocalMaterial<'a> {
         Ownership {
             stock: &self.stock,
             plated: &self.plated,
+            plated_owners: &self.plated_owners,
             recesses: &self.recesses,
             geometry: self.geometry,
             view: self.view,
