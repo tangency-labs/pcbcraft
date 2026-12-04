@@ -110,6 +110,70 @@ impl PcbApp {
             }
         }
     }
+
+    /// Run a canvas navigation bar command on the addressed view's camera only. Zoom in and out
+    /// step about the view centre; a failed Zoom to selection reports its reason as the message.
+    /// The project, its history and the other views stay unchanged.
+    pub(super) fn navigate_view(&mut self, ctx: &Context, id: crate::ViewId, command: pcbcraft_chrome::canvas_navigation::Command) {
+        use pcbcraft_chrome::canvas_navigation::Command;
+        match command {
+            Command::ZoomIn | Command::ZoomOut => {
+                if let Some(view) = self.views.view_mut(id) {
+                    view.camera.navigate_bar(command);
+                }
+            }
+            Command::Fit => self.fit_view(id),
+            Command::ZoomToSelection => self.message = self.zoom_to_selection(ctx, id).err(),
+        }
+        ctx.request_repaint();
+    }
+
+    /// Frame the addressed view on its own selection: the selected objects on its schematic
+    /// sheet, including a selected sheet symbol or hierarchical label, or the selected objects on
+    /// its board. Label names are measured as drawn, so a long or offset name stays in view. This
+    /// is view state only; the project, its history and other views stay unchanged. Fails, leaving
+    /// the camera alone, when the view closed or shows no sheet or board, when nothing in it is
+    /// selected, or before its first paint.
+    pub(super) fn zoom_to_selection(&mut self, ctx: &Context, id: crate::ViewId) -> Result<(), String> {
+        let session = &self.session;
+        let view = self.views.view_mut(id).ok_or("The addressed view closed")?;
+        let project = view.snapshot(session).ok_or("The addressed view must show a schematic sheet or a board")?;
+        let framed = if view.workspace == crate::Workspace::Board {
+            let project = session.snapshot().unwrap_or(project);
+            let selection = crate::board_clipboard::selection(&view.board, &project);
+            view.board
+                .target
+                .and_then(|target| project.board_view(target))
+                .is_some_and(|board| view.camera.zoom_to_board_selection(board, &selection))
+        } else {
+            let painter = ctx.debug_painter();
+            let (selection, hierarchy) = (&view.schematic.selection, view.schematic.selected_hierarchy);
+            let measure = |camera: &crate::canvas_camera::Camera| {
+                let labels = project.net_labels().iter().filter(|label| selection.net_labels.contains(&label.object_id()));
+                labels
+                    .map(|label| crate::net_labels::bounds(&painter, camera, egui::Rect::ZERO, label))
+                    .chain(hierarchy.map(|(kind, id)| crate::hierarchy::bounds(&painter, &project, camera, egui::Rect::ZERO, kind, id)))
+                    .fold(camera.selection_bounds(&project, selection), egui::Rect::union)
+            };
+            // Label names appear only above a zoom threshold and label outlines keep a minimum
+            // size far out, so the drawn extent does not scale with the zoom. Frame twice, so a
+            // name shown at the framed zoom is measured, then reframe on the measured extent until
+            // it fits the usable canvas. Shrinking the zoom converges on the minimum-size outline;
+            // the pass limit ends an alternation at the name threshold and a selection that does
+            // not fit at the smallest zoom.
+            let mut passes = 0;
+            loop {
+                if !view.camera.frame_bounds(measure(&view.camera)) {
+                    break false;
+                }
+                passes += 1;
+                if passes >= 2 && view.camera.shows(measure(&view.camera)) || passes == 8 {
+                    break true;
+                }
+            }
+        };
+        framed.then_some(()).ok_or_else(|| "Select something in this view first".into())
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -194,6 +258,7 @@ mod live {
         Selection,
         /// Qualified terminal/pad addresses, distinct from editable owner selections.
         Inspection,
+        NetHighlight,
         /// A list of distinct footprint IDs.
         Footprints,
         /// Persistent document/object UUID, resolved against the addressed view before acting.
@@ -229,6 +294,18 @@ mod live {
                     json!({"type":"object","description":"A bounded native reusable or manufacturer part record; inspection returns the current draft."})
                 }
                 Self::LibraryAction => {
+                    let pad_groups = json!({
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "id": {"type": "string"},
+                                "pads": {"type": "array", "items": {"type": "string"}}
+                            },
+                            "required": ["id", "pads"]
+                        }
+                    });
                     json!({
                         "type": "object",
                         "properties": {
@@ -238,12 +315,22 @@ mod live {
                                     "insert",
                                     "replace",
                                     "replace_many",
+                                    "edit_pins",
                                     "delete",
                                     "transform",
+                                    "set_origin",
                                     "duplicate",
                                     "paste",
                                     "array",
                                     "metadata",
+                                    "set_user_artwork",
+                                    "set_footprint_outline",
+                                    "set_footprint_fields",
+                                    "set_footprint_process",
+                                    "set_footprint_assets",
+                                    "set_footprint_pad_groups",
+                                    "set_footprint_rule_areas",
+                                    "set_mechanical_slots",
                                     "generate_courtyard",
                                     "undo",
                                     "redo"
@@ -267,7 +354,27 @@ mod live {
                             },
                             "required": ["clearance_nm"]
                         },
-                        "description": "A typed authoring Action: insert primitive; replace object/primitive; replace_many primitives map keyed by ID; delete objects; transform objects with transform {pivot,offset,quarter_turns,mirror_x,mirror_y}; duplicate objects/offset; paste primitives array/offset; array objects/columns/rows/column_step/row_step and optional numbering {mode:\"ball_grid\",skip_jedec}; metadata name/license/source/reference_prefix/default_value; generate_courtyard clearance_nm (required) and optional source/stroke_nm/replace_existing; undo/redo. Points are {x_nm,y_nm}; inspect_editor includes typed primitives."
+                        "allOf": [{
+                            "if": {
+                                "properties": {
+                                    "operation": {"const": "edit_pins"}
+                                },
+                                "required": ["operation"]
+                            },
+                            "then": {
+                                "properties": {
+                                    "changes": {"type": "array", "minItems": 1, "items": {"type": "object"}}
+                                },
+                                "required": ["changes"]
+                            }
+                        }, {
+                            "if": {"properties": {"operation": {"const": "set_footprint_pad_groups"}}, "required": ["operation"]},
+                            "then": {
+                                "properties": {"net_ties": pad_groups, "jumper_groups": pad_groups},
+                                "required": ["net_ties", "jumper_groups"]
+                            }
+                        }],
+                        "description": "A typed authoring Action: insert primitive; replace object/primitive; replace_many primitives map keyed by ID; edit_pins changes [{change:\"replace\",unit,object,primitive} | {change:\"insert\",unit,primitive} | {change:\"delete\",unit,object}] for symbol pins in any unit as one step, keeping terminal numbers (renumber with app.library_pin_remap); delete objects; transform objects with transform {pivot,offset,quarter_turns,mirror_x,mirror_y}; set_origin at; duplicate objects/offset; paste primitives array/offset; array objects/columns/rows/column_step/row_step and optional numbering {mode:\"ball_grid\",skip_jedec}; metadata name/license/source/reference_prefix/default_value; set_user_artwork user_layers/layer_artwork; set_footprint_outline outline_cutouts/optional outline_segments; set_footprint_fields fields; set_footprint_process optional process; set_footprint_assets assets/imported_body_models/reference_images; set_footprint_pad_groups net_ties/jumper_groups; set_footprint_rule_areas rule_areas; set_mechanical_slots mechanical_slots; generate_courtyard clearance_nm (required) and optional source/stroke_nm/replace_existing; undo/redo. Points are {x_nm,y_nm}; inspect_editor includes typed primitives."
                     })
                 }
                 Self::View | Self::Window | Self::Arrangement | Self::LibraryDocument | Self::LibraryRevision | Self::LibraryPrimitive => {
@@ -286,6 +393,7 @@ mod live {
                 Self::Point => {
                     json!({"type": "object", "properties": {"x_nm": coordinate, "y_nm": coordinate}, "required": ["x_nm", "y_nm"], "additionalProperties": false})
                 }
+                Self::NetHighlight => crate::net_highlight::Request::schema(),
                 Self::Inspection => {
                     json!({"type":"array","maxItems":crate::inspection_selection::MAX_TARGETS,"uniqueItems":true,"items":pcbcraft_engine::board::correspondence::Source::schema()})
                 }
@@ -340,6 +448,7 @@ mod live {
                 Self::ZipMember => value.as_str().is_some_and(|name| !name.is_empty() && name.len() <= 65_535),
                 Self::Path => value.as_str().is_some_and(|path| path.chars().count() <= 4096 && std::path::Path::new(path).is_absolute()),
                 Self::Inspection => crate::inspection_selection::parse(value).is_ok(),
+                Self::NetHighlight => return crate::net_highlight::Request::parse(value).map(|_| ()),
                 Self::Selection => Selection::parse(value).is_some(),
                 Self::Footprints => footprints(value).is_some(),
             };
@@ -374,6 +483,7 @@ mod live {
                 Self::Minutes => "must be 0 (Off), 1, 5 or 10 minutes".to_owned(),
                 Self::Point => "must be a point with whole-nanometre x_nm and y_nm within the schematic bounds".to_owned(),
                 Self::Inspection => "must be a bounded list of distinct qualified terminal or pad addresses".into(),
+                Self::NetHighlight => "must specify one net source or clear".into(),
                 Self::Selection => "must contain unique symbol, wire and optional named-net anchor ID lists".to_owned(),
                 Self::Footprints => "must be a list of distinct footprint IDs".to_owned(),
             })
@@ -487,6 +597,7 @@ mod live {
     const SCROLL: &[&str] = &["zoom", "pan"];
     const ZOOM_AROUND: &[&str] = &["pointer", "center"];
     const PAPER_BACKGROUNDS: &[&str] = &["uniform", "shaded", "custom"];
+    const PANEL_PLACEMENTS: &[&str] = &["window_edges", "focused_pane"];
     const PANEL_STYLES: &[&str] = &["floating", "compact"];
     const PANELS: &[&str] = &["browser", "parts", "nets", "properties", "selection_filters"];
     const CATALOG_MODES: &[&str] = &["expanded", "compact"];
@@ -922,7 +1033,7 @@ mod live {
         WindowCommand {
             id: "view.open_window",
             title: "New Window",
-            summary: "Open another view of the same sheet in a new editor window.",
+            summary: "Open a new editor window that starts with the same panes, split and cameras as the view's window, focused on `view`'s pane or on the window's focused pane when `view` is a cached document. Each pane is an independent view of its document.",
             params: &[VIEW],
         },
         WindowCommand {
@@ -955,19 +1066,64 @@ mod live {
         WindowCommand {
             id: "view.fit",
             title: "Fit",
-            summary: "Fit the view to the whole schematic, clear of the visible panels, on its next paint.",
+            summary: "Fit all content on the view's next paint. In 3D Render, keep the orbit camera's orientation and fit the board.",
+            params: &[VIEW],
+        },
+        WindowCommand {
+            id: "view.set_render_orientation",
+            title: "Orient 3D Render",
+            summary: "Set the addressed 3D Render pane's compass orientation. The project and other panes stay unchanged.",
+            params: &[
+                VIEW,
+                Param {
+                    name: "orientation",
+                    summary: "Compass orientation",
+                    required: true,
+                    kind: Kind::Choice(&["isometric", "top", "bottom", "front", "back", "left", "right"]),
+                },
+            ],
+        },
+        WindowCommand {
+            id: "view.set_render_card",
+            title: "Set 3D Render Card",
+            summary: "Collapse or expand a card in the addressed 3D Render pane.",
+            params: &[
+                VIEW,
+                Param { name: "card", summary: "Render pane card", required: true, kind: Kind::Choice(&["browser", "layers", "visibility_filters"]) },
+                Param { name: "collapsed", summary: "Whether the card is collapsed", required: true, kind: Kind::Bool },
+            ],
+        },
+        WindowCommand {
+            id: "view.set_render_visibility",
+            title: "Set 3D Render Visibility Filter",
+            summary: "Apply a visibility filter or the layout copper color option in the addressed 3D Render pane.",
+            params: &[
+                VIEW,
+                Param {
+                    name: "filter",
+                    summary: "Render pane visibility filter",
+                    required: true,
+                    kind: Kind::Choice(&["substrate", "tracks", "pours", "smd", "through_hole", "vias", "plating", "layout_copper_colors"]),
+                },
+                Param { name: "visible", summary: "Whether to show the category or use layout colors", required: true, kind: Kind::Bool },
+            ],
+        },
+        WindowCommand {
+            id: "view.zoom_to_selection",
+            title: "Zoom to Selection",
+            summary: "Zoom and pan so the view's selected schematic or board objects fill it, clear of the visible panels. Fails when nothing in the view is selected.",
             params: &[VIEW],
         },
         WindowCommand {
             id: "view.center",
             title: "Center View",
-            summary: "Pan so a schematic point is at the middle of the view's uncovered canvas, keeping the zoom.",
+            summary: "Pan a 2D canvas so a document point is at the middle of the uncovered canvas, keeping the zoom.",
             params: &[VIEW, Param { name: "at", summary: "The point to center on", required: true, kind: Kind::Point }],
         },
         WindowCommand {
             id: "view.zoom",
             title: "Zoom",
-            summary: "Zoom about the view center within the shared editor range.",
+            summary: "Zoom a 2D canvas about its view center within the shared editor range.",
             params: &[
                 VIEW,
                 Param {
@@ -1015,7 +1171,7 @@ mod live {
         WindowCommand {
             id: "view.set_layer",
             title: "Layer",
-            summary: "Activate or show/hide an addressed PCB layer through the Layers controls. Changes only the addressed view and cancels unfinished drawing when necessary.",
+            summary: "Activate or show/hide a PCB Layout layer, or show/hide a board layer in 3D Render. Changes only the addressed view.",
             params: &[
                 VIEW,
                 Param { name: "layer", summary: "Layer UUID on this view's board", required: true, kind: Kind::Object },
@@ -1142,6 +1298,49 @@ mod live {
                     kind: Kind::Integer { min: 0, max: i64::MAX, step: 1 },
                 },
                 setting("mode", "Replace, add or toggle targets", Kind::Choice(&["replace", "add", "toggle"])),
+            ],
+        },
+        WindowCommand {
+            id: "view.locate_track",
+            title: "Locate Straight Track",
+            summary: "Center and select one editable straight track on the addressed PCB Layout pane. Copies a track ID from inspection or an analysis result; does not verify the analysis or edit the project.",
+            params: &[
+                VIEW,
+                Param { name: "board", summary: "Physical board UUID from the pane or report", required: true, kind: Kind::Object },
+                Param { name: "track", summary: "Exact straight-track UUID", required: true, kind: Kind::Object },
+                Param {
+                    name: "expected_revision",
+                    summary: "Revision of the current track or analysis result",
+                    required: true,
+                    kind: Kind::Integer { min: 0, max: i64::MAX, step: 1 },
+                },
+                Param {
+                    name: "history_root_revision",
+                    summary: "Current editor project opening from inspect_editor",
+                    required: true,
+                    kind: Kind::Integer { min: 0, max: i64::MAX, step: 1 },
+                },
+            ],
+        },
+        WindowCommand {
+            id: "view.highlight_net",
+            title: "Highlight Net",
+            summary: "Highlight a net across schematic and PCB views, or clear it. Uses a source in the addressed pane and the current project opening and revision. The action follows the existing Follow selection preference, preserving zoom, focus and history.",
+            params: &[
+                VIEW,
+                Param { name: "target", summary: "Wire, sheet net index, pad, routed copper, or clear", required: true, kind: Kind::NetHighlight },
+                Param {
+                    name: "expected_revision",
+                    summary: "Current project revision",
+                    required: true,
+                    kind: Kind::Integer { min: 0, max: i64::MAX, step: 1 },
+                },
+                Param {
+                    name: "history_root_revision",
+                    summary: "Current editor project opening",
+                    required: true,
+                    kind: Kind::Integer { min: 0, max: i64::MAX, step: 1 },
+                },
             ],
         },
         WindowCommand {
@@ -1272,6 +1471,7 @@ mod live {
                 setting("zoom_around", "The point that stays still while zooming", Kind::Choice(ZOOM_AROUND)),
                 setting("middle_drag_zoom", "Make middle-button drag zoom instead of panning", Kind::Bool),
                 setting("right_drag_pan", "Make right-button drag pan instead of selecting a box", Kind::Bool),
+                setting("panel_placement", "Where the focused workspace anchors its panels", Kind::Choice(PANEL_PLACEMENTS)),
                 setting("panel_style", "How the ribbon and edge panels are framed", Kind::Choice(PANEL_STYLES)),
                 setting(
                     "autosave_minutes",
@@ -1348,12 +1548,26 @@ mod live {
             }],
         },
         WindowCommand {
+            id: "file.import_kicad",
+            title: "Import KiCad Project",
+            summary: "Import a KiCad project with its companions, a schematic hierarchy, or a standalone board into a new unsaved project. Refuses to replace unsaved changes. Track the background result using file.operation.id and file.last in inspect_editor.",
+            params: &[
+                Param {
+                    name: "path",
+                    summary: "Absolute path of a .kicad_pro, root .kicad_sch or standalone .kicad_pcb",
+                    required: true,
+                    kind: Kind::Path,
+                },
+                Param { name: "board", summary: "Absolute path of the matching .kicad_pcb", required: false, kind: Kind::Path },
+            ],
+        },
+        WindowCommand {
             id: "file.abandon",
             title: "Stop waiting",
-            summary: "Stop waiting for a running open, such as one stalled on an unresponsive disk, so other commands can run. Its late result is discarded and the current project is unchanged; file.last reports it abandoned. Saves are refused, since they may still be writing; the person can close PCBCraft without waiting in the editor.",
+            summary: "Stop waiting for a running open or KiCad import, such as one stalled on an unresponsive disk, so other commands can run. Its late result is discarded and the current project is unchanged; file.last reports it abandoned. Saves are refused, since they may still be writing; the person can close PCBCraft without waiting in the editor.",
             params: &[Param {
                 name: "operation",
-                summary: "The file.operation.id inspect_editor reported for the stalled open; a different running job is left alone",
+                summary: "The file.operation.id inspect_editor reported for the open or import; a different running job is left alone",
                 required: true,
                 kind: Kind::Integer { min: 1, max: i64::MAX, step: 1 },
             }],
@@ -1422,6 +1636,7 @@ mod live {
             "zoom_around": match preferences.navigation.zoom_around { ZoomAround::Pointer => "pointer", ZoomAround::Center => "center" },
             "middle_drag_zoom": preferences.navigation.middle_drag_zoom,
             "right_drag_pan": preferences.navigation.right_drag_pan,
+            "panel_placement": preferences.panel_placement,
             "panel_style": match preferences.panel_style { PanelStyle::Floating => "floating", PanelStyle::Compact => "compact" },
             "autosave_minutes": preferences.autosave_minutes,
             "save_to_project_minutes": preferences.save_to_project_minutes,
@@ -1508,6 +1723,10 @@ mod live {
         if let Some(pan) = params.get("right_drag_pan").and_then(Value::as_bool) {
             preferences.navigation.right_drag_pan = pan;
         }
+        if let Some(placement) = text("panel_placement") {
+            use crate::preferences::PanelPlacement;
+            preferences.panel_placement = if placement == "focused_pane" { PanelPlacement::FocusedPane } else { PanelPlacement::WindowEdges };
+        }
         if let Some(style) = text("panel_style") {
             preferences.panel_style = if style == "compact" { PanelStyle::Compact } else { PanelStyle::Floating };
         }
@@ -1526,6 +1745,7 @@ mod live {
             Tool::NoConnect { .. } => "no_connect",
             Tool::Field { .. } => "move_symbol_field",
             Tool::NetLabel { .. } => "net_label",
+            Tool::Text { .. } => "text",
             Tool::SheetGesture { .. } => "sheet_geometry",
             Tool::Hierarchy { .. } => "hierarchy",
             Tool::PlaceSymbol { .. } => "place_symbol",
@@ -1541,12 +1761,19 @@ mod live {
     /// take. Parked views of a collapsed split are not listed; they return when it reopens.
     /// Report inline text editing, dialogs and file operations that can hold live commands.
     pub(crate) fn inspect_editor(app: &PcbApp) -> Value {
-        inspect_editor_with_remap(app, None, !matches!(app.dialog, Dialog::None))
+        inspect_editor_with_remap(app, None)
     }
 
-    /// Use the normal reply emitter with a proposed capture/dialog state, or current capture
-    /// when none is supplied. Preview preserves the other inspected fields; Apply can edit them.
-    pub(crate) fn inspect_editor_with_remap(app: &PcbApp, pin_remap: Option<Value>, dialog_open: bool) -> Value {
+    /// Include the prospective review and dialog in the same inspection the editor will return
+    /// after publishing a pin remap preview for the given library document. Without a preview,
+    /// report the current state.
+    pub(crate) fn inspect_editor_with_remap(app: &PcbApp, pin_remap: Option<(u64, Value)>) -> Value {
+        let dialog_open = pin_remap.is_some() || !matches!(app.dialog, Dialog::None);
+        #[cfg(not(target_arch = "wasm32"))]
+        let dialog = match &pin_remap {
+            Some((document, _)) => Some(app.pin_remap_dialog_report(*document)),
+            None => app.dialog_report(),
+        };
         let windows: Vec<Value> = app
             .views
             .hosts
@@ -1587,7 +1814,7 @@ mod live {
                     "definition":view.definition,
                     "library_view":app.inspect_library_view(id),
                     "manufacturing":view.manufacturing.as_ref().map(|state| state.inspect(&app.manufacturing_files, id)),
-                    "render":view.render.as_ref().map(crate::render_workspace::State::inspect),
+                    "render":view.render.as_ref().map(|state| app.inspect_render_state(state)),
                     "library_workspace":view.library.as_ref().map(|state|app.inspect_library_workspace(state)),
                     "sheet": view.sheet_path(&app.session),
                     "sheet_id": match view.target() {Some(crate::editor_view::DocumentTarget::Sheet(sheet))=>Some(sheet.id()),_=>None},
@@ -1627,10 +1854,19 @@ mod live {
                 });
                 // Added outside the literal above, which is at serde_json's macro recursion limit.
                 entry["grid_snap"] = json!(view.camera.snap_enabled());
+                if view.workspace == Workspace::Board && !view.auxiliary() {
+                    entry["board"]["target"] = json!(view.board.target);
+                    entry["board"]["selected_straight_track"] = json!(view.board.target
+                        .and_then(|target| app.session.project()?.board_view(target))
+                        .and_then(|board| crate::board_clipboard::selected_straight_track(view, board)));
+                }
+                entry["highlighted_net"] = view.target().and_then(|target| {
+                    app.views.net_probe_for(id, &app.session).map(|probe| probe.inspect(id, target))
+                }).unwrap_or(Value::Null);
                 Some(entry)
             })
             .collect();
-        json!({
+        let mut inspection = json!({
             "revision": app.session.revision(),
             "unsaved": app.files.dirty(&app.session),
             "file_operation": app.files.busy(),
@@ -1642,7 +1878,7 @@ mod live {
             "workspace": app.workspace_key(),
             "message": app.message,
             "windows": windows,
-            "library_editors":pin_remap.map_or_else(|| app.library_editors.inspect(), |review| app.library_editors.inspect_with_remap(review)),
+            "library_editors":pin_remap.map_or_else(|| app.library_editors.inspect(), |(_, review)| app.library_editors.inspect_with_remap(review)),
             "library_destinations":app.inspect_library_destinations(),
             "library_item_deletion":app.inspect_library_item_deletion(),
             "part_dependency_updates":app.part_updates,
@@ -1653,7 +1889,18 @@ mod live {
             },
             "preferences": inspect_preferences(&app.preferences),
             "library_preferences": app.library_preferences,
-        })
+        });
+        // Added outside the literal above, which is near serde_json's macro recursion limit.
+        // The dialog report is desktop-only, like live control; the browser build reports null.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            inspection["dialog"] = dialog.map_or(Value::Null, |report| report.to_json());
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            inspection["dialog"] = Value::Null;
+        }
+        inspection
     }
 
     impl PcbApp {
@@ -1744,6 +1991,7 @@ mod live {
             }
             if id == "app.board_image" {
                 let view = ViewId(params["view"].as_u64().ok_or("Choose a 3D render pane.")?);
+                self.view_window(view)?;
                 return self.board_image_action(ctx, view, params["action"].as_str().ok_or("Choose a board render action.")?);
             }
             if id == "app.set_render_board" {
@@ -1812,10 +2060,18 @@ mod live {
                 None => None,
             };
             if let Some((view, _)) = view {
-                if !self.views.view(view).is_some_and(|v| v.auxiliary()) && self.session.project().is_none() {
+                let state = self.views.view(view).ok_or("The addressed view closed")?;
+                if !state.auxiliary() && self.session.project().is_none() {
                     return Err("No project is open.".into());
                 }
-                if self.views.view(view).is_some_and(|v| v.auxiliary())
+                let render = state.render.is_some();
+                if render && matches!(id, "view.center" | "view.zoom" | "view.zoom_to_selection") {
+                    return Err("This command requires a 2D canvas. For 3D Render, use view.fit or view.set_render_orientation.".into());
+                }
+                let render_command =
+                    render && matches!(id, "view.set_render_orientation" | "view.set_render_card" | "view.set_render_visibility" | "view.set_layer");
+                if state.auxiliary()
+                    && !render_command
                     && !matches!(
                         id,
                         "view.focus"
@@ -1901,7 +2157,7 @@ mod live {
                     let action = match id {
                         "view.open_beside" => split_side(params).map_or(ViewAction::OpenBeside, ViewAction::OpenAt),
                         "view.close" => ViewAction::Close,
-                        "view.open_window" => ViewAction::OpenWindow,
+                        "view.open_window" => ViewAction::NewWindow,
                         "view.detach" => ViewAction::Detach,
                         _ => ViewAction::Dock,
                     };
@@ -1914,6 +2170,10 @@ mod live {
                         self.fit_view(view);
                     }
                 }
+                ("view.set_render_orientation" | "view.set_render_card" | "view.set_render_visibility", Some((view, _)), _) => {
+                    return self.set_render_presentation(ctx, view, id, params);
+                }
+                ("view.zoom_to_selection", Some((view, _)), _) => self.zoom_to_selection(ctx, view)?,
                 ("view.center", Some((view, _)), _) => {
                     let at = point(&params["at"]).ok_or("`at` must be a point")?;
                     if let Some(view) = self.views.view_mut(view) {
@@ -1981,6 +2241,13 @@ mod live {
                     self.views.view_mut(view).ok_or("The addressed view closed")?.board.set_layer_visibility(layers, active_only);
                 }
                 ("view.set_layer", Some((view, _)), _) => {
+                    if self.views.view(view).is_some_and(|view| view.render.is_some()) {
+                        if params["active"].as_bool() == Some(true) {
+                            return Err("3D Render has no active drawing layer.".into());
+                        }
+                        let visible = params["visible"].as_bool().ok_or("Choose whether to show the 3D layer.")?;
+                        return self.set_render_layer(ctx, view, params["layer"].as_str().unwrap_or_default(), visible);
+                    }
                     let target = self
                         .views
                         .view(view)
@@ -2004,6 +2271,28 @@ mod live {
                     self.views.sync(&self.session);
                 }
                 ("view.set_panel_position", Some((view, _)), _) => self.set_panel_position(view, params)?,
+                ("view.locate_track", Some((view, _)), _) => {
+                    let project = self.session.project().ok_or("Open a project first.")?;
+                    let board = project.resolve_board(params["board"].as_str()).map_err(|error| error.to_string())?;
+                    let track = params["track"].as_str().and_then(|id| id.parse().ok()).ok_or("Choose a straight track UUID.")?;
+                    self.locate_straight_track(
+                        view,
+                        board,
+                        track,
+                        params["history_root_revision"].as_u64().ok_or("The project opening is required.")?,
+                        params["expected_revision"].as_u64().ok_or("The result revision is required.")?,
+                    )?;
+                }
+                ("view.highlight_net", Some((id, _)), _) => {
+                    if params["expected_revision"].as_u64() != Some(self.session.revision())
+                        || params["history_root_revision"].as_u64() != Some(self.session.history_root_revision())
+                    {
+                        return Err("Net highlighting requires the current project revision and opening.".into());
+                    }
+                    let view = self.views.view(id).ok_or("The source pane is unavailable.")?;
+                    let target = crate::net_highlight::Request::parse(&params["target"])?.resolve(view, &self.session)?;
+                    self.views.set_net_probe(id, &self.session, target, self.preferences.selection_follow)?;
+                }
                 ("view.select_inspection", Some((view, _)), _) => {
                     if params["expected_revision"].as_u64() != Some(self.session.revision())
                         || params["history_root_revision"].as_u64() != Some(self.session.history_root_revision())
@@ -2071,7 +2360,11 @@ mod live {
                 ("view.open_sheet", Some((view, _)), _) => {
                     let project = self.session.project().ok_or("no project is open")?;
                     let sheet = project.resolve_sheet(params["sheet"].as_str()).map_err(|e| e.to_string())?;
-                    self.apply_browser_action(view, crate::project_browser::Action::OpenDocument(crate::editor_view::DocumentTarget::Sheet(sheet)));
+                    self.apply_browser_action(
+                        ctx,
+                        view,
+                        crate::project_browser::Action::OpenDocument(crate::editor_view::DocumentTarget::Sheet(sheet)),
+                    );
                 }
                 ("view.set_workspace", Some((view, _)), _) => {
                     let workspace = if params["workspace"].as_str() == Some("board") { Workspace::Board } else { Workspace::Schematic };
@@ -2210,6 +2503,14 @@ mod live {
                     self.files.save_to(&self.session, format, path, ctx)?;
                     self.message = None;
                     self.file_notice = None;
+                }
+                ("file.import_kicad", _, _) => {
+                    if self.files.dirty(&self.session) {
+                        return Err("Save the open project's changes before importing a KiCad file.".into());
+                    }
+                    let path = std::path::PathBuf::from(params["path"].as_str().unwrap_or_default());
+                    let board = params["board"].as_str().map(std::path::PathBuf::from);
+                    self.begin_kicad_import(crate::project_files::KiCadInput::Paths { source: path, board }, ctx)?;
                 }
                 ("file.abandon", _, _) => self.stop_waiting_for_file(params["operation"].as_u64())?,
                 ("file.open", _, _) => {
@@ -2379,6 +2680,12 @@ mod live {
                     }
                 }
             }
+            if let Some(items) = obj.get("items")
+                && let Some(values) = instance.as_array()
+                && !values.iter().all(|value| schema_accepts(items, value))
+            {
+                return false;
+            }
             if let Some(cond) = obj.get("if") {
                 if schema_accepts(cond, instance) {
                     if let Some(then_schema) = obj.get("then")
@@ -2467,6 +2774,25 @@ mod live {
                     "{source}: generate_courtyard with optional fields must be accepted"
                 );
                 assert!(!schema_accepts(schema, &json!({"clearance_nm": 250_000})), "{source}: missing operation must be rejected");
+                let groups = json!({"operation": "set_footprint_pad_groups", "net_ties": [], "jumper_groups": []});
+                assert!(schema_accepts(schema, &groups), "{source}: empty group arrays clear both lists");
+                for missing in ["net_ties", "jumper_groups"] {
+                    let mut incomplete = groups.clone();
+                    incomplete.as_object_mut().unwrap().remove(missing);
+                    assert!(!schema_accepts(schema, &incomplete), "{source}: {missing} is required");
+                }
+                for field in ["net_ties", "jumper_groups"] {
+                    let mut populated = groups.clone();
+                    populated[field] = json!([{"id": "join", "pads": ["1", "2"]}]);
+                    assert!(schema_accepts(schema, &populated), "{source}: {field} advertises the group structure");
+                    for malformed in [Value::Null, json!({"pads": []}), json!({"id": "join", "pads": "1"}), json!({"id": "join", "pads": [1]})] {
+                        populated[field] = json!([malformed]);
+                        assert!(!schema_accepts(schema, &populated), "{source}: {field} rejects invalid group items");
+                    }
+                }
+                let edit_pins = json!({"operation": "edit_pins", "changes": [{"change": "delete", "unit": "A", "object": 1}]});
+                assert!(schema_accepts(schema, &edit_pins), "{source}: edit_pins with changes must not require clearance_nm");
+                assert!(!schema_accepts(schema, &json!({"operation": "edit_pins"})), "{source}: edit_pins without changes must be rejected");
                 for operation in
                     ["insert", "replace", "replace_many", "delete", "transform", "duplicate", "paste", "array", "metadata", "undo", "redo"]
                 {
@@ -2549,7 +2875,9 @@ mod live {
                 let blocked =
                     pcbcraft_mcp::live::call_editor(&mut crate::live_control::LiveEditor { app: &mut app, ctx: &ctx }, &request).unwrap_err();
                 assert_eq!(blocked.code(), "unavailable");
-                assert!(blocked.message().contains("Finish the current dialog or file operation"), "{blocked}");
+                assert!(blocked.message().starts_with("The About PCBCraft dialog is open in window 0;"), "{blocked}");
+                assert_eq!(blocked.details()["blocker"], "dialog", "{blocked:?}");
+                assert_eq!(blocked.details()["dialog"]["kind"], "about", "{blocked:?}");
                 let ui = json!({"method":"engine.execute","params":{"command":"ui.inspect","params":null}});
                 pcbcraft_mcp::live::call_editor(&mut crate::live_control::LiveEditor { app: &mut app, ctx: &ctx }, &ui).unwrap();
                 app.dialog = crate::Dialog::None;
@@ -2837,13 +3165,14 @@ mod live {
         fn preferences_round_trip_through_their_command_names() {
             let changed = updated_preferences(
                 Preferences::default(),
-                &json!({"theme": "light", "units": "mm", "selection_follow": "both", "scroll": "pan", "zoom_around": "center", "middle_drag_zoom": true, "right_drag_pan": true, "grid_opacity_percent": 40, "board_grid_style": "dots", "panel_style": "compact", "schematic_grid_outside_paper": false, "schematic_paper_background":"custom", "schematic_canvas_color_dark":"#202832", "schematic_canvas_color_light":"#F0F3F7", "schematic_paper_color_dark":"#303840", "schematic_paper_color_light":"#FFFDF0"}),
+                &json!({"theme": "light", "units": "mm", "selection_follow": "both", "scroll": "pan", "zoom_around": "center", "middle_drag_zoom": true, "right_drag_pan": true, "grid_opacity_percent": 40, "board_grid_style": "dots", "panel_style": "compact", "panel_placement": "focused_pane", "schematic_grid_outside_paper": false, "schematic_paper_background":"custom", "schematic_canvas_color_dark":"#202832", "schematic_canvas_color_light":"#F0F3F7", "schematic_paper_color_dark":"#303840", "schematic_paper_color_light":"#FFFDF0"}),
             );
             assert_eq!(changed.panel_style, PanelStyle::Compact);
             assert!(!changed.schematic_grid_outside_paper);
             assert!(changed.navigation.middle_drag_zoom && changed.navigation.right_drag_pan);
             let inspected = inspect_preferences(&changed);
             assert_eq!(inspected["panel_style"], "compact");
+            assert_eq!(inspected["panel_placement"], "focused_pane");
             assert_eq!(inspected["middle_drag_zoom"], true);
             assert_eq!(inspected["right_drag_pan"], true);
             assert_eq!(inspected["schematic_grid_outside_paper"], false);

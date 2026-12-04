@@ -111,10 +111,36 @@ impl PcbApp {
             }
             catalog_record(self.session.libraries(), &key)?
         };
+        if !copy && let Some(id) = self.library_editors.open_part_with(&record) {
+            self.note_switch_to_open_part(id, &record)?;
+            return self.place_part_document(ctx, id);
+        }
         let record = if copy { record.copy()? } else { record };
         let source = self.preferred_library_source();
         let id = self.library_editors.open_part(record, !copy, source)?;
         self.place_part_document(ctx, id)
+    }
+    /// Set the status notice for showing the already open part or orderable `id` instead of
+    /// opening `record` again. The notice names the open revision when it differs from the
+    /// selected one. Errors if `id` is not an open part document; nothing else changes.
+    fn note_switch_to_open_part(&mut self, id: u64, record: &Record) -> Result<(), String> {
+        let open = self.library_editors.parts.get(&id).ok_or("Unknown part document.")?.session.record().reference().revision;
+        let noun = if matches!(record, Record::Orderable(_)) { "orderable" } else { "part" };
+        self.library_editors.notice = Some(if open == record.reference().revision {
+            format!("Switched to the open {noun}; its edits were kept.")
+        } else {
+            format!("Switched to the open {noun}, open at revision {open}; its edits were kept.")
+        });
+        Ok(())
+    }
+    /// Document to show after an orderable button on a part form: the open document of the same
+    /// identity (kept as is, with a notice) or a newly opened editor for `record`.
+    pub(crate) fn edit_orderable_document(&mut self, record: Record) -> Result<u64, String> {
+        if let Some(id) = self.library_editors.open_part_with(&record) {
+            self.note_switch_to_open_part(id, &record)?;
+            return Ok(id);
+        }
+        self.library_editors.open_part(record, true, None)
     }
     /// Open an orderable form only after its exact owning part resolves from published sources.
     #[cfg(not(target_arch = "wasm32"))]
@@ -351,11 +377,17 @@ impl PcbApp {
             })
             .map(|part| part.name.clone())
             .collect();
-        ui.horizontal_wrapped(|ui| {
-            ui.label(format!("Used by: {}", if used.is_empty() { "No loaded parts".into() } else { used.join(", ") }));
-            if kind == Kind::Symbol && controls::button(ui, "Create part from this symbol").clicked() {
-                self.message = self.new_part_document(ui.ctx(), Some(address.clone())).map(|_| ()).err();
-            }
+        // The pane paints nothing behind this row, so it brings the panel surface itself;
+        // otherwise the window's clear colour shows through as a black band.
+        let t = pcbcraft_chrome::Tokens::get();
+        egui::Frame::new().fill(t.panel).inner_margin(egui::Margin::symmetric(t.space_8 as i8, t.space_4 as i8)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("Used by: {}", if used.is_empty() { "No loaded parts".into() } else { used.join(", ") }));
+                if kind == Kind::Symbol && controls::button(ui, "Create part from this symbol").clicked() {
+                    self.message = self.new_part_document(ui.ctx(), Some(address.clone())).map(|_| ()).err();
+                }
+            });
         });
         self.part_update_actions(ui);
     }

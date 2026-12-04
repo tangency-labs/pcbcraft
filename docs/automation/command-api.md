@@ -5,6 +5,9 @@
 `list_commands` returns full command descriptors, including titles, summaries
 and parameter schemas, as its first text part. Use `detail: false` for a
 compact list of command IDs, opening summary sentences and window scopes.
+In a headless session, a command its scope refuses also carries
+`"allowed": false`, and `allowed_only: true` leaves those commands out; see
+[read-only sessions](headless-mcp.md).
 The built-in Assistant requests the compact list to stay within its tool
 output limit and uses `describe_command` to get an individual command's full
 descriptor. Builds from before the `detail` option was added reject that
@@ -63,9 +66,9 @@ Without references or unevaluated keywords, the rules are:
   as every command's top-level parameters are), a required parameter made
   optional, enum values added, a type widened (`integer` to `number`
   included), a bound loosened, a `pattern`, `format`, `const`, `multipleOf`
-  or `uniqueItems` dropped, `additionalProperties` or `items` loosened,
-  `anyOf` alternatives appended, a `$defs` or `definitions` entry added,
-  `examples` changed, or an equal-length `prefixItems` child loosened;
+  or `uniqueItems` dropped, `additionalProperties`, `items` or `propertyNames`
+  loosened, `anyOf` alternatives appended, a `$defs` or `definitions` entry
+  added, `examples` changed, or an equal-length `prefixItems` child loosened;
 - breaking otherwise: a command or parameter removed, a parameter newly
   required, enum values removed, a type narrowed or added, a bound tightened or
   added, a `pattern`, `format`, `const` or `multipleOf` added or changed, a
@@ -185,7 +188,7 @@ a malformed reply from another editor may omit the facts it describes.
 | --- | --- |
 | `unknown_command` | No command has the requested id. |
 | `invalid_params` | The parameters are a non-null scalar or array, name a parameter the command does not describe, leave out a required one, have the wrong type or range, or fail the command's own checks. |
-| `unavailable` | The command cannot run in the current state: no project is open, nothing to undo, a dialog or file operation is open in the editor, and similar; also a headless-only command sent to an open editor. |
+| `unavailable` | The command cannot run in the current state: no project is open, nothing to undo, a dialog or file operation is open in the editor, and similar; also a headless-only command sent to an open editor. When the refusal is because the open editor is held, `details.blocker` is `dialog`, `file_operation` or `project_action`, and a dialog adds `details.dialog` (`kind`, `title`, `window`, `dismiss`, as `inspect_editor` reports it). A refusal for an earlier reason, such as an inline text edit in progress, has no `details.blocker`. |
 | `stale_revision` | The request was prepared against an earlier revision. `details.current_revision` gives the current one. For annotation, `details.part_instances` names affected parts; preview again instead of retrying a stale token. |
 | `not_found` | An ID names nothing in the project, such as a deleted wire, symbol, net label, sheet or footprint. Some commands report an ID that is not of the expected form the same way, others as `invalid_params`. |
 | `cap_exceeded` | The edit would pass a fixed limit, such as 256 net labels on a sheet, the sheet or wire limit, bends on a wire, or the project's object IDs, or a live `schematic.complete_packages` report would exceed the 16 MiB reply limit (nothing is edited). |
@@ -207,6 +210,13 @@ edit reports `stale_revision`; a malformed revision is `invalid_params`. The rea
 query keeps its existing `stale` plan outcome for otherwise valid requests. The
 part and library document revisions that some window commands take are reported
 as `unavailable` when stale, for now.
+
+The project `revision` that results report and `expected_revision` checks is local
+to one session: a counter that advances with that session's edits and project
+lifecycle steps such as opening and closing a project. It is not saved with the
+project and never goes back, so two sessions can report different revisions for
+the same saved file. Use it only to order edits within one
+session; it does not identify a saved project version across sessions.
 At direct command and live control dispatch, catalog validation treats omitted
 or null parameters as an empty map; required keys still apply. Other non-object
 parameter values reaching that validation are `invalid_params`. At the outer

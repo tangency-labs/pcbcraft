@@ -51,9 +51,13 @@ Island area is shown in mm². Each committed change is one undoable transaction;
 the resulting fill is recalculated from the new saved intent.
 
 The stored net UUID follows the existing registry's anchored continuation after
-a split. If that identity becomes ambiguous or retired, Properties and inspection
-report that state. A zone never silently switches to another branch or merged
-identity. Choose another current net explicitly when that is the desired edit.
+a split. When an edit merges the zone's net into a fresh identity, or an
+ambiguity resolution retires the zone's provisional branch, the zone moves to
+the single successor that the registry records, in the same undoable edit. If the
+identity becomes ambiguous, or is retired without a successor, the zone keeps it,
+and Properties, inspection and DRC report that state; an ambiguous finding names
+the candidate nets. A zone never switches to one of several branches or to a net
+chosen by name. Choose another current net explicitly when that is the desired edit.
 
 With a zone, track, via or pad selected, choose **Net color…** in **Properties**
 to set the color for its active persistent net. The color follows that net's outlines and pours across
@@ -68,7 +72,8 @@ file and project revision unchanged.
 ## Filling and checking
 
 Fill runs automatically after committed board or electrical edits. **Layout →
-Board → Pour copper** explicitly recalculates it. The status bar shows active
+Board → Pour copper** explicitly recalculates it. Circular tracks participate
+as curved copper on their own layer. The status bar shows active
 work or a calculation failure, while zone Properties shows whether current fill
 is ready. Pending or failed fill contributes no copper; a previous revision's
 material is never displayed as current. A closed Board Outline is required. **Layout → Board → Remove pours** removes
@@ -110,8 +115,8 @@ their analytic cuts. A neighborhood includes every interacting pad and the
 foreign copper that can affect its spokes. The fill still checks the resulting
 plane's islands and connectivity before publishing it for the new board.
 During the preview, the existing pour still describes the board before the edit.
-A non-plated hole gets clearance on every copper layer. Boards containing arcs or
-teardrops report fill as unavailable until those shapes have clearance support.
+A non-plated hole gets clearance on every copper layer. Circular tracks participate in zone clearance and connectivity on their copper layer.
+Active teardrops still make fill unavailable.
 
 Fill uses the layer's copper envelopes to select nearby clearance shapes. It
 checks each thermal spoke against the local cutouts it can reach. After clipping
@@ -134,7 +139,7 @@ promise a maximum duration for an individual native kernel operation.
 
 ## Fabrication output
 
-**Manufacture › Fabrication › Outputs** and `pcb.export_fabrication` write the
+**Manufacture › Fabrication › Output Setup** and `pcb.export_fabrication` write the
 current fill, the same material DRC checks, into the copper Gerber file of each
 zone's layer. Export never pours copper itself. While the fill for the current
 board is still being calculated, or after **Remove pours**, it is refused with a
@@ -143,12 +148,11 @@ zone has no fill because its net is not active. A zone whose fill completed
 without keeping any island, for example because **Remove unconnected islands**
 removed them all, writes no copper and does not block the export.
 
-The fill treats every closed Board Outline drawing as board. DRC and fabrication
-export group closed drawings whose boundaries meet, then apply even-odd nesting
-to find cut-outs. A closed outline inside a cut-out is board again. A zone whose
-fill reaches a cut-out, or comes closer to it than the edge clearance, is refused
-before any file is written, with a message naming the zone's net and layer; keep
-the zone outline that far away from the cut-out.
+Fill, DRC, and fabrication group closed Board Outline drawings whose boundaries
+meet and apply even-odd nesting to those components. An enclosed cutout
+excludes copper, and a closed outline inside a cutout adds board material
+again. Fill applies the board edge clearance around each cutout. Fabrication
+also checks the current fill against the cutouts before writing files.
 
 Each filled island is one dark region (`G36`/`G37`) tagged `.AperFunction,Conductor`
 and carrying its zone's net as `.N`, the same name its pads carry. Every outer
@@ -214,6 +218,14 @@ unavailable without starting work; it is a query, so a read-only
 retained island count, `dropped` count and `removed` islands (`reason`,
 `area_nm2`, `bounds_nm` as minimum x, minimum y, maximum x, maximum y). Neither command dirties native files or adds
 a document undo entry.
+
+## Holes in a zone outline
+
+Import preserves enclosed holes in a KiCad zone outline. The canvas shows their
+boundaries and keeps the outline hatch on the surrounding material. Movement
+translates the exterior and holes together. To set or clear holes through MCP,
+pass the optional `holes` array to `pcb.add_zone` or `pcb.set_zone`. Each entry
+is a polygon in board coordinates. Pass an empty array to clear existing holes.
 
 ## Storage and limits
 

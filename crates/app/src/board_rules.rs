@@ -1,6 +1,6 @@
 //! A disposable rule draft uses the shared settings modal and engine transaction.
 use crate::{Dialog, PcbApp, ViewInput};
-use pcbcraft_chrome::{controls, rule_form as form, shell, units};
+use pcbcraft_chrome::{automation, controls, rule_form as form, shell, units};
 use pcbcraft_engine::board::{rules::Values, view::BoardTarget};
 use pcbcraft_engine::net_classes::Property;
 use serde_json::json;
@@ -75,18 +75,25 @@ impl Edit {
     pub(super) fn show(&mut self, ui: &mut egui::Ui, current: bool) {
         let edit = self;
         let value = edit.values();
+        let handle = format!("board_rules:{}:{}", edit.source.view().0, edit.board.board);
         ui.horizontal(|ui| {
-            if controls::checkbox(ui, &mut edit.builtin, "Use built-in defaults").changed() && edit.builtin {
+            let builtin = controls::checkbox(ui, &mut edit.builtin, "Use built-in defaults");
+            automation::publish(ui, &builtin, format!("{handle}:builtin"));
+            if builtin.changed() && edit.builtin {
                 edit.reset_values();
             }
-            if edit.changed() && controls::button(ui, "Revert changes").clicked() {
-                edit.builtin = edit.original_builtin;
-                for field in &mut edit.fields {
-                    field.original = field.captured;
-                    field.initial = units::edit_label(field.captured, edit.unit);
-                    field.text = field.initial.clone();
+            if edit.changed() {
+                let revert = controls::button(ui, "Revert changes");
+                automation::publish(ui, &revert, format!("{handle}:revert"));
+                if revert.clicked() {
+                    edit.builtin = edit.original_builtin;
+                    for field in &mut edit.fields {
+                        field.original = field.captured;
+                        field.initial = units::edit_label(field.captured, edit.unit);
+                        field.text = field.initial.clone();
+                    }
+                    edit.error = None;
                 }
-                edit.error = None;
             }
         });
         for preferred in [false, true] {
@@ -103,7 +110,8 @@ impl Edit {
                     }
                     form::Cell::Diagram => crate::rule_diagram::show(ui, field.property),
                     form::Cell::Value => {
-                        form::length_field(ui, &mut field.text, !edit.builtin, field.label);
+                        let value = form::length_field(ui, &mut field.text, !edit.builtin, field.label);
+                        automation::publish(ui, &value, format!("{handle}:{}", field.property.as_str()));
                     }
                     form::Cell::Source => {
                         ui.label(shell::dim(if preferred {
@@ -190,14 +198,22 @@ impl PcbApp {
         let current = self.views.view(edit.source.view()).is_some_and(|v| v.accepts(edit.source, &self.session));
         let value = edit.values();
         let valid = edit.builtin || value.is_ok();
-        let action = pcbcraft_chrome::catalog::settings_form_width(ctx, "Board Rules", 800., "Apply", current && valid, |ui| {
-            egui::ScrollArea::vertical().id_salt("board_rules_fields").auto_shrink([false, false]).show(ui, |ui| {
-                pcbcraft_chrome::workspace::describe_scroll_viewport(ui);
-                form::body(ui, |ui| {
-                    edit.show(ui, current);
+        let action = pcbcraft_chrome::catalog::settings_form_width(
+            ctx,
+            crate::dialog_target!("board_rules"),
+            "Board Rules",
+            800.,
+            "Apply",
+            current && valid,
+            |ui| {
+                egui::ScrollArea::vertical().id_salt("board_rules_fields").auto_shrink([false, false]).show(ui, |ui| {
+                    pcbcraft_chrome::workspace::describe_scroll_viewport(ui);
+                    form::body(ui, |ui| {
+                        edit.show(ui, current);
+                    });
                 });
-            });
-        });
+            },
+        );
         if action.close {
             return;
         }

@@ -15,6 +15,29 @@ use uuid::Uuid;
 
 /// Replace one authored recipe or remove it with null.
 pub const SET_OUTPUT_RECIPE: &str = "pcb.set_output_recipe";
+
+/// Allocate an identity for a new saved output recipe.
+pub fn new_id() -> Result<Uuid, CommandError> {
+    crate::fresh_id()
+}
+
+/// Convert a human-facing output name to the portable stem used by saved recipes and files.
+pub fn file_stem_from_name(name: &str) -> Result<String, String> {
+    if !name.bytes().any(|byte| byte.is_ascii_alphanumeric()) {
+        return Err("Enter an output name containing a letter A–Z or a digit.".into());
+    }
+    let stem = crate::persistence::layout::slug(name);
+    if !portable_segment(&stem) {
+        return Err("Choose another output name. This one is reserved by Windows.".into());
+    }
+    Ok(stem)
+}
+
+/// Suggest a portable output stem from the project title.
+pub fn default_file_stem(title: &str) -> String {
+    file_stem_from_name(title).unwrap_or_else(|_| "board".into())
+}
+
 const MAX_RECIPES: usize = 32;
 const MAX_RECIPE_LAYERS: usize = 128;
 const MAX_RECIPE_NAME: usize = 80;
@@ -68,6 +91,10 @@ pub struct Content {
     pub file_stem: String,
     pub gerber_layers: Vec<Uuid>,
     pub drill: bool,
+    /// Add Gerber X3 assembly layers to the package. They only add files: the recipe still
+    /// selects at least one Gerber layer or the drill files.
+    #[serde(default, skip_serializing_if = "off")]
+    pub assembly_layers: bool,
     #[serde(default, deserialize_with = "present_keyed", skip_serializing_if = "Option::is_none")]
     pub origin: Option<Anchor>,
     #[serde(default, deserialize_with = "present_keyed", skip_serializing_if = "Option::is_none")]
@@ -119,10 +146,17 @@ fn is_edge_whitespace(ch: char) -> bool {
     ch.is_whitespace() || ch == '\u{feff}'
 }
 
+/// Leave the assembly-layer switch out of recipes that keep it off, so their saved bytes and
+/// the projects that predate the switch do not change.
+fn off(value: &bool) -> bool {
+    !value
+}
+
 impl Content {
     /// Validate authored data without resolving layers or profile revisions at save time.
     /// A later design change may leave a selection unresolved; that is not a save error.
-    fn validate(&self) -> Result<(), String> {
+    /// Assembly layers only add files, so they never stand in for a Gerber layer or drill.
+    pub fn validate(&self) -> Result<(), String> {
         if self.board.is_nil()
             || self.name.is_empty()
             || self.name.trim_matches(is_edge_whitespace) != self.name
@@ -140,6 +174,9 @@ impl Content {
             || (!self.drill && self.gerber_layers.is_empty())
         {
             return Err("Select distinct non-nil Gerber layer UUIDs (at most 128), drill, or both.".into());
+        }
+        if let Some(anchor) = self.origin {
+            anchor.validate()?;
         }
         if self.assembly_profile.as_ref().is_some_and(|address| address.profile.is_nil() || address.revision == 0) {
             return Err("An output recipe assembly profile address requires a non-nil UUID and positive revision.".into());
@@ -163,7 +200,8 @@ pub(crate) fn validate_recipes(recipes: &[Recipe], board: Option<Uuid>) -> Resul
     Ok(())
 }
 
-/// Describe a complete recipe replacement, or null to remove it.
+/// Describe a complete recipe replacement, or null to remove it. The assembly-layer switch is an
+/// optional boolean property; the published `anyOf` still requires drill or a Gerber layer.
 pub(crate) fn schema() -> Value {
     let id = crate::non_nil_uuid_schema();
     let mut layer_id = id.clone();
@@ -178,6 +216,7 @@ pub(crate) fn schema() -> Value {
             "file_stem":{"type":"string","minLength":1,"maxLength":MAX_FILE_STEM,"pattern":FILE_STEM_PATTERN,"not":{"enum":RESERVED_PORTABLE_SEGMENTS}},
             "gerber_layers":{"type":"array","maxItems":MAX_RECIPE_LAYERS,"uniqueItems":true,"items":layer_id},
             "drill":{"type":"boolean"},
+            "assembly_layers":{"type":"boolean"},
             "origin":{"oneOf":origin["oneOf"].as_array().into_iter().flatten().filter(|item| item["type"] != "null").collect::<Vec<_>>()},
             "assembly_profile":{"type":"object","additionalProperties":false,"required":["profile","revision"],
                 "properties":{"profile":id,"revision":{"type":"integer","minimum":1,"maximum":u32::MAX}}}
@@ -188,7 +227,7 @@ pub(crate) fn schema() -> Value {
 /// Decode the same content type used in native documents and apply its intrinsic bounds.
 /// Integer-valued JSON numbers in the origin point and profile revision are accepted, as the
 /// published integer schema allows them; native documents keep their exact integer syntax.
-fn parse(value: &Value) -> Result<Option<Content>, String> {
+pub(super) fn parse(value: &Value) -> Result<Option<Content>, String> {
     if !canonical_layer_ids(value) {
         return Err("Gerber layer UUIDs must use the lowercase hyphenated spelling.".into());
     }

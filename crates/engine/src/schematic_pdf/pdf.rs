@@ -68,6 +68,33 @@ impl Page {
         });
     }
 
+    /// Switch the colour of the lettering glyphs between paper white (`true`, for lettering on
+    /// a Solid fill) and the black ink. Viewers paint the uncoloured Type 3 glyphs with either
+    /// the fill or the stroke colour, so both are set. Callers switch back to black right after
+    /// the lettering, so later paths keep the black ink.
+    pub(super) fn lettering_white(&mut self, white: bool) {
+        self.ink.push_str(if white { "1 g 1 G\n" } else { "0 g 0 G\n" });
+    }
+
+    /// Save the graphics state and clip later output to the rectangle between two corners, in
+    /// PDF points. [`Self::restore`] ends the clip and restores colours set meanwhile.
+    pub(super) fn clip_rect(&mut self, a: [f64; 2], b: [f64; 2]) {
+        let [left, bottom] = [a[0].min(b[0]), a[1].min(b[1])];
+        let [width, height] = [(a[0] - b[0]).abs(), (a[1] - b[1]).abs()];
+        let _ = writeln!(self.ink, "q\n{left:.5} {bottom:.5} {width:.5} {height:.5} re W n");
+    }
+
+    /// Restore the graphics state saved by [`Self::clip_rect`].
+    pub(super) fn restore(&mut self) {
+        self.ink.push_str("Q\n");
+    }
+
+    /// The page's content stream so far, for tests that check emitted operators.
+    #[cfg(test)]
+    pub(super) fn ink(&self) -> &str {
+        &self.ink
+    }
+
     /// Measure a single line with the same advances used in the emitted font.
     pub(super) fn text_width(&mut self, height: f64, text: &str) -> Result<f64, PdfError> {
         let mut width = 0.;

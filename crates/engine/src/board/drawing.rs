@@ -16,8 +16,11 @@ pub const SET_DRAWING: &str = "pcb.set_drawing";
 /// Remove one graphic without changing its layer or other board objects.
 pub const DELETE_DRAWING: &str = "pcb.delete_drawing";
 const MAX_ITEMS: usize = 512;
-const MAX_POINTS: usize = 256;
+pub(crate) const MAX_POINTS: usize = 256;
 const MAX_TOTAL_POINTS: usize = 4096;
+pub(crate) const MAX_FILLED_POINTS: usize = 2048;
+const MAX_TOTAL_FILLED_POINTS: usize = 16_384;
+const MAX_TOTAL_TEXT_CHARS: usize = 4096;
 
 /// An independently selectable non-copper layer graphic. Missing stroke width preserves
 /// legacy Board Outline hairlines; new technical graphics carry an explicit physical width.
@@ -28,8 +31,35 @@ pub struct Drawing {
     pub layer: Uuid,
     pub points: Vec<Point>,
     pub closed: bool,
+    /// A solid silkscreen polygon, optionally outlined by the authored stroke.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub filled: bool,
     #[serde(default, deserialize_with = "explicit_stroke", skip_serializing_if = "Option::is_none")]
     pub stroke_nm: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<Text>,
+}
+
+/// Text metrics for one physical label. Its anchor is the drawing's sole point.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Text {
+    pub content: String,
+    pub height_nm: i64,
+    pub width_nm: i64,
+    pub rotation_mdeg: u32,
+    pub horizontal: crate::schematic::TextAlign,
+    pub vertical: VerticalAlign,
+    pub mirrored: bool,
+}
+
+/// Vertical anchor relative to the label's nominal height.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerticalAlign {
+    Top,
+    Middle,
+    Bottom,
 }
 
 /// An omitted width retains a legacy hairline; an explicitly present width cannot be null.
@@ -47,7 +77,7 @@ pub(crate) struct Drawings {
 }
 
 /// Derive only compatibility/presentation identities, never identities for newly authored items.
-fn compatibility_id(board: Uuid, domain: &[u8]) -> Uuid {
+pub(super) fn compatibility_id(board: Uuid, domain: &[u8]) -> Uuid {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     hash.update(domain);
@@ -94,6 +124,7 @@ impl BoardView<'_> {
             .drawings()
             .into_iter()
             .filter(|drawing| layers.iter().any(|layer| layer.id == drawing.layer && layer.purpose == LayerPurpose::Outline))
+            .chain(self.footprint_outline().filter(|drawing| !drawing.closed))
             .flat_map(|drawing| drawing.points)
             .collect();
         let first = *points.first()?;
@@ -109,6 +140,18 @@ impl BoardView<'_> {
             return data.items.clone();
         }
         self.legacy_outline_drawing().into_iter().collect()
+    }
+
+    /// Copy only the drawings whose IDs are in `ids`, in board order, including the retained
+    /// rectangle's compatibility ID. Unknown IDs are omitted; other drawings are not cloned.
+    pub fn drawings_for_ids(self, ids: &BTreeSet<Uuid>) -> Vec<Drawing> {
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        match &self.project().board.drawings {
+            Some(data) => data.items.iter().filter(|drawing| ids.contains(&drawing.id)).cloned().collect(),
+            None => self.legacy_outline_drawing().into_iter().filter(|drawing| ids.contains(&drawing.id)).collect(),
+        }
     }
 
     /// Project the retained rectangle, if not yet materialized, as the exact drawing an edit
@@ -129,28 +172,131 @@ impl BoardView<'_> {
             layer: id,
             points: outline.corners().to_vec(),
             closed: true,
+            filled: false,
             stroke_nm: None,
+            text: None,
         })
     }
 }
 
 impl Drawing {
+    /// Resolve the same board-space text strokes for hit testing, Layout, and Gerbers.
+    pub fn text_paths(&self) -> Vec<Vec<Point>> {
+        use crate::schematic::TextAlign;
+        let (Some(style), Some(&anchor), Some(stroke_nm)) = (&self.text, self.points.first(), self.stroke_nm) else { return Vec::new() };
+        let mut paths = super::silkscreen::lettering(
+            &style.content,
+            0,
+            super::silkscreen::Settings { text_height_nm: style.height_nm, stroke_width_nm: stroke_nm, ..Default::default() },
+        );
+        let scale_x = style.width_nm as f64 / style.height_nm as f64;
+        for point in paths.iter_mut().flatten() {
+            point.x_nm = (point.x_nm as f64 * scale_x).round() as i64;
+        }
+        let Some((left, right)) = paths
+            .iter()
+            .flatten()
+            .map(|p| p.x_nm)
+            .fold(None::<(i64, i64)>, |b, x| Some(b.map_or((x, x), |(left, right)| (left.min(x), right.max(x)))))
+        else {
+            return paths;
+        };
+        let x_anchor = match style.horizontal {
+            TextAlign::Start => left - stroke_nm / 2,
+            TextAlign::End => right + stroke_nm / 2,
+            TextAlign::Middle => (left + right) / 2,
+        };
+        let y_anchor = match style.vertical {
+            VerticalAlign::Top => 0,
+            VerticalAlign::Middle => style.height_nm / 2,
+            VerticalAlign::Bottom => style.height_nm,
+        };
+        let angle = style.rotation_mdeg as f64 / 1000.;
+        let (sin, cos) = angle.to_radians().sin_cos();
+        for point in paths.iter_mut().flatten() {
+            let x = point.x_nm - x_anchor;
+            let x = if style.mirrored { -x } else { x };
+            let y = point.y_nm - y_anchor;
+            let (x, y) = if style.rotation_mdeg.is_multiple_of(1000) {
+                super::rotate(x, y, (style.rotation_mdeg / 1000) as u16)
+            } else {
+                ((x as f64 * cos + y as f64 * sin).round() as i64, (y as f64 * cos - x as f64 * sin).round() as i64)
+            };
+            *point = Point { x_nm: anchor.x_nm + x, y_nm: anchor.y_nm + y };
+        }
+        paths
+    }
+
     /// Bound path size and coordinates, rejecting collapsed segments and duplicated closing
     /// vertices and out-of-range physical widths. Open paths are valid editing state;
     /// closure never depends on a screen tolerance.
     pub(crate) fn validate(&self) -> Result<(), String> {
+        if let Some(style) = &self.text {
+            if self.id.is_nil()
+                || self.layer.is_nil()
+                || self.closed
+                || self.filled
+                || self.points.len() != 1
+                || !crate::wire::valid_point(&self.points[0])
+                || style.content.trim().is_empty()
+                || style.content.chars().count() > 128
+                || style.content.chars().any(char::is_control)
+                || !(100_000..=10_000_000).contains(&style.height_nm)
+                || !(100_000..=10_000_000).contains(&style.width_nm)
+                || style.rotation_mdeg >= 360_000
+                || !self.stroke_nm.is_some_and(|stroke| (super::track::MIN_WIDTH_NM..=style.height_nm / 2).contains(&stroke))
+                || self.text_paths().iter().flatten().any(|point| !crate::wire::valid_point(point))
+            {
+                return Err("Board text requires one bounded anchor, 1–128 printable characters, supported dimensions and a physical stroke.".into());
+            }
+            return Ok(());
+        }
+        let max_points = if self.filled { MAX_FILLED_POINTS } else { MAX_POINTS };
         if self.id.is_nil()
             || self.layer.is_nil()
-            || !((if self.closed { 3 } else { 2 })..=MAX_POINTS).contains(&self.points.len())
+            || (self.filled && !self.closed)
+            || !((if self.closed { 3 } else { 2 })..=max_points).contains(&self.points.len())
             || self.points.iter().any(|point| !crate::wire::valid_point(point))
             || self.points.windows(2).any(|pair| pair[0] == pair[1])
             || (self.closed && self.points.first() == self.points.last())
             || self.stroke_nm.is_some_and(|width| !(super::track::MIN_WIDTH_NM..=super::track::MAX_WIDTH_NM).contains(&width))
         {
-            return Err("a drawing needs a non-nil identity/layer and 2–256 bounded distinct consecutive points (at least 3 when closed)".into());
+            return Err(format!("a drawing needs a non-nil identity/layer, 2–{max_points} bounded points and a closed path for fill"));
+        }
+        if self.filled {
+            let path = pcbcraft_geometry::substrate::OutlinePath {
+                points: self.points.iter().map(|p| pcbcraft_geometry::substrate::BoardPoint([p.x_nm, p.y_nm])).collect(),
+                closed: true,
+            };
+            pcbcraft_geometry::substrate::outline_contours(&[path]).map_err(|error| format!("invalid filled polygon: {error}"))?;
         }
         Ok(())
     }
+
+    /// Filled artwork is supported on silk only. Ordinary technical drawings require a stroke.
+    pub(crate) fn accepts_layer(&self, purpose: LayerPurpose) -> bool {
+        if self.filled || self.text.is_some() {
+            purpose == LayerPurpose::Silkscreen
+        } else {
+            purpose != LayerPurpose::Copper && (purpose == LayerPurpose::Outline || self.stroke_nm.is_some())
+        }
+    }
+}
+
+/// Check independent path and polygon budgets before validating any individual geometry.
+pub(crate) fn validate_limits(items: &[Drawing]) -> Result<(), String> {
+    let (filled, stroked) =
+        items.iter().fold(
+            (0, 0),
+            |(filled, stroked), item| {
+                if item.filled { (filled + item.points.len(), stroked) } else { (filled, stroked + item.points.len()) }
+            },
+        );
+    let text_chars = items.iter().filter_map(|item| item.text.as_ref()).map(|text| text.content.chars().count()).sum::<usize>();
+    if items.len() > MAX_ITEMS || stroked > MAX_TOTAL_POINTS || filled > MAX_TOTAL_FILLED_POINTS || text_chars > MAX_TOTAL_TEXT_CHARS {
+        return Err("board drawing resource limit exceeded".into());
+    }
+    Ok(())
 }
 
 impl Drawings {
@@ -202,17 +348,14 @@ impl Drawings {
                 return Err("invalid or conflicting Board Outline layer".into());
             }
         }
-        if layers.len() > 128 || self.items.len() > MAX_ITEMS || self.items.iter().map(|item| item.points.len()).sum::<usize>() > MAX_TOTAL_POINTS {
-            return Err("board drawing resource limit exceeded".into());
+        if layers.len() > 128 {
+            return Err("board drawing layer limit exceeded".into());
         }
+        validate_limits(&self.items)?;
         let mut ids = BTreeSet::new();
         for item in &self.items {
             item.validate()?;
-            if !ids.insert(item.id)
-                || !layers.get(&item.layer).is_some_and(|layer| {
-                    layer.purpose != LayerPurpose::Copper && (layer.purpose == LayerPurpose::Outline || item.stroke_nm.is_some())
-                })
-            {
+            if !ids.insert(item.id) || !layers.get(&item.layer).is_some_and(|layer| item.accepts_layer(layer.purpose)) {
                 return Err("duplicate graphic, unknown/copper layer, or missing technical stroke width".into());
             }
         }
@@ -248,7 +391,13 @@ impl Session {
                 id: crate::fresh_id()?,
                 layer,
                 points: serde_json::from_value(params["points"].clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?,
+                text: params
+                    .get("text")
+                    .map(|value| serde_json::from_value(value.clone()))
+                    .transpose()
+                    .map_err(|error| CommandError::InvalidParams(error.to_string()))?,
                 closed: params["closed"].as_bool().unwrap_or(false),
+                filled: params["filled"].as_bool().unwrap_or(false),
                 stroke_nm: params
                     .get("stroke_nm")
                     .map(|value| serde_json::from_value(value.clone()))
@@ -264,6 +413,13 @@ impl Session {
                 data.items[index].points =
                     serde_json::from_value(params["points"].clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
                 data.items[index].closed = params["closed"].as_bool().unwrap_or(false);
+                if let Some(text) = params.get("text") {
+                    data.items[index].text =
+                        Some(serde_json::from_value(text.clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?);
+                }
+                if let Some(filled) = params.get("filled").and_then(Value::as_bool) {
+                    data.items[index].filled = filled;
+                }
                 if let Some(value) = params.get("stroke_nm") {
                     data.items[index].stroke_nm =
                         Some(serde_json::from_value(value.clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?);
@@ -283,8 +439,8 @@ impl Session {
 }
 
 /// Describe editable geometry without assuming closure or claiming manufacturing validity.
-pub(crate) fn geometry_schema() -> Value {
-    json!({"type":"array","minItems":2,"maxItems":MAX_POINTS,"items":{"type":"object","properties":{
+pub(crate) fn geometry_schema(maximum: usize) -> Value {
+    json!({"type":"array","minItems":2,"maxItems":maximum,"items":{"type":"object","properties":{
         "x_nm":{"type":"integer","minimum":-crate::schematic::MAX_CENTER_NM,"maximum":crate::schematic::MAX_CENTER_NM},
         "y_nm":{"type":"integer","minimum":-crate::schematic::MAX_CENTER_NM,"maximum":crate::schematic::MAX_CENTER_NM}
     },"required":["x_nm","y_nm"],"additionalProperties":false}})

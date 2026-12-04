@@ -186,7 +186,9 @@ fn read_command_keeps_result(id: &str) -> bool {
 }
 
 /// Dispatch with the serving backend's version before invoking engine handlers.
-/// Symbol-field previews return the engine result even when inspection is disabled.
+/// Symbol-field and net-label previews return the engine result even when inspection is disabled.
+/// Other commands with `inspect: false` answer the engine's inspection-free result: the revision,
+/// plus `dragged_tracks` for footprint moves.
 fn serve_session(session: &mut Session, method: &str, params: &Value, api_version: u32) -> Result<Value, Failure> {
     match method {
         "engine.commands" => Ok(Value::Array(describe_engine_commands(DEPRECATIONS))),
@@ -199,7 +201,7 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                 command_api::check_version(id, &params["version"], api_version)?;
             }
             if params["inspect"].as_bool() == Some(false)
-                && !(id == pcbcraft_engine::SET_SYMBOL_FIELDS && params["params"]["dry_run"].as_bool() == Some(true))
+                && !pcbcraft_engine::is_document_preview(id, &params["params"])
                 && !read_command_keeps_result(id)
                 && !matches!(
                     id,
@@ -208,6 +210,8 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                         | pcbcraft_engine::nets::SHEET_OVERVIEW
                         | pcbcraft_engine::nets::INSPECT_APPEARANCE
                         | pcbcraft_engine::board::class_rules::ROUTE_RULES
+                        | pcbcraft_engine::board::power::TRACK_CAPACITY
+                        | pcbcraft_engine::board::power::VOLTAGE_DROP
                         | pcbcraft_engine::board::route::PLAN_ROUTE
                         | pcbcraft_engine::UNROUTE_CONNECTION
                         | pcbcraft_engine::net_classes::INSPECT
@@ -217,6 +221,7 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                         | pcbcraft_engine::PREVIEW_UPDATE
                         | pcbcraft_engine::annotation::PREVIEW
                         | pcbcraft_engine::sheet_split::PREVIEW
+                        | pcbcraft_engine::wire::cleanup::PREVIEW
                         | pcbcraft_engine::PREVIEW_ASSEMBLY_PROFILE
                         | pcbcraft_engine::PREVIEW_BOARD_SETUP
                         | pcbcraft_engine::INSPECT_LAYER_GROUPS
@@ -248,6 +253,7 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                         | pcbcraft_engine::library::sources::APPLY_ADOPTION
                         | pcbcraft_engine::library::sources::WHERE_USED
                         | pcbcraft_engine::library::sources::PREVIEW_FOOTPRINT_REVISION
+                        | pcbcraft_engine::library::sources::lifecycle::ADOPT
                         | pcbcraft_engine::library::sources::RESOLVE_PART
                         | pcbcraft_engine::library::sources::PARSE_QUANTITY
                         | pcbcraft_engine::library::sources::PREPARE_PART_PUBLICATION
@@ -255,9 +261,16 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                         | pcbcraft_engine::library::sources::PREVIEW_PIN_REMAP
                         | pcbcraft_engine::library::sources::PREVIEW_PIN_TABLE
                         | pcbcraft_engine::kicad_import::IMPORT
+                        | pcbcraft_engine::library::check::CHECK
                 )
             {
-                session.apply(id, &params["params"]).map(|revision| json!({"revision": revision})).map_err(Failure::from)
+                let mut result = session.execute_without_inspection(id, &params["params"]).map_err(Failure::from)?;
+                if id == pcbcraft_engine::board::identity::CREATE_BOARD
+                    && let Some(next) = session.create_board_next()
+                {
+                    result["next"] = next;
+                }
+                Ok(result)
             } else {
                 session.execute(id, &params["params"]).map_err(Failure::from)
             }

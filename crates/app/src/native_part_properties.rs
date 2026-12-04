@@ -1,6 +1,7 @@
 //! Native part selection forms capture view authority and submit one shared engine transaction.
 use crate::{Dialog, PcbApp, ViewInput};
-use pcbcraft_chrome::{properties, shell};
+use pcbcraft_chrome::{automation, properties, shell};
+use pcbcraft_engine::library::parts::{Requirement, Value};
 use pcbcraft_engine::part_instances::{SET_PART, Selection};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -17,6 +18,7 @@ pub(super) struct Edit {
     original_manufacturer: Option<pcbcraft_engine::library::parts::Reference>,
     drafts: BTreeMap<String, Draft>,
     error: Option<String>,
+    reveal_error: bool,
 }
 impl Edit {
     /// Parse a full candidate before sending any field to the shared engine.
@@ -65,6 +67,7 @@ impl PcbApp {
             original_manufacturer,
             drafts,
             error: None,
+            reveal_error: false,
         }));
     }
     /// Package, MPN and all typed requirement edits commit once; cancellation and errors preserve the snapshot.
@@ -76,6 +79,7 @@ impl PcbApp {
             .and_then(|project| project.components().find(|part| part.id() == edit.component))
             .map(|part| part.reference().to_owned())
             .unwrap_or_default();
+        let scope = format!("native_part_properties:{}:{}", edit.source.view().0, edit.component);
         let action = pcbcraft_chrome::catalog::property_form(ctx, "native_part_selection", "Part selection", 760.0, "Apply", |ui| {
             properties::identity(ui, &reference, &edit.selection.resolved.definition.name);
             properties::field(ui, "Package", |ui| {
@@ -85,18 +89,22 @@ impl PcbApp {
                     .as_ref()
                     .and_then(|id| edit.selection.resolved.definition.packages.get(id))
                     .map_or("Unassigned", |package| package.name.as_str());
-                egui::ComboBox::from_id_salt("native_package")
+                let response = egui::ComboBox::from_id_salt("native_package")
                     .width(ui.available_width())
                     .truncate()
                     .selected_text(label)
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut edit.selection.package, None, "Unassigned");
+                        let unassigned = ui.selectable_value(&mut edit.selection.package, None, "Unassigned");
+                        automation::publish(ui, &unassigned, format!("{scope}:package:unassigned"));
                         for (id, package) in &edit.selection.resolved.definition.packages {
-                            ui.selectable_value(&mut edit.selection.package, Some(id.clone()), &package.name);
+                            let response = ui.selectable_value(&mut edit.selection.package, Some(id.clone()), &package.name);
+                            automation::publish(ui, &response, format!("{scope}:package:{}", json!(id)));
                         }
                     })
-                    .response
-                    .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Package"));
+                    .response;
+                shell::keep_dropdown_above(ui, &response);
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Package"));
+                automation::publish(ui, &response, format!("{scope}:package"));
             });
             properties::field(ui, "Manufacturer part", |ui| {
                 let label = edit
@@ -110,24 +118,32 @@ impl PcbApp {
                     records.retain(|record| record.reference() != current.reference());
                     records.push(current.clone());
                 }
-                egui::ComboBox::from_id_salt("native_manufacturer")
+                let response = egui::ComboBox::from_id_salt("native_manufacturer")
                     .width(ui.available_width())
                     .truncate()
                     .selected_text(label)
                     .show_ui(ui, |ui| {
-                        if ui.selectable_label(edit.selection.manufacturer.is_none(), "Generic").clicked() {
+                        let generic = ui.selectable_label(edit.selection.manufacturer.is_none(), "Generic");
+                        automation::publish(ui, &generic, format!("{scope}:manufacturer:generic"));
+                        if generic.clicked() {
                             edit.selection.manufacturer = None;
                         }
                         for record in records {
-                            let selected = edit.selection.manufacturer.as_ref().is_some_and(|current| current.reference() == record.reference());
-                            if ui.selectable_label(selected, format!("{} · {}", record.manufacturer, record.mpn)).clicked() {
+                            let address = record.reference();
+                            let selected = edit.selection.manufacturer.as_ref().is_some_and(|current| current.reference() == address);
+                            let response = ui.selectable_label(selected, format!("{} · {}", record.manufacturer, record.mpn));
+                            let key = json!([address.library, address.id, address.revision]);
+                            automation::publish(ui, &response, format!("{scope}:manufacturer:{key}"));
+                            if response.clicked() {
                                 edit.selection.package = Some(record.package.clone());
                                 edit.selection.manufacturer = Some(record);
                             }
                         }
                     })
-                    .response
-                    .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Manufacturer part"));
+                    .response;
+                shell::keep_dropdown_above(ui, &response);
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Manufacturer part"));
+                automation::publish(ui, &response, format!("{scope}:manufacturer"));
             });
             if let Some(category) = &edit.selection.resolved.category {
                 properties::section(ui, "Design requirements");
@@ -135,8 +151,10 @@ impl PcbApp {
                     if let Some(draft) = edit.drafts.get_mut(id) {
                         ui.push_id(id, |ui| {
                             let fixed = edit.selection.resolved.definition.fixed_parameters.contains_key(id);
+                            let field_scope = format!("{scope}:requirement:{id}");
                             ui.add_enabled_ui(!fixed, |ui| {
-                                draft.show(ui, &if fixed { format!("{} (fixed)", field.name) } else { field.name.clone() })
+                                let label = if fixed { format!("{} (fixed)", field.name) } else { field.name.clone() };
+                                draft.show(ui, &label, &field_scope);
                             });
                         });
                     }
@@ -166,7 +184,10 @@ impl PcbApp {
                 }
             }
             if let Some(error) = &edit.error {
-                ui.label(shell::error(error));
+                let refusal = ui.label(shell::error(error));
+                if std::mem::take(&mut edit.reveal_error) {
+                    refusal.scroll_to_me(Some(egui::Align::Center));
+                }
             }
         });
         if action.primary {
@@ -181,6 +202,11 @@ impl PcbApp {
                     "expected_revision": edit.source.revision
                 });
                 let manufacturer = selection.manufacturer.as_ref().map(|record| record.reference());
+                let unmet = unmet_requirements(&selection);
+                if manufacturer.is_some() && manufacturer != edit.original_manufacturer && !unmet.is_empty() {
+                    // The engine refuses this choice too, but its message carries the findings as JSON for agents.
+                    return Err(unmet.join("\n"));
+                }
                 if manufacturer != edit.original_manufacturer {
                     params["manufacturer"] = json!(manufacturer);
                     if let Some(record) = &selection.manufacturer {
@@ -202,6 +228,7 @@ impl PcbApp {
                 }
                 Err(error) => {
                     edit.error = Some(error);
+                    edit.reveal_error = true;
                     self.dialog = Dialog::NativePart(Box::new(edit));
                 }
             }
@@ -214,5 +241,69 @@ impl PcbApp {
         } else {
             self.dialog = Dialog::NativePart(Box::new(edit));
         }
+    }
+}
+
+/// One sentence per finding of the engine's compatibility report, using category field names and
+/// the value text the form shows. Empty when the selection meets its requirements or has no MPN.
+fn unmet_requirements(selection: &Selection) -> Vec<String> {
+    let compatibility = selection.compatibility();
+    compatibility["findings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|finding| {
+            let id = finding["field"].as_str().unwrap_or_default();
+            let name = selection.resolved.category.as_ref().and_then(|category| category.fields.get(id)).map_or(id, |field| field.name.as_str());
+            finding_text(finding, name)
+        })
+        .collect()
+}
+
+/// A missed requirement reads "Resistance 100 mΩ does not meet 4.7 kΩ to 5.1 kΩ."; a finding that
+/// carries a reason instead (a different package, an unknown specification) gives that reason,
+/// after the field name unless the finding is about the package.
+fn finding_text(finding: &serde_json::Value, name: &str) -> String {
+    let requirement = serde_json::from_value::<Requirement>(finding["requirement"].clone());
+    let specification = serde_json::from_value::<Value>(finding["specification"].clone());
+    let reason = finding["reason"].as_str().unwrap_or("Manufacturer specification does not meet the requirement.");
+    match (requirement, specification) {
+        (Ok(requirement), Ok(specification)) => format!("{name} {} does not meet {}.", specification.display(), requirement_text(&requirement)),
+        _ if finding["field"] == "package" => reason.to_owned(),
+        _ => format!("{name}: {reason}"),
+    }
+}
+
+/// A requirement in the form's operator words and value formatting, such as "4.7 kΩ to 5.1 kΩ".
+fn requirement_text(requirement: &Requirement) -> String {
+    match requirement {
+        Requirement::Exact { value } => value.display(),
+        Requirement::AtLeast { value } => format!("at least {}", value.display()),
+        Requirement::AtMost { value } => format!("at most {}", value.display()),
+        Requirement::Range { minimum, maximum } => format!("{} to {}", minimum.display(), maximum.display()),
+        Requirement::OneOf { values } => format!("one of {}", values.iter().map(Value::display).collect::<Vec<_>>().join(", ")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Requirement, Value, finding_text, requirement_text};
+    use serde_json::json;
+
+    /// Every requirement operator and finding kind reads as a sentence in the form's vocabulary.
+    #[test]
+    fn findings_read_as_sentences_with_form_values() {
+        let ohms = |value: &str| Value::Quantity { value: value.into(), unit: "Ohm".into() };
+        assert_eq!(requirement_text(&Requirement::Exact { value: ohms("10000") }), "10 kΩ");
+        assert_eq!(requirement_text(&Requirement::AtLeast { value: ohms("4700") }), "at least 4.7 kΩ");
+        assert_eq!(requirement_text(&Requirement::AtMost { value: ohms("5100") }), "at most 5.1 kΩ");
+        assert_eq!(requirement_text(&Requirement::OneOf { values: vec![ohms("4700"), ohms("5100")] }), "one of 4.7 kΩ, 5.1 kΩ");
+        let range = Requirement::Range { minimum: ohms("4700"), maximum: ohms("5100") };
+        let missed = json!({"field":"pcbcraft:resistance","status":"does_not_meet","requirement":range,"specification":ohms("0.1")});
+        assert_eq!(finding_text(&missed, "Resistance"), "Resistance 100 mΩ does not meet 4.7 kΩ to 5.1 kΩ.");
+        let package = json!({"field":"package","status":"does_not_meet","reason":"Selected package differs from the manufacturer's package."});
+        assert_eq!(finding_text(&package, "package"), "Selected package differs from the manufacturer's package.");
+        let unknown = json!({"field":"pcbcraft:tolerance","status":"unknown","reason":"Manufacturer specification is unknown."});
+        assert_eq!(finding_text(&unknown, "Tolerance"), "Tolerance: Manufacturer specification is unknown.");
     }
 }

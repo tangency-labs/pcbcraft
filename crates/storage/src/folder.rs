@@ -738,6 +738,27 @@ mod tests {
         assert!(!root.exists());
     }
 
+    /// On Windows, archiving moves a local original to the real Recycle Bin, and keeps the same
+    /// original unchanged when it is reached through a UNC path with no Recycle Bin (#630).
+    /// Run on demand: `cargo test -p pcbcraft-storage -- --ignored archived_folder_recycle`.
+    /// Needs the administrative share `\\localhost\C$` and adds a Recycle Bin entry.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "uses the real Recycle Bin and the administrative share \\\\localhost\\C$"]
+    fn archived_folder_recycle_bin_or_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("archive-recycle-test");
+        let documents = pinning("archive", "resistor");
+        save(&root, None, &documents, &mut |_| Ok(())).unwrap();
+        let local = root.to_str().unwrap();
+        let unc = PathBuf::from(format!(r"\\localhost\{}${}", &local[..1], &local[2..]));
+        let reason = trash_archived_folder(&unc, &documents).unwrap_err();
+        assert!(reason.contains("Recycle Bin"), "{reason}");
+        assert_eq!(load(&root).unwrap(), documents);
+        trash_archived_folder(&root, &documents).unwrap();
+        assert!(!root.exists());
+    }
+
     /// Documents for a project that pins one symbol from a loaded native library, placed through
     /// production commands, so both IDs reach the folder paths.
     fn pinning(library: &str, symbol: &str) -> Documents {
@@ -973,5 +994,24 @@ mod tests {
             fs::write(&archive, pcbcraft_engine::persistence::encode_packed(project.clone()).unwrap()).unwrap();
             assert_eq!(encode_documents(crate::open(&archive).unwrap()).unwrap(), encode_documents(project).unwrap());
         }
+    }
+
+    /// An unrecognized top-level `library/<doc>.json` document in a project folder is refused on
+    /// load, open and read-only preview, naming its path.
+    #[test]
+    fn unrecognized_top_level_library_document_is_refused_on_folder_load() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("board");
+        let documents = pinning("workshop", "resistor");
+        save(&root, None, &documents, &mut |_| Ok(())).unwrap();
+        fs::create_dir_all(root.join("library")).unwrap();
+        fs::write(root.join("library/future-advisory.json"), br#"{"format":"pcbcraft-future-advisory/1","entries":[]}"#).unwrap();
+
+        let expected = "library/future-advisory.json: unexpected project file";
+        assert_eq!(load(&root).err().as_deref(), Some(expected));
+        assert_eq!(load_with_upgrade(&root).err().as_deref(), Some(expected));
+        assert_eq!(crate::open(&root).err().as_deref(), Some(expected));
+        assert_eq!(crate::open(&root.join(ENTRY_POINT)).err().as_deref(), Some(expected));
+        assert_eq!(crate::preview(&root).err().as_deref(), Some(expected));
     }
 }
