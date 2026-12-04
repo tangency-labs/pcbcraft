@@ -95,6 +95,12 @@ struct NativeUnit {
 /// is converted. Reading its units and pins, and every pin, drawing and text converted, is paid
 /// for from `budget`, in points; when it runs short, it is set to zero, conversion stops there,
 /// and the caller refuses the import. Messages show at most 16 characters of a pin number.
+///
+/// Only the normal body (style 1) and the units drawn in every style (style 0) are converted.
+/// A symbol that declares a De Morgan alternate body ([`LibSymbol::de_morgan`]) has that body
+/// (style 2) left out with a note naming the symbol; the caller refuses any part placed in it.
+/// A symbol that has a style-2 drawing without declaring it is converted only when that body
+/// has exactly the normal body's pins, since such a file may not say which body a part shows.
 pub(super) fn convert(
     symbol: &LibSymbol,
     id: String,
@@ -108,17 +114,23 @@ pub(super) fn convert(
     if !pay(budget, symbol.units.len().max(1)) || !pay(budget, symbol.units.iter().map(|unit| unit.pins.len()).sum::<usize>().max(1)) {
         return Err("it has more units and pins than an import converts".into());
     }
-    // Every pin number of the styles read is checked before any is compared or kept.
-    for pin in symbol.units.iter().filter(|unit| unit.style <= 2).flat_map(|unit| &unit.pins) {
+    // Every pin number of the styles read is checked before any is compared or kept. A declared
+    // De Morgan body is neither compared nor kept.
+    let read_styles = if symbol.de_morgan { 1 } else { 2 };
+    for pin in symbol.units.iter().filter(|unit| unit.style <= read_styles).flat_map(|unit| &unit.pins) {
         if !valid_number(&pin.number) {
             return Err(format!("pin number `{}` isn't 1 to 8 letters, digits, +, - or _", shown(&pin.number)));
         }
     }
     // Style 0 is drawn in every body style, 1 is the normal style and 2 the alternate one.
-    // A placed symbol that says it shows another style than the normal one is refused, but a
-    // file may omit the selector, so an alternate style definition is accepted
-    // only when it puts exactly the same pins in the same places.
-    if symbol.units.iter().any(|unit| unit.style == 2) {
+    // A placed symbol that says it shows another style than the normal one is refused. A symbol
+    // that declares its De Morgan body (KiCad 10) has that body left out whatever its pins: only
+    // parts in the normal body are imported, and the import reads only the normal body's pins
+    // and drawing. Otherwise a file may omit the selector, so an alternate style definition is
+    // accepted only when it puts exactly the same pins in the same places.
+    if symbol.de_morgan && symbol.units.iter().any(|unit| unit.style == 2) {
+        report.note(&format!("alternate (De Morgan) body of `{}` left out", symbol.name.chars().take(80).collect::<String>()));
+    } else if symbol.units.iter().any(|unit| unit.style == 2) {
         // Names compare in full, as the file writes them, so names that differ only in spaces
         // or control characters (which the import trims) differ too; a name too long to
         // compare cheaply refuses instead.
