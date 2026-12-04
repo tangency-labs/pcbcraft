@@ -63,7 +63,8 @@ impl Session {
 /// not write files, and netlist comparison only reads the text it is given. Annotation
 /// preview keeps its proposal and Apply token only in the session. Sheet split and wire
 /// cleanup previews cache no proposal. Plane-zone preview issues a session-bound review
-/// without editing, and zone fill inspection starts no pour.
+/// without editing, zone fill inspection starts no pour, and the symbol overlap check only
+/// measures drawings in the open snapshot.
 /// Library checks only report findings. Lifecycle lookup and inspection, and symbol definition reads, only read exact pinned or loaded content.
 /// Applying annotation or a plane zone, splitting a sheet, cleaning up wires, loading or removing
 /// library sources, adopting lifecycle assertions, pouring or removing zone fill, and Cut require edit access.
@@ -72,6 +73,7 @@ pub fn is_read_command(id: &str) -> bool {
     matches!(
         id,
         no_connect::CHECK
+            | crate::schematic::overlaps::CHECK
             | clipboard_text::LABELS
             | clipboard_text::OUTLINE
             | clipboard::COPY

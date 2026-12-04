@@ -265,7 +265,9 @@ selectors resolve against the placed stackup, and refill clips around the
 area while allowing copper through its enclosed openings. The
 `set_footprint_rule_areas` action replaces the authored areas in one
 revision-checked edit. Tracks and vias participate in the design check and
-reject intersecting route proposals. The checker also checks pad copper on
+reject intersecting route proposals. `pcb.add_tracks` and `pcb.add_via` refuse
+new copper that enters such an area on a forbidden layer and name the area and
+its footprint; moving or resizing existing copper is left to the design check. The checker also checks pad copper on
 each selected layer and footprint courtyards on the mounting face. The owner
 of a rule area is exempt from its placement restriction. Courtyards with
 unsupported geometry use the same conservative bounds as courtyard overlap

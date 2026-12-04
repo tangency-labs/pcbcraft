@@ -489,6 +489,7 @@ impl CopperEditJob {
         Ok(false)
     }
     /// Shared native/browser phases use exactly the synchronous command's geometry and short policy.
+    /// Added tracks and vias are refused first when they enter a footprint rule area forbidding them.
     fn advance(&mut self, budget: usize) -> Result<bool, CommandError> {
         if self.command == unroute::UNROUTE_CONNECTION {
             return self.advance_unroute(budget);
@@ -545,6 +546,13 @@ impl CopperEditJob {
                 self.added = added;
                 self.replacement_origins = replacements;
                 self.candidate = candidate.map(Arc::new);
+                if matches!(self.command, ADD_TRACKS | ADD_VIA)
+                    && let Some(candidate) = &self.candidate
+                {
+                    let view =
+                        candidate.board_view(self.context.source.target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+                    crate::board::footprint_rule_area::refuse_added_copper(view, &self.added)?;
+                }
                 if let Some(candidate) = &self.candidate
                     && !self.added.is_empty()
                     && has_placed_net_ties(candidate)
