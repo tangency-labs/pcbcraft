@@ -864,7 +864,8 @@ current `expected_revision`, and `sheet.set_template` to choose its frame from
 `template.list`. `parameter.set` stores values such as a sheet's
 `Title` or the project's `Revision`, and `parameter.resolve` shows what a text
 such as `Rev @sheet.Revision` reads on a sheet. Each inspected sheet includes its own schematic;
-omitting `sheet` is accepted only when one sheet exists. `view.open_sheet` takes
+omitting `sheet` is accepted only when one sheet exists, except that
+`schematic.connect_pins` then uses the sheet holding both symbols. `view.open_sheet` takes
 `view` and `sheet` to navigate a live editor pane without editing the project.
 
 The live editor also offers window commands, including
