@@ -745,6 +745,42 @@ fn browser_checker_uses_only_canonical_same_slot_material() {
     }
 }
 
+/// An older native DRC paused before its zone phase must not claim the cache from a
+/// newer authored board that has already filled. Reject publication even if drained.
+#[test]
+fn late_native_check_keeps_newer_authored_fill_current() {
+    let mut session = fixture(Connection::Solid, 0);
+    let board = view(&session).target;
+    let params = json!({"board":board.board});
+    let mut late = session.design_check_job(&params).unwrap();
+    while late.progress().stage != "Dimensions and shorts" {
+        assert!(!late.step(7));
+    }
+    assert!(late.source().is_current(&session));
+    assert!(view(&session).filled_zones().is_none());
+    let zone = view(&session).zones()[0].id;
+    session.apply(
+        super::super::zones::SET_ZONE,
+        &json!({"board":board.board,"zone":zone,"options":Options{connection:Connection::None,..Options::default()},"expected_revision":session.revision()}),
+    ).unwrap();
+    assert_eq!(session.execute(REFILL_ZONES, &params).unwrap()["zone_fill"]["result"]["state"], "ready");
+    let (generation, fill) = view(&session).completed_zone_fill().unwrap();
+    let bytes = crate::persistence::encode_documents(session.snapshot().unwrap()).unwrap();
+    let revision = session.revision();
+    assert!(!late.source().is_current(&session));
+    while !late.step(7) {}
+    assert!(!late.source().is_current(&session));
+    let (still_current, current) = view(&session).completed_zone_fill().expect("obsolete native DRC displaced the newer fill");
+    assert_eq!(still_current, generation);
+    assert!(Arc::ptr_eq(&current, &fill));
+    let mut fresh = session.design_check_job(&params).unwrap();
+    while !fresh.step(7) {}
+    assert!(fresh.source().is_current(&session));
+    assert_eq!(json!(fresh.take_report().unwrap()), session.check_design(&params).unwrap());
+    assert_eq!(session.revision(), revision);
+    assert_eq!(crate::persistence::encode_documents(session.snapshot().unwrap()).unwrap(), bytes);
+}
+
 /// A stricter diagnostic threshold checks retained foreign-zone material without regenerating it.
 #[test]
 fn stricter_diagnostics_detect_foreign_zone_island_clearance() {

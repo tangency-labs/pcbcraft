@@ -470,8 +470,15 @@ mod tests {
         let captured = checker.capture_checker_fill(board_view, &snapshot);
         assert!(captured.worker.is_none() && captured.ready.is_none() && captured.stamp.is_none());
         assert_eq!(peer.execute(REFILL_ZONES, &params).unwrap()["zone_fill"]["result"]["state"], "ready");
-        let obsolete = checker.design_check_from_capture(board, effective, snapshot.clone(), captured);
+        let (generation, fill) = view(&checker).completed_zone_fill().unwrap();
+        let mut obsolete = checker.design_check_from_capture(board, effective, snapshot.clone(), captured);
         assert!(!obsolete.source().is_current(&checker), "a suppressed observation must not borrow the new pour's authority");
+        while !obsolete.step(7) {}
+        assert_eq!(json!(obsolete.take_report().unwrap()), json!(suppressed));
+        assert!(!obsolete.source().is_current(&checker));
+        let (current_generation, current_fill) = view(&checker).completed_zone_fill().unwrap();
+        assert_eq!(current_generation, generation);
+        assert!(Arc::ptr_eq(&current_fill, &fill));
         assert_eq!(checker.revision(), revision);
         assert_eq!(checker.history_root_revision(), opening);
         assert!(view(&checker).ratsnest().unwrap().lines.len() < before);
