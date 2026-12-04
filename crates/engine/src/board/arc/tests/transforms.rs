@@ -11,6 +11,16 @@ fn dist2(a: Point, b: Point) -> i128 {
     dx * dx + dy * dy
 }
 
+/// Anchor validity is independent of whether the transformed geometry would fit on the board.
+#[test]
+fn direct_transform_rejects_an_out_of_bounds_anchor() {
+    let (_, arc) = fixture();
+    let edge = Point { x_nm: crate::schematic::MAX_CENTER_NM, y_nm: 0 };
+    assert_eq!(arc.transformed(edge, edge, 0).unwrap(), arc);
+    let outside = Point { x_nm: edge.x_nm + 1, ..edge };
+    assert_invalid_params(arc.transformed(outside, edge, 0).unwrap_err(), "paste exceeds coordinate bounds");
+}
+
 /// Done test: rotate 90° four times returns the exact original; mirror twice returns the exact
 /// original; single mirror flips sweep direction; every intermediate step keeps endpoints on the
 /// exact integer circle (0 nm error), supports dry_run, undo/redo, and exact save/reopen.

@@ -141,7 +141,11 @@ impl ArcTrack {
     }
 
     /// Apply the shared clipboard quarter-turn rotation and translation from `anchor` to `at`.
+    /// The anchor, destination, source points and placed points must be within native coordinate bounds.
     pub fn transformed(&self, anchor: Point, at: Point, turns: u8) -> Result<Self, CommandError> {
+        if ![anchor, at, self.center, self.start, self.end].iter().all(crate::wire::valid_point) {
+            return Err(CommandError::InvalidParams("paste exceeds coordinate bounds".into()));
+        }
         let next = Self {
             center: crate::clipboard::transformed(self.center, anchor, at, turns)?,
             start: crate::clipboard::transformed(self.start, anchor, at, turns)?,
