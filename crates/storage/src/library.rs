@@ -444,38 +444,99 @@ pub(crate) fn install(bytes: &[u8], destination: &Path, allowed: Destination) ->
     // A folder to create needs a parent and a name. A root such as `\\server\share\` has
     // neither, but may still be chosen as an existing empty folder.
     let named = destination.parent().zip(destination.file_name().filter(|name| *name != "." && *name != ".."));
-    let (destination, parent, created) = match named {
+    let (destination, parent) = match named {
         Some((parent, name)) => {
             let parent = fs::canonicalize(parent).map_err(|e| e.to_string())?;
             let destination = parent.join(name);
-            let created = match fs::create_dir(&destination) {
-                Ok(()) => true,
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && allowed == Destination::NewOrEmptyFolder => false,
-                Err(error) => return Err(format!("Choose an unused destination; no existing folder is overwritten: {error}")),
+            // The parent is opened before anything is made and held until the end, so syncing
+            // it and removing a new folder need no further descriptor. A chosen empty folder
+            // may sit in a parent that cannot be listed; nothing is made there.
+            let held = match super::bound::Directory::open(&parent) {
+                Ok(held) => Some(held),
+                Err(_) if allowed == Destination::NewOrEmptyFolder && fs::symlink_metadata(&destination).is_ok() => None,
+                Err(error) => return Err(format!("Could not open the folder that would hold the library: {error}")),
             };
-            (destination, Some(parent), created)
+            let created = match &held {
+                None => false,
+                Some(_) => match fs::create_dir(&destination) {
+                    Ok(()) => true,
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && allowed == Destination::NewOrEmptyFolder => false,
+                    Err(error) => return Err(format!("Choose an unused destination; no existing folder is overwritten: {error}")),
+                },
+            };
+            (destination, held.filter(|_| created))
         }
-        None if allowed == Destination::NewOrEmptyFolder => (destination.to_owned(), None, false),
+        None if allowed == Destination::NewOrEmptyFolder => (destination.to_owned(), None),
         None if destination.parent().is_none() => return Err("Installation requires a destination folder".into()),
         None => return Err("Choose a new folder name".into()),
     };
-    // From here every failure, including failing to open the folder just made, rolls back.
-    let mut rollback = Rollback { entries: Vec::new(), root_identity: None };
-    match populate(&documents, &destination, parent.as_deref(), created, &mut rollback) {
+    // `parent` is held only for a folder this call made. From here every failure, including
+    // failing to open that folder, rolls back. Its identity is read before it is opened, so
+    // rollback can tell it from a replacement; without an identity it is never removed.
+    let created = parent.is_some();
+    let root_identity = if created { super::bound::path_identity(&destination).ok() } else { None };
+    let mut rollback = Rollback { entries: Vec::new(), root_identity };
+    match populate(&documents, &destination, parent.as_ref(), &mut rollback) {
         Ok(()) => Ok(source),
-        Err(error) => match rollback.undo(&destination, parent.as_deref().filter(|_| created)) {
+        Err(error) => match rollback.undo(&destination, parent) {
             Ok(()) => Err(error),
             Err(cleanup) => Err(format!("{error}; incomplete installation remains at {}: {cleanup}", destination.display())),
         },
     }
 }
 
+/// One file or folder [`install`] made, with the identity it had when made.
+struct Created {
+    /// Handle of the folder holding the entry.
+    parent: super::bound::Directory,
+    name: String,
+    folder: bool,
+    /// Device and inode (or volume and file index) when made; `None` if it could not be read.
+    identity: Option<String>,
+}
+
+impl Created {
+    /// Record an entry this call just made, reading its identity through `identity`. The
+    /// record is kept even when that read fails, so rollback reports the entry instead of
+    /// forgetting it; the read error is then returned to fail the installation.
+    fn record(
+        rollback: &mut Rollback,
+        parent: &super::bound::Directory,
+        name: &str,
+        folder: bool,
+        identity: std::io::Result<String>,
+    ) -> Result<(), String> {
+        let (identity, error) = match identity {
+            Ok(identity) => (Some(identity), None),
+            Err(error) => (None, Some(error.to_string())),
+        };
+        rollback.entries.push(Self { parent: parent.clone(), name: name.to_owned(), folder, identity });
+        error.map_or(Ok(()), Err)
+    }
+
+    /// Remove the entry only while its name still holds the object this call made. An entry
+    /// already gone counts as removed; one replaced since, or never identified, is left in
+    /// place and reported. POSIX has no unlink conditioned on identity, so a replacement
+    /// made between the check and the removal can still be removed; that needs another
+    /// process to rename our entry and put its own in this folder within that moment.
+    fn remove(self) -> std::io::Result<()> {
+        let current = match super::bound::entry_identity(&self.parent, &self.name) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            current => current?,
+        };
+        if self.identity.as_deref() != Some(current.as_str()) {
+            return Err(std::io::Error::other(format!("{} was replaced or could not be identified; it was left in place", self.name)));
+        }
+        if self.folder { self.parent.remove_dir(&self.name) } else { self.parent.remove_file(&self.name) }
+    }
+}
+
 /// What [`install`] created and must remove on failure. Entries are recorded only for
 /// directories and files this call itself made, never for ones another process made meanwhile.
 struct Rollback {
-    /// `(parent handle, name, is a folder)`, oldest first.
-    entries: Vec<(super::bound::Directory, String, bool)>,
-    /// The captured destination's identity, so cleanup removes only that folder.
+    /// Entries this call made, oldest first.
+    entries: Vec<Created>,
+    /// The identity of a destination folder this call made, read right after making it.
     root_identity: Option<String>,
 }
 
@@ -483,25 +544,22 @@ impl Rollback {
     /// Remove the recorded entries newest first, so files go before the subfolders that held
     /// them. Each record, and the handle it holds, is dropped before its parent folder is
     /// removed: Windows refuses to remove a folder while a handle to it is open. `created_in`
-    /// is the parent of a destination folder this call made. That folder is removed last,
-    /// through a fresh parent handle, and only while it is still the folder that was captured
-    /// (or none was captured). Removal continues past a failure; the first error is returned.
-    fn undo(self, destination: &Path, created_in: Option<&Path>) -> std::io::Result<()> {
+    /// is the held handle of the folder containing a destination folder this call made, so no
+    /// descriptor is opened here even when the process has none left. That folder is removed
+    /// last, and only while its name still holds the folder this call made; with no recorded identity it is left in place. Removal continues past a failure;
+    /// the first error is returned. The same POSIX check-then-remove window as
+    /// [`Created::remove`] applies.
+    fn undo(self, destination: &Path, created_in: Option<super::bound::Directory>) -> std::io::Result<()> {
         let Self { mut entries, root_identity } = self;
         let mut first = Ok(());
-        while let Some((folder, name, is_folder)) = entries.pop() {
-            let removed = if is_folder { folder.remove_dir(&name) } else { folder.remove_file(&name) };
-            drop(folder);
-            first = first.and(removed);
+        while let Some(entry) = entries.pop() {
+            first = first.and(entry.remove());
         }
         if let (Some(parent), Some(name)) = (created_in, destination.file_name()) {
             let name = name.to_string_lossy();
-            let removed = super::bound::Directory::open(parent).and_then(|parent| {
-                if let Some(expected) = &root_identity {
-                    let current = parent.child(&name, false)?.ok_or_else(|| std::io::Error::other("The new library folder disappeared"))?;
-                    if current.identity()? != *expected {
-                        return Err(std::io::Error::other("The new library folder was replaced; it was left in place"));
-                    }
+            let removed = super::bound::entry_identity(&parent, &name).and_then(|current| {
+                if root_identity.as_deref() != Some(current.as_str()) {
+                    return Err(std::io::Error::other("The new library folder was replaced or could not be identified; it was left in place"));
                 }
                 parent.remove_dir(&name)
             });
@@ -537,16 +595,17 @@ fn checkpoint(step: &str, name: &str) -> Result<(), String> {
 /// Capture the destination, check that a chosen folder is empty, then write every document
 /// through that handle and its subfolders' handles. Each entry this call creates is recorded
 /// in `rollback` before the next fallible step, so the caller can remove it on failure. All
-/// handles opened here are closed on return, before the caller removes anything.
-fn populate(documents: &Documents, destination: &Path, parent: Option<&Path>, created: bool, rollback: &mut Rollback) -> Result<(), String> {
+/// handles opened here are closed on return, before the caller removes anything. `parent` is
+/// the held handle of the folder containing the destination when this call made it, and is
+/// synced last; it is `None` for a chosen existing folder.
+fn populate(documents: &Documents, destination: &Path, parent: Option<&super::bound::Directory>, rollback: &mut Rollback) -> Result<(), String> {
+    let created = parent.is_some();
     use std::io::Write;
     let not_a_folder = || "Choose a folder for the library; this path is a file or a link. Nothing was written.".to_owned();
     checkpoint("open", "")?;
     let root = super::bound::Directory::open(destination)
         .map_err(|error| if created { format!("Could not open the new library folder: {error}") } else { not_a_folder() })?;
-    if created {
-        rollback.root_identity = root.identity().ok();
-    } else {
+    if !created {
         // List the path, then confirm the listing came from the captured folder itself.
         let empty = fs::read_dir(destination).map_err(|e| e.to_string())?.next().is_none();
         if !root.matches_path(destination).map_err(|e| e.to_string())? {
@@ -570,7 +629,7 @@ fn populate(documents: &Documents, destination: &Path, parent: Option<&Path>, cr
                     checkpoint("make", part)?;
                     // Only a folder this call's own create made is ours to remove later.
                     if folder.make_dir(part).map_err(|e| e.to_string())? {
-                        rollback.entries.push((folder.clone(), part.to_owned(), true));
+                        Created::record(rollback, &folder, part, true, super::bound::entry_identity(&folder, part))?;
                         checkpoint("sync", part)?;
                         folder.sync().map_err(|e| e.to_string())?;
                     }
@@ -583,7 +642,7 @@ fn populate(documents: &Documents, destination: &Path, parent: Option<&Path>, cr
         }
         checkpoint("create", leaf)?;
         let mut file = folder.create_document(leaf).map_err(|e| e.to_string())?;
-        rollback.entries.push((folder.clone(), leaf.to_owned(), false));
+        Created::record(rollback, &folder, leaf, false, super::bound::file_identity(&file))?;
         file.write_all(text.as_bytes()).and_then(|()| file.sync_all()).map_err(|e| e.to_string())?;
     }
     checkpoint("verify", "")?;
@@ -596,10 +655,7 @@ fn populate(documents: &Documents, destination: &Path, parent: Option<&Path>, cr
     }
     // Only a folder this call made is a new entry in the parent. A chosen empty folder's
     // parent is unchanged and may be writable without being readable.
-    match (parent, created) {
-        (Some(parent), true) => super::folder::sync_dir(parent),
-        _ => Ok(()),
-    }
+    parent.map_or(Ok(()), |parent| parent.sync().map_err(|e| e.to_string()))
 }
 
 /// Check the regular root and its permission bits on the I/O worker. The destructive
@@ -766,6 +822,85 @@ mod installation_tests {
             assert!(install_bundle(&bundle(), &destination).unwrap_err().contains("incomplete installation remains"));
         }
         assert_eq!(entries(&destination), ["symbols"]);
+    }
+
+    /// A file another process puts at the name of one of ours, after moving ours away, is
+    /// kept by rollback, and the error reports the incomplete cleanup (#819 review).
+    #[test]
+    fn rollback_keeps_a_file_replaced_at_a_recorded_name() {
+        let root = tempfile::tempdir().unwrap();
+        let chosen = root.path().join("chosen");
+        fs::create_dir(&chosen).unwrap();
+        {
+            let (folder, aside) = (chosen.clone(), root.path().join("ours.json"));
+            let _hook = Hook::set(move |step, _| {
+                if step == "verify" {
+                    fs::rename(folder.join("library.json"), &aside)?;
+                    fs::write(folder.join("library.json"), "theirs")?;
+                    return Err(std::io::Error::other("injected verify"));
+                }
+                Ok(())
+            });
+            let error = install(&bundle(), &chosen, Destination::NewOrEmptyFolder).unwrap_err();
+            assert!(error.contains("incomplete installation remains") && error.contains("library.json was replaced"), "{error}");
+        }
+        assert_eq!(entries(&chosen), ["library.json"]);
+        assert_eq!(fs::read_to_string(chosen.join("library.json")).unwrap(), "theirs");
+    }
+
+    /// A destination folder replaced between this call making it and opening it is kept:
+    /// its identity was read before the open, so rollback can tell the two apart (#819 review).
+    #[test]
+    fn rollback_keeps_a_destination_replaced_before_it_was_opened() {
+        let root = tempfile::tempdir().unwrap();
+        let destination = root.path().join("library");
+        let moved = root.path().join("moved");
+        {
+            let (from, to) = (destination.clone(), moved.clone());
+            let _hook = Hook::set(move |step, name| {
+                if (step, name) == ("open", "") {
+                    fs::rename(&from, &to)?;
+                    fs::create_dir(&from)?;
+                    return Err(std::io::Error::other("injected open"));
+                }
+                Ok(())
+            });
+            let error = install_bundle(&bundle(), &destination).unwrap_err();
+            assert!(error.contains("incomplete installation remains") && error.contains("was replaced"), "{error}");
+        }
+        assert!(entries(&destination).is_empty());
+        assert!(entries(&moved).is_empty());
+    }
+
+    /// Rollback of a new folder needs no new descriptor: with every directory open refused,
+    /// as when the process has run out of descriptors, the new folder is still removed
+    /// through the parent handle held since it was made (#819 review). The refusal is a test
+    /// seam in `Directory::open`, since exhausting real descriptors would disturb other tests.
+    #[test]
+    fn rollback_removes_a_new_folder_without_opening_anything() {
+        struct Allow;
+        impl Drop for Allow {
+            fn drop(&mut self) {
+                crate::bound::DENY_OPEN.with(|deny| deny.set(false));
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let destination = root.path().join("library");
+        let _allow = Allow;
+        {
+            let _hook = Hook::set(|step, _| {
+                if step == "verify" {
+                    crate::bound::DENY_OPEN.with(|deny| deny.set(true));
+                    return Err(std::io::Error::other("injected verify"));
+                }
+                Ok(())
+            });
+            let error = install_bundle(&bundle(), &destination).unwrap_err();
+            assert!(error.contains("injected") && !error.contains("remains"), "{error}");
+        }
+        crate::bound::DENY_OPEN.with(|deny| deny.set(false));
+        assert!(entries(root.path()).is_empty(), "{:?}", entries(root.path()));
+        install_bundle(&bundle(), &destination).unwrap();
     }
 
     /// A destination folder replaced after capture, by another folder or by a symlink to one,
