@@ -618,7 +618,8 @@ fn native_value(symbol: &PlacedSymbol) -> Option<String> {
 /// normal one. The import reads and converts the normal style's pins only. KiCad 10.0.8 gives a
 /// part shown in a style its symbol lacks none of the normal style's pins (#503), and how it
 /// counts the styles of a symbol that has more isn't confirmed, so connecting the normal pins
-/// could invent connections.
+/// could invent connections. This is what lets a symbol that declares a De Morgan body (KiCad
+/// 10's `(body_styles demorgan)`) import with that body left out.
 fn refuse_body_styles(schematic: &Schematic, refusals: &mut Refusals) {
     for symbol in schematic.symbols.iter().filter(|symbol| symbol.body_style != 1) {
         refusals.add(format!(
