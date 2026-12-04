@@ -102,10 +102,22 @@ fn contact(a: &PadContour, b: &PadContour, overlays: &mut usize) -> Result<Conta
     if a.arc_geometry().is_some_and(|arc| cap_inside(arc, b)) || b.arc_geometry().is_some_and(|arc| cap_inside(arc, a)) {
         return Ok(Contact::Definite);
     }
-    // Native arcs that were proved inside stock retain the original cap. Its positive
-    // penetration can count, but a near or equal gap is not an exact area certificate.
-    if gap > 0.0 || a.arc_geometry().is_some() || b.arc_geometry().is_some() {
-        return Ok(Contact::Possible);
+    if let Some(arc) = a.arc_geometry().or_else(|| b.arc_geometry()) {
+        let other = if a.arc_geometry().is_some() { b } else { a };
+        if gap > 0.0 || other.resolved_regions().is_none() {
+            // A near miss carries no certificate, and an analytic tangency against an
+            // unresolved core stays unproven.
+            return Ok(Contact::Possible);
+        }
+        // Overlap with a resolved face rounds the projected gap to zero without a sign.
+        // Certify the arc's exact projected sweep and authored end cap by area, so a sweep
+        // crossing a plated annulus mid-arc proves contact like any other positive overlap.
+        *overlays = overlays.checked_sub(1).ok_or("Profile connectivity exceeded its contact overlay budget")?;
+        let recipe = arc_recipe(arc)?;
+        let other_regions = regions(other)?;
+        let overlap = recipe.boolean(&other_regions, Operation::Intersection).map_err(|e| e.to_string())?;
+        let area = overlap.area().map_err(|e| e.to_string())?;
+        return Ok(if area.value_nm2 > area.error_bound_nm2 { Contact::Definite } else { Contact::Possible });
     }
     *overlays = overlays.checked_sub(1).ok_or("Profile connectivity exceeded its contact overlay budget")?;
     let left = regions(a)?;
@@ -113,6 +125,15 @@ fn contact(a: &PadContour, b: &PadContour, overlays: &mut usize) -> Result<Conta
     let overlap = left.boolean(&right, Operation::Intersection).map_err(|e| e.to_string())?;
     let area = overlap.area().map_err(|e| e.to_string())?;
     Ok(if area.value_nm2 > area.error_bound_nm2 { Contact::Definite } else { Contact::Possible })
+}
+
+/// The arc's exact projected sweep copper. This is a subset of the arc's modeled material —
+/// the authored end cap only adds copper — so any positive overlap it has with another
+/// conductor certifies contact; the end cap keeps its own endpoint witness above.
+fn arc_recipe(arc: &crate::board::arc::geometry::ArcGeometry) -> Result<Regions, String> {
+    let (x, y) = arc.center();
+    let sweep = if arc.direction() == crate::board::arc::Direction::Clockwise { arc.sweep() } else { -arc.sweep() };
+    Regions::circular_stroke([x as i64, y as i64], arc.radius(), arc.start_angle(), sweep, arc.half_width()).map_err(|e| e.to_string())
 }
 
 /// Resolve pad-to-via continuity from physical pieces and pre-proved plated edges, not
@@ -179,6 +200,9 @@ fn connected_vias(
             if batch == 0 {
                 return Err("Profile connectivity exceeded its candidate visit budget".into());
             }
+            // Debit the whole batch up front: a layer that completes early still consumed
+            // its traversal, so the declared cap bounds the actual iteration count.
+            visits -= batch;
             let done = builder.advance_with(nodes.len(), batch, TOLERANCE_NM, |builder, i, j| {
                 let [left, top, right, bottom] = builder.bounds[i];
                 let [x0, y0, x1, y1] = builder.bounds[j];
@@ -199,7 +223,6 @@ fn connected_vias(
             if done {
                 break;
             }
-            visits -= batch;
         }
         // Fold this layer's contact groups into the shared tables by joining every node to
         // its local root; cross-layer composition happens only through certified plating.
@@ -362,6 +385,37 @@ mod tests {
         assert_eq!(charge_work(&mut work, 10, 10).unwrap_err(), "Profile connectivity exceeded its pair work budget");
         assert_eq!(work, 74, "a refused charge must not debit");
         assert!(charge_work(&mut work, usize::MAX, usize::MAX).is_err(), "saturation must not wrap into a cheap pass");
+    }
+
+    /// A sweep crossing a plated annulus mid-arc proves contact by area even though neither
+    /// endpoint is near the land; a rim tangency stays unproven and a distant land separate.
+    #[test]
+    fn an_arc_crossing_an_annulus_mid_sweep_proves_contact() {
+        use crate::board::arc::{ArcTrack, Direction};
+
+        let arc = PadContour::circular(&ArcTrack {
+            id: Uuid::from_u128(0x26351),
+            layer: Uuid::from_u128(0x26352),
+            center: Point { x_nm: 0, y_nm: 0 },
+            start: Point { x_nm: 1_800_000, y_nm: -2_400_000 },
+            end: Point { x_nm: 1_800_000, y_nm: 2_400_000 },
+            width_nm: 200_000,
+            direction: Direction::Clockwise,
+        })
+        .unwrap();
+        let annulus = |x_nm: i64| {
+            PadContour::from_regions(
+                std::sync::Arc::new(Regions::circular_ring([x_nm, 0], 325_000.0, 175_000.0).unwrap()),
+                Point { x_nm: 0, y_nm: 0 },
+            )
+        };
+        // The sweep copper spans 2.9–3.1 mm radially: it crosses the 3.4 mm land's inner
+        // material (3.25 mm inward) without touching its 0.15 mm bore.
+        let mut budget = 4;
+        assert_eq!(contact(&arc, &annulus(3_400_000), &mut budget).unwrap(), Contact::Definite);
+        // 3.6 mm lands start exactly where the sweep copper ends: a point tangency.
+        assert_eq!(contact(&arc, &annulus(3_600_000), &mut budget).unwrap(), Contact::Possible);
+        assert_eq!(contact(&arc, &annulus(4_000_000), &mut budget).unwrap(), Contact::Separate);
     }
 
     /// A single pair of ~2,100-edge polygons exceeds the kernel's own per-query comparison

@@ -366,3 +366,29 @@ fn unavailable_zones_are_omitted_and_failed_slots_report_their_message() {
     assert_eq!(row["connected_to_pad"], Value::Null);
     assert!(row["geometry_error"].as_str().unwrap().contains("Worker could not load"), "{}", row["geometry_error"]);
 }
+
+/// A plated land wholly inside a diagonal outline whose bounding box the diagonal crosses
+/// is decided exactly instead of being refused; a land that actually crosses is refused.
+#[test]
+fn a_land_inside_a_diagonal_outline_is_decided_exactly() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name":"Diagonal stock","create_board":true})).unwrap();
+    let target = session.project().unwrap().board_target().unwrap();
+    let board = target.board;
+    edit(&mut session, INITIALIZE_BOARD_SETUP, json!({"board":board,"copper_layers":2}));
+    let layers = session.project().unwrap().board_setup().unwrap().layers();
+    let outline = layers.iter().find(|layer| layer.name == "Board Outline").unwrap().id;
+    let triangle = [point(0, 0), point(30_000_000, 0), point(0, 20_000_000)];
+    edit(&mut session, ADD_DRAWING, json!({"board":board,"layer":outline,"points":triangle,"closed":true}));
+    let inside = point(15_000_000, 9_600_000);
+    edit(&mut session, ADD_VIA, json!({"board":board,"at":inside,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    let view = session.project().unwrap().board_view(target).unwrap();
+    let via = view.vias().iter().find(|v| v.at == inside).unwrap().id;
+    let report = super::profile_pad_connections(view, None, || Ok(())).unwrap();
+    assert_eq!(report[&via], Some(false), "a land 0.33 mm inside the diagonal is intact");
+
+    edit(&mut session, ADD_VIA, json!({"board":board,"at":point(15_700_000, 9_600_000),"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    let view = session.project().unwrap().board_view(target).unwrap();
+    let error = super::profile_pad_connections(view, None, || Ok(())).unwrap_err();
+    assert!(error.contains("Cannot prove an intact plated land"), "{error}");
+}

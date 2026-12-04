@@ -331,7 +331,15 @@ impl Candidate {
                 }
                 return Ok(());
             }
-            return Err(format!("Cannot prove an intact plated land and bore inside the Board Outline for {label}."));
+            // An inconclusive box only means a diagonal or curved outline edge crosses it.
+            // Decide exactly: the land is intact precisely when none of it lies off board.
+            let land = planar_copper(&outer).map_err(|error| format!("Cannot derive the plated land for {label}: {error}"))?;
+            let off_board = land
+                .boolean(&self.stock, Operation::Difference)
+                .map_err(|error| format!("Cannot compare the plated land with the Board Outline for {label}: {error}"))?;
+            if !off_board.is_empty() {
+                return Err(format!("Cannot prove an intact plated land and bore inside the Board Outline for {label}."));
+            }
         }
         for other in self.nearby_bores(bounds)? {
             check()?;

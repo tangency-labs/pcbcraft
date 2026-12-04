@@ -9,10 +9,6 @@ use std::f64::consts::TAU;
 const MAX_PAIR_COMPARISONS: usize = 4_194_304;
 
 impl Regions {
-    /// Return the shortest separation of two closed material sets in nanometres.
-    /// Contact and overlap return zero, and either empty set returns `None`.
-    /// Every outer and hole boundary participates. Supports lines and circular arcs,
-    /// with zero rounded only within floating-point error at the coordinate scale.
     /// The distance-query boundary edges of this derived value, converted once and shared by
     /// clones, so repeated queries against one region set pay conversion only once.
     fn boundary_edges(&self) -> Result<&[BoundaryEdge]> {
@@ -22,6 +18,10 @@ impl Regions {
         }
     }
 
+    /// Return the shortest separation of two closed material sets in nanometres.
+    /// Contact and overlap return zero, and either empty set returns `None`.
+    /// Every outer and hole boundary participates. Supports lines and circular arcs,
+    /// with zero rounded only within floating-point error at the coordinate scale.
     pub fn material_gap_nm(&self, other: &Self) -> Result<Option<f64>> {
         if self.is_empty() || other.is_empty() {
             return Ok(None);
