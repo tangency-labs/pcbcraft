@@ -15,6 +15,18 @@ pub struct ShoveCursor {
     pub pixel_nm: u64,
 }
 
+impl PartialEq for ShoveCursor {
+    /// Reuse a solve only for the same pickup, pointer target and boundary search inputs.
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.geometry, &other.geometry)
+            && self.pickup == other.pickup
+            && self.slide == other.slide
+            && self.target == other.target
+            && self.previous_clear == other.previous_clear
+            && self.pixel_nm == other.pixel_nm
+    }
+}
+
 /// Dragged paths for the accepted offset. Additional displacements come from the same prepared edit.
 pub struct ShoveLanding {
     pub offset: Offset,
@@ -57,6 +69,7 @@ impl Session {
 impl Search {
     /// Reuse the obstacle index across attempts and retain the best complete edit for publication.
     /// Each new probe yields to the scheduler so web batching and cancellation bound the work.
+    /// A zero midpoint has no edit to prepare, so retry the retained clear offset.
     pub(super) fn advance(mut self: Box<Self>, job: &mut CopperEditJob) -> bool {
         let blocked = match (job.result.take(), self.blocked) {
             (Some(Err(CommandError::CopperCollision { blockers })), _) if !blockers.is_empty() => {
@@ -76,8 +89,8 @@ impl Search {
         };
         self.blocked = Some(blocked);
         let mid = (self.clear.0.midpoint(blocked.0), self.clear.1.midpoint(blocked.1));
-        let distance = ((blocked.0 - self.clear.0) as f64).hypot((blocked.1 - self.clear.1) as f64);
-        let next = if self.remaining > 0 && distance > self.cursor.pixel_nm.max(1) as f64 && mid != self.clear && mid != blocked {
+        let distance = (blocked.0.abs_diff(self.clear.0) as f64).hypot(blocked.1.abs_diff(self.clear.1) as f64);
+        let next = if self.remaining > 0 && distance > self.cursor.pixel_nm.max(1) as f64 && mid != (0, 0) && mid != self.clear && mid != blocked {
             self.remaining -= 1;
             mid
         } else if self.best.is_none() && self.clear != (0, 0) && self.clear != self.candidate {

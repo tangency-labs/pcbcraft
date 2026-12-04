@@ -1151,7 +1151,7 @@ pub struct Command {
 
 impl Command {
     /// Describe the command and its required inputs for discovery by MCP clients. Sheet-scoped
-    /// commands gain an optional `sheet`; `schematic.connect_pins` describes inferring it.
+    /// commands gain an optional `sheet`. Connected reshape flags describe which drag mode accepts them.
     pub fn to_json(&self) -> Value {
         let mut params: Map<String, Value> = self
             .params
@@ -1176,6 +1176,10 @@ impl Command {
             schema["dependentRequired"] = json!({"x_nm":["y_nm"], "y_nm":["x_nm"]});
         }
         if self.id == RESHAPE_TRACKS {
+            schema["allOf"] = json!(["allow_copper_collisions", "allow_clearance_violations"].map(|flag| json!({
+                "if": {"required": [flag], "properties": {(flag): {"const": true}}},
+                "then": {"required": ["mode"], "properties": {"mode": {"const": "highlight"}}}
+            })));
             schema["if"] = json!({"required":["mode"]});
             schema["then"] = json!({"properties":{"tracks":{"maxItems":board::track::MAX_PATH_POINTS}}});
         }
@@ -2734,7 +2738,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: RESHAPE_TRACKS,
         title: "Reshape Tracks",
-        summary: "Set new start and end points for addressed track segments in one undo step, keeping layers and widths. Refused if a segment would collapse or reshaped copper would join two different nets.",
+        summary: "Set new start and end points for addressed track segments in one undo step, keeping layers and widths. A segment cannot collapse. Shorts are refused unless a connected highlight drag explicitly allows copper collisions.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -2747,7 +2751,7 @@ const CATALOG: &[Command] = &[
             Param {
                 name: "allow_copper_collisions",
                 required: false,
-                summary: "In a connected highlight drag, report copper clearance violations and overlaps as warnings, including shorts",
+                summary: "Permit clearance violations and copper overlaps, including shorts, in a connected highlight drag. Use pcb.check_design after placement for collision details.",
                 kind: ParamKind::Flag,
             },
             Param {

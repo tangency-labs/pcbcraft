@@ -105,7 +105,7 @@ pub(crate) fn drag_source(tracks: &[Track], id: Uuid) -> Result<&Track, CommandE
         .map_err(|_| CommandError::InvalidParams("Unknown dragged track.".into()))
 }
 
-/// Identify the middle drag span by its original direction, even when one
+/// Identify the drag span by its alignment with the original segment, even when one
 /// connector has an extra elbow because the pickup is off center.
 pub(crate) fn dragged_span(track: &Track, points: &[Point]) -> usize {
     let dx = (track.end.x_nm - track.start.x_nm) as f64;
@@ -1676,7 +1676,9 @@ fn route_addition(project: &Project, params: &Value) -> Result<RouteAddition, Co
     Ok(RouteAddition { layer, points, changes })
 }
 
-/// Edit a private candidate without publishing. Refuse inevitable count overflow before
+/// Return an unpublished candidate and its fragment-to-source mapping. A reshape row with
+/// bends leaves the original segment in place until `changes` supplies its replacement path.
+/// Refuse inevitable count overflow before
 /// resolving source-contact defaults (which may build connectivity) or allocating identities.
 /// Preparation validates final membership and explicit hard limits before publication.
 fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Option<&replacements::Changes>) -> Result<CandidateEdit, CommandError> {

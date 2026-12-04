@@ -229,9 +229,10 @@ edit before changing its policy.
   highlights. Release there to place the displayed bend.
 
 Release a held drag on the canvas or click to finish a **D** drag. PCBcraft
-validates the release position even if the pointer moves while the mouse button is
-down. When a lock or fixed connection prevents placement, the drag ends and the
-status bar reports the reason. Each placement is one undo step. Esc cancels, and **M** translates the selection.
+uses the release position and any Ctrl held at release to determine where the
+track may land. When a lock or fixed connection prevents placement, the drag
+ends and the status bar reports the reason. Each placement is one undo step.
+Esc cancels, and **M** translates the selection.
 
 Both drag Shove modes can leave pours enabled, as can Highlight collisions,
 Free drag and Stop at clearance. An eligible signal via and its attached tracks
@@ -389,9 +390,10 @@ A locked follower on an inner layer pins the via. Pads, mid-segment via contacts
 and contacts with another via also pin it. The track solver can still route
 around pinned copper. **Shove tracks** keeps vias fixed.
 
-With either shove policy selected, press **D** over a segment and drag it.
+In **Layout → Router Settings**, choose **Shove** or **Shove through vias** under
+**Dragging existing tracks**, then press **D** over a segment and drag it.
 The selected segment and its stretching neighbors act as the incoming copper.
-The solver pushes obstructing tracks and, with **Shove tracks and vias**, can
+The solver pushes obstructing tracks and, with **Shove through vias**, can
 move obstructing vias. A click commits the complete validated drag in one
 revision. Escape discards the preview. The command refuses a drag that would
 drop a protected connection or move locked copper.
@@ -401,14 +403,16 @@ For MCP, use `pcb.plan_route` with `mode: "shove_vias"`. Pass both the returned
 `expected_revision`. Each via move names the existing `via` UUID and its new
 `at` point. The replacement paths include the tracks that follow the via.
 `pcb.reshape_tracks` accepts `mode: "highlight"`, `"walkaround"`, `"shove"`, or `"shove_vias"` and requires
-`expected_revision` in either mode. Supply the new ends of the connected
+`expected_revision` in every mode. Supply the new ends of the connected
 segments being dragged in `tracks`, starting with the selected segment. An optional
 `bends` array lists intermediate points in order from `start` to `end`.
 The command plans the neighboring displacements during its normal copper
 preparation and validates them before publication.
 With `mode: "highlight"`, `allow_clearance_violations: true` places the
-requested reshape when copper clearance is the only violation. Copper overlaps still block placement. DRC continues
-to use the board's authored rules.
+requested reshape when copper clearance is the only violation. To also allow
+overlapping copper, including shorts, set `allow_copper_collisions: true`. Both
+overrides require Highlight mode. To inspect the violations an edit creates,
+run `pcb.check_design` against the board’s authored rules after placement.
 
 This slice covers through vias hit by the incoming geometry and up to 256
 directly dragged segments on one layer. When placing a new route, the solver keeps vias fixed while

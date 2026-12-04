@@ -4,6 +4,8 @@ use crate::board::{
     clearance::ObjectKind,
     track::{Ends, replacements::retained_joint},
 };
+use pcbcraft_geometry::planar::Regions;
+use std::collections::btree_map::Entry;
 
 /// A sparse set of source contours translated before the track cascade.
 /// Every follower remains a single segment with the original identity.
@@ -14,31 +16,38 @@ pub(super) struct Motion {
     vias: Vec<ViaMove>,
 }
 
-/// Pin a via that could already connect to a pour of its own net. Foreign
-/// pours clear around displaced copper on refill. Resolve fill-net identities
-/// lazily and share them across the vias hit by this drag.
-async fn via_contacts_pour(
-    view: crate::board::view::BoardView<'_>,
-    via: &Object,
-    memberships: &mut Option<BTreeMap<usize, Option<Uuid>>>,
-) -> Result<bool, CommandError> {
-    let [index] = via.intended_nets.as_slice() else { return Ok(false) };
-    if !crate::board::route::has_enabled_zone_pours(view) {
-        return Ok(false);
-    }
-    let memberships = match memberships {
-        Some(cached) => cached,
-        None => memberships.insert(crate::board::fill::persistent_memberships(view).map_err(CommandError::Unavailable)?),
-    };
-    let Some(Some(net)) = memberships.get(index) else { return Ok(false) };
-    for zone in view.zones().iter().filter(|zone| zone.net == *net) {
-        super::super::search::yield_unit().await;
-        let region = crate::board::fill::zone_material(zone).map_err(CommandError::Unavailable)?;
-        if crate::board::fill::intersects_copper(&region, &via.contour, 0).map_err(CommandError::Unavailable)? {
-            return Ok(true);
+/// Lazy authored pour geometry and memberships for one immutable solve.
+#[derive(Default)]
+struct ViaPours {
+    memberships: Option<BTreeMap<usize, Option<Uuid>>>,
+    material: BTreeMap<Uuid, Regions>,
+}
+
+impl ViaPours {
+    /// Pin vias that could connect to an enabled pour of their own net.
+    /// Foreign pours clear around displaced copper on refill.
+    async fn contacts(&mut self, view: crate::board::view::BoardView<'_>, via: &Object) -> Result<bool, CommandError> {
+        let [index] = via.intended_nets.as_slice() else { return Ok(false) };
+        if !crate::board::route::has_enabled_zone_pours(view) {
+            return Ok(false);
         }
+        let memberships = match &mut self.memberships {
+            Some(cached) => cached,
+            None => self.memberships.insert(crate::board::fill::persistent_memberships(view).map_err(CommandError::Unavailable)?),
+        };
+        let Some(Some(net)) = memberships.get(index) else { return Ok(false) };
+        for zone in view.zones().iter().filter(|zone| zone.net == *net) {
+            super::super::search::yield_unit().await;
+            let region = match self.material.entry(zone.id) {
+                Entry::Occupied(cached) => cached.into_mut(),
+                Entry::Vacant(entry) => entry.insert(crate::board::fill::zone_material(zone).map_err(CommandError::Unavailable)?),
+            };
+            if crate::board::fill::intersects_copper(region, &via.contour, 0).map_err(CommandError::Unavailable)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
-    Ok(false)
 }
 
 impl Motion {
@@ -81,7 +90,7 @@ impl Motion {
             return Ok(result);
         }
 
-        let mut zone_memberships = None;
+        let mut pours = ViaPours::default();
         for (shape, layers) in route {
             super::super::search::yield_unit().await;
             let candidates = query.candidates(shape, layers)?;
@@ -115,7 +124,7 @@ impl Motion {
                     continue;
                 }
                 let item = &query.objects()[i];
-                if via_contacts_pour(view, item, &mut zone_memberships).await? {
+                if pours.contacts(view, item).await? {
                     continue;
                 }
                 let mut attached = Vec::new();
@@ -692,6 +701,44 @@ fn fixed_drag_plan(replacements: Vec<Replacement>, probes: usize) -> Plan {
 mod tests {
     use super::*;
     use std::task::{Context, Poll, Waker};
+
+    /// Several vias on one net share the same cached authored zone material.
+    /// A via fully inside a cutout is clear, while a cap overlapping the outer
+    /// edge still makes contact even with its center outside the zone.
+    #[test]
+    fn same_net_via_checks_reuse_authored_zone_material() {
+        use crate::board::track::tests::{copper_layers, routed_fixture, view};
+        let mut session = routed_fixture();
+        let layer = copper_layers(&session)[0];
+        let anchor = session.snapshot().unwrap().inspect_net_registry().unwrap()["nets"][0]["anchor"].clone();
+        let target = json!({"kind":"derived","anchor":anchor});
+        let p = |x_nm, y_nm| Point { x_nm, y_nm };
+        let (far, cutout, edge) = (p(45_000_000, 45_000_000), p(35_000_000, 35_000_000), p(40_100_000, 35_000_000));
+        for at in [far, cutout, edge] {
+            session.apply(crate::ADD_VIA, &json!({"at":at,"target":target,"expected_revision":session.revision()})).unwrap();
+        }
+        let exterior = [p(30_000_000, 30_000_000), p(40_000_000, 30_000_000), p(40_000_000, 40_000_000), p(30_000_000, 40_000_000)];
+        let hole = [p(34_000_000, 34_000_000), p(34_000_000, 36_000_000), p(36_000_000, 36_000_000), p(36_000_000, 34_000_000)];
+        session
+            .apply(
+                crate::board::zones::ADD_ZONE,
+                &json!({"layer":layer,"target":target,"points":exterior,"holes":[hole],"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let view = view(&session);
+        let query = session.clearance_query_with_rules(view.target, &json!({})).unwrap();
+        let mut pours = ViaPours::default();
+        let mut context = Context::from_waker(Waker::noop());
+        for (at, expected) in [(far, false), (cutout, false), (edge, true)] {
+            let via = query.objects().iter().find(|object| object.kind == ObjectKind::Via && object.at == at).unwrap();
+            {
+                let mut probe = std::pin::pin!(pours.contacts(view, via));
+                assert!(matches!(probe.as_mut().poll(&mut context), Poll::Pending));
+                assert_eq!(probe.as_mut().poll(&mut context).map(Result::unwrap), Poll::Ready(expected));
+            }
+            assert_eq!(pours.material.keys().copied().collect::<Vec<_>>(), [view.zones()[0].id]);
+        }
+    }
 
     /// A fixed via blocks the optional return shortcut. The fallback must keep
     /// both the primary return and the follower reservation in their old order.

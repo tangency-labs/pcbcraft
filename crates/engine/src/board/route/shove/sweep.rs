@@ -5,8 +5,8 @@ use crate::board::{
     track::{Ends, Track},
 };
 
-/// Test the original-to-landing sweep of each linearly moving span against
-/// the captured rail index, then account for rail motion in the same plan.
+/// Test the original-to-landing copper sweep of each linearly moving span
+/// against the captured rails, then account for rail motion in the same plan.
 /// The check starts from the gesture pickup even after earlier previews.
 pub(super) async fn obstruction(
     query: &ClearanceQuery,
@@ -24,8 +24,9 @@ pub(super) async fn obstruction(
         let points = row.points();
         let points = paths.get(&row.track).copied().unwrap_or(&points);
         let leg = crate::board::track::dragged_span(track, points);
-        let Some(sweep) = span_sweep([track.start, track.end], [points[leg], points[leg + 1]]) else { continue };
-        let original = Contour::capsule(track.start, track.end, track.width_nm as f64 / 2.);
+        let radius = track.width_nm as f64 / 2.;
+        let Some(sweep) = span_sweep([track.start, track.end], [points[leg], points[leg + 1]], radius) else { continue };
+        let original = Contour::capsule(track.start, track.end, radius);
         for index in query.candidates(&sweep, &[track.layer])? {
             super::search::yield_unit().await;
             remaining =
@@ -34,15 +35,16 @@ pub(super) async fn obstruction(
             if obstacle.kind != ObjectKind::Track || pickup.islands.contains(&obstacle.island) {
                 continue;
             }
-            let Some([a, b]) = obstacle.contour.track_centerline() else { continue };
-            if !sweep.touches(&Contour::capsule(a, b, 0.)) || original.touches(&obstacle.contour) {
+            if obstacle.contour.track_centerline().is_none() || !sweep.touches(&obstacle.contour) || original.touches(&obstacle.contour) {
                 continue;
             }
             let Ok(id) = Uuid::parse_str(&obstacle.name) else { continue };
             if dragged.contains(&id) {
                 continue;
             }
-            let moved_clear = paths.get(&id).is_some_and(|path| path.windows(2).all(|leg| !sweep.touches(&Contour::capsule(leg[0], leg[1], 0.))));
+            let moved_clear = paths
+                .get(&id)
+                .is_some_and(|path| path.windows(2).all(|leg| !sweep.touches(&Contour::capsule(leg[0], leg[1], obstacle.contour.radius))));
             if !moved_clear {
                 return Ok(Some(obstacle.name.clone()));
             }
@@ -52,10 +54,11 @@ pub(super) async fn obstruction(
 }
 
 /// A segment whose ends move linearly covers the convex area bounded by its
-/// initial and final spans and its endpoint trajectories. A fixed end reduces
-/// that area to a triangle. Collinear motion can extend the original interval.
+/// initial and final spans and its endpoint trajectories, expanded by the
+/// trace radius. A fixed end gives a triangle, and collinear motion can extend
+/// the original interval.
 /// Skip folding trajectories, which do not have one simple swept boundary.
-fn span_sweep([a, b]: [Point; 2], [c, d]: [Point; 2]) -> Option<Contour> {
+fn span_sweep([a, b]: [Point; 2], [c, d]: [Point; 2], radius: f64) -> Option<Contour> {
     let mut boundary = [a, b, d, c];
     let turn = |p: Point, q: Point, r: Point| {
         let (px, py) = (i128::from(p.x_nm), i128::from(p.y_nm));
@@ -66,7 +69,7 @@ fn span_sweep([a, b]: [Point; 2], [c, d]: [Point; 2]) -> Option<Contour> {
         let order = |point: &Point| (point.x_nm, point.y_nm);
         boundary.sort_unstable_by_key(order);
         let [first, _, _, last] = boundary;
-        return (![a, b].contains(&first) || ![a, b].contains(&last)).then(|| Contour::capsule(first, last, 0.));
+        return (![a, b].contains(&first) || ![a, b].contains(&last)).then(|| Contour::capsule(first, last, radius));
     };
     let side = turns[corner];
     if turns.iter().any(|&turn| turn != 0 && turn != side) {
@@ -75,7 +78,9 @@ fn span_sweep([a, b]: [Point; 2], [c, d]: [Point; 2]) -> Option<Contour> {
     // The inline contour uses its first corner to distinguish a polygon
     // from a line. Start at a nondegenerate corner of a pivot triangle.
     boundary.rotate_left((corner + 1) % 4);
-    Some(Contour::quadrilateral(boundary))
+    let mut contour = Contour::quadrilateral(boundary);
+    contour.radius = radius;
+    Some(contour)
 }
 
 #[cfg(test)]
@@ -89,19 +94,19 @@ mod tests {
         let p = |x_nm, y_nm| Point { x_nm, y_nm };
         let touches = |area: &Contour, point| area.touches(&Contour::capsule(point, point, 0.));
         let baseline = [p(0, 0), p(10, 0)];
-        let pivot = span_sweep(baseline, [p(0, 0), p(10, 10)]).unwrap();
+        let pivot = span_sweep(baseline, [p(0, 0), p(10, 10)], 0.).unwrap();
         assert!(touches(&pivot, p(8, 4)));
         assert!(!touches(&pivot, p(2, 4)));
-        let pivot = span_sweep(baseline, [p(0, 10), p(10, 0)]).unwrap();
+        let pivot = span_sweep(baseline, [p(0, 10), p(10, 0)], 0.).unwrap();
         assert!(touches(&pivot, p(2, 4)));
         assert!(!touches(&pivot, p(8, 4)));
-        let rotation = span_sweep(baseline, [p(0, 5), p(10, 10)]).unwrap();
+        let rotation = span_sweep(baseline, [p(0, 5), p(10, 10)], 0.).unwrap();
         assert!(touches(&rotation, p(4, 4)));
         assert!(!touches(&rotation, p(5, 8)));
-        assert!(span_sweep(baseline, [p(0, 5), p(10, -5)]).is_none());
-        let along = span_sweep(baseline, [p(2, 0), p(12, 0)]).unwrap();
+        assert!(span_sweep(baseline, [p(0, 5), p(10, -5)], 0.).is_none());
+        let along = span_sweep(baseline, [p(2, 0), p(12, 0)], 0.).unwrap();
         assert!(along.touches(&Contour::capsule(p(11, -5), p(11, 5), 0.)));
         assert!(!touches(&along, p(11, 1)));
-        assert!(span_sweep(baseline, [p(2, 0), p(8, 0)]).is_none());
+        assert!(span_sweep(baseline, [p(2, 0), p(8, 0)], 0.).is_none());
     }
 }

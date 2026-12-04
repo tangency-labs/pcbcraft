@@ -8,7 +8,9 @@ use crate::board::{
 use std::sync::{Arc, Mutex, TryLockError};
 
 mod shove_cursor;
+mod stop_cursor;
 pub use shove_cursor::{ShoveCursor, ShoveLanding};
+pub use stop_cursor::{StopCursor, StopLanding};
 
 /// Whether an existing shared command can use copper preparation; no new router policy is implied.
 pub fn is_copper_edit(command: &str) -> bool {
@@ -69,6 +71,7 @@ impl CopperPreparation {
 /// by a client boolean; publication consumes this value and rechecks current source authority.
 pub struct PreparedCopperEdit {
     shove_landing: Option<ShoveLanding>,
+    stop_landing: Option<StopLanding>,
     displacements: Option<replacements::Changes>,
     clearance_collisions: BTreeSet<String>,
     source: Source,
@@ -86,6 +89,10 @@ impl PreparedCopperEdit {
     /// Position and dragged legs of a shove that stopped short of the requested cursor.
     pub fn shove_landing(&self) -> Option<&ShoveLanding> {
         self.shove_landing.as_ref()
+    }
+    /// Last verified offset and paths along the captured Stop sweep.
+    pub fn stop_landing(&self) -> Option<&StopLanding> {
+        self.stop_landing.as_ref()
     }
     /// Return displaced neighbors for a fully validated D-drag preview.
     pub fn drag_replacements(&self) -> &[replacements::Replacement] {
@@ -123,6 +130,7 @@ impl PreparedCopperEdit {
 /// command. Dropping unfinished work never changes the source project, revision or history.
 pub struct CopperEditJob {
     cursor: Option<Box<shove_cursor::Search>>,
+    stop: Option<Box<stop_cursor::Search>>,
     context: CopperPreparation,
     defer_net_reconciliation: bool,
     command: &'static str,
@@ -264,6 +272,7 @@ impl Session {
             command == RESHAPE_TRACKS && matches!(params.get("mode").and_then(Value::as_str), Some("highlight" | "shove" | "shove_vias"));
         CopperEditJob {
             cursor: None,
+            stop: None,
             context: context.clone(),
             defer_net_reconciliation,
             command,
@@ -359,6 +368,7 @@ impl CopperEditJob {
         self.phase = 5;
         self.result = Some(Ok(PreparedCopperEdit {
             shove_landing: None,
+            stop_landing: None,
             displacements: None,
             clearance_collisions: BTreeSet::new(),
             source: source.clone(),
@@ -445,6 +455,9 @@ impl CopperEditJob {
         if budget == 0 {
             return false;
         }
+        if let Some(search) = self.stop.take() {
+            return search.step(self, budget);
+        }
         let done = match self.advance(budget) {
             Ok(done) => done,
             Err(error) => {
@@ -486,6 +499,7 @@ impl CopperEditJob {
             self.replacement_validation.as_mut().map_or_else(BTreeSet::new, replacements::Validation::take_clearance_collisions);
         self.result = Some(Ok(PreparedCopperEdit {
             shove_landing: None,
+            stop_landing: None,
             displacements: if self.command == RESHAPE_TRACKS { self.displacements.take() } else { None },
             clearance_collisions,
             source: self.context.source.clone(),
@@ -602,6 +616,7 @@ impl CopperEditJob {
                     self.phase = 5;
                     self.result = Some(Ok(PreparedCopperEdit {
                         shove_landing: None,
+                        stop_landing: None,
                         displacements: None,
                         clearance_collisions: BTreeSet::new(),
                         source: self.context.source.clone(),
@@ -849,6 +864,7 @@ impl CopperEditJob {
     fn finish_pitch(&mut self) {
         self.result = Some(Ok(PreparedCopperEdit {
             shove_landing: None,
+            stop_landing: None,
             displacements: None,
             clearance_collisions: BTreeSet::new(),
             source: self.context.source.clone(),

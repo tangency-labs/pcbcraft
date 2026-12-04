@@ -10,8 +10,9 @@ use std::{
 };
 
 /// One original segment replaced by a connected path of the same width and layer. The
-/// first resulting segment retains the original UUID, or the middle for a bent drag.
-/// Other segments receive fresh UUIDs.
+/// original UUID stays with the first leg of an ordinary replacement. For a bent drag
+/// it stays with the leg most closely aligned with the original segment, preferring the
+/// longer leg when angular scores tie. Other legs receive fresh UUIDs.
 /// Ordinary degree-two joins may move together; final validation independently preserves
 /// trace continuity, free ends, branches and fixed pad/via/lock contacts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -79,10 +79,24 @@ struct SlideCorner {
 }
 
 impl TrackDrag {
+    /// The narrowest selected track bounds Stop's probe spacing.
+    pub(in crate::board) fn minimum_width_nm(&self) -> i64 {
+        self.members.iter().map(|(track, _, _)| track.width_nm).min().unwrap_or(1)
+    }
+
+    /// A lone unanchored track without neighbors moves by pure translation at every offset.
+    pub(in crate::board) fn isolated_track(&self) -> Option<&Track> {
+        match self.members.as_slice() {
+            [(track, neighbors, [false, false])] if neighbors.is_empty() && !track.locked => Some(track),
+            _ => None,
+        }
+    }
+
     /// Return source-owned paths for the current drag. An octilinear segment can slide
     /// at ordinary corners or insert returns to its fixed contacts while keeping the
     /// translated pickup on its span. Compound selections retain their endpoint motion
     /// and can add a return on an unselected octilinear boundary leg.
+    /// A landing outside the board coordinate range is rejected.
     pub fn paths_at(&self, offset: (i64, i64), slide: bool, pickup: Point) -> Result<Vec<Replacement>, CommandError> {
         if offset == (0, 0) {
             return Ok(Vec::new());
@@ -100,6 +114,9 @@ impl TrackDrag {
             return Ok(paths);
         }
         let ends = if slide { self.slide(offset)? } else { self.at(offset)? };
+        if !ends.iter().all(|(_, start, end)| [start, end].into_iter().all(crate::wire::valid_point)) {
+            return Err(invalid("This drag cannot keep the track ends within the board coordinate range."));
+        }
         if self.members.len() > 1 && ends.iter().any(|&(_, start, end)| !Posture::Diagonal.allows(start, end)) {
             return Ok(self.group_paths(ends));
         }
@@ -147,6 +164,7 @@ impl TrackDrag {
     }
 
     /// Keep the grabbed segment first so the shove solver uses its direction.
+    /// A fixed copper contact on one selected endpoint anchors its entire same-layer joint.
     pub fn capture(view: crate::board::view::BoardView<'_>, selected: &BTreeSet<Uuid>, grabbed: Uuid) -> Result<Self, CommandError> {
         let tracks = view.tracks();
         let lands: Vec<_> = crate::board::track::lands(view).into_iter().map(|land| (land.contour(), land.layers)).collect();
@@ -170,19 +188,31 @@ impl TrackDrag {
             .collect();
         let index = members.iter().position(|(t, _, _)| t.id == grabbed).ok_or_else(|| invalid("Unknown dragged track."))?;
         members.swap(0, index);
-        let mut incidence = BTreeMap::<_, usize>::new();
-        for (track, _, _) in &members {
-            for p in [track.start, track.end] {
-                *incidence.entry((p.x_nm, p.y_nm)).or_default() += 1;
+        let joint_key = |layer, p: Point| (layer, p.x_nm, p.y_nm);
+        let mut joints = BTreeMap::<_, (usize, bool)>::new();
+        for (track, _, anchors) in &members {
+            for (point, anchored) in [track.start, track.end].into_iter().zip(anchors) {
+                let (count, fixed) = joints.entry(joint_key(track.layer, point)).or_default();
+                *count += 1;
+                *fixed |= *anchored;
+            }
+        }
+        for (track, neighbors, _) in &members {
+            for point in [track.start, track.end] {
+                let (count, fixed) = joints.entry(joint_key(track.layer, point)).or_default();
+                if *count > 1 && !*fixed {
+                    *fixed = super::segment::end_held_by(track, point, neighbors.iter());
+                }
             }
         }
         let mut corners = Vec::new();
-        for (track, neighbors, anchored) in &members {
+        for (track, neighbors, anchored) in &mut members {
+            *anchored = [track.start, track.end].map(|point| joints[&joint_key(track.layer, point)].1);
             if anchored.contains(&true) {
                 continue;
             }
             for (end, joint, run) in [(false, track.start, track.end), (true, track.end, track.start)] {
-                if incidence[&(joint.x_nm, joint.y_nm)] != 1 {
+                if joints[&joint_key(track.layer, joint)].0 != 1 {
                     continue;
                 }
                 let mut attached = neighbors.iter().filter(|n| n.start == joint || n.end == joint);
@@ -207,16 +237,16 @@ impl TrackDrag {
     }
 
     /// Slide a connected run in a crowded channel by keeping the adjoining
-    /// straight legs on their original lines. Attached ends on pads, branches,
-    /// and near-parallel junctions retain their ordinary drag constraints.
+    /// straight legs on their original lines. Ordinary endpoint motion still
+    /// applies to anchored ends, near-parallel junctions and overflowing intersections.
     pub fn slide(&self, offset: (i64, i64)) -> Result<Vec<(Uuid, Point, Point)>, CommandError> {
         let mut ends = self.at(offset)?;
         let indices: BTreeMap<_, _> = ends.iter().enumerate().map(|(i, t)| (t.0, i)).collect();
         for corner in &self.corners {
+            let Some(expected) = checked_shift(corner.joint, offset) else { continue };
             let Some(point) = slide_joint(corner.joint, corner.run, corner.other, offset) else { continue };
             let [(track, at_end), (neighbor, other_end)] = corner.ends;
             let (Some(&i), Some(&j)) = (indices.get(&track), indices.get(&neighbor)) else { continue };
-            let expected = Point { x_nm: corner.joint.x_nm + offset.0, y_nm: corner.joint.y_nm + offset.1 };
             if (if at_end { ends[i].2 } else { ends[i].1 }) != expected || (if other_end { ends[j].2 } else { ends[j].1 }) != expected {
                 continue;
             }
@@ -440,6 +470,9 @@ fn anchored_path(track: &Track, (x, y): (i64, i64), pickup: Point, clearance_nm:
     };
     let front = translated(track.start, lead.min(length * station));
     let back = translated(track.end, -lead.min(length * (1. - station)));
+    if ![front, back].iter().all(crate::wire::valid_point) {
+        return Err(invalid("This offset cannot keep a bounded middle span between the fixed track ends."));
+    }
     let mut points = if Posture::Diagonal.allows(track.start, track.end) {
         let mut points = elbow(track.start, front, Posture::Diagonal, false);
         points.extend(elbow(back, track.end, Posture::Diagonal, true));
@@ -454,8 +487,13 @@ fn anchored_path(track: &Track, (x, y): (i64, i64), pickup: Point, clearance_nm:
     Ok(Some(points))
 }
 
-/// Intersect the offset run with the original adjoining line. Refuse
-/// nearly parallel lines whose intersection would jump far past the pointer.
+/// Translate a point only when both coordinates remain representable.
+fn checked_shift(point: Point, (x, y): (i64, i64)) -> Option<Point> {
+    Some(Point { x_nm: point.x_nm.checked_add(x)?, y_nm: point.y_nm.checked_add(y)? })
+}
+
+/// Intersect the offset run with the original adjoining line. Refuse nearly
+/// parallel lines, intersections past the adjoining end and overflowing coordinates.
 fn slide_joint(joint: Point, run: Point, neighbor: Point, offset: (i64, i64)) -> Option<Point> {
     let direction = ((run.x_nm - joint.x_nm) as f64, (run.y_nm - joint.y_nm) as f64);
     let side = ((neighbor.x_nm - joint.x_nm) as f64, (neighbor.y_nm - joint.y_nm) as f64);
@@ -468,7 +506,9 @@ fn slide_joint(joint: Point, run: Point, neighbor: Point, offset: (i64, i64)) ->
     if along >= 1. {
         return None;
     }
-    Some(Point { x_nm: joint.x_nm + (along * side.0).round() as i64, y_nm: joint.y_nm + (along * side.1).round() as i64 })
+    let x = i64::try_from((along * side.0).round() as i128).ok()?;
+    let y = i64::try_from((along * side.1).round() as i128).ok()?;
+    checked_shift(joint, (x, y))
 }
 
 impl MovePlan {

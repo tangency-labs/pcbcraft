@@ -40,6 +40,13 @@ fn touches(p: Point, width_nm: i64, track: &Track) -> bool {
     track_projection(p, track).1 <= (width_nm + track.width_nm) as f64 / 2.
 }
 
+/// Hold an end that meets the middle of a same-layer neighbor. A neighbor
+/// with an endpoint touching the dragged copper follows the drag instead.
+pub(super) fn end_held_by<'a>(dragged: &Track, p: Point, mut neighbors: impl Iterator<Item = &'a Track>) -> bool {
+    neighbors
+        .any(|other| touches(p, dragged.width_nm, other) && ![other.start, other.end].into_iter().any(|end| touches(end, other.width_nm, dragged)))
+}
+
 /// New ends for a segment drag of `track` by `offset`, listing only tracks that change.
 ///
 /// The dragged segment moves by `offset`, except that an end meeting the middle of another
@@ -51,6 +58,9 @@ pub fn dragged_ends<'a>(dragged: &Track, tracks: impl Iterator<Item = &'a Track>
     dragged_ends_with_anchors(dragged, tracks, offset, [false; 2])
 }
 
+/// Honor explicit anchors as well as junctions on the board. If neither end moves,
+/// return an empty list. Otherwise the dragged segment comes first, followed by
+/// the followers whose endpoints change, in input order.
 pub(super) fn dragged_ends_with_anchors<'a>(
     dragged: &Track,
     tracks: impl Iterator<Item = &'a Track>,
@@ -58,10 +68,7 @@ pub(super) fn dragged_ends_with_anchors<'a>(
     anchors: [bool; 2],
 ) -> Vec<(Uuid, Point, Point)> {
     let others: Vec<&Track> = tracks.filter(|t| t.id != dragged.id && t.layer == dragged.layer).collect();
-    // Ends of other tracks that touch the dragged segment stretch with it rather than hold it.
-    let attached = |other: &Track| touches(other.start, other.width_nm, dragged) || touches(other.end, other.width_nm, dragged);
-    let held = |p: Point| others.iter().any(|other| !attached(other) && touches(p, dragged.width_nm, other));
-    let shift = |p: Point, anchored: bool| if anchored || held(p) { (0, 0) } else { offset };
+    let shift = |p: Point, anchored: bool| if anchored || end_held_by(dragged, p, others.iter().copied()) { (0, 0) } else { offset };
     let (from, to) = (shift(dragged.start, anchors[0]), shift(dragged.end, anchors[1]));
     if (from, to) == ((0, 0), (0, 0)) {
         return Vec::new();

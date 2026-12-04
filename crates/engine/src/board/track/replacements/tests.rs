@@ -156,6 +156,10 @@ fn padstack_track_drag_after_removing_pours_preserves_contact() {
     .unwrap();
     let board = view(&s);
     let copper = board.copper().unwrap();
+    for (id, expected) in [(dragged, (new_joint, offset(5_000_000, -5_000_000))), (follower, (center, new_joint))] {
+        let track = board.tracks().iter().find(|track| track.id == id).unwrap();
+        assert_eq!((track.start, track.end), expected);
+    }
     assert_eq!(copper.tracks[&dragged], copper.pads[&key]);
     assert_eq!(copper.tracks[&follower], copper.pads[&key]);
     assert_eq!(board.zones(), zones);

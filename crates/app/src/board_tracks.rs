@@ -2,7 +2,7 @@
 use crate::{
     board_appearance::{Appearance, CopperFocus, RouteContact},
     board_drawing::Command,
-    canvas_camera::{Camera, pointer_release},
+    canvas_camera::{Camera, pointer_release_with_modifiers},
     editor_view::ViewInput,
 };
 use egui::{PointerButton, Pos2, Rect, Response, Ui};
@@ -381,8 +381,8 @@ impl State {
             self.planning
                 .collisions()
                 .or_else(|| (self.planning.validation_current() && !self.preparation.collisions.is_empty()).then_some(&self.preparation.collisions))
-        } else if let Some(stop) = self.segment.as_ref().and_then(|drag| drag.stop.as_ref()).filter(|s| !s.blockers.is_empty()) {
-            Some(&stop.blockers)
+        } else if let Some(stop) = self.segment.as_ref().and_then(|drag| drag.stop.as_ref()) {
+            (!stop.blockers.is_empty()).then_some(&stop.blockers)
         } else if let Some(drag) = &self.segment
             && drag.shoving()
             && self.preparation.refusal().is_none()
@@ -405,6 +405,9 @@ impl State {
     /// The visible gesture owns both its replacement tracks and moved via centers. A final
     /// route keeps its captured displacements until its single copper edit is published.
     pub(super) fn displacements(&self) -> (&[Replacement], &[ViaMove]) {
+        if let Some(stop) = self.segment.as_ref().and_then(|drag| drag.stop.as_ref()) {
+            return (&stop.paths, &[]);
+        }
         if let Some(drag) = &self.segment
             && (drag.shoving() || (!self.preparation.ready() || drag.drop.is_some()) && !drag.paths.is_empty())
         {
@@ -1421,10 +1424,7 @@ pub(super) fn interact(
                 last_clear: (0, 0),
                 boundary: None,
                 drop: None,
-                stop: (state.drag_policy == DragPolicy::Stop).then(|| {
-                    let width = tracks.iter().filter(|t| state.selected.contains(&t.id)).map(|t| t.width_nm).min().unwrap_or(DEFAULT_WIDTH_NM);
-                    ClearanceStop::new(width)
-                }),
+                stop: (state.drag_policy == DragPolicy::Stop).then(ClearanceStop::default),
                 preview: DragPreview::default(),
                 pickup: camera.unsnapped(origin, rect),
                 path_error: None,
@@ -1440,17 +1440,18 @@ pub(super) fn interact(
         // release. It still belongs to this canvas and uses the released coordinate.
         let primary = PointerButton::Primary;
         let placed_by_mouse = response.clicked_by(primary) || response.drag_stopped_by(primary);
-        let release = if segment.held || placed_by_mouse { pointer_release(response, primary) } else { None };
-        let offset = release.or(pointer).filter(|_| !segment.placing).map_or_else(
+        let release = if segment.held || placed_by_mouse { pointer_release_with_modifiers(response, primary) } else { None };
+        let target = release.or_else(|| pointer.map(|position| (position, ui.input(|i| i.modifiers))));
+        let offset = target.filter(|_| !segment.placing).map_or_else(
             || segment.stop.as_ref().map_or(segment.offset, |stop| stop.target),
-            |pointer| {
-                let at = grid_target(pointer, camera, rect, !segment.free && !segment.slide && !ui.input(|i| i.modifiers.ctrl));
+            |(pointer, modifiers)| {
+                let at = grid_target(pointer, camera, rect, !segment.free && !segment.slide && !modifiers.ctrl);
                 (at.x_nm - segment.anchor.x_nm, at.y_nm - segment.anchor.y_nm)
             },
         );
         let released = release.is_some();
         let lost_pointer = segment.held && !released && !ui.input(|input| input.pointer.primary_down());
-        let release_over_canvas = release.is_some_and(|position| {
+        let release_over_canvas = release.is_some_and(|(position, _)| {
             let ctx = &response.ctx;
             let global = ctx.layer_transform_to_global(response.layer_id).map_or(position, |transform| transform * position);
             response.interact_rect.contains(position) && ctx.layer_id_at(global) == Some(response.layer_id)
@@ -1461,16 +1462,37 @@ pub(super) fn interact(
             return out;
         }
         let drop_requested = !segment.placing && (released || !segment.held && response.clicked_by(primary));
+        let sizes = (state.width_nm, state.via_diameter_nm, state.via_drill_nm);
+        if segment.stop.is_some() {
+            match segment.update_stop(&mut state.preparation, view.target, sizes, offset, drop_requested) {
+                Ok(false) => {}
+                Ok(true) if state.preparation.committing() => {
+                    state.committed_paths = segment.stop.take().map_or_else(Vec::new, |stop| stop.paths);
+                    state.segment = None;
+                }
+                result => {
+                    out.error = result.err();
+                    state.segment = None;
+                    state.preparation.cancel();
+                }
+            }
+            return out;
+        }
         let shove = segment.shoving();
+        // A latched drop keeps its offset even when a ribbon size change invalidates
+        // the request. Reprepare that offset just as we would a new pointer target.
+        let needs_shove_preview = shove && !segment.paths.is_empty() && !state.preparation.requested_with_sizes(sizes);
         if shove {
-            segment.show_prepared_shove(&state.preparation);
+            if !needs_shove_preview {
+                segment.show_prepared_shove(&state.preparation);
+            }
         } else if (offset != segment.offset || drop_requested) && state.preparation.ready() && !segment.placing {
             let (paths, vias) = state.preparation.drag_displacements();
             segment.preview.tracks = paths.iter().filter(|r| !segment.paths.iter().any(|path| path.track == r.track)).cloned().collect();
             segment.preview.vias = vias.to_vec();
         }
         if drop_requested {
-            if segment.stop.is_none() && !segment.free && !shove {
+            if !segment.free && !shove {
                 let preview =
                     if offset == segment.offset { segment.paths.clone() } else { segment.paths_at(offset).unwrap_or_else(|_| segment.paths.clone()) };
                 segment.drop = Some(DragDrop::new(offset, preview));
@@ -1482,6 +1504,7 @@ pub(super) fn interact(
         // pointer, while release always validates its own captured position.
         if shove
             && !segment.placing
+            && !needs_shove_preview
             && !segment.paths.is_empty()
             && offset != segment.offset
             && offset != (0, 0)
@@ -1491,16 +1514,16 @@ pub(super) fn interact(
             return out;
         }
         let no_change = segment.paths.is_empty() && segment.path_error.is_none();
-        let ready = state.preparation.ready() || no_change;
-        let refusal = segment.path_error.as_deref().or_else(|| state.preparation.refusal());
+        let ready = !needs_shove_preview && state.preparation.ready() || no_change;
+        let refusal = segment.path_error.as_deref().or_else(|| (!needs_shove_preview).then(|| state.preparation.refusal()).flatten());
         let offset = if segment.placing
-            && (offset == segment.offset || segment.stop.as_ref().is_some_and(|stop| stop.target == offset))
+            && offset == segment.offset
             && (shove || segment.free || state.preparation.collisions.is_empty())
             && let Some(reason) = refusal
         {
             // A refusal without obstacle geometry has no boundary to search. Finish at
             // the verified preview if possible. Free requires the exact requested point.
-            let clear = segment.stop.as_mut().map_or(segment.last_clear, ClearanceStop::finish_at_clear);
+            let clear = segment.last_clear;
             if segment.free || clear == (0, 0) || clear == segment.offset {
                 out.error = Some(reason.to_owned());
                 state.segment = None;
@@ -1511,8 +1534,6 @@ pub(super) fn interact(
             clear
         } else if segment.free || shove {
             offset
-        } else if let Some(stop) = &mut segment.stop {
-            stop.advance(offset, segment.offset, &segment.paths, ready, refusal.is_some(), &state.preparation.collisions)
         } else {
             segment.drop_offset(offset, ready, refusal.is_some())
         };
@@ -1533,10 +1554,8 @@ pub(super) fn interact(
                 })
             };
         }
-        let mut commit = segment.placing
-            && segment.boundary.is_none()
-            && segment.stop.as_ref().is_none_or(|stop| stop.settled)
-            && (segment.paths.is_empty() && segment.path_error.is_none() || !changed && state.preparation.ready());
+        let mut commit =
+            segment.placing && segment.boundary.is_none() && (segment.paths.is_empty() && segment.path_error.is_none() || !changed && ready);
         if commit && let Some(drop) = &mut segment.drop {
             commit = drop.settle(ui, offset, &segment.geometry, segment.slide, segment.pickup);
         }
@@ -1548,15 +1567,12 @@ pub(super) fn interact(
             state.preparation.cancel();
             return out;
         }
-        if commit || changed {
+        if commit || changed || needs_shove_preview {
             if segment.paths.is_empty() {
                 state.preparation.cancel();
                 if shove && segment.path_error.is_none() {
                     segment.preview = DragPreview::default();
                     segment.last_clear = (0, 0);
-                }
-                if changed && segment.stop.is_some() {
-                    ui.ctx().request_repaint();
                 }
             } else {
                 let tracks: Vec<_> = segment
@@ -1574,7 +1590,7 @@ pub(super) fn interact(
                 let mut params = json!({"board":view.target.board,"tracks":tracks,"mode":segment.mode,"expected_revision":segment.source.revision});
                 if segment.free {
                     params["allow_copper_collisions"] = json!(true);
-                } else if segment.mode == Mode::Highlight && segment.stop.is_none() {
+                } else if segment.mode == Mode::Highlight {
                     params["allow_clearance_violations"] = json!(true);
                 }
                 let edit = Command::new(segment.source, pcbcraft_engine::RESHAPE_TRACKS, params);
@@ -1582,7 +1598,6 @@ pub(super) fn interact(
                     state.committed_paths = if shove { std::mem::take(&mut segment.preview.paths) } else { std::mem::take(&mut segment.paths) };
                     out.command = Some(edit);
                 } else {
-                    let sizes = (state.width_nm, state.via_diameter_nm, state.via_drill_nm);
                     if shove {
                         let center = rect.center();
                         let pixel_nm = camera.unsnapped(center + egui::vec2(1., 0.), rect).x_nm.abs_diff(camera.unsnapped(center, rect).x_nm);

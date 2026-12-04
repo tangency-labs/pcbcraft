@@ -1218,6 +1218,58 @@ fn shove_cursor_keeps_crossed_rails_ahead_of_the_dragged_span() {
     }
 }
 
+/// Copper can cross during a drag even when the rail centerline stays beyond
+/// the four sides of the sweep. Only a replacement with its full width clear can pass.
+#[test]
+fn sweep_checks_the_full_width_of_fixed_and_replacement_rails() {
+    use crate::board::track::Ends;
+    use std::task::{Context, Poll, Waker};
+    let mut s = board();
+    let grabbed = add(&mut s, vec![p(0, 0), p(100, 0)], 250_000)[0];
+    let rail = add(&mut s, vec![p(102, 10), p(150, 10)], 250_000)[0];
+    let query = query(&s);
+    let pickup = pickup(&query, &Request { head: p(50, 0), ..request(&s) }).unwrap();
+    let ends = [Ends { track: grabbed, start: p(0, 20), end: p(100, 20), bends: Vec::new() }];
+    let dragged = BTreeSet::from([grabbed]);
+    let blocker = Some(rail.to_string());
+    for (replacements, expected) in [
+        (vec![], blocker.clone()),
+        (vec![Replacement { track: rail, points: vec![p(102, 12), p(150, 12)] }], blocker),
+        (vec![Replacement { track: rail, points: vec![p(103, 12), p(150, 12)] }], None),
+    ] {
+        let mut probe = std::pin::pin!(sweep::obstruction(&query, view(&s).tracks(), &ends, &dragged, &replacements, &pickup));
+        let mut context = Context::from_waker(Waker::noop());
+        let result = (0..16).find_map(|_| match probe.as_mut().poll(&mut context) {
+            Poll::Pending => None,
+            Poll::Ready(result) => Some(result),
+        });
+        assert_eq!(result.expect("one rail completes within the work bound").unwrap(), expected);
+    }
+}
+
+/// Opposite offsets produce a zero midpoint, but the last clear nonzero
+/// offset is still available as a prepared edit.
+#[test]
+fn shove_cursor_retries_previous_clear_when_the_midpoint_is_zero() {
+    use crate::board::{movement::TrackDrag, track::preparation::ShoveCursor};
+    let mut s = board();
+    let grabbed = add(&mut s, vec![p(25, 0), p(75, 0)], 250_000)[0];
+    let rail = add(&mut s, vec![p(0, 10), p(100, 10)], 250_000)[0];
+    s.apply(SET_COPPER_LOCKED, &json!({"board":view(&s).target.board,"tracks":[rail],"locked":true,"expected_revision":s.revision()})).unwrap();
+    let geometry = Arc::new(TrackDrag::capture(view(&s), &BTreeSet::from([grabbed]), grabbed).unwrap());
+    let previous_clear = (0, -2_000_000);
+    let cursor = ShoveCursor { geometry, pickup: p(50, 0), target: (0, 2_000_000), slide: true, previous_clear, pixel_nm: 10_000 };
+    let context = s.copper_preparation(view(&s).target).unwrap();
+    let params = json!({"tracks":[{"track":grabbed,"start":p(25,20),"end":p(75,20)}],"mode":"shove","expected_revision":s.revision()});
+    let mut job = s.prepare_shove_cursor_with(&context, &params, cursor).unwrap();
+    while !job.step(64) {}
+    let prepared = job.take_result().unwrap().unwrap();
+    assert_eq!(prepared.shove_landing().unwrap().offset, previous_clear);
+    assert!(prepared.drag_replacements().is_empty());
+    s.commit_copper_edit(prepared).unwrap();
+    assert!(view(&s).tracks().iter().any(|track| track.id == grabbed && [track.start, track.end] == [p(25, -20), p(75, -20)]));
+}
+
 /// Compare the same fast move against an unlocked, locked and other-layer
 /// rail. A recent clear hover does not replace the gesture's source copper.
 fn check_fast_shove(mode: &str, locked: bool, other_layer: bool) {

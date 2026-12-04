@@ -52,6 +52,63 @@ fn fixture() -> (Session, Uuid) {
     (s, front)
 }
 
+/// Different widths at a selected joint share an anchor when either end is
+/// held by a via or rail. Without an anchor both ends translate together.
+#[test]
+fn a_fixed_contact_anchors_all_selected_ends_at_the_same_joint() {
+    let (mut s, layer) = fixture();
+    let (start, joint, end) = (p(30_000_000, 30_000_000), p(35_000_000, 30_000_000), p(40_000_000, 30_000_000));
+    edit(&mut s, ADD_TRACKS, json!({"layer":layer,"width_nm":150_000,"points":[start,joint]}));
+    edit(&mut s, ADD_TRACKS, json!({"layer":layer,"width_nm":600_000,"points":[joint,end]}));
+    let tracks = view(&s).tracks();
+    let a = tracks.iter().find(|track| track.end == joint).unwrap().id;
+    let b = tracks.iter().find(|track| track.start == joint).unwrap().id;
+    let selected = BTreeSet::from([a, b]);
+    let offset = (0, -1_000_000);
+    let translated = |point: Point| p(point.x_nm, point.y_nm + offset.1);
+    let propose = |s: &Session| TrackDrag::capture(view(s), &selected, a).unwrap().at(offset).unwrap();
+    assert_eq!(propose(&s), [(a, translated(start), translated(joint)), (b, translated(joint), translated(end))]);
+
+    let via = p(joint.x_nm, joint.y_nm + 500_000);
+    edit(&mut s, ADD_VIA, json!({"at":via,"via_diameter_nm":600_000,"via_drill_nm":DEFAULT_VIA_DRILL_NM}));
+    let held = [(a, translated(start), joint), (b, joint, translated(end))];
+    assert_eq!(propose(&s), held);
+
+    edit(&mut s, "edit.undo", json!({}));
+    let rail_x = joint.x_nm + 500_000;
+    edit(&mut s, ADD_TRACKS, json!({"layer":layer,"width_nm":600_000,"points":[p(rail_x,27_000_000),p(rail_x,33_000_000)]}));
+    assert_eq!(propose(&s), held);
+
+    let back = copper_layers(&s)[1];
+    edit(&mut s, ADD_TRACKS, json!({"layer":back,"width_nm":150_000,"points":[start,joint]}));
+    let back_track = view(&s).tracks().iter().find(|track| track.layer == back).unwrap().id;
+    let ends = TrackDrag::capture(view(&s), &BTreeSet::from([a, b, back_track]), a).unwrap().at(offset).unwrap();
+    assert!(ends.contains(&(back_track, translated(start), translated(joint))));
+}
+
+/// An overflowing corner intersection or expected joint preserves the
+/// ordinary endpoints. An in-range offset still slides along the adjoining leg.
+#[test]
+fn slide_retains_endpoint_motion_when_a_corner_would_overflow() {
+    let (mut s, layer) = fixture();
+    let (joint, run, neighbor) = (p(30_000_000, -1_000_000), p(33_000_000, -1_000_000), p(30_000_000, 2_000_000));
+    edit(&mut s, ADD_TRACKS, json!({"layer":layer,"width_nm":250_000,"points":[neighbor,joint,run]}));
+    let grabbed = view(&s).tracks().iter().find(|track| track.end == run).unwrap().id;
+    let drag = TrackDrag::capture(view(&s), &BTreeSet::from([grabbed]), grabbed).unwrap();
+    assert_eq!(drag.corners.len(), 1);
+    assert_eq!(slide_joint(joint, run, neighbor, (0, i64::MIN)), None);
+    for offset in [(0, i64::MIN), (i64::MAX, -300_000)] {
+        assert_eq!(drag.slide(offset).unwrap(), drag.at(offset).unwrap());
+    }
+    let ends = drag.slide((200_000, -300_000)).unwrap();
+    assert_eq!(ends[0], (grabbed, p(joint.x_nm, joint.y_nm - 300_000), p(run.x_nm + 200_000, run.y_nm - 300_000)));
+    assert_eq!(ends[1].2, ends[0].1);
+
+    let group = view(&s).tracks().iter().map(|track| track.id).collect();
+    let drag = TrackDrag::capture(view(&s), &group, grabbed).unwrap();
+    assert!(drag.paths_at((0, i64::MIN), true, joint).is_err());
+}
+
 fn params(s: &Session, items: Value, dx: i64, dy: i64) -> Value {
     json!({"board":view(s).target.board,"items":items,"dx_nm":dx,"dy_nm":dy,"preserve_contacts":true,"expected_revision":s.revision()})
 }

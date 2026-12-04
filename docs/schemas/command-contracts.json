@@ -8762,6 +8762,52 @@
     "pcb.reshape_tracks": {
       "params": {
         "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "allow_copper_collisions": {
+                  "const": true
+                }
+              },
+              "required": [
+                "allow_copper_collisions"
+              ]
+            },
+            "then": {
+              "properties": {
+                "mode": {
+                  "const": "highlight"
+                }
+              },
+              "required": [
+                "mode"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "allow_clearance_violations": {
+                  "const": true
+                }
+              },
+              "required": [
+                "allow_clearance_violations"
+              ]
+            },
+            "then": {
+              "properties": {
+                "mode": {
+                  "const": "highlight"
+                }
+              },
+              "required": [
+                "mode"
+              ]
+            }
+          }
+        ],
         "if": {
           "required": [
             "mode"
