@@ -397,7 +397,7 @@ impl PcbApp {
         let available = enabled && !state.editing_footprint() && state.tracks.can_change_policy();
         let (original, original_merge) = state.tracks.policy();
         let (mut mode, mut merge) = (original, original_merge);
-        let mut use_router_for_drags = !state.tracks.direct_track_drag;
+        let mut drag_mode = state.tracks.drag_mode;
         let mut close = false;
         let (rect, toggle) = panel.show(ui, id, "Router Settings", area, dock, state.router_settings_collapsed, width, |ui| {
             ui.add_enabled_ui(available, |ui| {
@@ -418,8 +418,18 @@ impl PcbApp {
                     }
                     settings::checkbox(ui, "Merge same-net copper", "Merge same-net copper", &mut merge);
                 }
-                controls::named_checkbox(ui, &mut use_router_for_drags, "Use router policy for track drags", "router:use_policy_for_track_drags")
-                    .on_hover_text("Turn on to apply the selected router policy when dragging. Otherwise, connected tracks move directly with clearance warnings.");
+                settings::named_choice(
+                    ui,
+                    "Track drag policy",
+                    &mut drag_mode,
+                    &[
+                        (Mode::Highlight, "highlight", "Highlight collisions"),
+                        (Mode::Shove, "shove", "Shove"),
+                        (Mode::ShoveVias, "shove_vias", "Shove through vias"),
+                        (Mode::Walkaround, "walkaround", "Walkaround"),
+                    ],
+                    "router:track_drag_policy",
+                );
             })
             .response
             .on_disabled_hover_text("Finish or cancel the current edit to change router policy.");
@@ -434,7 +444,7 @@ impl PcbApp {
             if merge != original_merge {
                 state.tracks.select_same_net_merge(merge);
             }
-            state.tracks.direct_track_drag = !use_router_for_drags;
+            state.tracks.drag_mode = drag_mode;
         }
         state.router_settings_collapsed ^= toggle;
         if close {

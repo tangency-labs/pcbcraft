@@ -105,11 +105,10 @@ struct MoveDraft {
 struct SegmentDrag {
     source: ViewInput,
     layer: Option<String>,
-    track: Uuid,
+    geometry: pcbcraft_engine::board::movement::TrackDrag,
     mode: Mode,
-    allow_clearance_violations: bool,
     held: bool,
-    previewed: bool,
+    placing: bool,
     anchor: Point,
     offset: (i64, i64),
     ends: Vec<(Uuid, Point, Point)>,
@@ -122,7 +121,7 @@ pub(super) struct State {
     planning: planning::Planning,
     mode: Mode,
     merge_same_net: bool,
-    pub(super) direct_track_drag: bool,
+    pub(super) drag_mode: Mode,
     preview_target: Option<(Point, bool)>,
     snap: Option<(String, Point, RouteContact)>,
     snap_source: Option<ViewInput>,
@@ -174,7 +173,7 @@ impl Default for State {
             planning: Default::default(),
             mode: Mode::default(),
             merge_same_net: false,
-            direct_track_drag: true,
+            drag_mode: Mode::Highlight,
             preview_target: None,
             snap: None,
             snap_source: None,
@@ -330,7 +329,7 @@ impl State {
     /// A held drag is ready to release once a frame has displayed the validated candidate.
     #[cfg(feature = "performance-harness")]
     pub(super) fn held_drag_previewed(&self) -> bool {
-        self.segment.as_ref().is_some_and(|drag| drag.held && drag.previewed)
+        self.segment.as_ref().is_some_and(|drag| drag.held) && self.preparation.ready()
     }
     /// Retain an explicit ribbon width across pickups until board/default-rule replacement.
     pub(super) fn select_width(&mut self, width: i64) {
@@ -1261,40 +1260,57 @@ pub(super) fn interact(
             .filter(|_| !over_pad)
             .and_then(|pointer| copper_at(pointer, camera, rect, view, hidden, Kinds { vias: false, ..kinds }, active).map(|id| (pointer, id)))
     } else {
-        held_pick
-            .filter(|(_, id)| (state.selected.len() < 2 || !state.selected.contains(id)) && tracks.binary_search_by_key(id, |track| track.id).is_ok())
+        held_pick.filter(|(_, id)| tracks.binary_search_by_key(id, |track| track.id).is_ok())
     };
     if let Some((origin, track)) = track_pick {
-        state.selected = BTreeSet::from([track]);
-        state.segment = Some(SegmentDrag {
-            source,
-            layer: active.map(str::to_owned),
-            track,
-            mode: if state.direct_track_drag { Mode::Highlight } else { state.mode },
-            allow_clearance_violations: state.direct_track_drag,
-            held: !drag_segment,
-            previewed: false,
-            anchor: camera.snap(origin, rect),
-            offset: (0, 0),
-            ends: Vec::new(),
-        });
+        let grouped = state.selected.len() > 1 && state.selected.contains(&track);
+        let selected_tracks = grouped && state.selected.iter().all(|id| tracks.binary_search_by_key(id, |t| t.id).is_ok());
+        let connected_group = selected_tracks
+            && connected(view, &BTreeSet::from([track])).is_ok_and(|island| state.selected.is_subset(&island))
+            && tracks.iter().filter(|t| state.selected.contains(&t.id)).map(|t| t.layer).collect::<BTreeSet<_>>().len() == 1;
+        if connected_group || !grouped || drag_segment {
+            if !connected_group {
+                state.selected = BTreeSet::from([track]);
+            }
+            let geometry = match pcbcraft_engine::board::movement::TrackDrag::capture(tracks, &state.selected, track) {
+                Ok(geometry) => geometry,
+                Err(error) => {
+                    out.error = Some(error.to_string());
+                    out.consumed = true;
+                    return out;
+                }
+            };
+            state.segment = Some(SegmentDrag {
+                source,
+                layer: active.map(str::to_owned),
+                geometry,
+                mode: state.drag_mode,
+                held: !drag_segment,
+                placing: false,
+                anchor: camera.snap(origin, rect),
+                offset: (0, 0),
+                ends: Vec::new(),
+            });
+        }
     }
     if let Some(segment) = &mut state.segment {
         out.consumed = true;
         let release = if segment.held { pointer_release(response, PointerButton::Primary) } else { None };
-        let offset = release.or(pointer).map_or(segment.offset, |pointer| {
+        let offset = release.or(pointer).filter(|_| !segment.placing).map_or(segment.offset, |pointer| {
             let at = camera.snap(pointer, rect);
             (at.x_nm - segment.anchor.x_nm, at.y_nm - segment.anchor.y_nm)
         });
         let changed = segment.offset != offset;
         if changed {
             segment.offset = offset;
-            segment.ends = view
-                .tracks()
-                .iter()
-                .find(|track| track.id == segment.track)
-                .map_or_else(Vec::new, |track| pcbcraft_engine::board::movement::dragged_ends(track, view.tracks().iter(), offset));
-            segment.previewed = false;
+            segment.ends = if offset == (0, 0) {
+                Vec::new()
+            } else {
+                segment.geometry.at(offset).unwrap_or_else(|error| {
+                    out.error = Some(error.to_string());
+                    Vec::new()
+                })
+            };
         }
         let released = release.is_some();
         let lost_pointer = segment.held && !released && !ui.input(|input| input.pointer.primary_down());
@@ -1303,26 +1319,28 @@ pub(super) fn interact(
             let global = ctx.layer_transform_to_global(response.layer_id).map_or(position, |transform| transform * position);
             response.interact_rect.contains(position) && ctx.layer_id_at(global) == Some(response.layer_id)
         });
-        // Direct drags can submit the release position for final validation even
-        // if the worker hasn't finished the latest preview.
-        let requires_preview = !segment.allow_clearance_violations && (!segment.previewed || !state.preparation.ready());
-        if lost_pointer || released && (!release_over_canvas || requires_preview) {
-            if release_over_canvas && !segment.ends.is_empty() {
-                out.error = Some(state.preparation.refusal().unwrap_or("Hold the drag until its preview is validated.").into());
-            }
+        if lost_pointer || released && !release_over_canvas {
             state.segment = None;
             state.preparation.cancel();
             return out;
         }
-        let commit = if segment.held { released } else { response.clicked() };
+        if released || !segment.held && response.clicked() {
+            segment.held = false;
+            segment.placing = true;
+        }
+        if segment.placing && !changed && state.preparation.refusal().is_some() {
+            segment.placing = false;
+            out.error = Some("Drag blocked. Move to adjust, click to place, or press Esc.".into());
+        }
+        let commit = segment.placing && (segment.ends.is_empty() || !changed && state.preparation.ready());
         if commit || changed {
             if segment.ends.is_empty() {
                 state.preparation.cancel();
             } else {
                 let tracks: Vec<_> = segment.ends.iter().map(|(id, start, end)| json!({"track":id,"start":start,"end":end})).collect();
                 let mut params = json!({"board":view.target.board,"tracks":tracks,"mode":segment.mode,"expected_revision":segment.source.revision});
-                if segment.allow_clearance_violations {
-                    params["allow_clearance_violations"] = json!(true);
+                if segment.mode == Mode::Highlight {
+                    params["allow_copper_collisions"] = json!(true);
                 }
                 let edit = Command::new(segment.source, pcbcraft_engine::RESHAPE_TRACKS, params);
                 if commit {
@@ -1336,9 +1354,6 @@ pub(super) fn interact(
             if commit {
                 state.segment = None;
             }
-        } else if state.preparation.ready() {
-            // Copper painting follows interaction in this frame.
-            segment.previewed = true;
         }
         return out;
     }

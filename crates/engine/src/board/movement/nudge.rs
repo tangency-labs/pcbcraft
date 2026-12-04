@@ -59,6 +59,50 @@ fn merge(merged: &mut Point, original: Point, proposal: Point) -> Result<(), Com
     Ok(())
 }
 
+/// Geometry captured at pickup for dragging a connected set of track segments.
+#[derive(Clone, Debug)]
+pub struct TrackDrag {
+    members: Vec<(Track, Vec<Track>)>,
+}
+
+impl TrackDrag {
+    /// Keep the grabbed segment first so the shove solver uses its direction.
+    pub fn capture(tracks: &[Track], selected: &BTreeSet<Uuid>, grabbed: Uuid) -> Result<Self, CommandError> {
+        let stationary = StationaryTracks::new(tracks, selected)?;
+        let mut members: Vec<_> = tracks
+            .iter()
+            .filter(|t| selected.contains(&t.id))
+            .map(|t| {
+                let mut neighbors: Vec<_> = stationary.candidates(t).filter(|other| other.layer == t.layer).cloned().collect();
+                neighbors.sort_unstable_by_key(|other| other.id);
+                (t.clone(), neighbors)
+            })
+            .collect();
+        let index = members.iter().position(|(t, _)| t.id == grabbed).ok_or_else(|| invalid("Unknown dragged track."))?;
+        members.swap(0, index);
+        Ok(Self { members })
+    }
+
+    /// Combine each selected segment's motion with its unselected boundary legs.
+    pub fn at(&self, offset: (i64, i64)) -> Result<Vec<(Uuid, Point, Point)>, CommandError> {
+        let mut selected = Vec::new();
+        let mut followers = BTreeMap::new();
+        for (track, neighbors) in &self.members {
+            let mut edits = dragged_ends(track, neighbors.iter(), offset).into_iter();
+            let primary = edits.next().ok_or_else(|| invalid("Both ends of this segment are held by connected tracks."))?;
+            selected.push(primary);
+            for (id, start, end) in edits {
+                let source = &neighbors[neighbors.binary_search_by_key(&id, |t| t.id).expect("drag follower belongs to the sorted source")];
+                let ends = followers.entry(id).or_insert((source.start, source.end));
+                merge(&mut ends.0, source.start, start)?;
+                merge(&mut ends.1, source.end, end)?;
+            }
+        }
+        selected.extend(followers.into_iter().map(|(id, (start, end))| (id, start, end)));
+        Ok(selected)
+    }
+}
+
 impl MovePlan {
     /// Adapt the normal move candidate using the same straight-track drag as D. Selected neighbors
     /// move together rather than following one another. Unselected endpoints merge proposals from

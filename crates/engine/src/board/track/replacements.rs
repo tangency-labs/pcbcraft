@@ -146,6 +146,7 @@ pub(super) struct Validation {
     final_displaced: Vec<bool>,
     collisions: Option<BTreeSet<String>>,
     allow_clearance: bool,
+    allow_overlap: bool,
     clearance_collisions: BTreeSet<String>,
     blocked_candidate: bool,
     merge_same_net: bool,
@@ -174,8 +175,9 @@ impl Validation {
         let dragged: Vec<Ends> = params.get("tracks").map(|_| param(params, "tracks")).transpose()?.unwrap_or_default();
         let drag_ends = dragged.iter().map(|row| (row.track.to_string(), [row.start, row.end])).collect();
         let mut joints: BTreeSet<_> = dragged.iter().map(|row| row.track).chain(moves.iter().map(|m| m.via)).collect();
-        let allow_clearance = params["allow_clearance_violations"].as_bool() == Some(true);
-        if !joints.is_empty() && !allow_clearance {
+        let allow_overlap = params["allow_copper_collisions"].as_bool() == Some(true);
+        let allow_clearance = allow_overlap || params["allow_clearance_violations"].as_bool() == Some(true);
+        if !joints.is_empty() && !allow_clearance && !(params["mode"] == "shove" && !dragged.is_empty() && moves.is_empty()) {
             crate::board::route::check_joint_drag_pours(view)?;
         }
         let mut chain_paths = changes.tracks.clone();
@@ -242,6 +244,7 @@ impl Validation {
             final_displaced: Vec::new(),
             collisions: None,
             allow_clearance,
+            allow_overlap,
             clearance_collisions: BTreeSet::new(),
             blocked_candidate: false,
             merge_same_net: params.get("merge_same_net").and_then(Value::as_bool).unwrap_or(false),
@@ -318,13 +321,24 @@ impl Validation {
                                 .clone()
                                 .any(|j| items[i].contour.touches(&items[j].contour) && self.retains_joint(object, other, &items[i], &items[j], 0.))
                         });
-                        if !kept {
+                        // A highlight drag can separate a short when the two formerly
+                        // touching conductors resolve to distinct nets after the move.
+                        let separates_short = self.allow_overlap
+                            && self.final_positions.get(other).is_some_and(|j| {
+                                let (a, b) = (&items[position], &items[j]);
+                                a.island != b.island
+                                    && matches!((a.intended_nets.as_slice(), b.intended_nets.as_slice()), ([left], [right]) if left != right)
+                            });
+                        if !kept && !separates_short {
                             return Err(CommandError::InvalidParams("Moving this joint would lose a protected copper contact.".into()));
                         }
                     }
                 }
                 let island = self.final_geometry.items[position].island;
-                if self.groups.insert(object.island, island).is_some_and(|old| old != island) {
+                // Highlight changes only the explicit joints. The per-contact check above
+                // protects every original edge incident to those joints, including branches.
+                // Requiring one final island here would prevent separating a verified short.
+                if !self.allow_overlap && self.groups.insert(object.island, island).is_some_and(|old| old != island) {
                     return Err(CommandError::InvalidParams("A route replacement would disconnect existing copper.".into()));
                 }
             }
@@ -378,7 +392,11 @@ impl Validation {
                     decision.conflicting_nets || (other.mechanical && (decision.clearance_violation || joint_contact)) || (!exempt && needs_clearance)
                 };
                 if violates {
-                    if self.allow_clearance && !tie_bridge && !other.mechanical && !decision.touches && !decision.conflicting_nets {
+                    if self.allow_clearance
+                        && !tie_bridge
+                        && !other.mechanical
+                        && (self.allow_overlap || !decision.touches && !decision.conflicting_nets)
+                    {
                         if let Some(original) = self.final_origins[decision.second] {
                             self.clearance_collisions.insert(source.objects()[original].name.clone());
                         }

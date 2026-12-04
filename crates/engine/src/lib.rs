@@ -2729,8 +2729,14 @@ const CATALOG: &[Command] = &[
             Param {
                 name: "mode",
                 required: false,
-                summary: "Use highlight, walkaround, shove or shove_vias for a connected drag of up to 256 segments. Remove pours first on a board with zones.",
+                summary: "Use highlight, walkaround, shove or shove_vias for a connected drag of up to 256 segments. Track shove and collision-warning drags can run with pours enabled.",
                 kind: ParamKind::DragMode,
+            },
+            Param {
+                name: "allow_copper_collisions",
+                required: false,
+                summary: "In a connected highlight drag, report copper clearance violations and overlaps as warnings, including shorts",
+                kind: ParamKind::Flag,
             },
             Param {
                 name: "allow_clearance_violations",

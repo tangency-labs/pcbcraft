@@ -190,35 +190,33 @@ straight-only copper.
 ## Track shove
 
 Open **Layout › Route › Router Settings** to choose the policy for new routes.
-By default, click-drag and **D** move a segment directly and stretch its attached
-legs. The preview highlights copper clearance conflicts, and you can place the
-move with those warnings. Locks, protected contacts, mechanical restrictions,
-and shorts still block placement. Enable **Use router policy for track drags**
-when you want the selected policy to handle drags as well.
+Under **Track drag policy**, choose **Highlight collisions** (the default) or
+**Shove**. Grab a track with the mouse, or point at it and press **D**. Grabbing
+a member of a connected, same-layer track selection moves the selected segments
+together and stretches the attached legs. Highlight collisions marks nearby
+copper and lets you place an overlap, including a short. Shove moves eligible
+neighboring tracks. A blocked shove stays on the pointer so you can adjust it.
 
 Router Settings apply to the current PCB pane. The panel can stay open while
 you work, either floating or docked on either side. Finish or cancel the active
 edit before changing its policy.
 
 - **Highlight collisions** marks existing tracks, pads and vias that block the
-  proposal. A proposal with a collision cannot be placed.
+  proposal. A collision blocks new trace placement and becomes a warning for a connected track drag.
 - **Walkaround** detours the proposed copper around fixed obstacles. For a drag,
   it can replace a dragged leg with a path between the same proposed endpoints.
 - **Shove** displaces eligible unlocked tracks. **Shove through vias** also lets
   the gesture displace eligible through vias and carry their attached ends.
 
-Release a direct drag on the canvas to validate and place that exact position.
-When using a router policy for a held drag, wait for its validated preview before
-releasing. Each placement is one undo step. Esc cancels. **M** and dragging a
-multi-item selection translate the entire selection.
+Release a held drag on the canvas or click to finish a **D** drag. PCBcraft
+validates that position even when the preview is still calculating. Each placement
+is one undo step. Esc cancels, and **M** translates the selection.
 
-Direct drags can leave pours enabled. The preview checks routed copper, and
-zone fills update from the new board revision after placement. For router-assisted
-drags on a zoned board, use **Layout → Board → Remove pours** first. It keeps zone
-outlines and settings so you can use **Pour copper** afterward. **Shove through
-vias** can move eligible vias while pours are removed.
+Highlight collisions and Shove can leave pours enabled. The preview checks
+routed copper, and zone fills update from the new board revision. Walkaround
+and Shove through vias require **Remove pours** on boards with zones.
 When a drag fails and the router identifies blocking copper, the canvas
-highlights that obstacle in any drag policy.
+highlights that obstacle.
 
 The routing context menu offers **Shove tracks** alongside **Walk around
 obstacles**. Shove searches on a disposable overlay, displacing unlocked tracks
@@ -366,7 +364,8 @@ segments being dragged in `tracks`, starting with the selected segment.
 The command plans the neighboring displacements during its normal copper
 preparation and validates them before publication.
 With `mode: "highlight"`, `allow_clearance_violations: true` places the
-requested reshape when copper clearance is the only violation. DRC continues
+requested reshape when copper clearance is the only violation. The editor uses
+`allow_copper_collisions: true` to also permit ordinary copper overlaps. DRC continues
 to use the board's authored rules.
 
 This slice covers through vias hit by the incoming geometry and up to 256

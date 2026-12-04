@@ -3800,7 +3800,7 @@ fn finish_track_menu_commits_the_open_leg_and_its_via_move() {
 #[test]
 fn shove_drag_previews_connected_ends_and_publishes_the_neighbor() {
     let mut h = routable();
-    h.state_mut().views.active.board.tracks.direct_track_drag = false;
+    h.state_mut().views.active.board.tracks.drag_mode = pcbcraft_engine::board::route::Mode::Shove;
     let p = |x, y| Point { x_nm: x, y_nm: y };
     let joint = p(2_540_000, -5_080_000);
     let pinned = p(2_540_000, -2_540_000);
@@ -3880,7 +3880,7 @@ fn router_settings_govern_held_track_drags() {
                 .unwrap();
             h.run();
         }
-        let blocked = mode == Mode::Highlight || locked;
+        let blocked = locked;
         let originals = tracks(&h);
         let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
         let revision = h.state().session.revision();
@@ -3893,7 +3893,10 @@ fn router_settings_govern_held_track_drags() {
             click(&mut h, "Router policy");
             click(&mut h, policy);
         }
-        click(&mut h, "Use router policy for track drags");
+        if mode != Mode::Highlight {
+            click(&mut h, "Track drag policy");
+            click(&mut h, policy);
+        }
         click(&mut h, "Router Settings position");
         click(&mut h, "Dock left");
         assert_eq!(h.state().views.active.board.tracks.policy().0, mode);
@@ -3917,6 +3920,8 @@ fn router_settings_govern_held_track_drags() {
             assert!(paths.is_empty());
             assert!(collision_track_ends_at(&h, at(&h, p(right, -7_720_000))));
             assert!(!collision_track_ends_at(&h, at(&h, p(far.x_nm, -7_620_000))));
+        } else if mode == Mode::Highlight {
+            assert!(collision_track_ends_at(&h, at(&h, p(right, -7_720_000))));
         } else {
             let replaced = if mode == Mode::Walkaround { segment } else { obstacle };
             assert!(paths.iter().any(|path| path.track == replaced), "{policy}: {:?}", h.state().views.active.board.tracks.preparation_status());
@@ -3926,6 +3931,15 @@ fn router_settings_govern_held_track_drags() {
         if blocked {
             assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
             assert_eq!(h.state().session.revision(), revision);
+            let adjusted = p(5_080_000, -6_350_000);
+            h.hover_at(at(&h, adjusted));
+            h.run_steps(240);
+            click_route(&mut h, adjusted);
+            h.run_steps(240);
+            assert_eq!(h.state().session.revision(), revision + 1, "the blocked drag stays attached for adjustment");
+            let placed = tracks(&h);
+            let primary = placed.iter().find(|t| t.id == segment).unwrap();
+            assert_eq!(primary.start.y_nm, adjusted.y_nm);
         } else {
             assert_eq!(h.state().message, None, "{policy}");
             assert_eq!(h.state().session.revision(), revision + 1, "{policy}");
@@ -3936,7 +3950,7 @@ fn router_settings_govern_held_track_drags() {
                 let path = paths.iter().find(|path| path.track == segment).unwrap();
                 assert_eq!((path.points[0], *path.points.last().unwrap()), (p(joint.x_nm, -7_620_000), p(far.x_nm, -7_620_000)));
                 assert!(path.points.windows(2).all(|pair| laid.iter().any(|t| t.start == pair[0] && t.end == pair[1])));
-            } else {
+            } else if mode == Mode::Shove {
                 assert_published_replacements(&originals, &laid, &paths);
             }
             h.state_mut().run("edit.undo", &json!({}));
@@ -4014,14 +4028,14 @@ fn held_track_drag_validates_the_release_position() {
     let p = |x_nm, y_nm| Point { x_nm, y_nm };
     for validated in [false, true] {
         let mut h = routable();
-        h.state_mut().views.active.board.tracks.direct_track_drag = false;
+        h.state_mut().views.active.board.tracks.drag_mode = pcbcraft_engine::board::route::Mode::Walkaround;
         let start = p(2_540_000, -5_080_000);
         let end = p(7_620_000, -5_080_000);
         add_track(&mut h, start, end);
         let revision = h.state().session.revision();
         let pickup = at(&h, p(5_080_000, -5_080_000));
         let preview = at(&h, p(5_080_000, -7_620_000));
-        let other = at(&h, p(5_080_000, -10_160_000));
+        let other = at(&h, p(5_080_000, -6_350_000));
         h.hover_at(pickup);
         h.run();
         h.drag_at(pickup);
@@ -4033,10 +4047,16 @@ fn held_track_drag_validates_the_release_position() {
         h.event(egui::Event::PointerButton { pos: release, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
         h.event(egui::Event::PointerMoved(later));
         h.run_steps(100);
-        let y = if validated { -7_620_000 } else { start.y_nm };
+        let y = if validated { -7_620_000 } else { -6_350_000 };
         let copper = tracks(&h);
-        assert_eq!((copper[0].start, copper[0].end), (p(start.x_nm, y), p(end.x_nm, y)));
-        assert_eq!(h.state().session.revision(), revision + u64::from(validated));
+        assert_eq!(
+            (copper[0].start, copper[0].end),
+            (p(start.x_nm, y), p(end.x_nm, y)),
+            "{:?}, {:?}",
+            h.state().message,
+            h.state().views.active.board.tracks.preparation_status()
+        );
+        assert_eq!(h.state().session.revision(), revision + 1);
     }
 }
 
@@ -4045,7 +4065,7 @@ fn held_track_drag_validates_the_release_position() {
 #[test]
 fn connected_track_drags_work_after_removing_pours() {
     let mut h = routable();
-    h.state_mut().views.active.board.tracks.direct_track_drag = false;
+    h.state_mut().views.active.board.tracks.drag_mode = pcbcraft_engine::board::route::Mode::Walkaround;
     let p = |x_nm, y_nm| Point { x_nm, y_nm };
     let joint = p(2_540_000, -5_080_000);
     let fixed = p(2_540_000, -2_540_000);
@@ -4121,7 +4141,7 @@ fn direct_track_drag_accepts_clearance_by_default() {
     let blocker_end = p(6_300_000, -7_920_000);
     add_track(&mut h, p(4_200_000, -7_920_000), blocker_end);
     let original = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
-    assert!(h.state().views.active.board.tracks.direct_track_drag);
+    assert_eq!(h.state().views.active.board.tracks.drag_mode, pcbcraft_engine::board::route::Mode::Highlight);
     assert_eq!(h.state().views.active.board.tracks.policy().0, pcbcraft_engine::board::route::Mode::Walkaround);
     let pickup = p(5_080_000, -5_080_000);
     let preview = p(pickup.x_nm, -7_620_000);
@@ -4138,7 +4158,7 @@ fn direct_track_drag_accepts_clearance_by_default() {
         h.run();
         h.hover_at(at(&h, preview));
         h.run_steps(240);
-        assert_eq!(h.state().views.active.board.tracks.preparation_status().as_deref(), Some("Clearance violations in preview"));
+        assert_eq!(h.state().views.active.board.tracks.preparation_status().as_deref(), Some("Copper collisions in preview"));
         assert!(collision_track_ends_at(&h, at(&h, blocker_end)));
         assert_eq!(h.state().session.revision(), revision);
         let dx = if held { 1_270_000 } else { 0 };
@@ -4157,6 +4177,66 @@ fn direct_track_drag_accepts_clearance_by_default() {
         let follower = moved.iter().find(|track| track.id == follower).unwrap();
         assert_eq!((segment.start, segment.end), (p(start.x_nm + dx, preview.y_nm), p(end.x_nm + dx, preview.y_nm)));
         assert_eq!((follower.start, follower.end), (fixed, segment.start));
+        h.state_mut().run("edit.undo", &json!({}));
+        h.run();
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), original);
+    }
+}
+
+/// A held grab and D both move the selected run, stretch its unselected tail,
+/// and apply the chosen collision policy to copper under the second segment.
+#[test]
+fn connected_multisegment_track_drag_uses_the_selected_policy() {
+    use pcbcraft_engine::board::route::Mode;
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    for (held, mode) in [(true, Mode::Highlight), (false, Mode::Highlight), (true, Mode::Shove), (false, Mode::Shove)] {
+        let mut h = routable();
+        let from = -5_080_000;
+        let to = -7_620_000;
+        let xs = [2_540_000, 5_080_000, 7_620_000];
+        let a = add_track(&mut h, p(xs[0], from), p(xs[1], from));
+        let b = add_track(&mut h, p(xs[1], from), p(xs[2], from));
+        let fixed = p(xs[0], -2_540_000);
+        let tail = add_track(&mut h, fixed, p(xs[0], from));
+        let rail = add_track(&mut h, p(0, to - 100_000), p(10_160_000, to - 100_000));
+        let original = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+        let revision = h.state().session.revision();
+        let state = &mut h.state_mut().views.active.board.tracks;
+        state.selected = std::collections::BTreeSet::from([a, b]);
+        state.drag_mode = mode;
+        let press = at(&h, p(3_810_000, from));
+        let drop = at(&h, p(3_810_000, to));
+        h.hover_at(press);
+        h.run();
+        if held {
+            h.drag_at(press);
+        } else {
+            h.key_press(Key::D);
+        }
+        h.run();
+        h.hover_at(drop);
+        h.run_steps(240);
+        if mode == Mode::Highlight {
+            assert!(h.state().views.active.board.tracks.routing_collisions().is_some_and(|set| set.contains(&rail.to_string())));
+        } else {
+            assert!(
+                h.state().views.active.board.tracks.replacements().iter().any(|r| r.track == rail),
+                "{:?}",
+                h.state().views.active.board.tracks.preparation_status()
+            );
+        }
+        if held {
+            h.drop_at(drop);
+        } else {
+            click_canvas_at(&mut h, drop);
+        }
+        h.run_steps(240);
+        assert_eq!(h.state().session.revision(), revision + 1, "{:?}", h.state().message);
+        let moved = tracks(&h);
+        for (id, ends) in [(a, (p(xs[0], to), p(xs[1], to))), (b, (p(xs[1], to), p(xs[2], to))), (tail, (fixed, p(xs[0], to)))] {
+            let track = moved.iter().find(|t| t.id == id).unwrap();
+            assert_eq!((track.start, track.end), ends);
+        }
         h.state_mut().run("edit.undo", &json!({}));
         h.run();
         assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), original);

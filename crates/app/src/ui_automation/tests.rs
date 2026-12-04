@@ -1000,16 +1000,21 @@ fn named_direct_track_drag_setting_uses_router_controls() {
         h.state_mut().preferences.theme = theme;
         let state = &mut h.state_mut().views.active.board;
         state.router_settings_open = true;
-        assert!(state.tracks.direct_track_drag);
+        assert_eq!(state.tracks.drag_mode, pcbcraft_engine::board::route::Mode::Highlight);
         h.run();
         let revision = h.state().session.revision();
-        let name = "router:use_policy_for_track_drags";
+        let name = "router:track_drag_policy";
         let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":name})).unwrap();
         assert!(handles["handles"].as_array().unwrap().iter().any(|target| target["name"] == name && target["enabled"] == true));
         let at = command(&mut h, "ui.at", json!({"window":0,"handle":name})).unwrap();
         command(&mut h, "ui.click", json!({"window":0,"target":{"handle":name},"layout":at["layout"]})).unwrap();
         assert_eq!(finish(&mut h)["state"], "completed");
-        assert!(!h.state().views.active.board.tracks.direct_track_drag);
+        h.run();
+        let option = "router:track_drag_policy:shove";
+        let at = command(&mut h, "ui.at", json!({"window":0,"handle":option})).unwrap();
+        command(&mut h, "ui.click", json!({"window":0,"target":{"handle":option},"layout":at["layout"]})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+        assert_eq!(h.state().views.active.board.tracks.drag_mode, pcbcraft_engine::board::route::Mode::Shove);
         assert_eq!(h.state().session.revision(), revision);
     }
 }

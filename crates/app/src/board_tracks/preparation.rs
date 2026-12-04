@@ -118,7 +118,7 @@ impl Preparation {
             return Some(notice.clone());
         }
         if self.ready() && !self.collisions.is_empty() {
-            return Some("Clearance violations in preview".into());
+            return Some("Copper collisions in preview".into());
         }
         self.wanted.as_ref().map(|_| {
             self.queue

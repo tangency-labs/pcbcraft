@@ -1543,7 +1543,11 @@ fn a_zoned_board_allows_via_shove_and_track_drag_after_removing_pours() {
         let params = json!({"tracks":[{"track":a,"start":p(20,y+1),"end":p(80,y+1)},{"track":b,"start":p(20,y+60),"end":p(20,y+1)}],
             "mode":mode,"expected_revision":revision});
         let error = s.apply(crate::RESHAPE_TRACKS, &params).unwrap_err().to_string();
-        assert!(error.contains("Remove pours"), "{mode}: {error}");
+        if mode == "shove_vias" {
+            assert!(error.contains("Remove pours"), "{error}");
+        } else {
+            assert!(!error.contains("Remove pours"), "{error}");
+        }
         assert_eq!(s.revision(), revision);
         assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), zoned);
     }
