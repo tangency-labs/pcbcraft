@@ -251,7 +251,8 @@ impl Session {
 
     /// Construct work only for a validated command with a current preparation context.
     fn copper_job(&self, context: &CopperPreparation, command: &'static str, params: Arc<Value>) -> CopperEditJob {
-        let collect_collisions = command == RESHAPE_TRACKS && matches!(params.get("mode").and_then(Value::as_str), Some("highlight" | "shove"));
+        let collect_collisions =
+            command == RESHAPE_TRACKS && matches!(params.get("mode").and_then(Value::as_str), Some("highlight" | "shove" | "shove_vias"));
         CopperEditJob {
             context: context.clone(),
             defer_net_reconciliation: self.defer_net_reconciliation,

@@ -1206,6 +1206,41 @@ fn connected_drag_pushes_a_neighbor() {
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), after);
 }
 
+/// Shove bends the grabbed stroke around a fixed via and then displaces the
+/// unlocked track in its new path. The via and locked track stay fixed.
+#[test]
+fn shove_drag_detours_a_fixed_via_before_pushing_a_movable_neighbor() {
+    let mut s = board();
+    let dragged = add(&mut s, vec![p(0, -20), p(100, -20)], 250_000)[0];
+    let locked = add(&mut s, vec![p(25, -10), p(75, -10)], 250_000)[0];
+    let rail = add(&mut s, vec![p(0, 9), p(100, 9)], 250_000)[0];
+    let at = p(50, 0);
+    s.apply(crate::ADD_VIA, &json!({"at":at,"expected_revision":s.revision()})).unwrap();
+    let via = view(&s).vias()[0].id;
+    s.apply(SET_COPPER_LOCKED, &json!({"board":view(&s).target.board,"tracks":[locked],"vias":[via],"locked":true,"expected_revision":s.revision()}))
+        .unwrap();
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let tracks = json!([{"track":dragged,"start":p(0,0),"end":p(100,0)}]);
+    let strict = json!({"tracks":tracks,"mode":"highlight","expected_revision":s.revision()});
+    assert!(s.apply(crate::RESHAPE_TRACKS, &strict).is_err());
+    for mode in ["shove", "shove_vias"] {
+        let shove = json!({"tracks":tracks,"mode":mode,"expected_revision":s.revision()});
+        let mut job = s.prepare_copper_edit(crate::RESHAPE_TRACKS, &shove).unwrap();
+        while !job.step(64) {}
+        let prepared = job.take_result().unwrap_or_else(|error| panic!("{mode}: {error}")).unwrap();
+        let drawn = prepared.drag_replacements();
+        assert!(drawn.iter().any(|path| path.track == dragged && path.points.len() > 2));
+        assert!(drawn.iter().any(|path| path.track == rail && path.points.len() > 2));
+        assert!(!drawn.iter().any(|path| path.track == locked));
+        assert!(prepared.drag_vias().is_empty());
+        s.commit_copper_edit(prepared).unwrap();
+        assert_eq!(view(&s).vias()[0].at, at);
+        assert!(!query(&s).exhaustive_pairs().decisions.iter().any(|decision| decision.clearance_violation || decision.conflicting_nets));
+        s.apply("edit.undo", &Value::Null).unwrap();
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    }
+}
+
 /// A diagonal drag can move nearby bends of a routed neighbor while retaining its remote return.
 #[test]
 fn connected_diagonal_drag_preserves_the_neighbors_remote_return() {
@@ -1669,10 +1704,45 @@ fn add_on(s: &mut Session, layer: Uuid, points: Vec<Point>, width: i64) -> Vec<U
     view(s).tracks().iter().filter(|t| !old.contains(&t.id)).map(|t| t.id).collect()
 }
 
-/// Connected track drags and via displacement require suppressed pours and preserve
-/// zone outlines. Beginning a repour revokes an already prepared edit.
+/// A same-net zone can supply the via's only contact. With pours active the
+/// solver must keep that via in place even if a detour for the dragged track fits.
 #[test]
-fn a_zoned_board_allows_via_shove_and_track_drag_after_removing_pours() {
+fn shove_vias_preserves_a_vias_connection_to_its_own_pour() {
+    let mut s = crate::board::track::tests::routed_fixture();
+    let layer = copper_layers(&s)[0];
+    let anchor = s.project().unwrap().inspect_net_registry().unwrap()["nets"][0]["anchor"].clone();
+    let target = json!({"kind":"derived","anchor":anchor});
+    let at = p(50, -200);
+    s.apply(crate::ADD_VIA, &json!({"at":at,"target":target,"expected_revision":s.revision()})).unwrap();
+    let via = view(&s).vias().iter().find(|via| via.at == at).unwrap().id;
+    let track = add(&mut s, vec![p(20, -170), p(80, -170)], 250_000)[0];
+    let params = json!({"tracks":[{"track":track,"start":p(20,-198),"end":p(80,-198)}],"mode":"shove_vias"});
+    let prepare = |s: &Session| {
+        let mut input = params.clone();
+        input["expected_revision"] = json!(s.revision());
+        let mut job = s.prepare_copper_edit(crate::RESHAPE_TRACKS, &input).unwrap();
+        while !job.step(256) {}
+        job.take_result()
+    };
+    assert!(prepare(&s).unwrap().unwrap().drag_vias().iter().any(|movement| movement.via == via));
+    s.apply(
+        crate::board::zones::ADD_ZONE,
+        &json!({"layer":layer,"target":target,
+        "points":[p(45,-205),p(55,-205),p(55,-195),p(45,-195)],"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    match prepare(&s) {
+        Ok(Some(landing)) => assert!(landing.drag_vias().is_empty()),
+        Err(crate::CommandError::CopperCollision { blockers }) => assert!(blockers.contains(&via.to_string())),
+        _ => panic!("expected a checked detour or the pinned via"),
+    }
+    assert_eq!(view(&s).vias().iter().find(|v| v.id == via).unwrap().at, at);
+}
+
+/// A via drag can carry both layers with pours enabled. New-route via moves
+/// still require suppressed pours, and repour revokes a prepared drag.
+#[test]
+fn connected_via_shove_on_a_zoned_board_preserves_followers_and_fill_authority() {
     let mut s = crate::board::track::tests::routed_fixture();
     let layers = copper_layers(&s);
     // The fixture footprints sit near the origin; the joint fixture stays 20 mm below them.
@@ -1703,19 +1773,22 @@ fn a_zoned_board_allows_via_shove_and_track_drag_after_removing_pours() {
     assert!(plan.replacements.iter().all(|r| followers.iter().all(|f| f.id != r.track)), "{plan:?}");
     assert_eq!(view(&s).vias().iter().find(|v| v.id == via).unwrap().at, at);
 
-    for mode in ["shove", "shove_vias"] {
-        let params = json!({"tracks":[{"track":a,"start":p(20,y+1),"end":p(80,y+1)},{"track":b,"start":p(20,y+60),"end":p(20,y+1)}],
-            "mode":mode,"expected_revision":revision});
-        let error = s.apply(crate::RESHAPE_TRACKS, &params).unwrap_err().to_string();
-        if mode == "shove_vias" {
-            assert!(error.contains("Remove pours"), "{error}");
-        } else {
-            assert!(!error.contains("Remove pours"), "{error}");
-        }
-        assert_eq!(s.revision(), revision);
-        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), zoned);
+    let params = json!({"tracks":[{"track":a,"start":p(20,y+1),"end":p(80,y+1)},{"track":b,"start":p(20,y+60),"end":p(20,y+1)}],
+        "mode":"shove_vias","expected_revision":revision});
+    let mut job = s.prepare_copper_edit(crate::RESHAPE_TRACKS, &params).unwrap();
+    while !job.step(256) {}
+    let prepared = job.take_result().unwrap().unwrap();
+    let moved = prepared.drag_vias().iter().find(|m| m.via == via).expect("preview must displace the via").at;
+    s.commit_copper_edit(prepared).unwrap();
+    assert_ne!(moved, at);
+    assert!(view(&s).zone_fill_enabled());
+    assert_eq!(view(&s).vias().iter().find(|v| v.id == via).unwrap().at, moved);
+    for follower in &followers {
+        let laid = view(&s).tracks().iter().find(|track| track.id == follower.id).unwrap();
+        assert_eq!((laid.start, laid.end, laid.layer), (follower.start, moved, follower.layer));
     }
-    // The zone stays the latest Undo step: the refused drags recorded nothing.
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), zoned);
     s.apply("edit.undo", &Value::Null).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), unzoned);
     s.apply("edit.redo", &Value::Null).unwrap();

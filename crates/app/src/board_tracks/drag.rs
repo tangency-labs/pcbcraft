@@ -87,6 +87,28 @@ impl ClearanceStop {
         }
     }
 
+    /// A refused shove starts at the known clear side and searches directly
+    /// toward the obstacle. Keep the last displayed geometry until the first
+    /// verified landing is available, even when the pickup was the only clear point.
+    pub(super) fn blocked_shove(target: Offset, clear: Offset, paths: Vec<Replacement>, blockers: &BTreeSet<String>, pixel_nm: f64) -> Self {
+        let distance = ((target.0 - clear.0) as f64).hypot((target.1 - clear.1) as f64);
+        let probes = (distance / pixel_nm.max(1.)).log2().ceil().clamp(1., 8.) as u8;
+        Self {
+            target,
+            clear,
+            paths,
+            blockers: blockers.clone(),
+            boundary: Some(DragBoundary { blocked: target, remaining: probes }),
+            settled: false,
+            ..Self::new(1)
+        }
+    }
+
+    /// A release can immediately adopt the landing already shown by a blocked shove.
+    pub(super) fn has_clear_landing(&self) -> bool {
+        self.clear != (0, 0)
+    }
+
     /// End the pointer sweep at its verified preview after a terminal refusal.
     pub(super) fn finish_at_clear(&mut self) -> Offset {
         self.settled = true;
@@ -103,11 +125,14 @@ impl ClearanceStop {
         refused: bool,
         collisions: &BTreeSet<String>,
     ) -> Offset {
+        let retarget = target != self.target;
+        if self.settled && !retarget {
+            return self.clear;
+        }
         if (ready || candidate == (0, 0)) && self.clear != candidate {
             self.clear = candidate;
             self.paths = paths.to_vec();
         }
-        let retarget = target != self.target;
         if retarget {
             let forward = ((candidate.0 - self.clear.0) as f64) * ((target.0 - self.clear.0) as f64)
                 + ((candidate.1 - self.clear.1) as f64) * ((target.1 - self.clear.1) as f64)
@@ -120,14 +145,13 @@ impl ClearanceStop {
                 return candidate;
             }
             self.boundary = None;
-        } else if self.settled {
-            return self.clear;
         }
         if !retarget && refused {
-            if collisions.is_empty() {
+            if !collisions.is_empty() {
+                self.blockers.clone_from(collisions);
+            } else if self.blockers.is_empty() {
                 return candidate;
             }
-            self.blockers.clone_from(collisions);
             self.boundary.get_or_insert(DragBoundary { blocked: candidate, remaining: 8 }).blocked = candidate;
         } else if !retarget && !ready && candidate != (0, 0) {
             return candidate;
@@ -138,6 +162,9 @@ impl ClearanceStop {
             }
             self.boundary = None;
             self.settled = true;
+            if self.clear == (0, 0) {
+                self.paths.clear();
+            }
             return self.clear;
         }
         if self.clear == target {
@@ -156,6 +183,20 @@ impl ClearanceStop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Releasing during refinement keeps the visible landing even if the
+    /// pending candidate completes on the same frame as the release.
+    #[test]
+    fn release_latches_the_displayed_shove_boundary() {
+        let target = (1_000_000, 0);
+        let hits = BTreeSet::from(["via".to_owned()]);
+        let mut stop = ClearanceStop::blocked_shove(target, (0, 0), Vec::new(), &hits, 10_000.);
+        let clear = stop.advance(target, target, &[], false, true, &hits);
+        let pending = stop.advance(target, clear, &[], true, false, &BTreeSet::new());
+        assert_ne!(clear, pending);
+        assert_eq!(stop.finish_at_clear(), clear);
+        assert_eq!(stop.advance(target, pending, &[], true, false, &BTreeSet::new()), clear);
+    }
+
     #[test]
     fn pending_clearance_step_survives_pointer_motion_and_can_reverse() {
         let mut stop = ClearanceStop::new(250_000);

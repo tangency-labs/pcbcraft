@@ -14,6 +14,33 @@ pub(super) struct Motion {
     vias: Vec<ViaMove>,
 }
 
+/// Pin a via that could already connect to a pour of its own net. Foreign
+/// pours clear around displaced copper on refill. Resolve fill-net identities
+/// lazily and share them across the vias hit by this drag.
+async fn via_contacts_pour(
+    view: crate::board::view::BoardView<'_>,
+    via: &Object,
+    memberships: &mut Option<BTreeMap<usize, Option<Uuid>>>,
+) -> Result<bool, CommandError> {
+    let [index] = via.intended_nets.as_slice() else { return Ok(false) };
+    if !crate::board::route::has_enabled_zone_pours(view) {
+        return Ok(false);
+    }
+    let memberships = match memberships {
+        Some(cached) => cached,
+        None => memberships.insert(crate::board::fill::persistent_memberships(view).map_err(CommandError::Unavailable)?),
+    };
+    let Some(Some(net)) = memberships.get(index) else { return Ok(false) };
+    for zone in view.zones().iter().filter(|zone| zone.net == *net) {
+        super::super::search::yield_unit().await;
+        let region = crate::board::fill::zone_material(zone).map_err(CommandError::Unavailable)?;
+        if crate::board::fill::intersects_copper(&region, &via.contour, 0).map_err(CommandError::Unavailable)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 impl Motion {
     /// Observe the tentative move before guide or cascade validation on the same snapshot.
     #[cfg(test)]
@@ -50,10 +77,11 @@ impl Motion {
     ) -> Result<Self, CommandError> {
         let view = query.authority().view().ok_or_else(|| CommandError::Unavailable("Missing board.".into()))?;
         let mut result = Self::default();
-        if view.vias().is_empty() || crate::board::route::has_enabled_zone_pours(view) {
+        if view.vias().is_empty() {
             return Ok(result);
         }
 
+        let mut zone_memberships = None;
         for (shape, layers) in route {
             super::super::search::yield_unit().await;
             let candidates = query.candidates(shape, layers)?;
@@ -87,6 +115,9 @@ impl Motion {
                     continue;
                 }
                 let item = &query.objects()[i];
+                if via_contacts_pour(view, item, &mut zone_memberships).await? {
+                    continue;
+                }
                 let mut attached = Vec::new();
                 let mut pinned = false;
                 for j in query.candidates(&item.contour, &item.layers)? {
@@ -288,7 +319,7 @@ pub(in crate::board::route) async fn drag(
     progress: Arc<AtomicUsize>,
 ) -> Result<Plan, CommandError> {
     let view = query.authority().view().ok_or_else(|| CommandError::Unavailable("Missing board.".into()))?;
-    if !matches!(mode, Mode::Highlight | Mode::Shove) {
+    if mode == Mode::Walkaround {
         crate::board::route::check_joint_drag_pours(view)?;
     }
     // Bound the directly supplied geometry by the existing placement gesture budget.
@@ -359,7 +390,7 @@ pub(in crate::board::route) async fn drag(
         if let Ok(id) = Uuid::parse_str(&object.name)
             && moved.contains(&id)
         {
-            if mode == Mode::Walkaround {
+            if mode != Mode::Highlight {
                 originals.insert(id, object);
             }
             let intent = (object.island, object.intended_nets.clone());
@@ -409,12 +440,52 @@ pub(in crate::board::route) async fn drag(
     // that pivot around a stationary endpoint keep the primary push direction.
     fixed_motion.push(primary_motion);
     search.drag_directions = Some(fixed_motion);
-    let mut plan = search.solve_guides(&request, std::iter::once(Approach::Drag)).await?;
+    let mut plan = search.solve_guides(&request, std::iter::once(Approach::Drag(vec![head, target]))).await?;
+    if (mode == Mode::Shove || mode == Mode::ShoveVias && projection.is_none())
+        && plan.outcome != Outcome::Reached
+        && plan.blocker.as_ref().is_some_and(|blocker| {
+            search.query.objects().iter().enumerate().any(|(i, object)| object.name == *blocker && !search.movable.contains(&i))
+        })
+        && let Some((detour, replacement)) = detour_drag(&search, query, &request, first, &first_points, active_leg, &originals).await?
+    {
+        requested.retain(|path| path.track != first.track);
+        requested.push(replacement);
+        plan = detour;
+    }
     if plan.outcome == Outcome::Reached {
         motion.finish(&mut plan);
         plan.replacements.extend(requested);
     }
     Ok(plan)
+}
+
+/// Find a detour on the fixed-only projection, then run the normal cascade
+/// against the original movable copper. The requested ends stay in place.
+async fn detour_drag(
+    search: &Search<'_>,
+    query: &ClearanceQuery,
+    request: &Request,
+    source: &Ends,
+    original: &[Point],
+    active: usize,
+    objects: &BTreeMap<Uuid, &Object>,
+) -> Result<Option<(Plan, Replacement)>, CommandError> {
+    let leg = Ends { track: source.track, start: request.head, end: request.target, bends: Vec::new() };
+    let mut detour = match walk_drag(query, &search.geometry, &[leg], objects, search.budget, search.progress.clone()).await {
+        Ok(detour) => detour,
+        Err(CommandError::CopperCollision { .. } | CommandError::InvalidParams(_)) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let Some(guide) = detour.replacements.pop() else { return Ok(None) };
+    let mut points = original[..active].to_vec();
+    points.extend(guide.points.iter().copied());
+    points.extend(&original[active + 2..]);
+    let clearance = query.membership_clearance(&search.pickup.nets, &search.pickup.nets) as f64;
+    if points.len() > crate::board::track::MAX_PATH_POINTS || !chains::legal_stroke(&points, request.width_nm as f64 + clearance).await {
+        return Ok(None);
+    }
+    let plan = search.solve_guides(request, std::iter::once(Approach::Drag(guide.points))).await?;
+    Ok((plan.outcome == Outcome::Reached).then_some((plan, Replacement { track: source.track, points })))
 }
 
 /// Represent the motion of a pivoted or translated non-primary drag leg.

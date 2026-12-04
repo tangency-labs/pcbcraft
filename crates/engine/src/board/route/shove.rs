@@ -453,6 +453,7 @@ pub(super) async fn run(query: &ClearanceQuery, request: &Request, budget: usize
     };
     let pickup = pickup(query, request)?;
     if request.mode == Mode::ShoveVias
+        && !query.authority().view().is_some_and(crate::board::route::has_enabled_zone_pours)
         && let Some(plan) = joints::Motion::route(query, &chains, request, &pickup, budget, progress.clone()).await?
     {
         return Ok(plan);
@@ -467,7 +468,7 @@ enum Approach {
     BoardEdge,
     Continue(Vec<Point>),
     /// D-drag supplies exact existing segment endpoints, including non-posture angles.
-    Drag,
+    Drag(Vec<Point>),
 }
 
 /// Preserve earlier turns when possible, trying both ways to connect the last corner
@@ -617,8 +618,8 @@ impl<'a> Search<'a> {
                     route.flipped = flipped;
                     plan
                 }
-                Approach::Drag => Plan {
-                    points: vec![request.head, request.target],
+                Approach::Drag(points) => Plan {
+                    points,
                     outcome: Outcome::Reached,
                     adjusted_target: None,
                     start_blocked: false,
@@ -845,7 +846,7 @@ impl<'a> Search<'a> {
             .await?;
         if let Some(directions) = &self.drag_directions {
             for push in pushes.values_mut() {
-                if let Some(&(from, toward)) = directions.get(push.piece) {
+                if let Some(&(from, toward)) = directions.get(push.piece).or_else(|| directions.last()) {
                     push.from = from;
                     push.toward = toward;
                 }

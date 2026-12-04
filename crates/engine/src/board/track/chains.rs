@@ -462,9 +462,9 @@ impl Chains {
     }
 
     /// Close legs on the same forward-going bend have overlapping clearance
-    /// envelopes. Follow the ordered source run through its proposed endpoints
+    /// envelopes. Follow the ordered source run through each proposed stroke
     /// so a folded return or a separate branch still needs clearance.
-    pub(super) fn same_corner(&self, a: usize, b: usize, ends: impl Fn(usize) -> Option<[Point; 2]>) -> bool {
+    pub(super) fn same_corner<'a>(&self, a: usize, b: usize, path: impl Fn(usize) -> Option<([Point; 2], &'a [Point])>) -> bool {
         if !self.same_run(a, b) {
             return false;
         }
@@ -473,23 +473,32 @@ impl Chains {
         let (Some(from), Some(to)) = (position(a), position(b)) else { return false };
         let mut cone: Option<Cone> = None;
         let mut previous = None;
+        let mut legs = 0;
         for &(member, reverse) in &chain.members[from.min(to)..=from.max(to)] {
-            let Some(mut leg) = ends(member) else { return false };
+            let Some((mut ends, bends)) = path(member) else { return false };
             if reverse {
-                leg.reverse();
+                ends.reverse();
             }
-            if previous.is_some_and(|end| end != leg[0]) {
+            if previous.is_some_and(|end| end != ends[0]) {
                 return false;
             }
-            if let Some(cone) = &mut cone {
-                cone.extend(leg[0], leg[1]);
-                if !cone.corner {
-                    return false;
-                }
-            } else {
-                cone = Some(Cone::new(leg[0], leg[1]));
+            legs += bends.len() + 1;
+            if legs >= MAX_POINTS {
+                return false;
             }
-            previous = Some(leg[1]);
+            let mut start = ends[0];
+            for end in (0..bends.len()).map(|i| bends[if reverse { bends.len() - 1 - i } else { i }]).chain(std::iter::once(ends[1])) {
+                if let Some(cone) = &mut cone {
+                    cone.extend(start, end);
+                    if !cone.corner {
+                        return false;
+                    }
+                } else {
+                    cone = Some(Cone::new(start, end));
+                }
+                start = end;
+            }
+            previous = Some(ends[1]);
         }
         true
     }

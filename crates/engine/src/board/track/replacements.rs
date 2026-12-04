@@ -141,7 +141,7 @@ pub(super) struct Validation {
     origin: Option<(Point, Uuid, i64)>,
     joints: BTreeSet<Uuid>,
     drag_ends: BTreeMap<String, [Point; 2]>,
-    bent_drags: BTreeSet<String>,
+    bent_drags: BTreeMap<String, Vec<Point>>,
     query: Option<Arc<ClearanceQuery>>,
     final_query: Option<ClearanceQuery>,
     final_positions: ObjectPositions<String>,
@@ -179,13 +179,20 @@ impl Validation {
         let view = source.snapshot.board_view(source.target).ok_or_else(|| CommandError::Unavailable("Missing board.".into()))?;
         let moves = &changes.vias;
         let dragged: Vec<Ends> = params.get("tracks").map(|_| param(params, "tracks")).transpose()?.unwrap_or_default();
-        let drag_ends = dragged.iter().map(|row| (row.track.to_string(), [row.start, row.end])).collect();
-        let bent_drags = dragged.iter().filter(|row| !row.bends.is_empty()).map(|row| row.track.to_string()).collect();
+        let drag_ends: BTreeMap<_, _> = dragged.iter().map(|row| (row.track.to_string(), [row.start, row.end])).collect();
+        let bent_drags = changes
+            .tracks
+            .iter()
+            .filter_map(|row| {
+                let name = row.track.to_string();
+                (row.points.len() > 2 && drag_ends.contains_key(&name)).then(|| (name, row.points.clone()))
+            })
+            .collect();
         let mut joints: BTreeSet<_> = dragged.iter().map(|row| row.track).chain(moves.iter().map(|m| m.via)).collect();
         let allow_overlap = params["allow_copper_collisions"].as_bool() == Some(true);
         let allow_clearance = allow_overlap || params["allow_clearance_violations"].as_bool() == Some(true);
         let direct_drag = params["mode"] == "highlight" && !dragged.is_empty() && moves.is_empty();
-        let track_drag = direct_drag || params["mode"] == "shove" && !dragged.is_empty() && moves.is_empty();
+        let track_drag = direct_drag || !dragged.is_empty() && matches!(params["mode"].as_str(), Some("shove" | "shove_vias"));
         if !joints.is_empty() && !track_drag {
             crate::board::route::check_joint_drag_pours(view)?;
         }
@@ -394,7 +401,10 @@ impl Validation {
                 if self.track_drag
                     && same_island
                     && needs_clearance
-                    && !decision.touches
+                    && (!decision.touches
+                        || self.final_origins[index]
+                            .zip(self.final_origins[decision.second])
+                            .is_some_and(|(a, b)| self.replaced_corner_contact(&source, a, b)))
                     && object.kind == ObjectKind::Track
                     && other.kind == ObjectKind::Track
                     && self.chains.is_none()
@@ -503,12 +513,15 @@ impl Validation {
             (None, None) => return false,
         };
         if self.track_drag
-            && !shape_a.touches(shape_b)
+            && (!shape_a.touches(shape_b) || self.replaced_corner_contact(source, old_a, old_b))
             && self.chains.as_ref().is_some_and(|chains| {
                 chains.same_corner(old_a, old_b, |i| {
                     let object = &source.objects()[i];
+                    if let Some(points) = self.bent_drags.get(&object.name) {
+                        return Some(([points[0], points[points.len() - 1]], &points[1..points.len() - 1]));
+                    }
                     let pos = self.final_positions.get(object)?;
-                    self.final_geometry.items[pos].contour.track_centerline()
+                    Some((self.final_geometry.items[pos].contour.track_centerline()?, &[]))
                 })
             })
         {
@@ -520,8 +533,8 @@ impl Validation {
             return true;
         }
         let (original_a, original_b) = (&source.objects()[old_a], &source.objects()[old_b]);
-        if self.bent_drags.contains(&original_a.name) && retains_bent_contact(original_a, original_b, shape_a, shape_b, clearance)
-            || self.bent_drags.contains(&original_b.name) && retains_bent_contact(original_b, original_a, shape_b, shape_a, clearance)
+        if self.bent_drags.contains_key(&original_a.name) && retains_bent_contact(original_a, original_b, shape_a, shape_b, clearance)
+            || self.bent_drags.contains_key(&original_b.name) && retains_bent_contact(original_b, original_a, shape_b, shape_a, clearance)
         {
             // Returning legs can share the original joint's clearance envelope.
             // Phase zero has already verified the exact pad/via/branch contact.
@@ -552,6 +565,13 @@ impl Validation {
         (within_source(shape_a, original_a) && within_source(shape_b, original_b))
             || (within_contact(shape_a, shape_b, original_a, original_b, clearance)
                 && within_contact(shape_b, shape_a, original_b, original_a, clearance))
+    }
+
+    /// Nearby portions of a retained source corner may still overlap at a
+    /// detour's short connecting bend. Separate source strokes stay distinct.
+    fn replaced_corner_contact(&self, source: &ClearanceQuery, a: usize, b: usize) -> bool {
+        let (first, second) = (&source.objects()[a], &source.objects()[b]);
+        a != b && (self.bent_drags.contains_key(&first.name) || self.bent_drags.contains_key(&second.name)) && first.contour.touches(&second.contour)
     }
 
     /// Check the same source contact during topology and final clearance validation. A split

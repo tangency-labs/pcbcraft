@@ -3869,6 +3869,52 @@ fn shove_drag_previews_connected_ends_and_publishes_the_neighbor() {
     }
 }
 
+/// A moving pointer must let the current shove finish. On release the exact
+/// captured target wins even when an earlier position was already prepared.
+#[test]
+fn moving_pointer_keeps_shove_work_alive_and_places_the_release() {
+    use pcbcraft_engine::board::route::Mode;
+    let mut h = routable();
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let joint = p(2_540_000, -5_080_000);
+    let segment = add_track(&mut h, joint, p(7_620_000, -5_080_000));
+    add_track(&mut h, p(joint.x_nm, -2_540_000), joint);
+    let rail = add_track(&mut h, p(-2_540_000, -7_720_000), p(12_700_000, -7_720_000));
+    h.state_mut().views.active.board.tracks.drag_policy = crate::board_tracks::DragPolicy::Route(Mode::Shove);
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+    let pickup = p(5_080_000, -5_080_000);
+    let target = p(pickup.x_nm, -7_620_000);
+    h.hover_at(at(&h, pickup));
+    h.run();
+    h.key_press(Key::D);
+    h.run();
+    let mut pushed = false;
+    for i in 0..200 {
+        let x = if i % 2 == 0 { target.x_nm } else { target.x_nm + 1_270_000 };
+        h.hover_at(at(&h, p(x, target.y_nm)));
+        h.step();
+        let preview = &h.state().views.active.board.tracks;
+        let grabbed = preview.displayed_drag_paths().iter().find(|path| path.track == segment).unwrap();
+        assert_eq!(grabbed.points[0], p(joint.x_nm + x - target.x_nm, target.y_nm));
+        if preview.replacements().iter().any(|path| path.track == rail) {
+            pushed = true;
+            break;
+        }
+    }
+    assert!(pushed, "the rail should move before the pointer stops");
+    assert_eq!(h.state().session.revision(), revision);
+    let release = p(target.x_nm, -6_350_000);
+    click_route(&mut h, release);
+    h.run_steps(240);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    let laid = tracks(&h);
+    assert_eq!(laid.iter().find(|t| t.id == segment).unwrap().start, p(joint.x_nm, release.y_nm));
+    assert_eq!(laid.iter().find(|t| t.id == rail).unwrap().start, p(-2_540_000, -7_720_000));
+    h.state_mut().run("edit.undo", &json!({}));
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
 /// Held input follows Router Settings. A legal preview publishes once, while a
 /// collision in Highlight mode or a fixed blocker in Shove mode is shown and refused.
 #[test]
@@ -3947,6 +3993,14 @@ fn router_settings_govern_held_track_drags() {
             let replaced = if mode == Mode::Walkaround { segment } else { obstacle };
             assert!(paths.iter().any(|path| path.track == replaced), "{policy}: {:?}", h.state().views.active.board.tracks.preparation_status());
         }
+        let landing = if locked && mode == Mode::Shove {
+            let paths = h.state().views.active.board.tracks.displayed_drag_paths();
+            let shown = paths.iter().find(|r| r.track == segment).unwrap().points[0];
+            assert!(shown.y_nm < joint.y_nm && shown.y_nm > -7_620_000, "the held preview should stop before the locked rail");
+            Some(shown)
+        } else {
+            None
+        };
         h.drop_at(target);
         h.run_steps(240);
         if blocked {
@@ -3954,6 +4008,9 @@ fn router_settings_govern_held_track_drags() {
             let placed = tracks(&h);
             let primary = placed.iter().find(|t| t.id == segment).unwrap();
             let rail = placed.iter().find(|t| t.id == obstacle).unwrap();
+            if let Some(landing) = landing {
+                assert_eq!(primary.start, landing, "release must place the clear position already shown");
+            }
             assert!(primary.start.y_nm < joint.y_nm && primary.start.y_nm > -7_620_000);
             assert!((primary.start.y_nm - rail.start.y_nm).abs() * 2 > primary.width_nm + rail.width_nm);
             assert_eq!(rail, originals.iter().find(|t| t.id == obstacle).unwrap());

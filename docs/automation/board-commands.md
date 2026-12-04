@@ -187,5 +187,5 @@ captured revision.
 up to 256 directly dragged segments. A track row can include intermediate `bends`
 when rerouting between fixed contacts. Highlight validates the requested geometry,
 Walkaround can add detour legs, and Shove can also move eligible neighboring copper.
-On boards with enabled pours, connected drags support Highlight and ordinary Shove. See the
+On boards with enabled pours, connected drags support Highlight and both Shove modes. See the
 [route planning and drag contract](../pcb/route-planning.md#through-vias-and-connected-segment-drags).
