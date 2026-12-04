@@ -149,12 +149,12 @@ pub fn decode_inline(text: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// Highest known revision of the metadata's record ID: in the destination contents or the
-/// loaded catalog, whichever is later.
-pub fn latest_revision(destination: &NativeSource, catalog: &super::sources::Catalog, metadata: &Metadata) -> u32 {
+/// Highest known revision of the metadata's record ID: in the destination contents or `known`,
+/// the loaded catalog's highest revision of it, whichever is later.
+pub fn latest_revision(destination: &NativeSource, known: u32, metadata: &Metadata) -> u32 {
     let id = metadata.item_id();
     let local = destination.items().iter().filter(|item| item.key.kind == Kind::Model && item.key.id == id).map(|item| item.key.revision).max();
-    local.unwrap_or(0).max(catalog.highest_revision(destination.library(), Kind::Model, &id))
+    local.unwrap_or(0).max(known)
 }
 
 /// Run `library.prepare_model_import` on checked parameters: transported destination documents,
@@ -168,7 +168,7 @@ pub fn execute(params: &Value, catalog: &super::sources::Catalog) -> Result<Valu
         return Err(destination.problems().join("\n"));
     }
     let manifest = documents.get("library.json").ok_or("Missing library manifest")?;
-    let latest = latest_revision(&destination, catalog, &metadata);
+    let latest = latest_revision(&destination, catalog.highest_revision(destination.library(), Kind::Model, &metadata.item_id()), &metadata);
     let base = params["base_revision"].as_u64().and_then(|revision| u32::try_from(revision).ok());
     prepare(&bytes, &metadata, &destination, manifest, latest, base, params["allow_older"] == true).map(|prepared| prepared.inspect())
 }
@@ -210,7 +210,7 @@ fn check_step(bytes: &[u8]) -> Result<(), String> {
 /// ID. A new ID is r1. An existing ID gets `latest + 1`, and an import not based on `latest`
 /// needs `allow_older`, as for other publications. An ID derived from the name must be new, and
 /// content identical to the destination's latest revision is refused rather than duplicated.
-/// The size is checked before the STEP read, and the STEP read before any revision rule.
+/// The cheap checks (size, destination, revision rules, record) run before the slow STEP read.
 pub fn prepare(
     bytes: &[u8],
     metadata: &Metadata,

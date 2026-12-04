@@ -22,6 +22,8 @@ use pcbcraft_engine::authoring::publishing::Publication;
 pub(crate) enum Capture {
     Drawing(engine::Prepared),
     Part(Arc<pcbcraft_engine::part_authoring::Prepared>),
+    /// A model import, owned by no editor document; its request uses document 0.
+    Model(Arc<pcbcraft_engine::library::model_import::Prepared>),
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl Publication for Capture {
@@ -29,30 +31,42 @@ impl Publication for Capture {
         match self {
             Self::Drawing(p) => p.documents(),
             Self::Part(p) => p.documents(),
+            Self::Model(p) => p.documents(),
         }
     }
     fn manifest(&self) -> &str {
         match self {
             Self::Drawing(p) => p.manifest(),
             Self::Part(p) => p.manifest(),
+            Self::Model(p) => p.manifest(),
         }
     }
     fn latest(&self) -> u32 {
         match self {
             Self::Drawing(p) => p.latest(),
             Self::Part(p) => p.latest(),
+            Self::Model(p) => p.latest(),
         }
     }
     fn reference(&self) -> pcbcraft_engine::library::parts::Reference {
         match self {
             Self::Drawing(p) => p.reference(),
             Self::Part(p) => p.reference(),
+            Self::Model(p) => p.reference(),
         }
     }
     fn kind(&self) -> sources::Kind {
         match self {
             Self::Drawing(p) => p.kind(),
             Self::Part(p) => p.kind(),
+            Self::Model(p) => p.kind(),
+        }
+    }
+    fn asset(&self) -> Option<(&str, &[u8])> {
+        match self {
+            Self::Drawing(p) => p.asset(),
+            Self::Part(p) => p.asset(),
+            Self::Model(p) => p.asset(),
         }
     }
 }
@@ -603,6 +617,78 @@ impl PcbApp {
         }
     }
 
+    /// Import a STEP file from `params["path"]` into the registered writable source
+    /// `params["source"]` (`app.library_import_model`). Cheap checks run here; the bounded read,
+    /// the shared engine preparation (which parses the STEP) and the asset-then-record write run
+    /// on the publication worker. A pending uncertain model import is verified instead of
+    /// preparing another; any other uncertain publication refuses.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn import_library_model(&mut self, ctx: &Context, params: &Value) -> Result<(), String> {
+        use pcbcraft_engine::library::model_import;
+        use std::io::Read;
+        if self.library_editors.busy() || self.library_sources.busy() || self.library_mutation_busy() {
+            return Err("Finish the current library operation first.".into());
+        }
+        if let Some(recovery) = self.library_editors.publisher.recovery.clone() {
+            if !matches!(recovery.prepared, Capture::Model(_)) {
+                return Err("Verify the previous uncertain publication before importing a model.".into());
+            }
+            let result = self.library_editors.publisher.start(ctx, move |_| verify_publication(recovery));
+            if result.is_ok() {
+                self.message = None;
+                self.library_editors.notice = Some("Verifying imported model…".into());
+            }
+            return result;
+        }
+        let source = params["source"].as_str().ok_or("A destination source is required.")?.to_owned();
+        if !self.writable_libraries().iter().any(|(id, _)| *id == source) {
+            return Err("Choose an available writable native folder library.".into());
+        }
+        let file = std::path::PathBuf::from(params["path"].as_str().ok_or("A STEP file path is required.")?);
+        let extension = file.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+        if !matches!(extension.as_deref(), Some("step" | "stp")) {
+            return Err("Choose a .step or .stp file.".into());
+        }
+        let metadata = model_import::Metadata::parse(&params["metadata"])?;
+        let loaded = self.session.libraries().inspect();
+        let entry = loaded.as_array().into_iter().flatten().find(|entry| entry["source"] == source).ok_or("Library is unavailable.")?;
+        let library = entry["library"].as_str().ok_or("Missing library identity.")?.to_owned();
+        let known = self.session.libraries().highest_revision(&library, sources::Kind::Model, &metadata.item_id());
+        let base = params["base_revision"].as_u64().and_then(|revision| u32::try_from(revision).ok());
+        let allow_older = params["allow_older"] == true;
+        let path = self.library_sources.registered.iter().find(|r| r.source == source).ok_or("Missing library registration.")?.path.clone();
+        let generation = self.session.libraries().generation();
+        let result = self.library_editors.publisher.start(ctx, move |send| {
+            // Read one byte past the limit so an oversized file is refused without reading it all.
+            let mut bytes = Vec::new();
+            std::fs::File::open(&file)
+                .and_then(|opened| opened.take(pcbcraft_engine::library::parts::MAX_MODEL_BYTES + 1).read_to_end(&mut bytes))
+                .map_err(|error| format!("Could not read {}: {error}", file.display()))?;
+            let root = std::path::Path::new(&path);
+            let manifest = pcbcraft_storage::library::publishing::read_manifest(root)?;
+            if engine::destination(&manifest)? != library {
+                return Err("Destination library changed; refresh before importing.".into());
+            }
+            let destination = pcbcraft_storage::library::load(root)?;
+            let latest = model_import::latest_revision(&destination, known, &metadata);
+            let prepared = model_import::prepare(&bytes, &metadata, &destination, &manifest, latest, base, allow_older)?;
+            drop((bytes, destination));
+            let request = Request { document: 0, source, path, generation, prepared: Capture::Model(Arc::new(prepared)) };
+            // Retain retry identity on the UI side before the asset or record can become visible.
+            send.send(Event::Prepared(request.clone())).map_err(|_| "Publisher owner disconnected before writing.")?;
+            match pcbcraft_storage::library::publishing::publish(std::path::Path::new(&request.path), &request.prepared) {
+                Ok(()) => Ok(refresh_publication(request)),
+                Err(pcbcraft_storage::library::publishing::Failure::BeforeWrite(error)) => Ok(Completion::NotWritten(error)),
+                Err(pcbcraft_storage::library::publishing::Failure::Published(error)) => Ok(Completion::Unconfirmed(request, error)),
+            }
+        });
+        if result.is_ok() {
+            self.message = None;
+            self.library_editors.notice = Some("Importing 3D model…".into());
+        }
+        result
+    }
+
     /// Start one create worker after validating capacity. Without a `folder` the worker asks for
     /// one; with a folder already chosen through Add library it writes there directly. An empty
     /// folder becomes the library, an occupied one is refused with nothing written, and
@@ -712,8 +798,9 @@ impl PcbApp {
                 }
                 Err(error) => error,
                 Ok(Completion::Unconfirmed(request, error)) => {
+                    let again = if matches!(request.prepared, Capture::Model(_)) { "Import the model again" } else { "Publish again" };
                     self.library_editors.publisher.recovery = Some(request);
-                    format!("{error}. Publish again to verify this same revision without writing another.")
+                    format!("{error}. {again} to verify this same revision without writing another.")
                 }
                 Ok(Completion::Published(request, refresh)) => {
                     if let Some(doc) = self.library_editors.documents.get_mut(&request.document)
@@ -729,6 +816,7 @@ impl PcbApp {
                         match &request.prepared {
                             Capture::Part(prepared) => prepared.record().name(),
                             Capture::Drawing(prepared) => prepared.item().name.as_str(),
+                            Capture::Model(prepared) => prepared.record().name.as_str(),
                         }
                     );
                     match self.adopt_published_source(&request.source, &request.path, request.generation, refresh) {
