@@ -1229,6 +1229,9 @@ pub const MIRROR_SYMBOL: &str = "schematic.mirror_symbol";
 pub const DELETE_SYMBOL: &str = "schematic.delete_symbol";
 /// Set component fields and optional placed-symbol coordinates/orientation in one undo step.
 pub const SET_SYMBOL_FIELDS: &str = "schematic.set_symbol_fields";
+/// `schematic.set_symbol_fields` parameters that edit the symbol; a request must name at least
+/// one of them, and each omitted one keeps its current state.
+const SYMBOL_FIELD_EDITS: [&str; 8] = ["reference", "value", "designator_locked", "metadata", "field_layout", "rotation", "x_nm", "y_nm"];
 /// Assign a pinned generic footprint and record its physical pad mapping.
 pub const PLACE_FOOTPRINT: &str = "pcb.place_footprint";
 pub use board::assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINTS};
@@ -2090,11 +2093,21 @@ const CATALOG: &[Command] = &[
     Command {
         id: SET_SYMBOL_FIELDS,
         title: "Edit Symbol Fields",
-        summary: "Set reference, value, optional designator lock, metadata, field appearance and placement together. Attached wires follow center changes. References remain unique. Undoable.",
+        summary: "Set reference, value, designator lock, metadata, field appearance and placement together; omitted ones stay unchanged, but at least one is required. Attached wires follow center changes. References remain unique. Undoable.",
         params: &[
             SYMBOL,
-            Param { required: true, name: "reference", summary: "Reference designator, such as R7", kind: ParamKind::Text },
-            Param { required: true, name: "value", summary: "Value text, such as 4.7k", kind: ParamKind::Text },
+            Param {
+                required: false,
+                name: "reference",
+                summary: "Reference designator, such as R7; omission preserves the current reference",
+                kind: ParamKind::Text,
+            },
+            Param {
+                required: false,
+                name: "value",
+                summary: "Value text, such as 4.7k; omission preserves the current value",
+                kind: ParamKind::Text,
+            },
             Param {
                 required: false,
                 name: "designator_locked",
@@ -5500,8 +5513,11 @@ impl Session {
         Ok(json!({"revision":self.revision,"provisional":true,"changes":changes}))
     }
 
-    /// Set component-owned fields through a placed unit. References must be unique across
-    /// components; both fields are bounded single-line text. Optional orientation and center axes
+    /// Set component-owned fields through a placed unit. Reference and value are each optional:
+    /// an omitted one keeps its current text and is not revalidated, so a value-only edit needs
+    /// no current reference. A request naming none of [`SYMBOL_FIELD_EDITS`] is `InvalidParams`
+    /// and changes nothing. A supplied reference must be unique across components; supplied
+    /// fields are bounded single-line text. Optional orientation and center axes
     /// change in the same transaction; omitted placement fields retain their values. Center changes
     /// share Move Symbol's exact contacts and optional healing, preserving attached wires.
     /// Orientation changes retain naming-terminal contacts without rewriting authored bends.
@@ -5514,12 +5530,20 @@ impl Session {
     /// Validation/contact failures reject the entire edit; unchanged edits are no-ops.
     fn set_symbol_fields(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
+        if !SYMBOL_FIELD_EDITS.iter().any(|name| params.get(*name).is_some_and(|value| !value.is_null())) {
+            return Err(CommandError::InvalidParams(format!(
+                "`{SET_SYMBOL_FIELDS}` needs at least one of {}",
+                SYMBOL_FIELD_EDITS.map(|name| format!("`{name}`")).join(", ")
+            )));
+        }
         let project = self.open_project()?;
         let index = Self::symbol_param(project, params)?;
         let component =
             project.component(&project.symbols[index]).ok_or_else(|| CommandError::InvalidParams("symbol has no component".to_owned()))?;
-        let reference = params["reference"].as_str().unwrap_or_default().trim().to_owned();
-        let mut value = params["value"].as_str().unwrap_or_default().trim().to_owned();
+        let supplied_reference = params.get("reference").and_then(Value::as_str).map(|text| text.trim().to_owned());
+        let supplied_value = params.get("value").and_then(Value::as_str).map(|text| text.trim().to_owned());
+        let reference = supplied_reference.clone().unwrap_or_else(|| component.reference.clone());
+        let mut value = supplied_value.clone().unwrap_or_else(|| component.value.clone());
         let designator_locked = params.get("designator_locked").and_then(Value::as_bool).unwrap_or(component.designator_locked);
         let introduced_lock = designator_locked && !component.designator_locked;
         let mut part_selection = component.part.clone();
@@ -5529,10 +5553,14 @@ impl Session {
         {
             value = canonical;
         }
-        schematic::check_reference(&reference).map_err(CommandError::InvalidParams)?;
-        schematic::check_value(&value).map_err(CommandError::InvalidParams)?;
-        if project.components.values().any(|other| other.ordinal != component.ordinal && other.reference == reference) {
-            return Err(CommandError::InvalidParams(format!("another component is already {reference}")));
+        if supplied_reference.is_some() {
+            schematic::check_reference(&reference).map_err(CommandError::InvalidParams)?;
+            if project.components.values().any(|other| other.ordinal != component.ordinal && other.reference == reference) {
+                return Err(CommandError::InvalidParams(format!("another component is already {reference}")));
+            }
+        }
+        if supplied_value.is_some() {
+            schematic::check_value(&value).map_err(CommandError::InvalidParams)?;
         }
         let rotation = params["rotation"].as_u64().map_or(project.symbols[index].rotation, |degrees| (degrees / 90) as u8);
         let original_position = project.symbols[index].position;
@@ -6152,6 +6180,71 @@ mod tests {
         s.apply("edit.undo", &Value::Null).unwrap();
         assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
         s.apply("edit.redo", &Value::Null).unwrap();
+        assert!(Arc::ptr_eq(&changed, &s.snapshot().unwrap()));
+    }
+
+    /// `reference` and `value` are each optional: an omitted one keeps its text, each edit is one
+    /// revision-checked undo step, and a request naming no edit is refused without any change.
+    #[test]
+    fn symbol_fields_change_value_or_reference_alone() {
+        let mut s = Session::default();
+        s.apply("project.new", &json!({})).unwrap();
+        for x_nm in [0, 25_400_000] {
+            s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":x_nm,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+        }
+        let fields = |s: &Session| {
+            let project = s.project().unwrap();
+            (project.reference(&project.symbols()[0]), project.value(&project.symbols()[0]).to_owned())
+        };
+        let (reference, value) = fields(&s);
+        assert_ne!(value, "4.7k");
+
+        let before = s.snapshot().unwrap();
+        let revision = s.revision();
+        s.apply(SET_SYMBOL_FIELDS, &json!({"symbol":"symbol-2","value":" 4.7k ","expected_revision":revision})).unwrap();
+        assert_eq!(s.revision(), revision + 1);
+        assert_eq!(fields(&s), (reference.clone(), "4.7k".to_owned()), "value alone keeps the reference");
+        s.apply("edit.undo", &Value::Null).unwrap();
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()), "one undo step");
+
+        let revision = s.revision();
+        s.apply(SET_SYMBOL_FIELDS, &json!({"symbol":"symbol-2","reference":"R7","expected_revision":revision})).unwrap();
+        assert_eq!(s.revision(), revision + 1);
+        assert_eq!(fields(&s), ("R7".to_owned(), value.clone()), "reference alone keeps the value");
+        let taken = s.project().unwrap().reference(&s.project().unwrap().symbols()[1]);
+        let changed = s.snapshot().unwrap();
+        for invalid in [json!({"reference":taken}), json!({"reference":"R 9"}), json!({"value":" "})] {
+            let mut params = json!({"symbol":"symbol-2","expected_revision":s.revision()});
+            params.as_object_mut().unwrap().extend(invalid.as_object().unwrap().clone());
+            assert!(matches!(s.apply(SET_SYMBOL_FIELDS, &params), Err(CommandError::InvalidParams(_))), "{params}");
+            assert!(Arc::ptr_eq(&changed, &s.snapshot().unwrap()));
+        }
+        assert!(
+            matches!(
+                s.apply(SET_SYMBOL_FIELDS, &json!({"symbol":"symbol-2","value":"stale","expected_revision":revision})),
+                Err(CommandError::StaleRevision { .. })
+            ),
+            "a stale value-only edit is refused"
+        );
+        assert!(Arc::ptr_eq(&changed, &s.snapshot().unwrap()));
+
+        let revision = s.revision();
+        for neither in [
+            json!({"symbol":"symbol-2","expected_revision":revision}),
+            json!({"symbol":"symbol-2","dry_run":false,"auto_heal":true,"expected_revision":revision}),
+        ] {
+            let Err(CommandError::InvalidParams(message)) = s.apply(SET_SYMBOL_FIELDS, &neither) else {
+                panic!("a request naming no edit must be refused: {neither}");
+            };
+            assert!(message.contains("at least one of `reference`, `value`"), "{message}");
+            assert_eq!(s.revision(), revision);
+            assert!(Arc::ptr_eq(&changed, &s.snapshot().unwrap()));
+        }
+
+        s.apply(SET_SYMBOL_FIELDS, &json!({"symbol":"symbol-2","reference":"R8","value":"10k","expected_revision":revision})).unwrap();
+        assert_eq!(s.revision(), revision + 1);
+        assert_eq!(fields(&s), ("R8".to_owned(), "10k".to_owned()), "both together keep their behaviour");
+        s.apply("edit.undo", &Value::Null).unwrap();
         assert!(Arc::ptr_eq(&changed, &s.snapshot().unwrap()));
     }
 

@@ -51,9 +51,13 @@ Island area is shown in mm². Each committed change is one undoable transaction;
 the resulting fill is recalculated from the new saved intent.
 
 The stored net UUID follows the existing registry's anchored continuation after
-a split. If that identity becomes ambiguous or retired, Properties and inspection
-report that state. A zone never silently switches to another branch or merged
-identity. Choose another current net explicitly when that is the desired edit.
+a split. When an edit merges the zone's net into a fresh identity, or an
+ambiguity resolution retires the zone's provisional branch, the zone moves to
+the single successor that the registry records, in the same undoable edit. If the
+identity becomes ambiguous, or is retired without a successor, the zone keeps it,
+and Properties, inspection and DRC report that state; an ambiguous finding names
+the candidate nets. A zone never switches to one of several branches or to a net
+chosen by name. Choose another current net explicitly when that is the desired edit.
 
 With a zone, track, via or pad selected, choose **Net color…** in **Properties**
 to set the color for its active persistent net. The color follows that net's outlines and pours across

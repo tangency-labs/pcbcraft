@@ -5,12 +5,17 @@ shopt -s nullglob
 
 repo="repos/$GITHUB_REPOSITORY"
 prefix="pcbcraft-nightly-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+release_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/nightly"
+
+report_publication() {
+    printf '%s\n' "$1" | tee -a "$GITHUB_STEP_SUMMARY"
+}
 
 current_main() {
     local main_sha
     main_sha="$(gh api "$repo/git/ref/heads/main" --jq '.object.sha')" || exit 1
     if [[ "$main_sha" != "$GITHUB_SHA" ]]; then
-        echo "Skipping Nightly publication because main has moved."
+        report_publication "Nightly was not published because \`main\` advanced beyond \`$GITHUB_SHA\`."
         return 1
     fi
 }
@@ -55,8 +60,8 @@ if [[ "$release" == '{}' && -n "$tag_sha" && "$tag_sha" != "$GITHUB_SHA" ]]; the
 fi
 
 {
-    printf 'Desktop packages for commit `%s` after full CI passed on `main`.\n\n' "$GITHUB_SHA"
-    printf '[CI run](%s/%s/actions/runs/%s)\n\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
+    printf 'Desktop packages built from commit `%s` on `main`.\n\n' "$GITHUB_SHA"
+    printf '[Nightly workflow run](%s/%s/actions/runs/%s)\n\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
     for asset in nightly-assets/*; do
         name="${asset##*/}"
         printf -- '- [%s](%s/%s/releases/download/nightly/%s)\n' "${name#"$prefix-"}" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$name"
@@ -71,6 +76,7 @@ if [[ "$release" == '{}' ]]; then
     fi
     gh release create nightly --repo "$GITHUB_REPOSITORY" "${target[@]}" --prerelease --latest=false \
         --title "PCBcraft Nightly" --notes-file nightly-notes.md nightly-assets/*
+    report_publication "Published [PCBcraft Nightly]($release_url) for \`$GITHUB_SHA\`."
     exit 0
 fi
 
@@ -85,6 +91,7 @@ fi
 
 gh release edit nightly --repo "$GITHUB_REPOSITORY" --draft=false --prerelease --latest=false \
     --title "PCBcraft Nightly" --notes-file nightly-notes.md
+report_publication "Published [PCBcraft Nightly]($release_url) for \`$GITHUB_SHA\`."
 # Remove only the job's older uploads after the new downloads are linked.
 stale_assets="$(jq -r --arg prefix "$prefix-" '.assets[] | select(
     (.name | test("^pcbcraft-nightly-[0-9]+-[0-9]+-")) and
