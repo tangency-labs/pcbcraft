@@ -257,8 +257,8 @@ Submit a reached plan's `replacements` and `via_moves` with the route and its
 captured revision.
 
 `pcb.reshape_tracks` accepts the same explicit modes and `expected_revision` for
-up to 256 directly dragged segments. Highlight validates the requested geometry,
+up to 256 directly dragged segments. A track row can include intermediate `bends`
+when rerouting between fixed contacts. Highlight validates the requested geometry,
 Walkaround can add detour legs, and Shove can also move eligible neighboring copper.
-When a board has an authored zone, `pcb.plan_route` keeps vias fixed and
-`pcb.reshape_tracks` refuses policy-driven drags. See the
+On boards with enabled pours, connected drags support Highlight and both Shove modes. See the
 [route planning and drag contract](../pcb/route-planning.md#through-vias-and-connected-segment-drags).

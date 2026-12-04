@@ -49,6 +49,7 @@ mod editor_layout;
 mod editor_view;
 mod editor_windows;
 mod editor_workspace;
+mod example_projects;
 mod external_clipboard;
 mod field_actions;
 mod footprint_assignment;
@@ -473,6 +474,8 @@ pub struct PcbApp {
     updater: desktop_update::Updater,
     /// Whether the Home page replaces the ribbon and canvas. The project stays open behind it.
     home: bool,
+    /// Schematic previews for Home's bundled example cards, prepared when Home is first drawn.
+    example_previews: example_projects::ExamplePreviews,
     /// The project path the desktop command line asked to open, spent on the first drawn
     /// frame; `None` keeps startup at Home.
     #[cfg(not(target_arch = "wasm32"))]
@@ -3222,7 +3225,7 @@ impl PcbApp {
         self.report_startup_open(update.as_ref());
         if let Some(update) = update {
             match update {
-                project_files::Update::Opened => {
+                update @ (project_files::Update::Opened | project_files::Update::OpenedExample) => {
                     self.views.bind_opened_project(&self.session);
                     for view in self.views.all_mut() {
                         view.fit_opened_project();
@@ -3237,7 +3240,12 @@ impl PcbApp {
                         self.dialog = Dialog::None;
                     }
                     self.message = None;
-                    self.file_notice = Some(self.files.open_notice());
+                    // An example copy has no file yet; say how to keep it instead of where it came from.
+                    self.file_notice = Some(if matches!(update, project_files::Update::OpenedExample) {
+                        example_projects::notice().to_owned()
+                    } else {
+                        self.files.open_notice()
+                    });
                 }
                 project_files::Update::Message(text) => self.file_notice = Some(text),
                 #[cfg(not(target_arch = "wasm32"))]
