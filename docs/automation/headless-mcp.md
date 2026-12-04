@@ -97,8 +97,9 @@ component `terminals`. An unrouted connection lists its one net and both endpoin
 and its message names the net, such as "Unrouted connection on net GND". When the net has no
 resolvable name, its `name` is empty and the message stays "Unrouted connection". An
 `unconnected` finding for an assigned via island with no pad connection lists the via's net
-without terminals and names it in the message; when that net cannot be resolved, the finding
-has no `nets` entry and the message names no net.
+without terminals and names it in the message. When the via's net index cannot be resolved,
+the finding has no `nets` entry; when the index resolves but its name does not, the `nets`
+entry has an empty `name`. In both cases the message names no net.
 Closed Board Outline drawings whose boundaries cross, touch or share an edge are grouped into one
 union component and reported as `ambiguous_outline` (listing those drawings' UUIDs), while
 disjoint closed outlines still nest by even-odd parity so a cut-out away from an overlap remains
