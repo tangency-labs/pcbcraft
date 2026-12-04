@@ -17,6 +17,7 @@ fn pad_contours_test_contact_with_round_track_ends() {
             corners,
             layers: Vec::new(),
             net: None,
+            role_membership: None,
             plated_slot: None,
             group: 0,
             asymmetric_drill: None,
