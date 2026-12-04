@@ -1195,7 +1195,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let windowed_paste = board.format == WINDOWED_PASTE_BOARD_FORMAT;
     let supports_windowed_paste = windowed_paste || supports_reference_intent;
-    let has_windowed_paste = board.footprints.iter().any(|footprint| footprint.pad_overrides.values().any(crate::board::definition::RectPad::has_paste_openings));
+    let has_windowed_paste =
+        board.footprints.iter().any(|footprint| footprint.pad_overrides.values().any(crate::board::definition::RectPad::has_paste_openings));
     if (has_windowed_paste && !supports_windowed_paste) || (windowed_paste && !has_windowed_paste) {
         return Err("board.json: separate paste openings in a pad override require board format 67 or later, and format 67 requires one".into());
     }

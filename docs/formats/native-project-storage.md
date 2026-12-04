@@ -374,7 +374,10 @@ exact lineage review. Both formats require a nonempty `reference_intent` object
 alongside `setup`, not inside it. Its nested rows and binding selectors are named
 JSON objects, not positional arrays. Without reference intent, the writer chooses
 the format required by the other authored board records. The project board registry
-and instance document formats are unchanged.
+and instance document formats are unchanged. Experimental builds from [#892](https://github.com/tangency-labs/pcbcraft/pull/892)
+wrote reference intent as `/67` and exact reviews as `/68`. These experimental
+encodings are refused rather than interpreted as the current formats; there is
+no automatic migration.
 
 - `plane_defaults` contains `{ "layer": UUID, "net": UUID }` rows sorted by
   copper layer UUID, with at most one row per layer. A default does not create,

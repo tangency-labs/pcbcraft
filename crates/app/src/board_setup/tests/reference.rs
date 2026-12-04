@@ -890,7 +890,6 @@ fn named_split_reaffirmation_is_explicit_per_binding() {
     let split = (ReferenceBindingState::Split, ReferenceBindingState::Split);
     assert_eq!(binding_states(&h), split);
     let revision = h.state().session.revision();
-    let split_bytes = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     let reaffirm = format!("{REF}:default:{}:reaffirm", f.layers[1]);
     let mut confirm = generation_args(revision);
     let review = rpc(&mut h, PREVIEW_PLANE_ZONE, confirm.clone()).unwrap();
@@ -908,6 +907,18 @@ fn named_split_reaffirmation_is_explicit_per_binding() {
     named(&mut h, &reaffirm);
     assert_eq!(h.state().session.revision(), revision);
     named(&mut h, "button:Cancel");
+    assert_eq!(binding_states(&h), split);
+    // An unrelated Bottom arc must not prevent the same saved reference recovery.
+    run(
+        h.state_mut(),
+        pcbcraft_engine::board::arc::SET_ARCS,
+        json!({"board":f.board,"arcs":[{
+        "id":Uuid::from_u128(0x26363),"layer":f.layers[3],"width_nm":200000,"direction":"clockwise",
+        "center":{"x_nm":18000000,"y_nm":8000000},"start":{"x_nm":19000000,"y_nm":8000000},"end":{"x_nm":18000000,"y_nm":9000000}}]}),
+    );
+    h.run();
+    let revision = h.state().session.revision();
+    let split_bytes = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     assert_eq!(binding_states(&h), split);
     open(&mut h);
     select(&mut h, &format!("{REF}:default:layer"), f.layers[1]);

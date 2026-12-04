@@ -1006,7 +1006,7 @@ fn zone_hole_board_format_retains_exact_native_bytes() {
 }
 
 /// Both reference headers are current when selected by the writer. An unrelated schematic edit
-/// must preserve even a noncanonical board document, including an exact /68 reaffirmation.
+/// must preserve even a noncanonical board document, including an exact /69 reaffirmation.
 #[test]
 fn reference_intent_formats_retain_exact_native_bytes() {
     use pcbcraft_engine::{CONNECT_PINS, DELETE_WIRE, INITIALIZE_BOARD_SETUP, SET_BOARD_SETUP};
@@ -1036,7 +1036,7 @@ fn reference_intent_formats_retain_exact_native_bytes() {
     apply(&mut session, SET_BOARD_SETUP, json!({"setup":setup,"review_reference_bindings":[{"kind":"plane_default","layer":layer}]}));
     let reviewed = encode_documents(session.snapshot().unwrap()).unwrap();
 
-    for (version, mut documents) in [(67, declared), (68, reviewed)] {
+    for (version, mut documents) in [(68, declared), (69, reviewed)] {
         let board: serde_json::Value = serde_json::from_slice(&documents[&path]).unwrap();
         assert_eq!(board["format"], format!("pcbcraft-board/{version}"));
         documents.get_mut(&path).unwrap().extend_from_slice(b"\n \t");
