@@ -81,6 +81,47 @@ fn unconnected_findings_name_their_net() {
     assert_eq!(json!(job_report(&s)), json!(report));
 }
 
+/// An older baseline stores neither display names nor authored net names, so the name falls
+/// back to the net's lowest terminal ("R1.1"). Each net's name is resolved once per check, and
+/// the synchronous and resumable checks agree.
+#[test]
+fn unconnected_findings_name_legacy_nets_by_their_terminal() {
+    let mut s = routed_fixture();
+    outline(&mut s);
+    let mut legacy = s.snapshot().unwrap().as_ref().clone();
+    let board = std::sync::Arc::make_mut(&mut legacy.board);
+    let baseline = std::sync::Arc::make_mut(board.baseline.as_mut().unwrap());
+    for net in &mut baseline.nets {
+        net.display_name = None;
+        net.names.clear();
+    }
+    s.open_snapshot(std::sync::Arc::new(legacy));
+    let project = s.project().unwrap();
+    let baseline = project.board.baseline.as_ref().unwrap();
+    let ratsnest = view(&s).ratsnest().unwrap();
+    assert!(!ratsnest.lines.is_empty());
+    let report = check(&s);
+    for line in &ratsnest.lines {
+        let name = baseline.net_name(line.net).unwrap();
+        assert!(name.contains('.') && name != "Unresolved net", "terminal fallback, got {name}");
+        let finding = report
+            .violations
+            .iter()
+            .find(|v| {
+                v.kind == Kind::Unconnected
+                    && v.items
+                        == [
+                            format!("{}:{}", line.from.footprint, line.from.pad.number.as_str()),
+                            format!("{}:{}", line.to.footprint, line.to.pad.number.as_str()),
+                        ]
+            })
+            .unwrap();
+        assert_eq!(finding.message, format!("Unrouted connection on net {name}"));
+        assert_eq!(finding.nets[0].name, name);
+    }
+    assert_eq!(json!(job_report(&s)), json!(report));
+}
+
 /// A thin track through the 0.45 mm gap between two nets' lands is 0.175 mm from each, below a
 /// 0.2 mm clearance, so both pairs are reported; a 0.15 mm rule accepts it.
 #[test]

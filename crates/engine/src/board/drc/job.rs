@@ -311,9 +311,7 @@ impl CheckJob {
                 let copper = self.zone_fill.as_ref().map_or(&self.copper, |fill| &fill.copper);
                 if let Ok(r) = view.ratsnest_with_copper(copper) {
                     let baseline = view.project().board.baseline.as_deref();
-                    for l in &r.lines {
-                        self.found.push(super::unrouted(baseline, l));
-                    }
+                    super::push_unrouted(baseline, &r.lines, &mut self.found);
                 }
             }
             7 => {

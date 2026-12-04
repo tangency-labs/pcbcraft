@@ -162,12 +162,23 @@ impl Findings {
     }
 }
 
-/// Report one unrouted ratsnest edge with the accepted net it belongs to. The net index and
-/// display name come from the edge and the accepted baseline it was built from, so naming adds
-/// no traversal. Both endpoint terminals are listed, sorted and deduplicated. Without a
-/// resolvable baseline name the message stays "Unrouted connection" and the name is empty.
-fn unrouted(baseline: Option<&super::update::Baseline>, line: &super::ratsnest::Airwire) -> Violation {
-    let name = baseline.and_then(|baseline| baseline.net_name(line.net));
+/// Report every unrouted ratsnest edge, each with the accepted net it belongs to. A net's
+/// display name is resolved once per check and reused for all its edges: an older baseline
+/// without stored names falls back to a scan of the net's terminals, which must not repeat
+/// for each of a large net's N-1 edges.
+fn push_unrouted(baseline: Option<&super::update::Baseline>, lines: &[super::ratsnest::Airwire], found: &mut Findings) {
+    let mut names: BTreeMap<usize, Option<String>> = BTreeMap::new();
+    for line in lines {
+        let name = names.entry(line.net).or_insert_with(|| baseline.and_then(|baseline| baseline.net_name(line.net))).clone();
+        found.push(unrouted(name, line));
+    }
+}
+
+/// Report one unrouted ratsnest edge with the accepted net it belongs to: the edge's net
+/// index and the `name` already resolved for it. Both endpoint terminals are listed, sorted
+/// and deduplicated. Without a name the message stays "Unrouted connection" and the name is
+/// empty.
+fn unrouted(name: Option<String>, line: &super::ratsnest::Airwire) -> Violation {
     let mut terminals: Vec<_> = [&line.from, &line.to]
         .into_iter()
         .map(|end| TerminalKey { component: end.terminal.component, terminal: end.terminal.terminal.clone() })
@@ -381,9 +392,7 @@ impl BoardView<'_> {
 
         if let Ok(ratsnest) = self.ratsnest() {
             let baseline = self.project().board.baseline.as_deref();
-            for line in &ratsnest.lines {
-                found.push(unrouted(baseline, line));
-            }
+            push_unrouted(baseline, &ratsnest.lines, &mut found);
         }
 
         let keepouts = CopperKeepouts::new(self);
