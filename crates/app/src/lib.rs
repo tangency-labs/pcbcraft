@@ -177,17 +177,21 @@ const SWITCH_UNITS: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND,
 const IN_BROWSER: bool = cfg!(target_arch = "wasm32");
 
 /// Escape a file path for the status bar's fixed UI font: each non-ASCII character becomes a
-/// distinct `\u{...}` escape, so two paths that differ only in those characters stay
-/// distinguishable and the label still rasterises. Kept local to display.
+/// distinct `\u{...}` escape and a literal backslash doubles, so two different paths cannot
+/// collapse to the same label and the text still rasterises. Kept local to display.
 #[cfg(not(target_arch = "wasm32"))]
 fn status_path(path: &str) -> String {
     use std::fmt::Write as _;
     let mut escaped = String::with_capacity(path.len());
     for c in path.chars() {
-        if c.is_ascii() {
-            escaped.push(c);
-        } else {
-            let _ = write!(escaped, "\\u{{{:x}}}", c as u32);
+        match c {
+            // Double a literal backslash so an ASCII `\u{...}` in the path stays distinct from
+            // an encoded non-ASCII character.
+            '\\' => escaped.push_str("\\\\"),
+            c if c.is_ascii() => escaped.push(c),
+            c => {
+                let _ = write!(escaped, "\\u{{{:x}}}", c as u32);
+            }
         }
     }
     escaped

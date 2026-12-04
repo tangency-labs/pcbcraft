@@ -404,14 +404,17 @@ fn a_unicode_path_is_escaped_only_for_status_display() {
     assert_eq!(super::status_path("/tmp/plain/board.pc"), "/tmp/plain/board.pc");
 }
 
-/// Two paths that differ only in characters the fixed font cannot render must stay
-/// distinguishable after the display escape, in the status bar and the project-name tooltip.
+/// Two different paths must never collapse to the same display text: differently encoded
+/// characters stay distinct, and an ASCII `\u{...}` sequence in a literal path is doubled.
 #[test]
 fn unicode_paths_stay_distinguishable_in_the_status_display() {
     let tokyo = super::status_path("/projects/東京/board.pc");
     let osaka = super::status_path("/projects/大阪/board.pc");
+    let literal = super::status_path("/projects/\\u{6771}/board.pc");
     assert_ne!(tokyo, osaka, "the escape must keep different Unicode folders apart");
     assert!(tokyo.is_ascii() && osaka.is_ascii(), "the fixed UI font receives ASCII escapes");
     assert_eq!(tokyo, "/projects/\\u{6771}\\u{4eac}/board.pc");
     assert_eq!(osaka, "/projects/\\u{5927}\\u{962a}/board.pc");
+    assert_eq!(literal, "/projects/\\\\u{6771}/board.pc");
+    assert_ne!(tokyo, literal, "a literal escape sequence must not collide with an encoded character");
 }
