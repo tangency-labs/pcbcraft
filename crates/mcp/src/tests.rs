@@ -1262,6 +1262,47 @@ fn net_appearance_commands_are_version_one_catalog_additions() {
     assert_ne!(catalog_revision(&without), catalog_revision(commands));
 }
 
+/// Discovery marks exactly the commands the session's scope refuses with `"allowed": false`
+/// (#874), in the detailed and compact lists and in `describe_command`, and `allowed_only`
+/// leaves them out. A read-only session refuses `pcb.refill_zones` and admits a netlist export;
+/// an edit session marks neither, so its descriptors stay identical to the catalog.
+#[test]
+fn discovery_marks_commands_the_session_scope_refuses() {
+    use pcbcraft_engine::{REFILL_ZONES, SessionScope};
+    let read = "project.export_netlist";
+    for scope in [SessionScope::ReadOnly, SessionScope::Edit] {
+        let mut editor = Session::default();
+        editor.apply("project.new", &json!({"name":"Scope fixture"})).unwrap();
+        let mut s = Server::new(Box::new(Headless::with_scope(scope, editor.snapshot())));
+        let refused = scope == SessionScope::ReadOnly;
+        for detail in [true, false] {
+            let listed = call(&mut s, "list_commands", json!({"detail":detail}));
+            assert_eq!(listed["structuredContent"]["scope"], scope.as_str());
+            let commands = body(&listed);
+            let commands = commands.as_array().unwrap();
+            let find = |id: &str| commands.iter().find(|command| command["id"] == id).unwrap().clone();
+            assert_eq!(find(REFILL_ZONES).get("allowed"), refused.then_some(&json!(false)), "detail {detail}");
+            assert!(find(read).get("allowed").is_none(), "detail {detail}");
+            for command in commands {
+                let admitted = scope.admits(command["id"].as_str().unwrap());
+                assert_eq!(command.get("allowed").is_none(), admitted, "{command}");
+            }
+            let allowed = body(&call(&mut s, "list_commands", json!({"detail":detail,"allowed_only":true})));
+            let allowed = allowed.as_array().unwrap();
+            assert!(allowed.iter().all(|command| command.get("allowed").is_none()));
+            assert_eq!(allowed.len(), commands.iter().filter(|command| command.get("allowed").is_none()).count());
+            assert_eq!(allowed.iter().any(|command| command["id"] == REFILL_ZONES), !refused);
+            assert!(allowed.iter().any(|command| command["id"] == read));
+        }
+        let described = call(&mut s, "describe_command", json!({"command":REFILL_ZONES}));
+        assert_eq!(body(&described).get("allowed"), refused.then_some(&json!(false)));
+        assert_eq!(described["structuredContent"], json!({"scope":scope.as_str()}));
+        assert!(body(&call(&mut s, "describe_command", json!({"command":read}))).get("allowed").is_none());
+        let executed = call(&mut s, "execute", json!({"command":REFILL_ZONES,"params":{}}));
+        assert_eq!(executed["structuredContent"]["error"]["code"] == "out_of_scope", refused, "{executed}");
+    }
+}
+
 /// Discovery and inspection expose the same immutable scope. Both return modes refuse the
 /// edit as a coded tool failure, and the same connection remains able to read afterwards.
 #[test]
@@ -2442,10 +2483,39 @@ fn optional_board_creation_is_discoverable_revision_checked_and_undoable() {
     ));
     assert_eq!(created["project"]["boards"][0]["name"], "Controller");
     let board = created["project"]["boards"][0]["id"].clone();
+    assert_eq!(created["next"]["command"], pcbcraft_engine::INITIALIZE_BOARD_SETUP);
+    assert_eq!(created["next"]["board"], board);
     let undone = body(&call(&mut server, "execute", json!({"command":"edit.undo","params":{}})));
     assert_eq!(undone["project"]["boards"], json!([]));
     let redone = body(&call(&mut server, "execute", json!({"command":"edit.redo","params":{}})));
     assert_eq!(redone["project"]["boards"][0]["id"], board);
+}
+
+/// A board created without a setup names the setup command as its next step, also when
+/// inspection is suppressed; a board created with a setup does not.
+#[test]
+fn board_creation_without_setup_names_the_setup_step() {
+    let create = |setup: Option<Value>, inspect: bool| {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({})).unwrap();
+        let mut params = json!({"expected_revision":session.revision()});
+        if let Some(setup) = setup {
+            params["setup"] = setup;
+        }
+        let result =
+            crate::backend::call_session(&mut session, "engine.execute", &json!({"command":"pcb.create_board","inspect":inspect,"params":params}))
+                .unwrap();
+        (result, session.project().unwrap().board_target().unwrap().board)
+    };
+    for inspect in [false, true] {
+        let (result, board) = create(None, inspect);
+        assert_eq!(result["next"]["command"], pcbcraft_engine::INITIALIZE_BOARD_SETUP);
+        assert_eq!(result["next"]["board"], json!(board));
+        assert!(result["next"]["reason"].as_str().unwrap().contains("copper"));
+        let setup = pcbcraft_engine::board::setup::BoardSetup::new_board_draft(2).unwrap();
+        let (result, _) = create(Some(json!(setup)), inspect);
+        assert!(result.get("next").is_none(), "{result}");
+    }
 }
 
 /// Opt-in accepted history retains the physical object through the same headless commands.
@@ -2525,6 +2595,44 @@ fn populated_setup_and_footprint_deletion_are_discoverable_shared_commands() {
     assert_eq!(removed["project"]["board"]["assignments"][0]["placed"], false);
     assert_eq!(removed["project"]["schematic"], original["project"]["schematic"]);
     assert_eq!(execute(&mut s, "edit.undo", json!({}))["project"], configured["project"]);
+}
+
+/// A footprint move adds its `dragged_tracks` report to the project inspection, and keeps it
+/// as the whole answer, beside the revision, when inspection is suppressed.
+#[test]
+fn footprint_moves_report_dragged_tracks_with_and_without_inspection() {
+    use pcbcraft_engine::{PLACE_FOOTPRINT, SET_FOOTPRINT_TRANSFORM};
+    let mut s = server();
+    let execute = |s: &mut Server, command: &str, params: Value, inspect: bool| {
+        body(&call(s, "execute", json!({"command":command,"params":params,"inspect":inspect})))
+    };
+    let created = execute(&mut s, "project.new", json!({"create_board":true}), true);
+    let placed_symbol = execute(&mut s, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0,"expected_revision":created["revision"]}), true);
+    let symbol = placed_symbol["project"]["schematic"]["symbols"][0]["id"].clone();
+    let placed = execute(
+        &mut s,
+        PLACE_FOOTPRINT,
+        json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"2","2":"1"},"x_nm":0,"y_nm":0,"expected_revision":placed_symbol["revision"]}),
+        true,
+    );
+    let board = placed["project"]["board"]["id"].clone();
+    let footprint = placed["project"]["board"]["footprints"][0]["id"].clone();
+    let none = json!({"board":board,"count":0,"truncated":false,"tracks":[]});
+    let moved = execute(
+        &mut s,
+        SET_FOOTPRINT_TRANSFORM,
+        json!({"footprint":footprint,"x_nm":1_000_000,"y_nm":0,"rotation":0,"expected_revision":placed["revision"]}),
+        true,
+    );
+    assert!(moved["project"].is_object());
+    assert_eq!(moved["dragged_tracks"], none);
+    let turned = execute(
+        &mut s,
+        SET_FOOTPRINT_TRANSFORM,
+        json!({"footprint":footprint,"x_nm":1_000_000,"y_nm":0,"rotation":90,"expected_revision":moved["revision"]}),
+        false,
+    );
+    assert_eq!(turned, json!({"revision":moved["revision"].as_u64().unwrap() + 1,"dragged_tracks":none}));
 }
 
 /// The shared dispatcher retains clipboard payloads with inspect:false, while paste remains

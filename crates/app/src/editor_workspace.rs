@@ -1398,8 +1398,10 @@ impl PcbApp {
         shapes
     }
 
-    /// Route explicit selection through the coordinator with the current follow policy.
+    /// Route explicit selection through the coordinator with the current follow policy. A new
+    /// selection replaces the excluded-objects hint of an earlier click.
     pub(super) fn select(&mut self, selection: Selection) {
+        self.views.active.schematic.filter_hint = None;
         self.views.active.schematic.selected_leg = None;
         self.views.active.schematic.whole_wire_drag = false;
         self.views.select(selection, &self.session, self.preferences.selection_follow);

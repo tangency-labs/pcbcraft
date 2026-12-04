@@ -66,7 +66,8 @@
   Sheets/Boards and their symbols, nets and footprints, navigation and selection within the focused
   pane.
 - Ordinary Browser clicks retain the current workspace, with explicit context actions for
-  cross-workspace opening.
+  cross-workspace opening. Symbol, net and footprint rows frame their object on double click or
+  through Zoom to Selection in their context menu.
 - Shared tree-row metrics and disclosure controls in Symbol/Footprint editors, and a closable,
   draggable header per split or detached pane, with no document tab strip in the main single view.
 - Drag-out creates a window in the same running instance, with same-window pane reordering that

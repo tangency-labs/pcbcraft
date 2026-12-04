@@ -7041,6 +7041,56 @@
           "board": {
             "format": "uuid",
             "type": "string"
+          },
+          "geometry": {
+            "type": "boolean"
+          },
+          "max_points": {
+            "maximum": 65536,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "region": {
+            "additionalProperties": false,
+            "properties": {
+              "max_x_nm": {
+                "maximum": 987300000,
+                "minimum": -987300000,
+                "type": "integer"
+              },
+              "max_y_nm": {
+                "maximum": 987300000,
+                "minimum": -987300000,
+                "type": "integer"
+              },
+              "min_x_nm": {
+                "maximum": 987300000,
+                "minimum": -987300000,
+                "type": "integer"
+              },
+              "min_y_nm": {
+                "maximum": 987300000,
+                "minimum": -987300000,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "min_x_nm",
+              "min_y_nm",
+              "max_x_nm",
+              "max_y_nm"
+            ],
+            "type": "object"
+          },
+          "zones": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "maxItems": 256,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
           }
         },
         "required": [],
@@ -12036,6 +12086,14 @@
         "type": "object"
       }
     },
+    "schematic.check_overlaps": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
     "schematic.clean_up_wires": {
       "params": {
         "additionalProperties": false,
@@ -15297,8 +15355,6 @@
         },
         "required": [
           "symbol",
-          "reference",
-          "value",
           "expected_revision"
         ],
         "type": "object"
@@ -15904,6 +15960,34 @@
       "scope": "window"
     },
     "app.library_delete_part": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "phase": {
+            "enum": [
+              "prepare",
+              "confirm",
+              "cancel"
+            ],
+            "type": "string"
+          },
+          "token": {
+            "maxLength": 512,
+            "type": "string"
+          },
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "view"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "app.library_delete_symbol": {
       "params": {
         "additionalProperties": false,
         "properties": {
