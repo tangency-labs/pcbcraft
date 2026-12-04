@@ -82,6 +82,17 @@ impl Search {
                 self.clear = self.candidate;
                 blocked
             }
+            (Some(Err(CommandError::CopperCollision { blockers })), _) if self.best.is_some() => {
+                // A collision among candidate fragments has no source obstacle to
+                // highlight. Keep the last fully validated landing and its blockers.
+                if let Some(mut edit) = self.best.take() {
+                    edit.clearance_collisions.extend(self.blockers);
+                    job.result = Some(Ok(edit));
+                } else {
+                    job.result = Some(Err(CommandError::CopperCollision { blockers }));
+                }
+                return true;
+            }
             (result, _) => {
                 job.result = result;
                 return true;
@@ -151,5 +162,75 @@ impl Search {
         *job = Session::copper_job(job.defer_net_reconciliation, &job.context, RESHAPE_TRACKS, Arc::new(params));
         job.cursor = Some(self);
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A later self-collision cannot revoke a completely prepared nearer edit.
+    /// Without an accepted edit the same collision remains a refusal.
+    #[test]
+    fn candidate_only_collision_retains_the_verified_shove_landing() {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        session.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+        let target = session.project().unwrap().board_target().unwrap();
+        let layer = crate::board::track::tests::copper_layers(&session)[0];
+        let point = |x_nm, y_nm| Point { x_nm, y_nm };
+        session
+            .apply(
+                crate::ADD_TRACKS,
+                &json!({
+                    "layer":layer,"width_nm":250_000,"points":[point(0,0),point(5_000_000,0)],
+                    "expected_revision":session.revision()
+                }),
+            )
+            .unwrap();
+        let board = session.project().unwrap().board_view(target).unwrap();
+        let id = board.tracks()[0].id;
+        let geometry = Arc::new(TrackDrag::capture(board, &BTreeSet::from([id]), id).unwrap());
+        let context = session.copper_preparation(target).unwrap();
+        let clear = (0, 1_000_000);
+        let paths = geometry.paths_at(clear, true, point(2_500_000, 0)).unwrap();
+        let params = json!({"board":target.board,"mode":"shove","expected_revision":session.revision(),
+            "tracks":[{"track":id,"start":point(0,clear.1),"end":point(5_000_000,clear.1)}]});
+        for has_best in [false, true] {
+            let cursor = ShoveCursor {
+                geometry: geometry.clone(),
+                pickup: point(2_500_000, 0),
+                slide: true,
+                target: (0, 2_000_000),
+                previous_clear: clear,
+                pixel_nm: 10_000,
+            };
+            let mut job = session.prepare_shove_cursor_with(&context, &params, cursor).unwrap();
+            let mut search = job.cursor.take().unwrap();
+            if has_best {
+                let mut accepted = session.prepare_copper_edit_with(&context, RESHAPE_TRACKS, &params).unwrap();
+                while !accepted.step(64) {}
+                let mut edit = accepted.take_result().unwrap().unwrap();
+                edit.shove_landing = Some(ShoveLanding { offset: clear, paths: paths.clone() });
+                search.best = Some(edit);
+            }
+            search.blocked = Some((0, 3_000_000));
+            search.blockers.insert("original blocker".into());
+            job.result = Some(Err(CommandError::CopperCollision { blockers: BTreeSet::new() }));
+            assert!(search.advance(&mut job));
+            let result = job.take_result();
+            if has_best {
+                let edit = result.unwrap().unwrap();
+                assert_eq!(edit.shove_landing().unwrap().offset, clear);
+                assert_eq!(edit.shove_landing().unwrap().paths, paths);
+                assert!(edit.drag_clearance_collisions().contains("original blocker"));
+                let revision = session.revision();
+                session.commit_copper_edit(edit).unwrap();
+                assert_eq!(session.revision(), revision + 1);
+                assert_eq!(session.project().unwrap().board_view(target).unwrap().tracks()[0].start, point(0, clear.1));
+            } else {
+                assert!(matches!(result,Err(CommandError::CopperCollision { blockers }) if blockers.is_empty()));
+            }
+        }
     }
 }
