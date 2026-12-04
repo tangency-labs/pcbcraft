@@ -72,8 +72,15 @@ behavior and other refusal cases.
 
 `pcb.check_design` checks the addressed board without editing it; `execute` returns
 `design_check` with the `rules` used, `violations` (each with a `kind`, `message`,
-representative `at` point and `items`), `counts` per kind and the `total`, listing at
-most 1000 findings. For pads, tracks, vias and holes, a `clearance` finding's `at` is the
+representative `at` point and `items`), `counts` per kind and the `total`. `counts` and
+`total` always cover every finding, while `violations` lists one page of them in a
+deterministic order (kind, then position, then items). Optional `offset` (0 to 4,294,967,295, default 0) and
+`limit` (1–1000, default 1000) choose the page; the report echoes `offset` and `limit`
+and gives `next_offset`, the offset of the next page, or `null` once the page reaches the
+last finding. Repeat the request with `offset` set to `next_offset` to read every finding;
+pages of the same revision and rules never overlap or skip. An offset at or past `total`
+returns an empty page. A non-integer, negative or out-of-range `offset` or `limit` is
+refused as `invalid_params`. For pads, tracks, vias and holes, a `clearance` finding's `at` is the
 middle of the gap between the nearest copper of its two objects, an `outside_board`
 finding's is a point of the copper that is off the board, and an `edge_clearance`
 finding's is the middle of the gap to the nearest board edge, or where the copper crosses

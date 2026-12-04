@@ -33,8 +33,60 @@ pub const DEFAULT_MIN_TRACK_WIDTH_NM: i64 = 150_000;
 pub const DEFAULT_EDGE_CLEARANCE_NM: i64 = 300_000;
 /// Smallest via annular ring allowed when none is given, 0.1 mm.
 pub const DEFAULT_MIN_ANNULAR_RING_NM: i64 = 100_000;
-/// Violations listed per report; the counts still cover every finding.
-const MAX_LISTED: usize = 1000;
+/// Most violations one report page lists, and the default page size; the counts and `total`
+/// still cover every finding.
+pub const MAX_LISTED: usize = 1000;
+/// Largest accepted page `offset`, kept within 32 bits so the address is portable to browser
+/// builds. An offset at or past `total` lists an empty page.
+pub const MAX_PAGE_OFFSET: u64 = u32::MAX as u64;
+
+/// Which window of the canonical finding order (kind, position, items, discovery order) one
+/// report lists. The same board, rules and page always list the same findings, so consecutive
+/// pages neither overlap nor skip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Page {
+    /// Findings skipped from the start of the canonical order.
+    pub offset: usize,
+    /// Most findings listed, from 1 to [`MAX_LISTED`].
+    pub limit: usize,
+}
+
+impl Default for Page {
+    /// The first [`MAX_LISTED`] findings, the report's historical listing.
+    fn default() -> Self {
+        Self { offset: 0, limit: MAX_LISTED }
+    }
+}
+
+impl Page {
+    /// Read the optional `offset` (0 to [`MAX_PAGE_OFFSET`], default 0) and `limit` (1 to
+    /// [`MAX_LISTED`], default [`MAX_LISTED`]) request fields. Null, negative, fractional,
+    /// string or out-of-range values are `invalid_params`; other fields are ignored here.
+    pub fn from_params(params: &Value) -> Result<Self, CommandError> {
+        let read = |name: &str, min: u64, max: u64| -> Result<Option<usize>, CommandError> {
+            let Some(value) = params.get(name) else {
+                return Ok(None);
+            };
+            value
+                .as_u64()
+                .filter(|n| (min..=max).contains(n))
+                .and_then(|n| usize::try_from(n).ok())
+                .map(Some)
+                .ok_or_else(|| CommandError::InvalidParams(format!("{name} must be an integer from {min} to {max}")))
+        };
+        let defaults = Self::default();
+        Ok(Self {
+            offset: read("offset", 0, MAX_PAGE_OFFSET)?.unwrap_or(defaults.offset),
+            limit: read("limit", 1, MAX_LISTED as u64)?.unwrap_or(defaults.limit),
+        })
+    }
+
+    /// Findings retained while streaming: every canonical position before this page's end.
+    /// Memory is therefore bounded by `offset + limit` and by the board's actual finding count.
+    fn retained(self) -> usize {
+        self.offset.saturating_add(self.limit)
+    }
+}
 
 /// The shared effective board defaults; hard limits and preferences have distinct fields.
 pub use super::rules::Values as Rules;
@@ -111,7 +163,8 @@ pub struct Violation {
     pub nets: Vec<ShortNet>,
 }
 
-/// The result of one check. `violations` is capped; `counts` covers every finding.
+/// The result of one check. `violations` lists one page of the canonical finding order;
+/// `counts` and `total` cover every finding.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Report {
     pub rules: Rules,
@@ -120,22 +173,36 @@ pub struct Report {
     /// Snapshot-local copper addresses refer to deduplicated class/origin/conflict reports.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub class_rules: Option<super::class_rules::Context>,
+    /// At most `limit` findings starting at canonical position `offset`.
     pub violations: Vec<Violation>,
     pub counts: BTreeMap<Kind, usize>,
+    /// Every finding, listed or not.
     pub total: usize,
+    /// Canonical position of the first listed violation, as requested.
+    pub offset: usize,
+    /// Most violations this page could list, as requested.
+    pub limit: usize,
+    /// Offset of the next page, or null when this page reaches the last finding.
+    pub next_offset: Option<usize>,
 }
 
-/// Count every finding while retaining only the first canonical report page. The sequence
-/// breaks equal-key ties in discovery order, matching the synchronous stable sort.
+/// Count every finding while retaining only the canonical positions up to the requested page's
+/// end. The sequence breaks equal-key ties in discovery order, matching the synchronous stable sort.
 #[derive(Default)]
 struct Findings {
     listed: BTreeMap<(Kind, i64, i64, Vec<String>, usize), Violation>,
     counts: BTreeMap<Kind, usize>,
     ambiguous_outlines: std::collections::BTreeSet<Vec<String>>,
     total: usize,
+    page: Page,
 }
 
 impl Findings {
+    /// Collect findings for one page of the canonical order.
+    fn new(page: Page) -> Self {
+        Self { page, ..Self::default() }
+    }
+
     /// Retain bounded detail without losing totals; board-level outline findings are reported once.
     fn push(&mut self, violation: Violation) {
         if violation.kind == Kind::NoOutline && self.counts.contains_key(&Kind::NoOutline) {
@@ -147,16 +214,23 @@ impl Findings {
         let key = (violation.kind, violation.at.x_nm, violation.at.y_nm, violation.items.clone(), self.total);
         *self.counts.entry(violation.kind).or_default() += 1;
         self.total += 1;
-        if self.listed.len() < MAX_LISTED || self.listed.last_key_value().is_some_and(|(last, _)| key < *last) {
+        let retained = self.page.retained();
+        if self.listed.len() < retained || self.listed.last_key_value().is_some_and(|(last, _)| key < *last) {
             self.listed.insert(key, violation);
-            if self.listed.len() > MAX_LISTED {
+            if self.listed.len() > retained {
                 self.listed.pop_last();
             }
         }
     }
-    /// Produce the deterministic capped report after every phase has completed.
+    /// Produce the deterministic page after every phase has completed: skip `offset` canonical
+    /// findings, list at most `limit`, and name the next page's offset while findings remain.
+    /// An offset at or past `total` lists nothing and has no next page.
     fn finish(self, rules: Rules, sources: BTreeMap<String, super::rules::Source>) -> Report {
-        Report { rules, sources, class_rules: None, violations: self.listed.into_values().collect(), counts: self.counts, total: self.total }
+        let Page { offset, limit } = self.page;
+        let violations: Vec<_> = self.listed.into_values().skip(offset).take(limit).collect();
+        let end = offset.saturating_add(violations.len());
+        let next_offset = (end < self.total).then_some(end);
+        Report { rules, sources, class_rules: None, violations, counts: self.counts, total: self.total, offset, limit, next_offset }
     }
 }
 
@@ -284,7 +358,8 @@ impl BoardView<'_> {
         }
     }
 
-    /// Check this board against `rules` and return every finding, sorted by kind and position.
+    /// Check this board against `rules`, counting every finding and listing the first
+    /// [`MAX_LISTED`] in canonical order (kind, position, items).
     pub fn check_design(self, rules: Rules) -> Report {
         let mut effective = self.effective_rules();
         let supplied = json!(rules);
@@ -295,12 +370,13 @@ impl BoardView<'_> {
             }
         }
         effective.values = rules;
-        self.check_design_resolved(effective)
+        self.check_design_resolved(effective, Page::default())
     }
 
-    /// Report an unavailable check without publishing partial findings.
-    fn unsupported_geometry(self, effective: &super::rules::Effective, message: String) -> Report {
-        let mut found = Findings::default();
+    /// Report an unavailable check without publishing partial findings; its single finding is
+    /// listed only when `page` covers canonical position 0.
+    fn unsupported_geometry(self, effective: &super::rules::Effective, page: Page, message: String) -> Report {
+        let mut found = Findings::new(page);
         found.push(Violation {
             kind: Kind::UnsupportedGeometry,
             message,
@@ -317,9 +393,10 @@ impl BoardView<'_> {
     }
 
     /// Sync and incremental checks retain identical request provenance and object policy.
-    fn check_design_resolved(self, effective: super::rules::Effective) -> Report {
+    /// Every finding is computed and counted; only `page` of the canonical order is listed.
+    fn check_design_resolved(self, effective: super::rules::Effective, page: Page) -> Report {
         let rules = effective.values;
-        let mut found = Findings::default();
+        let mut found = Findings::new(page);
         let geometry = match self
             .require_post_machining_support()
             .and_then(|()| self.require_pad_group_drc_support())
@@ -327,7 +404,7 @@ impl BoardView<'_> {
             .and_then(|()| BoardGeometry::try_with_arcs(self))
         {
             Ok(geometry) => geometry,
-            Err(message) => return self.unsupported_geometry(&effective, message),
+            Err(message) => return self.unsupported_geometry(&effective, page, message),
         };
         let class_rules = capture_class_rules(self, &geometry, &effective, &mut found);
         let items = &geometry.items;
@@ -496,8 +573,8 @@ impl BoardView<'_> {
     /// Detect physical copper shorts across pads, straight tracks, vias and circular arcs.
     /// Reports one [`Kind::Short`] violation per copper island that joins distinct intended nets,
     /// including direct pad contacts and arcs touching foreign copper. Listed violations are
-    /// capped at [`MAX_LISTED`] (1,000); `report.total > report.violations.len()` indicates
-    /// truncation. Only `violations`, `counts` and `total` carry meaning on the returned
+    /// capped at [`MAX_LISTED`] (1,000); `report.next_offset` is set when findings were not
+    /// listed. Only `violations`, `counts` and `total` carry meaning on the returned
     /// [`Report`] (`rules` is default and `sources` is empty). Does not run clearance, dimension,
     /// outline or courtyard DRC checks. Requires a complete unbroken conductor projection.
     pub fn copper_shorts(self) -> Result<Report, String> {
@@ -1064,10 +1141,11 @@ impl BoardView<'_> {
 }
 
 impl Session {
-    /// Validate the board address and rules, then report findings without editing anything.
+    /// Validate the board address, rules and optional `offset`/`limit` page, then report every
+    /// finding's count and the requested page of the canonical order without editing anything.
     pub fn check_design(&self, params: &Value) -> Result<Value, CommandError> {
-        let (view, effective) = self.design_check_inputs(params)?;
-        Ok(json!(view.check_design_resolved(effective)))
+        let (view, effective, page) = self.design_check_inputs(params)?;
+        Ok(json!(view.check_design_resolved(effective, page)))
     }
 
     /// Refuse a design check's bad board address or rules without running the check, so the
@@ -1076,8 +1154,9 @@ impl Session {
         self.design_check_inputs(params).map(drop)
     }
 
-    /// The board view and rule overrides a design check reads, with the check's errors.
-    fn design_check_inputs(&self, params: &Value) -> Result<(BoardView<'_>, super::rules::Effective), CommandError> {
+    /// The board view, rule overrides and listed page a design check reads, with the check's
+    /// errors. The page fields are not rule overrides and are removed before rules resolve.
+    fn design_check_inputs(&self, params: &Value) -> Result<(BoardView<'_>, super::rules::Effective, Page), CommandError> {
         let project = self.open_project()?;
         let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
@@ -1089,9 +1168,12 @@ impl Session {
             overrides = json!({});
         }
         if let Some(fields) = overrides.as_object_mut() {
-            fields.remove("board");
+            for name in ["board", "offset", "limit"] {
+                fields.remove(name);
+            }
         }
-        Ok((view, view.resolve_rules(&overrides)?))
+        let page = Page::from_params(params)?;
+        Ok((view, view.resolve_rules(&overrides)?, page))
     }
 }
 

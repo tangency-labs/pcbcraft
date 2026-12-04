@@ -658,6 +658,15 @@ impl PcbApp {
         }
     }
 
+    /// List another page of the focused board view's displayed DRC result, starting at global
+    /// finding position `offset`, by rerunning the same read-only check job for that page. An
+    /// out-of-date result is refused with a status message and its page stays as it is.
+    pub(super) fn page_drc(&mut self, offset: usize) {
+        if let Some(target) = self.views.active.board.target {
+            self.message = self.views.active.board.drc.turn_page(&self.session, target, offset).err();
+        }
+    }
+
     /// Whether the focused board view's board has the two copper layers a through via needs.
     fn can_place_via(&self) -> bool {
         self.session
