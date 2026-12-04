@@ -340,15 +340,16 @@ impl PcbApp {
     /// Shared modal chrome shows the session's ERC report. Rows and wording follow only the
     /// report's status, as MCP's `schematic.erc_report` does: a report from an older revision
     /// shows no rows and asks for a rerun. Show, Remove marker and Run again require current
-    /// sheet input from the source view or, failing that, the active view. The report stays visible
-    /// even when neither can supply sheet input. Navigation focuses the target host; nothing here
+    /// sheet input, preferring the source, then the active view, then another open schematic.
+    /// The report stays visible even with no sheet input. Navigation focuses the target host; nothing here
     /// edits the document except the explicit Remove marker action, an ordinary revision-checked edit.
     pub(super) fn no_connect_dialog(&mut self, ctx: &egui::Context, mut inspection: Box<Inspection>) {
         let input = self
             .views
             .view(inspection.source.view())
             .and_then(|view| view.sheet_input(&self.session))
-            .or_else(|| self.views.active.sheet_input(&self.session));
+            .or_else(|| self.views.active.sheet_input(&self.session))
+            .or_else(|| self.views.hosts.values().find_map(|host| host.layout.find_view(&mut |id| self.views.view(id)?.sheet_input(&self.session))));
         if let Some(source) = input {
             inspection.source = source;
         }

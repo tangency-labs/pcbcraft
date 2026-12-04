@@ -2092,6 +2092,39 @@ fn no_connect_show_focuses_the_detached_source_window() {
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }
 
+/// An open schematic beside the active PCB pane can supply input after the source host closes.
+#[test]
+fn erc_dialog_uses_another_open_schematic_after_source_closes() {
+    let (mut h, peer) = multi_window();
+    let project = h.state().session.project().unwrap();
+    let target = project.no_connect_target(project.symbols()[0].terminals()[0]).unwrap();
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::no_connect::SET, &json!({"target":target,"marked":true,"expected_revision":revision}));
+    detach(&mut h);
+    let app = h.state_mut();
+    let root = app.views.active.id();
+    let remaining = app.views.open_beside(root).unwrap();
+    app.views.active.switch(Workspace::Board, &app.session);
+    app.bind_editor_host(HostId(1));
+    let source = app.views.active.id();
+    app.run_erc();
+    app.bind_editor_host(HostId::ROOT);
+    peer.borrow_mut().close = true;
+    h.run_steps(3);
+    let app = h.state();
+    assert!(app.views.view(source).is_none());
+    assert_eq!(app.views.active.id(), root);
+    assert!(app.views.active.sheet_input(&app.session).is_none());
+    let Dialog::NoConnects(inspection) = &app.dialog else { panic!("the report stays open") };
+    assert_eq!(inspection.source.view(), remaining);
+    for action in ["Show R1 pin 1", "Remove marker", "Run again"] {
+        assert!(!h.get_by_label(action).accesskit_node().is_disabled(), "{action}");
+    }
+    click(&mut h, "Remove marker");
+    let session = &h.state().session;
+    assert_eq!(session.project().unwrap().check_no_connects(session.revision()).total_markers, 0);
+}
+
 /// Closing the source schematic leaves ERC readable, but a live PCB view cannot authorize its
 /// actions. They become available again when the surviving view switches to the schematic.
 #[test]
