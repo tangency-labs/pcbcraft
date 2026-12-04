@@ -47,6 +47,32 @@ pub const MERGE_TRACKS: &str = "pcb.merge_tracks";
 /// Largest encoded `merge_tracks` report, checked before anything is published. It leaves
 /// 1 MiB of the 16 MiB live editor reply limit for the reply wrapper and the revision.
 pub const MERGE_REPORT_MAX_BYTES: usize = 15 << 20;
+/// Most dragged tracks one footprint-move result lists. `count` still reports them all and
+/// `truncated` says the list stopped here; read the board back for the rest.
+pub const MAX_REPORTED_DRAGGED_TRACKS: usize = 256;
+
+/// The tracks whose ends followed moved pads in one footprint move, as committed, in track-ID
+/// order. Produced by the same pass that installs them in the candidate board.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DraggedTracks {
+    /// The board whose copper was carried, or `None` when the project has no board to carry on.
+    pub board: Option<Uuid>,
+    /// Every dragged track with its new ends; layer, width and identity are unchanged.
+    pub tracks: Vec<Track>,
+}
+
+impl DraggedTracks {
+    /// The command-result form: `board`, the total `count`, whether the list was `truncated`,
+    /// and at most [`MAX_REPORTED_DRAGGED_TRACKS`] `tracks` in the board inspection's track shape.
+    pub fn report(&self) -> Value {
+        json!({
+            "board": self.board,
+            "count": self.tracks.len(),
+            "truncated": self.tracks.len() > MAX_REPORTED_DRAGGED_TRACKS,
+            "tracks": self.tracks.iter().take(MAX_REPORTED_DRAGGED_TRACKS).map(Track::inspect).collect::<Vec<_>>(),
+        })
+    }
+}
 
 pub(crate) mod chains;
 mod locks;
@@ -1465,33 +1491,36 @@ pub(super) fn carried_ends(view: BoardView<'_>, moved: &BTreeSet<String>) -> BTr
 /// Bring routed copper along with the `moved` footprints (by footprint ID) of `next`, which
 /// differs from `before` only in their placements; see [`carry`]. Refuses the edit when a
 /// carried track would collapse or leave the coordinate range, or when the moved pads or the
-/// carried tracks would join two nets.
-pub(super) fn carry_copper(before: &Project, next: &mut Project, moved: &BTreeSet<String>) -> Result<(), CommandError> {
-    let added = install_carried_tracks(before, next, moved)?;
+/// carried tracks would join two nets. On success returns the tracks it installed, which is
+/// what the footprint-move commands report to their callers.
+pub(super) fn carry_copper(before: &Project, next: &mut Project, moved: &BTreeSet<String>) -> Result<DraggedTracks, CommandError> {
+    let dragged = install_carried_tracks(before, next, moved)?;
+    let added: BTreeSet<Uuid> = dragged.tracks.iter().map(|track| track.id).collect();
     if let Some((a, b)) = short_for_copper_edit(next, &added, moved).map_err(CommandError::InvalidParams)? {
         return Err(CommandError::InvalidParams(format!("this move would connect nets {a} and {b}")));
     }
-    Ok(())
+    Ok(dragged)
 }
 
 /// Update attached track ends in a private placement candidate before validating its contacts.
-fn install_carried_tracks(before: &Project, next: &mut Project, moved: &BTreeSet<String>) -> Result<BTreeSet<Uuid>, CommandError> {
-    let Some(target) = before.board_target() else { return Ok(BTreeSet::new()) };
-    let (Some(old), Some(new)) = (before.board_view(target), next.board_view(target)) else { return Ok(BTreeSet::new()) };
+/// Returns the installed tracks; without a board view nothing is carried and the list is empty.
+fn install_carried_tracks(before: &Project, next: &mut Project, moved: &BTreeSet<String>) -> Result<DraggedTracks, CommandError> {
+    let Some(target) = before.board_target() else { return Ok(DraggedTracks::default()) };
+    let none = DraggedTracks { board: Some(target.board), tracks: Vec::new() };
+    let (Some(old), Some(new)) = (before.board_view(target), next.board_view(target)) else { return Ok(none) };
     let carried = carry(old, new, moved).map_err(|reason| CommandError::InvalidParams(reason.into()))?;
     for track in &carried {
         track.validate().map_err(|_| CommandError::InvalidParams("this move would collapse or overextend an attached track".into()))?;
     }
-    let added: BTreeSet<Uuid> = carried.iter().map(|track| track.id).collect();
     if !carried.is_empty() {
         let tracks = &mut std::sync::Arc::make_mut(&mut next.board).tracks;
-        for track in carried {
+        for track in &carried {
             if let Ok(index) = tracks.binary_search_by_key(&track.id, |t| t.id) {
-                tracks[index] = track;
+                tracks[index] = track.clone();
             }
         }
     }
-    Ok(added)
+    Ok(DraggedTracks { tracks: carried, ..none })
 }
 
 /// Parse a JSON value into a typed parameter, reporting serde's message as invalid input.

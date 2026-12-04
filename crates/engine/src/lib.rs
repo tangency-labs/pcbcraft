@@ -4440,7 +4440,8 @@ impl Session {
         inspection
     }
 
-    /// Run a shared command. Document edits normally answer [`Self::inspect`]; circular
+    /// Run a shared command. Document edits normally answer [`Self::inspect`]; footprint moves
+    /// that drag attached track ends add a bounded `dragged_tracks` report to it. Circular
     /// record replacement and track merging return their full authored diff. Library
     /// queries return catalog data and board-update preview returns its bounded
     /// review report. Queries never change authored project state or history.
@@ -4651,6 +4652,9 @@ impl Session {
         if id == PREVIEW_BOARD_SETUP {
             return self.preview_board_setup_with_commit(params, || Ok(()));
         }
+        if reports_dragged_tracks(id, params) {
+            return self.move_footprints_with_inspection(id, params, |_| Ok::<(), CommandError>(()));
+        }
         self.apply(id, params)?;
         if id == board::identity::CREATE_BOARD {
             let mut result = self.inspect();
@@ -4669,6 +4673,81 @@ impl Session {
             return Ok(json!({"revision":self.revision,"design_check":self.check_design(params)?}));
         }
         Ok(self.inspect())
+    }
+
+    /// Run a command as [`Self::execute`] would, but answer without the project inspection, for
+    /// clients that asked for none. Footprint moves (see [`reports_dragged_tracks`]) answer
+    /// `{"revision","dragged_tracks"}`; every other command answers `{"revision"}` from
+    /// [`Self::apply`]. Scope and stale-revision refusals come first, as in `execute`.
+    pub fn execute_without_inspection(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
+        if !reports_dragged_tracks(id, params) {
+            return self.apply(id, params).map(|revision| json!({"revision":revision}));
+        }
+        self.authorize_command(id)?;
+        self.refuse_stale(id, params)?;
+        let dragged = self.move_footprints(id, params, |_, _| Ok::<(), CommandError>(()))?;
+        Ok(json!({"revision":self.revision,"dragged_tracks":dragged.report()}))
+    }
+
+    /// Run a footprint move (see [`reports_dragged_tracks`]) as [`Self::execute`] answers it, the
+    /// project inspection with `dragged_tracks`, but hand that complete reply to `check_reply`
+    /// before the edit is published. A refusal from `check_reply` returns its error and leaves
+    /// the project, revision, Undo/Redo and the observer untouched. Scope, stale-revision and
+    /// move refusals come first, as in `execute`. Any other command is an invalid-params error.
+    pub fn execute_footprint_move_with_reply_check<E: From<CommandError>>(
+        &mut self,
+        id: &str,
+        params: &Value,
+        check_reply: impl FnOnce(&Value) -> Result<(), E>,
+    ) -> Result<Value, E> {
+        if !reports_dragged_tracks(id, params) {
+            return Err(CommandError::InvalidParams(format!("`{id}` is not a footprint move that reports dragged tracks")).into());
+        }
+        self.authorize_command(id)?;
+        self.refuse_stale(id, params)?;
+        self.move_footprints_with_inspection(id, params, check_reply)
+    }
+
+    /// Build the inspection reply of a footprint move against the prospective project and let
+    /// `check_reply` accept it before publication. A no-op move checks the unchanged inspection.
+    fn move_footprints_with_inspection<E: From<CommandError>>(
+        &mut self,
+        id: &str,
+        params: &Value,
+        check_reply: impl FnOnce(&Value) -> Result<(), E>,
+    ) -> Result<Value, E> {
+        let mut reply = None;
+        self.move_footprints(id, params, |session: &Self, dragged: &board::track::DraggedTracks| -> Result<(), E> {
+            let mut inspection = session.inspect();
+            inspection["dragged_tracks"] = dragged.report();
+            check_reply(&inspection)?;
+            reply = Some(inspection);
+            Ok(())
+        })?;
+        reply.ok_or_else(|| CommandError::Unavailable("the footprint move produced no reply".into()).into())
+    }
+
+    /// Validate and plan a footprint move, show `check` the session as it would be after the
+    /// move, then publish it and tell the edit observer. Callers check scope and revision first.
+    /// A refusal from `check` restores the session exactly (see [`Self::publish_change_checked`]).
+    /// A no-op move publishes nothing, is not reported to the observer and reports no tracks.
+    fn move_footprints<E: From<CommandError>>(
+        &mut self,
+        id: &str,
+        params: &Value,
+        check: impl FnOnce(&Self, &board::track::DraggedTracks) -> Result<(), E>,
+    ) -> Result<board::track::DraggedTracks, E> {
+        self.validate_project_command(id, params)?;
+        let (next, dragged) = if id == SET_FOOTPRINT_TRANSFORM { self.transformed_footprint(params)? } else { self.aligned_footprints(params)? };
+        let Some(next) = next else {
+            check(self, &dragged)?;
+            return Ok(dragged);
+        };
+        let (next, highest) = self.prepare_change(next)?;
+        let next = self.retain_allocation_watermark(Arc::new(next));
+        self.publish_change_checked(next, highest, |session| check(session, &dragged))?;
+        self.report_committed(id, params);
+        Ok(dragged)
     }
 
     /// Run the shared command without building an inspection snapshot. Returns the current
@@ -5219,7 +5298,9 @@ impl Session {
             }
             PLACE_FOOTPRINT => self.place_footprint(params)?,
             board::padstack::SET_PAD_PROPERTIES => self.set_pad_properties(params)?,
-            SET_FOOTPRINT_TRANSFORM => self.set_footprint_transform(params)?,
+            SET_FOOTPRINT_TRANSFORM => {
+                self.set_footprint_transform(params)?;
+            }
             SET_FOOTPRINT_REFERENCE_OFFSET => self.set_footprint_reference_offset(params)?,
             SET_FOOTPRINT_REFERENCE_TEXT => self.set_footprint_reference_text(params)?,
             DELETE_FOOTPRINTS => self.delete_footprints(params)?,
@@ -5238,7 +5319,9 @@ impl Session {
             board::zones::ADD_ZONE | board::zones::SET_ZONE | board::zones::DELETE_ZONES => self.edit_zone(id, params)?,
             ADD_DRAWING | SET_DRAWING | DELETE_DRAWING => self.edit_board_drawing(id, params)?,
             ALIGN_FOOTPRINTS if board::track::preparation::can_prepare_copper_edit(id, params) => self.edit_tracks(id, params)?,
-            ALIGN_FOOTPRINTS => self.align_footprints(params)?,
+            ALIGN_FOOTPRINTS => {
+                self.align_footprints(params)?;
+            }
             CHECK_DESIGN => self.validate_design_check(params)?,
             UNFILL_ZONES => {
                 self.unfill_zones(params)?;
@@ -5953,11 +6036,39 @@ impl Session {
     /// Deferred callers must recheck snapshot authority; callers skipping prepare_change must
     /// preserve topology, identities and allocation metadata.
     fn publish_change(&mut self, project: Arc<Project>, highest: u64) {
-        self.update_plan = None;
-        self.setup_preview = None;
+        let published: Result<(), std::convert::Infallible> = self.publish_change_checked(project, highest, |_| Ok(()));
+        match published {
+            Ok(()) => {}
+            Err(never) => match never {},
+        }
+    }
+
+    /// Publish as [`Self::publish_change`] does, but first show `check` the session in its
+    /// published state (project, revision, Undo/Redo availability, cleared previews). If `check`
+    /// refuses, the project, revision, Undo and Redo stacks and cached previews are restored and
+    /// its error is returned. `check` must not mutate the session; it receives `&Self`.
+    fn publish_change_checked<E>(&mut self, project: Arc<Project>, highest: u64, check: impl FnOnce(&Self) -> Result<(), E>) -> Result<(), E> {
+        let update_plan = self.update_plan.take();
+        let setup_preview = self.setup_preview.take();
+        let redo = std::mem::take(&mut self.redo);
+        let revision = self.revision;
         let previous = self.project.replace(project);
-        self.new_history_entry(HistoryEntry::Project(previous));
-        self.revision = (self.revision + 1).max(highest);
+        self.undo.push(HistoryEntry::Project(previous));
+        self.revision = (revision + 1).max(highest);
+        if let Err(error) = check(self) {
+            if let Some(HistoryEntry::Project(previous)) = self.undo.pop() {
+                self.project = previous;
+            }
+            self.revision = revision;
+            self.redo = redo;
+            self.update_plan = update_plan;
+            self.setup_preview = setup_preview;
+            return Err(error);
+        }
+        if self.undo.len() > MAX_HISTORY {
+            self.undo.remove(0);
+        }
+        Ok(())
     }
 
     /// Order a successful host preference edit with the session's authored edits. The host must
@@ -6021,6 +6132,13 @@ impl Session {
 /// instead of a new revision: symbol fields and net labels with `dry_run: true`.
 pub fn is_document_preview(id: &str, params: &Value) -> bool {
     matches!(id, SET_SYMBOL_FIELDS | net_labels::ADD | net_labels::SET | net_labels::DELETE) && params["dry_run"].as_bool() == Some(true)
+}
+
+/// Whether `id` with `params` is a footprint move whose result names the tracks it drags:
+/// `pcb.set_footprint_transform`, and `pcb.align_footprints` except set-pitch distribution,
+/// which runs through the prepared copper path and answers like other copper edits.
+pub fn reports_dragged_tracks(id: &str, params: &Value) -> bool {
+    id == SET_FOOTPRINT_TRANSFORM || (id == ALIGN_FOOTPRINTS && !board::track::preparation::can_prepare_copper_edit(id, params))
 }
 
 /// Generate a persistent document or board-record ID and report unavailable system entropy.
