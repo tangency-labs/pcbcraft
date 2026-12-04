@@ -143,7 +143,8 @@ pub struct Index {
     extents: Vec<Extent>,
     /// Cell range of each body, or `None` for a body too large for the cell index.
     ranges: Vec<Option<(i64, i64, i64, i64)>>,
-    cells: BTreeMap<(i64, i64), Vec<usize>>,
+    /// Indexed bodies of each cell, kept in the overlap group they had when they were added.
+    cells: BTreeMap<(i64, i64), Vec<CellGroup>>,
     large: Vec<usize>,
     overlapping: Vec<usize>,
     groups: Vec<Vec<usize>>,
@@ -153,12 +154,13 @@ impl Index {
     /// Index the bodies and group those that overlap another. Positions in `extents` are the
     /// indices used by [`Index::overlapping`] and [`Index::groups`].
     ///
-    /// Work stays near linear for the common dense cases. A body identical to an earlier one
-    /// joins it directly and is not indexed, so a stack of copies costs no pair tests. Each
-    /// remaining pair is tested at most once, in the first cell the two bodies share, and a
-    /// pair already in one group is skipped before its geometry test. The worst case is many
-    /// distinct bodies that all share one cell, such as a stack offset by a few nanometers:
-    /// every pair is then still visited, at the cost of a group lookup per pair.
+    /// Each cell keeps its bodies in the groups they belonged to when added. A new body skips
+    /// a cell group already in its own group, and stops testing a group's members at the first
+    /// overlap, so a dense overlapping stack, identical or not, costs about one pair test per
+    /// body. A body identical to an earlier one joins it directly and is not indexed, and a
+    /// pair spanning several shared cells is tested only in the first of them. The remaining
+    /// cost is real: a body is tested against every member of each group in its cells that it
+    /// does not overlap, such as many separate small bodies packed into one cell.
     pub fn new(extents: Vec<Extent>) -> Self {
         let count = extents.len();
         let ranges: Vec<_> = extents.iter().map(|extent| cells(*extent)).collect();
@@ -179,24 +181,61 @@ impl Index {
                 continue;
             }
             first.insert(key, i);
-            index.for_each_earlier_candidate(i, |other| {
-                if root(&mut parents, i) == root(&mut parents, other) {
-                    // Joining only follows overlaps, so both are already marked.
-                    return;
-                }
+            let mut test = |other: usize, parents: &mut Vec<usize>| {
                 #[cfg(test)]
                 PAIR_TESTS.set(PAIR_TESTS.get() + 1);
-                if index.extents[other].overlaps(&extent) {
+                let hit = index.extents[other].overlaps(&extent);
+                if hit {
                     overlapping[i] = true;
                     overlapping[other] = true;
-                    union(&mut parents, i, other);
+                    union(parents, i, other);
                 }
-            });
+                hit
+            };
+            for &other in &index.large {
+                if root(&mut parents, other) != root(&mut parents, i) {
+                    test(other, &mut parents);
+                }
+            }
             match index.ranges[i] {
                 Some((left, top, right, bottom)) => {
                     for x in left..=right {
                         for y in top..=bottom {
-                            index.cells.entry((x, y)).or_default().push(i);
+                            for group in index.cells.get(&(x, y)).into_iter().flatten() {
+                                if root(&mut parents, group.rep) == root(&mut parents, i) {
+                                    continue;
+                                }
+                                for &other in &group.members {
+                                    // A pair sharing several cells is tested only in the first.
+                                    let Some((other_left, other_top, ..)) = index.ranges[other] else { continue };
+                                    if (x, y) == (left.max(other_left), top.max(other_top)) && test(other, &mut parents) {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // An oversized body is tested against every indexed group in turn.
+                None => {
+                    for group in index.cells.values().flatten() {
+                        if root(&mut parents, group.rep) == root(&mut parents, i) {
+                            continue;
+                        }
+                        for &other in &group.members {
+                            if test(other, &mut parents) {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            match index.ranges[i] {
+                Some((left, top, right, bottom)) => {
+                    for x in left..=right {
+                        for y in top..=bottom {
+                            let groups = index.cells.entry((x, y)).or_default();
+                            insert(groups, i, &mut parents);
                         }
                     }
                 }
@@ -233,27 +272,6 @@ impl Index {
         self.neighbor(extent, None).is_some()
     }
 
-    /// Call `visit` once with each already indexed body that could overlap body `i`: every
-    /// oversized body, and each cell candidate in the first cell the two bodies share. When `i`
-    /// is oversized every indexed body is a candidate. Callers test the geometry themselves.
-    fn for_each_earlier_candidate(&self, i: usize, mut visit: impl FnMut(usize)) {
-        let Some((left, top, right, bottom)) = self.ranges[i] else {
-            self.cells.values().flatten().chain(&self.large).copied().collect::<std::collections::BTreeSet<_>>().into_iter().for_each(visit);
-            return;
-        };
-        self.large.iter().copied().for_each(&mut visit);
-        for x in left..=right {
-            for y in top..=bottom {
-                for &other in self.cells.get(&(x, y)).into_iter().flatten() {
-                    let Some((other_left, other_top, ..)) = self.ranges[other] else { continue };
-                    if (x, y) == (left.max(other_left), top.max(other_top)) {
-                        visit(other);
-                    }
-                }
-            }
-        }
-    }
-
     /// The first indexed body other than `except` that overlaps `extent`: oversized bodies
     /// first, then cell candidates column by column. Oversized queries scan every body.
     fn neighbor(&self, extent: Extent, except: Option<usize>) -> Option<usize> {
@@ -263,10 +281,42 @@ impl Index {
         };
         self.large.iter().copied().find(|&i| overlaps(i)).or_else(|| {
             (left..=right).find_map(|x| {
-                (top..=bottom).find_map(|y| self.cells.get(&(x, y)).and_then(|candidates| candidates.iter().copied().find(|&i| overlaps(i))))
+                (top..=bottom).find_map(|y| {
+                    self.cells.get(&(x, y)).and_then(|groups| groups.iter().flat_map(|group| &group.members).copied().find(|&i| overlaps(i)))
+                })
             })
         })
     }
+}
+
+/// The bodies of one cell that were in one overlap group when added, named by any member.
+#[derive(Clone, Debug)]
+struct CellGroup {
+    rep: usize,
+    members: Vec<usize>,
+}
+
+/// Add body `i` to a cell: into the cell group now in its overlap group, first merging every
+/// cell group that has joined it (smaller into larger), or as a new cell group.
+fn insert(groups: &mut Vec<CellGroup>, i: usize, parents: &mut [usize]) {
+    let own = root(parents, i);
+    let mut joined: Vec<usize> = (0..groups.len()).filter(|&g| root(parents, groups[g].rep) == own).collect();
+    let Some(&largest) = joined.iter().max_by_key(|&&g| groups[g].members.len()) else {
+        groups.push(CellGroup { rep: i, members: vec![i] });
+        return;
+    };
+    joined.retain(|&g| g != largest);
+    // Remove from the back so earlier positions, including `largest`, stay valid until used.
+    joined.sort_unstable_by(|a, b| b.cmp(a));
+    let mut keep = largest;
+    for g in joined {
+        let merged = groups.swap_remove(g);
+        if keep == groups.len() {
+            keep = g;
+        }
+        groups[keep].members.extend(merged.members);
+    }
+    groups[keep].members.push(i);
 }
 
 /// Join the groups of `a` and `b`; joining two members of one group changes nothing.

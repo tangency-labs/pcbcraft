@@ -40,7 +40,7 @@ impl Cache {
         {
             return cache.index.clone();
         }
-        let entries = project
+        let entries: Vec<_> = project
             .symbols()
             .iter()
             .filter_map(|symbol| {
@@ -48,7 +48,12 @@ impl Cache {
                     .map(|bounds| (symbol.id(), bounds))
             })
             .collect();
-        let index = Arc::new(Index::new(entries));
+        // A zoom or scale change that leaves every body unchanged, as for drawings without
+        // native text, keeps the grouped index instead of rebuilding it.
+        let index = match &self.cached {
+            Some(cache) if cache.revision == revision && cache.index.matches(&entries) => cache.index.clone(),
+            _ => Arc::new(Index::new(entries)),
+        };
         self.cached = Some(Cached { project: project.clone(), revision, step, pixels_per_point: painter.pixels_per_point(), index: index.clone() });
         index
     }
@@ -91,6 +96,12 @@ fn grid_rect(extent: Extent) -> Rect {
 }
 
 impl Index {
+    /// Whether this index was built from exactly these symbol IDs and bodies, in this order.
+    fn matches(&self, entries: &[(String, Extent)]) -> bool {
+        self.ids.len() == entries.len()
+            && self.ids.iter().zip(self.index.extents()).zip(entries).all(|((id, extent), (other_id, other))| id == other_id && extent == other)
+    }
+
     /// Group bodies by the engine's overlap rule, keeping their symbol IDs for badges and tips.
     fn new(entries: Vec<(String, Extent)>) -> Self {
         let (ids, extents) = entries.into_iter().unzip();

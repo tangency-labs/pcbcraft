@@ -27,7 +27,8 @@ fn drawing_candidates_preserve_intersections_and_touching_boundaries() {
 }
 
 /// Drawing bounds follow rotations and placement, while empty drawing bodies do not turn
-/// integrated pins into overlap obstacles. Cache invalidation follows immutable sheet geometry.
+/// integrated pins into overlap obstacles. Cache invalidation follows immutable sheet geometry,
+/// and a zoom or scale change that leaves every body unchanged keeps the grouped index.
 #[test]
 fn bounds_and_cached_warnings_follow_geometry_without_document_edits() {
     let ctx = egui::Context::default();
@@ -70,14 +71,16 @@ fn bounds_and_cached_warnings_follow_geometry_without_document_edits() {
     let restored = cache.get(&reopened, session.revision(), &painter, step);
     assert!(!Arc::ptr_eq(&next, &restored));
     assert_eq!(restored.index.overlapping().len(), 2);
+    // The resistor has no native drawing text, so zoom and display scale leave its body, and
+    // the grouped index, unchanged.
     let zoomed = cache.get(&reopened, session.revision(), &painter, step * 2.);
-    assert!(!Arc::ptr_eq(&restored, &zoomed));
+    assert!(Arc::ptr_eq(&restored, &zoomed));
     assert!(Arc::ptr_eq(&zoomed, &cache.get(&reopened, session.revision(), &painter, step * 2.)));
     ctx.end_pass().textures_delta.clear();
     ctx.set_pixels_per_point(2.);
     ctx.begin_pass(egui::RawInput::default());
     let scaled = cache.get(&reopened, session.revision(), &ctx.layer_painter(egui::LayerId::background()), step * 2.);
-    assert!(!Arc::ptr_eq(&zoomed, &scaled));
+    assert!(Arc::ptr_eq(&zoomed, &scaled));
     ctx.end_pass().textures_delta.clear();
 }
 

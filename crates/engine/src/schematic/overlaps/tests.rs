@@ -204,6 +204,41 @@ fn offset_stack_skips_pairs_already_grouped() {
     eprintln!("offset {n}-body index build: {elapsed:?}, {tests} pair tests");
 }
 
+/// A dense stack of distinct bodies, fuses placed on a 10 µm grid, forms one group of every
+/// body with a bounded number of pair tests: each cell keeps its bodies grouped, so a body
+/// skips the group it already joined instead of testing each earlier member.
+#[test]
+fn distinct_dense_stack_groups_with_linear_pair_tests() {
+    let n = 4_096;
+    let body = |i: i64| {
+        let (x, y) = ((i % 64) * 10_000, (i / 64) * 10_000);
+        Extent {
+            min: Point { x_nm: x - FUSE_HALF_WIDTH_NM, y_nm: y - FUSE_HALF_HEIGHT_NM },
+            max: Point { x_nm: x + FUSE_HALF_WIDTH_NM, y_nm: y + FUSE_HALF_HEIGHT_NM },
+        }
+    };
+    take_pair_tests();
+    let started = std::time::Instant::now();
+    let index = Index::new((0..n).map(body).collect());
+    let elapsed = started.elapsed();
+    let tests = take_pair_tests();
+    assert_eq!(index.groups().len(), 1);
+    assert_eq!(index.groups()[0].len(), n as usize);
+    assert!(tests <= 4 * n as usize, "{tests} pair tests for {n} bodies");
+    eprintln!("distinct 10 µm grid {n}-body index build: {elapsed:?}, {tests} pair tests");
+}
+
+/// Separate stacks that share a cell stay separate, and a body bridging them joins both.
+#[test]
+fn bridging_body_joins_separate_stacks_in_one_cell() {
+    let square = |x: i64, size: i64| Extent { min: Point { x_nm: x, y_nm: 0 }, max: Point { x_nm: x + size, y_nm: size } };
+    let index = Index::new(vec![square(0, 100), square(10, 100), square(1_000, 100), square(1_010, 100)]);
+    assert_eq!(index.groups(), &[vec![0, 1], vec![2, 3]]);
+    let index = Index::new(vec![square(0, 100), square(10, 100), square(1_000, 100), square(1_010, 100), square(50, 1_000)]);
+    assert_eq!(index.groups(), &[vec![0, 1, 2, 3, 4]]);
+    assert!(index.overlaps_any(square(1_050, 10)));
+}
+
 /// Lettering drawn as a graphic counts by its anchor only, like plain drawing text.
 #[test]
 fn graphic_text_counts_by_its_anchor() {
