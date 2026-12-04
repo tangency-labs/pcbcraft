@@ -26,6 +26,182 @@ fn fixture(width: f32) -> Harness<'static, PcbApp> {
     h
 }
 
+/// A kind row in the Browser tree opens from its named fold arrow to list its items by name,
+/// in name order and only for that kind; inspection reports the open kind row. Each item row
+/// publishes a named live target, and clicking it selects that item for Items and Preview,
+/// clears the search so the list shows it, and shows Preview in a narrow pane (#619).
+#[test]
+#[allow(clippy::unwrap_used)]
+fn browser_tree_lists_item_names_under_kind_rows() {
+    let mut h = fixture(1800.);
+    h.state_mut().views.active.library.as_mut().unwrap().opened.insert("example-parts".into());
+    h.state_mut().automation.observing = true;
+    h.run();
+    let ctx = h.ctx.clone();
+    let kind_targets =
+        h.state_mut().automation_command(&ctx, "ui.handles", &json!({"window":0,"prefix":"library_tree:example-parts:symbol"})).unwrap();
+    let names: Vec<_> = kind_targets["handles"].as_array().unwrap().iter().map(|item| item["name"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(names, ["library_tree:example-parts:symbol", "library_tree:example-parts:symbol:fold"], "{kind_targets}");
+    let arrow = h.state_mut().automation_command(&ctx, "ui.at", &json!({"window":0,"handle":"library_tree:example-parts:symbol:fold"})).unwrap();
+    let arrow = egui::pos2(arrow["x"].as_f64().unwrap() as f32, arrow["y"].as_f64().unwrap() as f32);
+    h.hover_at(arrow);
+    h.run();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: arrow, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+        h.run();
+    }
+    let state = h.state().views.active.library.as_ref().unwrap();
+    assert_eq!(state.kind, 0, "the arrow folds without selecting the kind");
+    assert_eq!(state.inspect()["tree_open_kinds"], json!([{"source":"example-parts","kind":"symbol"}]));
+    let names: Vec<String> = h
+        .get_all_by_role(egui::accesskit::Role::Button)
+        .filter_map(|node| node.accesskit_node().label())
+        .filter(|label| label.ends_with(" in Native Parts Demo") && !label.starts_with("Symbols") && !label.starts_with("Footprints"))
+        .filter(|label| !label.starts_with("Generic parts") && !label.starts_with("Orderable parts"))
+        .collect();
+    assert_eq!(
+        names,
+        ["4-pin header", "Four-terminal IC example", "Illustrative dual amplifier", "Resistor"].map(|name| format!("{name} in Native Parts Demo")),
+        "only symbols, ordered by name"
+    );
+
+    let handles = h.state_mut().automation_command(&ctx, "ui.handles", &json!({"window":0,"prefix":"library_tree:example-parts:symbol:"})).unwrap();
+    let target = "library_tree:example-parts:symbol:connector-4";
+    assert!(handles["handles"].as_array().unwrap().iter().any(|item| item["name"] == target && item["enabled"] == true), "{handles}");
+
+    let state = h.state_mut().views.active.library.as_mut().unwrap();
+    state.compact = 0;
+    state.query = "no such item".into();
+    click(&mut h, "4-pin header in Native Parts Demo");
+    let state = h.state().views.active.library.as_ref().unwrap();
+    let selected = state.selected.as_ref().unwrap();
+    assert_eq!((selected.kind, selected.id.as_str(), state.kind, state.compact), (Kind::Symbol, "connector-4", 1, 2));
+    assert_eq!(state.query, "", "the search no longer hides the selected item");
+    assert_eq!(state.preview_key.as_ref(), Some(selected), "Preview follows the tree selection");
+    h.run();
+    let highlighted = |h: &Harness<'_, PcbApp>, label: &str| h.get_by_label(label).accesskit_node().toggled() == Some(egui::accesskit::Toggled::True);
+    assert!(highlighted(&h, "4-pin header in Native Parts Demo"));
+    assert!(!highlighted(&h, "Symbols in Native Parts Demo"), "the open kind row hands its highlight to the item");
+}
+
+/// Collapse all branches also closes open kind rows; expand all opens sources only (#619).
+#[test]
+#[allow(clippy::unwrap_used)]
+fn tree_collapse_all_closes_kind_rows() {
+    let h = fixture(1800.);
+    let app = h.state();
+    let mut state = State::default();
+    state.opened_kinds.insert(("example-parts".into(), 1));
+    app.library_tree_action(&mut state, chrome::TreeAction::ExpandAll);
+    assert!(state.opened.contains("example-parts"));
+    assert_eq!(state.opened_kinds.len(), 1, "expand all leaves kind rows as they were");
+    app.library_tree_action(&mut state, chrome::TreeAction::CollapseAll);
+    assert!(state.opened.is_empty() && state.opened_kinds.is_empty());
+}
+
+/// An in-memory native library `id` holding one original symbol per name. Equal names get
+/// distinct identities and file names, as publishing settles them.
+#[allow(clippy::unwrap_used)]
+fn symbol_library(id: &str, name: &str, names: &[String]) -> Arc<sources::NativeSource> {
+    use pcbcraft_engine::authoring::{Item, Kind as EditorKind, publishing};
+    let manifest = publishing::new_library(id, name, "MIT OR Apache-2.0").unwrap();
+    let mut documents = sources::Documents::from([("library.json".to_owned(), manifest.clone())]);
+    for (index, symbol) in names.iter().enumerate() {
+        let mut item = Item::new(EditorKind::Symbol).unwrap();
+        item.name = symbol.clone();
+        let mut prepared = publishing::prepare(Arc::new(item), &manifest, 0, None, false).unwrap();
+        if names[..index].contains(symbol) {
+            prepared = prepared.in_library(&sources::NativeSource::load(&documents).unwrap()).unwrap();
+        }
+        documents.extend(prepared.documents().clone());
+    }
+    Arc::new(sources::NativeSource::load(&documents).unwrap())
+}
+
+/// A Parts Library pane tall enough to draw every Browser row, with `source` installed and its
+/// Symbols kind row open, observing named targets.
+#[allow(clippy::unwrap_used)]
+fn tree_fixture(id: &str, source: Arc<sources::NativeSource>, height: f32) -> Harness<'static, PcbApp> {
+    let mut app = PcbApp::default();
+    app.run("project.new", &json!({}));
+    app.session.install_library_source(id, source).unwrap();
+    app.place_library_workspace(&egui::Context::default(), Placement::Here).unwrap();
+    let state = app.views.active.library.as_mut().unwrap();
+    state.closed.insert("Built-in".into());
+    state.opened.insert(id.into());
+    state.opened_kinds.insert((id.into(), 1));
+    app.automation.observing = true;
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1800., height)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    h
+}
+
+/// Names of the named live targets that start with `prefix`.
+#[allow(clippy::unwrap_used)]
+fn tree_targets(h: &mut Harness<'_, PcbApp>, prefix: &str) -> Vec<String> {
+    let ctx = h.ctx.clone();
+    let handles = h.state_mut().automation_command(&ctx, "ui.handles", &json!({"window":0,"prefix":prefix})).unwrap();
+    handles["handles"].as_array().unwrap().iter().map(|item| item["name"].as_str().unwrap().to_owned()).collect()
+}
+
+/// A kind row lists at most 500 item rows, however large the library, and names how many more
+/// the list has. A selected item beyond them leaves the highlight on its kind row (#619).
+#[test]
+#[allow(clippy::unwrap_used)]
+fn tree_lists_at_most_500_items_per_kind() {
+    let names: Vec<String> = (0..505).map(|index| format!("Symbol {index:03}")).collect();
+    let mut h = tree_fixture("big", symbol_library("big", "Big", &names), 20_000.);
+    let rows: Vec<_> = tree_targets(&mut h, "library_tree:big:symbol:").into_iter().filter(|name| !name.ends_with(":fold")).collect();
+    assert_eq!(rows.len(), 500, "item rows stop at the limit");
+    assert!(h.query_by_label("5 more in Items").is_some());
+    assert!(h.query_by_label("Symbol 499 in Big").is_some() && h.query_by_label("Symbol 500 in Big").is_none(), "the first 500 by name");
+
+    let last = h.state().session.libraries().source_items("big").iter().find(|item| item.name == "Symbol 504").unwrap().key.clone();
+    let state = h.state_mut().views.active.library.as_mut().unwrap();
+    state.source = Some("big".into());
+    state.kind = 1;
+    state.selected = Some(last);
+    h.run();
+    assert_eq!(h.get_by_label("Symbols in Big").accesskit_node().toggled(), Some(egui::accesskit::Toggled::True), "the kind row keeps the highlight");
+}
+
+/// Two items with the same name both get a row and their own live target, and each target
+/// selects its own identity (#619).
+#[test]
+#[allow(clippy::unwrap_used)]
+fn tree_keeps_items_with_the_same_name_apart() {
+    let mut h = tree_fixture("twins", symbol_library("twins", "Twins", &["Twin".to_owned(), "Twin".to_owned()]), 950.);
+    let ids: BTreeSet<String> = h.state().session.libraries().source_items("twins").iter().map(|item| item.key.id.clone()).collect();
+    assert_eq!(ids.len(), 2);
+    assert_eq!(h.get_all_by_label("Twin in Twins").count(), 2);
+    let rows: Vec<_> = tree_targets(&mut h, "library_tree:twins:symbol:").into_iter().filter(|name| !name.ends_with(":fold")).collect();
+    assert_eq!(rows.iter().map(|name| name.rsplit(':').next().unwrap().to_owned()).collect::<BTreeSet<_>>(), ids);
+    for row in rows {
+        let ctx = h.ctx.clone();
+        let at = h.state_mut().automation_command(&ctx, "ui.at", &json!({"window":0,"handle":row})).unwrap();
+        let pos = egui::pos2(at["x"].as_f64().unwrap() as f32, at["y"].as_f64().unwrap() as f32);
+        h.hover_at(pos);
+        h.run();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+            h.run();
+        }
+        let selected = h.state().views.active.library.as_ref().unwrap().selected.as_ref().unwrap().id.clone();
+        assert!(row.ends_with(&format!(":{selected}")), "{row} selects {selected}");
+    }
+}
+
+/// Tree counts follow the item list: each identity once, however many revisions it has (#619).
+#[test]
+fn tree_counts_each_identity_once() {
+    let catalog = sources::Catalog::bundled();
+    let items = catalog.source_items("bundled-basic-components");
+    let symbols: BTreeSet<_> = items.iter().filter(|item| item.key.kind == Kind::Symbol).map(|item| item.key.id.as_str()).collect();
+    let revisions = items.iter().filter(|item| item.key.kind == Kind::Symbol).count();
+    assert!(revisions > symbols.len(), "the bundled library has several revisions of one symbol");
+    assert_eq!(latest_counts(items)[1], symbols.len());
+}
+
 /// Click the real desktop ribbon action, inspect a non-empty shared check report, then close it.
 /// The same capture must not change the project, Undo/Redo, library registration or source bytes.
 #[test]

@@ -34,6 +34,8 @@ pub(super) struct State {
     expanded: BTreeSet<Key>,
     closed: BTreeSet<String>,
     opened: BTreeSet<String>,
+    /// Kind rows (source ID, kind index) whose item names are shown in the Browser tree.
+    opened_kinds: BTreeSet<(String, usize)>,
     pub(crate) compact: usize,
     tab: usize,
     preview_collapsed: bool,
@@ -48,6 +50,13 @@ impl State {
     /// Authoring actions retain the exact selected revision rather than choosing the latest item.
     pub(crate) fn selected_key(&self) -> Option<&Key> {
         self.selected.as_ref()
+    }
+    /// Whether `item`, listed under `source` in the Browser tree, is the selected identity of a
+    /// source view (not a project pin view), whatever revision is previewed.
+    fn tree_selects(&self, source: &str, item: &Item) -> bool {
+        self.project.is_none()
+            && self.source.as_deref() == Some(source)
+            && self.selected.as_ref().is_some_and(|key| key.kind == item.key.kind && key.library == item.key.library && key.id == item.key.id)
     }
     /// Source capability belongs to the selected registration, independently of its display name.
     pub(crate) fn source_id(&self) -> Option<&str> {
@@ -67,7 +76,7 @@ impl State {
     /// Inspect stable source/item identities without granting project edit authority.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn inspect(&self) -> Value {
-        json!({"scope":if self.project.is_some(){"project"}else{"sources"},"project":self.project,"library":self.project_library,"source":self.source,"type":self.kind,"query":self.query,"selected":self.selected,"part_document":self.part_document,"preview_collapsed":self.preview_collapsed,"browser_collapsed":self.browser.collapsed,"browser_width":self.browser.width(),"preview_width":self.preview_width.preferred(),"tree_open":self.opened,"previews":{"symbol":self.symbol_camera.inspect(),"footprint":self.footprint_camera.inspect()},"ribbon_tab":if self.tab==0 {"manage"}else{"view"}})
+        json!({"scope":if self.project.is_some(){"project"}else{"sources"},"project":self.project,"library":self.project_library,"source":self.source,"type":self.kind,"query":self.query,"selected":self.selected,"part_document":self.part_document,"preview_collapsed":self.preview_collapsed,"browser_collapsed":self.browser.collapsed,"browser_width":self.browser.width(),"preview_width":self.preview_width.preferred(),"tree_open":self.opened,"tree_open_kinds":self.opened_kinds.iter().map(|(source, kind)| json!({"source":source,"kind":kind_slug(*kind).0})).collect::<Vec<_>>(),"previews":{"symbol":self.symbol_camera.inspect(),"footprint":self.footprint_camera.inspect()},"ribbon_tab":if self.tab==0 {"manage"}else{"view"}})
     }
 }
 
@@ -924,7 +933,8 @@ impl PcbApp {
         self.library_sources.display_name(id, data.and_then(|s| s["name"].as_str()))
     }
     /// Project pins and the two source groups share the pinned toolkit tree presentation.
-    /// Within each group, sources are ordered by their shown name, case-insensitively.
+    /// Within each group, sources are ordered by their shown name, case-insensitively. An open
+    /// source lists its kinds with identity counts; an open kind lists its item names (#619).
     fn library_tree(&self, ui: &mut egui::Ui, state: &mut State, ids: &BTreeSet<String>, loaded: &Value) {
         egui::ScrollArea::vertical().id_salt("library_source_tree").auto_shrink([false, false]).show(ui, |ui| {
             self.project_library_tree(ui, state, loaded);
@@ -943,6 +953,7 @@ impl PcbApp {
                         problem: None,
                         icon: ToolIcon::Shared("library"),
                         accessible: title,
+                        target: None,
                     },
                 );
                 if fold {
@@ -964,10 +975,9 @@ impl PcbApp {
                     let status = self.library_sources.statuses.get(id).filter(|s| s.as_str() != "Available").map(String::as_str);
                     let problems: Vec<_> = data.into_iter().flat_map(|s| s["problems"].as_array()).flatten().filter_map(Value::as_str).collect();
                     let problem = status.or_else(|| problems.first().copied());
-                    let count = data
-                        .map(|s| ["symbols", "footprints", "parts", "manufacturer_parts"].iter().map(|k| s[*k].as_u64().unwrap_or(0)).sum::<u64>())
-                        .unwrap_or(0)
-                        .to_string();
+                    // Counts follow Items and the item rows: the latest revision of each identity.
+                    let counts = latest_counts(self.session.libraries().source_items(id));
+                    let count = counts[1..].iter().sum::<usize>().to_string();
                     let open = state.opened.contains(id);
                     let (clicked, fold) = chrome::tree(
                         ui,
@@ -982,6 +992,7 @@ impl PcbApp {
                             problem,
                             icon: ToolIcon::Shared("folder"),
                             accessible: name,
+                            target: None,
                         },
                     );
                     if fold {
@@ -997,39 +1008,38 @@ impl PcbApp {
                         state.part_document = None;
                     }
                     if open {
-                        for (kind, label, field) in [
-                            (1, "Symbols", "symbols"),
-                            (2, "Footprints", "footprints"),
-                            (3, "Generic parts", "parts"),
-                            (4, "Orderable parts", "manufacturer_parts"),
-                        ] {
-                            let count = data.and_then(|s| s[field].as_u64()).unwrap_or(0);
-                            if count == 0 {
+                        for (kind, label) in [(1, "Symbols"), (2, "Footprints"), (3, "Generic parts"), (4, "Orderable parts")] {
+                            if counts[kind] == 0 {
                                 continue;
                             }
-                            let count = count.to_string();
-                            if chrome::tree(
+                            let count = counts[kind].to_string();
+                            let kind_open = state.opened_kinds.contains(&(id.clone(), kind));
+                            let rows = if kind_open { self.tree_items(id, kind) } else { Vec::new() };
+                            // An open kind row hands the highlight to its selected item row, if
+                            // that row is among the ones shown.
+                            let item_shown = rows.iter().take(TREE_ITEM_LIMIT).any(|item| state.tree_selects(id, item));
+                            let (slug, icon) = kind_slug(kind);
+                            let target = format!("library_tree:{id}:{slug}");
+                            let (clicked, fold) = chrome::tree(
                                 ui,
                                 ui.make_persistent_id((id, kind)),
                                 chrome::Node {
                                     label,
                                     depth: 2,
-                                    fold: None,
-                                    selected: state.source.as_ref() == Some(id) && state.kind == kind,
+                                    fold: Some(kind_open),
+                                    selected: state.source.as_ref() == Some(id) && state.kind == kind && !item_shown,
                                     count: &count,
                                     readonly: false,
                                     problem: None,
-                                    icon: match kind {
-                                        1 => ToolIcon::Symbol,
-                                        2 => ToolIcon::Footprint,
-                                        3 => ToolIcon::Bom,
-                                        _ => ToolIcon::Shared("library"),
-                                    },
+                                    icon,
                                     accessible: &format!("{label} in {name}"),
+                                    target: Some(&target),
                                 },
-                            )
-                            .0
-                            {
+                            );
+                            if fold {
+                                toggle(&mut state.opened_kinds, (id.clone(), kind));
+                            }
+                            if clicked {
                                 state.project = None;
                                 state.project_library = None;
                                 state.source = Some(id.clone());
@@ -1037,6 +1047,9 @@ impl PcbApp {
                                 state.selected = None;
                                 state.compact = 1;
                                 state.part_document = None;
+                            }
+                            if kind_open {
+                                Self::library_tree_items(ui, state, id, kind, name, &rows);
                             }
                         }
                     }
@@ -1055,6 +1068,60 @@ impl PcbApp {
                 }
             }
         });
+    }
+    /// The rows an open kind row lists: the latest revision of each identity of that kind in
+    /// `source`, ordered by name and then ID.
+    fn tree_items(&self, source: &str, kind: usize) -> Vec<&Item> {
+        let mut items: Vec<_> =
+            latest_items(self.session.libraries().source_items(source)).into_iter().filter(|item| kind_index(item.key.kind) == kind).collect();
+        items.sort_by_cached_key(|item| (item.name.to_lowercase(), item.key.id.clone()));
+        items
+    }
+    /// Item rows under an open kind row of a source, from [`Self::tree_items`]: at most
+    /// [`TREE_ITEM_LIMIT`] rows followed by how many more the list has. Clicking a row selects
+    /// that item for Items and Preview, as choosing it in the list does, clears the search so the
+    /// list shows it, and shows Preview in a narrow pane. Each row publishes
+    /// `library_tree:<source>:<kind>:<id>`.
+    fn library_tree_items(ui: &mut egui::Ui, state: &mut State, source: &str, kind: usize, library: &str, items: &[&Item]) {
+        let (slug, icon) = kind_slug(kind);
+        for item in items.iter().take(TREE_ITEM_LIMIT) {
+            let selected = state.tree_selects(source, item);
+            let target = format!("library_tree:{source}:{slug}:{}", item.key.id);
+            let (clicked, _) = chrome::tree(
+                ui,
+                ui.make_persistent_id((source, kind, &item.key.id)),
+                chrome::Node {
+                    label: &item.name,
+                    depth: 3,
+                    fold: None,
+                    selected,
+                    count: "",
+                    readonly: false,
+                    problem: None,
+                    icon,
+                    accessible: &format!("{} in {library}", item.name),
+                    target: Some(&target),
+                },
+            );
+            if clicked {
+                state.project = None;
+                state.project_library = None;
+                state.source = Some(source.to_owned());
+                state.kind = kind;
+                state.query.clear();
+                state.selected = Some(item.key.clone());
+                state.compact = 2;
+                state.part_document = None;
+                state.sync_preview();
+            }
+        }
+        if items.len() > TREE_ITEM_LIMIT {
+            ui.label(
+                egui::RichText::new(format!("{} more in Items", items.len() - TREE_ITEM_LIMIT))
+                    .small()
+                    .color(pcbcraft_chrome::Tokens::get().text_dim),
+            );
+        }
     }
     /// Latest revisions form the list; an explicit preview revision can still address an older item.
     fn library_items(&self, ui: &mut egui::Ui, state: &mut State, loaded: &Value) {
@@ -1098,16 +1165,9 @@ impl PcbApp {
             state.selected = None;
             state.sync_preview();
         }
-        let mut latest: BTreeMap<(Kind, &str), &Item> = BTreeMap::new();
-        for item in all {
-            let key = (item.key.kind, item.key.id.as_str());
-            if latest.get(&key).is_none_or(|old| old.key.revision < item.key.revision) {
-                latest.insert(key, item);
-            }
-        }
         let query = state.query.trim().to_lowercase();
-        let mut items: Vec<_> = latest
-            .into_values()
+        let mut items: Vec<_> = latest_items(all)
+            .into_iter()
             .filter(|item| {
                 let kind = kind_index(item.key.kind);
                 (state.kind == 0 || state.kind == kind)
@@ -1433,6 +1493,17 @@ impl PcbApp {
         }
     }
 }
+/// The kind's word in live target names and inspection, and its Browser tree icon, for a kind
+/// index from [`kind_index`].
+fn kind_slug(kind: usize) -> (&'static str, ToolIcon) {
+    match kind {
+        1 => ("symbol", ToolIcon::Symbol),
+        2 => ("footprint", ToolIcon::Footprint),
+        3 => ("part", ToolIcon::Bom),
+        _ => ("orderable", ToolIcon::Shared("library")),
+    }
+}
+
 /// Stable kind mapping keeps display vocabulary separate from stored schema names.
 fn kind_index(kind: Kind) -> usize {
     match kind {
@@ -1454,6 +1525,31 @@ fn kind_name(kind: Kind) -> &'static str {
         Kind::Model => "3D model",
     }
 }
+/// Most item rows one kind row of the Browser tree shows; the rest stay reachable in Items.
+const TREE_ITEM_LIMIT: usize = 500;
+
+/// How many identities of each kind `items` holds, counting each identity once whatever its
+/// revisions, indexed like [`kind_index`] (index 0 collects categories and models).
+fn latest_counts(items: &[Item]) -> [usize; 5] {
+    let mut counts = [0; 5];
+    for item in latest_items(items) {
+        counts[kind_index(item.key.kind)] += 1;
+    }
+    counts
+}
+
+/// The latest revision of each (kind, ID) identity among `items`, in no particular order.
+fn latest_items(items: &[Item]) -> Vec<&Item> {
+    let mut latest: BTreeMap<(Kind, &str), &Item> = BTreeMap::new();
+    for item in items {
+        let key = (item.key.kind, item.key.id.as_str());
+        if latest.get(&key).is_none_or(|old| old.key.revision < item.key.revision) {
+            latest.insert(key, item);
+        }
+    }
+    latest.into_values().collect()
+}
+
 /// Toggle an independent branch without coupling Browser and list expansion state.
 fn toggle<T: Ord>(values: &mut BTreeSet<T>, value: T) {
     if !values.remove(&value) {
