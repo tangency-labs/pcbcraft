@@ -739,7 +739,8 @@ choices; `type` is 0 All, 1 Symbol, 2 Footprint, 3 Generic part, 4 Orderable par
 the ordinary confirmation. Source folder I/O never runs on the editor thread.
 
 `app.library_catalog_edit` addresses a Parts Library `view` and opens its selected
-exact symbol/footprint; `copy: true` creates a new identity. `app.library_browse`
+exact symbol/footprint/part/orderable, or switches to the open document when that
+identity is already open (for symbols, footprints, parts and orderables alike); `copy: true` creates a new identity. `app.library_browse`
 accepts `definition_revision` with `item` to select an older revision explicitly.
 `app.library_publish` takes `document`, `expected_revision`, a registered writable
 `source`, and optional `allow_older` or `copy`. A different destination library
