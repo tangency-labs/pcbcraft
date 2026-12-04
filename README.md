@@ -83,6 +83,20 @@ status LEDs and a routed board; a transistor flasher is available as a second
 demo. Both have shareable archives.
 
 <details>
+<summary><strong>Install on Arch Linux</strong></summary>
+
+From a checkout, `make pkg` builds and installs a local package with `pcbcraft` and
+`pcbcraft-cli` (it runs `makepkg -si`). The package version starts with the
+workspace version and identifies development checkouts by Git revision, with
+`.dirty` when tracked files have uncommitted edits. A clean checkout at its
+matching release tag uses the plain version. Build output goes to
+`~/.cache/pcbcraft-target` (set `PCBCRAFT_TARGET_DIR` to change it), not the source tree.
+`make install PREFIX=/usr/local` copies the binaries without a package. Its build
+directory can be set with `PCBCRAFT_TARGET_DIR` or `CARGO_TARGET_DIR`.
+
+</details>
+
+<details>
 <summary><strong>Run the browser app locally</strong></summary>
 
 Install the WebAssembly target and [Trunk](https://trunkrs.dev), then serve the app:
@@ -149,6 +163,12 @@ PCBCraft is an independent application in the Craft family. Development follows
 the [clean-room contribution rules](AGENTS.md): published specifications and
 black-box observations are permitted; KiCad and other GPL EDA implementation
 sources are excluded.
+
+## Sponsors
+
+[![CI powered by Blacksmith](docs/sponsors/blacksmith-ci-powered.png)](https://www.blacksmith.sh/)
+
+Blacksmith provides runners for PCBcraft's desktop previews, Nightly builds, and releases.
 
 ## License
 

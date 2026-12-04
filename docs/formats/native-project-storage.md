@@ -18,6 +18,10 @@ in the entry point.
 [Designator locks](#designator-locks) were added in project/51 and combined in
 project/56 with [alternate pin functions](#alternate-pin-function-records), retaining the
 optional records and membership representations of the earlier envelopes.
+Adopted [lifecycle assessments](#adopted-lifecycle-assessments) are stored in the
+optional `library/lifecycle.json` document under the current project format, with
+no format number of their own; projects without adopted assessments write no
+lifecycle document and keep their byte reuse.
 Project/22 adds [project parameters](#parameter-records); project/23 adds generated
 net numbers and can also store project parameters.
 Project/24 adds the [part-group catalog](part-groups.md); its expanded
@@ -70,7 +74,7 @@ my-board/
   boards/<board-slug-and-id>/instances.json
   library/symbols/<library>/<symbol>.r<revision>.json
   library/footprints/<library>/<footprint>.r<revision>.json
-  assets/                       # reserved for future asset references
+  assets/                       # project-owned binary payloads, named by SHA-256
 ```
 
 Opening `project.json` opens the entire project. Copy the folder or export its
@@ -89,20 +93,25 @@ does not confirm a durable write and does not clear the editor's dirty state.
 
 Opening or inspecting a supported older project leaves its files untouched.
 Folder saves and packed exports write `pcbcraft-project/68` for `project.json`,
-and `pcbcraft-sheet/10` for each schematic sheet. A registered board uses
-`pcbcraft-board/59` for `board.json` and `pcbcraft-instances/12` for `instances.json`.
+and `pcbcraft-sheet/10` for each schematic sheet (sheet/11 for the
+sheets described under [current sheet records](#current-sheet-records)). A registered board uses
+`pcbcraft-board/59` for `board.json` unless its authored records require one of the
+[other current board write formats](#current-board-records). The instance document uses `pcbcraft-instances/12`.
 Project version 68 adds optional authored electrical intent to version 63, and
 instances version 12 adds optional board-owned net intent to version 10. Version
 63 added optional net wire appearance to version 62. Version 62 added optional
 output recipes to version 61, which made designator locks optional. Earlier
 formats remain readable. The first save adopts the existing folder and occurrence
-migrations if needed. Subsequent unchanged saves are
-byte-stable, and clearing an optional record or undoing the edit that added it
-keeps the current format.
+migrations if needed. If a document already uses the format the current writer would
+select for its authored records, Save preserves its exact bytes when that document is
+unchanged, even after an edit elsewhere in the project. An unchanged download uses the
+same preservation rule. Older formats that the writer no longer selects still migrate
+on Save.
 
-Use one current write format per native document type. Add a version when the
-storage contract changes, and represent optional features as optional records
-within that version. Preserve stable identities and deterministic ordering.
+Prefer one current write format per native document type. Where existing authored
+records select a different current format, use that same rule to decide whether
+its bytes can be reused. Add a version when the storage contract changes, and
+preserve stable identities and deterministic ordering.
 Pinned library items retain their published format and revision. Changes to
 authored library items go through publication of a new revision.
 
@@ -356,8 +365,53 @@ same historical records.
 
 ### Current board records
 
-All normal board saves and packed exports use `pcbcraft-board/59`, even when
-no zones are present. It retains the board/43 vocabulary, including optional
+Boards with a board-local pad override that lists
+[windowed paste openings](../libraries/footprint-schema-v14.md#windowed-paste-openings)
+use `pcbcraft-board/67`. The override's `pad_stack` carries
+`mounting_paste_openings` or `opposite_paste_openings` with the same rules as
+a `pcbcraft-footprint/15` definition. Format 67 also accepts every format 66
+record. A board whose overrides list no openings keeps its earlier format, an
+older board header that carries a list is refused, and format 67 without one
+is refused. Pinned footprints keep their own format, so a library footprint
+with windows is stored as `pcbcraft-footprint/15` without changing the board
+format.
+
+Boards with board-owned copper net assignments use `pcbcraft-board/66`. The
+`local_nets` array declares a positive numeric net ID and its display name, then
+assigns nets to existing board-owned pads by placement and pad number or to
+tracks, arcs and vias by object UUID. These assignments persist independently of
+physical copper contacts and need no schematic terminal. Boards without a local
+net table retain their existing storage format.
+
+Boards with standalone silkscreen text use `pcbcraft-board/65`. A text
+drawing uses one point as its anchor, a physical `stroke_nm`, and an open,
+unfilled graphic on a silkscreen layer. Its `text` record contains the
+single-line content, nominal height and width in nanometers, counterclockwise
+rotation in millidegrees, horizontal and vertical justification, and a
+mirror flag. Format 65 also accepts keepouts, zone holes, and earlier
+board records.
+
+Normal board saves and packed exports use `pcbcraft-board/59`, even when
+no zones are present. Board-local Pad Properties use `pcbcraft-board/60`
+and store a `pad_overrides` object on each affected footprint, keyed by its
+physical pad number. Reset removes the override and retains the board's format.
+Boards with copper-pour keepouts use `pcbcraft-board/64` and a nonempty
+`pour_keepouts` array with a display name, copper layer IDs, an exterior
+polygon, and optional interior holes. These board-local rule areas apply
+to derived zone copper on the stated layers.
+
+Boards with authored copper-zone holes use `pcbcraft-board/63`, or
+`pcbcraft-board/64` if they also have a copper-pour keepout. Both formats allow an
+optional, nonempty `holes` array on each zone. Each entry is a closed polygon
+without a repeated endpoint. Holes must be strictly enclosed by the zone
+exterior, disjoint, and unnested.
+
+Boards with board-only footprints use `pcbcraft-board/61`. A board-only
+placement stores its designator in `board_reference` and omits `component`.
+It pins a footprint definition, has an empty terminal mapping, and lists all
+its physical pads as unconnected. Reviewed schematic updates leave these
+placements on the board.
+Format 59 retains the board/43 vocabulary, including optional
 [test-point marks](#test-point-records), and adds an explicit
 `remove_unconnected_islands` boolean to each zone's options. Format 42 remains
 readable and refuses test-point marks. The `footprints` array is required and
@@ -460,7 +514,9 @@ The diagnostic single-file writer also refuses recipes rather than losing them.
 non-control characters), `units` (`mm` or `in`), `file_stem` (1–48 lowercase
 ASCII letters, digits or interior hyphens; no reserved device names),
 `gerber_layers` (up to 128 distinct non-nil layer UUIDs in authored order), and
-`drill` (boolean). Select at least one layer or drill. `origin` may specify a
+`drill` (boolean). Select at least one layer or drill. `assembly_layers` (boolean,
+default false) adds Gerber X3 assembly layers to the package; it is written only
+when true, so recipes without it keep their bytes. `origin` may specify a
 board-zero, outline-lower-left or bounded integer-nanometre point anchor; omitted
 means use the board origin. `assembly_profile` may name a non-nil profile UUID
 and positive `revision`. Layer and profile references record intent, not a
@@ -468,9 +524,11 @@ resolved snapshot; changes to those records do not invalidate a native save.
 Unknown members and null values inside the record are refused.
 
 `pcb.set_output_recipe` creates, replaces or removes a recipe in one Undo step.
-With no recipes, a save omits the field and keeps project/68. The existing export
-command does not consume recipes yet; no export path, generated files or release
-records are part of this document.
+With no recipes, a save omits the field and keeps project/68. Output Setup can
+use this configuration to generate a metric Gerber and drill package, with one
+Gerber X3 [assembly layer](../manufacturing/fabrication-mcp.md#generate-fabrication-files)
+per populated side when `assembly_layers` is true. Export
+paths, generated files and release records are separate from the recipe.
 
 ### Assembly profiles and stack fields
 
@@ -601,10 +659,11 @@ advance the footprint format.
 |---|---|---|
 | `project.json` | `pcbcraft-project/68` | Project UUID, name, numeric allocation watermark, board registration, ordered sheets and components, and optional authored records. Earlier project formats /5–/7, /9, /11–/17, /19–/24, /36, /39, /45, /47, /48, /51, /52, /56, /57 and /60–/63 remain readable. |
 | `<layout_root>/boards/<folder>/instances.json` | `pcbcraft-instances/12` | Board UUID, one circuit use and one occurrence per sheet, optional net registry and either membership representation. See [board instance records](#board-instance-records). |
-| `sheets/<sheet-uuid>.json` | `pcbcraft-sheet/10` | Sheet UUID, hierarchy, named anchors, unit placements, junctions and wires, with optional appearance, intent and page records. Versions /1–/9 remain readable. See [current sheet records](#current-sheet-records). |
+| `sheets/<sheet-uuid>.json` | `pcbcraft-sheet/10` (`/11` with explicit parent pin positions) | Sheet UUID, hierarchy, named anchors, unit placements, junctions and wires, with optional appearance, intent and page records. Versions /1–/9 remain readable. See [current sheet records](#current-sheet-records). |
 | `<layout_root>/boards/<folder>/board.json` (historically `board.json`) | `pcbcraft-board/59` (also reads `/1`–`/26`, `/34`, `/35`, `/37`, `/41`, `/42` and `/43`) | Footprints; version 2 adds layer/stackup setup, version 3 adds material reports and construction; version 4 supports footprint orientation; version 5 adds pinned physical footprint references and terminal mappings; version 6 stores physical silkscreen settings; version 7 separates component package assignments from placements; version 8 is the earlier local rectangle; version 9 stores layer-addressed Board Outline graphics; version 10 explicitly enables accepted update baselines; version 11 distinguishes pending desired package assignments from accepted geometry; version 12 stores copper tracks; version 13 adds through vias; version 14 adds bottom-side footprints; version 15 adds local reference offsets and printed text/appearance overrides; version 16 adds physical stroke widths on non-copper graphics; version 17 adds multi-pad and NC mappings; version 18 adds copper locks; version 19 adds board defaults; version 20 adds authored zone outlines; version 21 adds the placement origin; version 22 adds explicit assembly output profile revision adoptions; version 23 adds copper roles, base copper, copper thickness qualifiers and finished board thickness; version 24 adds explicit via net intent with optional profile and stack fields; version 25 adds thermal conductivity, thermal expansion, dielectric strength and CTI reports with optional earlier fields; version 26 adds exact circular copper tracks; version 34 adds placed-footprint lock metadata (storage only), with reports and earlier fields optional; version 35 carries arcs and active footprint locks together; version 37 adds straight-via teardrop intents and does not permit arcs; version 41 adds named copper-layer groups (written only when named groups exist) and retains earlier extensions; version 42 consolidates the vocabulary with optional records; version 43 adds optional test-point marks; version 59 adds the explicit zone island-removal policy |
 | `library/symbols/<library>/<symbol>.r<revision>.json` | `pcbcraft-symbol/1` | One full pinned symbol copy, including its library ID |
 | `library/footprints/<library>/<footprint>.r<revision>.json` | [Footprint versions](../libraries/footprint-schema.md#compatibility-and-versioning) | One pinned physical footprint definition with copper lands, finished openings, provenance and any authored assembly orientation statement |
+| `library/lifecycle.json` | No own `format` field; optional, and accepted only with `project.json` format `pcbcraft-project/68` | Adopted publisher lifecycle assertions (full content) and project lifecycle policies; see the [lifecycle schema](../schemas/lifecycle-v1.schema.json) |
 
 A sheet-list entry contains `id`, `name` and `file`. The file and the document's
 UUID must agree. Version 6 supports 1–64 ordered sheets with non-nil,
@@ -621,7 +680,9 @@ components immediately if they are outside the accepted baseline. Accepted
 footprints stay pending a [reviewed update](../pcb/single-board-update.md#initializing-accepted-state).
 The project must retain at least one sheet. Schematic editing commands and
 footprint placement take an explicit `sheet` UUID when more than one sheet exists;
-unknown or ambiguous targets never fall back to another sheet. A view’s active
+unknown or ambiguous targets never fall back to another sheet. The one exception,
+`schematic.connect_pins`, may omit it: it then targets the sheet holding both
+symbols, and refuses terminals on different sheets. A view’s active
 sheet belongs to user-local presentation state and is never saved in `project.json`.
 
 Version 5 remains readable with exactly one sheet. Its original default name
@@ -640,6 +701,39 @@ the adopted folder layout. Legacy single-file encoding refuses
 multiple or renamed sheets, hierarchical labels, child symbols, named net anchors,
 component metadata, field appearance, mirrored placements, live generated
 named-contact legs and adopted occurrence identities rather than discarding them.
+
+### Adopted lifecycle assessments
+
+Split saves write the optional `library/lifecycle.json` document only when the
+project stores at least one adopted lifecycle assessment. It is an optional
+record under the current `pcbcraft-project/68` header and adds no format number,
+so adopting an assessment does not change `project.json` and ordinary edits keep
+desktop byte reuse. Removing the last adopted assessment (for example by undoing
+the first adoption) omits `library/lifecycle.json` and restores the exact prior
+documents.
+
+A lifecycle document is accepted only with `pcbcraft-project/68`; every earlier
+project header refuses it, and an empty document (no assessment or policy) is
+refused. Older builds do not know the document and refuse it as an unexpected
+project document rather than discarding it. Alternate pin functions, designator
+locks and the other optional project records combine with it under their
+existing validation rules, and its presence does not change where instance
+records are stored.
+
+The [lifecycle schema](../schemas/lifecycle-v1.schema.json) defines the required
+`assertions` and `policies` arrays (never null). Assertions contain the complete
+immutable publisher revision, keyed by exact definition address, so no source is
+required to reopen. Each policy maps state IDs for one exact scheme revision to
+a project disposition. There is at most one assertion per target revision and
+one policy per pinned scheme revision. An absent mapping is unknown. The
+document is bounded to 128 assertions, 32 policies and 4 MiB. It is written in
+stable target and scheme address order. Unknown fields, inconsistent ownership
+and duplicate keys are refused. Legacy single-document export refuses projects
+with adopted assessments rather than silently discarding them.
+
+See [native library lifecycle metadata](../libraries/native-library-sources.md#lifecycle-assertions)
+for the publisher record and shared commands. Neither a source refresh nor an
+assessment adoption changes the pinned definition bytes or placements.
 
 ### Component fields and text appearance
 
@@ -685,7 +779,8 @@ encoder retries with compact records.
 ### Current sheet records
 
 The native writer retains the sheet UUID and registered path. It writes sheet/10
-for ordinary sheets and sheet/11 for sheets with explicit parent pin positions. Every sheet has `net_labels`, `labels`, `subsheets`,
+for ordinary sheets and sheet/11 for sheets with explicit parent pin positions;
+either may hold optional [text notes](#sheet-text-records). Every sheet has `net_labels`, `labels`, `subsheets`,
 `symbols`, `junctions` and `wires` arrays, including empty arrays when
 appropriate. Optional fields include symbol field layout and mirroring,
 net-name appearance, generated contact legs, no-connect wire ends, paper and
@@ -694,12 +789,19 @@ checks as in the earlier formats. Present generated-leg and wire-end lists must
 be nonempty. Parameters require a page. Paper may be absent from snapshots
 saved without the opening migration.
 
+A [bus label](../schematic/net-labels.md#buses) is an optional `"style": "bus"`
+record in the existing `net_labels` array. This record is valid in sheet formats
+/3–/11, which have that array. Adding or removing it does not change which sheet
+format the writer selects. Builds without bus-label support refuse
+the record rather than reading it as a different label style.
+
 The first desktop Save or browser Download rewrites older sheets at the same
 paths even when their records are unchanged. Later unchanged saves preserve
 the exact bytes. Edits, Undo and Redo retain the header while the presence of
 explicit parent pin positions stays the same. Deleting the last explicit pin
 position writes sheet/10 on the next save, and undoing that deletion restores
-sheet/11 on the next save.
+sheet/11 on the next save. Notes work the same way: deleting a sheet's last note
+writes sheet/10 or sheet/11 again with the bytes it had before the note.
 
 #### Historical appearance and generated legs
 
@@ -1006,6 +1108,23 @@ instances/10 and the preview project/52 and instances/9. Production project/61
 and /62 reject appearance records. Resetting an override omits the
 field on the next save while retaining the current versions and the net identity.
 
+### Sheet text records
+
+Text notes are an optional `texts` array, the last member of a sheet/10 or
+sheet/11 document. It is written only when the sheet has at least one note, so
+sheets without notes keep their exact bytes, and adding or deleting notes never
+changes the sheet's format. Each record has `id` (a project object ID,
+unique among the sheet's objects), `text`, `at` (`x_nm`, `y_nm`), `rotation`
+(0, 90, 180 or 270, counterclockwise), `height_nm` and `align` (`start`,
+`middle` or `end`), with no other fields, written in ID order.
+
+The reader refuses a `texts` array in an older sheet format, an empty array,
+unknown fields, duplicate IDs, more than 256 notes, blank or multi-line text,
+more than 128 characters, a height outside 0.1–10 mm, other rotations and
+lettering outside the schematic area. Notes have no electrical meaning and do
+not take part in connectivity, netlists or board updates. Builds that predate
+text notes refuse a sheet with a `texts` array as an unknown field. See [text notes](../schematic/sheet-text.md).
+
 ### Hierarchical sheet records
 
 The project list remains flat and authoritative for document identities. Nesting
@@ -1208,6 +1327,13 @@ offset or nonempty print override. Resetting both omits them from the next
 current-format save.
 The [footprint format specification](../libraries/footprint-schema.md) defines its placement schema and coordinate contract.
 
+Board format 62 adds filled silkscreen polygons to the format 61 vocabulary.
+A filled drawing is closed and belongs to a silkscreen layer. It can include an
+optional stroke. Its vertices form one simple contour, with no repeated closing
+vertex, self-intersections or linked cutouts. Filled polygons support up to
+2,048 vertices each and 16,384 in all, independently of the ordinary drawing
+vertex budget. A board without filled polygons still uses its existing format.
+
 Board format 16 adds optional integer `stroke_nm` to layer graphics, bounded
 from 10,000 to 10,000,000 nanometres. New non-copper technical graphics require
 an explicit width; omitted widths retain legacy Board Outline hairlines, and
@@ -1372,11 +1498,11 @@ A `.pc` contains the same relative document paths and a root `manifest.json`:
 }
 ```
 
-The example is abbreviated: `parts` lists every document except the manifest,
-sorted by path, with its exact size and SHA-256 digest. Assets are reserved;
-nonempty assets and asset files are refused until the engine supports their
-references. The working folder carries no manifest or cross-file hashes, which
-would otherwise change alongside every edit.
+The abbreviated example has no binary assets. `parts` lists the project documents, and
+`assets` lists the binary payloads under `assets/<lowercase SHA-256>`. Each list is
+sorted by path and records the exact size and SHA-256 digest. A packaged footprint
+asset must name a payload whose path and digest agree. Working folders carry no
+manifest, and their asset filenames still authenticate the payload bytes.
 
 A present manifest is authoritative. Missing parts, unlisted files, duplicate
 claims, malformed manifests, unknown versions and size/digest mismatches fail
@@ -1406,8 +1532,9 @@ comments. A first save of a manifest-less archive intentionally adds the manifes
 |---|---|
 | Legacy single JSON document | 4 MiB |
 | Each split JSON document | 16 MiB |
-| All split documents combined | 48 MiB |
-| Project documents | 4,096 |
+| Each binary asset payload | 8 MiB |
+| All split documents and assets combined | 48 MiB |
+| Project documents and assets | 4,096 |
 | Container v3 manifest | 1 MiB |
 | Packed file | 64 MiB |
 

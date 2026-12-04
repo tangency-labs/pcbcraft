@@ -69,6 +69,27 @@ while the snap spacing stays unchanged. Clicking, leaving the canvas, losing foc
 using Fit or an explicit view command stops pending wheel movement. Fine grid
 marks fade near density changes while the coarser marks remain visible.
 
+To bring selected objects close up, choose **View → Zoom to selection**, or right-click on a schematic sheet and choose **Zoom to Selection**.
+To select and frame a symbol or footprint, double-click its Browser row, or
+right-click the row and choose **Zoom to Selection**. A net row with a wire on the
+sheet selects and frames one of the net's wires.
+The view frames the selected objects without the paper frame; one small object
+stops at 8× so its surroundings stay visible. It works for a schematic selection
+and for selected footprints, tracks, vias, zones and board graphics. **Zoom in**
+and **Zoom out** in the **Navigate** menu change the zoom by a quarter around the
+middle of the view; on a schematic sheet **+** and **−** do the same. In PCB
+layout those keys change the active layer. Each schematic and PCB canvas also has
+a navigation bar at the bottom with **Zoom out**, **Zoom in**, **Fit** and
+**Zoom to selection**. The bar acts on its own canvas, also in a split or a
+separate window, without moving focus there; on a narrow canvas the buttons that
+do not fit are under **More**, where hovering a row shows its shortcut. Hovering
+**Zoom to selection** with an empty selection shows a short hint. **Fit**
+and **Zoom to selection** frame the drawing above the bar. The symbol and
+footprint editors, the Manufacturing canvas and the 3D view have the same bar
+without **Zoom to selection**; the Parts Library previews have none. These
+actions change the view only:
+the project, its unsaved marker and Undo stay as they are.
+
 The app bar shows the project name and an unsaved marker beside **Undo**, **Redo**, and **Save** (**Download** in the
 browser). The gear (or **Ctrl+,**) opens **Preferences**, with
 pages for Appearance (theme, interface scale, panel style, PCB grid, grid opacity, schematic grid outside paper, units), Navigation (whether the wheel
@@ -108,7 +129,8 @@ The PCB canvas starts with its grid hidden; **Appearance → PCB grid** chooses
 between sessions and leaves snapping unchanged. **Grid opacity** fades visible grids
 from 100% down to hidden at 0%, with **Reset** to go back; parts still snap to the
 same points. The opacity applies across views and windows and is kept with your
-preferences, not in the project. Schematic sheets sit on paper, and parts can still
+preferences, not in the project. The symbol and footprint editors always show
+their grid as dots at this opacity, independent of the PCB grid choice. Schematic sheets sit on paper, and parts can still
 be placed on the canvas around it. **Show grid
 outside paper** (on by default) continues the schematic grid there; turn it off
 for a clean surround. A new schematic starts with its whole sheet fitted into
@@ -168,7 +190,9 @@ placement and hierarchical labels together. Analyze contains checks, annotation
 and reports; Libraries contains editors and source management; View contains
 panels, navigation and editor layout. Unavailable tools are disabled and appear
 in caption menus on compact windows. **Fit** and **Net Inspector** also have
-quick actions beside the tabs.
+quick actions beside the tabs. **Analyze → Annotate** reviews and applies
+numbers for placeholder references such as `R?`; see
+[schematic annotation](schematic/annotation.md#review-in-the-editor).
 
 Choose **Capture → Symbol** or press **A** to open the **Parts Catalog** and
 focus search. The large form has library navigation, searchable results and a
@@ -396,14 +420,24 @@ to selected wires and connects old endpoints that exactly touch a pin; agents us
 initiating edit's undo step, and opening a file never performs cleanup. Ambiguous pin
 contacts, unsupported connections and overly complex edits are rejected as a whole. This
 local cleanup does not route around obstacles or resolve conflicting net names
-(named nets are separate work).
+(named nets are separate work). **Clean Up Wires…** in
+the Modify menu redraws selected wires around symbols, labels and other wires after a
+before/after review; see [wire cleanup](schematic/wire-cleanup.md).
+
+## Text notes
+
+**Capture → Text** or **T** opens the Place text form: enter the text, choose
+**Place** and click the sheet. **R** turns the preview and **Esc** cancels it.
+A note has no electrical meaning. Click its lettering to select it and edit it
+in Properties; **E**, **M**, **R** and **Delete** work on a hovered or selected
+note. See [text notes](schematic/sheet-text.md).
 
 ## Symbol properties and selection
 
 The **Selection filters** card sits below Properties in schematic and PCB views.
 [Pins and Pads](schematic/pin-pad-selection.md) enable individual inspection selection and start off to preserve existing picking defaults.
 Its checkboxes also control symbols (including power/ground), wires, no-connect
-markers, local/global and hierarchical labels, and sheets in the schematic, and footprints and board graphics in PCB layout. **All items** toggles
+markers, local/global and hierarchical labels, text notes and sheets in the schematic, and footprints and board graphics in PCB layout. **All items** toggles
 the supported categories together; **Reset** enables them all. Categories without
 individual selection support are disabled. Filtering does not hide geometry or
 change connectivity. When a click or a selection box reaches only objects the
@@ -632,8 +666,10 @@ switching workspace changes that pane without adding document tabs.
 
 [![Workspace picker with actions to switch to PCB Layout, open it beside the schematic, or open it in another window.](book/images/workspace-picker.png)](book/images/workspace-picker.png)
 
-On the desktop, **View → New window** opens another view without moving an
-existing one. Multiple native windows and splits can coexist, and each detached
+On the desktop, **View → New window** opens another editor window laid out like
+this one, without moving an existing view: the same panes, split, focused pane
+and camera positions, each as an independent view that navigates on its own.
+Multiple native windows and splits can coexist, and each detached
 window can have its own split. **Detach** moves the active pane to a new window;
 when moving the only primary pane, another view remains at the same zoom and
 position. **Dock** in a detached window moves its focused pane beside the main
@@ -952,25 +988,31 @@ These rule values are fixed defaults until net classes and board rules arrive (#
 zones, hole spacing, silkscreen and solder mask are not checked, so a clean result is
 not a manufacturing sign-off.
 
-**Manufacture → Fabrication → Outputs** generates a ZIP to save or download
-(suggested name `<project>-fabrication.zip`), with Gerber X2 files for each
-copper layer, the top and bottom solder mask, paste and silkscreen,
-and the Board Outline, plus an Excellon drill file for every plated hole (vias and
-through-hole pads). Circular non-plated footprint holes, when present, go in a separate
-`-NPTH.drl` file (see [Fabrication drill files](manufacturing/drill-files.md#fabrication-drill-files)).
+Open **Output Setup** from PCB Layout's **Layout → Board** or **Manufacture →
+Fabrication** group, or from **Manufacturing → Review → Package**. Choose the
+Gerber layers, whether to include Excellon drill files, whether to add Gerber X3
+assembly layers, the output name and
+the coordinate origin. The ZIP filename updates as you type. The same portable
+name prefixes the Gerber and drill files inside the archive. Select a saved recipe to reuse its settings. **Save
+recipe** updates the project in one Undo step, and **Generate ZIP** uses the
+current choices without editing the project. The default selection includes
+copper, mask, paste, silkscreen, Board Outline and drill, without assembly layers. Circular non-plated
+holes go in a separate `-NPTH.drl` when drill is selected. See
+[fabrication drill files](manufacturing/drill-files.md#fabrication-drill-files).
 Coordinates are in millimeters with Y up, as seen from the top,
-measured from the board's placement origin: board zero unless an origin has been set
+measured from the chosen origin. The default follows the board's placement origin,
+which is board zero unless an origin has been set
 with `pcb.set_placement_origin` (see [MCP](automation/board-commands.md#placement-origin)). Gerber coordinates
 are exact nanometres; Excellon coordinates are rounded to 0.001 mm with halves going up,
 so both shift exactly when the origin moves by a whole micrometre. Mask openings use
 pads on the corresponding outer copper layer; paste includes only surface-mount pads,
 not through-hole pads. Neither adds process expansion. Vias receive no automatic mask
 opening, but authored mask artwork can open them. The shape approximations below also
-apply to these openings. Generation needs a board setup, at least one closed
-Board Outline loop and a resolvable placement origin. Each closed path, including a
+apply to these openings. Generation needs a board setup and a resolvable origin. Including Board Outline
+requires at least one closed loop. Each closed path, including a
 cutout, gets its own loop in the profile file. Export omits open Board Outline paths
 and leaves them in the design. Repeated generation from the same captured inputs and
-exporter build produces the same archive. Project names affect filenames, and exporter
+exporter build produces the same archive. The stem determines filenames, and exporter
 versions appear in the Gerber header. Saving can be cancelled, busy or fail at the
 destination; generation alone is not a successful save. Run DRC first: outputs do not
 check the design.
@@ -978,13 +1020,14 @@ check the design.
 Choose **Manufacturing** from the workspace picker, or from **Manufacture →
 Fabrication** in PCB Layout. In Manufacturing, **Open ZIP** opens a PCBcraft
 fabrication archive and verifies each member against the sizes and SHA-256
-hashes in its manifest. On desktop, both **Outputs** and **Open ZIP** start in
-the saved project’s folder, or beside its `.pc` archive. **Last export** reopens
-the ZIP most recently saved by **Outputs** during this project opening.
-Toggle layers to compare the plotted copper, mask openings, paste, silkscreen,
-outline and drill hits. Drill layers list tool
-diameters and hit counts. The preflight checks for required copper, outline and
-plated drill files, and reports empty outlines and open ends. Select the open
+hashes in its manifest. On desktop, the **Generate ZIP** save dialog and
+**Open ZIP** start in the saved project’s folder, or beside its `.pc` archive.
+**Last export** reopens the most recently saved fabrication ZIP from this
+project opening. Toggle layers to compare the plotted copper, mask openings,
+paste, silkscreen, outline and drill hits. Drill layers list tool diameters
+and hit counts. Preflight checks the included files and reports empty outlines
+and open ends. Packages generated with the default export command are also
+checked for required copper, outline and plated drill files. Select an open
 outline finding to center on an endpoint.
 
 The review uses the exported coordinates and checks that frame identifiers agree
@@ -1061,13 +1104,20 @@ active export requests, not other writers to the destination. The browser
 requests one ZIP download and cannot confirm completion or cancellation; check
 your browser for the saved ZIP.
 
-Press **Backtick** over a visible pad, track or via to highlight its net. Visible
-pads, tracks and vias on that net brighten in their own colors while the rest
-of the board dims. The status bar names the net. Each copper island takes the
-net of its first netted pad, and each pad keeps its own net. Press **Backtick**
-over empty space to clear the highlight. Starting a route on existing copper
-temporarily emphasizes its net or, for an unassigned trace or via, the connected
-copper. The previous view returns when the draft ends.
+To trace a whole net across schematic and PCB panes, press **Backtick** over a
+schematic wire or a visible PCB pad, track or via. In the schematic's **Net Inspector**,
+click the net name to highlight it. The schematic highlights its wires, labels and
+pins, while visible pads and routed copper on the PCB brighten in their layer colors.
+With **Follow selection** enabled, the receiving pane brings an off-screen
+net into view in the chosen direction. Zoom, keyboard focus and edit selection
+stay with their panes. **Highlight only** leaves both cameras in place.
+
+If a schematic wiring change leaves the board with a different accepted connection,
+the source stays highlighted and the status bar indicates that the counterpart is
+pending **Update PCB**. Press **Escape** in an idle pane or **Backtick** over
+empty canvas to clear the probe. An edit, Undo or Redo also clears it so a probe always belongs to the current revision.
+Starting a route temporarily emphasizes its contact's net or copper island. The net
+probe returns when the route draft ends.
 
 **Analyze → Measure** (**Ctrl+Shift+M**) is a ruler that never edits the board.
 Click a start point, then an end point; both snap to a nearby pad center, track end or

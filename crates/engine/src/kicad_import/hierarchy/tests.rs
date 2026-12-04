@@ -86,7 +86,10 @@ fn native_sheet_interface_keeps_pins_at_source_coordinates_after_reopen() {
         (hierarchical_label "TOP" (shape input) (at 50 45 0)))"#;
     let occurrences = load("root.kicad_sch", |file, _| Ok(if file == "root.kicad_sch" { root.clone() } else { child.to_owned() })).unwrap();
     let project = Arc::new(build_sheet_structure(&occurrences, "Interfaces").unwrap());
-    let docs = crate::persistence::encode_documents(project).unwrap();
+    let docs = crate::persistence::encode_documents(project.clone()).unwrap_or_else(|error| panic!("encode sheets: {error}"));
+    let mut encoder = crate::persistence::DocumentsEncoder::new(project);
+    let incremental = (0..10_000).find_map(|_| encoder.step(1).unwrap_or_else(|error| panic!("encode sheet: {error}")));
+    assert_eq!(incremental.as_ref(), Some(&docs));
     let reopened = crate::persistence::decode_documents(&docs).unwrap();
     let block = &reopened.sheet_symbols()[0];
     let mut pins = reopened.sheet_pins(block);
@@ -112,8 +115,16 @@ fn native_sheet_interface_keeps_pins_at_source_coordinates_after_reopen() {
     let points: Vec<_> = resized.sheet_pins(&resized.sheet_symbols()[0]).map(|pin| pin.at).collect();
     assert_eq!(points, [Point { x_nm: 45_000_000, y_nm: 28_230_000 }, Point { x_nm: 19_200_000, y_nm: 25_000_000 }]);
 
-    let mut invalid = docs;
     let path = format!("sheets/{}.json", target.id());
+    let other_headers: Vec<_> = docs
+        .iter()
+        .filter(|(name, _)| name.starts_with("sheets/") && *name != &path)
+        .map(|(_, bytes)| serde_json::from_slice::<serde_json::Value>(bytes).map(|doc| doc["format"].clone()))
+        .collect::<Result<_, _>>()
+        .unwrap_or_else(|error| panic!("decode sheet header: {error}"));
+    assert_eq!(other_headers, [serde_json::json!("pcbcraft-sheet/10")]);
+
+    let mut invalid = docs;
     let document: serde_json::Value = serde_json::from_slice(&invalid[&path]).unwrap();
     assert_eq!(document["format"], "pcbcraft-sheet/11");
     let mut downgraded = document;
@@ -462,4 +473,34 @@ fn coincident_symbol_pins_and_hierarchy_ports_are_refused_on_either_side() {
     let claims_join = vec![BTreeSet::from([Contact::Terminal(part.component, "1".into()), Contact::Interface(port)])];
     let error = verify_nets(claims_join, &imported.project).unwrap_err().to_string();
     assert!(error.contains("terminal or port connections") && error.contains("port Child / IN"), "{error}");
+}
+
+/// A sheet with explicit parent pin positions keeps them when it gains a note: both records
+/// share sheet format 12, reopen unchanged, and deleting the note returns the sheet to format 11.
+#[test]
+fn sheet_text_and_explicit_parent_pins_share_one_sheet() {
+    let root = project(&format!(
+        r#"(sheet (uuid "{A}") (at 10 20) (size 25 25)
+          (property "Sheetname" "Child") (property "Sheetfile" "child.kicad_sch")
+          (pin "OUT" output (at 35 23.23 0)))"#
+    ));
+    let child = r#"(kicad_sch (hierarchical_label "OUT" (shape output) (at 40 45 180)))"#;
+    let occurrences = load("root.kicad_sch", |file, _| Ok(if file == "root.kicad_sch" { root.clone() } else { child.to_owned() })).unwrap();
+    let mut session = crate::Session::default();
+    session.open_snapshot(Arc::new(build_sheet_structure(&occurrences, "Interfaces").unwrap()));
+    let project = session.project().unwrap();
+    let target = project.child_sheet(project.sheet_symbols()[0].id).unwrap();
+    let path = format!("sheets/{}.json", target.id());
+    let before = crate::persistence::encode_documents(session.snapshot().unwrap()).unwrap();
+    assert!(String::from_utf8(before[&path].clone()).unwrap().contains("pcbcraft-sheet/11"));
+    let revision = session.revision();
+    session
+        .apply("schematic.place_text", &serde_json::json!({"sheet":target.id(),"text":"Interface","x_nm":0,"y_nm":0,"expected_revision":revision}))
+        .unwrap();
+    let docs = crate::persistence::encode_documents(session.snapshot().unwrap()).unwrap();
+    let saved = String::from_utf8(docs[&path].clone()).unwrap();
+    assert!(saved.contains("pcbcraft-sheet/11") && saved.contains("parent_pin") && saved.contains("\"Interface\""), "{saved}");
+    assert_eq!(crate::persistence::encode_documents(crate::persistence::decode_documents(&docs).unwrap()).unwrap(), docs);
+    session.apply("edit.undo", &serde_json::Value::Null).unwrap();
+    assert_eq!(crate::persistence::encode_documents(session.snapshot().unwrap()).unwrap()[&path], before[&path]);
 }

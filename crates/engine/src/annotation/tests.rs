@@ -71,7 +71,7 @@ fn annotation_preview_fills_gaps_without_editing() {
     // The keeper's displayed R2 reserves the gap, not its internal placement number 3.
     assert_eq!(
         rows[2],
-        json!({"part_instance":part_instance,"symbol":pending,"sheet":second.id(),"occurrence":occurrence,"at":{"x_nm":2_000_000,"y_nm":2_000_000},"locked":false,"current":"R?","proposed":"R3"})
+        json!({"part_instance":part_instance,"symbol":pending,"sheet":second.id(),"sheets":[second.id()],"occurrence":occurrence,"at":{"x_nm":2_000_000,"y_nm":2_000_000},"locked":false,"current":"R?","proposed":"R3"})
     );
     let all = session.execute(PREVIEW, &json!({})).unwrap();
     assert_eq!(all["annotation_preview"]["rows"].as_array().unwrap().len(), 4);
@@ -131,6 +131,7 @@ fn annotation_preview_uses_one_representative_for_a_multi_unit_part() {
         json!({"library":"parts-demo","definition":"dual-amplifier","definition_revision":1,"definition_digest":digest,"x_nm":0,"y_nm":0}),
     );
     let part = session.project().unwrap().components().next().unwrap().id();
+    let main = session.project().unwrap().sheet_target().id();
     let sheet = second_sheet(&mut session).id();
     let second = place(&mut session, crate::PLACE_UNIT, json!({"sheet":sheet,"component":part,"unit":"b","x_nm":0,"y_nm":0}));
     for (params, symbol) in [(json!({}), first), (json!({"sheet":sheet}), second)] {
@@ -138,6 +139,8 @@ fn annotation_preview_uses_one_representative_for_a_multi_unit_part() {
         let rows = report["annotation_preview"]["rows"].as_array().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["symbol"], symbol);
+        // The shared designator changes on every sheet holding a unit, whatever the scope.
+        assert_eq!(rows[0]["sheets"], json!([main, sheet]));
         assert_eq!(rows[0]["part_instance"], part);
         assert_eq!(report["annotation_preview"]["errors"], json!([]));
     }

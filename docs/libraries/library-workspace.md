@@ -10,8 +10,8 @@ type, colors, spacing and interaction states define the visual treatment.
 | Region | Delivery in #315 |
 | --- | --- |
 | Shell | Fifth available workspace, shared workspace picker and ribbon, Browser, Preview, pane headers and native window actions. It opens without a project and supports mixed splits with definition editors. |
-| Sources ribbon | Add library, Refresh, Relocate, Remove and Delete, with availability derived from the selected source and platform. Existing Sources and Manage libraries actions navigate here. The old management modal is removed. |
-| Browser | Built-in and Libraries groups; source icon, name, count, read-only mark and exceptional status; four child rows: Symbols, Footprints, Generic parts and Orderable parts. The Browser header menu expands or collapses all branches. Missing and failed registrations remain visible with diagnostics. |
+| Sources ribbon | Add library, Refresh, Relocate, Remove and Delete, with availability derived from the selected source and platform. A disabled source action names its reason in its tooltip. A folder that did not load cannot be deleted; Remove takes it off the list, and a remembered folder can also be relocated. Existing Sources and Manage libraries actions navigate here. The old management modal is removed. |
+| Browser | Built-in and Libraries groups, each listing its sources by shown name (case-insensitive); source icon, name, count, read-only mark and exceptional status; four child rows: Symbols, Footprints, Generic parts and Orderable parts. The Browser header menu expands or collapses all branches. Missing and failed registrations remain visible with diagnostics. |
 | Library list | Search and Type choice, selected source name/location/license, count, selectable rows, Type, Category, Packages, Orderable and revision columns. Generic parts expand to show their orderable parts and counts. Category records remain dependency metadata rather than a fifth tree row. |
 | Orderable list | Flat view of the same manufacturer records, with Manufacturer, Part number, Generic part, Package, Value, Datasheet and Rev columns. Search includes manufacturer and part number. |
 | Preview | Actual native symbol/footprint geometry or a record summary, identity and revision, license and provenance, category/units, packages and pin mappings, orderable parts/specifications, the authored description, keywords and labeled links of generic parts, available revisions and exact dependencies. Missing dependencies and quarantined conflicts remain explicit. |
@@ -145,7 +145,8 @@ preferred width from 240 through 65535 logical points, clamped to the current
 viewport during rendering. Browser width and project contents are unaffected.
 
 **Item › Delete part** removes the selected generic/orderable identity's revisions
-from a writable external folder, after review and dependency checks. **Delete
+from a writable external folder, after review and dependency checks. When it
+is disabled, its tooltip names the reason. **Delete
 library** remains a separate source action. See the [source guide](native-library-sources.md)
 for trash recovery and platform limits.
 

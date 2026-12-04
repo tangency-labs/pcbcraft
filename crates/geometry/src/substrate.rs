@@ -24,6 +24,29 @@ pub struct RoundDrill {
     pub diameter_nm: i64,
 }
 
+/// A straight routed opening, described by the two tool centres and tool width.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SlotDrill {
+    pub ends: [BoardPoint; 2],
+    pub width_nm: i64,
+}
+
+/// A recess profile cut concentrically into a round through drill.
+#[derive(Clone, Copy, Debug)]
+pub enum RecessProfile {
+    Counterbore { depth_nm: i64 },
+    Countersink { included_angle_mdeg: u32 },
+}
+
+/// A secondary stock removal starting on either face of the substrate.
+#[derive(Clone, Copy, Debug)]
+pub struct Recess {
+    pub pilot: RoundDrill,
+    pub diameter_nm: i64,
+    pub from_bottom: bool,
+    pub profile: RecessProfile,
+}
+
 /// A derived triangle mesh, in board coordinates rounded to whole nanometres.
 #[derive(Debug)]
 pub struct BoardMesh {
@@ -41,22 +64,74 @@ pub struct BoardMesh {
 /// A build without a kernel returns [`ErrorCode::KernelUnavailable`] for valid inputs.
 /// Kernel modelling tolerances can refuse features that are too small or close to resolve.
 pub fn build(paths: &[OutlinePath], drills: &[RoundDrill], thickness_nm: i64) -> Result<Body> {
-    let (regions, unique) = inputs(paths, drills, thickness_nm)?;
-    let solid = kernel::substrate(&regions, unique, thickness_nm)?;
+    build_with_slots(paths, drills, &[], thickness_nm)
+}
+
+/// Build the board substrate with both round drills and straight slots.
+pub fn build_with_slots(paths: &[OutlinePath], drills: &[RoundDrill], slots: &[SlotDrill], thickness_nm: i64) -> Result<Body> {
+    build_with_recesses(paths, drills, slots, &[], thickness_nm)
+}
+
+/// Build the substrate with concentric counterbores or countersinks in round drills.
+pub fn build_with_recesses(
+    paths: &[OutlinePath],
+    drills: &[RoundDrill],
+    slots: &[SlotDrill],
+    recesses: &[Recess],
+    thickness_nm: i64,
+) -> Result<Body> {
+    let (regions, drills) = inputs(paths, drills, thickness_nm)?;
+    for recess in recesses {
+        if !drills.contains(&recess.pilot)
+            || !((recess.pilot.diameter_nm + 1)..=MAX_LENGTH_NM).contains(&recess.diameter_nm)
+            || i128::from(recess.pilot.center.0.into_iter().map(i64::abs).max().unwrap_or_default()) * 2 + i128::from(recess.diameter_nm)
+                > i128::from(MAX_LENGTH_NM) * 2
+        {
+            return Err(invalid("a recess must fit in the geometry range and widen an existing round drill"));
+        }
+        let depth_nm = match recess.profile {
+            RecessProfile::Counterbore { depth_nm } => depth_nm as f64,
+            RecessProfile::Countersink { included_angle_mdeg } => {
+                if !(1..180_000).contains(&included_angle_mdeg) {
+                    return Err(invalid("the countersink angle must be between 0 and 180 degrees"));
+                }
+                let half_angle = (f64::from(included_angle_mdeg) / 2_000.0).to_radians();
+                (recess.diameter_nm - recess.pilot.diameter_nm) as f64 / (2.0 * half_angle.tan())
+            }
+        };
+        if depth_nm <= 0.0 || depth_nm >= thickness_nm as f64 {
+            return Err(invalid("the recess depth must be positive and less than the finished board thickness"));
+        }
+    }
+    let solid = kernel::substrate(&regions, drills, slots, thickness_nm)?;
+    let solid = if recesses.is_empty() { solid } else { kernel::cut_recesses(solid, recesses, thickness_nm)? };
     Ok(Body { name: "Board substrate".into(), solid })
 }
 
 /// Mesh the board with Z = 0 at the top. Use direct profile triangulation for separated
 /// holes and fall back to the solid kernel when a drill crosses a boundary or another drill.
 pub fn display_board(paths: &[OutlinePath], drills: &[RoundDrill], thickness_nm: i64, chord_nm: i64) -> Result<BoardMesh> {
+    display_board_with_slots(paths, drills, &[], thickness_nm, chord_nm)
+}
+
+/// Mesh the same substrate used for STEP, including straight slots.
+pub fn display_board_with_slots(
+    paths: &[OutlinePath],
+    drills: &[RoundDrill],
+    slots: &[SlotDrill],
+    thickness_nm: i64,
+    chord_nm: i64,
+) -> Result<BoardMesh> {
     if !(1..=MAX_LENGTH_NM).contains(&chord_nm) {
         return Err(invalid("mesh chord tolerance must be positive and within the geometry range"));
     }
     let (regions, drills) = inputs(paths, drills, thickness_nm)?;
-    if let Some(mesh) = preview::mesh(&regions, &drills, thickness_nm, chord_nm) {
+    if slots.is_empty()
+        && let Some(mesh) = preview::mesh(&regions, &drills, thickness_nm, chord_nm)
+    {
         return Ok(mesh);
     }
-    let solid = kernel::substrate(&regions, drills, thickness_nm)?;
+    let solid = kernel::substrate(&regions, drills, slots, thickness_nm)?;
     let mut mesh = kernel::substrate_mesh(&solid, chord_nm)?;
     for point in &mut mesh.positions_nm {
         point[2] -= thickness_nm;
@@ -67,6 +142,152 @@ pub fn display_board(paths: &[OutlinePath], drills: &[RoundDrill], thickness_nm:
 /// Resolve the board's planar stock before drilling, preserving cutouts and nested islands.
 pub fn planar_outline(paths: &[OutlinePath]) -> Result<crate::planar::Regions> {
     crate::planar::Regions::from_outline(outline_regions(closed_loops(paths)?)?)
+}
+
+impl SlotDrill {
+    /// Build the exact round-ended cutter profile in the substrate plane.
+    pub fn profile(self) -> Result<crate::planar::Regions> {
+        if !(1..=MAX_LENGTH_NM).contains(&self.width_nm)
+            || self
+                .ends
+                .iter()
+                .any(|&end| !bounded(end) || end.0.iter().map(|p| p.abs()).max().unwrap_or_default() * 2 + self.width_nm > MAX_LENGTH_NM * 2)
+        {
+            return Err(invalid("through slot must be positive and lie within the geometry range"));
+        }
+        crate::planar::Regions::rounded_core(&self.ends.map(|end| end.0), self.width_nm as f64 / 2.)
+    }
+}
+
+/// Assemble and validate outline centerlines, returning each exterior and cutout as a
+/// closed contour without a repeated endpoint. Contours must be closed and must not touch.
+pub fn outline_contours(paths: &[OutlinePath]) -> Result<Vec<Vec<BoardPoint>>> {
+    let regions = outline_regions(closed_loops(paths)?)?;
+    Ok(regions.into_iter().flat_map(|region| std::iter::once(region.outer).chain(region.holes)).collect())
+}
+
+/// Assemble the validated material exteriors without returning holes.
+pub fn outline_exteriors(paths: &[OutlinePath]) -> Result<Vec<Vec<BoardPoint>>> {
+    Ok(outline_regions(closed_loops(paths)?)?.into_iter().map(|region| region.outer).collect())
+}
+
+/// Check that every added cutout is a distinct void and leaves the existing exteriors intact.
+pub fn validate_outline_cutouts(outline: &[OutlinePath], cutouts: &[OutlinePath]) -> Result<()> {
+    if cutouts.is_empty() {
+        return outline_regions(closed_loops(outline)?).map(|_| ());
+    }
+    let contours = closed_loops(cutouts)?;
+    let original = outline_regions(closed_loops(outline)?)?;
+    let combined: Vec<_> = outline.iter().chain(cutouts).cloned().collect();
+    let resolved = outline_regions(closed_loops(&combined)?)?;
+    if !original.iter().map(|region| &region.outer).eq(resolved.iter().map(|region| &region.outer))
+        || contours.iter().any(|cutout| !resolved.iter().any(|region| region.holes.contains(cutout)))
+    {
+        return Err(invalid("footprint cutouts must be enclosed by board material and clear of other contours"));
+    }
+    Ok(())
+}
+
+/// Triangulate one simple polygon for display. Returned indices address the original points.
+pub fn polygon_triangles(points: &[BoardPoint]) -> Result<Vec<[u32; 3]>> {
+    if !(3..=MAX_OUTLINE_POINTS).contains(&points.len()) || points.iter().any(|&p| !bounded(p)) {
+        return Err(invalid("polygon points are outside the display limits"));
+    }
+    preview::polygon_triangles(points).filter(|faces| !faces.is_empty()).ok_or_else(|| invalid("unable to triangulate simple polygon"))
+}
+
+/// Remove exactly retraced edges from a filled path and partition the resulting
+/// material into simple polygons. The boolean reports when quantization left a short
+/// crossing or reversal that could be repaired by collapsing edges up to 2 nm long.
+pub fn split_linked_polygon(points: &[BoardPoint]) -> Option<(Vec<Vec<BoardPoint>>, bool)> {
+    let mut loops = unlink_contours(points)?;
+    let (regions, repaired) = match outline_regions(loops.clone()) {
+        Ok(regions) => (regions, false),
+        Err(_) => {
+            for ring in &mut loops {
+                collapse_quantized_edges(ring, 2);
+            }
+            (outline_regions(loops).ok()?, true)
+        }
+    };
+    let mut polygons = Vec::new();
+    for region in regions {
+        if region.holes.is_empty() {
+            polygons.push(region.outer);
+        } else {
+            polygons.extend(preview::split_region(&region)?);
+        }
+    }
+    (!polygons.is_empty()).then_some((polygons, repaired))
+}
+
+/// Maximum short edge collapsed before comparing cached fill with a native pour.
+pub const CACHED_FILL_SHORT_EDGE_NM: i64 = 10;
+
+/// Construct reference copper by removing literal retraced edges. Normalize tiny edges
+/// before using the planar Boolean kernel, which can refuse these valid contours.
+pub fn cached_polygon_region(points: Vec<BoardPoint>) -> Result<(crate::planar::Regions, bool)> {
+    let paths =
+        unlink_contours(&points).unwrap_or_else(|| vec![points]).into_iter().map(|points| OutlinePath { points, closed: true }).collect::<Vec<_>>();
+    let mut loops = closed_loops(&paths)?;
+    let mut changed = false;
+    for ring in &mut loops {
+        let len = ring.len();
+        collapse_quantized_edges(ring, CACHED_FILL_SHORT_EDGE_NM);
+        changed |= len != ring.len();
+    }
+    let region = crate::planar::Regions::from_outline(outline_regions(loops)?)?;
+    Ok((region, changed))
+}
+
+/// Remove the traversals of each bridge when the remaining edges form ordinary closed loops.
+fn unlink_contours(points: &[BoardPoint]) -> Option<Vec<Vec<BoardPoint>>> {
+    if !(3..=MAX_OUTLINE_POINTS).contains(&points.len()) || points.iter().any(|&p| !bounded(p)) {
+        return None;
+    }
+    let mut edges = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    let mut linked = false;
+    for (a, b) in segments(points) {
+        if a == b || !seen.insert((a, b)) {
+            return None;
+        }
+        if edges.remove(&(b, a)) {
+            linked = true;
+        } else {
+            edges.insert((a, b));
+        }
+    }
+    if !linked {
+        return None;
+    }
+    let mut next = BTreeMap::new();
+    for (a, b) in edges {
+        if next.insert(a, b).is_some() {
+            return None;
+        }
+    }
+    let mut loops = Vec::new();
+    while let Some((start, mut end)) = next.pop_first() {
+        let mut polygon = vec![start];
+        while end != start {
+            polygon.push(end);
+            end = next.remove(&end)?;
+        }
+        loops.push(polygon);
+    }
+    Some(loops)
+}
+
+/// Prefer the first retained endpoint of a short edge when rebuilding a quantized contour.
+fn collapse_quantized_edges(ring: &mut Vec<BoardPoint>, limit_nm: i64) {
+    let close = |BoardPoint([ax, ay]), BoardPoint([bx, by])| {
+        ax.abs_diff(bx) <= limit_nm as u64 && ay.abs_diff(by) <= limit_nm as u64 && (ax - bx).pow(2) + (ay - by).pow(2) <= limit_nm.pow(2)
+    };
+    ring.dedup_by(|next, previous| close(*next, *previous));
+    if ring.len() > 1 && close(ring[0], ring[ring.len() - 1]) {
+        ring.pop();
+    }
 }
 
 /// Share contour nesting and drill validation between display and solid construction.

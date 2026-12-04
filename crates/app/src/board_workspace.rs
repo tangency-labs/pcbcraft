@@ -144,11 +144,9 @@ impl PcbApp {
         ];
         match workspace::ribbon_group(ui, "Place", &place) {
             Some(0) => {
-                let component = self
-                    .session
-                    .project()
-                    .and_then(|p| p.board_target().and_then(|target| p.board_view(target)))
-                    .and_then(|board| board.footprints().find(|f| self.views.active.board.selection.contains(&f.id)).map(|f| f.component));
+                let component = self.session.project().and_then(|p| p.board_target().and_then(|target| p.board_view(target))).and_then(|board| {
+                    board.footprints().find(|f| !f.component.is_empty() && self.views.active.board.selection.contains(&f.id)).map(|f| f.component)
+                });
                 self.begin_footprint_assignment(component);
             }
             Some(1) => self.begin_zone(),
@@ -311,12 +309,14 @@ impl PcbApp {
                 active: false,
                 menu_check: None,
             },
+            self.output_setup_tool(),
         ];
         match workspace::ribbon_group(ui, "Board", &tools) {
             Some(0) => self.message = self.begin_board_update(self.views.active.id()).err(),
             Some(1) => self.begin_board_setup(self.views.active.id()),
             Some(2) => self.refill_zones(ui.ctx()),
             Some(3) => self.unfill_zones(ui.ctx()),
+            Some(4) => self.begin_output_setup(),
             _ => {}
         }
     }
@@ -509,9 +509,10 @@ impl PcbApp {
         }
     }
 
-    /// Analysis keeps physical checks board-gated while shared class authoring needs only a project.
+    /// Analysis keeps physical checks board-gated; voltage drop opens on the addressed PCB view.
     fn board_analyze_tab(&mut self, ui: &mut Ui) {
         let enabled = self.session.project().and_then(|project| project.board_target()).is_some();
+        let view = self.views.active.id();
         let checks = [
             RibbonTool {
                 icon: ToolIcon::Drc,
@@ -531,10 +532,20 @@ impl PcbApp {
                 active: false,
                 menu_check: None,
             },
+            RibbonTool {
+                icon: ToolIcon::Power,
+                label: "Voltage Drop",
+                description: "Estimate DC voltage drop from a selected routed net",
+                shortcut: "",
+                enabled: self.straight_track_view_idle(view),
+                active: self.views.active.board.voltage_drop.open,
+                menu_check: None,
+            },
         ];
         match workspace::ribbon_group(ui, "Checks", &checks) {
             Some(0) => self.run_drc(),
             Some(1) => self.begin_rules(),
+            Some(2) => self.begin_voltage_drop(view),
             _ => {}
         }
         workspace::ribbon_separator(ui);
@@ -565,18 +576,8 @@ impl PcbApp {
         }
     }
 
-    /// Generate existing fabrication outputs from the focused physical board.
+    /// Expose setup and package review from the PCB Layout workspace.
     fn board_manufacture_tab(&mut self, ui: &mut Ui) {
-        let enabled = self.session.project().and_then(|project| project.board_target()).is_some();
-        let outputs = [RibbonTool {
-            icon: ToolIcon::Outputs,
-            label: "Outputs",
-            description: "Generate fabrication outputs",
-            shortcut: "",
-            enabled: enabled && !self.fabrication_exports.busy(),
-            active: self.fabrication_exports.busy(),
-            menu_check: None,
-        }];
         let review = RibbonTool {
             icon: ToolIcon::Factory,
             label: "Manufacturing",
@@ -586,8 +587,8 @@ impl PcbApp {
             active: false,
             menu_check: None,
         };
-        match workspace::ribbon_group(ui, "Fabrication", &[outputs[0], review]) {
-            Some(0) => self.export_fabrication(ui.ctx()),
+        match workspace::ribbon_group(ui, "Fabrication", &[self.output_setup_tool(), review]) {
+            Some(0) => self.begin_output_setup(),
             Some(1) => self.message = self.enter_workspace(ui.ctx(), "manufacturing", Placement::Here).err(),
             _ => {}
         }
@@ -598,7 +599,7 @@ impl PcbApp {
     fn active_layer_field(&mut self, ui: &mut Ui, compact: bool) {
         let Some(board) = self.session.project().and_then(|project| self.views.active.board.target.and_then(|target| project.board_view(target)))
         else {
-            workspace::ribbon_field(ui, "Active layer", compact, |ui| {
+            workspace::ribbon_field_with_extra_width(ui, "Active layer", compact, 0.75, |ui| {
                 let mut empty = 0usize;
                 ui.add_enabled_ui(false, |ui| workspace::layer_choice(ui, "Active layer", &mut empty, &[(0, "No board", egui::Color32::TRANSPARENT)]))
                     .inner
@@ -622,10 +623,15 @@ impl PcbApp {
         let mut selected =
             layers.iter().position(|layer| self.views.active.board.active_layer.as_deref() == Some(layer.id.to_string().as_str())).unwrap_or(0);
         let mut edit_color = false;
-        let changed = workspace::ribbon_field(ui, "Active layer", compact, |ui| {
+        // Slightly wider than a plain field: the picker shares the slot with its colour swatch.
+        let changed = workspace::ribbon_field_with_extra_width(ui, "Active layer", compact, 0.75, |ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                edit_color =
-                    pcbcraft_chrome::controls::enabled_button(ui, !options.is_empty(), "Color…").on_hover_text("Change active layer color").clicked();
+                // A swatch of the active layer's colour instead of a "Color…" text button leaves
+                // the picker room for layer names; the accessible name and handle stay "Color…".
+                let swatch = options.get(selected).map_or(egui::Color32::TRANSPARENT, |(_, _, color)| *color);
+                edit_color = pcbcraft_chrome::controls::swatch_button(ui, !options.is_empty(), "Color…", swatch)
+                    .on_hover_text("Change active layer color")
+                    .clicked();
                 workspace::layer_choice(ui, "Active layer", &mut selected, &options)
             })
             .inner
@@ -647,25 +653,6 @@ impl PcbApp {
             .project()
             .and_then(|project| board.target.and_then(|target| project.board_view(target)))
             .is_some_and(|view| crate::board_tracks::can_route(view, board.active_layer.as_deref(), &board.hidden_layers))
-    }
-
-    /// Capture the focused board's complete ZIP on the editor loop. The native worker saves it
-    /// at the chosen path; the browser path requests one download.
-    /// Missing setup or outline and a busy export slot are reported without editing the project.
-    pub(super) fn export_fabrication(&mut self, ctx: &egui::Context) {
-        let Some(target) = self.views.active.board.target else { return };
-        self.file_notice = None;
-        let result = self
-            .session
-            .export_fabrication_archive(&serde_json::json!({"board": target.board}))
-            .map_err(|error| error.to_string())
-            .and_then(|archive| {
-                let name = pcbcraft_engine::board::fabrication::archive_name(self.session.project().map_or("board", |project| project.name.as_str()));
-                let source = crate::board_outputs::Source { board: target, opening: self.session.history_root_revision() };
-                let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
-                self.fabrication_exports.start(ctx, source, name, archive, directory)
-            });
-        self.message = result.err();
     }
 
     /// Run the design rules check for the focused board view with the default rules, opening its
@@ -741,6 +728,7 @@ impl PcbApp {
             return;
         }
         let highlighted = self.views.board_paint_highlight(id, &self.session);
+        let highlighted_net = self.views.net_probe_for(id, &self.session).and_then(|probe| probe.board_membership);
         let label = if self.views.is_split() { format!("PCB canvas {}", id.0 + 1) } else { "PCB canvas".to_owned() };
         if self.board_move_ready(ui.ctx(), id, enabled)
             && let Some(widget) = self.views.view(id).map(|v| v.widget_id())
@@ -778,6 +766,7 @@ impl PcbApp {
                         &mut view.board,
                         source,
                         &highlighted,
+                        highlighted_net,
                         view.filters,
                         &self.board_appearance,
                         owner_enabled,
@@ -793,7 +782,15 @@ impl PcbApp {
                 })
             })
             .inner;
-        if (pick.inspection.is_some()
+        if let Some(net) = pick.net_probe
+            && source.is_some_and(|source| self.views.active.accepts(source, &self.session))
+        {
+            self.message =
+                self.views.set_net_probe(id, &self.session, net.map(crate::net_highlight::Source::Board), self.preferences.selection_follow).err();
+            self.repaint_editors(ui.ctx());
+        }
+        if (pick.properties.is_some()
+            || pick.inspection.is_some()
             || pick.clipboard.is_some()
             || pick.error.is_some()
             || pick.items.is_some()
@@ -805,13 +802,18 @@ impl PcbApp {
             || pick.drawing_edit.is_some()
             || pick.track_edit.is_some()
             || pick.placement.is_some())
-            && (enabled || owner_enabled && (pick.clipboard.is_some() || pick.track_edit.is_some() || pick.vertex_menu_edit))
+            && (enabled
+                || owner_enabled && (pick.properties.is_some() || pick.clipboard.is_some() || pick.track_edit.is_some() || pick.vertex_menu_edit))
             && source.is_some_and(|source| self.views.active.accepts(source, &self.session))
         {
             if let Some((source, error)) = pick.error
                 && self.views.active.accepts(source, &self.session)
             {
                 self.message = Some(error);
+            }
+            if let Some(target) = pick.properties {
+                self.open_board_properties(target);
+                self.repaint_editors(ui.ctx());
             }
             if let Some((pad, modifiers)) = pick.inspection {
                 self.inspect_pad(pad, modifiers);

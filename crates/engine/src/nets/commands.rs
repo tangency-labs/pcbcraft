@@ -89,6 +89,46 @@ impl Session {
 }
 
 impl Project {
+    /// Resolve or promote detached import nets in one graph pass. Bare, unbound terminals
+    /// have no persistable intent and are left out of the returned map.
+    pub(crate) fn promote_imported_net_anchors(
+        &mut self,
+        anchors: impl IntoIterator<Item = super::Anchor>,
+    ) -> Result<BTreeMap<super::Anchor, Uuid>, CommandError> {
+        let graph = Graph::build(self).map_err(CommandError::InvalidParams)?;
+        let mut active: BTreeMap<_, _> = self
+            .net_registry
+            .records
+            .iter()
+            .filter(|record| matches!(record.state, State::Active {}))
+            .filter_map(|record| Some((graph.network(&record.primary)?, record.id)))
+            .collect();
+        let mut registry = (*self.net_registry).clone();
+        let mut ids = registry.reserved_ids();
+        let mut promoted = BTreeMap::new();
+        for anchor in anchors {
+            let Some(index) = graph.network(&anchor).filter(|&index| graph.networks[index].meaningful()) else { continue };
+            let id = match active.get(&index) {
+                Some(&id) => id,
+                None => {
+                    let id = allocate(registry.records.len(), &mut ids)?;
+                    registry.records.push(graph.networks[index].record(id, Some(&anchor)).map_err(CommandError::InvalidParams)?);
+                    active.insert(index, id);
+                    id
+                }
+            };
+            promoted.insert(anchor, id);
+        }
+        if registry.records.len() != self.net_registry.records.len() {
+            let mut project = promotion_project(self)?;
+            registry.records.sort_by_key(|record| record.id);
+            project.net_registry = Arc::new(registry);
+            project.net_registry.validate(&project).map_err(CommandError::InvalidParams)?;
+            *self = project;
+        }
+        Ok(promoted)
+    }
+
     /// Resolve a scoped saved identity or promote a meaningful derived net without publication.
     /// The caller commits the returned candidate with its other authored intent in one step.
     pub(crate) fn with_promoted_net(&self, target: &super::ClassTarget) -> Result<(Self, Uuid), CommandError> {
@@ -120,11 +160,7 @@ fn promoted(original: &Project, graph: &Graph, anchor: &super::Anchor, index: us
     {
         return Ok((original.clone(), record.id));
     }
-    let mut project =
-        if original.layout.is_none() { original.with_board_folders(".").map_err(CommandError::InvalidParams)? } else { original.clone() };
-    if !project.has_sheet_occurrences() {
-        project = project.with_sheet_occurrences().map_err(CommandError::InvalidParams)?;
-    }
+    let mut project = promotion_project(original)?;
     let mut registry = (*project.net_registry).clone();
     let mut ids = registry.reserved_ids();
     let record = graph.networks[index].record(allocate(registry.records.len(), &mut ids)?, Some(anchor)).map_err(CommandError::InvalidParams)?;
@@ -140,4 +176,10 @@ fn promoted(original: &Project, graph: &Graph, anchor: &super::Anchor, index: us
         .ok_or_else(|| CommandError::InvalidParams("Promoted identity missing.".into()))?
         .id;
     Ok((project, id))
+}
+
+/// Adopt the native document and occurrence identities required to persist a net registry.
+fn promotion_project(original: &Project) -> Result<Project, CommandError> {
+    let project = if original.layout.is_none() { original.with_board_folders(".").map_err(CommandError::InvalidParams)? } else { original.clone() };
+    if project.has_sheet_occurrences() { Ok(project) } else { project.with_sheet_occurrences().map_err(CommandError::InvalidParams) }
 }

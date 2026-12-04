@@ -265,6 +265,19 @@ behind the same calculation interface. Altium [distinguishes its field solver
 from closed-form calculators](https://www.altium.com/documentation/knowledge-base/altium-designer/validate-transmission-impedance-computed-in-layer-stack);
 an initial estimate here must not claim equivalent accuracy.
 
+For the first explicit-section comparison (#257), keep the numerical estimate
+separate from the routing decision. The method owns applicability and supplies
+an impedance interval only when it has a supported error model. The shared
+engine comparison takes that interval and the requested band in ohms, both
+closed. It returns **keep** if the whole interval fits, **change** if the two
+are disjoint, or **too close to call** otherwise. Just touching from outside
+is not enough for either verdict. If the method cannot supply an interval,
+report why and omit the decision; **too close to call** means that a supplied
+interval contains both in-band and out-of-band values. Do not turn a point
+estimate into a zero-width error interval or assume a default allowance. This
+comparison does not certify reference copper or manufactured boards and does
+not authorize a route edit.
+
 After review, accepted width and pair spacing feed the shared net/class routing
 rules. Minimum clearance and fabrication limits remain separate constraints:
 an impedance calculation cannot override them. Material, thickness or profile
@@ -297,6 +310,25 @@ Looking at the underside changes a view transform. Flipping a footprint changes
 the document and resolves its layer purposes again. Neither operation reverses
 the authored physical stackup. General pad stacks and via manufacturing processes
 remain later work, but their references must use the same layer catalog.
+
+### Native padstacks
+
+[Issue #264](https://github.com/tangency-labs/pcbcraft/issues/264) tracks the
+native contract. [Footprint format 8](../libraries/footprint-schema.md) stores a
+circular plated through-hole pad with different concentric lands on its
+mounting and opposite faces. The pad number and terminal mapping belong to
+the pad as a whole. Its inherited land applies to the mounting and inner
+layers. The opposite land resolves to a physical board layer UUID using the
+placement side and copper stack order. Contact routing joins the two land
+groups through one plated barrel. Copper checks, fills, board rendering
+and Gerber use each group's resolved geometry. Drilling still emits one hole.
+
+Simple pads continue to use the existing footprint format. Version 8 limits
+the first override to one opposite-face land and derives nominal mask
+openings from same-side copper. Independent apertures, inner-layer overrides,
+other hole constructions, and padstack authoring in the editor remain part of
+#264. Operations that need additional per-layer contact or editing support
+explicitly refuse the new construction.
 
 ## Shared nets and cross-probing
 

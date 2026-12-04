@@ -4,7 +4,10 @@ use crate::board::{
     clearance::{self, BoardGeometry, ClearanceQuery, Object, ObjectKind},
     work::Source,
 };
-use std::sync::{Arc, Mutex, TryLockError};
+use std::{
+    borrow::Borrow,
+    sync::{Arc, Mutex, TryLockError},
+};
 
 /// One original segment replaced by a connected path of the same width and layer. Its first
 /// resulting segment retains the original UUID; all other segments receive fresh UUIDs.
@@ -89,6 +92,40 @@ pub(super) fn apply(
     Ok(origins)
 }
 
+/// Route edits leave pads and the stackup fixed. A logical pad's projections
+/// share a name but occupy disjoint layer sets, so the first layer identifies
+/// the exact contour, including a barrel on a layer without a land.
+struct ObjectPositions<Name>(BTreeMap<Option<Uuid>, BTreeMap<Name, usize>>);
+
+impl<Name: Borrow<str> + Ord> ObjectPositions<Name> {
+    /// Index projected pads by layer and all other objects by their unique names.
+    fn new<'a>(objects: &'a [Object]) -> Self
+    where
+        Name: From<&'a str>,
+    {
+        let mut positions = BTreeMap::<_, BTreeMap<_, _>>::new();
+        for (index, object) in objects.iter().enumerate() {
+            positions.entry(Self::pad_layer(object)).or_default().insert(Name::from(object.name.as_str()), index);
+        }
+        Self(positions)
+    }
+
+    /// Match an object to the same projection in the other route snapshot.
+    fn get(&self, object: &Object) -> Option<usize> {
+        self.0.get(&Self::pad_layer(object))?.get(object.name.as_str()).copied()
+    }
+
+    /// Look up an original track or one of its replacement fragments.
+    fn track(&self, name: &str) -> Option<usize> {
+        self.0.get(&None)?.get(name).copied()
+    }
+
+    /// Only pads share their display address across several copper projections.
+    fn pad_layer(object: &Object) -> Option<Uuid> {
+        if object.kind == ObjectKind::Pad { object.layers.first().copied() } else { None }
+    }
+}
+
 /// Resumable final validation against immutable source intent, independent of any solver.
 /// The source query is prepared in bounded batches; object checks yield between source contacts
 /// and changed contours. Dropping the validator never changes authored state or history.
@@ -103,7 +140,7 @@ pub(super) struct Validation {
     drag_ends: BTreeMap<String, [Point; 2]>,
     query: Option<Arc<ClearanceQuery>>,
     final_query: Option<ClearanceQuery>,
-    final_positions: BTreeMap<String, usize>,
+    final_positions: ObjectPositions<String>,
     split_fragments: BTreeMap<String, Vec<usize>>,
     final_origins: Vec<Option<usize>>,
     final_displaced: Vec<bool>,
@@ -119,7 +156,8 @@ pub(super) struct Validation {
     chain_checked: bool,
 }
 impl Validation {
-    /// Capture the final contact graph and replacement ownership; no result is accepted yet.
+    /// Capture the final contact graph and replacement ownership, including each
+    /// layer-specific pad projection. No result is accepted yet.
     pub(super) fn new(
         source: Source,
         preparation: Arc<Mutex<clearance::preparation::Preparation>>,
@@ -176,12 +214,12 @@ impl Validation {
             None
         };
         let chain_checked = chain_paths.is_empty();
-        let final_positions: BTreeMap<_, _> = final_geometry.items.iter().enumerate().map(|(i, o)| (o.name.clone(), i)).collect();
+        let final_positions = ObjectPositions::new(&final_geometry.items);
         let mut split_fragments: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         if !joints.is_empty() {
             for (fragment, original) in &origins {
                 if fragment != original
-                    && let Some(&index) = final_positions.get(&fragment.to_string())
+                    && let Some(index) = final_positions.track(&fragment.to_string())
                 {
                     split_fragments.entry(original.to_string()).or_default().push(index);
                 }
@@ -252,9 +290,9 @@ impl Validation {
         }
         if self.phase == 0 {
             for object in source.objects().iter().skip(self.cursor).take(budget.min(32)) {
-                let &position = self
+                let position = self
                     .final_positions
-                    .get(&object.name)
+                    .get(object)
                     .ok_or_else(|| CommandError::InvalidParams("A route replacement removed existing copper.".into()))?;
                 if !self.joints.is_empty() && Uuid::parse_str(&object.name).is_ok_and(|id| self.joints.contains(&id)) {
                     for i in source.candidates(&object.contour, &object.layers)? {
@@ -264,11 +302,11 @@ impl Validation {
                         }
                         let items = &self.final_geometry.items;
                         let others =
-                            self.final_positions.get(&other.name).into_iter().chain(self.split_fragments.get(&other.name).into_iter().flatten());
-                        let kept = std::iter::once(&position).chain(self.split_fragments.get(&object.name).into_iter().flatten()).any(|&i| {
+                            self.final_positions.get(other).into_iter().chain(self.split_fragments.get(&other.name).into_iter().flatten().copied());
+                        let kept = std::iter::once(position).chain(self.split_fragments.get(&object.name).into_iter().flatten().copied()).any(|i| {
                             others
                                 .clone()
-                                .any(|&j| items[i].contour.touches(&items[j].contour) && self.retains_joint(object, other, &items[i], &items[j], 0.))
+                                .any(|j| items[i].contour.touches(&items[j].contour) && self.retains_joint(object, other, &items[i], &items[j], 0.))
                         });
                         if !kept {
                             return Err(CommandError::InvalidParams("Moving this joint would lose a protected copper contact.".into()));
@@ -317,8 +355,18 @@ impl Validation {
                 } else {
                     same_net || same_island
                 };
-                if decision.conflicting_nets || (other.mechanical && (decision.clearance_violation || joint_contact)) || (!exempt && needs_clearance)
-                {
+                let violates = if self.final_geometry.is_tie_bridge(decision.second) {
+                    // The disposable query retains original intent for displacement checks.
+                    // Bridge contact instead needs the independently resolved final copper.
+                    let exact = self
+                        .final_geometry
+                        .evaluate(index, decision.second, decision.clearance_nm)
+                        .ok_or_else(|| CommandError::Unavailable("Missing copper pair in final net-tie validation.".into()))?;
+                    exact.clearance_violation || exact.conflicting_nets
+                } else {
+                    decision.conflicting_nets || (other.mechanical && (decision.clearance_violation || joint_contact)) || (!exempt && needs_clearance)
+                };
+                if violates {
                     let Some(collisions) = &mut self.collisions else {
                         return Err(CommandError::InvalidParams("The compound route violates copper clearance or intended net membership.".into()));
                     };
@@ -342,6 +390,12 @@ impl Validation {
             }
             if object.contour.track_centerline().is_some() && object.contour.radius * 2. < rules.min_track_width_nm as f64 {
                 return Err(CommandError::InvalidParams("The compound route violates a minimum track width.".into()));
+            }
+            use crate::board::footprint_rule_area::Restriction;
+            if let Some(restriction) = Restriction::for_copper(object.kind)
+                && let Some(area) = query.authority().restricted_area(&object.contour, &object.layers, restriction)?
+            {
+                return Err(CommandError::InvalidParams(format!("The compound route violates {area}.")));
             }
             if !outline.allows_copper(&object.contour, rules.edge_clearance_nm) {
                 return Err(CommandError::InvalidParams("The compound route violates the Board Outline clearance.".into()));
@@ -456,10 +510,10 @@ impl Validation {
             && local_departure(incoming, moved, &joint, clearance)
     }
 
-    /// Final contours retain their original island/membership; only genuinely new route
-    /// fragments inherit the original pickup contact, never the contacts of a speculative path.
+    /// Final contours retain the original island and membership of the same object
+    /// and layer projection. Only new route copper inherits the original pickup contact.
     fn with_source_intent(&mut self, source: &ClearanceQuery) -> Result<ClearanceQuery, CommandError> {
-        let by_name: BTreeMap<_, _> = source.objects().iter().enumerate().map(|(i, o)| (o.name.as_str(), (i, o))).collect();
+        let source_positions = ObjectPositions::<&str>::new(source.objects());
         let contacts: Vec<_> = if let Some((at, layer, width)) = self.origin {
             let pickup = PadContour::segment(at, at, width)?;
             source.candidates(&pickup, &[layer])?.into_iter().filter(|i| source.objects()[*i].contour.touches(&pickup)).collect()
@@ -473,10 +527,14 @@ impl Validation {
         for item in &mut items {
             let id = Uuid::parse_str(&item.name).ok();
             let original = id.and_then(|id| self.origins.get(&id)).map(Uuid::to_string);
-            let inherited = by_name.get(original.as_deref().unwrap_or(&item.name));
+            let inherited = match &original {
+                Some(original) => source_positions.track(original),
+                None => source_positions.get(item),
+            };
             self.final_displaced.push(id.is_some_and(|id| self.origins.contains_key(&id) || self.joints.contains(&id)));
-            if let Some((index, original)) = inherited {
-                self.final_origins.push(Some(*index));
+            if let Some(index) = inherited {
+                let original = &source.objects()[index];
+                self.final_origins.push(Some(index));
                 item.intended_nets = original.intended_nets.clone();
                 item.island = original.island;
             } else {
@@ -491,9 +549,12 @@ impl Validation {
 
 /// An unmodified fragment or subset preserves the clearance of the original pair.
 fn within_source(shape: &PadContour, original: &PadContour) -> bool {
+    if shape.resolved_regions().is_some() || original.resolved_regions().is_some() {
+        return shape == original;
+    }
     match (shape.track_centerline(), original.track_centerline()) {
         (Some(leg), Some([a, b])) => leg.into_iter().all(|point| super::chains::on_leg(point, a, b)),
-        _ => shape.core == original.core && shape.radius == original.radius,
+        _ => shape.vertices() == original.vertices() && shape.radius == original.radius,
     }
 }
 
@@ -510,6 +571,11 @@ fn within_contact(shape: &PadContour, other: &PadContour, original: &PadContour,
 /// The clearance interval on a leg must fit inside the contact region, with
 /// room for the normal departure of a 45-degree turn.
 fn local_departure(shape: &PadContour, other: &PadContour, contact: &PadContour, clearance: f64) -> bool {
+    // A resolved region can have several contact intervals. The single-interval
+    // shortcut cannot establish that its clearance violation is local to contact.
+    if other.resolved_regions().is_some() || contact.resolved_regions().is_some() {
+        return false;
+    }
     let Some(leg) = shape.track_centerline() else { return false };
     let Some((start, end)) = other.track_proximity(leg, shape.radius + clearance) else { return true };
     let reach = (shape.radius + other.radius + clearance) * std::f64::consts::SQRT_2;
@@ -567,7 +633,11 @@ pub(crate) fn retained_joint(a: &Object, b: &Object, new_a: &PadContour, new_b: 
 /// A displaced via can keep contact only by moving its original centered endpoint with it.
 fn retained_land_contact(track: &Object, land: &Object, new_track: &PadContour, new_land: &PadContour) -> bool {
     let (Some(old), Some(moved)) = (track.contour.track_centerline(), new_track.track_centerline()) else { return false };
-    let stationary = land.contour.core == new_land.core && land.contour.radius == new_land.radius;
+    let stationary = if land.contour.resolved_regions().is_some() || new_land.resolved_regions().is_some() {
+        land.contour == *new_land
+    } else {
+        land.contour.vertices() == new_land.vertices() && land.contour.radius == new_land.radius
+    };
     (0..2).any(|i| {
         if stationary {
             old[i] == moved[i] && PadContour::capsule(old[i], old[i], track.contour.radius).touches(&land.contour)

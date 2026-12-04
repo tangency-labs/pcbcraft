@@ -11,6 +11,13 @@ pub fn button(ui: &mut Ui, label: impl Into<WidgetText>) -> Response {
     response
 }
 
+/// Publish a stable identity alongside the shared button's display label and enabled state.
+pub fn named_button(ui: &mut Ui, enabled: bool, label: impl Into<WidgetText>, handle: impl Into<String>) -> Response {
+    let response = enabled_button(ui, enabled, label);
+    crate::automation::publish(ui, &response, handle);
+    response
+}
+
 /// Compact command action using shared button styling and native small-button sizing.
 pub fn small_button(ui: &mut Ui, label: impl Into<WidgetText>) -> Response {
     let label = label.into();
@@ -34,6 +41,31 @@ pub fn collapsing<R>(
     title: &str,
     default_open: bool,
     open: Option<bool>,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
+    collapsing_control(ui, id, title, default_open, open, None, add)
+}
+
+/// Give a shared disclosure a stable caller-owned name.
+pub fn named_collapsing<R>(
+    ui: &mut Ui,
+    id: impl egui::AsIdSalt,
+    title: &str,
+    default_open: bool,
+    open: Option<bool>,
+    handle: String,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
+    collapsing_control(ui, id, title, default_open, open, Some(handle), add)
+}
+
+fn collapsing_control<R>(
+    ui: &mut Ui,
+    id: impl egui::AsIdSalt,
+    title: &str,
+    default_open: bool,
+    open: Option<bool>,
+    handle: Option<String>,
     add: impl FnOnce(&mut Ui) -> R,
 ) -> Option<R> {
     let id = ui.make_persistent_id(id);
@@ -80,6 +112,9 @@ pub fn collapsing<R>(
     let accessible_action = format!("{logical_verb} {title}");
     let mut arrow_ui = ui.new_child(egui::UiBuilder::new().id_salt(id.with("disclosure")).max_rect(arrow));
     let disclosure = panel_disclosure_button(&mut arrow_ui, arrow, expanded, &accessible_action, &action);
+    if let Some(handle) = handle {
+        crate::automation::publish(&arrow_ui, &disclosure, handle);
+    }
     if response.clicked() || disclosure.clicked() {
         state.toggle(ui);
     }
@@ -115,6 +150,41 @@ pub fn enabled_button(ui: &mut Ui, enabled: bool, label: impl Into<WidgetText>) 
     ui.add_enabled_ui(enabled, |ui| button(ui, label)).inner
 }
 
+/// A command button sized to its label and drawn with the toolkit's form styling, so it reads as
+/// a button in a modal body as it does in forms and panels. Disabled buttons stay visible.
+/// `handle` is its stable live MCP target, like [`named_button`]'s.
+pub fn form_button(ui: &mut Ui, enabled: bool, label: &str, handle: impl Into<String>) -> Response {
+    let t = crate::Tokens::get();
+    let text = ui.painter().layout_no_wrap(label.to_owned(), egui::TextStyle::Button.resolve(ui.style()), t.text).size().x;
+    let response = bounded_button(ui, label, label, text.ceil() + 2.0 * t.space_12, enabled);
+    crate::automation::publish(ui, &response, handle);
+    response
+}
+
+/// A square, control-height button filled with `color`, for a "change this colour" action
+/// beside the thing it colours. `label` stays its accessible name and its live MCP handle
+/// (`button:{label}`, as [`bounded_button`] publishes), so it can replace a text button without
+/// changing its automation target. Callers add their own hover text.
+pub fn swatch_button(ui: &mut Ui, enabled: bool, label: &str, color: egui::Color32) -> Response {
+    let t = crate::Tokens::get();
+    let side = t.control_height.min(ui.available_width().max(0.0));
+    let (_, rect) = ui.allocate_space(egui::vec2(side, t.control_height));
+    ui.push_id(label, |ui| {
+        ui.add_enabled_ui(enabled, |ui| {
+            let response = kit::button_at(ui, "swatch", rect, "", Button::Normal);
+            let patch = rect.shrink(t.space_6);
+            let fill = if enabled { color } else { color.gamma_multiply(0.4) };
+            ui.painter().rect_filled(patch, t.space_2 as u8, fill);
+            ui.painter().rect_stroke(patch, t.space_2 as u8, egui::Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+            crate::automation::publish(ui, &response, format!("button:{label}"));
+            response
+        })
+        .inner
+    })
+    .inner
+}
+
 /// Width-bounded command field with full accessible text; long labels truncate visually.
 pub fn bounded_button(ui: &mut Ui, id: impl egui::AsIdSalt, label: &str, width: f32, enabled: bool) -> Response {
     ui.push_id(id, |ui| {
@@ -147,8 +217,14 @@ pub fn action(label: &str, primary: bool) -> impl Widget + '_ {
 
 /// Render a shared checkbox while retaining native change, focus and accessibility responses.
 pub fn checkbox(ui: &mut Ui, value: &mut bool, label: impl AsRef<str>) -> Response {
-    let response = kit::checkbox(ui, label.as_ref(), value);
-    crate::automation::publish(ui, &response, format!("checkbox:{}", label.as_ref()));
+    let label = label.as_ref();
+    named_checkbox(ui, value, label, format!("checkbox:{label}"))
+}
+
+/// Give an otherwise repeated checkbox its caller-owned automation identity.
+pub fn named_checkbox(ui: &mut Ui, value: &mut bool, label: &str, handle: impl Into<String>) -> Response {
+    let response = kit::checkbox(ui, label, value);
+    crate::automation::publish(ui, &response, handle);
     response
 }
 
@@ -255,6 +331,12 @@ impl Choice {
         }
         egui::InnerResponse { inner, response }
     }
+}
+
+/// One-line form warning with the toolkit's shared warning glyph and colour, so the icon and
+/// the words carry the message together. `key` names the line for scenario tests.
+pub fn warning(ui: &mut Ui, key: &str, label: &str) -> Response {
+    kit::check_status_line(ui, key, label, kit::CheckStatus::Warning)
 }
 
 /// Determinate operation progress using the pinned toolkit's accessible meter and tokens.

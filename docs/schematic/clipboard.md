@@ -7,7 +7,7 @@ the receiving project does not need the source library or source project open.
 The clipboard contains only the selected design fragment, with no source-folder
 paths or unrelated project objects.
 
-Select symbols, whole wire routes or net labels, then use **Ctrl+C**, **Ctrl+X**
+Select symbols, whole wire routes, net labels or text notes, then use **Ctrl+C**, **Ctrl+X**
 or **Ctrl+V** (**⌘** on macOS). These actions also appear in the canvas context menu and Capture → Modify.
 **Ctrl+D** duplicates the selection through the same placement path without
 changing the system clipboard. In text fields, these keys retain ordinary text

@@ -418,7 +418,7 @@ impl PcbApp {
             }
             ui.horizontal(|ui| {
                 apply = pcbcraft_chrome::controls::button(ui, "Paste").clicked();
-                cancel = pcbcraft_chrome::controls::button(ui, "Cancel").clicked();
+                cancel = pcbcraft_chrome::controls::named_button(ui, true, "Cancel", crate::dialog_target!("paste_options", "cancel")).clicked();
             });
         });
         if apply {
@@ -489,6 +489,7 @@ impl PcbApp {
             ui,
             &candidate,
             self.session.revision(),
+            self.views.active.id(),
             &mut self.views.active.camera,
             &mut self.views.active.schematic.overlap_cache,
             None,
@@ -497,6 +498,7 @@ impl PcbApp {
             false,
             block.map(|id| (crate::hierarchy::Kind::Sheet, id)),
             &Default::default(),
+            None,
             &[],
             self.views.active.filters,
             false,
@@ -536,6 +538,7 @@ impl PcbApp {
             symbols: project.symbols().iter().map(|s| s.id()).collect(),
             wires: project.wires().iter().map(|w| w.id()).collect(),
             net_labels: project.net_labels().iter().map(|l| l.object_id()).collect(),
+            texts: project.texts().iter().map(|t| t.object_id()).collect(),
             ..Default::default()
         };
         let blocks: std::collections::BTreeSet<_> = project.sheet_symbols().iter().map(|s| s.id).collect();
@@ -550,6 +553,7 @@ impl PcbApp {
             symbols: project.symbols().iter().map(|s| s.id()).filter(|id| !before.symbols.contains(id)).collect(),
             wires: project.wires().iter().map(|w| w.id()).filter(|id| !before.wires.contains(id)).collect(),
             net_labels: project.net_labels().iter().map(|l| l.object_id()).filter(|id| !before.net_labels.contains(id)).collect(),
+            texts: project.texts().iter().map(|t| t.object_id()).filter(|id| !before.texts.contains(id)).collect(),
             ..Default::default()
         };
         let block = project.sheet_symbols().iter().find(|s| !blocks.contains(&s.id)).map(|s| s.id);

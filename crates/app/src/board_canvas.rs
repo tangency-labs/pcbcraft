@@ -15,7 +15,9 @@ use pcbcraft_engine::{
     },
     schematic::{Point, rotate},
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
+
+pub(super) const ARC_CANVAS_NOTICE: &str = "PCB Layout is view-only on boards with circular tracks.";
 
 /// A local transform draft retains its originating input authority until completion or cancellation.
 #[derive(Clone, Debug)]
@@ -100,11 +102,29 @@ impl ReferenceDrag {
     }
 }
 
+/// The exact board object whose contextual Properties card should open.
+#[derive(Clone, Debug)]
+pub(super) enum PropertiesTarget {
+    Footprint(String),
+    Pad(pcbcraft_engine::board::Pad),
+}
+
+impl PropertiesTarget {
+    /// Name the command for the object targeted by the context click.
+    fn menu_label(&self) -> &'static str {
+        match self {
+            Self::Footprint(_) => "Footprint Properties…",
+            Self::Pad(_) => "Pad Properties…",
+        }
+    }
+}
+
 /// Selection and authored intent are handled after the renderer releases its view/session borrows.
 #[derive(Default)]
 pub(super) struct Interaction {
     pub(super) error: Option<(ViewInput, String)>,
     pub(super) clipboard: Option<crate::board_clipboard::Action>,
+    pub(super) properties: Option<PropertiesTarget>,
     pub(super) drawing_edit: Option<crate::board_drawing::Command>,
     pub(super) zone_edit: Option<crate::board_drawing::Command>,
     /// A validated outline command from the canvas's own open context menu.
@@ -118,6 +138,7 @@ pub(super) struct Interaction {
     pub(super) reference_edit: Option<ReferenceDrag>,
     pub(super) reference_pick: Option<String>,
     pub(super) placement: Option<Placement>,
+    pub(super) net_probe: Option<Option<usize>>,
 }
 
 /// Keep world-space footprint geometry across camera-only frames. The view input
@@ -171,6 +192,7 @@ pub(super) fn show(
     state: &mut BoardState,
     source: Option<ViewInput>,
     highlighted: &BTreeSet<String>,
+    highlighted_net: Option<usize>,
     filters: crate::selection_filters::Filters,
     appearance: &crate::board_appearance::Appearance,
     owner_enabled: bool,
@@ -183,19 +205,20 @@ pub(super) fn show(
     markers: &[(Point, bool)],
     unit: pcbcraft_chrome::units::Unit,
 ) -> Interaction {
+    let circular = !project.arc_tracks().is_empty();
     if let Err(error) = project.require_linear_copper() {
         state.tracks.take_key_requests();
         // A Delete pressed while the ruler owns input must not act once linear copper returns.
         state.zones.delete_requested = false;
         state.drawing.delete_requested = false;
-        ui.label(error);
-        if project.teardrops().is_empty() {
-            ui.label("Exact arc records are preserved. Board display, picking and edits are unavailable until circular copper is supported.");
-        } else {
+        if !project.teardrops().is_empty() {
+            ui.label(error);
             ui.label("Remove the saved teardrop intents with pcb.edit_teardrops to resume board editing.");
+            return Interaction::default();
         }
-        return Interaction::default();
+        ui.label(ARC_CANVAS_NOTICE);
     }
+    let owner_enabled = owner_enabled && !circular;
     let idle = !crate::board_clipboard::busy(state);
     let rect = ui.available_rect_before_wrap();
     let response = ui.allocate_rect(rect, Sense::CLICK | Sense::DRAG);
@@ -233,12 +256,20 @@ pub(super) fn show(
             (pads, graphics, bounds)
         })
         .collect();
+    let interactive = |footprint: &FootprintView<'_>| {
+        visible
+            || !footprint.non_plated_holes.is_empty()
+            || !footprint.mechanical_slots.is_empty()
+            || footprint.user_graphics.iter().any(|graphic| colors.user.contains_key(&graphic.layer))
+    };
     let hit_bounds: Vec<_> = projections.iter().map(|(_, _, bounds)| *bounds).collect();
     let selectable = |footprint: &FootprintView<'_>| filters.footprints && filters.permits_lock(footprint.locked);
     let hit = |pointer: egui::Pos2| {
-        footprints.iter().zip(&hit_bounds).rev().find_map(|(footprint, bounds)| {
-            (selectable(footprint) && footprint_interactive(visible, footprint) && bounds.contains(pointer)).then_some(footprint)
-        })
+        footprints
+            .iter()
+            .zip(&hit_bounds)
+            .rev()
+            .find_map(|(footprint, bounds)| (selectable(footprint) && interactive(footprint) && bounds.contains(pointer)).then_some(footprint))
     };
     let copper_kinds = crate::board_tracks::Kinds::from(filters);
     let lost_focus = ui.input(|i| i.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false))));
@@ -253,8 +284,26 @@ pub(super) fn show(
     }
     let modifiers = ui.input(|i| i.modifiers);
     let extend_selection = modifiers.shift || modifiers.ctrl || modifiers.command;
-    let pads_at = |pointer| crate::inspection_selection::pads_at(project, footprints, &hit_bounds, camera, rect, pointer, &state.hidden_layers);
+    let pads_at =
+        |pointer| crate::inspection_selection::pads_at(project, footprints, &hit_bounds, camera, rect, pointer, (&state.hidden_layers, &colors));
     let pad_at = |pointer| pads_at(pointer).next();
+    let properties_at = |pointer| {
+        if let Some(pad) = filters.pads.then(|| pad_at(pointer)).flatten() {
+            let address = pad.inspect();
+            if address["footprint"]
+                .as_str()
+                .zip(address["pad"].as_str())
+                .is_some_and(|(footprint, number)| project.pad_properties(footprint, number).is_some())
+            {
+                return Some(PropertiesTarget::Pad(pad));
+            }
+        }
+        hit(pointer).map(|footprint| PropertiesTarget::Footprint(footprint.id.clone()))
+    };
+    let double_click = enabled && idle && !extend_selection && response.double_clicked_by(PointerButton::Primary);
+    let context_click = response.secondary_clicked() && idle && state.context_menu_allowed;
+    let properties_hit = (double_click || context_click).then(|| response.interact_pointer_pos().and_then(properties_at)).flatten();
+    let enabled = enabled && !(double_click && properties_hit.is_some());
     let copper_pick = response.clicked() || state.tracks.connected_requested || state.tracks.drag_segment_requested;
     let over_pad = response.hover_pos().filter(|_| filters.pads || (copper_pick && hovered.is_some())).and_then(pad_at);
     let pad_hover = over_pad.filter(|_| filters.pads);
@@ -290,7 +339,7 @@ pub(super) fn show(
                     .iter()
                     .zip(&hit_bounds)
                     .rev()
-                    .filter(|(footprint, bounds)| selectable(footprint) && footprint_interactive(visible, footprint) && bounds.contains(pointer))
+                    .filter(|(footprint, bounds)| selectable(footprint) && interactive(footprint) && bounds.contains(pointer))
                     .map(|(footprint, _)| footprint.id.clone()),
                 pads_at(pointer).filter(|_| filters.pads),
             )
@@ -433,9 +482,17 @@ pub(super) fn show(
         filters.graphics,
     );
     let enabled = enabled && !edge.consumed && !route.consumed && !zone.consumed;
+    let properties = if response.secondary_clicked() {
+        state.properties_menu = source.zip(properties_hit);
+        None
+    } else {
+        properties_hit
+    };
+    let enabled = enabled && properties.is_none();
     let inspection_pick = (enabled && idle && response.clicked_by(PointerButton::Primary)).then_some(pad_hover).flatten();
     let enabled = enabled && inspection_pick.is_none();
     let mut out = Interaction {
+        properties,
         inspection: inspection_pick.map(|pad| (pad, modifiers)),
         extend_inspection: extend_selection,
         error: source.zip(route.error),
@@ -511,9 +568,7 @@ pub(super) fn show(
                 drag_origin.and_then(hit)
             } else if moving || rotating || flipping {
                 hovered.or_else(|| {
-                    (state.selection.len() == 1)
-                        .then(|| footprints.iter().find(|f| state.selection.contains(&f.id) && footprint_interactive(visible, f)))
-                        .flatten()
+                    (state.selection.len() == 1).then(|| footprints.iter().find(|f| state.selection.contains(&f.id) && interactive(f))).flatten()
                 })
             } else {
                 None
@@ -599,7 +654,7 @@ pub(super) fn show(
                 && let Some(pointer) = response.interact_pointer_pos()
             {
                 let excluded =
-                    excluded_at(ui.painter(), project, state, camera, rect, pointer, filters, footprints, &hit_bounds, visible, appearance);
+                    excluded_at(ui.painter(), project, state, camera, rect, pointer, filters, footprints, &hit_bounds, interactive, appearance);
                 state.filter_hint = filters.excluded_hint(crate::editor_view::Workspace::Board, excluded);
             }
         }
@@ -614,12 +669,12 @@ pub(super) fn show(
     let p = ui.painter().with_clip_rect(rect);
     board::canvas(&p, rect, camera.screen(Point { x_nm: 0, y_nm: 0 }, rect), camera.snap_step(), opacity, grid_style);
     let ratsnest = state.ratsnest(project, source);
-    let requested = std::mem::take(&mut state.net_highlight_requested);
+    let requested = std::mem::take(&mut state.net_highlight_requested) && enabled;
     let palette = appearance.net_palette(project.target, state.net_colors_visible());
     let connectivity = (!state.hidden_layers.contains(crate::editor_view::NET_NAMES_KEY)
         || requested
         || palette.is_some()
-        || state.highlight_net.is_some()
+        || highlighted_net.is_some()
         || state.tracks.route_contact().is_some())
     .then(|| state.copper_connectivity(project, source, palette.is_some()))
     .transpose();
@@ -631,19 +686,20 @@ pub(super) fn show(
         }
     };
     if requested && let Some(connectivity) = &connectivity {
-        state.highlight_net = response
-            .hover_pos()
-            .and_then(|pointer| net_under(pointer, camera, rect, project, &state.hidden_layers, state.active_layer.as_deref(), &connectivity.nets));
+        out.net_probe = Some(response.hover_pos().and_then(|pointer| {
+            net_under(pointer, camera, rect, project, footprints, (&state.hidden_layers, &colors), state.active_layer.as_deref(), connectivity)
+        }));
     }
     if route.consumed {
         crate::board_tracks::prepare_preview(&response, camera, project, &mut state.tracks, state.active_layer.as_deref());
     }
     let net_colors = palette.zip(connectivity.as_deref()).map(|(palette, connectivity)| crate::board_appearance::NetColors { palette, connectivity });
-    let focus = connectivity.as_deref().and_then(|data| CopperFocus::new(data, state.tracks.route_contact(), state.highlight_net.as_deref()));
+    let focus =
+        connectivity.as_deref().and_then(|data| CopperFocus::new(data, state.tracks.route_contact(), out.net_probe.unwrap_or(highlighted_net)));
     let context = board::context_painter(&p, focus.is_some());
     crate::board_fills::paint(&context, rect, camera, project, &state.hidden_layers, appearance, palette);
-    crate::board_drawing::paint(&context, rect, camera, project, &state.zones, state.tracks.width_nm, &state.hidden_layers, appearance, palette);
-    crate::board_drawing::paint(&context, rect, camera, project, &state.drawing, state.tracks.width_nm, &state.hidden_layers, appearance, None);
+    crate::board_drawing::paint(&context, rect, camera, project, &mut state.zones, state.tracks.width_nm, &state.hidden_layers, appearance, palette);
+    crate::board_drawing::paint(&context, rect, camera, project, &mut state.drawing, state.tracks.width_nm, &state.hidden_layers, appearance, None);
     // A transform committed in this frame is painted at its new pose. The engine applies it after
     // this pass, so painting the stored pose here would make the footprint spring back for a frame.
     // Tracks on its pads are painted where the move carries them.
@@ -712,7 +768,7 @@ pub(super) fn show(
         let reference = state.reference_drag.as_ref().or(out.reference_edit.as_ref()).filter(|draft| draft.footprint == footprint.id);
         let mut footprint = std::borrow::Cow::Borrowed(footprint);
         if let Some(draft) = pose {
-            preview(footprint.to_mut(), draft);
+            preview(footprint.to_mut(), draft, project.setup());
         }
         if let Some(draft) = reference {
             let footprint = footprint.to_mut();
@@ -732,14 +788,16 @@ pub(super) fn show(
         } else {
             projection
         };
-        let shift = reference_shift(&footprint, camera, rect);
+        let editor_label = editor_reference(&footprint, camera, rect);
         let label_visible = rect.intersects(bounds)
             || if footprint.physical_reference {
                 graphics.iter().any(|graphic| graphic.reference && rect.intersects(graphic.bounds()))
             } else {
-                rect.intersects(board::footprint_reference_bounds(&p, bounds, &footprint.reference, shift))
+                rect.intersects(board::footprint_reference_bounds(&p, bounds, editor_label))
             };
-        if (pads.is_empty() && graphics.is_empty() && footprint.non_plated_holes.is_empty()) || !label_visible {
+        if (pads.is_empty() && graphics.is_empty() && footprint.non_plated_holes.is_empty() && footprint.mechanical_slots.is_empty())
+            || !label_visible
+        {
             continue;
         }
         if let Some(net_colors) = net_colors {
@@ -754,11 +812,14 @@ pub(super) fn show(
         }
         let inspected = inspected_pads.get(&footprint.id);
         if inspected.is_some() || focus.is_some() {
+            // Drawing filters hidden pads without reordering the physical pads.
+            let mut physical_pads = footprint.pads.iter();
             for pad in &mut pads {
                 if inspected.is_some_and(|numbers| numbers.contains(&pad.number)) {
                     pad.color = Some(board::copper_emphasis(pad.color.unwrap_or(color), Some(true)));
                 } else if let Some(focus) = focus {
-                    let emphasized = focus.contains_pad(&footprint.id, &pad.number, pad.net.as_deref());
+                    let membership = physical_pads.find(|physical| physical.number == pad.number).and_then(|physical| physical.net_membership);
+                    let emphasized = focus.contains_pad(&footprint.id, &pad.number, pad.net.as_deref(), membership);
                     pad.color = Some(board::copper_emphasis(pad.color.unwrap_or(color), Some(emphasized)));
                 }
             }
@@ -768,7 +829,7 @@ pub(super) fn show(
                 if pad.copper.is_some() && collisions.contains(&format!("{}:{}", footprint.id, pad.number)) {
                     let color = pcbcraft_chrome::Tokens::get().route_collision;
                     pad.color = Some(color);
-                    collision_pads.push(egui::Shape::closed_line(board::pad_contour(pad), egui::Stroke::new(1.5, color)));
+                    collision_pads.push(board::pad_outline(pad, egui::Stroke::new(1.5, color)));
                 }
             }
         }
@@ -802,13 +863,12 @@ pub(super) fn show(
             &p,
             &pads,
             &graphics,
-            if footprint.physical_reference { "" } else { &footprint.reference },
+            editor_label,
             center,
             color,
             selected_footprint,
             emphasized,
             focus.is_some(),
-            shift,
             bounds,
             reference_overview,
             Some(&mut slots),
@@ -856,6 +916,7 @@ pub(super) fn show(
         && project.zones().is_empty()
         && project.drawings().is_empty()
         && project.tracks().is_empty()
+        && project.arc_tracks().is_empty()
         && project.vias().is_empty()
         && state.zones.tool.is_none()
         && state.zones.source().is_none()
@@ -866,7 +927,7 @@ pub(super) fn show(
         board::empty(&p, rect);
     }
     out.placement = place_group(ui, &response, project, camera, state, source, appearance, placement_enabled, visible, color, rotation);
-    if let Some(source) = source.filter(|_| idle && state.context_menu_allowed && !crate::board_clipboard::busy(state)) {
+    if let Some(source) = source.filter(|_| !circular && idle && state.context_menu_allowed && !crate::board_clipboard::busy(state)) {
         if response.secondary_clicked() {
             state.vertex_menu = response.interact_pointer_pos().and_then(|pointer| {
                 [(&state.zones, filters.zones), (&state.drawing, filters.graphics)]
@@ -875,7 +936,7 @@ pub(super) fn show(
                     .find_map(|(outline, _)| crate::board_drawing::vertex_menu(outline, project, &state.hidden_layers, pointer, camera, rect, source))
             });
         }
-        pcbcraft_chrome::menu::context(&response, |ui| {
+        pcbcraft_chrome::menu::named_context(&response, format!("canvas_menu:{}:board", source.view().0), |ui| {
             use crate::board_clipboard::Action;
             use pcbcraft_chrome::menu::MenuItem;
             if let Some(menu) = &state.vertex_menu {
@@ -889,6 +950,15 @@ pub(super) fn show(
                     out.vertex_menu_edit = true;
                     return;
                 }
+            }
+            if let Some((owner, target)) = &state.properties_menu
+                && *owner == source
+            {
+                if MenuItem::new(target.menu_label()).show(ui) {
+                    out.properties = Some(target.clone());
+                    return;
+                }
+                pcbcraft_chrome::menu::separator(ui);
             }
             let zones = !state.zones.selection().is_empty();
             let portable = !zones && (!state.selection.is_empty() || !state.tracks.selected.is_empty() || !state.drawing.selection().is_empty());
@@ -908,7 +978,7 @@ pub(super) fn show(
     if state.draft.is_some() || state.placement.is_some() || state.reference_drag.is_some() {
         response.on_hover_cursor(egui::CursorIcon::Grabbing);
     }
-    out
+    if circular { Interaction::default() } else { out }
 }
 
 /// At overview scales, draw ordinary references as atlas text at their ink's
@@ -1008,15 +1078,18 @@ fn place_group(
         let (mut openings, mut slots) = (Vec::new(), Vec::new());
         for mut footprint in board.footprints().filter(|f| ids.contains(&f.id)) {
             for pad in &mut footprint.pads {
-                pad.center = transform(pad.center);
-                pad.copper = pad.copper.map(|p| p.map(transform));
+                pad.transform_default_land(transform, placement.rotation, false);
+                if let Some(stack) = &mut pad.stack {
+                    stack.transform(transform, |layer| layer, placement.rotation, false);
+                }
                 pad.plated_slot = pad.plated_slot.map(|slot| slot.map_cap_centres(transform));
             }
-            for graphic in &mut footprint.graphics {
-                graphic.points = graphic.points.iter().copied().map(transform).collect();
-            }
+            transform_preview_artwork(&mut footprint, transform);
             for hole in &mut footprint.non_plated_holes {
                 hole.center = transform(hole.center);
+            }
+            for slot in &mut footprint.mechanical_slots {
+                *slot = slot.map_cap_centres(transform);
             }
             footprint.position = transform(footprint.position);
             footprint.rotation = placement.rotation;
@@ -1034,13 +1107,12 @@ fn place_group(
                 ui.painter(),
                 &pads,
                 &graphics,
-                if footprint.physical_reference { "" } else { &footprint.reference },
+                editor_reference(&footprint, camera, response.rect),
                 camera.screen(footprint.position, response.rect),
                 color,
                 true,
                 false,
                 false,
-                reference_shift(&footprint, camera, response.rect),
                 bounds,
                 None,
                 Some(&mut slots),
@@ -1105,7 +1177,7 @@ fn excluded_at(
     filters: crate::selection_filters::Filters,
     footprints: &[FootprintView<'_>],
     bounds: &[Rect],
-    copper_visible: bool,
+    interactive: impl Fn(&FootprintView<'_>) -> bool,
     appearance: &crate::board_appearance::Appearance,
 ) -> Vec<&'static str> {
     let hidden = &state.hidden_layers;
@@ -1114,7 +1186,7 @@ fn excluded_at(
         .iter()
         .zip(bounds)
         .filter(|(footprint, bounds)| {
-            footprint_interactive(copper_visible, footprint) && bounds.contains(pointer)
+            interactive(footprint) && bounds.contains(pointer)
                 || reference_bounds(painter, camera, rect, project, state, footprint, **bounds, appearance).contains(pointer)
         })
         .filter_map(|(footprint, _)| excluded_row(filters.footprints, "footprints", footprint.locked, filters))
@@ -1182,25 +1254,27 @@ pub(super) fn pad_visible(pad: &PadView, view: BoardView<'_>, hidden: &BTreeSet<
     }
 }
 
-/// The net under a screen point: a visible pad's net, else the cached net of a track or via there.
+/// Match a visible copper hit to exact accepted membership, independent of its display name.
+#[allow(clippy::too_many_arguments)]
 fn net_under(
     pointer: egui::Pos2,
     camera: &Camera,
     rect: egui::Rect,
     view: BoardView<'_>,
-    hidden: &BTreeSet<String>,
+    footprints: &[FootprintView<'_>],
+    (hidden, colors): (&BTreeSet<String>, &FootprintColors),
     active: Option<&str>,
-    nets: &BTreeMap<uuid::Uuid, String>,
-) -> Option<String> {
+    connectivity: &crate::board_appearance::Connectivity,
+) -> Option<usize> {
     let at = camera.unsnapped(pointer, rect);
-    view.footprints()
-        .flat_map(|footprint| footprint.pads)
-        .filter(|pad| pad_visible(pad, view, hidden))
-        .find(|pad| pad.net.is_some() && pad.contains_point(at))
-        .and_then(|pad| pad.net)
+    footprints
+        .iter()
+        .flat_map(|footprint| &footprint.pads)
+        .find(|pad| pad.net_membership.is_some() && visible_pad_land(pad, colors).is_some_and(|(land, _)| land.contains_point(at)))
+        .and_then(|pad| pad.net_membership)
         .or_else(|| {
             crate::board_tracks::copper_choices(pointer, camera, rect, view, hidden, crate::board_tracks::Kinds::ALL, active)
-                .find_map(|id| nets.get(&id).cloned())
+                .find_map(|id| connectivity.copper_membership(&id))
         })
 }
 
@@ -1285,7 +1359,7 @@ fn reference_bounds(
 ) -> Rect {
     if !footprint.physical_reference {
         return if bounds.is_finite() {
-            board::footprint_reference_bounds(painter, bounds, &footprint.reference, reference_shift(footprint, camera, rect))
+            board::footprint_reference_bounds(painter, bounds, editor_reference(footprint, camera, rect))
         } else {
             Rect::NOTHING
         };
@@ -1328,6 +1402,20 @@ fn reference_shift(footprint: &FootprintView<'_>, camera: &Camera, rect: Rect) -
     let (x_nm, y_nm) = repose(local.x_nm, local.y_nm, (0, false), (footprint.rotation, footprint.bottom));
     let origin = pcbcraft_engine::board::DEFAULT_REFERENCE_OFFSET;
     camera.screen(Point { x_nm, y_nm }, rect) - camera.screen(origin, rect)
+}
+
+/// The editor-only reference label of `footprint` at the camera's current zoom.
+///
+/// Its painter, hit bounds and visibility cull all take this value, so they agree at every zoom.
+/// Footprints with generated silkscreen lettering get empty text: their physical lettering is
+/// the visible reference and the editor label is not painted.
+fn editor_reference<'a>(footprint: &'a FootprintView<'_>, camera: &Camera, rect: Rect) -> board::EditorReference<'a> {
+    let px_per_mm = camera.unit_step() * 1_000_000.0 / pcbcraft_engine::schematic::GRID_NM as f32;
+    board::EditorReference {
+        text: if footprint.physical_reference { "" } else { &footprint.reference },
+        shift: reference_shift(footprint, camera, rect),
+        size: board::editor_reference_size(px_per_mm),
+    }
 }
 
 /// Capture a visible reference on mouse-down or M, keeping the grab point stable under mirroring
@@ -1380,26 +1468,104 @@ fn move_reference(
     (true, None)
 }
 
+/// Project a footprint form draft through the same geometry transform as a canvas move.
+pub(super) fn preview_footprint(
+    footprint: &mut FootprintView<'_>,
+    source: ViewInput,
+    setup: Option<&pcbcraft_engine::board::setup::BoardSetup>,
+    position: Point,
+    rotation: u16,
+    bottom: bool,
+) {
+    let draft = Draft {
+        source,
+        footprint: footprint.id.clone(),
+        position,
+        rotation,
+        bottom,
+        origin: footprint.position,
+        anchor: footprint.position,
+        drag: false,
+    };
+    preview(footprint, &draft, setup);
+}
+
 /// Transform resolved pads and openings only for painting; authored snapshots stay intact.
-fn preview(footprint: &mut FootprintView<'_>, draft: &Draft) {
-    let transform = |point| preview_point(point, footprint.position, footprint.rotation, footprint.bottom, draft);
+fn preview(footprint: &mut FootprintView<'_>, draft: &Draft, setup: Option<&pcbcraft_engine::board::setup::BoardSetup>) {
+    use pcbcraft_engine::board::definition::CopperBinding;
+    let (origin, rotation, bottom) = (footprint.position, footprint.rotation, footprint.bottom);
+    let flip = draft.bottom != bottom;
+    let mounting = flip.then(|| CopperLayers::resolve(setup, CopperBinding::ComponentSide, draft.bottom));
+    let transform = |point| preview_point(point, origin, rotation, bottom, draft);
+    let turn = if flip { (rotation + draft.rotation) % 360 } else { (360 + draft.rotation - rotation) % 360 };
     for pad in &mut footprint.pads {
-        pad.center = transform(pad.center);
-        pad.copper = pad.copper.map(|points| points.map(transform));
+        pad.transform_default_land(transform, turn, flip);
+        if let Some(stack) = &mut pad.stack {
+            let remap = |layer| {
+                if !flip {
+                    return layer;
+                }
+                match (&pad.copper_layers, &mounting) {
+                    (Some(CopperLayers::Resolved { binding: CopperBinding::ComponentSide, .. }), Some(CopperLayers::Resolved { layers, .. })) => {
+                        layers.first().copied().unwrap_or(layer)
+                    }
+                    (Some(CopperLayers::Resolved { layers, .. }), _) => {
+                        layers.iter().position(|&candidate| candidate == layer).map_or(layer, |index| layers[layers.len() - 1 - index])
+                    }
+                    _ => layer,
+                }
+            };
+            stack.transform(transform, remap, turn, flip);
+        }
+        if let Some(mounting) = &mounting
+            && matches!(pad.copper_layers, Some(CopperLayers::Resolved { binding: CopperBinding::ComponentSide, .. }))
+        {
+            pad.copper_layers = Some(mounting.clone());
+        }
         pad.plated_slot = pad.plated_slot.map(|slot| slot.map_cap_centres(transform));
     }
     for hole in &mut footprint.non_plated_holes {
         hole.center = transform(hole.center);
     }
-    for graphic in &mut footprint.graphics {
-        graphic.points = graphic.points.iter().copied().map(transform).collect();
-        if draft.bottom != footprint.bottom {
-            graphic.side = if draft.bottom { Side::Back } else { Side::Front };
+    for slot in &mut footprint.mechanical_slots {
+        *slot = slot.map_cap_centres(transform);
+    }
+    transform_preview_artwork(footprint, transform);
+    if flip {
+        let side = if draft.bottom { Side::Back } else { Side::Front };
+        for graphic in &mut footprint.graphics {
+            graphic.side = side;
+        }
+        if let Some(setup) = setup {
+            flip_technical_artwork_layers(&mut footprint.user_graphics, setup.layers());
         }
     }
     footprint.position = draft.position;
     footprint.rotation = draft.rotation;
     footprint.bottom = draft.bottom;
+}
+
+/// Move the painted paths for both artwork collections. The caller resolves side changes
+/// for technical layers separately.
+fn transform_preview_artwork(footprint: &mut FootprintView<'_>, transform: impl Fn(Point) -> Point) {
+    let points =
+        footprint.graphics.iter_mut().map(|graphic| &mut graphic.points).chain(footprint.user_graphics.iter_mut().map(|graphic| &mut graphic.points));
+    for point in points.flatten() {
+        *point = transform(*point);
+    }
+}
+
+/// Move technical artwork to the matching opposite board face. User and outline layers stay fixed.
+fn flip_technical_artwork_layers(graphics: &mut Vec<pcbcraft_engine::board::view::UserGraphicView>, layers: &[pcbcraft_engine::board::setup::Layer]) {
+    graphics.retain_mut(|graphic| {
+        let Some(layer) = layers.iter().find(|layer| layer.id == graphic.layer) else { return true };
+        if !matches!(layer.purpose, LayerPurpose::Mask | LayerPurpose::Paste | LayerPurpose::Fabrication) {
+            return true;
+        }
+        let Some(other) = layers.iter().find(|other| other.purpose == layer.purpose && other.side != layer.side) else { return false };
+        graphic.layer = other.id;
+        true
+    });
 }
 
 /// Match the footprint's disposable move/rotation/flip preview without changing pad identity.
@@ -1441,23 +1607,28 @@ fn visible_footprint_bounds(
     } else {
         board::footprint_bounds(pads, graphics, camera.screen(footprint.position, rect))
     };
-    footprint.non_plated_holes.iter().fold(base, |bounds, hole| {
+    let base = footprint.non_plated_holes.iter().fold(base, |bounds, hole| {
         let (center, radius) = hole_circle(hole, camera, rect);
         bounds.union(Rect::from_center_size(center, egui::Vec2::splat(radius * 2.)))
+    });
+    footprint.mechanical_slots.iter().fold(base, |bounds, &slot| {
+        let (ends, radius) = slot_screen(slot, camera, rect);
+        bounds.union(Rect::from_two_pos(ends[0], ends[1]).expand(radius))
     })
 }
 
-/// When copper is hidden, keep through openings interactive; preserve copper-only behavior otherwise.
-fn footprint_interactive(copper_visible: bool, footprint: &FootprintView<'_>) -> bool {
-    copper_visible || !footprint.non_plated_holes.is_empty()
+fn slot_screen(slot: pcbcraft_engine::board::slot::ResolvedPlatedSlot, camera: &Camera, rect: Rect) -> ([Pos2; 2], f32) {
+    let radius = slot.width_nm() as f32 * camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32 / 2.;
+    (slot.cap_centres().map(|end| camera.screen(end, rect)), radius)
 }
 
 /// A through opening held back until every footprint in the pass has painted its copper.
 enum Opening {
     /// Projected centre, radius and selection of a non-plated hole.
     Hole(Pos2, f32, bool),
+    MechanicalSlot([Pos2; 2], f32, bool),
     /// A plated slot with its pad label, styled by its own footprint's pass.
-    Slot(board::SlotOpening),
+    Slot(Box<board::SlotOpening>),
 }
 
 /// Capture projected openings from the same pose and selection used to paint this footprint:
@@ -1470,10 +1641,14 @@ fn collect_openings(
     rect: Rect,
     selected: bool,
 ) {
-    openings.extend(slots.drain(..).map(Opening::Slot));
+    openings.extend(slots.drain(..).map(|slot| Opening::Slot(Box::new(slot))));
     openings.extend(footprint.non_plated_holes.iter().map(|hole| {
         let (center, radius) = hole_circle(hole, camera, rect);
         Opening::Hole(center, radius, selected)
+    }));
+    openings.extend(footprint.mechanical_slots.iter().map(|&slot| {
+        let (ends, radius) = slot_screen(slot, camera, rect);
+        Opening::MechanicalSlot(ends, radius, selected)
     }));
 }
 
@@ -1482,7 +1657,64 @@ fn paint_openings(painter: &egui::Painter, openings: Vec<Opening>) {
     for opening in openings {
         match opening {
             Opening::Hole(center, radius, selected) => board::non_plated_hole(painter, center, radius, selected),
+            Opening::MechanicalSlot(ends, radius, selected) => board::non_plated_slot(painter, ends, radius, selected),
             Opening::Slot(slot) => board::slot_opening(painter, &slot),
+        }
+    }
+}
+
+/// Use the same visible copper layer for drawing and pad picking.
+pub(super) fn visible_pad_land(pad: &PadView, colors: &FootprintColors) -> Option<(pcbcraft_engine::board::view::PadLand, egui::Color32)> {
+    let (layer, color) = colors.copper(pad.copper_layers.as_ref()?)?;
+    let land = match layer {
+        Some(layer) => pad.copper_land_on(layer),
+        None => pad.default_copper_land(),
+    }?;
+    Some((land, color))
+}
+
+/// Map physical pad geometry to the shared board painter without changing its dimensions.
+pub(super) fn pad_ink(
+    shape: &pcbcraft_engine::board::definition::PadShape,
+    material: Option<&pcbcraft_geometry::planar::Regions>,
+    corner_radius_nm: i64,
+    scale: f32,
+    at: impl Fn(Point) -> egui::Pos2,
+) -> board::PadContour {
+    let mesh = material.and_then(|material| material.display_mesh(500).ok());
+    pad_ink_with_mesh(shape, mesh.as_ref(), corner_radius_nm, scale, at)
+}
+
+fn pad_ink_with_mesh(
+    shape: &pcbcraft_engine::board::definition::PadShape,
+    mesh: Option<&pcbcraft_geometry::planar::DisplayMesh>,
+    corner_radius_nm: i64,
+    scale: f32,
+    at: impl Fn(Point) -> egui::Pos2,
+) -> board::PadContour {
+    use pcbcraft_engine::board::definition::PadShape;
+    match shape {
+        PadShape::Rectangle => board::PadContour::Rectangle,
+        PadShape::RoundedRectangle => board::PadContour::RoundedRectangle { radius: corner_radius_nm as f32 * scale },
+        PadShape::Circle => board::PadContour::Circle,
+        PadShape::Oval => board::PadContour::Oval,
+        PadShape::Compound { .. } | PadShape::ChamferedRectangle { .. } | PadShape::Trapezoid { .. } => {
+            let empty = pcbcraft_geometry::planar::DisplayMesh::default();
+            let mesh = mesh.unwrap_or(&empty);
+            board::PadContour::Mesh {
+                points: mesh.vertices_nm.iter().map(|&[x, y]| at(Point { x_nm: x.round() as i64, y_nm: y.round() as i64 })).collect(),
+                triangles: mesh.triangles.clone(),
+            }
+        }
+        PadShape::Polygon { points, stroke_nm } => {
+            use pcbcraft_geometry::substrate::{BoardPoint, polygon_triangles};
+            let triangles = if shape.needs_concave_format() {
+                let local: Vec<_> = points.iter().map(|p| BoardPoint([p.x_nm, p.y_nm])).collect();
+                Some(polygon_triangles(&local).unwrap_or_default())
+            } else {
+                None
+            };
+            board::PadContour::Polygon { points: points.iter().copied().map(at).collect(), radius: *stroke_nm as f32 * scale / 2., triangles }
         }
     }
 }
@@ -1500,25 +1732,31 @@ fn drawing(
         .pads
         .iter()
         .filter_map(|pad| {
-            let color = pad.copper_layers.as_ref().and_then(|membership| colors.copper(membership));
-            if (pad.copper.is_some() && color.is_none()) || (pad.copper.is_none() && !legacy_visible) {
+            let resolved = visible_pad_land(pad, colors);
+            if pad.copper.is_some() && resolved.is_none() {
+                let opening_visible = pad.through_hole && pad.copper_layers.as_ref().is_some_and(|membership| colors.copper(membership).is_some());
+                if !opening_visible {
+                    return None;
+                }
+            } else if pad.copper.is_none() && !legacy_visible {
                 return None;
             }
+            let shape = resolved.as_ref().map_or(&pad.shape, |(land, _)| &land.shape);
+            let corner_radius = resolved.as_ref().map_or(pad.corner_radius_nm, |(land, _)| land.corner_radius_nm);
             Some(board::PadDrawing {
                 number: pad.number.clone(),
                 center: camera.screen(pad.center, rect),
-                copper: pad.copper.map(|points| points.map(|p| camera.screen(p, rect))),
-                color,
-                contour: match pad.shape {
-                    pcbcraft_engine::board::definition::PadShape::Rectangle => board::PadContour::Rectangle,
-                    pcbcraft_engine::board::definition::PadShape::RoundedRectangle => board::PadContour::RoundedRectangle {
-                        radius: (camera.screen(Point { x_nm: pad.center.x_nm + pad.corner_radius_nm, y_nm: pad.center.y_nm }, rect)
-                            - camera.screen(pad.center, rect))
-                        .length(),
-                    },
-                    pcbcraft_engine::board::definition::PadShape::Circle => board::PadContour::Circle,
-                    pcbcraft_engine::board::definition::PadShape::Oval => board::PadContour::Oval,
-                },
+                copper: resolved.as_ref().map(|(land, _)| land.corners.map(|point| camera.screen(point, rect))),
+                color: resolved.as_ref().map(|(_, color)| *color),
+                contour: pad_ink_with_mesh(
+                    shape,
+                    resolved.as_ref().and_then(|(land, _)| land.analytic_layout_mesh()),
+                    corner_radius,
+                    (camera.screen(Point { x_nm: pad.center.x_nm + 1_000_000, y_nm: pad.center.y_nm }, rect) - camera.screen(pad.center, rect))
+                        .length()
+                        / 1_000_000.,
+                    |point| camera.screen(point, rect),
+                ),
                 drill_radius: pad.drill_nm.map(|diameter| {
                     (camera.screen(Point { x_nm: pad.center.x_nm + diameter, y_nm: pad.center.y_nm }, rect) - camera.screen(pad.center, rect))
                         .length()
@@ -1545,6 +1783,7 @@ fn drawing(
                 GraphicPurpose::Courtyard => (LayerPurpose::Courtyard, board::GraphicStyle::Courtyard),
             };
             colors.technical(purpose, graphic.side).map(|color| board::GraphicDrawing {
+                triangles: Vec::new(),
                 points: graphic.points.iter().map(|p| camera.screen(*p, rect)).collect(),
                 style,
                 color: Some(color),
@@ -1555,6 +1794,19 @@ fn drawing(
                     .map(|width| (camera.screen(Point { x_nm: width, y_nm: 0 }, rect) - camera.screen(Point { x_nm: 0, y_nm: 0 }, rect)).length()),
             })
         })
+        .chain(footprint.user_graphics.iter().filter_map(|graphic| {
+            let color = colors.user.get(&graphic.layer)?;
+            let width = (camera.screen(Point { x_nm: graphic.stroke_nm, y_nm: 0 }, rect) - camera.screen(Point { x_nm: 0, y_nm: 0 }, rect)).length();
+            Some(board::GraphicDrawing {
+                triangles: graphic.triangles.clone(),
+                points: graphic.points.iter().map(|point| camera.screen(*point, rect)).collect(),
+                style: board::GraphicStyle::Fabrication,
+                color: Some(*color),
+                closed: graphic.closed,
+                reference: false,
+                stroke_width: (graphic.stroke_nm != 0 || !graphic.triangles.is_empty()).then_some(width),
+            })
+        }))
         .collect();
     (pads, graphics)
 }
@@ -1608,7 +1860,15 @@ fn geometry_for_box(
         .drawings()
         .into_iter()
         .filter(|d| filters.graphics && !state.hidden_layers.contains(&d.layer.to_string()))
-        .filter(|d| stroke(d.points.iter().map(|p| camera.screen(*p, rect)).collect(), d.closed, d.stroke_nm.map_or(0., radius)))
+        .filter(|d| {
+            let width = d.stroke_nm.map_or(0., radius);
+            if d.text.is_some() {
+                let paths = d.text_paths();
+                let mut hits = paths.iter().map(|points| stroke(points.iter().map(|p| camera.screen(*p, rect)).collect(), points.len() == 1, width));
+                return !paths.is_empty() && if crossing { hits.any(|hit| hit) } else { hits.all(|hit| hit) };
+            }
+            stroke(d.points.iter().map(|p| camera.screen(*p, rect)).collect(), d.closed, width)
+        })
         .map(|d| d.id)
         .collect();
     let tracks = project
@@ -1622,7 +1882,11 @@ fn geometry_for_box(
         .zones()
         .iter()
         .filter(|z| filters.zones && !state.hidden_layers.contains(&z.layer.to_string()))
-        .filter(|z| stroke(z.points.iter().map(|p| camera.screen(*p, rect)).collect(), true, 0.))
+        .filter(|zone| {
+            let mut rings = std::iter::once(zone.points.as_slice()).chain(zone.holes.iter().map(Vec::as_slice));
+            let hits = |ring: &[Point]| stroke(ring.iter().map(|point| camera.screen(*point, rect)).collect(), true, 0.);
+            if crossing { rings.any(hits) } else { rings.all(hits) }
+        })
         .map(|z| z.id)
         .collect();
     let visible_copper = project.layers().iter().any(|l| l.purpose == LayerPurpose::Copper && !state.hidden_layers.contains(&l.id.to_string()));
@@ -1716,6 +1980,42 @@ mod clipboard_geometry_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn compound_pad_ink_tessellates_copper_without_filling_the_hole() {
+        use pcbcraft_engine::board::{
+            compound_pad::{Anchor, CompoundPad, Primitive},
+            definition::PadShape,
+        };
+        use pcbcraft_engine::schematic::Point;
+        let geometry = std::sync::Arc::new(CompoundPad {
+            anchor: Anchor::Circle,
+            primitives: vec![Primitive::Circle {
+                center: Point { x_nm: 600_000, y_nm: 0 },
+                end: Point { x_nm: 1_200_000, y_nm: 0 },
+                stroke_nm: 160_000,
+                filled: false,
+            }],
+        });
+        let material = geometry.material([200_000; 2]).unwrap();
+        let mesh = super::pad_ink(&PadShape::Compound { geometry, offset_nm: 0, paste_anchor_height_nm: None }, Some(&material), 0, 0.001, |p| {
+            egui::pos2(p.x_nm as f32 * 0.001, p.y_nm as f32 * 0.001)
+        });
+        let pcbcraft_chrome::board::PadContour::Mesh { points, triangles } = mesh else { panic!("expected triangulated pad") };
+        assert!(!triangles.is_empty());
+        assert!(points.iter().any(|point| point.x > 1_200.));
+        let probe = egui::pos2(600., 0.);
+        assert!(triangles.iter().all(|indices| {
+            let [a, b, c] = indices.map(|index| points[index as usize]);
+            let cross = |from: egui::Pos2, to: egui::Pos2| {
+                let edge = to - from;
+                let ray = probe - from;
+                edge.x * ray.y - edge.y * ray.x
+            };
+            let sides = [cross(a, b), cross(b, c), cross(c, a)];
+            sides.iter().any(|&side| side > 0.) && sides.iter().any(|&side| side < 0.)
+        }));
+    }
+
     use super::*;
     use pcbcraft_engine::board::definition::CircularNpth;
 
@@ -1745,18 +2045,20 @@ mod tests {
         assert_eq!(geometry_for_box(view, camera, rect, &state, filters, narrow.expand(2.), false).drawings.len(), 1);
     }
 
-    const OFFSET_HOLE: CircularNpth = CircularNpth { center: Point { x_nm: 8_000_000, y_nm: -9_000_000 }, diameter_nm: 3_000_000 };
+    const OFFSET_HOLE: CircularNpth =
+        CircularNpth { center: Point { x_nm: 8_000_000, y_nm: -9_000_000 }, diameter_nm: 3_000_000, machining: Vec::new() };
 
     /// Publish and place a footprint with a hole; optionally center a later footprint's pad over it.
     fn offset_hole_fixture(overlap: bool) -> pcbcraft_engine::Session {
         use pcbcraft_engine::authoring::{Action, Item, Kind, Primitive};
 
+        let center = OFFSET_HOLE.center;
         let hole = OFFSET_HOLE;
         let mut editor = pcbcraft_engine::authoring::Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
         editor.execute(editor.revision(), Action::Insert { primitive: Primitive::NonPlatedHole { hole } }).unwrap();
         let item = editor.snapshot();
         let pad = item.footprint().unwrap().pads[0].center;
-        placed_fixture(&item, overlap, (hole.center.x_nm - pad.x_nm, hole.center.y_nm - pad.y_nm))
+        placed_fixture(&item, overlap, (center.x_nm - pad.x_nm, center.y_nm - pad.y_nm))
     }
 
     /// Make the default footprint's pad 1 a vertical plated slot and centre a later footprint's
@@ -1830,7 +2132,6 @@ mod tests {
         assert!(pads.is_empty() && graphics.is_empty());
         let bounds = visible_footprint_bounds(&footprint, &pads, &graphics, &camera, rect);
         assert!(bounds.contains(camera.screen(hole.center, rect)));
-        assert!(footprint_interactive(false, &footprint));
         let all = all_visible(view, &state, crate::selection_filters::Filters::default(), &appearance);
         assert!(all.footprints.contains(&footprint.id));
         let (pads, graphics) = drawing(&footprint, &camera, rect, true, &FootprintColors::new(&appearance, view, None, &Default::default()));
@@ -1838,7 +2139,6 @@ mod tests {
         footprint.non_plated_holes.clear();
         let without = visible_footprint_bounds(&footprint, &pads, &graphics, &camera, rect);
         assert!(with_hole.top() < without.top());
-        assert!(!footprint_interactive(false, &footprint));
     }
 
     /// The real board and rotated group-preview painters put the first drill over the second pad.
@@ -1852,7 +2152,7 @@ mod tests {
         let view = s.project().unwrap().boards().next().unwrap();
         let footprints: Vec<_> = view.footprints().collect();
         assert_eq!(footprints.len(), 2);
-        let hole = footprints[0].non_plated_holes[0];
+        let hole = &footprints[0].non_plated_holes[0];
         assert_eq!(hole.center, OFFSET_HOLE.center);
         assert!(footprints[1].pads.iter().any(|pad| pad.center == hole.center && pad.copper.is_some()));
         let mut editor = EditorView::new(ViewId(1));
@@ -1865,7 +2165,7 @@ mod tests {
             pcbcraft_chrome::install(&ctx);
             let mut camera = Camera::board();
             let mut state = BoardState::default();
-            let mut opening = hole;
+            let mut opening = hole.clone();
             if preview {
                 state.placement = Some(Placement {
                     source,
@@ -1889,6 +2189,7 @@ mod tests {
                     &mut state,
                     Some(source),
                     &BTreeSet::new(),
+                    None,
                     Default::default(),
                     &appearance,
                     preview,
@@ -1974,6 +2275,7 @@ mod tests {
                     &mut state,
                     Some(source),
                     &BTreeSet::new(),
+                    None,
                     Default::default(),
                     &appearance,
                     preview,
@@ -2015,6 +2317,132 @@ mod tests {
             assert!(fill > copper, "the later pad would hide the earlier slot opening (preview={preview})");
             assert!(outline > fill, "the slot outline must stay above its opening (preview={preview})");
         }
+    }
+
+    const GUIDE_POINTS: [Point; 2] = [Point { x_nm: 1_000_000, y_nm: 3_000_000 }, Point { x_nm: 4_000_000, y_nm: 3_000_000 }];
+
+    /// Import a connected footprint whose user-layer guide can be transformed independently of its pads.
+    fn user_artwork_fixture() -> pcbcraft_engine::Session {
+        let schematic = r#"(kicad_sch (version 20231120)
+            (lib_symbols (symbol "Test:Guide" (property "Reference" "U")
+                (symbol "Guide_1_1"
+                    (pin passive line (at -2.54 0 0) (length 1.27) (name "~") (number "1")))))
+            (symbol (lib_id "Test:Guide") (at 20 20 0) (unit 1) (property "Reference" "U1")))"#;
+        let board = r#"(kicad_pcb (version 20260206)
+            (footprint "Test:Guide" (layer "F.Cu") (at 0 0) (property "Reference" "U1")
+                (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask"))
+                (fp_line (start 1 3) (end 4 3) (stroke (width 0.12) (type solid)) (layer "Dwgs.User"))
+                (fp_rect (start 1 4) (end 3 5) (stroke (width 0) (type solid)) (fill solid) (layer "Dwgs.User"))))"#;
+        let imported = pcbcraft_engine::kicad_import::import(schematic, "Footprint preview").unwrap();
+        let imported = pcbcraft_engine::kicad_import::board::import(imported, board).unwrap();
+        let mut session = pcbcraft_engine::Session::default();
+        session.open_snapshot(imported.project);
+        session
+    }
+
+    /// A drag or property edit shows the same guide pose that the committed transform produces.
+    #[test]
+    fn footprint_user_artwork_pose_preview_matches_commit() {
+        use crate::editor_view::{EditorView, ViewId};
+        use serde_json::json;
+
+        let mut session = user_artwork_fixture();
+        let mut editor = EditorView::new(ViewId(1));
+        editor.sync(&session);
+        let source = editor.input(&session).unwrap();
+        let board = session.project().unwrap().boards().next().unwrap();
+        let mut preview = board.footprints().next().unwrap().into_owned();
+        let user = &preview.user_graphics[0];
+        let layer = user.layer;
+        let width = user.stroke_nm;
+        assert_eq!(user.points, GUIDE_POINTS);
+        let destination = Point { x_nm: 3_000_000, y_nm: -2_000_000 };
+        preview_footprint(&mut preview, source, board.setup(), destination, 90, true);
+        assert_eq!(session.project().unwrap().boards().next().unwrap().footprints().next().unwrap().user_graphics[0].points, GUIDE_POINTS);
+
+        session
+            .apply(
+                pcbcraft_engine::SET_FOOTPRINT_TRANSFORM,
+                &json!({
+                    "footprint":preview.id, "x_nm":destination.x_nm, "y_nm":destination.y_nm, "rotation":90, "side":"back",
+                    "expected_revision":session.revision()
+                }),
+            )
+            .unwrap();
+        let committed = session.project().unwrap().boards().next().unwrap().footprints().next().unwrap();
+        let actual = &preview.user_graphics[0];
+        assert_eq!(actual.points, committed.user_graphics[0].points);
+        assert_ne!(actual.points, GUIDE_POINTS);
+        assert_eq!((actual.layer, actual.stroke_nm, actual.closed), (layer, width, false));
+    }
+
+    /// The placement painter draws the imported guide at its rotated group destination.
+    #[test]
+    fn footprint_user_artwork_moves_in_group_placement_preview() {
+        use crate::editor_view::{EditorView, ViewId};
+
+        let session = user_artwork_fixture();
+        let view = session.project().unwrap().boards().next().unwrap();
+        let footprint = view.footprints().next().unwrap();
+        let mut editor = EditorView::new(ViewId(1));
+        editor.sync(&session);
+        let source = editor.input(&session).unwrap();
+        let mut state = BoardState::default();
+        let shift = Point { x_nm: 7_000_000, y_nm: -8_000_000 };
+        state.placement = Some(Placement {
+            source,
+            components: vec![footprint.component],
+            candidate: session.snapshot().unwrap(),
+            handoff: false,
+            position: shift,
+            rotation: 90,
+        });
+        let appearance = crate::board_appearance::Appearance::default();
+        let ctx = egui::Context::default();
+        pcbcraft_chrome::install(&ctx);
+        let mut camera = Camera::board();
+        let mut expected = [Pos2::ZERO; 2];
+        let mut fill_vertices = Vec::new();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 700.));
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let rect = ui.available_rect_before_wrap();
+            show(
+                ui,
+                view,
+                &mut camera,
+                &mut state,
+                Some(source),
+                &BTreeSet::new(),
+                None,
+                Default::default(),
+                &appearance,
+                true,
+                true,
+                Navigation::default(),
+                0,
+                pcbcraft_chrome::grid::Style::Off,
+                "PCB canvas",
+                &[],
+                &[],
+                pcbcraft_chrome::units::Unit::Mm,
+            );
+            let moved = |point: Point| {
+                let (x, y) = rotate(point.x_nm, point.y_nm, 1);
+                camera.screen(Point { x_nm: shift.x_nm + x, y_nm: shift.y_nm + y }, rect)
+            };
+            expected = GUIDE_POINTS.map(moved);
+            fill_vertices = footprint.user_graphics[1].points.iter().copied().map(moved).collect();
+        });
+        output.textures_delta.clear();
+        assert!(
+            output.shapes.iter().any(|clipped| matches!(&clipped.shape,
+                egui::Shape::LineSegment { points, .. } if points[0].distance(expected[0]) < 0.1 && points[1].distance(expected[1]) < 0.1
+            )),
+            "expected the guide at the rotated group position"
+        );
+        assert!(output.shapes.iter().any(|clipped| matches!(&clipped.shape, egui::Shape::Mesh(mesh)
+            if mesh.indices.len() == 6 && mesh.vertices.len() == fill_vertices.len()
+                && mesh.vertices.iter().zip(&fill_vertices).all(|(vertex, point)| vertex.pos.distance(*point) < 0.1))));
     }
 
     /// Whole-degree source poses move without changing their resolved offsets; side changes and

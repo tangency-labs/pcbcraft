@@ -96,6 +96,7 @@ impl Intent {
 }
 
 /// Export-local island intent. Keep one name per intended net, not a name or a set per member.
+#[derive(Default)]
 pub(super) struct RoutedNets {
     objects: BTreeMap<Uuid, Intent>,
     pads: BTreeMap<String, BTreeMap<String, usize>>,
@@ -166,7 +167,7 @@ impl RoutedNets {
         let lands = lands(view);
         let project = view.project();
         let mut memberships = project.board_intent_memberships();
-        let mut intrinsic = node_membership(project, &lands, tracks.len(), vias, &memberships);
+        let mut intrinsic = node_membership(project, &lands, tracks, vias, &memberships);
         if project.board.baseline.is_none() {
             add_unaccepted_pad_groups(project, &lands, &mut intrinsic, &mut memberships);
         }

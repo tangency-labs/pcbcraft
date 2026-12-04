@@ -312,6 +312,44 @@ fn geometry_only_copy_cut_and_paste_do_not_create_components() {
     assert_eq!(source_docs["project.json"], after_docs["project.json"]);
 }
 
+#[test]
+fn silkscreen_text_round_trips_through_copy_cut_and_paste() {
+    let mut s = fixture();
+    let layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Silkscreen).unwrap().id;
+    let anchor = Point { x_nm: 4_000_000, y_nm: 4_000_000 };
+    s.apply(
+        crate::ADD_DRAWING,
+        &json!({
+            "layer": layer, "points": [anchor], "closed": false, "stroke_nm": 150_000,
+            "text": {"content":"10Ω","height_nm":1_000_000,"width_nm":1_000_000,
+                "rotation_mdeg":0,"horizontal":"start","vertical":"top","mirrored":false},
+            "expected_revision":s.revision()
+        }),
+    )
+    .unwrap();
+    let label = view(&s).drawings()[0].clone();
+    let polygon = [Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 900_000, y_nm: 0 }, Point { x_nm: 0, y_nm: 900_000 }];
+    s.apply(crate::ADD_DRAWING, &json!({"layer":layer,"points":polygon,"closed":true,"filled":true,"expected_revision":s.revision()})).unwrap();
+    let fill = view(&s).drawings().into_iter().find(|drawing| drawing.filled).unwrap().id;
+    for (ids, format) in [(vec![label.id], TEXT_DRAWING_FORMAT), (vec![label.id, fill], TEXT_DRAWING_FORMAT), (vec![fill], FILLED_DRAWING_FORMAT)] {
+        let count = ids.len();
+        let items = BoardSelection { drawings: ids.into_iter().collect(), ..Default::default() };
+        let result = s.execute(COPY, &json!({"items":items,"expected_revision":s.revision()})).unwrap();
+        let clip = result["clipboard"].as_str().unwrap();
+        let envelope: Value = serde_json::from_str(clip).unwrap();
+        assert_eq!(envelope["format"], format);
+        assert_eq!(BoardFragment::from_text(clip).unwrap().counts(), (0, count, 0, 0));
+    }
+
+    let items = BoardSelection { drawings: [label.id].into(), ..Default::default() };
+    let cut = s.execute(CUT, &json!({"items":items,"expected_revision":s.revision()})).unwrap();
+    assert_eq!(view(&s).drawings().len(), 1);
+    s.apply(PASTE, &json!({"text":cut["clipboard"],"x_nm":anchor.x_nm,"y_nm":anchor.y_nm,"rotation":90,"expected_revision":s.revision()})).unwrap();
+    let pasted = view(&s).drawings().into_iter().find_map(|drawing| drawing.text).unwrap();
+    assert_eq!(pasted.rotation_mdeg, 90_000);
+    assert_eq!(pasted.content, "10Ω");
+}
+
 /// Foreign layers map by typed role/side, never by display name. Ambiguous internal copper
 /// requires an explicit compatible destination and unknown/extra layer mappings are refused.
 #[test]
@@ -606,4 +644,25 @@ fn unsupported_internal_hierarchy_connections_refuse_copy_and_cut_without_loss()
         ..Default::default()
     };
     assert_eq!(BoardFragment::capture(s.project().unwrap(), &flat, false).unwrap().counts().0, 2);
+}
+
+/// A bus label is no named boundary: lying over a copied footprint's dangling stub, it neither
+/// keeps that stub nor travels with the circuit. An ordinary label at the same point does both.
+#[test]
+fn circuit_copy_ignores_a_bus_label_over_a_dangling_stub() {
+    let mut s = fixture();
+    let pin = s.project().unwrap().symbols()[0].terminals()[0];
+    let start = s.project().unwrap().terminal_position(pin).unwrap();
+    let to = json!({"x_nm":start.x_nm,"y_nm":start.y_nm + 10 * GRID_NM});
+    s.apply(crate::DRAW_WIRE, &json!({"from":pin.inspect(),"to":to,"bends":[],"expected_revision":s.revision()})).unwrap();
+    let copied = |s: &Session| BoardFragment::capture(s.project().unwrap(), &all(s), false).unwrap().circuits()[0].fragment.counts();
+    let pruned = copied(&s);
+    for (name, style) in [("D[0..7]", "bus"), ("STUB", "local")] {
+        let params = json!({"name":name,"style":style,"x_nm":start.x_nm,"y_nm":start.y_nm + 5 * GRID_NM,"expected_revision":s.revision()});
+        s.apply(crate::net_labels::ADD, &params).unwrap();
+        if style == "bus" {
+            assert_eq!(copied(&s), pruned, "a bus over the stub keeps nothing and is not copied");
+        }
+    }
+    assert_eq!(copied(&s), (pruned.0, pruned.1 + 1, pruned.2 + 1), "only the ordinary label keeps the stub and travels");
 }

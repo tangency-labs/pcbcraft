@@ -287,6 +287,41 @@ fn modal_width<T>(
     closed || (modal.should_close() && (backdrop_closes || !modal.backdrop_response.clicked()))
 }
 
+/// Actions for a form whose secondary save and primary action have independent availability.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FormAction {
+    None,
+    Cancel,
+    Save,
+    Primary,
+}
+
+/// Use the shared dialog footer. Escape stays with the modal so it can dismiss a dropdown first.
+pub fn form_actions(ui: &mut Ui, primary: &str, can_run: bool, save: &str, can_save: bool, scope: &str) -> FormAction {
+    use solidcraft_ui_kit::{self as kit, Action, Footer};
+    if ui.ctx().memory(|memory| memory.focused().is_none()) {
+        ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+    }
+    let action = kit::footer(
+        ui,
+        primary,
+        "Cancel",
+        can_run,
+        Footer { apply: Some(save), nothing_to_apply: !can_save, confirm: true, secondary_left: true, ..Default::default() },
+    );
+    for (slot, key, enabled) in [("dialog:ok", "generate", can_run), ("dialog:apply", "save", can_save), ("dialog:cancel", "cancel", true)] {
+        if let Some(rect) = solidcraft_ui_registry::rect_of(slot) {
+            crate::automation::region(ui, format!("{scope}:{key}"), rect, enabled);
+        }
+    }
+    match action {
+        Action::Ok => FormAction::Primary,
+        Action::Apply => FormAction::Save,
+        Action::Cancel if !ui.input(|input| input.key_pressed(egui::Key::Escape)) => FormAction::Cancel,
+        _ => FormAction::None,
+    }
+}
+
 /// A save prompt returns a choice without owning the application's save or close lifecycle.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SaveDecision {
@@ -318,13 +353,23 @@ pub fn save_changes(ctx: &egui::Context, title: &str, message: &str, offer_save:
             if ui.ctx().memory(|memory| memory.focused().is_none()) {
                 ui.ctx().input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
             }
-            kit::footer(
+            let action = kit::footer(
                 ui,
                 if offer_save { "Save" } else { "" },
                 "Cancel",
                 save_enabled,
                 kit::Footer { apply: Some("Don't Save"), confirm: true, secondary_left: true, ..Default::default() },
-            )
+            );
+            for (slot, name, visible, enabled) in [
+                ("dialog:ok", "file:unsaved:save", offer_save, save_enabled),
+                ("dialog:apply", "file:unsaved:discard", true, true),
+                ("dialog:cancel", "file:unsaved:cancel", true, true),
+            ] {
+                if visible && let Some(rect) = solidcraft_ui_registry::rect_of(slot) {
+                    crate::automation::region(ui, name, rect, enabled);
+                }
+            }
+            action
         })
     });
     if closed || modal.should_close() {
@@ -349,4 +394,15 @@ pub fn dim(text: impl Into<String>) -> RichText {
 pub fn error(text: impl Into<String>) -> RichText {
     let t = Tokens::get();
     RichText::new(text.into()).size(t.font_small).color(t.error)
+}
+
+/// Show one status-bar message: `error` in the error colour if present, otherwise `notice`
+/// dimmed, otherwise nothing. The text is cut to the remaining width; hovering shows all of it.
+pub fn status_message(ui: &mut Ui, error: Option<&str>, notice: Option<&str>) {
+    let (text, rich) = match (error, notice) {
+        (Some(text), _) => (text, self::error(text)),
+        (None, Some(text)) => (text, dim(text)),
+        (None, None) => return,
+    };
+    ui.add(egui::Label::new(rich).truncate()).on_hover_text(text);
 }

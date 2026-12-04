@@ -222,6 +222,8 @@ pub(super) struct BoardState {
     pub(super) router_settings_collapsed: bool,
     /// The last design rules check run from this view, with its card and focused finding.
     pub(super) drc: crate::board_drc::Drc,
+    /// A request-local voltage-drop trial and result, tied to this board view.
+    pub(super) voltage_drop: crate::board_voltage_drop::Card,
     /// The view-only ruler and whether its tool is armed.
     pub(super) measure: crate::board_measure::Measure,
     pub(super) draft: Option<crate::board_canvas::Draft>,
@@ -234,6 +236,7 @@ pub(super) struct BoardState {
     /// Only an idle secondary press may open a context menu on release; tool cancellation cannot.
     pub(super) context_menu_allowed: bool,
     pub(super) vertex_menu: Option<crate::board_drawing::VertexMenu>,
+    pub(super) properties_menu: Option<(ViewInput, crate::board_canvas::PropertiesTarget)>,
     pub(super) move_requested: bool,
     /// Counterclockwise degrees on screen; the board camera converts this intent to model space.
     pub(super) rotate_requested: u16,
@@ -241,14 +244,14 @@ pub(super) struct BoardState {
     pub(super) flip_requested: bool,
     /// `: highlight the net under the pointer, or clear the highlight over empty space.
     pub(super) net_highlight_requested: bool,
-    /// The net whose pads and copper are drawn highlighted in this view.
-    pub(super) highlight_net: Option<String>,
     /// Reuse derived copper connectivity while the addressed board and revision stay unchanged.
     pub(super) copper_connectivity_cache: Option<CopperConnectivityCache>,
     pub(super) selection: std::collections::BTreeSet<String>,
     pub(super) hidden_layers: std::collections::BTreeSet<String>,
     pub(super) layer_defaults_applied: bool,
     pub(super) active_layer: Option<String>,
+    /// An outline chosen as the only default before copper is available.
+    pub(super) default_outline_active: bool,
     pub(super) layers_collapsed: bool,
     pub(super) browser_collapsed: bool,
     pub(super) properties_collapsed: bool,
@@ -282,8 +285,14 @@ impl BoardState {
         {
             return Ok(cache.connectivity.clone());
         }
-        let pcbcraft_engine::board::track::CopperPresentation { copper, names, net_ids } = board.copper_presentation(include_ids)?;
-        let connectivity = Arc::new(crate::board_appearance::Connectivity { copper, nets: names, net_ids, names_pending: board.net_names_pending() });
+        let pcbcraft_engine::board::track::CopperPresentation { copper, names, net_memberships, net_ids } = board.copper_presentation(include_ids)?;
+        let connectivity = Arc::new(crate::board_appearance::Connectivity {
+            copper,
+            nets: names,
+            net_memberships,
+            net_ids,
+            names_pending: board.net_names_pending(),
+        });
         self.copper_connectivity_cache =
             source.map(|source| CopperConnectivityCache { source, target: board.target, connectivity: connectivity.clone(), include_ids, fill });
         Ok(connectivity)
@@ -357,6 +366,9 @@ impl BoardState {
     /// Apply view-local layer choices through the same handler for Layers and live control.
     /// Changing the active layer or hiding it cancels disposable drawing gestures.
     pub(super) fn set_layer(&mut self, id: &str, active: bool, visible: Option<bool>) {
+        if active {
+            self.default_outline_active = false;
+        }
         if active && self.active_layer.as_deref() != Some(id) {
             self.drawing.cancel();
             self.zones.cancel();
@@ -422,6 +434,16 @@ impl EditorView {
         self.definition.is_some() || self.library.is_some() || self.manufacturing.is_some() || self.render.is_some()
     }
 
+    /// Whether this view has anything Zoom to selection can frame: selected board objects in a
+    /// board view, otherwise selected sheet objects or a selected sheet symbol or label.
+    pub(super) fn any_selected(&self) -> bool {
+        if self.workspace == Workspace::Board {
+            crate::board_clipboard::any_selected(&self.board)
+        } else {
+            !self.schematic.selection.is_empty() || self.schematic.selected_hierarchy.is_some()
+        }
+    }
+
     /// Return a project target only; definition panes and unavailable placeholders grant no project authority.
     pub(super) fn target(&self) -> Option<DocumentTarget> {
         if self.auxiliary() { None } else { self.binding.map(|binding| binding.target) }
@@ -473,26 +495,47 @@ impl EditorView {
         self.manufacturing = manufacturing;
     }
 
-    /// Frame a file open in the current workspace and defer the PCB fit if it is still parked.
+    /// Frame an opened project's current document and defer the parked document's fit.
     pub(super) fn fit_opened_project(&mut self) {
         match self.workspace {
             Workspace::Schematic => {
-                self.camera.request_fit();
+                self.camera.request_initial_fit();
                 if self.board.target.is_some() {
                     self.parked_camera.request_initial_fit();
                 }
             }
-            Workspace::Board => self.camera.request_initial_fit(),
+            Workspace::Board => {
+                self.camera.request_initial_fit();
+                if self.sheet.is_some() {
+                    self.parked_camera.request_initial_fit();
+                }
+            }
         }
     }
 
-    /// Explicitly retarget a view after the host validates the document's existence.
+    /// Retarget a view and fit an existing drawing once its canvas is available.
+    /// Blank sheets start at editing scale so the first placed part is legible.
     pub(super) fn open_document(&mut self, target: DocumentTarget, session: &Session) {
         match target {
             DocumentTarget::Sheet(sheet) => {
+                let was_showing_sheet = self.target() == Some(target);
                 self.switch(Workspace::Schematic, session);
                 self.sheet = Some(sheet);
                 self.sync(session);
+                // The PCB workspace can restore this binding before sync runs.
+                if !was_showing_sheet
+                    && self.target() == Some(target)
+                    && self.sheet_snapshot.as_ref().is_some_and(|drawing| {
+                        !drawing.symbols().is_empty()
+                            || !drawing.wires().is_empty()
+                            || !drawing.net_labels().is_empty()
+                            || !drawing.hierarchical_labels().is_empty()
+                            || !drawing.sheet_symbols().is_empty()
+                            || !drawing.texts().is_empty()
+                    })
+                {
+                    self.camera.request_initial_fit();
+                }
             }
             DocumentTarget::Board(board) => {
                 self.switch(Workspace::Board, session);
@@ -600,6 +643,7 @@ impl EditorView {
         view.board.hidden_layers = state.hidden_layers.clone();
         view.board.layer_defaults_applied = true;
         view.board.active_layer = state.active_layer.clone();
+        view.board.default_outline_active = false;
         view.board.layers_collapsed = state.layers_collapsed;
         view.board.browser_collapsed = state.browser_collapsed;
         view.board.properties_collapsed = state.properties_collapsed;
@@ -694,6 +738,7 @@ impl EditorView {
                 hidden_layers: self.board.hidden_layers.clone(),
                 layer_defaults_applied: self.board.layer_defaults_applied,
                 active_layer: self.board.active_layer.clone(),
+                default_outline_active: self.board.default_outline_active,
                 ..BoardState::default()
             },
             ..Self::new(id)
@@ -846,6 +891,7 @@ impl EditorView {
         self.board.move_requested = false;
         self.board.rotate_requested = 0;
         self.board.flip_requested = false;
+        self.board.net_highlight_requested = false;
         self.schematic.tool = None;
         self.schematic.wire_draft = Draft::default();
         self.schematic.rotate_requested = false;
@@ -948,16 +994,6 @@ impl EditorView {
             self.binding = binding;
         }
         self.board.target = board_target;
-        // A highlighted net that no pad carries any more (after an edit, undo or rename) clears,
-        // so the status bar never names a net that nothing on the board shows.
-        if let Some(net) = &self.board.highlight_net
-            && !root
-                .as_ref()
-                .and_then(|p| board_target.and_then(|target| p.board_view(target)))
-                .is_some_and(|board| board.footprints().any(|footprint| footprint.pads.iter().any(|pad| pad.net.as_deref() == Some(net.as_str()))))
-        {
-            self.board.highlight_net = None;
-        }
         let snapshot_changed = !self.snapshot_root.as_ref().zip(root.as_ref()).is_some_and(|(old, new)| std::sync::Arc::ptr_eq(old, new));
         if snapshot_changed || self.sheet_snapshot.as_ref().map(|p| p.sheet_target()) != self.sheet {
             self.sheet_snapshot = root.as_ref().and_then(|p| {
@@ -1035,7 +1071,9 @@ impl EditorView {
                 self.board.layer_defaults_applied = true;
             }
             self.board.hidden_layers.retain(|id| matches!(id.as_str(), RATSNEST_KEY | NET_NAMES_KEY | NET_COLORS_KEY) || layers.contains(id));
-            if self.board.active_layer.as_ref().is_none_or(|id| !layers.contains(id)) {
+            // Setup now preserves the outline ID. Release the temporary default when copper
+            // becomes available, while retaining an outline the user explicitly activated.
+            if (self.board.default_outline_active && setup.is_some()) || self.board.active_layer.as_ref().is_none_or(|id| !layers.contains(id)) {
                 self.board.active_layer = setup
                     .and_then(|setup| {
                         setup.stackup().strata.iter().find_map(|stratum| {
@@ -1051,6 +1089,7 @@ impl EditorView {
                             })
                             .map(|layer| layer.id.to_string())
                     });
+                self.board.default_outline_active = setup.is_none() && self.board.active_layer.is_some();
             }
         }
         changed

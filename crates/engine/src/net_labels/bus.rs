@@ -1,0 +1,101 @@
+//! Vector bus labels: one label that names an ordered range of member nets.
+//!
+//! A bus name is written `PREFIX[FIRST..LAST]`, for example `D[0..7]`:
+//! - `PREFIX` has at least one character, contains no brackets, whitespace or control
+//!   characters, and does not end in a decimal digit (so `A1[0..3]` cannot be confused with
+//!   `A[10..13]`);
+//! - `FIRST` and `LAST` are whole numbers from 0 to 9999, written in decimal without a sign or
+//!   leading zeros;
+//! - the range runs in written order, ascending (`D[0..7]`) or descending (`D[7..0]`), and
+//!   holds from 2 to [`MAX_WIDTH`] members;
+//! - nothing follows the closing bracket.
+//!
+//! Member `i` is named `PREFIX` followed by `i` in decimal, so `D[0..7]` stands for D0 to D7.
+//! The meaning comes from the label's `bus` style, never from its spelling: a local or global
+//! label named `D[0..7]` still names one net with that literal name.
+use super::*;
+
+/// Read the members and their current nets for one bus label.
+pub const INSPECT: &str = "schematic.inspect_bus_members";
+
+/// Most members one bus label may carry.
+pub const MAX_WIDTH: usize = 64;
+/// Largest range index; four decimal digits keep member names short.
+const MAX_INDEX: u32 = 9999;
+
+/// Expand a bus name into its member names in written order, or explain why it is not a bus.
+pub fn members(name: &str) -> Result<Vec<String>, String> {
+    let (prefix, rest) = name.split_once('[').ok_or("a bus name has the form PREFIX[FIRST..LAST], for example D[0..7]")?;
+    let range = rest.strip_suffix(']').ok_or("a bus name ends with its closing bracket, as in D[0..7]")?;
+    if prefix.is_empty() {
+        return Err("a bus name needs a prefix before the bracket, as in D[0..7]".into());
+    }
+    if prefix.chars().any(|c| c == ']' || c.is_whitespace() || c.is_control()) {
+        return Err("a bus prefix cannot contain brackets, whitespace or control characters".into());
+    }
+    if prefix.ends_with(|c: char| c.is_ascii_digit()) {
+        return Err("a bus prefix cannot end in a digit, because its member names would be ambiguous".into());
+    }
+    let (first, last) = range.split_once("..").ok_or("a bus range is written FIRST..LAST, as in [0..7]")?;
+    let (first, last) = (index(first)?, index(last)?);
+    let span = first.abs_diff(last);
+    if span < 1 {
+        return Err("a bus needs at least two members".into());
+    }
+    if span as usize >= MAX_WIDTH {
+        return Err(format!("a bus carries at most {MAX_WIDTH} members"));
+    }
+    Ok((0..=span).map(|step| if first <= last { first + step } else { first - step }).map(|i| format!("{prefix}{i}")).collect())
+}
+
+/// Parse one range bound: 1–4 decimal digits, no sign and no leading zero.
+fn index(text: &str) -> Result<u32, String> {
+    let error = || format!("a bus index is a whole number from 0 to {MAX_INDEX} without leading zeros");
+    if text.is_empty() || text.len() > 4 || !text.bytes().all(|b| b.is_ascii_digit()) || (text.len() > 1 && text.starts_with('0')) {
+        return Err(error());
+    }
+    text.parse().map_err(|_| error())
+}
+
+impl Session {
+    /// Resolve one bus on the addressed sheet and return its members without creating net identities.
+    pub(crate) fn inspect_bus_members(&self, params: &Value) -> Result<Value, CommandError> {
+        let project = self.open_project()?;
+        let target = project.resolve_sheet(params["sheet"].as_str())?;
+        let sheet = project.for_sheet(target).ok_or_else(|| CommandError::NotFound("unknown schematic sheet".into()))?;
+        let id = params["id"].as_str().and_then(|id| schematic::wiring::parse_id(id, "net-label-"));
+        let label = sheet
+            .net_labels()
+            .iter()
+            .find(|label| Some(label.id) == id)
+            .ok_or_else(|| CommandError::NotFound("unknown net label on this sheet".into()))?;
+        if label.style != Style::Bus {
+            return Err(CommandError::InvalidParams("the requested net label is not a bus".into()));
+        }
+
+        let graph = sheet.borrowed_electrical_connectivity();
+        let resolved: Vec<_> = members(&label.name)
+            .map_err(CommandError::InvalidParams)?
+            .into_iter()
+            .map(|name| {
+                let net = sheet.member_contact(&name).and_then(|end| graph.overview_net_index(end)).map(|index| graph.net_name(index));
+                json!({"name":name,"net":net})
+            })
+            .collect();
+        Ok(json!({"revision": self.revision(), "sheet": target.id(), "id": label.object_id(), "name": label.name, "members": resolved}))
+    }
+}
+
+impl Project {
+    /// The first same-sheet anchor that gives a member name its net. Every anchor of one name
+    /// on a sheet is already joined, so any of them identifies the same net.
+    fn member_contact(&self, name: &str) -> Option<WireEndpoint> {
+        self.net_labels()
+            .iter()
+            .filter(|label| label.style.contact() && label.name == name)
+            .map(|label| WireEndpoint::NetLabel(label.id))
+            .chain(self.hierarchical_labels().iter().filter(|label| label.name == name).map(|label| WireEndpoint::Label(label.id)))
+            .chain(self.power_terminals().filter(|(_, value, _)| *value == name).map(|(end, _, _)| end))
+            .next()
+    }
+}

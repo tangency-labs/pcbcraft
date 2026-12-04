@@ -20,6 +20,7 @@ pub(super) struct Connectivity {
     pub(super) names_pending: bool,
     pub(super) nets: BTreeMap<Uuid, String>,
     pub(super) net_ids: Vec<Option<Uuid>>,
+    pub(super) net_memberships: Vec<Option<usize>>,
 }
 
 impl Connectivity {
@@ -28,9 +29,14 @@ impl Connectivity {
         *self.net_ids.get(*island?)?
     }
 
-    /// Resolve a selected track or via without relying on a possibly duplicated display name.
+    /// Resolve routed copper without relying on a possibly duplicated display name.
     pub(super) fn copper_net(&self, id: &Uuid) -> Option<Uuid> {
-        self.island_net(self.copper.tracks.get(id).or_else(|| self.copper.vias.get(id)))
+        *self.net_ids.get(self.copper.island_for(id)?)?
+    }
+
+    /// Read the resolved accepted membership of an unambiguous copper object.
+    pub(super) fn copper_membership(&self, id: &Uuid) -> Option<usize> {
+        self.net_memberships.get(self.copper.island_for(id)?).copied().flatten()
     }
 
     /// Resolve an inspected pad at its exact physical board address.
@@ -68,6 +74,7 @@ pub(super) enum RouteContact {
 #[derive(Clone, Copy)]
 enum FocusTarget<'a> {
     Net(&'a str),
+    Membership(usize),
     Island(usize),
 }
 
@@ -80,31 +87,31 @@ pub(super) struct CopperFocus<'a> {
 
 impl<'a> CopperFocus<'a> {
     /// Prefer the current route's net or island, then fall back to the explicit net highlight.
-    pub(super) fn new(connectivity: &'a Connectivity, route: Option<&'a RouteContact>, net: Option<&'a str>) -> Option<Self> {
+    pub(super) fn new(connectivity: &'a Connectivity, route: Option<&'a RouteContact>, net: Option<usize>) -> Option<Self> {
         let route = match route {
             Some(RouteContact::Pad(net)) => net.as_deref().map(FocusTarget::Net),
-            Some(RouteContact::Copper(id)) => connectivity
-                .nets
-                .get(id)
-                .map(|net| FocusTarget::Net(net))
-                .or_else(|| connectivity.copper.tracks.get(id).or_else(|| connectivity.copper.vias.get(id)).copied().map(FocusTarget::Island)),
+            Some(RouteContact::Copper(id)) => {
+                connectivity.nets.get(id).map(|net| FocusTarget::Net(net)).or_else(|| connectivity.copper.island_for(id).map(FocusTarget::Island))
+            }
             None => None,
         };
-        Some(Self { target: route.or_else(|| net.map(FocusTarget::Net))?, connectivity })
+        Some(Self { target: route.or_else(|| net.map(FocusTarget::Membership))?, connectivity })
     }
 
     /// Whether this track or via belongs to the emphasized net or island.
     pub(super) fn contains_copper(self, id: &Uuid) -> bool {
         match self.target {
             FocusTarget::Net(net) => self.connectivity.nets.get(id).is_some_and(|name| name == net),
-            FocusTarget::Island(island) => self.connectivity.copper.tracks.get(id).or_else(|| self.connectivity.copper.vias.get(id)) == Some(&island),
+            FocusTarget::Membership(net) => self.connectivity.copper_membership(id) == Some(net),
+            FocusTarget::Island(island) => self.connectivity.copper.island_for(id) == Some(island),
         }
     }
 
     /// Whether this pad belongs to the emphasized net or island.
-    pub(super) fn contains_pad(self, footprint: &str, number: &str, net: Option<&str>) -> bool {
+    pub(super) fn contains_pad(self, footprint: &str, number: &str, label: Option<&str>, membership: Option<usize>) -> bool {
         match self.target {
-            FocusTarget::Net(target) => net == Some(target),
+            FocusTarget::Net(target) => label == Some(target),
+            FocusTarget::Membership(net) => membership == Some(net),
             FocusTarget::Island(island) => self.connectivity.copper.pads.get(&(footprint.to_owned(), number.to_owned())) == Some(&island),
         }
     }
@@ -135,6 +142,7 @@ struct NetOverride {
 pub(super) struct FootprintColors {
     technical: Vec<(LayerPurpose, Side, Option<egui::Color32>)>,
     copper: BTreeMap<Uuid, egui::Color32>,
+    pub(super) user: BTreeMap<Uuid, egui::Color32>,
     active: Option<Uuid>,
     component: egui::Color32,
     through: egui::Color32,
@@ -157,22 +165,36 @@ impl FootprintColors {
             .map(|layer| (layer.id, appearance.color(view, layer)))
             .collect();
         let active = copper.keys().find(|id| active == Some(id.to_string().as_str())).copied();
-        Self { technical, copper, active, component: board::copper_color(Some(true)), through: pcbcraft_chrome::Tokens::get().board_through }
+        let user = view
+            .layers()
+            .into_iter()
+            .filter(|layer| {
+                matches!(
+                    layer.purpose,
+                    LayerPurpose::User | LayerPurpose::Outline | LayerPurpose::Mask | LayerPurpose::Paste | LayerPurpose::Fabrication
+                ) && !hidden.contains(&layer.id.to_string())
+            })
+            .map(|layer| (layer.id, appearance.color(view, &layer)))
+            .collect();
+        Self { technical, copper, user, active, component: board::copper_color(Some(true)), through: pcbcraft_chrome::Tokens::get().board_through }
     }
 
     /// Preserve component-side fallback and membership order; active visible copper wins.
-    pub(super) fn copper(&self, membership: &CopperLayers) -> Option<egui::Color32> {
+    pub(super) fn copper(&self, membership: &CopperLayers) -> Option<(Option<Uuid>, egui::Color32)> {
         match membership {
-            CopperLayers::Unconfigured { binding } => Some(match binding {
-                pcbcraft_engine::board::definition::CopperBinding::ComponentSide => self.component,
-                pcbcraft_engine::board::definition::CopperBinding::AllCopper => self.through,
-            }),
+            CopperLayers::Unconfigured { binding } => Some((
+                None,
+                match binding {
+                    pcbcraft_engine::board::definition::CopperBinding::ComponentSide => self.component,
+                    pcbcraft_engine::board::definition::CopperBinding::AllCopper => self.through,
+                },
+            )),
             CopperLayers::Resolved { layers, .. } => self
                 .active
                 .filter(|id| layers.contains(id))
-                .and_then(|id| self.copper.get(&id))
-                .or_else(|| layers.iter().find_map(|id| self.copper.get(id)))
-                .copied(),
+                .and_then(|id| self.copper.get_key_value(&id))
+                .or_else(|| layers.iter().find_map(|id| self.copper.get_key_value(id)))
+                .map(|(id, color)| (Some(*id), *color)),
         }
     }
 
@@ -461,6 +483,23 @@ pub(super) struct Edit {
 }
 
 impl Edit {
+    /// The live target prefix `board_color:<view>:<board>:layer:<layer>|net:<net>` of this
+    /// dialog's controls.
+    fn scope(&self) -> String {
+        let key = match &self.address.target {
+            ColorTarget::Layer(layer) => format!("layer:{layer}"),
+            ColorTarget::Net(net) => format!("net:{net}"),
+        };
+        format!("board_color:{}:{}:{key}", self.source.view().0, self.address.board.board)
+    }
+
+    /// The dialog's Cancel target, which `editor.inspect` reports as its dismiss. Cancelling a
+    /// color opened from the Rules dialog returns to that dialog.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn dismiss_target(&self) -> String {
+        format!("{}:cancel", self.scope())
+    }
+
     /// Keep the modal in the window that owns the input authority.
     pub(super) fn source(&self) -> ViewInput {
         self.source
@@ -649,7 +688,8 @@ impl PcbApp {
             ColorTarget::Layer(_) => ("Layer Color", "Reset to default"),
             ColorTarget::Net(_) => ("Net Color", "Use layer color"),
         };
-        let action = board::color_dialog(ctx, title, &edit.label, reset, &mut edit.rgb, &mut edit.hex, edit.error.as_deref());
+        let scope = edit.scope();
+        let action = board::color_dialog(ctx, title, &edit.label, reset, &mut edit.rgb, &mut edit.hex, edit.error.as_deref(), &scope);
         let value = match action {
             board::LayerColorAction::Cancel => {
                 if let Some(rules) = edit.return_rules {
@@ -744,7 +784,10 @@ mod tests {
                         for active in std::iter::once(None).chain(layers.iter().map(|l| Some(l.id.to_string()))) {
                             let resolved = FootprintColors::new(appearance, board, active.as_deref(), &hidden);
                             for membership in &memberships {
-                                assert_eq!(resolved.copper(membership), appearance.copper(board, membership, active.as_deref(), &hidden));
+                                assert_eq!(
+                                    resolved.copper(membership).map(|(_, color)| color),
+                                    appearance.copper(board, membership, active.as_deref(), &hidden)
+                                );
                             }
                             for purpose in [LayerPurpose::Silkscreen, LayerPurpose::Fabrication, LayerPurpose::Courtyard] {
                                 for side in [Side::Front, Side::Back] {

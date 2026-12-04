@@ -109,6 +109,7 @@ impl PartsBrowser {
         self.part = entry.1.clone().map(initial);
     }
     /// Package and manufacturer choices capture the same typed selection used by placement commands.
+    /// Their automation aliases use package keys and complete manufacturer record addresses.
     pub(super) fn part_controls(&mut self, ui: &mut Ui, catalog: &Catalog) {
         if self.mode == Mode::Compact {
             self.package_control(ui);
@@ -124,8 +125,12 @@ impl PartsBrowser {
                 egui::ComboBox::from_id_salt("part_manufacturer").width(ui.available_width()).truncate().selected_text(label).show_ui(ui, |ui| {
                     let mut generic = part.clone();
                     generic.manufacturer = None;
-                    if self.filter.matches(&generic) && ui.selectable_label(part.manufacturer.is_none(), "Generic").clicked() {
-                        part.manufacturer = None;
+                    if self.filter.matches(&generic) {
+                        let response = ui.selectable_label(part.manufacturer.is_none(), "Generic");
+                        pcbcraft_chrome::automation::publish(ui, &response, "catalog:manufacturer:generic");
+                        if response.clicked() {
+                            part.manufacturer = None;
+                        }
                     }
                     for record in catalog.manufacturers_for(&part.resolved.definition.reference()) {
                         let mut candidate = part.clone();
@@ -136,7 +141,14 @@ impl PartsBrowser {
                             continue;
                         }
                         let selected = part.manufacturer.as_ref().is_some_and(|current| current.reference() == record.reference());
-                        if ui.selectable_label(selected, format!("{} · {}", record.manufacturer, record.mpn)).clicked() {
+                        let response = ui.selectable_label(selected, format!("{} · {}", record.manufacturer, record.mpn));
+                        let address = record.reference();
+                        pcbcraft_chrome::automation::publish(
+                            ui,
+                            &response,
+                            format!("catalog:manufacturer:{}", serde_json::json!([address.library, address.id, address.revision])),
+                        );
+                        if response.clicked() {
                             part.package = Some(record.package.clone());
                             part.manufacturer = Some(record);
                             part.manufacturer_primary_default();
@@ -148,6 +160,7 @@ impl PartsBrowser {
                 });
             pcbcraft_chrome::shell::keep_dropdown_above(ui, &response.response);
             response.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Manufacturer part"));
+            pcbcraft_chrome::automation::publish(ui, &response.response, "catalog:manufacturer");
         });
         match self.capture_part() {
             Err(error) => {
@@ -176,6 +189,7 @@ impl PartsBrowser {
         }
     }
     /// Package selection sits beside its physical preview in the expanded catalog.
+    /// Publish the same package identities in the expanded preview and compact controls.
     pub(super) fn package_control(&mut self, ui: &mut Ui) {
         let Some(part) = &mut self.part else {
             return;
@@ -185,13 +199,16 @@ impl PartsBrowser {
                 part.package.as_ref().and_then(|id| part.resolved.definition.packages.get(id)).map_or("Unassigned", |package| package.name.as_str());
             let response =
                 egui::ComboBox::from_id_salt("part_package").width(ui.available_width()).truncate().selected_text(label).show_ui(ui, |ui| {
-                    ui.selectable_value(&mut part.package, None, "Unassigned");
+                    let unassigned = ui.selectable_value(&mut part.package, None, "Unassigned");
+                    pcbcraft_chrome::automation::publish(ui, &unassigned, "catalog:package:unassigned");
                     for (id, package) in &part.resolved.definition.packages {
-                        ui.selectable_value(&mut part.package, Some(id.clone()), &package.name);
+                        let response = ui.selectable_value(&mut part.package, Some(id.clone()), &package.name);
+                        pcbcraft_chrome::automation::publish(ui, &response, format!("catalog:package:{}", serde_json::json!(id)));
                     }
                 });
             pcbcraft_chrome::shell::keep_dropdown_above(ui, &response.response);
             response.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, "Package"));
+            pcbcraft_chrome::automation::publish(ui, &response.response, "catalog:package");
         });
     }
     /// Normalization and fixed-value checks use the engine's explicit category binding.

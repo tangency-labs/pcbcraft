@@ -314,6 +314,16 @@ impl Prepared {
     pub fn inspect(&self) -> Value {
         json!({"record":self.published,"documents":self.documents,"saved":false})
     }
+    /// Choose the record's file name against the destination's current contents: reuse the stem
+    /// of an earlier revision of this record, or add a suffix when another record uses the name
+    /// stem (#618). Contents, identity and validation are unchanged.
+    pub fn in_library(mut self, destination: &NativeSource) -> Result<Self, String> {
+        let reference = self.published.reference();
+        let path =
+            crate::library::file_names::path(Some(destination), self.published.kind(), &reference.id, self.published.name(), reference.revision)?;
+        self.documents = self.documents.into_values().map(|text| (path.clone(), text)).collect();
+        Ok(self)
+    }
 }
 impl Publication for Prepared {
     fn documents(&self) -> &Documents {
@@ -355,12 +365,13 @@ pub fn prepare_record(
     published.rebind(&Reference { library, id: published.reference().id, revision: next });
     published.use_current_format();
     published.validate(catalog)?;
-    let (directory, text) = match &published {
-        Record::Part(p) => ("parts", p.encode()?),
-        Record::Orderable(p) => ("manufacturer-parts", p.encode()?),
+    let text = match &published {
+        Record::Part(p) => p.encode()?,
+        Record::Orderable(p) => p.encode()?,
     };
     let reference = published.reference();
-    let documents = Documents::from([(format!("{directory}/{}-r{}.json", reference.id, reference.revision), text)]);
+    let path = crate::library::file_names::path(None, published.kind(), &reference.id, published.name(), reference.revision)?;
+    let documents = Documents::from([(path, text)]);
     let mut complete = documents.clone();
     complete.insert("library.json".into(), manifest.into());
     let source = NativeSource::load(&complete)?;
