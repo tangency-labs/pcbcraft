@@ -199,6 +199,9 @@ unchanged transform that makes no edit, reports `count: 0` and an empty list.
 With the default `inspect: true`, `dragged_tracks` is added beside the project
 inspection. With `inspect: false` the result is only `revision` and
 `dragged_tracks`. Undo restores the tracks with the footprints in one step.
+In an open editor, a move whose complete reply (the inspection with
+`dragged_tracks`) would exceed the 16 MiB live reply limit is refused with
+`cap_exceeded` before anything changes; retry it with `inspect: false`.
 Set-pitch distribution (`pitch_nm`) runs as a prepared copper edit and does not
 report its dragged tracks yet, and neither does `pcb.move_items`.
 

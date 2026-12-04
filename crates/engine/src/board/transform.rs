@@ -324,14 +324,23 @@ impl Session {
     /// or a new short leaves the board unchanged. An accepted request that moves nothing creates no edit
     /// and reports no dragged tracks; otherwise the tracks whose ends followed are returned.
     pub(crate) fn align_footprints(&mut self, params: &Value) -> Result<DraggedTracks, CommandError> {
+        let (next, dragged) = self.aligned_footprints(params)?;
+        if let Some(next) = next {
+            self.change(next)?;
+        }
+        Ok(dragged)
+    }
+
+    /// Plan [`Self::align_footprints`] without publishing it: the unprepared candidate, or `None`
+    /// when nothing would move, and the tracks whose ends would follow. Refuses as `align_footprints`.
+    pub(crate) fn aligned_footprints(&self, params: &Value) -> Result<(Option<Project>, DraggedTracks), CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
         let Some((mut next, moved)) = alignment_candidate(project, params)? else {
-            return Ok(DraggedTracks { board: project.board_target().map(|target| target.board), tracks: Vec::new() });
+            return Ok((None, DraggedTracks { board: project.board_target().map(|target| target.board), tracks: Vec::new() }));
         };
         let dragged = super::track::carry_copper(project, &mut next, &moved)?;
-        self.change(next)?;
-        Ok(dragged)
+        Ok((Some(next), dragged))
     }
 }
 
@@ -424,6 +433,17 @@ impl Session {
     /// geometry are retained; unchanged input creates no history. Returns the tracks whose ends
     /// followed the pads, empty when nothing moved or no track end sat on a moved pad.
     pub(crate) fn set_footprint_transform(&mut self, params: &Value) -> Result<DraggedTracks, CommandError> {
+        let (next, dragged) = self.transformed_footprint(params)?;
+        if let Some(next) = next {
+            self.change(next)?;
+        }
+        Ok(dragged)
+    }
+
+    /// Plan [`Self::set_footprint_transform`] without publishing it: the unprepared candidate, or
+    /// `None` for an unchanged transform, and the tracks whose ends would follow. Refuses as
+    /// `set_footprint_transform`.
+    pub(crate) fn transformed_footprint(&self, params: &Value) -> Result<(Option<Project>, DraggedTracks), CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
         let id = params["footprint"].as_str().and_then(|id| crate::schematic::wiring::parse_id(id, "footprint-"));
@@ -447,14 +467,13 @@ impl Session {
             return Err(CommandError::InvalidParams("invalid footprint transform".to_owned()));
         }
         if (current.x_nm, current.y_nm, current.rotation, current.bottom) == (footprint.x_nm, footprint.y_nm, footprint.rotation, footprint.bottom) {
-            return Ok(DraggedTracks { board: project.board_target().map(|target| target.board), tracks: Vec::new() });
+            return Ok((None, DraggedTracks { board: project.board_target().map(|target| target.board), tracks: Vec::new() }));
         }
         require_unlocked_placements(project, [Some(current)])?;
         let mut next = project.clone();
         Arc::make_mut(&mut next.board).footprints[index] = footprint;
         let dragged = super::track::carry_copper(project, &mut next, &std::collections::BTreeSet::from([format!("footprint-{}", current.id)]))?;
-        self.change(next)?;
-        Ok(dragged)
+        Ok((Some(next), dragged))
     }
 }
 
