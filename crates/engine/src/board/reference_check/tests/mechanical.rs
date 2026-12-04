@@ -22,7 +22,7 @@ fn place_opening(s: &mut Session, definition: &FootprintDefinition, x_nm: i64, y
         &json!({"source":definition.library,"documents":{"library.json":manifest.to_string(),"footprints/resistor-0402.json":native}}),
     )
     .unwrap();
-    edit(s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":127_000_000,"y_nm":0}));
+    edit(s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":177_800_000,"y_nm":0}));
     let component = format!("component-{}", s.project().unwrap().symbols().last().unwrap().component);
     edit(
         s,
@@ -80,6 +80,81 @@ fn finished_npth_cuts_or_invalidates_only_where_it_reaches() {
     let area = std::f64::consts::PI * 90_000_f64.powi(2);
     assert!((opening["area_nm2"].as_f64().unwrap() - area).abs() < 5_000., "{opening}");
     assert!(findings.iter().any(|f| f["kind"] == "missing_expected" && f["bounds_nm"] == opening["bounds_nm"]));
+}
+
+/// A shallow, front-only recess reaches the upper reference, not the lower one. It
+/// does not turn a two-sided check into two unavailable rows just because the mouths align in XY.
+#[test]
+fn shallow_npth_recess_does_not_hide_the_opposite_reference() {
+    use super::{CHECK, Method, manual};
+    use crate::{
+        ADD_TRACKS, SET_BOARD_SETUP,
+        board::{post_machining::Operation, user_artwork::LocalSide},
+    };
+
+    let (mut s, layers, nets, _, _) = strip_fixture();
+    let board = view(&s).target.board;
+    let mut setup = json!(view(&s).setup().unwrap());
+    for stratum in setup["stackup"]["strata"].as_array_mut().unwrap() {
+        stratum["thickness_nm"] = json!(if stratum["kind"] == "copper" { 35_000 } else { 450_000 });
+    }
+    edit(&mut s, SET_BOARD_SETUP, json!({"board":board,"setup":setup}));
+    edit(
+        &mut s,
+        ADD_TRACKS,
+        json!({"board":board,"layer":layers[1],"width_nm":250_000,"points":[Point { x_nm: 7_000_000, y_nm: 7_000_000 }, Point { x_nm: 11_000_000, y_nm: 7_000_000 }]}),
+    );
+    let track = view(&s).tracks().iter().find(|t| t.start.y_nm == 7_000_000).unwrap().id;
+    let points =
+        [(6_000_000, 6_000_000), (12_000_000, 6_000_000), (12_000_000, 8_000_000), (6_000_000, 8_000_000)].map(|(x_nm, y_nm)| Point { x_nm, y_nm });
+    for layer in [layers[0], layers[3]] {
+        edit(
+            &mut s,
+            super::ADD_ZONE,
+            json!({"board":board,"layer":layer,"net":nets[0],"points":points,"options":super::Options{connection:super::Connection::Solid,..super::Options::default()}}),
+        );
+    }
+    let check = |s: &mut Session| {
+        let fill = s.execute("pcb.refill_zones", &json!({"board":board})).unwrap();
+        assert_eq!(fill["zone_fill"]["result"]["state"], "ready", "{fill}");
+        let mut request = manual(s, json!({"above":{"layer":layers[0],"net":nets[0]},"below":{"layer":layers[3],"net":nets[0]}}));
+        request["track"] = json!(track);
+        request["method"] = json!(Method::FinishedMaterial);
+        s.execute(CHECK, &request).unwrap()["reference_copper"]["references"].clone()
+    };
+    let base = check(&mut s);
+    for row in base.as_array().unwrap() {
+        assert_eq!(row["geometry"]["state"], "covered", "{base}");
+    }
+    let mut definition = (*basic_components("resistor-0402").unwrap()).clone();
+    definition.format = USER_ARTWORK_FORMAT.into();
+    definition.library = "reference-shallow-recess".into();
+    // Center (9,7.510) mm: 0.180 mm pilot clears the projection by 295 µm;
+    // the Ø0.900 mm mount-side recess enters the upper strip by 65 µm. The first
+    // internal copper starts at .485 mm, strictly deeper than the .200 mm recess.
+    definition.non_plated_holes.push(CircularNpth {
+        center: Point { x_nm: 0, y_nm: -1_240_000 },
+        diameter_nm: 180_000,
+        machining: vec![Operation::Counterbore { side: LocalSide::Mounting, diameter_nm: 900_000, depth_nm: 200_000 }],
+    });
+    let footprint = place_opening(&mut s, &definition, 9_000_000, 8_750_000);
+    let machining_face = |s: &Session, face: &str| {
+        let files = view(s).fabrication().unwrap().files;
+        let schedule = files.iter().find(|file| file.name.ends_with("-NPTH-Machining.csv")).unwrap();
+        let hit = format!("9.000,-7.510,{face},counterbore,0.180,0.900000,0.200000,");
+        assert!(schedule.contents.lines().any(|line| line == hit), "{}", schedule.contents);
+    };
+    let front = check(&mut s);
+    machining_face(&s, "top");
+    assert_eq!(front[0]["status"], "unavailable", "{front}");
+    assert!(front[0]["reason"].as_str().unwrap().contains("secondary recess"), "{front}");
+    assert_eq!(front[1], base[1], "the untouched deeper layer must keep its complete evidence");
+    edit(&mut s, SET_FOOTPRINT_TRANSFORM, json!({"board":board,"footprint":footprint,"side":"back","rotation":0,"x_nm":9_000_000,"y_nm":8_750_000}));
+    let back = check(&mut s);
+    machining_face(&s, "bottom");
+    assert_eq!(back[0], base[0], "the unaffected upper layer keeps exactly the same evidence");
+    assert_eq!(back[1]["status"], "unavailable", "{back}");
+    assert!(back[1]["reason"].as_str().unwrap().contains("secondary recess"), "{back}");
 }
 
 /// A through slot rotates with its footprint, not with the copper layer carrying its pads.

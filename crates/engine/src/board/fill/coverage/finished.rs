@@ -2,6 +2,7 @@
 use super::*;
 use crate::board::{
     clearance::{BoardGeometry, Cached, GeometryCache, index::Tree},
+    post_machining::NpthStack,
     reference_intent::ReferenceTarget,
     view::BoardView,
     work::Source,
@@ -84,14 +85,32 @@ fn prove(
     record_deficit(report, budget, FindingKind::OutsideStock, &outside)?;
     if !inside.is_empty() {
         let envelope = bounds(&inside)?;
-        // Do not interpret a secondary recess as a through cut or ignore its intersection.
-        // This method does not yet assign partial thickness at a machined copper stratum.
-        for recess in view.machined_recesses() {
+        // Local projection may rule out the non-plated recess at this depth, but leave
+        // the full mouth available to certify groups that can contact other copper strata.
+        let stack = OnceCell::new();
+        let plated_recesses = view.machined_recesses_for(Some(true)).map(|recess| (recess, false));
+        let non_plated_recesses = view.machined_recesses_for(Some(false)).map(|recess| (recess, true));
+        for (recess, non_plated) in plated_recesses.chain(non_plated_recesses) {
             budget.sample()?;
             if let Some(diameter) = recess.diameter_at_depth(0, 0) {
                 let mouth = Contour::capsule(recess.center, recess.center, diameter as f64 / 2.);
-                if near(mouth.bounds(), envelope) && !budget.boolean(&inside, &contour_region(&mouth)?, Operation::Intersection)?.is_empty() {
-                    return Err(Stop::Unavailable("Finished-material coverage cannot resolve a secondary recess in this projection.".into()));
+                if near(mouth.bounds(), envelope) {
+                    let on_layer = non_plated
+                        .then(|| stack.get_or_init(|| NpthStack::capture(view)).as_ref().ok())
+                        .flatten()
+                        .and_then(|stack| stack.recess_width_on(recess, reference.layer))
+                        .unwrap_or(diameter);
+                    if on_layer > recess.pilot_nm
+                        && !budget
+                            .boolean(
+                                &inside,
+                                &contour_region(&Contour::capsule(recess.center, recess.center, on_layer as f64 / 2.))?,
+                                Operation::Intersection,
+                            )?
+                            .is_empty()
+                    {
+                        return Err(Stop::Unavailable("Finished-material coverage cannot resolve a secondary recess in this projection.".into()));
+                    }
                 }
                 recesses.push(mouth);
             }
