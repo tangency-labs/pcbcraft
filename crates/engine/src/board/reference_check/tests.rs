@@ -640,6 +640,87 @@ fn finished_mixed_coverage_distinguishes_redundant_and_required_arc() {
     assert_eq!(bore_and_uncertain_cap, required, "The physical bore does not resolve the separate unsupported gap.");
 }
 
+/// A retained island that alone covers the actual capsule needs no ordinary material proof.
+/// The diagonal's wide box contains thousands of tracks that cannot change that verdict.
+#[test]
+fn finished_covering_zone_does_not_spend_budget_on_box_only_tracks() {
+    let (mut s, layers, nets) = fixture();
+    let board = view(&s).target.board;
+    let outline = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let point = |x_nm, y_nm| json!({"x_nm":x_nm,"y_nm":y_nm});
+    let rect = |lo, hi| [point(lo, lo), point(hi, lo), point(hi, hi), point(lo, hi)];
+    edit(&mut s, ADD_DRAWING, json!({"board":board,"layer":outline,"points":rect(-2_000_000,20_000_000),"closed":true}));
+    edit(
+        &mut s,
+        ADD_TRACKS,
+        json!({"board":board,"layer":layers[1],"width_nm":250_000,"points":[point(2_000_000,2_000_000),point(18_000_000,18_000_000)]}),
+    );
+    let signal = view(&s).tracks().iter().find(|track| track.start.y_nm != 0).unwrap().id;
+    // A belt around the diagonal. The nearest dense copper is over 6 mm from the
+    // capsule and outside this belt, even though its AABB is wholly in the capsule's box.
+    let points = [point(1_000_000, 0), point(19_400_000, 18_400_000), point(18_400_000, 19_400_000), point(0, 1_000_000)];
+    edit(
+        &mut s,
+        ADD_ZONE,
+        json!({"board":board,"layer":layers[2],"net":nets[0],"points":points,"options":Options{connection:Connection::Solid,..Options::default()}}),
+    );
+    let check = |s: &mut Session| {
+        let fill = s.execute("pcb.refill_zones", &json!({"board":board})).unwrap();
+        assert_eq!(fill["zone_fill"]["result"]["state"], "ready", "{fill}");
+        let request = finished(s, signal, json!({"below":{"layer":layers[2],"net":nets[0]}}));
+        let mut zone_only = request.clone();
+        zone_only["method"] = json!(Method::ZoneFill);
+        let zone = s.execute(CHECK, &zone_only).unwrap();
+        assert_eq!(zone["reference_copper"]["references"][0]["geometry"]["state"], "covered", "{zone}");
+        let result = s.execute(CHECK, &request).unwrap();
+        result["reference_copper"]["references"][0].clone()
+    };
+    let baseline = check(&mut s);
+    assert_eq!(baseline["geometry"]["state"], "covered", "{baseline}");
+    // Give the serpentine the expected net so fill need not subtract thousands of remote
+    // foreign clearances. Its single drill is also in the far corner, away from the capsule.
+    let project = s.project().unwrap();
+    let target = json!({"kind":"persistent","project":project.id,"scope":project.net_scope(),"net":nets[0]});
+    let origin = point(2_500_000, 15_000_000);
+    edit(&mut s, "pcb.add_via", json!({"board":board,"at":origin,"via_diameter_nm":600_000,"via_drill_nm":300_000,"target":target}));
+    assert_eq!(check(&mut s), baseline, "the remote drill does not cut the projection");
+    let mut last = origin;
+    let first_x = 2_500_000;
+    let last_x = first_x + 255 * 15_000;
+    for row in 0..17 {
+        let y = 15_000_000 + row * 150_000;
+        let route = |col| point(if row % 2 == 0 { first_x + col * 15_000 } else { last_x - col * 15_000 }, y + (col % 2) * 1_000);
+        if row != 0 {
+            edit(&mut s, ADD_TRACKS, json!({"board":board,"layer":layers[2],"width_nm":20_000,"points":[last,route(0)]}));
+        }
+        let points: Vec<_> = (0..=255).map(route).collect();
+        last = points[255].clone();
+        edit(&mut s, ADD_TRACKS, json!({"board":board,"layer":layers[2],"width_nm":20_000,"points":points}));
+    }
+    assert_eq!(view(&s).tracks().iter().filter(|t| t.layer == layers[2]).count(), 4_351);
+    assert_eq!(view(&s).vias().len(), 1);
+    assert_eq!(check(&mut s), baseline, "only box-overlapping ordinary copper was added");
+
+    // The same covering retained fill cannot patch a real plated circular bore placed exactly
+    // on the diagonal; the 90 µm radius is strictly inside the 125 µm capsule radius.
+    let center = point(10_000_000, 10_000_000);
+    edit(&mut s, "pcb.add_via", json!({"board":board,"at":center,"via_diameter_nm":480_000,"via_drill_nm":180_000,"target":target}));
+    let bore = view(&s).vias().iter().find(|via| via.at.x_nm == 10_000_000).unwrap().id;
+    let cut = check(&mut s);
+    assert_eq!(cut["geometry"]["state"], "uncovered", "{cut}");
+    let findings = cut["geometry"]["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 2, "{cut}");
+    let opening = findings.iter().find(|finding| finding["kind"] == "drill_opening").unwrap();
+    let missing = findings.iter().find(|finding| finding["kind"] == "missing_expected").unwrap();
+    assert_eq!(opening["object"], json!(bore));
+    for (actual, nominal) in opening["bounds_nm"].as_array().unwrap().iter().zip([9_910_000., 9_910_000., 10_090_000., 10_090_000.]) {
+        assert!((actual.as_f64().unwrap() - nominal).abs() <= 1., "{opening}");
+    }
+    assert!((opening["area_nm2"].as_f64().unwrap() - std::f64::consts::PI * 90_000_f64.powi(2)).abs() < 5_000.);
+    assert_eq!(missing["bounds_nm"], opening["bounds_nm"]);
+    assert_eq!(missing["area_nm2"], opening["area_nm2"]);
+}
+
 /// Adding only reachable ordinary copper outside the projected track must not exhaust the
 /// mechanical-cut check of an unchanged local track when no mechanical opening was added.
 #[test]

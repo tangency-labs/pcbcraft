@@ -64,8 +64,8 @@ pub(in crate::board) fn analyze(
 }
 
 /// Clip stock and all openings independently of copper ownership. Each disjoint physical cut
-/// contributes its own deficit witness. Attribute foreign/unknown metal only inside the residual
-/// that is both in stock and outside every bore; attribution cannot spend the proof budget.
+/// contributes its own deficit witness. Only query ordinary copper if enclosing retained zones
+/// leave a residual in the stock outside every bore. Attribution cannot spend the proof budget.
 fn prove(
     view: BoardView<'_>,
     geometry: &BoardGeometry,
@@ -124,22 +124,6 @@ fn prove(
             return budget.sample();
         }
     }
-    let mut ordinary = Vec::new();
-    for node in geometry.on_layer(bounds(&inside)?, reference.layer, cuts::BOUND_RESERVE_NM) {
-        if !geometry.items[node].mechanical {
-            budget.scan()?;
-            ordinary.push(node);
-        }
-    }
-    let mut ownership = Ownership {
-        stock: &stock,
-        plated: &plated,
-        recesses: &recesses,
-        geometry,
-        view,
-        certified_groups: BTreeMap::new(),
-        plated_index: OnceCell::new(),
-    };
     budget.sample()?;
     let zones = || fill.into_iter().flat_map(|fill| on_layer(fill, reference.layer).map(|(_, zone)| zone));
     let mut deferred = Vec::new();
@@ -166,6 +150,27 @@ fn prove(
             break;
         }
     }
+    if inside.is_empty() {
+        report.state = if any_physical_deficit { State::Uncovered } else { State::Covered };
+        return budget.sample();
+    }
+    budget.sample()?;
+    let mut ordinary = Vec::new();
+    for node in geometry.on_layer(bounds(&inside)?, reference.layer, cuts::BOUND_RESERVE_NM) {
+        if !geometry.items[node].mechanical {
+            budget.scan()?;
+            ordinary.push(node);
+        }
+    }
+    let mut ownership = Ownership {
+        stock: &stock,
+        plated: &plated,
+        recesses: &recesses,
+        geometry,
+        view,
+        certified_groups: BTreeMap::new(),
+        plated_index: OnceCell::new(),
+    };
     // Use only accepted singleton material. A circular operand (or a circular edge in its
     // ownership proof) cannot contribute, but may turn out not to be needed. Keep the bounds
     // of the attempted contributor, not the bounds of an arc elsewhere in its contact group.
