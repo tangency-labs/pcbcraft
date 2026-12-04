@@ -14,42 +14,88 @@ use pcbcraft_kicad::schematic::{Justify, Text, TextBox, VJustify};
 const LINE_PITCH: f64 = 1.61;
 
 /// The notes, still without IDs, for a sheet's texts and text boxes, in file order: texts first,
-/// then boxes. What
-/// can't be kept, or is kept changed, is counted in `report`.
-pub(super) fn notes(texts: &[Text], boxes: &[TextBox], report: &mut Report) -> Vec<Note> {
-    let mut out = Vec::new();
+/// then boxes. At most `room` notes are returned; a line past them, or one reaching past the
+/// schematic area, is left out and counted. Once the room is used up, a text's lines are counted
+/// as written, without laying them out or wrapping them. What can't be kept, or is kept changed,
+/// is counted in `report`.
+pub(super) fn notes(texts: &[Text], boxes: &[TextBox], room: usize, report: &mut Report) -> Vec<Note> {
+    let mut sheet = Sheet { notes: Vec::new(), room, past: 0 };
     let mut split = 0;
     for text in texts {
         let Some(frame) = Frame::of(text, report) else { continue };
+        if sheet.full() {
+            sheet.past += written_lines(&text.text);
+            continue;
+        }
         let lines = lines(&text.text, None, frame.height_nm);
         split += usize::from(lines.len() > 1);
-        frame.place(at(text.at), &lines, &mut out);
+        frame.place(at(text.at), &lines, &mut sheet, report);
     }
+    let mut converted = 0;
     for text_box in boxes {
         let Some(frame) = Frame::of(&text_box.text, report) else { continue };
+        converted += 1;
+        if sheet.full() {
+            sheet.past += written_lines(&text_box.text.text);
+            continue;
+        }
         let [left, top, right, bottom] = text_box.margins_nm;
         let corner = at(text_box.text.at);
         let (w, h) = (text_box.size.x_nm, text_box.size.y_nm);
         // The box's corner where its text starts, and its length along and across the text.
         let (origin, along, across) = if frame.rotation == 0 { (corner, w, h) } else { (Point { x_nm: corner.x_nm, y_nm: corner.y_nm + h }, h, w) };
-        let (start, end) = if frame.flipped { (right, left) } else { (left, right) };
-        let (head, foot) = if frame.flipped { (bottom, top) } else { (top, bottom) };
+        // The margins stay on the box's own sides: a quarter-turned text starts at the bottom
+        // margin and its top faces the left one (KiCad 10.0.6, measured as a black box).
+        let (start, end, head, foot) = if frame.rotation == 0 { (left, right, top, bottom) } else { (bottom, top, left, right) };
+        let (start, end) = if frame.flipped { (end, start) } else { (start, end) };
+        let (head, foot) = if frame.flipped { (foot, head) } else { (head, foot) };
+        // Centred text sits on the box's centre, whatever the margins.
         let u = match frame.align {
             TextAlign::Start => start,
-            TextAlign::Middle => (start + along - end) / 2,
+            TextAlign::Middle => along / 2,
             TextAlign::End => along - end,
         };
         let v = match frame.vjustify {
             VJustify::Top => head,
-            VJustify::Center => (head + across - foot) / 2,
+            VJustify::Center => across / 2,
             VJustify::Bottom => across - foot,
         };
         let lines = lines(&text_box.text.text, Some(along - start - end), frame.height_nm);
-        frame.place(frame.offset(origin, u, v), &lines, &mut out);
+        frame.place(frame.offset(origin, u, v), &lines, &mut sheet, report);
     }
-    report.add("text boxes imported as text notes without their border", boxes.len());
+    report.add("text boxes imported as text notes without their border", converted);
     report.add("multi-line sheet texts imported as one text note per line", split);
-    out
+    report.add("sheet text lines past a sheet's 256 text notes left out", sheet.past);
+    sheet.notes
+}
+
+/// The notes placed so far on a sheet with room for `room`, and how many lines found none.
+struct Sheet {
+    notes: Vec<Note>,
+    room: usize,
+    past: usize,
+}
+
+impl Sheet {
+    fn full(&self) -> bool {
+        self.notes.len() >= self.room
+    }
+
+    /// Keep `note` if the sheet has room and takes it; otherwise count it as left out.
+    fn add(&mut self, note: Note, report: &mut Report) {
+        if self.full() {
+            self.past += 1;
+        } else if note.validate().is_err() {
+            report.note("sheet text lines outside the schematic area left out");
+        } else {
+            self.notes.push(note);
+        }
+    }
+}
+
+/// The non-blank lines of `text` as written.
+fn written_lines(text: &str) -> usize {
+    text.split('\n').filter(|line| !line.trim().is_empty()).count()
 }
 
 /// How one KiCad text's lines are laid out: upright as KiCad draws it, so a half turn becomes
@@ -100,8 +146,8 @@ impl Frame {
         }
     }
 
-    /// One note per non-blank line, with the block justified on `anchor`.
-    fn place(&self, anchor: Point, lines: &[String], out: &mut Vec<Note>) {
+    /// One note per non-blank line, with the block justified on `anchor`, added to `sheet`.
+    fn place(&self, anchor: Point, lines: &[String], sheet: &mut Sheet, report: &mut Report) {
         let h = self.height_nm;
         let pitch = (h as f64 * LINE_PITCH).round() as i64;
         let last = lines.len().saturating_sub(1) as i64;
@@ -115,7 +161,10 @@ impl Frame {
                 VJustify::Center => (2 * i - last) * pitch / 2,
                 VJustify::Bottom => -h / 2 - (last - i) * pitch,
             };
-            out.push(Note { id: 0, text: line.clone(), at: self.offset(anchor, 0, v), rotation: self.rotation, height_nm: h, align: self.align });
+            sheet.add(
+                Note { id: 0, text: line.clone(), at: self.offset(anchor, 0, v), rotation: self.rotation, height_nm: h, align: self.align },
+                report,
+            );
         }
     }
 }
@@ -124,14 +173,18 @@ fn at(p: pcbcraft_kicad::Point) -> Point {
     Point { x_nm: p.x_nm, y_nm: p.y_nm }
 }
 
-/// The text's lines, control characters such as tabs as spaces. Each line is wrapped at spaces
-/// to `width_nm` when given, and to the native limit of [`MAX_CHARS`] characters in any case; a
-/// word longer than either is cut.
+/// The text's lines, control characters such as tabs as spaces. A line that fits is kept as
+/// written, spaces and all. A longer one is wrapped at spaces to `width_nm` when given, and to
+/// the native limit of [`MAX_CHARS`] characters in any case; a word longer than either is cut.
 fn lines(text: &str, width_nm: Option<i64>, height_nm: i64) -> Vec<String> {
     let fits = |line: &str| line.chars().count() <= MAX_CHARS && width_nm.is_none_or(|w| width(line, height_nm) <= w);
     let mut out = Vec::new();
     for raw in text.split('\n') {
         let raw: String = raw.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+        if fits(&raw) {
+            out.push(raw);
+            continue;
+        }
         let mut line = String::new();
         for word in raw.split(' ').filter(|w| !w.is_empty()) {
             let joined = if line.is_empty() { word.to_owned() } else { format!("{line} {word}") };

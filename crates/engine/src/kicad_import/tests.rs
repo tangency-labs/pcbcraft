@@ -1641,6 +1641,18 @@ fn the_files_paper_is_kept_or_replaced_and_reported() {
 }
 
 #[test]
+fn fallback_paper_holds_imported_text_notes() {
+    // A note far right of the only part: the paper fitted around the drawing must reach it.
+    let part = place("T:R", "R1", 50.8, 50.8, 0, "");
+    let note = r#"(text "far note" (at 350 20 0) (effects (font (size 1.27 1.27))))"#;
+    let imported = import(&file(&format!("(paper \"USLetter\") {part} {note}")), "Paper").unwrap();
+    let [low, high] = imported.project.page().unwrap().corners();
+    let at = imported.project.texts()[0].at;
+    assert!(low.x_nm <= at.x_nm && at.x_nm <= high.x_nm && low.y_nm <= at.y_nm && at.y_nm <= high.y_nm, "{at:?} outside {low:?}..{high:?}");
+    assert!(on_paper(&imported.project));
+}
+
+#[test]
 fn fallback_paper_still_holds_small_drawings_near_the_range_edge() {
     use crate::schematic::Point;
 

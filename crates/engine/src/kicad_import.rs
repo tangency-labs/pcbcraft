@@ -400,7 +400,8 @@ fn import_sheet(
     let mut builder = Builder::new(name, &converted, scope)?;
     let placed = builder.place(&schematic, &converted, &pins, &poses, placement, &mut report)?;
     builder.wire(&schematic, &segments, &placed, &converted, &pins, &mut report)?;
-    builder.notes(&notes::notes(&schematic.texts, &schematic.text_boxes, &mut report), &mut report)?;
+    let room = crate::sheet_text::MAX_TEXTS.saturating_sub(builder.project()?.texts().len());
+    builder.notes(&notes::notes(&schematic.texts, &schematic.text_boxes, room, &mut report))?;
     builder.page(schematic.paper.as_ref(), &mut report)?;
     let project = builder.session.snapshot().ok_or_else(|| CommandError::InvalidParams("the imported project is missing".into()))?;
     let groups = if hierarchical {
@@ -827,16 +828,9 @@ impl Builder {
         self.session.apply(id, &params).map(|_| ()).map_err(step(what))
     }
 
-    /// Place each line of the sheet's text as a note, in order, as many as a sheet holds. A line
-    /// the sheet refuses, such as one reaching past the schematic area, is left out and counted.
-    fn notes(&mut self, notes: &[crate::sheet_text::Text], report: &mut Report) -> Result<(), CommandError> {
-        let room = crate::sheet_text::MAX_TEXTS.saturating_sub(self.project()?.texts().len());
-        report.add("sheet text lines past a sheet's 256 text notes left out", notes.len().saturating_sub(room));
-        for text in notes.iter().take(room) {
-            if text.validate().is_err() {
-                report.note("sheet text lines outside the schematic area left out");
-                continue;
-            }
+    /// Place each note, in order. [`notes::notes`] already left out what the sheet can't take.
+    fn notes(&mut self, notes: &[crate::sheet_text::Text]) -> Result<(), CommandError> {
+        for text in notes {
             let params = json!({"text": text.text, "x_nm": text.at.x_nm, "y_nm": text.at.y_nm, "rotation": text.rotation, "height_nm": text.height_nm, "align": text.align});
             self.apply(crate::sheet_text::ADD, params, "placing a text note")?;
         }
