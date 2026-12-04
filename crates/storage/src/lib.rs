@@ -50,7 +50,9 @@ pub fn plain_path_if_equivalent(path: PathBuf) -> PathBuf {
 /// lose `\\?\` where [`plain_path_if_equivalent`] allows.
 pub fn canonical_path(path: &Path) -> std::io::Result<PathBuf> {
     let canonical = fs::canonicalize(path)?;
-    let readable = share_spelling(path, &canonical, &|candidate| fs::canonicalize(candidate).is_ok_and(|found| found == canonical));
+    // A final link opens as its target, so only the target's share spelling applies.
+    let given = if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_symlink()) { canonical.as_path() } else { path };
+    let readable = share_spelling(given, &canonical, &|candidate| fs::canonicalize(candidate).is_ok_and(|found| found == canonical));
     Ok(readable.unwrap_or_else(|| plain_path_if_equivalent(canonical)))
 }
 
@@ -68,8 +70,8 @@ pub fn canonical_target(parent: &Path, name: &std::ffi::OsStr) -> std::io::Resul
 }
 
 /// For a canonical `\\?\UNC\server\share\…` path, the first of these that `same_folder` accepts:
-/// `given` when it is a drive path without dot segments that ends in the same name (a mapped
-/// drive, not a link to the path), then `\\server\share\…`. `None` for any other path.
+/// `given` when it is a drive root, or a drive path without dot segments that ends in the same
+/// name (a mapped drive, not a link to the path), then `\\server\share\…`. `None` for any other path.
 fn share_spelling(given: &Path, canonical: &Path, same_folder: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
     let share = canonical.to_str()?.strip_prefix(r"\\?\UNC\")?;
     let last = |path: &str| path.trim_end_matches('\\').rsplit('\\').next().map(str::to_ascii_lowercase);
@@ -80,7 +82,7 @@ fn share_spelling(given: &Path, canonical: &Path, same_folder: &dyn Fn(&Path) ->
             && bytes[1] == b':'
             && bytes[2] == b'\\'
             && !text.split('\\').any(|segment| segment == "." || segment == "..")
-            && last(text) == last(share)
+            && (text.trim_end_matches('\\').len() == 2 || last(text) == last(share))
     });
     drive.into_iter().chain([format!(r"\\{share}")]).map(PathBuf::from).find(|candidate| same_folder(candidate))
 }
@@ -414,6 +416,11 @@ mod tests {
         assert_eq!(spelled("Relay", &mapped), Some(PathBuf::from(r"\\nas\projects\Boards\Relay")));
         // Neither spelling reads as the same folder (very long or unusual names): keep `\\?\UNC\`.
         assert_eq!(spelled(r"N:\Boards\Relay", &same(&[])), None);
+        // A drive mapped straight to the share keeps its letter at the root.
+        let share_root = Path::new(r"\\?\UNC\nas\projects");
+        let root_mapped = same(&[r"N:\", r"\\nas\projects"]);
+        assert_eq!(share_spelling(Path::new(r"N:\"), share_root, &root_mapped), Some(PathBuf::from(r"N:\")));
+        assert_eq!(share_spelling(Path::new("N:/"), share_root, &root_mapped), Some(PathBuf::from(r"N:\")));
         // Local and non-Windows paths are left to `plain_path_if_equivalent`.
         assert_eq!(share_spelling(Path::new(r"C:\Boards"), Path::new(r"\\?\C:\Boards"), &|_| true), None);
         assert_eq!(share_spelling(Path::new("/srv/boards"), Path::new("/srv/boards"), &|_| true), None);
