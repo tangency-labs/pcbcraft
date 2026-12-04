@@ -80,6 +80,10 @@
   relationship. Vias, pads and zones are named as not checked, unknown copper thickness stays
   unknown, and the read-only report is identical headless and live; see
   [Track current capacity](../pcb/track-capacity.md).
+- `pcb.inspect_region` lists the footprints, pads, tracks, arcs, vias and zones of one board that
+  meet a rectangle, optionally on one copper layer, in pages bounded by records and bytes whose
+  continuations are tied to one revision; see
+  [region inspection](../automation/board-commands.md#region-inspection).
 - One command accumulates the DC voltage drop of one addressed net from a source
   pad to load pads over the routed tree: straight and arc tracks at true lengths,
   via barrels bounded by the published plating range with both bounds reported,
