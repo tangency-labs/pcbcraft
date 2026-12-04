@@ -305,8 +305,10 @@ pub(in crate::board::route) async fn drag(
             .ok_or_else(|| CommandError::InvalidParams("Unknown dragged track.".into()))
     };
     let primary = source_track(first.track)?;
+    let primary_motion = if primary.start != first.start { (primary.start, first.start) } else { (primary.end, first.end) };
     let mut moved = BTreeMap::new();
     let mut fixed = Vec::new();
+    let mut fixed_motion = Vec::new();
     for (k, row) in ends.iter().enumerate() {
         super::super::search::yield_unit().await;
         let track = source_track(row.track)?;
@@ -315,6 +317,12 @@ pub(in crate::board::route) async fn drag(
         }
         if k > 0 {
             fixed.push(FixedCopper::Segment { start: row.start, end: row.end, layer: track.layer, width_nm: track.width_nm });
+            let motion = if track.start != row.start && track.end != row.end {
+                (midpoint(track.start, track.end), midpoint(row.start, row.end))
+            } else {
+                primary_motion
+            };
+            fixed_motion.push(motion);
         }
     }
     let mut items = Vec::new();
@@ -371,13 +379,20 @@ pub(in crate::board::route) async fn drag(
     let fixed = BTreeSet::new();
     let (geometry, frozen) = projection.as_ref().map_or((&projected, &fixed), |(q, f)| (q, f));
     let mut search = Search::prepare(geometry, &chains, &request, budget, progress, pickup, frozen).await?;
-    // The collision direction follows the gesture, including a drag perpendicular to a parallel trace.
-    search.drag_direction = Some(if primary.start != first.start { (primary.start, first.start) } else { (primary.end, first.end) });
+    // Track each moved leg's motion in the cascade's contour order. Followers
+    // that pivot around a stationary endpoint keep the primary push direction.
+    fixed_motion.push(primary_motion);
+    search.drag_directions = Some(fixed_motion);
     let mut plan = search.solve_guides(&request, std::iter::once(Approach::Drag)).await?;
     if plan.outcome == Outcome::Reached {
         motion.finish(&mut plan);
     }
     Ok(plan)
+}
+
+/// Represent the motion of a pivoted or translated non-primary drag leg.
+fn midpoint(a: Point, b: Point) -> Point {
+    Point { x_nm: a.x_nm.midpoint(b.x_nm), y_nm: a.y_nm.midpoint(b.y_nm) }
 }
 
 /// Route each reshaped leg around fixed obstacles, retaining its source membership and

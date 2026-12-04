@@ -6,7 +6,7 @@ use crate::board::{
     geometry::Contour,
     track::{
         MAX_TRACKS,
-        chains::{self, Chains},
+        chains::{self, Anchor, Chains},
         replacements::Replacement,
     },
 };
@@ -21,12 +21,14 @@ use std::{
 
 mod corridor;
 mod joints;
+mod local;
 use crate::board::clearance::{RouteFragments, RouteObstacles};
 pub(super) use joints::drag;
 
 /// A coordinated retry reopens the directly hit runs with shared spacing.
 #[derive(Clone, Copy)]
 enum Cascade {
+    Local,
     Walk { reverse: bool, flipped: bool, posture: Posture, keep_bends: bool },
     Shared { positive: bool, advance: i64 },
 }
@@ -211,6 +213,7 @@ struct Propagation<'a> {
     pushes: &'a mut BTreeMap<usize, Push>,
     incoming: Option<Push>,
     contact_exemptions: Option<&'a BTreeSet<String>>,
+    original_anchors: Option<&'a [Anchor]>,
     blocker: &'a mut Option<String>,
     stats: &'a mut ShoveStats,
     progress: &'a AtomicUsize,
@@ -246,15 +249,35 @@ impl Propagation<'_> {
                     *self.blocker = Some(object.name.clone());
                     return Ok(false);
                 }
+                // Propagation can cross a track it is about to move. Judge ordinary
+                // copper pairs by their inherited intent, not by all nets touched
+                // by this tentative contour.
+                let conflicting = hit.touches
+                    && nets
+                        .first()
+                        .or_else(|| object.intended_nets.first())
+                        .is_some_and(|first| nets.iter().chain(&object.intended_nets).any(|net| net != first));
                 let exempt = self.contact_exemptions.map_or_else(
                     || islands.contains(&object.island) || (nets.len() == 1 && object.intended_nets == nets),
                     |contacts| contacts.contains(&object.name),
                 );
-                if exempt && !hit.conflicting_nets {
+                if exempt && !conflicting {
                     continue;
                 }
-                if hit.gap_nm >= hit.clearance_nm as f64
-                    && !(hit.touches && !nets.is_empty() && !object.intended_nets.is_empty() && nets != object.intended_nets)
+                let clearance = query.obstacle_clearance(nets, object);
+                let gap = if clearance == hit.clearance_nm {
+                    hit.gap_nm
+                } else {
+                    contour.clearance_gap(&object.contour, contour.gap(&object.contour), clearance as f64)
+                };
+                if gap >= clearance as f64 && !conflicting {
+                    continue;
+                }
+                if !object.mechanical
+                    && !hit.touches
+                    && islands.contains(&object.island)
+                    && let Some(original) = self.original_anchors
+                    && retains_gap(&Contour::capsule(original[piece].point, original[piece + 1].point, contour.radius), contour, &object.contour)
                 {
                     continue;
                 }
@@ -277,6 +300,12 @@ impl Propagation<'_> {
         }
         Ok(true)
     }
+}
+
+/// Keep the previously separated copper at least as far away after translating a leg.
+pub(super) fn retains_gap(original: &Contour, candidate: &Contour, obstacle: &Contour) -> bool {
+    let gap = original.gap(obstacle);
+    gap > f64::MIN_POSITIVE && candidate.gap(obstacle) >= gap
 }
 
 /// Append one speculative path in bounded work units, preserving original membership.
@@ -472,7 +501,7 @@ struct Search<'a> {
     geometry: ClearanceQuery,
     incoming: RouteFragments,
     pickup: Pickup,
-    drag_direction: Option<(Point, Point)>,
+    drag_directions: Option<Vec<(Point, Point)>>,
     fixed: Vec<(Contour, Vec<Uuid>)>,
     movable: BTreeSet<usize>,
     stats: ShoveStats,
@@ -532,7 +561,7 @@ impl<'a> Search<'a> {
         let mut incoming = RouteFragments::default();
         add_path(&mut incoming, &geometry, &fixed, pickup.source, &mut ShoveStats::default()).await?;
         incoming.finish_gesture();
-        Ok(Self { query, chains, geometry, incoming, pickup, drag_direction: None, fixed, movable, stats, budget, progress })
+        Ok(Self { query, chains, geometry, incoming, pickup, drag_directions: None, fixed, movable, stats, budget, progress })
     }
 
     /// Try both elbow directions before carrying turns forward from an earlier cursor target.
@@ -639,7 +668,7 @@ impl<'a> Search<'a> {
             }
             tested.push(proposed.points.clone());
             // Dragged pieces can branch. Only an incoming route is one contiguous stroke.
-            if self.drag_direction.is_none() {
+            if self.drag_directions.is_none() {
                 if fixed_segments + proposed.points.len() > crate::board::track::MAX_PATH_POINTS {
                     incomplete = true;
                     continue;
@@ -667,7 +696,8 @@ impl<'a> Search<'a> {
             // A bend may clear on its own but trap the return between it and a
             // neighboring attachment. Retry with only the protected anchors fixed.
             let reopen = orders.map(|(reverse, flipped)| Cascade::Walk { reverse, flipped, posture: route.posture, keep_bends: false });
-            for strategy in walk.into_iter().chain(shared).chain(square).chain(reopen) {
+            let local = self.drag_directions.as_ref().map(|_| Cascade::Local);
+            for strategy in local.into_iter().chain(walk).chain(shared).chain(square).chain(reopen) {
                 let mut attempt = self.propagate(&route, proposed.clone(), strategy).await?;
                 let mut attempt_stats = attempt.shove.take().unwrap_or_default();
                 let could_retry = attempt_stats.queued_tracks > 0 && self.progress.load(Ordering::Relaxed) < self.budget;
@@ -805,6 +835,7 @@ impl<'a> Search<'a> {
                 pushes: &mut pushes,
                 incoming: None,
                 contact_exemptions: None,
+                original_anchors: None,
                 blocker: &mut plan.blocker,
                 stats: &mut stats,
                 progress,
@@ -812,14 +843,17 @@ impl<'a> Search<'a> {
             }
             .enqueue(query, &route, nets, islands)
             .await?;
-        if let Some((from, toward)) = self.drag_direction {
+        if let Some(directions) = &self.drag_directions {
             for push in pushes.values_mut() {
-                push.from = from;
-                push.toward = toward;
+                if let Some(&(from, toward)) = directions.get(push.piece) {
+                    push.from = from;
+                    push.toward = toward;
+                }
             }
         }
         incomplete |= segment_count > MAX_TRACKS;
         let (mut corridor, reverse_displacements, displacement_flipped, displacement_posture, keep_bends) = match strategy {
+            Cascade::Local => (None, false, request.flipped, request.posture, false),
             Cascade::Walk { reverse, flipped, posture, keep_bends } => (None, reverse, flipped, posture, keep_bends),
             Cascade::Shared { .. } => {
                 let corridor = corridor::Corridor::new(self, request, &plan, &route, &queue, &pushes, strategy);
@@ -844,7 +878,22 @@ impl<'a> Search<'a> {
             let track = &chains.tracks[&source];
             let contacts = (!request.merge_same_net).then(|| chain.contacts.clone());
             let obstacles = RouteObstacles::new(&self.geometry, &overlay);
-            let path = if let Some(shared) = corridor.as_mut().filter(|_| track.layer == request.layer) {
+            let path = if matches!(strategy, Cascade::Local) {
+                match local::path(self, obstacles, request, source, incoming).await {
+                    Ok(Some(path)) => path,
+                    Ok(None) => {
+                        plan.blocker = Some(query.objects()[incoming.hit].name.clone());
+                        legal = false;
+                        break;
+                    }
+                    Err(super::walkaround::Stop::Exhausted) => {
+                        incomplete = true;
+                        legal = false;
+                        break;
+                    }
+                    Err(super::walkaround::Stop::Failed(error)) => return Err(error),
+                }
+            } else if let Some(shared) = corridor.as_mut().filter(|_| track.layer == request.layer) {
                 match shared.path(self, obstacles, request, source, incoming).await {
                     Ok(Some(path)) => path,
                     Ok(None) => {
@@ -971,6 +1020,7 @@ impl<'a> Search<'a> {
                 pushes: &mut pushes,
                 incoming: Some(incoming),
                 contact_exemptions: contacts.as_ref(),
+                original_anchors: matches!(strategy, Cascade::Local).then_some(chain.anchors.as_slice()),
                 blocker: &mut plan.blocker,
                 stats: &mut stats,
                 progress,

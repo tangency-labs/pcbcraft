@@ -29,6 +29,23 @@ use std::{collections::BTreeSet, sync::Arc};
 use uuid::Uuid;
 
 mod drag;
+
+/// Dragging existing copper has two additional placement choices beyond route planning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DragPolicy {
+    Route(Mode),
+    Stop,
+    Free,
+}
+impl DragPolicy {
+    fn router(self) -> Mode {
+        match self {
+            Self::Route(mode) => mode,
+            Self::Stop | Self::Free => Mode::Highlight,
+        }
+    }
+}
+
 use drag::{ClearanceStop, DragBoundary, DragDrop};
 mod planning;
 mod preparation;
@@ -109,6 +126,8 @@ struct SegmentDrag {
     layer: Option<String>,
     geometry: pcbcraft_engine::board::movement::TrackDrag,
     mode: Mode,
+    free: bool,
+    slide: bool,
     held: bool,
     placing: bool,
     last_clear: (i64, i64),
@@ -123,6 +142,10 @@ struct SegmentDrag {
 }
 
 impl SegmentDrag {
+    fn ends_at(&self, offset: (i64, i64)) -> Result<Vec<(Uuid, Point, Point)>, CommandError> {
+        if self.slide { self.geometry.slide(offset) } else { self.geometry.at(offset) }
+    }
+
     fn drop_offset(&mut self, wanted: (i64, i64), ready: bool, refused: bool) -> (i64, i64) {
         if self.offset == (0, 0) || ready && !self.ends.is_empty() {
             self.last_clear = self.offset;
@@ -152,8 +175,7 @@ pub(super) struct State {
     planning: planning::Planning,
     mode: Mode,
     merge_same_net: bool,
-    pub(super) drag_mode: Mode,
-    pub(super) stop_at_clearance: bool,
+    pub(super) drag_policy: DragPolicy,
     preview_target: Option<(Point, bool)>,
     snap: Option<(String, Point, RouteContact)>,
     snap_source: Option<ViewInput>,
@@ -205,8 +227,7 @@ impl Default for State {
             planning: Default::default(),
             mode: Mode::default(),
             merge_same_net: false,
-            drag_mode: Mode::Highlight,
-            stop_at_clearance: false,
+            drag_policy: DragPolicy::Route(Mode::Highlight),
             preview_target: None,
             snap: None,
             snap_source: None,
@@ -1332,23 +1353,27 @@ pub(super) fn interact(
                     return out;
                 }
             };
+            let slide = state.drag_policy == DragPolicy::Stop
+                || matches!(state.drag_policy, DragPolicy::Route(Mode::Shove | Mode::ShoveVias)) && geometry.has_sliding_corners();
             state.segment = Some(SegmentDrag {
                 source,
                 layer: active.map(str::to_owned),
                 geometry,
-                mode: state.drag_mode,
+                mode: state.drag_policy.router(),
+                free: state.drag_policy == DragPolicy::Free,
+                slide,
                 held: !drag_segment,
                 placing: false,
                 last_clear: (0, 0),
                 boundary: None,
                 drop: None,
-                stop: state.stop_at_clearance.then(|| {
+                stop: (state.drag_policy == DragPolicy::Stop).then(|| {
                     let width = tracks.iter().filter(|t| state.selected.contains(&t.id)).map(|t| t.width_nm).min().unwrap_or(DEFAULT_WIDTH_NM);
                     ClearanceStop::new(width)
                 }),
                 previous_tracks: Vec::new(),
                 previous_vias: Vec::new(),
-                anchor: camera.snap(origin, rect),
+                anchor: if slide || state.drag_policy == DragPolicy::Free { camera.unsnapped(origin, rect) } else { camera.snap(origin, rect) },
                 offset: (0, 0),
                 ends: Vec::new(),
             });
@@ -1360,7 +1385,7 @@ pub(super) fn interact(
         let offset = release.or(pointer).filter(|_| !segment.placing).map_or_else(
             || segment.stop.as_ref().map_or(segment.offset, |stop| stop.target),
             |pointer| {
-                let at = camera.snap(pointer, rect);
+                let at = if segment.free || segment.slide { camera.unsnapped(pointer, rect) } else { camera.snap(pointer, rect) };
                 (at.x_nm - segment.anchor.x_nm, at.y_nm - segment.anchor.y_nm)
             },
         );
@@ -1387,12 +1412,9 @@ pub(super) fn interact(
             }
         }
         if drop_requested {
-            if segment.stop.is_none() {
-                let preview = if offset == segment.offset {
-                    segment.ends.clone()
-                } else {
-                    segment.geometry.at(offset).unwrap_or_else(|_| segment.ends.clone())
-                };
+            if segment.stop.is_none() && !segment.free {
+                let preview =
+                    if offset == segment.offset { segment.ends.clone() } else { segment.ends_at(offset).unwrap_or_else(|_| segment.ends.clone()) };
                 segment.drop = Some(DragDrop::new(offset, preview));
             }
             segment.held = false;
@@ -1401,7 +1423,7 @@ pub(super) fn interact(
         let refusal = state.preparation.refusal();
         if segment.placing
             && (offset == segment.offset || segment.stop.as_ref().is_some_and(|stop| stop.target == offset))
-            && state.preparation.collisions.is_empty()
+            && (segment.free || state.preparation.collisions.is_empty())
             && let Some(reason) = refusal
         {
             // A lock or unsupported operation cannot be fixed by shortening this drop.
@@ -1409,7 +1431,9 @@ pub(super) fn interact(
             segment.boundary = None;
             out.error = Some(reason.to_owned());
         }
-        let offset = if let Some(stop) = &mut segment.stop {
+        let offset = if segment.free {
+            offset
+        } else if let Some(stop) = &mut segment.stop {
             stop.advance(offset, segment.offset, &segment.ends, state.preparation.ready(), refusal.is_some(), &state.preparation.collisions)
         } else {
             segment.drop_offset(offset, state.preparation.ready(), refusal.is_some())
@@ -1423,7 +1447,7 @@ pub(super) fn interact(
             segment.ends = if offset == (0, 0) {
                 Vec::new()
             } else {
-                segment.geometry.at(offset).unwrap_or_else(|error| {
+                segment.ends_at(offset).unwrap_or_else(|error| {
                     out.error = Some(error.to_string());
                     Vec::new()
                 })
@@ -1434,7 +1458,7 @@ pub(super) fn interact(
             && segment.stop.as_ref().is_none_or(|stop| stop.settled)
             && (offset == (0, 0) || !changed && state.preparation.ready());
         if commit && let Some(drop) = &mut segment.drop {
-            commit = drop.settle(ui, offset, &segment.geometry);
+            commit = drop.settle(ui, offset, &segment.geometry, segment.slide);
         }
         if segment.ends.is_empty() && offset != (0, 0) {
             segment.placing = false;
@@ -1445,7 +1469,9 @@ pub(super) fn interact(
             } else {
                 let tracks: Vec<_> = segment.ends.iter().map(|(id, start, end)| json!({"track":id,"start":start,"end":end})).collect();
                 let mut params = json!({"board":view.target.board,"tracks":tracks,"mode":segment.mode,"expected_revision":segment.source.revision});
-                if segment.mode == Mode::Highlight && segment.stop.is_none() {
+                if segment.free {
+                    params["allow_copper_collisions"] = json!(true);
+                } else if segment.mode == Mode::Highlight && segment.stop.is_none() {
                     params["allow_clearance_violations"] = json!(true);
                 }
                 let edit = Command::new(segment.source, pcbcraft_engine::RESHAPE_TRACKS, params);

@@ -63,6 +63,15 @@ fn merge(merged: &mut Point, original: Point, proposal: Point) -> Result<(), Com
 #[derive(Clone, Debug)]
 pub struct TrackDrag {
     members: Vec<(Track, Vec<Track>, [bool; 2])>,
+    corners: Vec<SlideCorner>,
+}
+
+#[derive(Clone, Debug)]
+struct SlideCorner {
+    joint: Point,
+    run: Point,
+    other: Point,
+    ends: [(Uuid, bool); 2],
 }
 
 impl TrackDrag {
@@ -90,7 +99,64 @@ impl TrackDrag {
             .collect();
         let index = members.iter().position(|(t, _, _)| t.id == grabbed).ok_or_else(|| invalid("Unknown dragged track."))?;
         members.swap(0, index);
-        Ok(Self { members })
+        let mut incidence = BTreeMap::<_, usize>::new();
+        for (track, _, _) in &members {
+            for p in [track.start, track.end] {
+                *incidence.entry((p.x_nm, p.y_nm)).or_default() += 1;
+            }
+        }
+        let mut corners = Vec::new();
+        for (track, neighbors, anchored) in &members {
+            if anchored.contains(&true) {
+                continue;
+            }
+            for (end, joint, run) in [(false, track.start, track.end), (true, track.end, track.start)] {
+                if incidence[&(joint.x_nm, joint.y_nm)] != 1 {
+                    continue;
+                }
+                let mut attached = neighbors.iter().filter(|n| n.start == joint || n.end == joint);
+                let Some(neighbor) = attached.next() else { continue };
+                if attached.next().is_some() {
+                    continue;
+                }
+                let other = if neighbor.start == joint { neighbor.end } else { neighbor.start };
+                if slide_joint(joint, run, other, (0, 0)).is_none() {
+                    continue;
+                }
+                corners.push(SlideCorner { joint, run, other, ends: [(track.id, end), (neighbor.id, neighbor.end == joint)] });
+            }
+        }
+        Ok(Self { members, corners })
+    }
+
+    /// Both sides of the selected run have stationary legs that can preserve
+    /// their direction while the selected copper slides.
+    pub fn has_sliding_corners(&self) -> bool {
+        self.corners.len() >= 2
+    }
+
+    /// Slide a connected run in a crowded channel by keeping the adjoining
+    /// straight legs on their original lines. Attached ends on pads, branches,
+    /// and near-parallel junctions retain their ordinary drag constraints.
+    pub fn slide(&self, offset: (i64, i64)) -> Result<Vec<(Uuid, Point, Point)>, CommandError> {
+        let mut ends = self.at(offset)?;
+        let indices: BTreeMap<_, _> = ends.iter().enumerate().map(|(i, t)| (t.0, i)).collect();
+        for corner in &self.corners {
+            let Some(point) = slide_joint(corner.joint, corner.run, corner.other, offset) else { continue };
+            let [(track, at_end), (neighbor, other_end)] = corner.ends;
+            let (Some(&i), Some(&j)) = (indices.get(&track), indices.get(&neighbor)) else { continue };
+            let expected = Point { x_nm: corner.joint.x_nm + offset.0, y_nm: corner.joint.y_nm + offset.1 };
+            if (if at_end { ends[i].2 } else { ends[i].1 }) != expected || (if other_end { ends[j].2 } else { ends[j].1 }) != expected {
+                continue;
+            }
+            if at_end {
+                ends[i].2 = point
+            } else {
+                ends[i].1 = point
+            }
+            if other_end { ends[j].2 = point } else { ends[j].1 = point }
+        }
+        Ok(ends)
     }
 
     /// Combine each selected segment's motion with its unselected boundary legs.
@@ -111,6 +177,23 @@ impl TrackDrag {
         selected.extend(followers.into_iter().map(|(id, (start, end))| (id, start, end)));
         Ok(selected)
     }
+}
+
+/// Intersect the offset run with the original adjoining line. Refuse
+/// nearly parallel lines whose intersection would jump far past the pointer.
+fn slide_joint(joint: Point, run: Point, neighbor: Point, offset: (i64, i64)) -> Option<Point> {
+    let direction = ((run.x_nm - joint.x_nm) as f64, (run.y_nm - joint.y_nm) as f64);
+    let side = ((neighbor.x_nm - joint.x_nm) as f64, (neighbor.y_nm - joint.y_nm) as f64);
+    let cross = |a: (f64, f64), b: (f64, f64)| a.0 * b.1 - a.1 * b.0;
+    let det = cross(side, direction);
+    if det.abs() < 0.5 * direction.0.hypot(direction.1) * side.0.hypot(side.1) || det == 0. {
+        return None;
+    }
+    let along = cross((offset.0 as f64, offset.1 as f64), direction) / det;
+    if along >= 1. {
+        return None;
+    }
+    Some(Point { x_nm: joint.x_nm + (along * side.0).round() as i64, y_nm: joint.y_nm + (along * side.1).round() as i64 })
 }
 
 impl MovePlan {

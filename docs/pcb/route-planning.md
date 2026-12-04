@@ -189,28 +189,31 @@ straight-only copper.
 
 ## Track shove
 
-Open **Layout › Route › Router Settings** to choose the policy for new routes.
-Under **Track drag policy**, choose how connected copper moves. **Highlight
-collisions** is the default. Grab a track with the mouse, or point at it and press **D**. Grabbing
+Open **Layout › Route › Router Settings**. **Routing new tracks** sets the
+policy for new routes, and **Dragging existing tracks** independently sets how
+connected copper moves. **Highlight collisions** is the default for dragging.
+Grab a track with the mouse, or point at it and press **D**. Grabbing
 a member of a connected, same-layer track selection moves the selected segments
-together and stretches the attached legs. Highlight collisions marks nearby
-copper. Segments that form a continuous forward bend can share a clearance
-envelope. Clearance warnings allow placement while the copper is still separate.
-Overlapping copper blocks placement. Shove moves eligible neighboring tracks.
-When you drop at a blocked position, the editor searches back along the drag
-for a verified position and eases the track back there. A drop with no room
-to move leaves the original copper in place.
+together and stretches the attached legs. Segments that form a continuous
+forward bend can share a clearance envelope. When the selected policy blocks
+a drop, the editor searches back along the drag for a verified position and
+eases the track back there. A drop with no room to move leaves the original
+copper in place.
 
 Router Settings apply to the current PCB pane. The panel can stay open while
 you work, either floating or docked on either side. Finish or cancel the active
 edit before changing its policy.
 
 - **Highlight collisions** marks existing tracks, pads and vias that block the
-  proposal. Overlapping copper blocks placement.
-- **Stop at clearance** keeps the track on the clear side of neighboring copper
-  as you drag. The obstacle highlights while it limits movement. Pull away to
-  keep dragging or release to place at the verified boundary. If an existing
-  gap is already below its rule, you can drag in a direction that opens it.
+  proposal. Clearance warnings allow placement while the copper is still
+  separate. Overlapping copper blocks placement.
+- **Free drag** follows the pointer off-grid and permits overlaps with other
+  copper, including shorts between nets.
+- **Stop at clearance** follows the pointer off-grid and keeps the track on the
+  clear side of neighboring copper as you drag. The obstacle highlights while
+  it limits movement. Pull away to keep dragging or release to place at the
+  verified boundary. If an existing gap is already below its rule, you can drag
+  in a direction that opens it.
 - **Walkaround** detours the proposed copper around fixed obstacles. For a drag,
   it can replace a dragged leg with a path between the same proposed endpoints.
 - **Shove** displaces eligible unlocked tracks. **Shove through vias** also lets
@@ -220,8 +223,8 @@ Release a held drag on the canvas or click to finish a **D** drag. PCBcraft
 validates that position even when the preview is still calculating. Each placement
 is one undo step. Esc cancels, and **M** translates the selection.
 
-Highlight collisions, Stop at clearance and Shove can leave pours enabled. The preview checks
-routed copper, and zone fills update from the new board revision. Walkaround
+Highlight collisions, Free drag, Stop at clearance and Shove can leave pours
+enabled. Zone fills update from the new board revision. Walkaround
 and Shove through vias require **Remove pours** on boards with zones.
 When a drag fails and the router identifies blocking copper, the canvas
 highlights that obstacle.
@@ -246,6 +249,13 @@ bends only as needed and is checked against the same clearance rules and
 protected contacts. In diagonal mode, displaced tracks can also retry with square
 turns. The solver can continue a previously displayed guide to the new cursor or
 change the incoming elbow.
+
+When a connected drag reaches another trace, Shove first tries sliding the
+struck trace's nearby legs along their existing directions. The motion comes
+from the leg that hits the neighbor, so a follower pivot at the other end of a
+selection does not determine the push. A nearby trace can move in turn. Fixed
+contacts and clearance still govern the result, and Shove tries its ordinary
+walkaround displacements when a local slide cannot clear the channel.
 
 Each candidate runs from the same head to the requested target and shares the
 original pickup, fixed gesture copper and probe budget. A previously displayed

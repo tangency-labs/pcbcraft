@@ -1206,6 +1206,52 @@ fn connected_drag_pushes_a_neighbor() {
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), after);
 }
 
+/// A diagonal drag can move nearby bends of a routed neighbor while retaining its remote return.
+#[test]
+fn connected_diagonal_drag_preserves_the_neighbors_remote_return() {
+    let mut s = board();
+    let point = |x_nm, y_nm| Point { x_nm, y_nm };
+    let source = [
+        point(109_591_197, 81_731_595),
+        point(110_250_000, 81_072_792),
+        point(110_250_000, 80_712_394),
+        point(111_812_394, 79_150_000),
+        point(114_410_000, 79_150_000),
+        point(116_135_000, 77_425_000),
+    ];
+    let neighbor = [
+        point(109_198_538, 83_278_519),
+        point(109_199_073, 83_277_984),
+        point(109_199_073, 83_087_330),
+        point(109_108_234, 82_748_315),
+        point(109_108_234, 81_217_764),
+        point(111_625_998, 78_700_000),
+        point(113_590_000, 78_700_000),
+        point(114_865_000, 77_425_000),
+    ];
+    add(&mut s, source.to_vec(), 250_000);
+    add(&mut s, neighbor.to_vec(), 250_000);
+    let track = |a, b| view(&s).tracks().iter().find(|t| t.start == a && t.end == b).unwrap().clone();
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let remote = track(neighbor[1], neighbor[2]);
+    let hit = track(neighbor[4], neighbor[5]);
+    let shift = |p: Point| point(p.x_nm - 127_000, p.y_nm - 127_000);
+    let primary = track(source[2], source[3]);
+    let tracks = json!([
+        {"track": primary.id, "start": shift(source[2]), "end": shift(source[3])},
+        {"track": track(source[1], source[2]).id, "start": source[1], "end": shift(source[2])},
+        {"track": track(source[3], source[4]).id, "start": shift(source[3]), "end": source[4]},
+    ]);
+    s.apply(crate::RESHAPE_TRACKS, &json!({"tracks":tracks,"mode":"shove","expected_revision":s.revision()})).unwrap();
+    let saved = view(&s);
+    assert!(saved.tracks().iter().any(|t| t.id == primary.id && t.start == shift(primary.start) && t.end == shift(primary.end)));
+    assert!(saved.tracks().iter().any(|t| t.id == remote.id && t.start == remote.start && t.end == remote.end));
+    assert!(saved.tracks().iter().any(|t| t.id == hit.id && (t.start != hit.start || t.end != hit.end)));
+    assert!(!query(&s).exhaustive_pairs().decisions.iter().any(|d| d.clearance_violation || d.conflicting_nets));
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+}
+
 /// A direct collision is visible to highlight mode. Walkaround moves the proposed track
 /// around the fixed via and its followers, keeping the reshaped branch attached.
 #[test]
@@ -1649,6 +1695,18 @@ fn highlight_drag_identifies_only_the_foreign_contact() {
             matches!(s.apply(crate::RESHAPE_TRACKS, &params), Err(crate::CommandError::CopperCollision { blockers }) if blockers == BTreeSet::from([obstacle.to_string()]))
         );
     }
+    let original = encode_documents(s.snapshot().unwrap()).unwrap();
+    let free = json!({"tracks":[{"track":legs[0].id,"start":foreign,"end":joint}],"mode":"highlight","allow_copper_collisions":true,"expected_revision":s.revision()});
+    let mut job = s.prepare_copper_edit(crate::RESHAPE_TRACKS, &free).unwrap();
+    while !job.step(256) {}
+    let candidate = job.take_result().unwrap().unwrap();
+    assert_eq!(candidate.drag_clearance_collisions(), &BTreeSet::from([obstacle.to_string()]));
+    s.commit_copper_edit(candidate).unwrap();
+    let board = view(&s);
+    assert_eq!(board.tracks().iter().find(|t| t.id == legs[0].id).unwrap().start, foreign);
+    assert!(board.check_design(board.effective_rules().values).counts.contains_key(&crate::board::drc::Kind::Short));
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), original);
 }
 
 /// Stacking tracks is still a collision when they already connect elsewhere.

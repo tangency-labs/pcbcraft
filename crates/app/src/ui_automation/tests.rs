@@ -992,30 +992,47 @@ fn an_overlay_cancels_a_coordinate_press_only_if_it_covers_the_target() {
     }
 }
 
-/// The router-assisted drag setting has a named target and toggles without editing the board.
+/// Routing and dragging can select different policies through the shared menus in either theme.
 #[test]
-fn named_direct_track_drag_setting_uses_router_controls() {
-    for theme in [crate::ThemeChoice::Dark, crate::ThemeChoice::Light] {
-        let mut h = ready_board();
-        h.state_mut().preferences.theme = theme;
-        let state = &mut h.state_mut().views.active.board;
-        state.router_settings_open = true;
-        assert_eq!(state.tracks.drag_mode, pcbcraft_engine::board::route::Mode::Highlight);
-        h.run();
-        let revision = h.state().session.revision();
-        let name = "router:track_drag_policy";
-        let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":name})).unwrap();
-        assert!(handles["handles"].as_array().unwrap().iter().any(|target| target["name"] == name && target["enabled"] == true));
-        let at = command(&mut h, "ui.at", json!({"window":0,"handle":name})).unwrap();
-        command(&mut h, "ui.click", json!({"window":0,"target":{"handle":name},"layout":at["layout"]})).unwrap();
-        assert_eq!(finish(&mut h)["state"], "completed");
-        h.run();
-        let option = "router:track_drag_policy:stop_at_clearance";
-        let at = command(&mut h, "ui.at", json!({"window":0,"handle":option})).unwrap();
-        command(&mut h, "ui.click", json!({"window":0,"target":{"handle":option},"layout":at["layout"]})).unwrap();
-        assert_eq!(finish(&mut h)["state"], "completed");
-        assert!(h.state().views.active.board.tracks.stop_at_clearance);
-        assert_eq!(h.state().session.revision(), revision);
+fn named_router_settings_keep_routing_and_dragging_independent() {
+    use crate::board_tracks::DragPolicy;
+    use pcbcraft_chrome::workspace::panels::Position;
+    use pcbcraft_engine::board::route::Mode;
+    let combo_box = egui::accesskit::Role::ComboBox;
+
+    for theme in ["dark", "light"] {
+        for position in [Position::Floating, Position::Right] {
+            let mut h = ready_board();
+            let ctx = h.ctx.clone();
+            h.state_mut().run_window_command(&ctx, "app.set_preferences", &json!({"theme":theme})).unwrap();
+            let view = &mut h.state_mut().views.active;
+            view.panels[crate::workspace_panels::ROUTER].set_position(position, None);
+            view.board.tracks.select_mode(Mode::Walkaround);
+            assert_eq!(view.board.tracks.drag_policy, DragPolicy::Route(Mode::Highlight));
+            h.run();
+            click_handle(&mut h, "tab:Layout");
+            click_handle(&mut h, "toolbar:Route:menu");
+            click_handle(&mut h, "toolbar:Route:menu:Router Settings");
+            let revision = h.state().session.revision();
+            assert_eq!(h.get_by_role_and_label(combo_box, "Routing new tracks").value().as_deref(), Some("Walkaround"));
+            assert_eq!(h.get_by_role_and_label(combo_box, "Dragging existing tracks").value().as_deref(), Some("Highlight collisions"));
+
+            click_handle(&mut h, "router:new_track_policy");
+            click_handle(&mut h, "router:new_track_policy:shove");
+            assert_eq!(h.state().views.active.board.tracks.policy().0, Mode::Shove);
+            assert_eq!(h.state().views.active.board.tracks.drag_policy, DragPolicy::Route(Mode::Highlight));
+
+            click_handle(&mut h, "router:track_drag_policy");
+            click_handle(&mut h, "router:track_drag_policy:free");
+            assert_eq!(h.state().views.active.board.tracks.drag_policy, DragPolicy::Free);
+            click_handle(&mut h, "router:track_drag_policy");
+            click_handle(&mut h, "router:track_drag_policy:stop_at_clearance");
+            assert_eq!(h.state().views.active.board.tracks.drag_policy, DragPolicy::Stop);
+            assert_eq!(h.state().views.active.board.tracks.policy().0, Mode::Shove);
+            assert_eq!(h.get_by_role_and_label(combo_box, "Routing new tracks").value().as_deref(), Some("Shove"));
+            assert_eq!(h.get_by_role_and_label(combo_box, "Dragging existing tracks").value().as_deref(), Some("Stop at clearance"));
+            assert_eq!(h.state().session.revision(), revision);
+        }
     }
 }
 

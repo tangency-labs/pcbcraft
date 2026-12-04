@@ -37,7 +37,7 @@ impl DragDrop {
         Self { from, started: None, preview }
     }
 
-    pub(super) fn settle(&mut self, ui: &egui::Ui, landing: Offset, geometry: &TrackDrag) -> bool {
+    pub(super) fn settle(&mut self, ui: &egui::Ui, landing: Offset, geometry: &TrackDrag, slide: bool) -> bool {
         if landing == self.from {
             return true;
         }
@@ -49,7 +49,7 @@ impl DragDrop {
         }
         let t = 1. - (1. - (now - start) / duration).powi(3);
         let at = interpolate(self.from, landing, t);
-        if let Ok(ends) = geometry.at(at) {
+        if let Ok(ends) = if slide { geometry.slide(at) } else { geometry.at(at) } {
             self.preview = ends;
         }
         ui.ctx().request_repaint();
@@ -103,18 +103,27 @@ impl ClearanceStop {
         }
         let retarget = target != self.target;
         if retarget {
+            let forward = ((candidate.0 - self.clear.0) as f64) * ((target.0 - self.clear.0) as f64)
+                + ((candidate.1 - self.clear.1) as f64) * ((target.1 - self.clear.1) as f64)
+                > 0.;
             self.target = target;
             self.settled = false;
+            // Keep an in-flight step when it still approaches the new pointer.
+            // Replacing it on each mouse event starves long validations.
+            if !ready && !refused && candidate != self.clear && forward {
+                return candidate;
+            }
             self.boundary = None;
         } else if self.settled {
             return self.clear;
-        } else if refused {
+        }
+        if !retarget && refused {
             if collisions.is_empty() {
                 return candidate;
             }
             self.blockers.clone_from(collisions);
             self.boundary.get_or_insert(DragBoundary { blocked: candidate, remaining: 8 }).blocked = candidate;
-        } else if !ready && candidate != (0, 0) {
+        } else if !retarget && !ready && candidate != (0, 0) {
             return candidate;
         }
         if let Some(boundary) = &mut self.boundary {
@@ -135,5 +144,21 @@ impl ClearanceStop {
         }
         let distance = ((target.0 - self.clear.0) as f64).hypot((target.1 - self.clear.1) as f64);
         if distance <= self.step_nm { target } else { interpolate(self.clear, target, self.step_nm / distance) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pending_clearance_step_survives_pointer_motion_and_can_reverse() {
+        let mut stop = ClearanceStop::new(250_000);
+        let hits = BTreeSet::new();
+        let candidate = stop.advance((800_000, 0), (0, 0), &[], false, false, &hits);
+        assert_eq!(candidate, (125_000, 0));
+        for y in [100, 200, 300] {
+            assert_eq!(stop.advance((800_000, y), candidate, &[], false, false, &hits), candidate);
+        }
+        assert_eq!(stop.advance((-300_000, 0), candidate, &[], false, false, &hits), (-125_000, 0));
     }
 }

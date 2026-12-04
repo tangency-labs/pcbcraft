@@ -3800,7 +3800,7 @@ fn finish_track_menu_commits_the_open_leg_and_its_via_move() {
 #[test]
 fn shove_drag_previews_connected_ends_and_publishes_the_neighbor() {
     let mut h = routable();
-    h.state_mut().views.active.board.tracks.drag_mode = pcbcraft_engine::board::route::Mode::Shove;
+    h.state_mut().views.active.board.tracks.drag_policy = crate::board_tracks::DragPolicy::Route(pcbcraft_engine::board::route::Mode::Shove);
     let p = |x, y| Point { x_nm: x, y_nm: y };
     let joint = p(2_540_000, -5_080_000);
     let pinned = p(2_540_000, -2_540_000);
@@ -3895,11 +3895,13 @@ fn router_settings_govern_held_track_drags() {
         assert!(h.state().views.active.board.router_settings_open);
         assert!(matches!(h.state().dialog, Dialog::None));
         if mode != Mode::Walkaround {
-            click(&mut h, "Router policy");
+            h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Routing new tracks").click();
+            h.run();
             click(&mut h, policy);
         }
         if mode != Mode::Highlight {
-            click(&mut h, "Track drag policy");
+            h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Dragging existing tracks").click();
+            h.run();
             click(&mut h, policy);
         }
         click(&mut h, "Router Settings position");
@@ -4029,7 +4031,7 @@ fn held_track_drag_validates_the_release_position() {
     let p = |x_nm, y_nm| Point { x_nm, y_nm };
     for validated in [false, true] {
         let mut h = routable();
-        h.state_mut().views.active.board.tracks.drag_mode = pcbcraft_engine::board::route::Mode::Walkaround;
+        h.state_mut().views.active.board.tracks.drag_policy = crate::board_tracks::DragPolicy::Route(pcbcraft_engine::board::route::Mode::Walkaround);
         let start = p(2_540_000, -5_080_000);
         let end = p(7_620_000, -5_080_000);
         add_track(&mut h, start, end);
@@ -4066,7 +4068,7 @@ fn held_track_drag_validates_the_release_position() {
 #[test]
 fn connected_track_drags_work_after_removing_pours() {
     let mut h = routable();
-    h.state_mut().views.active.board.tracks.drag_mode = pcbcraft_engine::board::route::Mode::Walkaround;
+    h.state_mut().views.active.board.tracks.drag_policy = crate::board_tracks::DragPolicy::Route(pcbcraft_engine::board::route::Mode::Walkaround);
     let p = |x_nm, y_nm| Point { x_nm, y_nm };
     let joint = p(2_540_000, -5_080_000);
     let fixed = p(2_540_000, -2_540_000);
@@ -4142,7 +4144,10 @@ fn direct_track_drag_accepts_clearance_by_default() {
     let blocker_end = p(6_300_000, -7_920_000);
     add_track(&mut h, p(4_200_000, -7_920_000), blocker_end);
     let original = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
-    assert_eq!(h.state().views.active.board.tracks.drag_mode, pcbcraft_engine::board::route::Mode::Highlight);
+    assert_eq!(
+        h.state().views.active.board.tracks.drag_policy,
+        crate::board_tracks::DragPolicy::Route(pcbcraft_engine::board::route::Mode::Highlight)
+    );
     assert_eq!(h.state().views.active.board.tracks.policy().0, pcbcraft_engine::board::route::Mode::Walkaround);
     let pickup = p(5_080_000, -5_080_000);
     let preview = p(pickup.x_nm, -7_620_000);
@@ -4210,6 +4215,66 @@ fn track_drag_keeps_its_via_endpoint_anchored() {
     assert_eq!((leg.start, leg.end), (fixed, p(end.x_nm, -6_350_000)));
 }
 
+/// A fine diagonal slide preserves the horizontal and vertical legs at its ends,
+/// including movements smaller than the display grid. Free drag can deliberately
+/// land on other copper with its exact preview and leaves both source IDs intact.
+#[test]
+fn clearance_slide_and_free_drag_follow_subgrid_pointer_motion() {
+    use crate::board_tracks::DragPolicy;
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    for policy in [DragPolicy::Stop, DragPolicy::Free] {
+        let mut h = routable();
+        let left = p(2_540_000, -5_080_000);
+        let right = p(5_080_000, -7_620_000);
+        let segment = add_track(&mut h, left, right);
+        let vertical = add_track(&mut h, p(left.x_nm, -2_540_000), left);
+        let horizontal = add_track(&mut h, right, p(7_620_000, right.y_nm));
+        let rail = add_track(&mut h, p(left.x_nm + 1_100_000, left.y_nm - 500_000), p(right.x_nm + 100_000, right.y_nm + 500_000));
+        let revision = h.state().session.revision();
+        let original = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+        h.state_mut().views.active.board.tracks.drag_policy = policy;
+        let pickup = p(3_810_000, -6_350_000);
+        h.hover_at(at(&h, pickup));
+        h.run();
+        h.key_press(Key::D);
+        h.run();
+        let dx = if policy == DragPolicy::Stop { -66_000 } else { 597_000 };
+        let target = p(pickup.x_nm + dx, pickup.y_nm);
+        h.hover_at(at(&h, target));
+        h.run_steps(240);
+        let state = &h.state().views.active.board.tracks;
+        let ends = state.displayed_drag_ends().to_vec();
+        let primary = ends.iter().find(|e| e.0 == segment).unwrap_or_else(|| {
+            panic!(
+                "missing {policy:?} preview, selected={:?}, status={:?}, message={:?}, ends={ends:?}",
+                state.selected,
+                state.preparation_status(),
+                h.state().message
+            )
+        });
+        if policy == DragPolicy::Stop {
+            assert_eq!((primary.1.x_nm, primary.2.y_nm), (left.x_nm, right.y_nm));
+            assert!((primary.2.x_nm - right.x_nm - dx).abs() < 100);
+        } else {
+            assert!((primary.1.x_nm - left.x_nm - dx).abs() < 100);
+            assert!(state.routing_collisions().is_some_and(|hit| hit.contains(&rail.to_string())));
+        }
+        click_route_with_modifiers(&mut h, target, Modifiers::NONE);
+        h.run_steps(240);
+        assert_eq!(h.state().session.revision(), revision + 1, "{:?}", h.state().message);
+        let copper = tracks(&h);
+        for (id, start, end) in ends {
+            let t = copper.iter().find(|t| t.id == id).unwrap();
+            assert_eq!((t.start, t.end), (start, end));
+        }
+        for id in [vertical, horizontal, rail] {
+            assert!(copper.iter().any(|t| t.id == id));
+        }
+        h.state_mut().run("edit.undo", &json!({}));
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), original);
+    }
+}
+
 /// A held grab and D both move the selected run, stretch its unselected tail,
 /// and apply the chosen collision policy to copper under the second segment.
 #[test]
@@ -4237,8 +4302,7 @@ fn connected_multisegment_track_drag_uses_the_selected_policy() {
         let revision = h.state().session.revision();
         let state = &mut h.state_mut().views.active.board.tracks;
         state.selected = std::collections::BTreeSet::from([a, b]);
-        state.drag_mode = mode;
-        state.stop_at_clearance = stop;
+        state.drag_policy = if stop { crate::board_tracks::DragPolicy::Stop } else { crate::board_tracks::DragPolicy::Route(mode) };
         let press = at(&h, p(3_810_000, from));
         let pointer_y = if stop { to - 1_270_000 } else { to };
         let drop = at(&h, p(3_810_000, pointer_y));

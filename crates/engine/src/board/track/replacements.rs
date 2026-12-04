@@ -146,7 +146,9 @@ pub(super) struct Validation {
     final_displaced: Vec<bool>,
     collisions: Option<BTreeSet<String>>,
     direct_drag: bool,
+    track_drag: bool,
     allow_clearance: bool,
+    allow_overlap: bool,
     clearance_collisions: BTreeSet<String>,
     blocked_candidate: bool,
     merge_same_net: bool,
@@ -175,9 +177,11 @@ impl Validation {
         let dragged: Vec<Ends> = params.get("tracks").map(|_| param(params, "tracks")).transpose()?.unwrap_or_default();
         let drag_ends = dragged.iter().map(|row| (row.track.to_string(), [row.start, row.end])).collect();
         let mut joints: BTreeSet<_> = dragged.iter().map(|row| row.track).chain(moves.iter().map(|m| m.via)).collect();
-        let allow_clearance = params["allow_clearance_violations"].as_bool() == Some(true);
+        let allow_overlap = params["allow_copper_collisions"].as_bool() == Some(true);
+        let allow_clearance = allow_overlap || params["allow_clearance_violations"].as_bool() == Some(true);
         let direct_drag = params["mode"] == "highlight" && !dragged.is_empty() && moves.is_empty();
-        if !joints.is_empty() && !direct_drag && !(params["mode"] == "shove" && !dragged.is_empty() && moves.is_empty()) {
+        let track_drag = direct_drag || params["mode"] == "shove" && !dragged.is_empty() && moves.is_empty();
+        if !joints.is_empty() && !track_drag {
             crate::board::route::check_joint_drag_pours(view)?;
         }
         let mut chain_paths = changes.tracks.clone();
@@ -244,7 +248,9 @@ impl Validation {
             final_displaced: Vec::new(),
             collisions: None,
             direct_drag,
+            track_drag,
             allow_clearance,
+            allow_overlap,
             clearance_collisions: BTreeSet::new(),
             blocked_candidate: false,
             merge_same_net: params.get("merge_same_net").and_then(Value::as_bool).unwrap_or(false),
@@ -330,7 +336,9 @@ impl Validation {
                                     && matches!((a.intended_nets.as_slice(), b.intended_nets.as_slice()), ([left], [right]) if left != right)
                             });
                         if !kept && !separates_short {
-                            if let Some(blockers) = &mut self.collisions {
+                            if self.direct_drag
+                                && let Some(blockers) = &mut self.collisions
+                            {
                                 blockers.insert(other.name.clone());
                                 continue;
                             }
@@ -377,7 +385,7 @@ impl Validation {
                 let needs_clearance = decision.gap_nm < decision.clearance_nm as f64 || joint_contact;
                 // Resolve run membership only when two separate strokes on the
                 // original island are actually within clearance of each other.
-                if self.direct_drag
+                if self.track_drag
                     && same_island
                     && needs_clearance
                     && !decision.touches
@@ -408,13 +416,13 @@ impl Validation {
                 } else {
                     // Probe intent includes every net the candidate touches. A hit
                     // elsewhere must not blame this unchanged, proven same-net joint.
-                    let retained_contact = self.direct_drag && exempt && same_island && same_net;
+                    let retained_contact = self.track_drag && exempt && same_island && same_net;
                     (decision.conflicting_nets && !retained_contact)
                         || (other.mechanical && (decision.clearance_violation || joint_contact))
                         || (!exempt && needs_clearance)
                 };
                 if violates {
-                    if !tie_bridge && !other.mechanical && !decision.touches && !decision.conflicting_nets {
+                    if !tie_bridge && !other.mechanical && (self.allow_overlap || !decision.touches && !decision.conflicting_nets) {
                         if self.allow_clearance {
                             if let Some(original) = self.final_origins[decision.second] {
                                 self.clearance_collisions.insert(source.objects()[original].name.clone());
@@ -422,7 +430,7 @@ impl Validation {
                             continue;
                         }
                         // Allow working out of an existing tight gap one grid step at a time.
-                        if self.direct_drag
+                        if self.track_drag
                             && self.final_origins[index].zip(self.final_origins[decision.second]).is_some_and(|(a, b)| {
                                 let original = source.objects()[a].contour.gap(&source.objects()[b].contour);
                                 original > f64::MIN_POSITIVE && decision.gap_nm >= original && original < decision.clearance_nm as f64
@@ -488,7 +496,7 @@ impl Validation {
             (None, Some(original)) => return self.preserves_pickup(source, original, shape_b, shape_a, clearance),
             (None, None) => return false,
         };
-        if self.direct_drag
+        if self.track_drag
             && !shape_a.touches(shape_b)
             && self.chains.as_ref().is_some_and(|chains| {
                 chains.same_corner(old_a, old_b, |i| {
@@ -537,7 +545,7 @@ impl Validation {
     fn retains_joint(&self, old_a: &Object, old_b: &Object, a: &Object, b: &Object, clearance: f64) -> bool {
         // At an end-to-end joint, the copper disks at the corner already overlap.
         // A leg can pivot away from its stationary continuation without detaching it.
-        if self.direct_drag
+        if self.track_drag
             && let (Some(old_first), Some(old_second), Some(first), Some(second)) =
                 (old_a.contour.track_centerline(), old_b.contour.track_centerline(), a.contour.track_centerline(), b.contour.track_centerline())
         {
