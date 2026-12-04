@@ -93,6 +93,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::class_rules::ROUTE_RULES
             | board::power::TRACK_CAPACITY
             | board::power::VOLTAGE_DROP
+            | board::power::VOLTAGE_DROP_CONTEXT
             | board::route::PLAN_ROUTE
             | board::fill::INSPECT_FILL
             | CHECK_DESIGN
