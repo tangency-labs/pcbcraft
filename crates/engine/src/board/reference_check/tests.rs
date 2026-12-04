@@ -12,7 +12,7 @@ use crate::{
     persistence::encode_documents,
 };
 
-mod mechanical;
+pub(super) mod mechanical;
 
 const PROFILE: Uuid = Uuid::from_u128(0x2301);
 

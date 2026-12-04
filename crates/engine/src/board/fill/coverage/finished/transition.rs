@@ -57,7 +57,8 @@ pub(in crate::board) struct LocalMaterial<'a> {
     stock: Regions,
     plated: Vec<Contour>,
     plated_owners: Vec<String>,
-    recesses: Vec<Contour>,
+    recesses: Vec<RecessCut>,
+    stack: OnceCell<Result<NpthStack, String>>,
     canceled: &'a AtomicBool,
 }
 
@@ -74,13 +75,13 @@ impl<'a> LocalMaterial<'a> {
             plated.push(opening.contour());
             plated_owners.push(opening.object);
         }
-        for recess in view.machined_recesses() {
+        let plated_recesses = view.machined_recesses_for(Some(true)).map(|recess| (recess, false));
+        let non_plated_recesses = view.machined_recesses_for(Some(false)).map(|recess| (recess, true));
+        for (recess, non_plated) in plated_recesses.chain(non_plated_recesses) {
             budget.sample()?;
-            if let Some(diameter) = recess.diameter_at_depth(0, 0) {
-                recesses.push(Contour::capsule(recess.center, recess.center, diameter as f64 / 2.));
-            }
+            recesses.extend(RecessCut::new(recess, non_plated));
         }
-        Ok(Self { view, geometry, stock, plated, plated_owners, recesses, canceled })
+        Ok(Self { view, geometry, stock, plated, plated_owners, recesses, stack: OnceCell::new(), canceled })
     }
 
     /// Discover local contacts in the ordinary copper model before applying caller reference choices.
@@ -230,11 +231,13 @@ impl<'a> LocalMaterial<'a> {
         } else {
             budget.boolean(retained, &self.stock, Operation::Intersection)?
         };
-        for mouth in &self.recesses {
+        for cut in &self.recesses {
             budget.sample()?;
-            if near(envelope, mouth.bounds()) {
+            if near(envelope, cut.mouth.bounds()) {
                 budget.scan()?;
-                if !matches!(contact(&result, &contour_region(mouth)?, budget)?, Contact::Separated { .. }) {
+                if let Some(local) = cut.secondary_on(self.view, layer, &self.stack)
+                    && !matches!(contact(&result, &contour_region(&local)?, budget)?, Contact::Separated { .. })
+                {
                     return Err(unsupported("A secondary recess may affect the finished reference-zone piece."));
                 }
             }
@@ -286,9 +289,9 @@ impl<'a> LocalMaterial<'a> {
                 ensure_cut_separate(envelope, &disk, hole, budget)?;
             }
         }
-        for mouth in &self.recesses {
+        for cut in &self.recesses {
             budget.sample()?;
-            ensure_cut_separate(envelope, &disk, mouth, budget)?;
+            ensure_cut_separate(envelope, &disk, &cut.mouth, budget)?;
         }
         for &layer in &self.geometry.items[node].layers {
             for opening in self.geometry.mechanical_candidates(envelope, &[layer], cuts::BOUND_RESERVE_NM) {

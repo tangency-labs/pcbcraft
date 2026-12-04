@@ -195,6 +195,82 @@ fn separate_direct_witness_from_full_projection_and_global_connectivity() {
     assert_eq!(fixture.run()["return_contact"]["status"], "direct_both");
 }
 
+/// An independent front counterbore above the inner zone must not hide its local contact.
+/// A shallow mouth that can interfere with the nominated via itself still prevents proof.
+#[test]
+fn shallow_npth_recess_does_not_hide_inner_return_contact() {
+    use crate::board::reference_check::tests::mechanical::place_opening;
+    use crate::board::{
+        definition::{CircularNpth, USER_ARTWORK_FORMAT, basic_components},
+        post_machining::Operation,
+        user_artwork::LocalSide,
+    };
+    use crate::persistence::encode_documents;
+    use crate::schematic::Point;
+
+    let mut fixture = fixture();
+    let board = view(&fixture.session).target.board;
+    let mut setup = json!(view(&fixture.session).setup().unwrap());
+    for stratum in setup["stackup"]["strata"].as_array_mut().unwrap() {
+        stratum["thickness_nm"] = json!(if stratum["kind"] == "copper" { 35_000 } else { 450_000 });
+    }
+    edit(&mut fixture.session, "pcb.set_board_setup", json!({"board":board,"setup":setup}));
+    fixture.refill();
+    let baseline = fixture.run();
+    assert_eq!(baseline["return_contact"]["status"], "direct_both", "{baseline:#}");
+
+    let mut definition = (*basic_components("resistor-0402").unwrap()).clone();
+    definition.format = USER_ARTWORK_FORMAT.into();
+    definition.library = "transition-shallow-recess".into();
+    definition.non_plated_holes.push(CircularNpth {
+        center: Point { x_nm: 0, y_nm: -1_240_000 },
+        diameter_nm: 180_000,
+        machining: vec![Operation::Counterbore { side: LocalSide::Mounting, diameter_nm: 900_000, depth_nm: 200_000 }],
+    });
+    let footprint = place_opening(&mut fixture.session, &definition, 10_000_000, 12_740_000);
+    fixture.refill();
+    let captured = view(&fixture.session);
+    let recess = captured.machined_recesses().next().unwrap();
+    assert_eq!(recess.center, Point { x_nm: 10_000_000, y_nm: 11_500_000 });
+    let (fill_generation, fill) = captured.completed_zone_fill().unwrap();
+    let retained = &fill.zones.iter().find(|zone| zone.layer == fixture.layers[1]).unwrap().islands;
+    assert_eq!(retained.len(), 1);
+    // At +420 µm: inside the virtual Ø900 µm mouth, outside Ø180 µm pilot plus 300 µm clearance.
+    assert!(retained[0].region.signed_point_margin_nm([10_420_000., 11_500_000.]).unwrap().unwrap() < 0.);
+    let shallow = fixture.run();
+    assert_eq!(shallow["fill_generation"], json!(fill_generation));
+    assert_eq!(shallow["topology"], baseline["topology"]);
+    assert_eq!(shallow["legs"], baseline["legs"]);
+    assert_eq!(shallow["return_contact"], baseline["return_contact"], "the wider tool only cuts above the reference layers");
+    let before = encode_documents(fixture.session.snapshot().unwrap()).unwrap();
+    // Move only the first inner layer into reach (35 µm copper + 100 µm laminate).
+    // The same physical recess must now remove the measured point on that layer.
+    setup["stackup"]["strata"][1]["thickness_nm"] = json!(100_000);
+    edit(&mut fixture.session, "pcb.set_board_setup", json!({"board":board,"setup":setup}));
+    fixture.refill();
+    let (_, deeper) = view(&fixture.session).completed_zone_fill().unwrap();
+    let inner = &deeper.zones.iter().find(|zone| zone.layer == fixture.layers[1]).unwrap().islands;
+    assert_eq!(inner.len(), 1);
+    assert!(inner[0].region.signed_point_margin_nm([10_420_000., 11_500_000.]).unwrap().unwrap() > 0.);
+    assert_eq!(fixture.run()["return_contact"], shallow["return_contact"], "the actual cut is remote from the two contacts");
+    fixture.session.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(fixture.session.snapshot().unwrap()).unwrap(), before);
+    edit(
+        &mut fixture.session,
+        "pcb.set_footprint_transform",
+        json!({"board":board,"footprint":footprint,"x_nm":15_000_000,"y_nm":13_390_000,"rotation":0,"side":"front"}),
+    );
+    fixture.refill();
+    let near = fixture.run();
+    assert_eq!(near["topology"], baseline["topology"]);
+    assert_eq!(near["return_contact"]["code"], "return_via_ineligible", "{near:#}");
+    assert!(near["return_contact"]["reason"].as_str().unwrap().contains("secondary recess"));
+    fixture.session.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(fixture.session.snapshot().unwrap()).unwrap(), before);
+    fixture.refill();
+    assert_eq!(fixture.run()["return_contact"], shallow["return_contact"]);
+}
+
 /// A stock cut can enter the empty corner of a via's bounding box without clipping its land.
 /// Keep the checked local evidence in that case, but refuse a real cut through the land.
 #[test]

@@ -12,7 +12,7 @@ use crate::{
 use serde_json::json;
 
 /// Load a validated native SMD package, accept its schematic component, and place it.
-fn place_opening(s: &mut Session, definition: &FootprintDefinition, x_nm: i64, y_nm: i64) -> String {
+pub(in crate::board::reference_check) fn place_opening(s: &mut Session, definition: &FootprintDefinition, x_nm: i64, y_nm: i64) -> String {
     let board = view(s).target.board;
     let manifest =
         json!({"format":crate::library::LIBRARY_FORMAT,"id":definition.library,"name":"Reference NPTH fixture","license":definition.license});

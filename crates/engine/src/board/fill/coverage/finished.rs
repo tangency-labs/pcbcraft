@@ -2,7 +2,7 @@
 use super::*;
 use crate::board::{
     clearance::{BoardGeometry, Cached, GeometryCache, index::Tree},
-    post_machining::NpthStack,
+    post_machining::{NpthStack, ResolvedRecess},
     reference_intent::ReferenceTarget,
     view::BoardView,
     work::Source,
@@ -73,6 +73,34 @@ struct Projection<'a> {
     region: &'a Regions,
 }
 
+/// Preserve the full mouth for through-contact and inherited ownership, but resolve the
+/// widest possible section of a non-plated recess for a specific planar copper layer.
+struct RecessCut {
+    mouth: Contour,
+    recess: ResolvedRecess,
+    non_plated: bool,
+}
+
+impl RecessCut {
+    /// Capture the authored mouth without requiring physical stack depth.
+    fn new(recess: ResolvedRecess, non_plated: bool) -> Option<Self> {
+        let diameter = recess.diameter_at_depth(0, 0)?;
+        Some(Self { mouth: Contour::capsule(recess.center, recess.center, diameter as f64 / 2.), recess, non_plated })
+    }
+
+    /// Return no secondary cut when the shared stack model proves only the pilot reaches
+    /// this layer. Missing depth and plated mouths remain conservative.
+    fn secondary_on(&self, view: BoardView<'_>, layer: Uuid, stack: &OnceCell<Result<NpthStack, String>>) -> Option<Contour> {
+        if self.non_plated
+            && let Ok(stack) = stack.get_or_init(|| NpthStack::capture(view))
+            && let Some(width) = stack.recess_width_on(self.recess, layer)
+        {
+            return (width > self.recess.pilot_nm).then(|| Contour::capsule(self.recess.center, self.recess.center, width as f64 / 2.));
+        }
+        Some(self.mouth.clone())
+    }
+}
+
 /// Clip stock and all openings independently of copper ownership. Each disjoint physical cut
 /// contributes its own deficit witness. Only query ordinary copper if enclosing retained zones
 /// leave a residual in the stock outside every bore. If ordinary candidate collection hits
@@ -105,27 +133,14 @@ fn prove(
         let non_plated_recesses = view.machined_recesses_for(Some(false)).map(|recess| (recess, true));
         for (recess, non_plated) in plated_recesses.chain(non_plated_recesses) {
             budget.sample()?;
-            if let Some(diameter) = recess.diameter_at_depth(0, 0) {
-                let mouth = Contour::capsule(recess.center, recess.center, diameter as f64 / 2.);
-                if near(mouth.bounds(), envelope) {
-                    let on_layer = non_plated
-                        .then(|| stack.get_or_init(|| NpthStack::capture(view)).as_ref().ok())
-                        .flatten()
-                        .and_then(|stack| stack.recess_width_on(recess, reference.layer))
-                        .unwrap_or(diameter);
-                    if on_layer > recess.pilot_nm
-                        && !budget
-                            .boolean(
-                                &inside,
-                                &contour_region(&Contour::capsule(recess.center, recess.center, on_layer as f64 / 2.))?,
-                                Operation::Intersection,
-                            )?
-                            .is_empty()
-                    {
-                        return Err(Stop::Unavailable("Finished-material coverage cannot resolve a secondary recess in this projection.".into()));
-                    }
+            if let Some(cut) = RecessCut::new(recess, non_plated) {
+                if near(cut.mouth.bounds(), envelope)
+                    && let Some(local) = cut.secondary_on(view, reference.layer, &stack)
+                    && !budget.boolean(&inside, &contour_region(&local)?, Operation::Intersection)?.is_empty()
+                {
+                    return Err(Stop::Unavailable("Finished-material coverage cannot resolve a secondary recess in this projection.".into()));
                 }
-                recesses.push(mouth);
+                recesses.push(cut);
             }
         }
         // Pad drills and slots span all copper strata, even where their positive land is omitted.
@@ -360,7 +375,7 @@ struct Ownership<'a> {
     stock: &'a Regions,
     plated: &'a [Contour],
     plated_owners: &'a [String],
-    recesses: &'a [Contour],
+    recesses: &'a [RecessCut],
     geometry: &'a BoardGeometry,
     view: BoardView<'a>,
     certified_groups: BTreeMap<usize, GroupCertificate>,
@@ -415,9 +430,9 @@ impl Ownership<'_> {
             let envelope = item.contour.bounds();
             let proxy = barrel_only(self.geometry, node);
             let cut_tolerance = if proxy { TOLERANCE_NM } else { 0. };
-            for mouth in self.recesses {
+            for cut in self.recesses {
                 budget.scan()?;
-                if near(envelope, mouth.bounds()) && item.contour.gap(mouth) <= cut_tolerance {
+                if near(envelope, cut.mouth.bounds()) && item.contour.gap(&cut.mouth) <= cut_tolerance {
                     return Ok(false);
                 }
             }
