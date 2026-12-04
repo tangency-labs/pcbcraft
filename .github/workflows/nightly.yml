@@ -18,7 +18,6 @@ jobs:
     with:
       artifact-prefix: pcbcraft-nightly-${{ github.sha }}
       nightly: true
-      use-blacksmith: true
 
   nightly-release:
     name: Publish Nightly prerelease
