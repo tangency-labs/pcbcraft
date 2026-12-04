@@ -217,7 +217,7 @@ labels. Draft PRs skip CI. Ordinary code PR pushes receive repository checks and
 a quick compile; after review, `approved-for-ci` enables affected native packages
 and their dependents. Passing selected checks report success without an approval
 error. Windows, browser packaging, WASI, doctests and the opt-in harness are
-deferred to main, merge groups, nightly and manual runs. Manifest/lockfile changes
+deferred to main, merge groups and manual CI runs. Manifest/lockfile changes
 still select dependency checks on PRs. Because this repository has no merge queue,
 a green PR does not establish full platform qualification before merge.
 

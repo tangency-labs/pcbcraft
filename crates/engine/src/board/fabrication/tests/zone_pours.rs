@@ -619,6 +619,20 @@ fn the_design_check_reports_a_pour_export_would_refuse() {
     assert!(findings[0].message.contains("1 µm") && findings[0].message.contains(" mm: "), "{}", findings[0].message);
     assert!(s.export_fabrication(&json!({})).is_err());
 
+    // Both the native checker and the browser worker must use the same captured fill.
+    for browser_worker in [false, true] {
+        let mut job = s.design_check_job(&json!({})).unwrap();
+        if browser_worker {
+            let request = job.browser_zone_request().unwrap().unwrap();
+            let response = crate::board::fill::worker::execute(&request);
+            job.accept_browser_zones(&response).unwrap();
+        }
+        while !job.step(256) {}
+        let actual: Vec<_> =
+            job.take_report().unwrap().violations.into_iter().filter(|finding| finding.kind == crate::board::drc::Kind::ZoneFabrication).collect();
+        assert_eq!(json!(actual), json!(findings), "browser_worker={browser_worker}");
+    }
+
     let (wide, ..) = strip_board(50_000);
     assert!(fabrication_findings(&wide).is_empty());
     assert!(wide.export_fabrication(&json!({})).is_ok());

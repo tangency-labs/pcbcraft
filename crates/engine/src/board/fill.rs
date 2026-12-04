@@ -20,11 +20,13 @@ use uuid::Uuid;
 mod arcs;
 mod cache;
 mod cuts;
+pub(crate) mod inspect;
 pub(crate) mod reference;
 mod templates;
 pub mod worker;
-pub(crate) use cache::Cache;
+pub(super) use cache::CheckerFill;
 pub use cache::FillJob;
+pub(crate) use cache::{Cache, SlotStamp};
 use cuts::{Cuts, near};
 use templates::{Keepout, Memo, Thermal};
 
@@ -46,7 +48,7 @@ pub const UNFILL_ZONES: &str = "pcb.unfill_zones";
 pub const INSPECT_FILL: &str = "pcb.inspect_zone_fill";
 
 /// Typed fill diagnostics retain their meaning independently of human-readable messages.
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ProblemKind {
     NetUnavailable,
     RemovedIslandPads,
@@ -59,7 +61,7 @@ pub enum ProblemKind {
 }
 
 /// An explicit zone problem; unavailable copper is never an empty successful fill.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Problem {
     pub kind: ProblemKind,
     pub zone: Uuid,
@@ -176,7 +178,7 @@ fn clip(a: &Regions, b: &Regions, operation: Operation) -> Result<Regions, Strin
 /// Resolve raw intended memberships against current persistent terminals. An accepted net
 /// containing missing or competing terminal identities stays unknown, rather than being
 /// silently assigned the first name or UUID found on its copper island.
-fn persistent_memberships(view: BoardView<'_>) -> Result<BTreeMap<usize, Option<Uuid>>, String> {
+pub(super) fn persistent_memberships(view: BoardView<'_>) -> Result<BTreeMap<usize, Option<Uuid>>, String> {
     let project = view.project();
     let current = project.persistent_terminal_nets().map_err(|e| e.to_string())?;
     let mut membership = BTreeMap::<usize, Option<Uuid>>::new();
@@ -261,7 +263,7 @@ fn board_region(view: BoardView<'_>) -> Result<Regions, String> {
 }
 
 /// Keep the simple-polygon fast path for zones with no internal cutouts.
-fn zone_material(zone: &Zone) -> Result<Regions, String> {
+pub(super) fn zone_material(zone: &Zone) -> Result<Regions, String> {
     if zone.holes.is_empty() {
         return Regions::polygon(&zone.points.iter().map(|point| [point.x_nm, point.y_nm]).collect::<Vec<_>>()).map_err(|e| e.to_string());
     }
@@ -438,13 +440,14 @@ fn compute_cancellable(view: BoardView<'_>, canceled: Option<&AtomicBool>, repor
     let memo = view.project().zone_geometry_memo();
     let mut zones: Vec<_> = view.zones().iter().collect();
     zones.sort_by_key(|z| (std::cmp::Reverse(z.options.priority), z.id));
+    let names = crate::nets::NetNames::new(view.project());
     for (index, zone) in zones.into_iter().enumerate() {
         check_cancel(canceled)?;
         if view.project().zone_net_state(zone.net) != "active" {
             fill.problems.push(Problem {
                 kind: ProblemKind::NetUnavailable,
                 zone: zone.id,
-                message: format!("Zone net is {}.", view.project().zone_net_state(zone.net)),
+                message: format!("Zone net is {}.", names.inactive_detail(zone.net)),
                 at: zone.points[0],
                 items: Vec::new(),
             });
@@ -541,7 +544,7 @@ fn check_cancel(canceled: Option<&AtomicBool>) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 /// Check the current analytic fill against diagnostic thresholds and source contours. A
 /// stricter check never regenerates the material with different geometry or effective rules.
@@ -573,16 +576,25 @@ fn tighter_zone_violation(a: &Regions, b: &Regions, clearance_nm: i64) -> Result
 /// A failed fill yields an unavailable-zone finding and no conductive fallback material. Each
 /// retained island also goes through fabrication's Gerber contour conversion in the placement
 /// origin's frame; an island export would refuse becomes a [`ProblemKind::Fabrication`]
-/// finding at the offending feature, so the design check passes only fills export can write.
+/// finding at the offending feature or the centre of the island's bounds.
 pub(super) fn diagnostics_with_fill(view: BoardView<'_>, geometry: &BoardGeometry, rules: super::rules::Values) -> (Option<Arc<Fill>>, Vec<Problem>) {
     if view.zones().is_empty() {
         return (view.filled_zones().and_then(Result::ok), Vec::new());
     }
-    let mut captured = None;
-    let inspect = |captured: &mut Option<Arc<Fill>>| -> Result<Vec<Problem>, String> {
-        let filled = view.fill_for_check()?;
-        *captured = Some(filled.clone());
-        let mut problems = filled.problems.clone();
+    match view.fill_for_check() {
+        Ok(fill) => {
+            let problems = diagnostics_for_fill(view, geometry, rules, &fill);
+            (Some(fill), problems)
+        }
+        Err(message) => (None, unavailable(view, message)),
+    }
+}
+
+/// Check the fill already captured by the caller. This never reads, claims or populates a
+/// live fill slot, and it keeps a diagnostic failure distinct from absent conductive copper.
+pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry, rules: super::rules::Values, fill: &Fill) -> Vec<Problem> {
+    let inspect = || -> Result<Vec<Problem>, String> {
+        let mut problems = fill.problems.clone();
         // A successful, source-matched pour has already applied the authoring clearance
         // and edge inset, including the numerical reserve. Repeat the geometric checks only
         // where a request asks for more than the corresponding cuts guaranteed.
@@ -595,7 +607,7 @@ pub(super) fn diagnostics_with_fill(view: BoardView<'_>, geometry: &BoardGeometr
         // another origin; rounding to the file's 1 nm grid differs between frames only at
         // half-nanometre ties.
         let frame = view.placement_origin().map_or(super::origin::Frame::BOARD_ZERO, |origin| origin.frame());
-        for (index, zone) in filled.zones.iter().enumerate() {
+        for (index, zone) in fill.zones.iter().enumerate() {
             let authored = view.zones().iter().find(|z| z.id == zone.id).ok_or("Missing authored fill zone")?;
             for island in &zone.islands {
                 if let Some(inset) = &inset
@@ -612,7 +624,7 @@ pub(super) fn diagnostics_with_fill(view: BoardView<'_>, geometry: &BoardGeometr
                 // Check in the same deterministic priority order used to build the cuts.
                 // Expanding the earlier plane also avoids offsetting a more complex low-priority
                 // island that was already carved around that plane.
-                for other in filled.zones.iter().skip(index + 1).filter(|other| other.net != zone.net && other.layer == zone.layer) {
+                for other in fill.zones.iter().skip(index + 1).filter(|other| other.net != zone.net && other.layer == zone.layer) {
                     let guaranteed = zone.clearance_nm.max(other.clearance_nm);
                     if rules.clearance_nm <= guaranteed - CLEARANCE_RESERVE_NM {
                         continue;
@@ -629,7 +641,7 @@ pub(super) fn diagnostics_with_fill(view: BoardView<'_>, geometry: &BoardGeometr
                         }
                     }
                 }
-                // The same conversion export applies, so a fill DRC passes is one export can write.
+                // Check the same island conversion export uses in this frame.
                 if let Err(refusal) = super::fabrication::check_pour_island(&island.region, frame) {
                     problems.push(Problem {
                         kind: ProblemKind::Fabrication,
@@ -664,11 +676,7 @@ pub(super) fn diagnostics_with_fill(view: BoardView<'_>, geometry: &BoardGeometr
         }
         Ok(problems)
     };
-    let problems = match inspect(&mut captured) {
-        Ok(problems) => problems,
-        Err(message) => unavailable(view, message),
-    };
-    (captured, problems)
+    inspect().unwrap_or_else(|message| unavailable(view, message))
 }
 
 /// Associate a valid-source calculation failure with authored zone intent, without inventing copper.
