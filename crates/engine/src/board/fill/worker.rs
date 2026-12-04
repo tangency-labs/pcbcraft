@@ -91,14 +91,14 @@ impl FillJob {
         serde_json::to_string(&Request { version: VERSION, target: self.source.target, documents, source, diagnostics }).map_err(|e| e.to_string())
     }
 
-    /// Accept only the identically addressed request, validating all region profiles and mesh
-    /// indices before the captured slot can become ready. The host still checks live authority.
+    /// Validate the addressed response before publication and return the captured slot's
+    /// canonical result, which may already have been published. The host still checks live authority.
     pub fn accept_worker_response(&mut self, response: &str) -> Result<Option<Arc<Fill>>, String> {
         self.accept_response(response, false)?.fill.map(Some)
     }
 
-    /// Return validated same-source geometry and diagnostics, or a recoverable calculation
-    /// failure. Malformed geometry, missing successful diagnostics and stale sources still fail.
+    /// Return canonical geometry with diagnostics for that same material, or unavailable-zone
+    /// findings for a calculation failure. Malformed, mismatched and stale responses fail.
     pub(crate) fn accept_worker_diagnostics(&mut self, response: &str) -> Result<(Option<Arc<Fill>>, Vec<Problem>), String> {
         let accepted = self.accept_response(response, true)?;
         match accepted.fill {
@@ -110,7 +110,8 @@ impl FillJob {
         }
     }
 
-    /// Decode once, validate source/geometry, and publish only to this captured source slot.
+    /// Validate source, geometry and required diagnostics before publishing to the captured
+    /// slot. If another fill won, a checker may reuse its own diagnostics only for that material.
     fn accept_response(&mut self, response: &str, needs_diagnostics: bool) -> Result<Accepted, String> {
         if response.len() > 128 * 1024 * 1024 {
             return Err("Fill worker response exceeds its bound.".into());
@@ -141,8 +142,8 @@ impl FillJob {
     }
 }
 
-/// A simultaneous checker can use diagnostics only for the same analytic material and contact
-/// identities. Display triangles do not contribute to any diagnostic.
+/// Compare exact analytic profiles, zone reports and connectivity, not display tessellation.
+/// A losing checker's diagnostics can only be used with the winner if these all agree.
 fn same_material(a: &Fill, b: &Fill) -> bool {
     a.board == b.board
         && a.copper == b.copper

@@ -24,6 +24,7 @@ mod cuts;
 pub(crate) mod reference;
 mod templates;
 pub mod worker;
+pub(super) use cache::CheckerFill;
 pub use cache::FillJob;
 pub(crate) use cache::{Cache, Observation as FillObservation, SlotStamp};
 use cuts::{Cuts, near};
@@ -593,7 +594,7 @@ fn check_cancel(canceled: Option<&AtomicBool>) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 /// Check the current analytic fill against diagnostic thresholds and source contours. A
 /// stricter check never regenerates the material with different geometry or effective rules.

@@ -24,6 +24,15 @@ pub(crate) enum Observation {
     Ready { stamp: SlotStamp, fill: Arc<Fill> },
 }
 
+/// All per-check fill authority and work originate from one cache observation. A missing
+/// worker means pours were suppressed or no authored zones need fill, never a failed lookup.
+pub(in crate::board) struct CheckerFill {
+    pub(in crate::board) authority: Arc<()>,
+    pub(in crate::board) stamp: Option<SlotStamp>,
+    pub(in crate::board) ready: Option<Arc<Fill>>,
+    pub(in crate::board) worker: Option<FillJob>,
+}
+
 /// Weak allocation identities prevent ABA while allowing old project history to be released.
 #[derive(Debug, Default)]
 pub(crate) struct Cache {
@@ -246,13 +255,28 @@ impl Session {
         self.zone_fill_status(target)
     }
 
+    /// Read suppression or capture enabled checker work atomically with its authority. Empty
+    /// boards never claim a slot; a completed matching result is stamped only when reused.
+    pub(in crate::board) fn capture_checker_fill(&self, view: BoardView<'_>, snapshot: &Arc<Project>) -> CheckerFill {
+        let mut cache = snapshot.board_fill.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.suppressed || view.zones().is_empty() {
+            let ready = cache.current_result(snapshot).and_then(|result| result.as_ref().ok()).filter(|fill| fill.board == view.target).cloned();
+            let stamp = ready.as_ref().map(|_| cache.stamp());
+            return CheckerFill { authority: cache.authority.clone(), stamp, ready, worker: None };
+        }
+        let slot = cache.slot(snapshot, false);
+        let stamp = cache.stamp();
+        let authority = cache.authority.clone();
+        drop(cache);
+        let worker = self.captured_fill_job(view, snapshot.clone(), slot, authority.clone(), stamp.clone());
+        CheckerFill { authority, stamp: Some(stamp), ready: None, worker: Some(worker) }
+    }
+
     /// Capture one physical board and immutable inputs without encoding project files. Refresh
     /// replaces only the derived slot; it never changes the revision, dirtiness or history.
     pub fn prepare_zone_fill(&self, target: BoardTarget, refresh: bool) -> Result<FillJob, CommandError> {
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("No project is open.".into()))?;
         let view = snapshot.board_view(target).ok_or_else(|| CommandError::InvalidParams("Unknown board.".into()))?;
-        let effective = view.effective_rules();
-        let progress = super::super::work::Progress { stage: "Filling copper zones", completed: 0, total: view.zones().len() };
         let (slot, fill_authority, stamp) = {
             let mut cache = snapshot.board_fill.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if !refresh && cache.suppressed {
@@ -261,7 +285,14 @@ impl Session {
             let slot = cache.slot(&snapshot, refresh);
             (slot, cache.authority.clone(), cache.stamp())
         };
-        Ok(FillJob {
+        Ok(self.captured_fill_job(view, snapshot.clone(), slot, fill_authority, stamp))
+    }
+
+    /// Assemble a job without reading the cache again after the captured decision.
+    fn captured_fill_job(&self, view: BoardView<'_>, snapshot: Arc<Project>, slot: Slot, fill_authority: Arc<()>, stamp: SlotStamp) -> FillJob {
+        let effective = view.effective_rules();
+        let progress = super::super::work::Progress { stage: "Filling copper zones", completed: 0, total: view.zones().len() };
+        FillJob {
             worker_hash: None,
             source: super::super::work::Source {
                 fill_authority,
@@ -270,7 +301,7 @@ impl Session {
                 session: self.clearance_identity.clone(),
                 opening: self.history_root_revision(),
                 revision: self.revision(),
-                target,
+                target: view.target,
                 effective,
             },
             slot,
@@ -278,7 +309,7 @@ impl Session {
             complete: false,
             canceled: Arc::new(AtomicBool::new(false)),
             progress,
-        })
+        }
     }
 }
 impl FillJob {
