@@ -48,6 +48,15 @@ fn contact(a: &PadContour, b: &PadContour, overlays: &mut usize) -> Result<Conta
     if gap < -TOLERANCE_NM {
         return Ok(Contact::Definite);
     }
+    // A native arc endpoint carried strictly inside the other conductor proves its whole
+    // round cap overlaps that conductor with positive area, without an exact arc material
+    // recipe; the arc's modeled copper includes a half-width disc at each authored endpoint.
+    let cap_inside = |arc: &crate::board::arc::geometry::ArcGeometry, other: &PadContour| {
+        [arc.start_point(), arc.end_point()].into_iter().any(|point| other.boundary_margin_nm(point) > arc.half_width() + TOLERANCE_NM)
+    };
+    if a.arc_geometry().is_some_and(|arc| cap_inside(arc, b)) || b.arc_geometry().is_some_and(|arc| cap_inside(arc, a)) {
+        return Ok(Contact::Definite);
+    }
     // Native arcs that were proved inside stock retain the original cap. Its positive
     // penetration can count, but a near or equal gap is not an exact area certificate.
     if gap > 0.0 || a.arc_geometry().is_some() || b.arc_geometry().is_some() {
@@ -81,56 +90,85 @@ pub(super) fn profile_pad_connections(
         Some(ready_generation().ok_or("Profile connectivity requires the exact current Ready zone fill")?)
     };
     let material = profile_material::prepare(view, fill, &mut check)?;
-    let (layers, shapes): (Vec<_>, Vec<_>) =
-        material.contours.into_iter().map(|(layer, shape)| (Some(vec![layer]), CopperShape::Linear(shape))).unzip();
-    let bounds = shapes.iter().map(CopperShape::bounds).collect();
-    let count = shapes.len();
-    let mut builder = IslandBuilder::with_path(0, shapes, bounds, layers, compares_every_pair(count));
-    let mut possible: Vec<_> = (0..count).collect();
-    for (a, b) in material.plated {
+    let results = connected_vias(material, &mut check)?;
+    check()?;
+    if generation.is_some() && ready_generation() != generation {
+        return Err("Profile connectivity's Ready zone fill changed during calculation".into());
+    }
+    Ok(results)
+}
+
+/// Walk the prepared material one copper layer at a time so through-hole lands duplicated on
+/// every layer are never enumerated as cross-layer candidates, then compose the per-layer
+/// contact groups with the certified plated edges in one shared definite/possible pair of
+/// union-find tables. The visit budget is shared across layers, not per layer.
+fn connected_vias(
+    material: profile_material::Material,
+    mut check: impl FnMut() -> Result<(), String>,
+) -> Result<BTreeMap<Uuid, Option<bool>>, String> {
+    let count = material.contours.len();
+    let mut definite: Vec<usize> = (0..count).collect();
+    let mut possible: Vec<usize> = (0..count).collect();
+    for (a, b) in &material.plated {
         check()?;
-        join(&mut builder.parent, a, b);
-        join(&mut possible, a, b);
+        join(&mut definite, *a, *b);
+        join(&mut possible, *a, *b);
+    }
+    let mut layers: BTreeMap<Uuid, Vec<usize>> = BTreeMap::new();
+    for (index, (layer, _)) in material.contours.iter().enumerate() {
+        layers.entry(*layer).or_default().push(index);
     }
     let mut overlays = MAX_OVERLAYS;
     let mut visits = MAX_PAIR_VISITS;
-    loop {
-        check()?;
-        let batch = visits.min(PAIR_BATCH);
-        if batch == 0 {
-            return Err("Profile connectivity exceeded its candidate visit budget".into());
-        }
-        let done = builder.advance_with(count, batch, TOLERANCE_NM, |builder, i, j| {
-            if builder.layers[i] != builder.layers[j] {
-                return Ok(false);
-            }
-            let [left, top, right, bottom] = builder.bounds[i];
-            let [x0, y0, x1, y1] = builder.bounds[j];
-            if left > x1 + TOLERANCE_NM || x0 > right + TOLERANCE_NM || top > y1 + TOLERANCE_NM || y0 > bottom + TOLERANCE_NM {
-                return Ok(false);
-            }
+    for nodes in layers.values() {
+        let shapes: Vec<_> = nodes.iter().map(|&index| CopperShape::Linear(material.contours[index].1.clone())).collect();
+        let bounds = shapes.iter().map(CopperShape::bounds).collect();
+        let same: Vec<_> = std::iter::repeat_with(|| Some(vec![material.contours[nodes[0]].0])).take(nodes.len()).collect();
+        let mut builder = IslandBuilder::with_path(0, shapes, bounds, same, compares_every_pair(nodes.len()));
+        loop {
             check()?;
-            let (CopperShape::Linear(a), CopperShape::Linear(b)) = (&builder.shapes[i], &builder.shapes[j]) else {
-                return Err("Profile connectivity must use prepared contours".to_owned());
-            };
-            let kind = contact(a, b, &mut overlays)?;
-            if kind != Contact::Separate {
-                join(&mut possible, i, j);
+            let batch = visits.min(PAIR_BATCH);
+            if batch == 0 {
+                return Err("Profile connectivity exceeded its candidate visit budget".into());
             }
-            Ok(kind == Contact::Definite)
-        })?;
-        if done {
-            break;
+            let done = builder.advance_with(nodes.len(), batch, TOLERANCE_NM, |builder, i, j| {
+                let [left, top, right, bottom] = builder.bounds[i];
+                let [x0, y0, x1, y1] = builder.bounds[j];
+                if left > x1 + TOLERANCE_NM || x0 > right + TOLERANCE_NM || top > y1 + TOLERANCE_NM || y0 > bottom + TOLERANCE_NM {
+                    return Ok(false);
+                }
+                check()?;
+                let (CopperShape::Linear(a), CopperShape::Linear(b)) = (&builder.shapes[i], &builder.shapes[j]) else {
+                    return Err("Profile connectivity must use prepared contours".to_owned());
+                };
+                let kind = contact(a, b, &mut overlays)?;
+                if kind != Contact::Separate {
+                    join(&mut possible, nodes[i], nodes[j]);
+                }
+                Ok(kind == Contact::Definite)
+            })?;
+            if done {
+                break;
+            }
+            visits -= batch;
         }
-        visits -= batch;
+        // Fold this layer's contact groups into the shared tables by joining every node to
+        // its local root; cross-layer composition happens only through certified plating.
+        for (local, &index) in nodes.iter().enumerate() {
+            let root = find(&mut builder.parent, local);
+            if root != local {
+                join(&mut definite, index, nodes[root]);
+                join(&mut possible, index, nodes[root]);
+            }
+        }
+        check()?;
     }
-    check()?;
-    let definite_pad_roots: BTreeSet<_> = material.pad_nodes.iter().map(|&node| find(&mut builder.parent, node)).collect();
+    let definite_pad_roots: BTreeSet<_> = material.pad_nodes.iter().map(|&node| find(&mut definite, node)).collect();
     let possible_pad_roots: BTreeSet<_> = material.pad_nodes.iter().map(|&node| find(&mut possible, node)).collect();
     let mut results = BTreeMap::new();
     for (via, nodes) in material.via_nodes {
         check()?;
-        let answer = if nodes.iter().any(|&node| definite_pad_roots.contains(&find(&mut builder.parent, node))) {
+        let answer = if nodes.iter().any(|&node| definite_pad_roots.contains(&find(&mut definite, node))) {
             Some(true)
         } else if nodes.iter().any(|&node| possible_pad_roots.contains(&find(&mut possible, node))) {
             None
@@ -138,10 +176,6 @@ pub(super) fn profile_pad_connections(
             Some(false)
         };
         results.insert(via, answer);
-    }
-    check()?;
-    if generation.is_some() && ready_generation() != generation {
-        return Err("Profile connectivity's Ready zone fill changed during calculation".into());
     }
     Ok(results)
 }
@@ -180,5 +214,75 @@ mod tests {
         assert_eq!(contact(&left, &overlap, &mut budget).unwrap(), Contact::Definite);
         assert_eq!(budget, 0);
         assert!(contact(&left, &corner, &mut budget).unwrap_err().contains("overlay budget"));
+    }
+
+    /// An arc endpoint carried inside a rectangular land either proves its whole round cap
+    /// overlaps that land with positive area, or, when the cap straddles the land's boundary,
+    /// stays an unproven contact. The same arc passing through the land is definite by gap.
+    #[test]
+    fn an_arc_ending_inside_a_pad_core_proves_only_a_contained_cap() {
+        use crate::board::arc::{ArcTrack, Direction};
+
+        let arc = PadContour::circular(&ArcTrack {
+            id: Uuid::from_u128(0x26341),
+            layer: Uuid::from_u128(0x26342),
+            center: Point { x_nm: 0, y_nm: 0 },
+            start: Point { x_nm: 2_000_000, y_nm: 0 },
+            end: Point { x_nm: 0, y_nm: 2_000_000 },
+            width_nm: 200_000,
+            direction: Direction::Counterclockwise,
+        })
+        .unwrap();
+        let pad = |x0: i64, y0: i64, x1: i64, y1: i64| {
+            PadContour::quadrilateral([
+                Point { x_nm: x0, y_nm: y0 },
+                Point { x_nm: x1, y_nm: y0 },
+                Point { x_nm: x1, y_nm: y1 },
+                Point { x_nm: x0, y_nm: y1 },
+            ])
+        };
+        // The endpoint sits 0.5 mm inside this land: its 0.1 mm cap disc is wholly contained.
+        let deep = pad(-500_000, 1_500_000, 1_500_000, 4_000_000);
+        // Here the endpoint is only 0.05 mm inside, so the cap disc straddles the boundary.
+        let shallow = pad(-50_000, 1_950_000, 1_950_000, 4_000_000);
+        let mut budget = 8;
+        assert_eq!(contact(&arc, &deep, &mut budget).unwrap(), Contact::Definite);
+        assert_eq!(contact(&deep, &arc, &mut budget).unwrap(), Contact::Definite);
+        assert_eq!(contact(&arc, &shallow, &mut budget).unwrap(), Contact::Possible);
+        assert_eq!(contact(&shallow, &arc, &mut budget).unwrap(), Contact::Possible);
+        let distant = pad(-4_000_000, -4_000_000, -2_000_000, -2_000_000);
+        assert_eq!(contact(&arc, &distant, &mut budget).unwrap(), Contact::Separate);
+    }
+
+    /// One thousand separated through-hole lands duplicated across sixty-four layers stay
+    /// within the shared visit budget: the walk is layer-local, so identical XY positions on
+    /// different layers are never enumerated as candidate pairs. A whole-board index would
+    /// visit two million same-outline cross-layer candidates and exhaust the budget.
+    #[test]
+    fn many_separated_vias_across_layers_stay_within_the_visit_budget() {
+        const LAYERS: usize = 64;
+        const VIAS: usize = 1_000;
+        let layers: Vec<_> = (0..LAYERS).map(|index| Uuid::from_u128(0x30000 + index as u128)).collect();
+        let mut material = profile_material::Material::default();
+        for via in 0..VIAS {
+            let x = (via % 40) as i64 * 2_000_000;
+            let y = (via / 40) as i64 * 2_000_000;
+            let land = PadContour::from_regions(
+                std::sync::Arc::new(Regions::circular_ring([x, y], 325_000.0, 175_000.0).unwrap()),
+                Point { x_nm: x, y_nm: y },
+            );
+            let nodes: Vec<_> = layers
+                .iter()
+                .map(|layer| {
+                    let node = material.contours.len();
+                    material.contours.push((*layer, land.clone()));
+                    node
+                })
+                .collect();
+            material.via_nodes.insert(Uuid::from_u128(0x40000 + via as u128), nodes);
+        }
+        let results = connected_vias(material, || Ok(())).unwrap();
+        assert_eq!(results.len(), VIAS);
+        assert!(results.values().all(|answer| *answer == Some(false)), "a separated land must prove no pad contact");
     }
 }
