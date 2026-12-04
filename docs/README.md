@@ -53,7 +53,7 @@ before treating an older plan as implemented behavior.
 | Remove one routed arm | [Unroute one connection](pcb/unroute.md#unroute-one-connection) |
 | Space footprints or protect placed copper | [Set-pitch distribution](pcb/set-pitch-distribution.md) · [PCB locks](pcb/locks.md) |
 | Align footprints to one that stays fixed | [Align to a reference footprint](pcb/align-to-reference-footprint.md) |
-| Copper-zone outline authoring | [Zone drawing, editing and storage](pcb/copper-zone-outlines.md) |
+| Copper-zone outline authoring | [Zone drawing, editing and storage](pcb/copper-zone-outlines.md) · [Board reference planes and generation](pcb/reference-planes.md) |
 | Board rules and materials | [Board rules](pcb/board-rules.md) · [Materials and dielectric construction](pcb/board-materials.md) |
 | Create classes, assign nets and inspect effective rules | [Shared net-class editor](pcb/net-class-editor.md) |
 | Parts, sources and definition editing | [Native library sources](libraries/native-library-sources.md) · [Parts Library workspace](libraries/library-workspace.md) · [Properties and library editors](libraries/properties-and-library-editors.md) |

@@ -23,15 +23,26 @@ pub enum Page {
     Profiles,
     BoardDefaults,
     NetClasses,
+    ReferencePlanes,
 }
 impl Page {
     /// Preserve existing page identities while listing the shared rule pages last.
-    const ALL: [Self; 7] = [Self::Layers, Self::Stackup, Self::Materials, Self::Silkscreen, Self::Profiles, Self::BoardDefaults, Self::NetClasses];
+    const ALL: [Self; 8] = [
+        Self::Layers,
+        Self::Stackup,
+        Self::Materials,
+        Self::Silkscreen,
+        Self::ReferencePlanes,
+        Self::Profiles,
+        Self::BoardDefaults,
+        Self::NetClasses,
+    ];
 
     fn handle(self) -> &'static str {
         match self {
             Self::Layers => "board_setup:page:layers",
             Self::Stackup => "board_setup:page:stackup",
+            Self::ReferencePlanes => "board_setup:page:reference_planes",
             Self::Materials => "board_setup:page:materials",
             Self::Silkscreen => "board_setup:page:silkscreen",
             Self::Profiles => "board_setup:page:profiles",
@@ -45,6 +56,7 @@ impl Page {
         match self {
             Self::Layers => "Board editor layers",
             Self::Stackup => "Physical stackup",
+            Self::ReferencePlanes => "Reference planes",
             Self::Materials => "Materials",
             Self::Silkscreen => "Silkscreen",
             Self::Profiles => "Profiles",

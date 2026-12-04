@@ -310,6 +310,7 @@ fn encode_record(edit: &CommittedEdit, before: &Documents, before_sha256: &str, 
     // Review authority is session-local and already spent. Recovery replays documents, not commands.
     let spent_token = match edit.command.as_str() {
         pcbcraft_engine::SET_BOARD_SETUP => Some("plan_token"),
+        pcbcraft_engine::board::plane_zone::APPLY_PLANE_ZONE => Some("acceptance"),
         pcbcraft_engine::annotation::APPLY => Some("token"),
         _ => None,
     };

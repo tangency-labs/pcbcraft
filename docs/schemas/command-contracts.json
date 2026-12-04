@@ -4280,6 +4280,83 @@
         "type": "object"
       }
     },
+    "pcb.apply_plane_zone": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "acceptance": {
+            "type": "string"
+          },
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "layer": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "options": {
+            "additionalProperties": false,
+            "properties": {
+              "clearance_nm": {
+                "maximum": 10000000,
+                "minimum": 10000,
+                "type": "integer"
+              },
+              "connection": {
+                "enum": [
+                  "thermal",
+                  "solid",
+                  "none"
+                ]
+              },
+              "min_island_area_nm2": {
+                "maximum": 1000000000000000000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "priority": {
+                "maximum": 1000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "remove_unconnected_islands": {
+                "type": "boolean"
+              },
+              "spoke_width_nm": {
+                "maximum": 10000000,
+                "minimum": 10000,
+                "type": "integer"
+              },
+              "thermal_gap_nm": {
+                "maximum": 10000000,
+                "minimum": 10000,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "priority",
+              "thermal_gap_nm",
+              "spoke_width_nm",
+              "connection",
+              "min_island_area_nm2"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "board",
+          "expected_revision",
+          "layer",
+          "acceptance"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.apply_update": {
       "params": {
         "additionalProperties": false,
@@ -7817,8 +7894,214 @@
             "minimum": 0,
             "type": "integer"
           },
+          "reference_intent": {
+            "additionalProperties": false,
+            "properties": {
+              "plane_defaults": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "layer": {
+                      "format": "uuid",
+                      "not": {
+                        "const": "00000000-0000-0000-0000-000000000000"
+                      },
+                      "type": "string"
+                    },
+                    "net": {
+                      "format": "uuid",
+                      "not": {
+                        "const": "00000000-0000-0000-0000-000000000000"
+                      },
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "layer",
+                    "net"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 64,
+                "type": "array"
+              },
+              "profiles": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "id": {
+                      "format": "uuid",
+                      "not": {
+                        "const": "00000000-0000-0000-0000-000000000000"
+                      },
+                      "type": "string"
+                    },
+                    "name": {
+                      "maxLength": 80,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "signals": {
+                      "items": {
+                        "additionalProperties": false,
+                        "anyOf": [
+                          {
+                            "required": [
+                              "above"
+                            ]
+                          },
+                          {
+                            "required": [
+                              "below"
+                            ]
+                          }
+                        ],
+                        "properties": {
+                          "above": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "layer": {
+                                "format": "uuid",
+                                "not": {
+                                  "const": "00000000-0000-0000-0000-000000000000"
+                                },
+                                "type": "string"
+                              },
+                              "net": {
+                                "format": "uuid",
+                                "not": {
+                                  "const": "00000000-0000-0000-0000-000000000000"
+                                },
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "layer",
+                              "net"
+                            ],
+                            "type": "object"
+                          },
+                          "below": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "layer": {
+                                "format": "uuid",
+                                "not": {
+                                  "const": "00000000-0000-0000-0000-000000000000"
+                                },
+                                "type": "string"
+                              },
+                              "net": {
+                                "format": "uuid",
+                                "not": {
+                                  "const": "00000000-0000-0000-0000-000000000000"
+                                },
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "layer",
+                              "net"
+                            ],
+                            "type": "object"
+                          },
+                          "signal_layer": {
+                            "format": "uuid",
+                            "not": {
+                              "const": "00000000-0000-0000-0000-000000000000"
+                            },
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "signal_layer"
+                        ],
+                        "type": "object"
+                      },
+                      "maxItems": 64,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "name",
+                    "signals"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 128,
+                "type": "array"
+              }
+            },
+            "type": "object"
+          },
           "resolve_existing_footprints": {
             "type": "boolean"
+          },
+          "review_reference_bindings": {
+            "items": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "plane_default"
+                    },
+                    "layer": {
+                      "format": "uuid",
+                      "not": {
+                        "const": "00000000-0000-0000-0000-000000000000"
+                      },
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "layer"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "profile_side"
+                    },
+                    "profile": {
+                      "format": "uuid",
+                      "not": {
+                        "const": "00000000-0000-0000-0000-000000000000"
+                      },
+                      "type": "string"
+                    },
+                    "side": {
+                      "enum": [
+                        "above",
+                        "below"
+                      ]
+                    },
+                    "signal_layer": {
+                      "format": "uuid",
+                      "not": {
+                        "const": "00000000-0000-0000-0000-000000000000"
+                      },
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "profile",
+                    "signal_layer",
+                    "side"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "maxItems": 16192,
+            "type": "array",
+            "uniqueItems": true
           },
           "setup": {
             "additionalProperties": false,
@@ -8727,6 +9010,79 @@
         "type": "object"
       }
     },
+    "pcb.preview_plane_zone": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "layer": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "options": {
+            "additionalProperties": false,
+            "properties": {
+              "clearance_nm": {
+                "maximum": 10000000,
+                "minimum": 10000,
+                "type": "integer"
+              },
+              "connection": {
+                "enum": [
+                  "thermal",
+                  "solid",
+                  "none"
+                ]
+              },
+              "min_island_area_nm2": {
+                "maximum": 1000000000000000000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "priority": {
+                "maximum": 1000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "remove_unconnected_islands": {
+                "type": "boolean"
+              },
+              "spoke_width_nm": {
+                "maximum": 10000000,
+                "minimum": 10000,
+                "type": "integer"
+              },
+              "thermal_gap_nm": {
+                "maximum": 10000000,
+                "minimum": 10000,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "priority",
+              "thermal_gap_nm",
+              "spoke_width_nm",
+              "connection",
+              "min_island_area_nm2"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "board",
+          "expected_revision",
+          "layer"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.preview_update": {
       "params": {
         "additionalProperties": false,
@@ -9210,8 +9566,214 @@
           "plan_token": {
             "type": "string"
           },
+          "reference_intent": {
+            "additionalProperties": false,
+            "properties": {
+              "plane_defaults": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "layer": {
+                      "format": "uuid",
+                      "not": {
+                        "const": "00000000-0000-0000-0000-000000000000"
+                      },
+                      "type": "string"
+                    },
+                    "net": {
+                      "format": "uuid",
+                      "not": {
+                        "const": "00000000-0000-0000-0000-000000000000"
+                      },
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "layer",
+                    "net"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 64,
+                "type": "array"
+              },
+              "profiles": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "id": {
+                      "format": "uuid",
+                      "not": {
+                        "const": "00000000-0000-0000-0000-000000000000"
+                      },
+                      "type": "string"
+                    },
+                    "name": {
+                      "maxLength": 80,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "signals": {
+                      "items": {
+                        "additionalProperties": false,
+                        "anyOf": [
+                          {
+                            "required": [
+                              "above"
+                            ]
+                          },
+                          {
+                            "required": [
+                              "below"
+                            ]
+                          }
+                        ],
+                        "properties": {
+                          "above": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "layer": {
+                                "format": "uuid",
+                                "not": {
+                                  "const": "00000000-0000-0000-0000-000000000000"
+                                },
+                                "type": "string"
+                              },
+                              "net": {
+                                "format": "uuid",
+                                "not": {
+                                  "const": "00000000-0000-0000-0000-000000000000"
+                                },
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "layer",
+                              "net"
+                            ],
+                            "type": "object"
+                          },
+                          "below": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "layer": {
+                                "format": "uuid",
+                                "not": {
+                                  "const": "00000000-0000-0000-0000-000000000000"
+                                },
+                                "type": "string"
+                              },
+                              "net": {
+                                "format": "uuid",
+                                "not": {
+                                  "const": "00000000-0000-0000-0000-000000000000"
+                                },
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "layer",
+                              "net"
+                            ],
+                            "type": "object"
+                          },
+                          "signal_layer": {
+                            "format": "uuid",
+                            "not": {
+                              "const": "00000000-0000-0000-0000-000000000000"
+                            },
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "signal_layer"
+                        ],
+                        "type": "object"
+                      },
+                      "maxItems": 64,
+                      "minItems": 1,
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "name",
+                    "signals"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 128,
+                "type": "array"
+              }
+            },
+            "type": "object"
+          },
           "resolve_existing_footprints": {
             "type": "boolean"
+          },
+          "review_reference_bindings": {
+            "items": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "plane_default"
+                    },
+                    "layer": {
+                      "format": "uuid",
+                      "not": {
+                        "const": "00000000-0000-0000-0000-000000000000"
+                      },
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "layer"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "profile_side"
+                    },
+                    "profile": {
+                      "format": "uuid",
+                      "not": {
+                        "const": "00000000-0000-0000-0000-000000000000"
+                      },
+                      "type": "string"
+                    },
+                    "side": {
+                      "enum": [
+                        "above",
+                        "below"
+                      ]
+                    },
+                    "signal_layer": {
+                      "format": "uuid",
+                      "not": {
+                        "const": "00000000-0000-0000-0000-000000000000"
+                      },
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "profile",
+                    "signal_layer",
+                    "side"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "maxItems": 16192,
+            "type": "array",
+            "uniqueItems": true
           },
           "setup": {
             "additionalProperties": false,

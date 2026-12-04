@@ -1005,6 +1005,65 @@ fn zone_hole_board_format_retains_exact_native_bytes() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// Both reference headers are current when selected by the writer. An unrelated schematic edit
+/// must preserve even a noncanonical board document, including an exact /68 reaffirmation.
+#[test]
+fn reference_intent_formats_retain_exact_native_bytes() {
+    use pcbcraft_engine::{CONNECT_PINS, DELETE_WIRE, INITIALIZE_BOARD_SETUP, SET_BOARD_SETUP};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    apply(&mut session, INITIALIZE_BOARD_SETUP, json!({"copper_layers":4}));
+    for x in 0..4 {
+        apply(&mut session, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":x*25_400_000,"y_nm":0}));
+    }
+    let symbols: Vec<_> = session.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
+    for (from, to) in [(0, 1), (1, 2), (2, 3)] {
+        apply(&mut session, CONNECT_PINS, json!({"from":{"symbol":symbols[from],"terminal":"1"},"to":{"symbol":symbols[to],"terminal":"1"}}));
+    }
+    let original = session.snapshot().unwrap();
+    let path = original.board_document_path().unwrap();
+    let sheet = format!("sheets/{}.json", original.sheet_target().id());
+    let setup = original.board_setup().unwrap();
+    let layer = setup.copper_stack().nth(1).unwrap().layer;
+    let setup = json!(setup);
+    let net = original.inspect_net_registry().unwrap()["nets"][0]["id"].clone();
+    apply(&mut session, SET_BOARD_SETUP, json!({"setup":setup,"reference_intent":{"plane_defaults":[{"layer":layer,"net":net}]}}));
+    let declared = encode_documents(session.snapshot().unwrap()).unwrap();
+    let split = original.wires()[1].id();
+    apply(&mut session, DELETE_WIRE, json!({"wire":split}));
+    apply(&mut session, SET_BOARD_SETUP, json!({"setup":setup,"review_reference_bindings":[{"kind":"plane_default","layer":layer}]}));
+    let reviewed = encode_documents(session.snapshot().unwrap()).unwrap();
+
+    for (version, mut documents) in [(67, declared), (68, reviewed)] {
+        let board: serde_json::Value = serde_json::from_slice(&documents[&path]).unwrap();
+        assert_eq!(board["format"], format!("pcbcraft-board/{version}"));
+        documents.get_mut(&path).unwrap().extend_from_slice(b"\n \t");
+        let archive_bytes = encode_packed_documents(documents.clone()).unwrap();
+        let archive = dir.path().join(format!("reference-{version}.pc"));
+        fs::write(&archive, &archive_bytes).unwrap();
+        let loaded = load(&archive).unwrap();
+        assert!(!loaded.target.needs_upgrade());
+        save(loaded.snapshot.clone(), Some((loaded.snapshot, loaded.target)), None).unwrap();
+        assert_eq!(fs::read(&archive).unwrap(), archive_bytes);
+
+        let folder = dir.path().join(format!("reference-{version}"));
+        folder::save(&folder, None, &documents, &mut |_| Ok(())).unwrap();
+        let loaded = load(&folder).unwrap();
+        assert!(!loaded.target.needs_upgrade());
+        let mut editor = Session::default();
+        editor.open_snapshot(loaded.snapshot.clone());
+        // An added, disconnected symbol is schematic-only and cannot change net lineage.
+        apply(&mut editor, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":25_400_000}));
+        save(editor.snapshot().unwrap(), Some((loaded.snapshot, loaded.target)), None).unwrap();
+        let written = folder::load(&folder).unwrap();
+        assert_eq!(written[&path], documents[&path]);
+        assert_ne!(written[&sheet], documents[&sheet]);
+        assert!(!load(&folder).unwrap().target.needs_upgrade());
+    }
+}
+
 /// First Save and Save As migrate a historical board once. Named layer groups and their
 /// removal use the same current format in both folders and packed archives.
 #[test]

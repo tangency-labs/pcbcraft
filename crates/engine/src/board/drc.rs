@@ -1008,18 +1008,10 @@ impl Outline {
                 crossing_priority.then_with(|| a.1.total_cmp(&b.1)).then_with(|| a.0.cmp(&b.0))
             })
     }
-}
 
-impl BoardView<'_> {
-    /// Collect Board Outline drawings shared by DRC and route planning. Open paths contribute
-    /// edges only; closed drawings contribute a polygon and their closing edge.
-    pub(super) fn outline_edges(self) -> Outline {
-        let mut outline = self.authored_outline();
-        let owned: Vec<_> = self.footprint_outline().collect();
-        let cutout_error = self
-            .resolve_profile(&mut outline, &owned)
-            .err()
-            .map(|error| (owned[0].points[0], owned.iter().map(|drawing| drawing.id).collect(), error));
+    /// Resolve the boundary relationships after profile assembly. Open paths contribute edges
+    /// only; closed paths contribute a polygon and its closing edge.
+    fn from_profile(outline: Vec<super::drawing::Drawing>, cutout_error: Option<(Point, Vec<Uuid>, String)>) -> Self {
         let polygons: Vec<Vec<Point>> = outline.iter().filter(|drawing| drawing.closed).map(|drawing| drawing.points.clone()).collect();
         let drawings: Vec<Uuid> = outline.iter().filter(|drawing| drawing.closed).map(|drawing| drawing.id).collect();
         let edges = outline
@@ -1067,6 +1059,67 @@ impl BoardView<'_> {
         }
         ambiguous.sort_by(|a, b| a.1.cmp(&b.1));
         Outline { drawn: !outline.is_empty(), polygons, drawings, component, component_count, ambiguous, edges, cutout_error }
+    }
+}
+
+impl BoardView<'_> {
+    /// Collect Board Outline drawings shared by DRC and route planning. Profile resolution
+    /// errors become diagnostic markers while open paths remain available as copper edges.
+    pub(super) fn outline_edges(self) -> Outline {
+        let mut outline = self.authored_outline();
+        let owned: Vec<_> = self.footprint_outline().collect();
+        let cutout_error = self
+            .resolve_profile(&mut outline, &owned)
+            .err()
+            .map(|error| (owned[0].points[0], owned.iter().map(|drawing| drawing.id).collect(), error));
+        Outline::from_profile(outline, cutout_error)
+    }
+
+    /// Resolve strictly closed stock for a synchronous opt-in operation. Unlike ordinary fill
+    /// and design checks, this operation cannot infer intent from open or meeting boundaries.
+    /// Bound the resolver's pairwise work before admitting input, including footprint paths.
+    pub(super) fn closed_stock_bounds(self) -> Result<[i64; 4], String> {
+        const MAX_PATHS: usize = 128;
+        const MAX_VERTICES: usize = 4096;
+        const MAX_CONTOURS: usize = 64;
+        let limit = || "The Board Outline exceeds the full-board zone review limit. Draw an ordinary zone instead.".to_owned();
+        let mut outline = self.authored_outline();
+        let mut vertices = outline.iter().map(|drawing| drawing.points.len()).sum::<usize>();
+        if outline.len() > MAX_PATHS || vertices > MAX_VERTICES {
+            return Err(limit());
+        }
+        let mut owned = Vec::new();
+        for drawing in self.footprint_outline() {
+            vertices += drawing.points.len();
+            if outline.len() + owned.len() >= MAX_PATHS || vertices > MAX_VERTICES {
+                return Err(limit());
+            }
+            owned.push(drawing);
+        }
+        self.resolve_profile(&mut outline, &owned)?;
+        if outline.len() > MAX_CONTOURS {
+            return Err(limit());
+        }
+        let outline = Outline::from_profile(outline, None);
+        if outline.edges.iter().any(|edge| !edge.closed) {
+            return Err("The Board Outline has open paths. Close or remove them before generating a full-board zone.".into());
+        }
+        if !outline.ambiguous.is_empty() {
+            return Err("The Board Outline has touching or crossing contours. Separate them before generating a full-board zone.".into());
+        }
+        let (stock, _) = outline.closed_material().map_err(|error| format!("Invalid Board Outline: {error}"))?;
+        if stock.is_empty() {
+            return Err("Draw a closed Board Outline before generating a full-board zone.".into());
+        }
+        // Resolved contours are straight integer paths. Voids are enclosed and cannot widen
+        // their aggregate envelope. Keep these exact extrema rather than rounding the kernel's
+        // millimetres back to nanometres, which could expand a coordinate past the native limit.
+        outline
+            .polygons
+            .iter()
+            .map(|polygon| point_bounds(polygon))
+            .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
+            .ok_or_else(|| "The Board Outline has no closed contours.".into())
     }
 }
 

@@ -207,6 +207,17 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             }
             CANCEL_UPDATE | CANCEL_BOARD_SETUP_PREVIEW => continue, // Tested with their corresponding preview.
             PREVIEW_ASSEMBLY_PROFILE => json!({"board":board,"profile":profile,"revision":1,"expected_revision":revision}),
+            board::plane_zone::PREVIEW_PLANE_ZONE => {
+                // Without a plane default, both scopes must report the model's refusal.
+                let params = json!({"board":board,"layer":layer,"expected_revision":revision});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_eq!(expected.code(), ErrorCode::InvalidParams, "{id}: {expected}");
+                assert!(expected.to_string().contains("plane default"), "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
             board::class_rules::ROUTE_RULES => json!({"at":{"x_nm":0,"y_nm":0},"layer":layer}),
             board::power::TRACK_CAPACITY => {
                 // A read: the derived target resolves identically on both hosts, never by

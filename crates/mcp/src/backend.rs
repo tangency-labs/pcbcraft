@@ -186,7 +186,8 @@ fn read_command_keeps_result(id: &str) -> bool {
 }
 
 /// Dispatch with the serving backend's version before invoking engine handlers.
-/// Symbol-field and net-label previews return the engine result even when inspection is disabled.
+/// Read queries, document previews and report-bearing edits such as plane-zone Apply keep their
+/// command result even when inspection is disabled.
 fn serve_session(session: &mut Session, method: &str, params: &Value, api_version: u32) -> Result<Value, Failure> {
     match method {
         "engine.commands" => Ok(Value::Array(describe_engine_commands(DEPRECATIONS))),
@@ -233,6 +234,7 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                         | pcbcraft_engine::REFILL_ZONES
                         | pcbcraft_engine::UNFILL_ZONES
                         | pcbcraft_engine::board::fill::INSPECT_FILL
+                        | pcbcraft_engine::board::plane_zone::APPLY_PLANE_ZONE
                         | pcbcraft_engine::EXPORT_FABRICATION
                         | pcbcraft_engine::board::arc::SET_ARCS
                         | pcbcraft_engine::MERGE_TRACKS
@@ -313,5 +315,69 @@ fn cross_probe(session: &Session, params: &Value) -> Result<Value, Failure> {
             Ok(json!({"terminal": project.terminal_for_pad(pad).map(Terminal::inspect)}))
         }
         _ => Err(invalid("provide either a terminal or a pad")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pcbcraft_engine::{
+        ADD_DRAWING, CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_RESISTOR, SET_BOARD_SETUP,
+        board::{
+            plane_zone::{APPLY_PLANE_ZONE, PREVIEW_PLANE_ZONE},
+            setup::LayerPurpose,
+        },
+    };
+
+    /// Both compact replies retain the review/result data, and a valid review does not grant
+    /// a read-only backend permission to generate a zone.
+    #[test]
+    fn compact_plane_zone_replies_keep_the_plan_and_change() {
+        let mut editor = Session::default();
+        editor.apply("project.new", &json!({"create_board":true})).unwrap();
+        let edit = |session: &mut Session, command, mut params: Value| {
+            params["expected_revision"] = json!(session.revision());
+            session.apply(command, &params).unwrap();
+        };
+        edit(&mut editor, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+        for x in [0, 25_400_000] {
+            edit(&mut editor, PLACE_RESISTOR, json!({"x_nm":x,"y_nm":0}));
+        }
+        let pins: Vec<_> = editor.project().unwrap().symbols().iter().map(|symbol| json!({"symbol":symbol.id(),"terminal":"1"})).collect();
+        edit(&mut editor, CONNECT_PINS, json!({"from":pins[0],"to":pins[1]}));
+        edit(&mut editor, pcbcraft_engine::nets::PROMOTE, json!({"anchor":pins[0]}));
+        let project = editor.project().unwrap();
+        let board = project.board_target().unwrap().board;
+        let setup = project.board_setup().unwrap().clone();
+        let layer = setup.copper_stack().next().unwrap().layer;
+        let outline = setup.layers().iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+        let registry = project.inspect_net_registry().unwrap();
+        let net = registry["nets"].as_array().unwrap().iter().find_map(|row| row["id"].as_str()).unwrap();
+        let points = [(0, 0), (21_000_000, 0), (21_000_000, 12_000_000), (0, 12_000_000)].map(|(x, y)| json!({"x_nm":x,"y_nm":y}));
+        edit(&mut editor, ADD_DRAWING, json!({"board":board,"layer":outline,"points":points,"closed":true}));
+        edit(&mut editor, SET_BOARD_SETUP, json!({"board":board,"setup":setup,"reference_intent":{"plane_defaults":[{"layer":layer,"net":net}]}}));
+
+        let snapshot = editor.snapshot().unwrap();
+        let call = |backend: &mut Headless, command, params: Value| {
+            backend.call("engine.execute", json!({"command":command,"params":params,"inspect":false}))
+        };
+        let mut writer = Headless::with_project(snapshot.clone());
+        let mut reader = Headless::with_scope(SessionScope::ReadOnly, Some(snapshot));
+        let mut args = json!({"board":board,"layer":layer,"expected_revision":writer.session.revision()});
+        let plan = call(&mut writer, PREVIEW_PLANE_ZONE, args.clone()).unwrap();
+        assert_eq!(plan["plan"]["net"], net);
+        assert_eq!(plan["plan"]["points"], json!(points));
+        let readonly_plan = call(&mut reader, PREVIEW_PLANE_ZONE, args.clone()).unwrap();
+        assert_eq!(readonly_plan["plan"], plan["plan"]);
+        assert_ne!(readonly_plan["acceptance"], plan["acceptance"]);
+        args["acceptance"] = readonly_plan["acceptance"].clone();
+        assert_eq!(call(&mut reader, APPLY_PLANE_ZONE, args.clone()).unwrap_err().code(), ErrorCode::OutOfScope.as_str());
+        assert_eq!(call(&mut writer, APPLY_PLANE_ZONE, args.clone()).unwrap_err().code(), ErrorCode::InvalidParams.as_str());
+        args["acceptance"] = plan["acceptance"].clone();
+        let change = call(&mut writer, APPLY_PLANE_ZONE, args).unwrap();
+        assert_eq!(change["created"], true);
+        assert_eq!(change["fill_state"], "pending");
+        assert_eq!(change["zone"], writer.session.inspect()["project"]["boards"][0]["zones"][0]["id"]);
+        assert!(change["zone"].is_string());
     }
 }

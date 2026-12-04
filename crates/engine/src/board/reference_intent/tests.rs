@@ -1,0 +1,588 @@
+//! Exercise authoring, history and native storage through the shared board commands.
+use super::*;
+use crate::{
+    CONNECT_PINS, DELETE_WIRE, INITIALIZE_BOARD_SETUP, PLACE_SYMBOL, PREVIEW_BOARD_SETUP, SET_BOARD_SETUP, Session,
+    persistence::{decode_documents, decode_packed, encode_documents, encode_packed},
+};
+use std::sync::Arc;
+
+/// Four physical copper layers and two independent numbered nets; no footprints or copper.
+fn fixture() -> (Session, Vec<Uuid>, Vec<Uuid>) {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    edit(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":4}));
+    for x in 0..4 {
+        edit(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":x*25_400_000,"y_nm":0}));
+    }
+    let pins = pins(&s);
+    for (a, b) in [(0, 1), (2, 3)] {
+        edit(&mut s, CONNECT_PINS, json!({"from":pins[a],"to":pins[b]}));
+    }
+    let p = s.project().unwrap();
+    let layers = p.board_setup().unwrap().copper_stack().map(|c| c.layer).collect();
+    let nets: Vec<_> = p.net_registry.records.iter().map(|record| record.id).collect();
+    assert_eq!(nets.len(), 2);
+    (s, layers, nets)
+}
+
+/// Resolve allocated symbol owners rather than assuming contiguous IDs between commands.
+fn pins(s: &Session) -> Vec<Value> {
+    s.project().unwrap().symbols().iter().map(|symbol| json!({"symbol":symbol.id(),"terminal":"1"})).collect()
+}
+
+/// The revision guard is supplied the same way by headless and GUI clients.
+fn edit(s: &mut Session, command: &str, mut params: Value) {
+    params["expected_revision"] = json!(s.revision());
+    s.apply(command, &params).unwrap();
+}
+
+/// This fixture has both a one-sided outer-layer mapping and a two-sided inner-layer mapping.
+fn candidate(layers: &[Uuid], nets: &[Uuid]) -> Value {
+    json!({"plane_defaults":[{"layer":layers[2],"net":nets[1]},{"layer":layers[1],"net":nets[0]}],
+    "profiles":[
+        {"id":Uuid::from_u128(51),"name":"Outer return","signals":[{"signal_layer":layers[0],"below":{"layer":layers[2],"net":nets[1]}}]},
+        {"id":Uuid::from_u128(50),"name":"Mixed routing","signals":[
+            {"signal_layer":layers[1],"above":{"layer":layers[0],"net":nets[0]},"below":{"layer":layers[2],"net":nets[1]}},
+            {"signal_layer":layers[3],"above":{"layer":layers[2],"net":nets[1]}}
+        ]}
+    ]})
+}
+
+/// Exact split and packed round trips, stable IDs, same instance bytes, and undo/redo. An
+/// authored stack role never creates or retargets a whole-layer default, track or zone.
+#[test]
+fn round_trip_keeps_board_scope_and_preserves_unused_bytes() {
+    let (mut s, layers, nets) = fixture();
+    let before = s.snapshot().unwrap();
+    let setup = json!(before.board_setup().unwrap());
+    let bytes = encode_documents(before.clone()).unwrap();
+    let path = before.board_document_path().unwrap();
+    let legacy: Value = serde_json::from_slice(&bytes[&path]).unwrap();
+    assert_eq!(legacy["format"], crate::persistence::CURRENT_BOARD_FORMAT);
+    assert!(legacy.get("reference_intent").is_none());
+    assert_eq!(encode_documents(decode_documents(&bytes).unwrap()).unwrap(), bytes);
+
+    edit(&mut s, SET_BOARD_SETUP, json!({"setup":setup,"reference_intent":candidate(&layers,&nets)}));
+    let authored = s.snapshot().unwrap();
+    assert!(Arc::ptr_eq(&authored.net_registry, &before.net_registry));
+    assert!(authored.board.zones.is_empty() && authored.board.tracks.is_empty() && authored.board.vias.is_empty());
+    let intent = authored.board_view(authored.board_target().unwrap()).unwrap().reference_intent();
+    assert_eq!(intent.plane_default(layers[1]), Some(nets[0]));
+    assert_eq!(intent.profiles().iter().map(|row| row.id).collect::<Vec<_>>(), [Uuid::from_u128(50), Uuid::from_u128(51)]);
+    assert_eq!(intent.profiles()[0].signal(layers[1]).unwrap().above.unwrap().layer, layers[0]);
+    assert!(intent.profiles()[0].signal(layers[1]).unwrap().below.is_some());
+    assert!(intent.profiles()[1].signal(layers[0]).unwrap().above.is_none());
+    assert!(intent.plane_defaults().windows(2).all(|rows| rows[0].layer < rows[1].layer));
+    assert!(intent.profiles()[0].signals.windows(2).all(|rows| rows[0].signal_layer < rows[1].signal_layer));
+    let stored = encode_documents(authored.clone()).unwrap();
+    let board: Value = serde_json::from_slice(&stored[&path]).unwrap();
+    assert_eq!(board["format"], "pcbcraft-board/68");
+    assert_eq!(board["reference_intent"], json!(intent));
+    assert_eq!(board["setup"], setup);
+    assert!(stored.iter().filter(|(file, _)| *file != &path).all(|(file, value)| bytes.get(file) == Some(value)));
+    let packed = encode_packed(authored.clone()).unwrap();
+    assert_eq!(decode_packed(&packed).unwrap().documents, stored);
+    let reopened = decode_documents(&stored).unwrap();
+    assert!(crate::persistence::has_current_write_formats(&stored, &reopened));
+    assert_eq!(encode_documents(reopened).unwrap(), stored);
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
+    s.apply("edit.redo", &json!({})).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), stored);
+
+    let mut role_edit = setup.clone();
+    role_edit["stackup"]["strata"][2]["role"] = json!("mixed");
+    edit(&mut s, SET_BOARD_SETUP, json!({"setup":role_edit}));
+    assert!(Arc::ptr_eq(&s.project().unwrap().board.reference_intent, &authored.board.reference_intent));
+    edit(&mut s, SET_BOARD_SETUP, json!({"setup":setup,"reference_intent":{}}));
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
+}
+
+/// Preview and Apply use the same canonical candidate; a token cannot authorize omission,
+/// a different default, or an obsolete revision. Canonical reorder alone keeps redo.
+#[test]
+fn canonical_review_tokens_and_no_op_history() {
+    let (mut s, layers, nets) = fixture();
+    let before = s.snapshot().unwrap();
+    let setup = json!(before.board_setup().unwrap());
+    let intent = candidate(&layers, &nets);
+    let rev = s.revision();
+    edit(&mut s, PREVIEW_BOARD_SETUP, json!({"setup":setup,"reference_intent":intent}));
+    let review = s.board_setup_preview().unwrap();
+    let token = review.plan_token;
+    assert!(review.can_apply && review.changes.reference_intent.is_some());
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    let err = s.apply(SET_BOARD_SETUP, &json!({"setup":setup,"plan_token":token,"expected_revision":rev})).unwrap_err();
+    assert!(err.to_string().contains("does not match"));
+    assert_eq!(s.board_setup_preview().unwrap().plan_token, token);
+    let mut reordered = intent.clone();
+    reordered["plane_defaults"].as_array_mut().unwrap().reverse();
+    reordered["profiles"].as_array_mut().unwrap().reverse();
+    reordered["profiles"][0]["signals"].as_array_mut().unwrap().reverse();
+    edit(&mut s, SET_BOARD_SETUP, json!({"setup":setup,"plan_token":token,"reference_intent":reordered}));
+    assert_eq!(s.revision(), rev + 1);
+    let authored = s.snapshot().unwrap();
+    let stale = s.apply(SET_BOARD_SETUP, &json!({"setup":setup,"reference_intent":{},"expected_revision":rev})).unwrap_err();
+    assert!(matches!(stale, crate::CommandError::StaleRevision { .. }), "{stale}");
+    assert!(Arc::ptr_eq(&authored, &s.snapshot().unwrap()));
+    edit(&mut s, SET_BOARD_SETUP, json!({"setup":setup,"reference_intent":{}}));
+    s.apply("edit.undo", &json!({})).unwrap();
+    let revision = s.revision();
+    edit(&mut s, SET_BOARD_SETUP, json!({"setup":setup,"reference_intent":intent}));
+    assert_eq!(s.revision(), revision);
+    assert!(s.available("edit.redo"));
+}
+
+/// Removing or physically reversing a reference layer refuses the whole candidate. A caller
+/// can clear/remap intent atomically with the new topology instead of losing choices silently.
+#[test]
+fn retiring_layers_requires_an_explicit_replacement() {
+    let (mut s, layers, nets) = fixture();
+    let setup = json!(s.project().unwrap().board_setup().unwrap());
+    edit(&mut s, SET_BOARD_SETUP, json!({"setup":setup,"reference_intent":candidate(&layers,&nets)}));
+    let before = s.snapshot().unwrap();
+    let smaller = json!(before.board_setup().unwrap().with_copper_count(2).unwrap());
+    let mut reversed = setup;
+    reversed["stackup"]["strata"].as_array_mut().unwrap().swap(2, 4);
+    for (bad_setup, cause) in [(reversed, "must be below"), (smaller.clone(), "absent or non-copper")] {
+        edit(&mut s, PREVIEW_BOARD_SETUP, json!({"setup":bad_setup}));
+        let review = s.board_setup_preview().unwrap();
+        assert!(!review.can_apply);
+        let expected = review.refusal.as_ref().unwrap().message.clone();
+        assert!(expected.contains(cause), "{expected}");
+        let params = json!({"setup":bad_setup,"plan_token":review.plan_token,"expected_revision":s.revision()});
+        assert_eq!(s.apply(SET_BOARD_SETUP, &params).unwrap_err().to_string(), expected);
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    }
+    edit(&mut s, PREVIEW_BOARD_SETUP, json!({"setup":smaller,"reference_intent":{}}));
+    let review = s.board_setup_preview().unwrap();
+    assert!(review.can_apply && review.changes.reference_intent.as_ref().unwrap().is_empty());
+    let token = review.plan_token;
+    edit(&mut s, SET_BOARD_SETUP, json!({"setup":smaller,"reference_intent":{},"plan_token":token}));
+    assert_eq!(s.project().unwrap().board_setup().unwrap().copper_stack().count(), 2);
+    assert!(s.project().unwrap().board.reference_intent.is_empty());
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.project().unwrap().board_setup(), before.board_setup());
+    assert_eq!(s.project().unwrap().board.reference_intent, before.board.reference_intent);
+}
+
+/// Reconciliation reserves both pre-merge UUIDs but does not redirect either selected net.
+/// Existing bindings can be kept; editing a target to a new site requires active authority.
+#[test]
+fn historical_nets_remain_readable_but_are_not_reselectable() {
+    let (mut s, layers, nets) = fixture();
+    let before = s.snapshot().unwrap();
+    let setup = json!(before.board_setup().unwrap());
+    edit(&mut s, SET_BOARD_SETUP, json!({"setup":setup,"reference_intent":candidate(&layers,&nets)}));
+    let pins = pins(&s);
+    edit(&mut s, CONNECT_PINS, json!({"from":pins[1],"to":pins[2]}));
+    let retired = s.snapshot().unwrap();
+    assert!(nets.iter().all(|&net| retired.zone_net_state(net) == "retired"));
+    let data = encode_documents(retired.clone()).unwrap();
+    let reopened = decode_documents(&data).unwrap();
+    assert_eq!(reopened.board.reference_intent, retired.board.reference_intent);
+    assert_eq!(encode_documents(reopened).unwrap(), data);
+    let mut intent = json!(retired.board.reference_intent.intent());
+    intent["profiles"][0]["name"] = json!("Renamed, same historical bindings");
+    edit(&mut s, SET_BOARD_SETUP, json!({"setup":setup,"reference_intent":intent}));
+    let renamed = s.snapshot().unwrap();
+    let defaults = intent["plane_defaults"].as_array_mut().unwrap();
+    defaults[0]["layer"] = json!(layers[0]);
+    let error = s.apply(SET_BOARD_SETUP, &json!({"setup":setup,"reference_intent":intent,"expected_revision":s.revision()})).unwrap_err();
+    assert!(error.to_string().contains("needs review"), "{error}");
+    assert!(Arc::ptr_eq(&renamed, &s.snapshot().unwrap()));
+    let joined = retired.wires().last().unwrap().id();
+    edit(&mut s, DELETE_WIRE, json!({"wire":joined}));
+    assert_eq!(s.project().unwrap().board.reference_intent, renamed.board.reference_intent);
+}
+
+/// Board/67 neither relaxes board/66's required table nor leaks the feature into prior headers.
+#[test]
+fn version_gate_preserves_local_nets_and_refuses_invalid_native_fields() {
+    let (mut s, layers, nets) = fixture();
+    let original = s.snapshot().unwrap();
+    let path = original.board_document_path().unwrap();
+    let mut original_docs = encode_documents(original.clone()).unwrap();
+    let mut local: Value = serde_json::from_slice(&original_docs[&path]).unwrap();
+    local["format"] = json!("pcbcraft-board/66");
+    local["local_nets"] = json!([{"kind":"net","id":1,"name":"Numeric local net"}]);
+    original_docs.insert(path.clone(), serde_json::to_vec(&local).unwrap());
+    s.open_snapshot(decode_documents(&original_docs).unwrap());
+    let setup = json!(original.board_setup().unwrap());
+    edit(&mut s, SET_BOARD_SETUP, json!({"setup":setup,"reference_intent":candidate(&layers,&nets)}));
+    let encoded = encode_documents(s.snapshot().unwrap()).unwrap();
+    let valid: Value = serde_json::from_slice(&encoded[&path]).unwrap();
+    assert_eq!(valid["format"], "pcbcraft-board/68");
+    assert_eq!(valid["local_nets"], local["local_nets"]);
+    assert_eq!(encode_documents(decode_documents(&encoded).unwrap()).unwrap(), encoded);
+    let check = |value: &Value, reason: &str| {
+        let mut invalid = encoded.clone();
+        invalid.insert(path.clone(), serde_json::to_vec(value).unwrap());
+        let e = decode_documents(&invalid).unwrap_err();
+        assert!(e.contains(reason), "expected {reason}: {e}");
+    };
+    let mut invalid = valid.clone();
+    invalid["format"] = json!("pcbcraft-board/66");
+    check(&invalid, "requires board format 68");
+    invalid = valid.clone();
+    invalid.as_object_mut().unwrap().remove("reference_intent");
+    check(&invalid, "both formats require it");
+    invalid = valid.clone();
+    invalid["reference_intent"] = json!({});
+    check(&invalid, "must be nonempty");
+    invalid["reference_intent"] = Value::Null;
+    check(&invalid, "invalid type");
+    invalid["reference_intent"] = json!([valid["reference_intent"]["plane_defaults"], [], []]);
+    check(&invalid, "object with named fields");
+    let stored = &valid["reference_intent"];
+    let default = &stored["plane_defaults"][0];
+    let profile = &stored["profiles"][0];
+    let (signal_index, signal) = profile["signals"].as_array().unwrap().iter().enumerate().find(|(_, row)| row.get("below").is_some()).unwrap();
+    let above = &signal["above"];
+    let row = format!("/profiles/0/signals/{signal_index}");
+    for (pointer, positional) in [
+        ("/plane_defaults/0".into(), json!([default["layer"], default["net"]])),
+        ("/profiles/0".into(), json!([profile["id"], profile["name"], profile["signals"]])),
+        (row.clone(), json!([signal["signal_layer"], signal["above"], signal["below"]])),
+        (format!("{row}/above"), json!([above["layer"], above["net"]])),
+    ] {
+        let mut malformed = valid.clone();
+        *malformed["reference_intent"].pointer_mut(&pointer).unwrap() = positional;
+        check(&malformed, "object with named fields");
+        let snapshot = s.snapshot().unwrap();
+        let params = json!({"setup":setup,"reference_intent":malformed["reference_intent"],"expected_revision":s.revision()});
+        for command in [PREVIEW_BOARD_SETUP, SET_BOARD_SETUP] {
+            let err = s.apply(command, &params).unwrap_err();
+            assert!(err.to_string().contains("object with named fields"), "{pointer}, {command}: {err}");
+            assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+        }
+    }
+    invalid = valid.clone();
+    invalid["reference_intent"]["plane_defaults"][0]["net"] = json!(Uuid::from_u128(888));
+    check(&invalid, "not registered on this board");
+    invalid = valid.clone();
+    invalid.as_object_mut().unwrap().remove("setup");
+    check(&invalid, "configured board stackup");
+    edit(&mut s, SET_BOARD_SETUP, json!({"setup":setup,"reference_intent":{}}));
+    let trimmed = encode_documents(s.snapshot().unwrap()).unwrap();
+    let board: Value = serde_json::from_slice(&trimmed[&path]).unwrap();
+    assert_eq!(board, local);
+}
+
+/// A split with four terminals preserves one active UUID, but every old choice loses its
+/// attestation independently. Only the reviewed binding becomes ready; Undo and reopen keep
+/// that difference, and a newly selected child is reviewed without redirecting any other use.
+#[test]
+fn surviving_uuid_requires_explicit_per_binding_reaffirmation() {
+    use crate::board::plane_zone::{APPLY_PLANE_ZONE, PREVIEW_PLANE_ZONE};
+    use ReferenceBindingState::{Ready, Split};
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    edit(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":4}));
+    for x in 0..5 {
+        edit(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":x*25_400_000,"y_nm":0}));
+    }
+    let pins = pins(&s);
+    edit(&mut s, CONNECT_PINS, json!({"from":pins[0],"to":pins[1]}));
+    let net = s.project().unwrap().net_registry.records[0].id;
+    edit(&mut s, CONNECT_PINS, json!({"from":pins[1],"to":pins[2]}));
+    let middle = s.project().unwrap().wires().last().unwrap().id();
+    edit(&mut s, CONNECT_PINS, json!({"from":pins[2],"to":pins[3]}));
+    let alternate_cut = s.project().unwrap().wires().last().unwrap().id();
+    edit(&mut s, CONNECT_PINS, json!({"from":pins[3],"to":pins[4]}));
+
+    let project = s.project().unwrap();
+    let board = project.board_target().unwrap().board;
+    let setup = project.board_setup().unwrap();
+    let layers: Vec<_> = setup.copper_stack().map(|row| row.layer).collect();
+    let outline = setup.layers().iter().find(|layer| layer.purpose == setup::LayerPurpose::Outline).unwrap().id;
+    let setup = json!(setup);
+    let points = [[0, 0], [5_000_000, 0], [5_000_000, 5_000_000], [0, 5_000_000]].map(|[x, y]| json!({"x_nm":x,"y_nm":y}));
+    edit(&mut s, crate::ADD_DRAWING, json!({"board":board,"layer":outline,"points":points,"closed":true}));
+    let profile = Uuid::from_u128(55);
+    let default = ReferenceBinding::PlaneDefault { layer: layers[1] };
+    let below = ReferenceBinding::ProfileSide { profile, signal_layer: layers[0], side: ReferenceSide::Below };
+    let intent = json!({"plane_defaults":[{"layer":layers[1],"net":net}],"profiles":[{"id":profile,"name":"L2 return",
+        "signals":[{"signal_layer":layers[0],"below":{"layer":layers[1],"net":net}}]}]});
+    edit(&mut s, SET_BOARD_SETUP, json!({"board":board,"setup":setup,"reference_intent":intent}));
+    let board_path = s.project().unwrap().board_document_path().unwrap();
+    let branch_base = s.snapshot().unwrap();
+    let before = encode_documents(branch_base.clone()).unwrap();
+    let pair = |project: &crate::Project| {
+        let view = project.boards().next().unwrap();
+        (view.reference_binding_state(default).unwrap(), view.reference_binding_state(below).unwrap())
+    };
+    let generation_args = |s: &Session| json!({"board":board,"layer":layers[1],"expected_revision":s.revision()});
+    assert_eq!(pair(s.project().unwrap()), (Ready, Ready));
+    let ready_args = generation_args(&s);
+    let ready = s.execute(PREVIEW_PLANE_ZONE, &ready_args).unwrap();
+
+    edit(&mut s, DELETE_WIRE, json!({"wire":middle}));
+    let split = s.snapshot().unwrap();
+    assert_eq!(split.zone_net_state(net), "active");
+    let child = split.net_registry.records.iter().find(|record| record.lineage.iter().any(|source| source.net == Some(net))).unwrap().id;
+    assert_eq!(split.zone_net_state(child), "active");
+    assert_eq!(pair(&split), (Split, Split));
+    let split_bytes = encode_documents(split.clone()).unwrap();
+    assert_eq!(split_bytes[&board_path], before[&board_path], "an electrical edit does not rewrite board intent");
+    let reopened = decode_documents(&split_bytes).unwrap();
+    assert_eq!(pair(&reopened), (Split, Split));
+    assert_eq!(encode_documents(reopened).unwrap(), split_bytes);
+
+    let mut args = generation_args(&s);
+    let refuse = s.execute(PREVIEW_PLANE_ZONE, &args).unwrap_err().to_string();
+    assert!(refuse.contains("split") && refuse.contains("Reaffirm"));
+    args["acceptance"] = ready["acceptance"].clone();
+    assert_eq!(s.execute(APPLY_PLANE_ZONE, &args).unwrap_err().to_string(), refuse);
+    assert!(Arc::ptr_eq(&s.snapshot().unwrap(), &split));
+    edit(&mut s, SET_BOARD_SETUP, json!({"board":board,"setup":setup,"reference_intent":intent}));
+    assert!(Arc::ptr_eq(&s.snapshot().unwrap(), &split), "a whole-form resend is not an acknowledgement");
+    let mut renamed = intent.clone();
+    renamed["profiles"][0]["name"] = json!("L2 return renamed");
+    edit(&mut s, SET_BOARD_SETUP, json!({"board":board,"setup":setup,"reference_intent":renamed}));
+    assert_eq!(pair(s.project().unwrap()), (Split, Split), "untargeted editing does not reset review");
+    s.apply("edit.undo", &Value::Null).unwrap();
+
+    let mut confirm = json!({"board":board,"setup":setup,"review_reference_bindings":[default]});
+    edit(&mut s, PREVIEW_BOARD_SETUP, confirm.clone());
+    let review = s.board_setup_preview().unwrap();
+    assert!(review.can_apply);
+    assert_eq!(review.changes.review_reference_bindings, [default]);
+    assert_eq!(review.changes.reference_intent, None);
+    confirm["plan_token"] = json!(review.plan_token);
+    let mut tampered = confirm.clone();
+    tampered["review_reference_bindings"] = json!([below]);
+    tampered["expected_revision"] = json!(s.revision());
+    assert!(s.apply(SET_BOARD_SETUP, &tampered).unwrap_err().to_string().contains("does not match"));
+    edit(&mut s, SET_BOARD_SETUP, confirm);
+    assert_eq!(pair(s.project().unwrap()), (Ready, Split));
+    let args = generation_args(&s);
+    assert_eq!(s.execute(PREVIEW_PLANE_ZONE, &args).unwrap()["plan"]["net"], json!(net));
+    let acknowledged = encode_documents(s.snapshot().unwrap()).unwrap();
+    let native: Value = serde_json::from_slice(&acknowledged[&board_path]).unwrap();
+    assert_eq!(native["format"], "pcbcraft-board/69");
+    let expected = descendant_only_digest(net, &[child]);
+    assert_eq!(native["reference_intent"]["reviewed_lineage"], json!([{"binding":default,"branch_fingerprint":expected}]));
+    let reopened = decode_documents(&acknowledged).unwrap();
+    assert!(crate::persistence::has_current_write_formats(&acknowledged, &reopened));
+    assert_eq!(pair(&reopened), (Ready, Split));
+    assert_eq!(encode_documents(reopened).unwrap(), acknowledged);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(pair(s.project().unwrap()), (Split, Split));
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), split_bytes);
+    s.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(pair(s.project().unwrap()), (Ready, Split));
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), acknowledged);
+    let revision = s.revision();
+    edit(&mut s, SET_BOARD_SETUP, json!({"board":board,"setup":setup,"review_reference_bindings":[default]}));
+    assert_eq!(s.revision(), revision);
+
+    let mut rebound = intent;
+    rebound["profiles"][0]["signals"][0]["below"]["net"] = json!(child);
+    edit(&mut s, SET_BOARD_SETUP, json!({"board":board,"setup":setup,"reference_intent":rebound}));
+    let view = s.project().unwrap().boards().next().unwrap();
+    assert_eq!(view.reference_intent().binding_target(below).unwrap().net, child);
+    assert_eq!(pair(s.project().unwrap()), (Ready, Ready));
+    assert_eq!(view.reference_intent().plane_default(layers[1]), Some(net));
+    assert!(view.zones().is_empty());
+
+    // Git can choose independent, byte-for-byte native documents from two valid histories.
+    // Both split the same parent once, but review on this branch cannot authorize the other.
+    let mut alternate = Session::default();
+    alternate.open_snapshot(branch_base);
+    edit(&mut alternate, DELETE_WIRE, json!({"wire":alternate_cut}));
+    assert_eq!(pair(alternate.project().unwrap()), (Split, Split));
+    let other = direct_branches(&alternate.project().unwrap().net_registry, net);
+    assert_eq!(other.len(), 1);
+    assert_ne!(other[0], child);
+    let mut mixed = encode_documents(alternate.snapshot().unwrap()).unwrap();
+    mixed.insert(board_path.clone(), acknowledged[&board_path].clone());
+    alternate.open_snapshot(decode_documents(&mixed).unwrap());
+    assert_eq!(encode_documents(alternate.snapshot().unwrap()).unwrap(), mixed);
+    assert_eq!(pair(alternate.project().unwrap()), (Split, Split));
+    let mut generation = generation_args(&alternate);
+    assert!(alternate.execute(PREVIEW_PLANE_ZONE, &generation).unwrap_err().to_string().contains("split"));
+    generation["acceptance"] = ready["acceptance"].clone();
+    assert!(alternate.execute(APPLY_PLANE_ZONE, &generation).unwrap_err().to_string().contains("split"));
+    assert_eq!(encode_documents(alternate.snapshot().unwrap()).unwrap(), mixed);
+    edit(&mut alternate, SET_BOARD_SETUP, json!({"board":board,"setup":setup,"review_reference_bindings":[default]}));
+    let generation = generation_args(&alternate);
+    assert_eq!(alternate.execute(PREVIEW_PLANE_ZONE, &generation).unwrap()["plan"]["net"], json!(net));
+
+    // Exercise the historical wire format in the decoder, not a hand-edit in a product workflow.
+    let raw = std::str::from_utf8(&acknowledged[&board_path]).unwrap();
+    let historical =
+        raw.replace("pcbcraft-board/69", "pcbcraft-board/68").replace(&format!(r#""branch_fingerprint":"{expected}""#), r#""splits_seen":1"#);
+    assert_ne!(raw, historical);
+    let mut old_docs = acknowledged.clone();
+    old_docs.insert(board_path.clone(), historical.into_bytes());
+    let legacy = decode_documents(&old_docs).unwrap();
+    assert!(crate::persistence::has_current_write_formats(&old_docs, &legacy));
+    assert_eq!(encode_documents(legacy.clone()).unwrap(), old_docs);
+    assert_eq!(pair(&legacy), (Split, Split));
+
+    let mut positional_count: Value = serde_json::from_slice(&old_docs[&board_path]).unwrap();
+    positional_count["reference_intent"]["reviewed_lineage"][0] = json!([default, 1]);
+    let mut positional_binding = native.clone();
+    positional_binding["reference_intent"]["reviewed_lineage"][0]["binding"] = json!(["plane_default", layers[1]]);
+    for invalid in [positional_count, positional_binding] {
+        let mut bad = acknowledged.clone();
+        bad.insert(board_path.clone(), serde_json::to_vec(&invalid).unwrap());
+        let err = decode_documents(&bad).err().expect("positional review data must not load");
+        assert!(err.contains("object with named fields"), "{err}");
+    }
+    let snapshot = s.snapshot().unwrap();
+    let positional_selector = json!({"board":board,"setup":setup,"expected_revision":s.revision(),
+        "review_reference_bindings":[["plane_default",layers[1]]]});
+    for command in [PREVIEW_BOARD_SETUP, SET_BOARD_SETUP] {
+        let err = s.apply(command, &positional_selector).unwrap_err();
+        assert!(err.to_string().contains("must list distinct valid reference binding selectors"), "{command}: {err}");
+        assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+    }
+    let mut legacy_session = Session::default();
+    legacy_session.open_snapshot(legacy);
+    assert!(legacy_session.execute(PREVIEW_PLANE_ZONE, &generation_args(&legacy_session)).unwrap_err().to_string().contains("split"));
+    edit(&mut legacy_session, SET_BOARD_SETUP, json!({"board":board,"setup":setup,"review_reference_bindings":[default]}));
+    assert_eq!(encode_documents(legacy_session.snapshot().unwrap()).unwrap(), acknowledged);
+
+    // Dropping the logical split entirely likewise cannot revive an old, nonempty review.
+    // Explicit review of the unsplit branch clears the row and restores the older header.
+    for reviewed_board in [&acknowledged[&board_path], &old_docs[&board_path]] {
+        let mut rolled_back = before.clone();
+        rolled_back.insert(board_path.clone(), reviewed_board.clone());
+        let mut reverted = Session::default();
+        reverted.open_snapshot(decode_documents(&rolled_back).unwrap());
+        assert_eq!(pair(reverted.project().unwrap()), (Split, Ready));
+        assert_eq!(encode_documents(reverted.snapshot().unwrap()).unwrap(), rolled_back);
+        assert!(reverted.execute(PREVIEW_PLANE_ZONE, &generation_args(&reverted)).is_err());
+        edit(&mut reverted, SET_BOARD_SETUP, json!({"board":board,"setup":setup,"review_reference_bindings":[default]}));
+        assert_eq!(pair(reverted.project().unwrap()), (Ready, Ready));
+        assert_eq!(encode_documents(reverted.snapshot().unwrap()).unwrap(), before);
+    }
+
+    let mut malformed = acknowledged;
+    let mut invalid = native;
+    invalid["reference_intent"]["reviewed_lineage"][0]["splits_seen"] = json!(2);
+    malformed.insert(board_path.clone(), serde_json::to_vec(&invalid).unwrap());
+    assert!(decode_documents(&malformed).unwrap_err().contains("well-formed review rows"));
+    invalid["reference_intent"]["reviewed_lineage"][0].as_object_mut().unwrap().remove("splits_seen");
+    invalid["format"] = json!("pcbcraft-board/68");
+    malformed.insert(board_path, serde_json::to_vec(&invalid).unwrap());
+    assert!(decode_documents(&malformed).unwrap_err().contains("exact reference review requires board format 69"));
+}
+
+/// Derive the fixture's direct branches without the production fingerprint or its traversal.
+fn direct_branches(registry: &Registry, net: Uuid) -> Vec<Uuid> {
+    registry.records.iter().filter(|row| row.lineage.iter().any(|source| source.net == Some(net))).map(|row| row.id).collect()
+}
+
+/// Historical /68 descendant-only encoding, independent of the current review implementation.
+fn descendant_only_digest(net: Uuid, branches: &[Uuid]) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"pcbcraft:reference-branches:1\0");
+    digest.update(net.as_bytes());
+    for id in branches {
+        digest.update(id.as_bytes());
+    }
+    format!("{:x}", digest.finalize())
+}
+
+/// Saving a review after resolving a split cannot authorize a different resolution of that same
+/// split. Both histories have the same descendant IDs; it is the restored branch that differs.
+#[test]
+fn review_cannot_cross_resolutions_of_the_same_ambiguous_split() {
+    use crate::{ADD_DRAWING, DELETE_ITEMS, board::plane_zone::PREVIEW_PLANE_ZONE, nets::RESOLVE_AMBIGUITY, selection::Selection};
+    use ReferenceBindingState::{Ambiguous, Ready, Split};
+
+    let mut left = Session::default();
+    left.apply("project.new", &json!({"create_board":true})).unwrap();
+    edit(&mut left, INITIALIZE_BOARD_SETUP, json!({"copper_layers":4}));
+    for x in 0..6 {
+        edit(&mut left, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":x*25_400_000,"y_nm":0}));
+    }
+    let pins = pins(&left);
+    edit(&mut left, CONNECT_PINS, json!({"from":pins[0],"to":pins[1]}));
+    let net = left.project().unwrap().net_registry.records[0].id;
+    for (a, b) in [(0, 2), (2, 3), (0, 4), (4, 5)] {
+        edit(&mut left, CONNECT_PINS, json!({"from":pins[a],"to":pins[b]}));
+    }
+
+    let view = left.project().unwrap().boards().next().unwrap();
+    let board = view.target.board;
+    let setup = view.setup().unwrap();
+    let layers: Vec<_> = setup.copper_stack().map(|row| row.layer).collect();
+    let outline = setup.layers().iter().find(|layer| layer.purpose == setup::LayerPurpose::Outline).unwrap().id;
+    let setup = json!(setup);
+    let points = [[0, 0], [5_000_000, 0], [5_000_000, 5_000_000], [0, 5_000_000]].map(|[x, y]| json!({"x_nm":x,"y_nm":y}));
+    edit(&mut left, ADD_DRAWING, json!({"board":board,"layer":outline,"points":points,"closed":true}));
+    let profile = Uuid::from_u128(56);
+    let default = ReferenceBinding::PlaneDefault { layer: layers[1] };
+    let below = ReferenceBinding::ProfileSide { profile, signal_layer: layers[0], side: ReferenceSide::Below };
+    let intent = json!({"plane_defaults":[{"layer":layers[1],"net":net}],"profiles":[{"id":profile,"name":"L2 return",
+        "signals":[{"signal_layer":layers[0],"below":{"layer":layers[1],"net":net}}]}]});
+    edit(&mut left, SET_BOARD_SETUP, json!({"board":board,"setup":setup,"reference_intent":intent}));
+
+    let removed = Selection {
+        symbols: [pins[0]["symbol"].as_str().unwrap().into(), pins[1]["symbol"].as_str().unwrap().into()].into(),
+        ..Selection::default()
+    };
+    edit(&mut left, DELETE_ITEMS, json!({"items":removed}));
+    let common = left.snapshot().unwrap();
+    let path = common.board_document_path().unwrap();
+    let states = |project: &crate::Project| {
+        let view = project.boards().next().unwrap();
+        (view.reference_binding_state(default).unwrap(), view.reference_binding_state(below).unwrap())
+    };
+    let generation = |session: &Session| json!({"board":board,"layer":layers[1],"expected_revision":session.revision()});
+    let review = json!({"board":board,"setup":setup,"review_reference_bindings":[default,below]});
+    assert_eq!(states(&common), (Ambiguous, Ambiguous));
+    let branches = direct_branches(&common.net_registry, net);
+    assert_eq!(branches.len(), 2);
+
+    edit(&mut left, RESOLVE_AMBIGUITY, json!({"net":net,"anchor":pins[2]}));
+    assert_eq!(states(left.project().unwrap()), (Split, Split));
+    edit(&mut left, SET_BOARD_SETUP, review.clone());
+    let left_snapshot = left.snapshot().unwrap();
+    assert_eq!(states(&left_snapshot), (Ready, Ready));
+    assert_eq!(left.execute(PREVIEW_PLANE_ZONE, &generation(&left)).unwrap()["plan"]["net"], json!(net));
+    let left_docs = encode_documents(left_snapshot.clone()).unwrap();
+    assert_eq!(states(&decode_documents(&left_docs).unwrap()), (Ready, Ready));
+    let view = left_snapshot.boards().next().unwrap();
+    assert_eq!(view.reference_bindings_needing_review().count(), 0);
+
+    // Exercise the previous /68 digest in the decoder: it is not a second authoring path.
+    let v1 = descendant_only_digest(net, &branches);
+    let current = branch_fingerprint(&left_snapshot.net_registry, net).unwrap();
+    assert_ne!(v1, current);
+    let mut old_docs = left_docs.clone();
+    let old_board = std::str::from_utf8(&left_docs[&path]).unwrap().replace(&current, &v1);
+    old_docs.insert(path.clone(), old_board.into_bytes());
+    let old = decode_documents(&old_docs).unwrap();
+    assert_eq!(encode_documents(old.clone()).unwrap(), old_docs);
+    assert_eq!(states(&old), (Split, Split));
+
+    let mut right = Session::default();
+    right.open_snapshot(common);
+    edit(&mut right, RESOLVE_AMBIGUITY, json!({"net":net,"anchor":pins[4]}));
+    let right_snapshot = right.snapshot().unwrap();
+    assert_eq!(states(&right_snapshot), (Split, Split));
+    assert_eq!(direct_branches(&left_snapshot.net_registry, net), branches);
+    assert_eq!(direct_branches(&right_snapshot.net_registry, net), branches);
+    assert_ne!(left_snapshot.net_registry.record(net).unwrap().primary, right_snapshot.net_registry.record(net).unwrap().primary);
+
+    // Both versions are command-authored. Combine only the independently saved board and
+    // schematic/network documents, as a folder history merge can do without touching records.
+    let mut mixed = encode_documents(right_snapshot).unwrap();
+    mixed.insert(path.clone(), left_docs[&path].clone());
+    let reopened = decode_documents(&mixed).unwrap();
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), mixed);
+    right.open_snapshot(reopened);
+    assert_eq!(states(right.project().unwrap()), (Split, Split), "a review of the other resolution is not authority");
+    assert!(right.execute(PREVIEW_PLANE_ZONE, &generation(&right)).unwrap_err().to_string().contains("split"));
+    assert_eq!(encode_documents(right.snapshot().unwrap()).unwrap(), mixed);
+
+    edit(&mut right, SET_BOARD_SETUP, review);
+    assert_eq!(states(right.project().unwrap()), (Ready, Ready));
+    assert_eq!(right.execute(PREVIEW_PLANE_ZONE, &generation(&right)).unwrap()["plan"]["net"], json!(net));
+}
