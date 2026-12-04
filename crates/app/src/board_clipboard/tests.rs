@@ -347,6 +347,88 @@ fn unsupported_arc_canvas_edits_preserve_revision_and_history() {
     assert!(!app.session.available("edit.redo"));
 }
 
+/// A live view action exposes the exact selected track without altering the project. A hidden
+/// or stale target must not clear a mixed selection or move the camera.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn locate_track_projects_a_single_editable_selection_and_refuses_stale_authority() {
+    let mut h = board();
+    let app = h.state();
+    let target = app.views.active.board.target.unwrap();
+    let project = app.session.project().unwrap();
+    let layer = project
+        .board_view(target)
+        .unwrap()
+        .layers()
+        .iter()
+        .find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper)
+        .unwrap()
+        .id;
+    let revision = app.session.revision();
+    h.state_mut().run(
+        ADD_TRACKS,
+        &json!({"layer":layer,"width_nm":250_000,
+        "points":[{"x_nm":0,"y_nm":5_000_000},{"x_nm":10_000_000,"y_nm":5_000_000}],"expected_revision":revision}),
+    );
+    assert_eq!(h.state().message, None);
+    h.run();
+    let app = h.state_mut();
+    let track = app.session.project().unwrap().board_view(target).unwrap().tracks()[0].id;
+    app.select_all_board();
+    let id = app.views.active.id();
+    let args = json!({"view":id.0,"board":target.board,"track":track,"expected_revision":app.session.revision(),
+        "history_root_revision":app.session.history_root_revision()});
+    let before = app.session.snapshot().unwrap();
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    let selection = app.views.active.board.selection.clone();
+    let center = app.views.active.camera.center();
+    assert!(!selection.is_empty());
+    app.views.active.board.hidden_layers.insert(layer.to_string());
+    assert!(app.run_window_command(&ctx, "view.locate_track", &args).is_err());
+    assert_eq!(app.views.active.board.selection, selection);
+    assert_eq!(app.views.active.camera.center(), center);
+    app.views.active.board.hidden_layers.remove(&layer.to_string());
+    for field in ["expected_revision", "history_root_revision", "board"] {
+        let mut stale = args.clone();
+        stale[field] = if field == "board" { json!(Uuid::nil()) } else { json!(args[field].as_u64().unwrap() + 1) };
+        assert!(app.run_window_command(&ctx, "view.locate_track", &stale).is_err());
+        assert_eq!(app.views.active.board.selection, selection);
+        assert_eq!(app.views.active.camera.center(), center);
+    }
+    app.views.active.filters.tracks = false;
+    assert!(app.run_window_command(&ctx, "view.locate_track", &args).is_err());
+    app.views.active.filters.tracks = true;
+    assert_eq!(app.views.active.board.selection, selection);
+    app.run_window_command(&ctx, "view.locate_track", &args).unwrap();
+    assert!(app.views.active.board.selection.is_empty());
+    assert_eq!(app.views.active.board.tracks.selected, [track].into());
+    assert_eq!(app.views.active.camera.center(), Point { x_nm: 5_000_000, y_nm: 5_000_000 });
+    assert_eq!(app.session.revision(), args["expected_revision"].as_u64().unwrap());
+    assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+    let inspection = crate::window_commands::inspect_editor(app);
+    let view = inspection["views"].as_array().unwrap().iter().find(|view| view["id"] == args["view"]).unwrap();
+    assert_eq!(view["board"]["target"], json!(target));
+    assert_eq!(view["board"]["selected_straight_track"], json!(track));
+
+    // A catalog in another host blocks that host, not the board view bound to the main window.
+    app.run_window_command(&ctx, "view.open_window", &json!({"view":id.0})).unwrap();
+    let host = *app.views.hosts.keys().find(|host| **host != app.views.main).unwrap();
+    let other = app.views.hosts[&host].focused;
+    app.run_window_command(&ctx, "view.split", &json!({"view":other.0,"split":true})).unwrap();
+    let schematic = app.views.hosts[&host].layout.visible_views().into_iter().find(|view| *view != other).unwrap();
+    app.views.switch_workspace(schematic, Workspace::Schematic, &app.session);
+    app.run_window_command(&ctx, "view.focus", &json!({"view":schematic.0})).unwrap();
+    app.run_window_command(&ctx, "window.set_catalog_mode", &json!({"window":host.0,"mode":"expanded"})).unwrap();
+    app.run_window_command(&ctx, "window.set_panel", &json!({"window":host.0,"panel":"parts","open":true})).unwrap();
+    assert!(app.host_catalog_is_modal(host));
+    let mut other_args = args.clone();
+    other_args["view"] = json!(other.0);
+    assert!(app.run_window_command(&ctx, "view.locate_track", &other_args).is_err());
+    app.run_window_command(&ctx, "view.locate_track", &args).unwrap();
+    assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+}
+
 /// Mixed visible geometry can be selected, copied and deleted atomically; hidden layers and
 /// filters constrain selection without removing any authored data.
 #[test]

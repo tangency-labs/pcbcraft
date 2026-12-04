@@ -106,12 +106,12 @@ fn canceled_failed_and_stale_imports_preserve_the_open_project() {
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
     click(&mut h, "Close");
 
-    h.state_mut().begin_kicad_import(project_files::KiCadInput::Paths { schematic: path.clone(), board: None }, &ctx).unwrap();
+    h.state_mut().begin_kicad_import(project_files::KiCadInput::Paths { source: path.clone(), board: None }, &ctx).unwrap();
     h.state_mut().stop_waiting_for_file(None).unwrap();
     finish_file(&mut h);
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 
-    h.state_mut().begin_kicad_import(project_files::KiCadInput::Paths { schematic: path, board: None }, &ctx).unwrap();
+    h.state_mut().begin_kicad_import(project_files::KiCadInput::Paths { source: path, board: None }, &ctx).unwrap();
     h.state_mut().session.apply("project.rename", &json!({"name":"Newer project"})).unwrap();
     let edited = h.state().session.snapshot().unwrap();
     finish_file(&mut h);
@@ -151,7 +151,7 @@ fn open_and_save_cannot_replace_a_pending_import() {
     let ctx = h.ctx.clone();
     let app = h.state_mut();
     app.files.use_stand_in();
-    app.begin_kicad_import(project_files::KiCadInput::Paths { schematic, board: None }, &ctx).unwrap();
+    app.begin_kicad_import(project_files::KiCadInput::Paths { source: schematic, board: None }, &ctx).unwrap();
     let operation = app.files.inspect(&app.session)["operation"].clone();
 
     let error = app.files.open(&app.session, &ctx).unwrap_err();
@@ -217,6 +217,54 @@ fn desktop_project_import_discovers_board_and_applies_rules() {
     assert_eq!(reopened_board.outline_bounds(), board.outline_bounds());
 }
 
+/// Both desktop entry points adopt standalone PCB files directly into Layout.
+#[test]
+fn desktop_imports_standalone_boards_into_layout() {
+    for (from_home, save_format, output_name) in [(false, SaveFormat::Folder, "Standalone"), (true, SaveFormat::Archive, "Standalone.pc")] {
+        let dir = tempfile::tempdir().unwrap();
+        let board_path = dir.path().join("Standalone.kicad_pcb");
+        std::fs::write(&board_path, ROUTED_BOARD).unwrap();
+        let mut h = harness();
+        h.state_mut().automation.observing = true;
+        h.state_mut().files.kicad_import_source = Some(board_path.clone());
+        if from_home {
+            h.state_mut().show_home();
+            h.run();
+            click_handle(&mut h, "home:import_kicad");
+        } else {
+            click(&mut h, "File");
+            click_handle(&mut h, "file:import");
+        }
+        finish_file(&mut h);
+        assert!(matches!(h.state().dialog, Dialog::KiCadImport(crate::kicad_import_ui::Status::Imported(_))), "{:?}", h.state().dialog);
+        let snapshot = h.state().session.snapshot().unwrap();
+        let board = snapshot.boards().next().unwrap();
+        assert_eq!(h.state().views.active.workspace, Workspace::Board);
+        assert!(h.state().files.dirty(&h.state().session));
+        assert_eq!(std::fs::read_to_string(&board_path).unwrap(), ROUTED_BOARD);
+        assert!(board.footprints().all(|footprint| footprint.component.is_empty()));
+        assert!(!board.copper_nets().unwrap().is_empty());
+        let (footprint, pad, name) = board
+            .footprints()
+            .find_map(|footprint| footprint.pads.into_iter().find_map(|pad| Some((footprint.id.clone(), pad.number, pad.net?))))
+            .unwrap();
+
+        let ctx = h.ctx.clone();
+        click(&mut h, "Close");
+        h.state_mut().files.use_stand_in();
+        h.state_mut().save_project_file(Some(save_format), &ctx);
+        let output = dir.path().join(output_name);
+        h.state_mut().files.finish_stand_in(output.clone());
+        finish_file(&mut h);
+        std::fs::remove_file(board_path).unwrap();
+        let reopened = pcbcraft_storage::open(&output).unwrap();
+        let reopened_board = reopened.boards().next().unwrap();
+        assert_eq!(reopened_board.copper_with_nets().unwrap(), board.copper_with_nets().unwrap());
+        let placement = reopened_board.footprint(&footprint).unwrap();
+        assert_eq!(placement.pads.iter().find(|land| land.number == pad).unwrap().net.as_deref(), Some(name.as_str()));
+    }
+}
+
 /// The native companion picker is reached only for a missing root and can be canceled.
 #[test]
 fn desktop_locates_a_missing_project_schematic() {
@@ -254,7 +302,7 @@ fn canceling_the_picker_or_refusing_board_keeps_the_open_project() {
     assert_eq!(h.state().files.inspect(&h.state().session)["last"]["status"], "cancelled");
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 
-    h.state_mut().begin_kicad_import(project_files::KiCadInput::Paths { schematic, board: Some(invalid_board) }, &ctx).unwrap();
+    h.state_mut().begin_kicad_import(project_files::KiCadInput::Paths { source: schematic, board: Some(invalid_board) }, &ctx).unwrap();
     finish_file(&mut h);
     assert!(matches!(&h.state().dialog, Dialog::KiCadImport(crate::kicad_import_ui::Status::Failed(error)) if error.contains("Invalid.kicad_pcb")));
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
