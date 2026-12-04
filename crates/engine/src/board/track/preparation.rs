@@ -489,6 +489,7 @@ impl CopperEditJob {
         Ok(false)
     }
     /// Shared native/browser phases use exactly the synchronous command's geometry and short policy.
+    /// Added tracks and vias are refused first when they enter a footprint rule area forbidding them.
     fn advance(&mut self, budget: usize) -> Result<bool, CommandError> {
         if self.command == unroute::UNROUTE_CONNECTION {
             return self.advance_unroute(budget);

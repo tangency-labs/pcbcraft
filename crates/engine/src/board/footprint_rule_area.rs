@@ -184,6 +184,8 @@ struct CopperKeepout {
 }
 
 impl CopperKeepouts {
+    /// Prebuild every area with a restriction other than pours, as the design check and
+    /// route search need them.
     pub(super) fn new(view: BoardView<'_>) -> Result<Self, String> {
         Self::including(view, |area| area.disallow.iter().any(|rule| *rule != Restriction::Pours))
     }
@@ -194,6 +196,8 @@ impl CopperKeepouts {
         Self::including(view, |area| area.disallow.iter().any(|rule| restrictions.contains(rule)))
     }
 
+    /// Resolve and parse the placed areas `includes` selects. Fails when they exceed the placed
+    /// geometry limit, need an incompatible stackup or have no material.
     fn including(view: BoardView<'_>, includes: impl Fn(&RuleArea) -> bool) -> Result<Self, String> {
         let areas = placed(view, includes)?;
         let mut parsed = Vec::with_capacity(areas.len());
