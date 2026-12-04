@@ -16,6 +16,7 @@ pub fn is_copper_edit(command: &str) -> bool {
             | ADD_VIA
             | MOVE_TRACKS
             | RESHAPE_TRACKS
+            | REPLACE_TRACK_PATH
             | SET_TRACK_WIDTH
             | SET_VIA_SIZE
             | DELETE_TRACKS
@@ -439,8 +440,13 @@ impl CopperEditJob {
     /// only after replacement validation, avoiding an extra browser batch for ordinary edits.
     /// For `MERGE_TRACKS`, run shared candidate validation and document-size checking here on
     /// the worker so committing on the editor thread only publishes the prepared snapshot.
+    /// A `REPLACE_TRACK_PATH` dry run keeps its report and drops the validated candidate.
     fn finish_prepared(&mut self) -> Result<(), CommandError> {
         let mut candidate = self.candidate.take();
+        // A dry run validates the whole replacement but publishes nothing.
+        if self.command == REPLACE_TRACK_PATH && self.params["dry_run"].as_bool() == Some(true) {
+            candidate = None;
+        }
         let mut prepared_highest = None;
         if self.command == MERGE_TRACKS
             && let Some(project) = candidate.take()
@@ -541,12 +547,13 @@ impl CopperEditJob {
                 if self.command == ADD_TRACKS {
                     self.displacements = replacements::Changes::from_params(&self.params)?;
                 }
-                let CandidateEdit { candidate, added, replacements } =
+                let CandidateEdit { candidate, added, replacements, report } =
                     edit_candidate(&self.context.source.snapshot, self.command, &self.params, self.displacements.as_ref())?;
                 self.added = added;
+                self.report = report;
                 self.replacement_origins = replacements;
                 self.candidate = candidate.map(Arc::new);
-                if matches!(self.command, ADD_TRACKS | ADD_VIA)
+                if matches!(self.command, ADD_TRACKS | ADD_VIA | REPLACE_TRACK_PATH)
                     && let Some(candidate) = &self.candidate
                 {
                     let view =
@@ -571,7 +578,7 @@ impl CopperEditJob {
                         command: self.command,
                         params: self.params.clone(),
                         class_rules: None,
-                        report: None,
+                        report: self.report.take(),
                     }));
                     return Ok(true);
                 }
