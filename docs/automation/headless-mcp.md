@@ -271,7 +271,8 @@ An MCP client can use `schematic.connect_pins` to join two terminals from
 project revision with the two endpoints. In a project with several sheets,
 `sheet` may be omitted: the wire goes on the sheet that holds both symbols. The
 command is refused with `invalid_params` naming the cause when a symbol is on no
-sheet or the two symbols are on different sheets; a given `sheet` must hold both. The wire never touches a pin, label or
+sheet, a symbol is on more than one sheet (pass `sheet`), or the two symbols are on
+different sheets; a given `sheet` must hold both. The wire never touches a pin, label or
 wire of another net: when the direct route would, it takes the shortest clear
 route with one or two bends on the grid, and when none exists the command is
 refused with `unavailable`; draw that wire with `bends` instead. Project inspection returns the wires,
