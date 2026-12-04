@@ -40,8 +40,11 @@ pub(super) fn notes(texts: &[Text], boxes: &[TextBox], room: usize, report: &mut
             continue;
         }
         let [left, top, right, bottom] = text_box.margins_nm;
-        let corner = at(text_box.text.at);
-        let (w, h) = (text_box.size.x_nm, text_box.size.y_nm);
+        // A negative size reaches left or up from the written corner: KiCad 10.0.6 draws the box
+        // from its top-left corner either way.
+        let (size, written) = (text_box.size, at(text_box.text.at));
+        let corner = Point { x_nm: written.x_nm + size.x_nm.min(0), y_nm: written.y_nm + size.y_nm.min(0) };
+        let (w, h) = (size.x_nm.abs(), size.y_nm.abs());
         // The box's corner where its text starts, and its length along and across the text.
         let (origin, along, across) = if frame.rotation == 0 { (corner, w, h) } else { (Point { x_nm: corner.x_nm, y_nm: corner.y_nm + h }, h, w) };
         // The margins stay on the box's own sides: a quarter-turned text starts at the bottom

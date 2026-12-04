@@ -1231,8 +1231,12 @@ fn text_box(node: &Node) -> Option<TextBox> {
     let size = xy(node.child("size")?, 0)?;
     let margins_nm = match node.child("margins") {
         Some(margins) => [nm(margins.number(0)?)?, nm(margins.number(1)?)?, nm(margins.number(2)?)?, nm(margins.number(3)?)?],
-        // KiCad's default margin: three quarters of the letter height.
-        None => [text.size_nm * 3 / 4; 4],
+        // KiCad's default margin: half the border's stroke width as written (negative for no
+        // border) plus three quarters of the letter height (KiCad 10.0.6, measured as a black box).
+        None => {
+            let stroke = nm(node.child("stroke").and_then(|s| s.child("width")).and_then(|w| w.number(0)).unwrap_or(0.0))?;
+            [stroke / 2 + text.size_nm * 3 / 4; 4]
+        }
     };
     Some(TextBox { text, size, margins_nm })
 }

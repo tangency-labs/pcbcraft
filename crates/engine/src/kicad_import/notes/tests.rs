@@ -229,3 +229,20 @@ fn lines_past_the_room_are_counted_without_being_laid_out() {
     assert_eq!(notes.len(), 2);
     assert!(report.notes().any(|n| n == ("sheet text lines past a sheet's 256 text notes left out", 100_000)), "{report:?}");
 }
+
+#[test]
+fn a_text_box_with_a_negative_size_is_laid_out_from_its_top_left_corner() {
+    // KiCad 10.0.6 draws a box at (100, 100) sized (-20, -10) from (80, 90) to (100, 100), with
+    // each margin on its own side.
+    let mut report = Report::default();
+    let flipped = |words: &str, justify, vjustify| TextBox {
+        size: KPoint { x_nm: -20_000_000, y_nm: -10_000_000 },
+        ..text_box(words, 0, (0, 0), justify, vjustify)
+    };
+    let boxes = [flipped("a", Justify::Left, VJustify::Top), flipped("b", Justify::Right, VJustify::Bottom)];
+    let notes = notes(&[], &boxes, crate::sheet_text::MAX_TEXTS, &mut report);
+    assert_eq!(laid_out(&notes), [("a", p(81_000_000, 93_000_000), 0, TextAlign::Start), ("b", p(97_000_000, 95_000_000), 0, TextAlign::End)]);
+    let words = "one two three four five six seven eight nine ten";
+    let wrapped = all_notes(&[], &[flipped(words, Justify::Left, VJustify::Top)], &mut Report::default());
+    assert!(wrapped.len() > 1 && wrapped.iter().all(|n| width(&n.text, n.height_nm) <= 16_000_000), "{wrapped:?}");
+}

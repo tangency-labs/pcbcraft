@@ -394,12 +394,14 @@ fn sheet_text_keeps_its_vertical_justification_and_text_boxes_their_frame() {
            (text "c" (at 0 0 0))
            (text_box "one\ntwo" (at 10 20 0) (size 30 8) (margins 1 2 3 4) (effects (font (size 1.27 1.27)) (justify left top)))
            (text_box "plain" (at 0 0 90) (size 5 6) (effects (font (size 2 2))))
+           (text_box "stroked" (at 0 0 0) (size 5 6) (stroke (width 0.4)) (effects (font (size 2 2))))
+           (text_box "borderless" (at 0 0 0) (size 5 6) (stroke (width -1)) (effects (font (size 2 2))))
            (text_box " " (at 0 0 0) (size 5 6))"#,
     ))
     .unwrap();
     let vertical: Vec<_> = s.texts.iter().map(|t| t.vjustify).collect();
     assert_eq!(vertical, [VJustify::Bottom, VJustify::Top, VJustify::Center]);
-    let [first, second] = s.text_boxes.as_slice() else { panic!("{:?}", s.text_boxes) };
+    let [first, second, stroked, borderless] = s.text_boxes.as_slice() else { panic!("{:?}", s.text_boxes) };
     assert_eq!((first.text.text.as_str(), first.text.at, first.size), ("one\ntwo", mm(10.0, 20.0), mm(30.0, 8.0)));
     assert_eq!(
         (first.text.justify, first.text.vjustify, first.margins_nm),
@@ -407,6 +409,9 @@ fn sheet_text_keeps_its_vertical_justification_and_text_boxes_their_frame() {
     );
     // Without margins, KiCad's default: three quarters of the letter height.
     assert_eq!((second.text.rotation_mdeg, second.margins_nm), (90_000, [1_500_000; 4]));
+    // Plus half the box's stroke width, as KiCad 10.0.6 draws it: 1.7 mm for a 0.4 mm stroke,
+    // 1 mm for a -1 (no border) stroke.
+    assert_eq!((stroked.margins_nm, borderless.margins_nm), ([1_700_000; 4], [1_000_000; 4]));
     assert_eq!((second.text.justify, second.text.vjustify), (Justify::Center, VJustify::Center));
     assert_eq!(s.notes.iter().collect::<Vec<_>>(), [("text box that is blank or out of range left out", 1)]);
 }
