@@ -6,6 +6,8 @@ use egui_kittest::{Harness, kittest::Queryable};
 mod native;
 #[cfg(target_os = "linux")]
 mod native_detached;
+#[cfg(not(target_arch = "wasm32"))]
+mod reference_cold;
 mod screenshot;
 mod window_size;
 
