@@ -9,9 +9,12 @@
 //! through a pour, parallel routes, unplaceable contacts — are explicit statuses
 //! with reasons, never guesses.
 
-use super::power::{
-    pad_name, resolve_net_membership,
-    voltage_drop::graph::{self, EdgeKind, Topology},
+use super::{
+    power::{
+        pad_name, resolve_net_membership,
+        voltage_drop::graph::{self, EdgeKind, Topology},
+    },
+    view::BoardView,
 };
 use crate::{CommandError, Session, nets::ClassTarget};
 use serde_json::{Value, json};
@@ -429,6 +432,14 @@ fn path_report(topology: &mut Topology, from: &str, to: &str, layers: &[(Uuid, S
     }))
 }
 
+/// The board's layers for report rows: copper in stackup order from the top,
+/// then layers outside the stackup in board order.
+fn stackup_layers(view: BoardView<'_>, topology: &Topology) -> Vec<(Uuid, String)> {
+    let mut layers: Vec<(Uuid, String)> = view.layers().into_iter().map(|layer| (layer.id, layer.name)).collect();
+    layers.sort_by_key(|(id, _)| topology.stackup.copper_position(*id).unwrap_or(usize::MAX));
+    layers
+}
+
 /// A geometry pad name `footprint:pad` as a `{footprint, pad}` address.
 fn pad_value(name: &str) -> Value {
     let (footprint, pad) = name.split_once(':').unwrap_or((name, ""));
@@ -457,9 +468,7 @@ impl Session {
         let (membership, persistent) = resolve_net_membership(project, view, &target)?;
         let name = view.net_membership_name(membership);
         let mut topology = graph::topology(view, membership, persistent, false)?;
-        // Layer rows follow the stackup from the top; layers outside it keep board order after.
-        let mut layers: Vec<(Uuid, String)> = view.layers().into_iter().map(|layer| (layer.id, layer.name)).collect();
-        layers.sort_by_key(|(id, _)| topology.stackup.copper_position(*id).unwrap_or(usize::MAX));
+        let layers = stackup_layers(view, &topology);
         let net = net_report(&topology, &layers);
         let path = match &ends {
             Some((from, to)) => {
@@ -483,6 +492,10 @@ impl Session {
         }))
     }
 }
+
+mod signal_path;
+
+pub use signal_path::MEASURE_SIGNAL_PATH;
 
 #[cfg(test)]
 mod tests;

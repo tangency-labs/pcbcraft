@@ -449,6 +449,14 @@ Parallel routes and pads joined through a pour are `ambiguous`, unrouted pads
 `not_connected`. The read-only report is identical headless and live and kept
 with `inspect: false`; see [Route length](pcb/route-length.md).
 
+`pcb.measure_signal_path` measures a path from a `from` pad to a `to` pad on
+another net through two-pad series parts, such as a termination resistor. It
+reports each net's segment as `pcb.measure_routes` reports a path, each series
+part's pad-centre to pad-centre span, and the total. The parts come from
+`through` (footprint IDs) or from the only chain with the fewest two-pad parts;
+a tie is `ambiguous` and a branching `through` list `unsupported`. See
+[Signal paths](pcb/route-length.md#signal-paths-through-series-parts).
+
 ## MCP reference
 
 - <a name="command-api-version"></a>[Command API version](automation/command-api.md#command-api-version),

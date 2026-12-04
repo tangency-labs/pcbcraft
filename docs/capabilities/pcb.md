@@ -90,6 +90,10 @@
   per layer pair, and the routed path between two of its pads with stubs listed separately.
   Parallel routes and pour-joined pads are `ambiguous`, never guessed; track inspection
   carries `length_nm`. See [Route length](../pcb/route-length.md).
+- `pcb.measure_signal_path` measures one path from a pad to a pad across nets through two-pad
+  series parts: each segment, each part's pad-centre span and the total. Two candidate chains,
+  a branching `through` list or a part with more than two pads are statuses with reasons. See
+  [Signal paths](../pcb/route-length.md#signal-paths-through-series-parts).
 - Closed outlines use even-odd nesting for cutouts. Meeting outlines form one union component and
   report `ambiguous_outline`, while disjoint cutouts stay cutouts.
 - Native background and browser incremental DRC support cancellation, stage progress, coalesced

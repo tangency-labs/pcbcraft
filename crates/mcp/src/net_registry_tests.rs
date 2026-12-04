@@ -1006,3 +1006,31 @@ fn route_length_shares_live_and_headless_reports() {
     assert_eq!(path["length_nm"], json!(2 * (above - start.y_nm) + (end.x_nm - start.x_nm)));
     assert_eq!(report["route_length"]["totals"]["tracks"], 3);
 }
+
+/// The signal-path measurement is one engine command on both hosts: live and
+/// headless MCP list it with its required pads and return the same report with
+/// inspection suppressed. Two pads of one net are a path with no series parts.
+#[test]
+fn signal_path_shares_live_and_headless_reports() {
+    use pcbcraft_engine::board::route_length::MEASURE_SIGNAL_PATH;
+    let RoutedPair { project, source, load, start, end, above, .. } = routed_pair();
+    let query = json!({"command":MEASURE_SIGNAL_PATH,"inspect":false,"params":{"from":source,"to":load}});
+    let mut headless = Headless::with_scope(pcbcraft_engine::SessionScope::ReadOnly, Some(project.clone()));
+    let mut session = Session::default();
+    session.open_snapshot(project);
+    let mut live = OpenEditor { session, blocked: false };
+    let revision = live.session.revision();
+    for catalog in
+        [headless.call("engine.commands", json!({})).unwrap(), call_editor(&mut live, &json!({"method":"engine.commands","params":{}})).unwrap()]
+    {
+        let command = catalog.as_array().unwrap().iter().find(|entry| entry["id"] == MEASURE_SIGNAL_PATH).expect("the signal path is discoverable");
+        assert_eq!(command["params"]["required"], json!(["from", "to"]));
+    }
+    let report = call_editor(&mut live, &json!({"method":"engine.execute","params":query})).unwrap();
+    assert_eq!(headless.call("engine.execute", query.clone()).unwrap(), report);
+    assert_eq!(live.session.revision(), revision);
+    let path = &report["signal_path"];
+    assert_eq!(path["status"], "measured", "reasons: {}", path["reasons"]);
+    assert_eq!(path["series_parts"], json!([]));
+    assert_eq!(path["length_nm"], json!(2 * (above - start.y_nm) + (end.x_nm - start.x_nm)));
+}
