@@ -10,9 +10,10 @@
 //! Silkscreen clearance uses the plotted same-side solder-mask openings.
 use super::{
     clearance::{BoardGeometry, Object as Item},
+    fill::Fill,
     footprint_rule_area::{CopperKeepouts, Restriction},
     geometry::Contour,
-    track::Land,
+    track::{Copper, CopperItems, Land, islands_with_arcs},
     update::TerminalKey,
     view::BoardView,
 };
@@ -353,20 +354,7 @@ impl BoardView<'_> {
             }
         }
 
-        if let Ok(ratsnest) = self.ratsnest() {
-            for line in &ratsnest.lines {
-                found.push(Violation {
-                    kind: Kind::Unconnected,
-                    message: "Unrouted connection".into(),
-                    at: midpoint(line.from.position, line.to.position),
-                    items: vec![
-                        format!("{}:{}", line.from.footprint, line.from.pad.number.as_str()),
-                        format!("{}:{}", line.to.footprint, line.to.pad.number.as_str()),
-                    ],
-                    nets: Vec::new(),
-                });
-            }
-        }
+        self.check_unrouted(&geometry.lands, fill.as_deref(), &mut found);
 
         let keepouts = CopperKeepouts::new(self);
         match &keepouts {
@@ -385,6 +373,44 @@ impl BoardView<'_> {
         let mut report = found.finish(rules, effective.sources);
         report.class_rules = class_rules;
         report
+    }
+
+    /// Report airwires using the same fill observation as zone diagnostics and shorts. Without
+    /// ready fill, use the legacy routed islands, not the merged roots used to diagnose shorts.
+    fn check_unrouted(self, lands: &[Land], fill: Option<&Fill>, found: &mut Findings) {
+        if !self.has_accepted_connectivity() {
+            return;
+        }
+        let (tracks, vias, arcs) = (self.tracks(), self.vias(), self.arc_tracks());
+        let raw;
+        let copper = if tracks.is_empty() && vias.is_empty() && arcs.is_empty() && self.zones().is_empty() {
+            // Preserve the ratsnest's pad-only behavior even if an empty pour was completed.
+            raw = Copper::default();
+            &raw
+        } else if let Some(fill) = fill {
+            &fill.copper
+        } else {
+            if lands.iter().try_for_each(Land::validate_material).is_err() {
+                return;
+            }
+            let Ok((copper, _)) = islands_with_arcs(CopperItems { lands, tracks, vias, arcs }) else { return };
+            raw = copper;
+            &raw
+        };
+        if let Ok(ratsnest) = self.ratsnest_with_copper(copper) {
+            for line in &ratsnest.lines {
+                found.push(Violation {
+                    kind: Kind::Unconnected,
+                    message: "Unrouted connection".into(),
+                    at: midpoint(line.from.position, line.to.position),
+                    items: vec![
+                        format!("{}:{}", line.from.footprint, line.from.pad.number.as_str()),
+                        format!("{}:{}", line.to.footprint, line.to.pad.number.as_str()),
+                    ],
+                    nets: Vec::new(),
+                });
+            }
+        }
     }
 
     fn check_copper_keepouts(keepouts: &CopperKeepouts, items: &[Item], found: &mut Findings) {

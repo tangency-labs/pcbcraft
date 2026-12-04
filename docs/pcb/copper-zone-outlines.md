@@ -102,9 +102,11 @@ area and bounds. Retired or ambiguous
 net identities produce no conductive fill and remain explicit findings.
 
 Connectivity and airwires use actual retained islands, so disconnected pieces of
-one zone do not become electrically joined merely by sharing its UUID. DRC uses
-the same analytic material; stricter diagnostic thresholds check that material
-without silently refilling it under different rules. Display triangles have no
+one zone do not become electrically joined merely by sharing its UUID. In each
+DRC report, zone diagnostics, shorts and unrouted connections use the same fill
+observation. A concurrent pour or removal does not change the copper used for
+part of the report. Stricter diagnostic thresholds check that material without
+silently refilling it under different rules. Display triangles have no
 electrical authority. An explicitly net-assigned via connects wherever its land
 touches retained fill on a layer it spans. Advanced pour and thermal policies are
 tracked in [#304](https://github.com/tangency-labs/pcbcraft/issues/304).
