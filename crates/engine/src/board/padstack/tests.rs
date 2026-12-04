@@ -506,20 +506,21 @@ fn windows() -> Vec<OffsetLand> {
     [(-130_000, -130_000), (130_000, -130_000), (-130_000, 130_000), (130_000, 130_000)].map(|(x, y)| window(x, y)).into()
 }
 
-/// The built-in 0402 resistor in format 14 with windowed paste on pad 1.
+/// The built-in 0402 resistor in format 15 with windowed paste on pad 1.
 fn windowed_resistor() -> crate::board::definition::FootprintDefinition {
-    use crate::board::definition::{USER_ARTWORK_FORMAT, basic_components};
+    use crate::board::definition::{WINDOWED_PASTE_FORMAT, basic_components};
     let mut definition = (*basic_components("resistor-0402").unwrap()).clone();
-    definition.format = USER_ARTWORK_FORMAT.into();
+    definition.format = WINDOWED_PASTE_FORMAT.into();
     definition.pads[0].pad_stack = Some(Box::new(PadStack { mounting_paste_openings: windows(), ..PadStack::default() }));
     definition
 }
 
-/// Separate openings need format 14, survive a native round trip byte for byte, and stay out
-/// of files without them. A single opening keeps its format 9 encoding.
+/// Separate openings need format 15, survive a native round trip byte for byte, and stay out
+/// of files without them. A single opening keeps its format 9 encoding. A format 14 file that
+/// carries a list is refused on read and write, and format 15 is refused without a list.
 #[test]
-fn windowed_paste_openings_round_trip_and_need_format_14() {
-    use crate::board::definition::{LAYER_PADSTACK_FORMAT, basic_components, read_saved, write_saved};
+fn windowed_paste_openings_round_trip_and_need_format_15() {
+    use crate::board::definition::{LAYER_PADSTACK_FORMAT, USER_ARTWORK_FORMAT, WINDOWED_PASTE_FORMAT, basic_components, read_saved, write_saved};
     use serde_json::Value;
 
     let original = (*basic_components("resistor-0402").unwrap()).clone();
@@ -534,12 +535,25 @@ fn windowed_paste_openings_round_trip_and_need_format_14() {
     assert_eq!(*reopened, definition);
     assert_eq!(write_saved(&reopened).unwrap(), bytes);
     let value: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value["format"], WINDOWED_PASTE_FORMAT);
     assert_eq!(value["pads"][0]["pad_stack"]["mounting_paste_openings"].as_array().unwrap().len(), 4);
     assert!(value["pads"][0]["pad_stack"].get("opposite_paste_openings").is_none());
     assert!(value["pads"][1].get("pad_stack").is_none());
 
-    definition.format = LAYER_PADSTACK_FORMAT.into();
-    assert!(write_saved(&definition).unwrap_err().contains("separate paste openings"));
+    // The closed format 14 vocabulary does not gain the list, on read or on write.
+    let required = format!("separate paste openings require {WINDOWED_PASTE_FORMAT}");
+    let mut older = value.clone();
+    older["format"] = USER_ARTWORK_FORMAT.into();
+    let error = read_saved(&serde_json::to_vec(&older).unwrap()).unwrap_err();
+    assert!(error.contains(&required), "unexpected error: {error}");
+    for format in [USER_ARTWORK_FORMAT, LAYER_PADSTACK_FORMAT] {
+        definition.format = format.into();
+        assert!(write_saved(&definition).unwrap_err().contains(&required));
+    }
+    // Format 15 is written only for a list, so a definition without one keeps its older bytes.
+    let mut unwindowed = (*basic_components("resistor-0402").unwrap()).clone();
+    unwindowed.format = WINDOWED_PASTE_FORMAT.into();
+    assert!(unwindowed.validate().unwrap_err().contains(&required));
 
     let mut single = original.clone();
     single.format = LAYER_PADSTACK_FORMAT.into();
@@ -641,8 +655,8 @@ fn windowed_paste_openings_reject_opposite_face_on_component_side_pad() {
 /// derived opening, and a board-local single opening replaces the pattern with one flash.
 #[test]
 fn windowed_paste_exports_every_opening_and_follows_flips() {
-    use crate::board::{definition::write_saved, drc::tests::outline, setup::Side, track::tests::view};
-    use crate::{ASSIGN_FOOTPRINT, INITIALIZE_BOARD_SETUP, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR, SET_FOOTPRINT_TRANSFORM, Session};
+    use crate::SET_FOOTPRINT_TRANSFORM;
+    use crate::board::{setup::Side, track::tests::view};
     use serde_json::json;
 
     /// Count flashes made with the aperture whose definition ends in `shape`.
@@ -665,39 +679,7 @@ fn windowed_paste_exports_every_opening_and_follows_flips() {
     let all_flashes = |gerber: &str| gerber.lines().filter(|line| line.ends_with("D03*")).count();
     const WINDOW: &str = "R,0.200000X0.200000";
 
-    let mut definition = windowed_resistor();
-    definition.library = "original-windowed".into();
-    definition.id = "windowed-0402".into();
-    definition.revision = 1;
-    let file = write_saved(&definition).unwrap();
-    let manifest = json!({"format":crate::library::LIBRARY_FORMAT,"id":definition.library,"name":"Windowed paste","license":definition.license});
-    let mut session = Session::default();
-    session.apply("project.new", &json!({"create_board":true})).unwrap();
-    session
-        .execute(
-            "library.load_source",
-            &json!({"source":"windowed-fixture","documents":{
-                "library.json":manifest.to_string(),
-                "footprints/windowed-0402.json":String::from_utf8(file).unwrap()
-            }}),
-        )
-        .unwrap();
-    session.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
-    session.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
-    let component = session.project().unwrap().components().next().unwrap().id();
-    session
-        .apply(
-            ASSIGN_FOOTPRINT,
-            &json!({"component":component,"library":definition.library,"definition":definition.id,
-            "definition_revision":1,"mapping":{"1":"1","2":"2"},"expected_revision":session.revision()}),
-        )
-        .unwrap();
-    session
-        .apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":10_000_000,"y_nm":10_000_000,"expected_revision":session.revision()}))
-        .unwrap();
-    outline(&mut session);
-    let placement = view(&session).footprints().next().unwrap();
-    let (id, origin) = (placement.id, placement.position);
+    let (mut session, id, origin) = place_windowed(windowed_resistor());
 
     for bottom in [false, true] {
         if bottom {
@@ -735,4 +717,126 @@ fn windowed_paste_exports_every_opening_and_follows_flips() {
     let paste = &output.iter().find(|file| file.name.ends_with("-Paste_Bottom.gbr")).unwrap().contents;
     assert_eq!(flashes(paste, WINDOW), 1);
     assert_eq!(all_flashes(paste), 2);
+}
+
+/// Publish `definition` as a one-footprint library, then place it for a resistor on an
+/// outlined two-layer board at (10, 10) mm. Returns the session, placement ID and position.
+pub(crate) fn place_windowed(mut definition: crate::board::definition::FootprintDefinition) -> (crate::Session, String, Point) {
+    use crate::board::{definition::write_saved, drc::tests::outline, track::tests::view};
+    use crate::{ASSIGN_FOOTPRINT, INITIALIZE_BOARD_SETUP, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR, Session};
+    use serde_json::json;
+
+    definition.library = "original-windowed".into();
+    definition.id = "windowed-0402".into();
+    definition.revision = 1;
+    let file = write_saved(&definition).unwrap();
+    let manifest = json!({"format":crate::library::LIBRARY_FORMAT,"id":definition.library,"name":"Windowed paste","license":definition.license});
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    session
+        .execute(
+            "library.load_source",
+            &json!({"source":"windowed-fixture","documents":{
+                "library.json":manifest.to_string(),
+                "footprints/windowed-0402.json":String::from_utf8(file).unwrap()
+            }}),
+        )
+        .unwrap();
+    session.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+    session.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    let component = session.project().unwrap().components().next().unwrap().id();
+    session
+        .apply(
+            ASSIGN_FOOTPRINT,
+            &json!({"component":component,"library":definition.library,"definition":definition.id,
+            "definition_revision":1,"mapping":{"1":"1","2":"2"},"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    session
+        .apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":10_000_000,"y_nm":10_000_000,"expected_revision":session.revision()}))
+        .unwrap();
+    outline(&mut session);
+    let placement = view(&session).footprints().next().unwrap();
+    let (id, origin) = (placement.id, placement.position);
+    (session, id, origin)
+}
+
+/// A window list stored only in a board-local pad override needs board format 67. The library
+/// footprint keeps its own format, the board reopens byte for byte, and a board without such an
+/// override keeps its earlier format. An older board header carrying the list is refused, and so
+/// is format 67 without one.
+#[test]
+fn board_local_windowed_paste_override_needs_board_format_67() {
+    use crate::board::track::tests::view;
+    use crate::persistence::{CURRENT_BOARD_FORMAT, decode_documents, encode_documents, test_board_path};
+    use serde_json::{Value, json};
+    const PAD_OVERRIDE_BOARD_FORMAT: &str = "pcbcraft-board/60";
+    const LOCAL_NETS_BOARD_FORMAT: &str = "pcbcraft-board/66";
+    const WINDOWED_PASTE_BOARD_FORMAT: &str = "pcbcraft-board/67";
+
+    /// Save the session and return the documents with the parsed board document and its path.
+    fn save(session: &crate::Session) -> (crate::persistence::Documents, String, Value) {
+        let documents = encode_documents(session.snapshot().unwrap()).unwrap();
+        let path = test_board_path(&documents);
+        let board = serde_json::from_slice(&documents[&path]).unwrap();
+        (documents, path, board)
+    }
+
+    let mut session = crate::Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    for (command, mut params) in [
+        (crate::PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0})),
+        (crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2})),
+        (
+            crate::PLACE_FOOTPRINT,
+            json!({"symbol":"symbol-2","definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":10_000_000,"y_nm":10_000_000}),
+        ),
+    ] {
+        params["expected_revision"] = json!(session.revision());
+        session.apply(command, &params).unwrap();
+    }
+    let (plain, _, board) = save(&session);
+    assert_eq!(board["format"], CURRENT_BOARD_FORMAT);
+
+    let id = view(&session).footprints().next().unwrap().id;
+    let default = view(&session).pad_properties(&id, "1").unwrap().default.clone();
+    assert!(!default.has_paste_openings());
+    let mut windowed = default.clone();
+    windowed.pad_stack = Some(Box::new(PadStack { mounting_paste_openings: windows(), ..PadStack::default() }));
+    session.apply(SET_PAD_PROPERTIES, &json!({"footprint":id,"pad":"1","properties":windowed,"expected_revision":session.revision()})).unwrap();
+    let (saved, path, board) = save(&session);
+    assert_eq!(board["format"], WINDOWED_PASTE_BOARD_FORMAT);
+    assert_eq!(String::from_utf8_lossy(&saved[&path]).matches("\"mounting_paste_openings\"").count(), 1);
+    // Only the board changes; the pinned library footprint keeps its own format and bytes.
+    for (name, bytes) in &plain {
+        if name.starts_with("library/footprints/") {
+            assert_eq!(saved.get(name), Some(bytes), "{name}");
+        }
+    }
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), saved);
+    let mut session = crate::Session::default();
+    session.open_snapshot(reopened);
+    assert_eq!(view(&session).pad_properties(&id, "1").unwrap().effective, &windowed);
+    let pad = view(&session).footprint(&id).unwrap().pads.into_iter().find(|pad| pad.number == "1").unwrap();
+    assert_eq!(pad.paste_openings(crate::board::setup::Side::Front).len(), 4);
+
+    let text = String::from_utf8(saved[&path].clone()).unwrap();
+    for older in [LOCAL_NETS_BOARD_FORMAT, PAD_OVERRIDE_BOARD_FORMAT] {
+        let mut changed = saved.clone();
+        changed.insert(path.clone(), text.replacen(board["format"].as_str().unwrap(), older, 1).into_bytes());
+        let error = decode_documents(&changed).unwrap_err();
+        assert!(error.contains("require board format 67"), "unexpected error for {older}: {error}");
+    }
+
+    // Removing the list keeps the sparse override in board format 60, and format 67 alone is refused.
+    let mut single = default.clone();
+    single.pad_stack = Some(Box::new(PadStack { mounting_paste: Some(LayerFeature::Shape { land: window(0, 0) }), ..PadStack::default() }));
+    session.apply(SET_PAD_PROPERTIES, &json!({"footprint":id,"pad":"1","properties":single,"expected_revision":session.revision()})).unwrap();
+    let (unwindowed, path, board) = save(&session);
+    assert_eq!(board["format"], PAD_OVERRIDE_BOARD_FORMAT);
+    let mut raised = unwindowed.clone();
+    let text = String::from_utf8(unwindowed[&path].clone()).unwrap();
+    raised.insert(path, text.replacen(PAD_OVERRIDE_BOARD_FORMAT, WINDOWED_PASTE_BOARD_FORMAT, 1).into_bytes());
+    assert!(decode_documents(&raised).unwrap_err().contains("format 67 requires one"));
 }

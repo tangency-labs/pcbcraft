@@ -126,6 +126,9 @@ pub(crate) const BOARD_ONLY_FORMAT: &str = "pcbcraft-board/61";
 pub(crate) const FILLED_DRAWING_BOARD_FORMAT: &str = "pcbcraft-board/62";
 pub(crate) const ZONE_HOLES_BOARD_FORMAT: &str = "pcbcraft-board/63";
 pub(crate) const LOCAL_NETS_BOARD_FORMAT: &str = "pcbcraft-board/66";
+/// Format 66 vocabulary plus separate paste openings in a board-local pad override. Written
+/// only when such an override exists, so boards without one keep their earlier format.
+pub(crate) const WINDOWED_PASTE_BOARD_FORMAT: &str = "pcbcraft-board/67";
 pub(crate) const POUR_KEEPOUT_BOARD_FORMAT: &str = "pcbcraft-board/64";
 pub(crate) const BOARD_TEXT_FORMAT: &str = "pcbcraft-board/65";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
@@ -1135,9 +1138,19 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 
     // Current boards use one record vocabulary. The older headers still require or forbid
     // particular records, while all versions share the record and geometry validators.
-    let supports_local_nets = board.format == LOCAL_NETS_BOARD_FORMAT;
-    if supports_local_nets != board.local_nets.as_ref().is_some_and(|rows| !rows.is_empty()) || board.local_nets.as_ref().is_some_and(Vec::is_empty) {
-        return Err("board.json: board format 66 requires a nonempty local net table".into());
+    let windowed_paste = board.format == WINDOWED_PASTE_BOARD_FORMAT;
+    if windowed_paste
+        != board.footprints.iter().any(|footprint| footprint.pad_overrides.values().any(crate::board::definition::RectPad::has_paste_openings))
+    {
+        return Err("board.json: separate paste openings in a pad override require board format 67, and format 67 requires one".into());
+    }
+    let supports_local_nets = windowed_paste || board.format == LOCAL_NETS_BOARD_FORMAT;
+    let has_local_nets = board.local_nets.as_ref().is_some_and(|rows| !rows.is_empty());
+    if (board.format == LOCAL_NETS_BOARD_FORMAT && !has_local_nets)
+        || (!supports_local_nets && has_local_nets)
+        || board.local_nets.as_ref().is_some_and(Vec::is_empty)
+    {
+        return Err("board.json: a local net table requires board format 66 or later, and format 66 requires a nonempty local net table".into());
     }
     let supports_text = supports_local_nets || board.format == BOARD_TEXT_FORMAT;
     if !supports_local_nets
@@ -1479,7 +1492,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let setup = match (board.format.as_str(), board.setup) {
         (
-            LOCAL_NETS_BOARD_FORMAT
+            WINDOWED_PASTE_BOARD_FORMAT
+            | LOCAL_NETS_BOARD_FORMAT
             | BOARD_TEXT_FORMAT
             | POUR_KEEPOUT_BOARD_FORMAT
             | ZONE_HOLES_BOARD_FORMAT
@@ -1493,7 +1507,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             Some(value),
         ) => Some(decode_setup(&value, false)?),
         (
-            LOCAL_NETS_BOARD_FORMAT
+            WINDOWED_PASTE_BOARD_FORMAT
+            | LOCAL_NETS_BOARD_FORMAT
             | BOARD_TEXT_FORMAT
             | POUR_KEEPOUT_BOARD_FORMAT
             | ZONE_HOLES_BOARD_FORMAT
@@ -1623,7 +1638,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             if used.insert(path.clone()) {
                 let bytes = documents.get(&path).ok_or_else(|| format!("{path}: missing pinned footprint"))?;
                 let definition = crate::board::definition::read_saved(bytes).or_else(|error| {
-                    refuse_newer_tag(&path, bytes, crate::board::definition::USER_ARTWORK_FORMAT)?;
+                    refuse_newer_tag(&path, bytes, crate::board::definition::WINDOWED_PASTE_FORMAT)?;
                     Err(format!("{path}: {error}"))
                 })?;
                 if definition.key() != key {
@@ -2006,7 +2021,7 @@ impl Versioned for SheetDocument {
 }
 
 impl Versioned for BoardDocument {
-    const NEWEST: &'static str = LOCAL_NETS_BOARD_FORMAT;
+    const NEWEST: &'static str = WINDOWED_PASTE_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3248,6 +3263,8 @@ struct BoardChecks {
     padstack_definitions: BTreeSet<crate::board::definition::Key>,
     has_board_only: bool,
     has_pad_overrides: bool,
+    /// Whether a board-local pad override carries separate paste openings (board format 67).
+    has_windowed_overrides: bool,
 }
 
 impl BoardChecks {
@@ -3358,6 +3375,7 @@ impl BoardChecks {
                     crate::board::footprint_rule_area::validate_placement(board, footprint, self.copper_order.as_deref().unwrap_or_default())?;
                     self.has_board_only |= footprint.board_reference.is_some();
                     self.has_pad_overrides |= !footprint.pad_overrides.is_empty();
+                    self.has_windowed_overrides |= footprint.pad_overrides.values().any(crate::board::definition::RectPad::has_paste_openings);
                     self.index += 1;
                 } else if self.padstack_definitions.is_empty() {
                     return Ok(true);
@@ -3376,8 +3394,12 @@ impl BoardChecks {
     }
 
     /// Select the board write format from the metered footprint pass without rescanning placements.
+    /// Each newer header is chosen only for the records that need it, newest first, so a board
+    /// without those records keeps its earlier format and bytes.
     fn board_format(&self, board: &crate::board::Board) -> &'static str {
-        if !board.local_nets.is_empty() {
+        if self.has_windowed_overrides {
+            WINDOWED_PASTE_BOARD_FORMAT
+        } else if !board.local_nets.is_empty() {
             LOCAL_NETS_BOARD_FORMAT
         } else if board.drawings.as_ref().is_some_and(|graphics| graphics.items.iter().any(|drawing| drawing.text.is_some())) {
             BOARD_TEXT_FORMAT

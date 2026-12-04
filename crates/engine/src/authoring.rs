@@ -38,6 +38,8 @@ const SHARED_CONTACT_FORMAT: &str = "pcbcraft-library-item/7";
 const WIDE_SYMBOL_FORMAT: &str = "pcbcraft-library-item/8";
 const PADSTACK_ITEM_FORMAT: &str = "pcbcraft-library-item/9";
 const USER_ARTWORK_ITEM_FORMAT: &str = "pcbcraft-library-item/10";
+/// Library item format 10 plus separate paste openings on a footprint pad.
+const WINDOWED_PASTE_ITEM_FORMAT: &str = "pcbcraft-library-item/11";
 const HISTORY: usize = 64;
 
 /// Explain why a chosen file that failed to decode as an editor item cannot be opened. The
@@ -800,19 +802,17 @@ impl Item {
 
     /// Select the lowest editor format preserving all hole and pad-stack primitives in the draft.
     /// Choose the authoring format that can retain the complete definition, including analytic lands and pad groups.
+    /// Separate paste openings select format 11, which keeps every format 10 feature.
     fn footprint_format(&self) -> &'static str {
+        if self.objects.values().any(|object| matches!(object, Primitive::Pad { pad } if pad.has_paste_openings())) {
+            return WINDOWED_PASTE_ITEM_FORMAT;
+        }
         if !self.user_layers.is_empty()
             || !self.layer_artwork.is_empty()
             || !self.fields.is_empty()
             || self.process.is_some()
             || self.objects.values().any(|object| match object {
-                Primitive::Pad { pad } => {
-                    pad.process.is_some()
-                        || pad.has_concave_polygon()
-                        || pad.has_analytic_lands()
-                        || !pad.machining.is_empty()
-                        || pad.has_paste_openings()
-                }
+                Primitive::Pad { pad } => pad.process.is_some() || pad.has_concave_polygon() || pad.has_analytic_lands() || !pad.machining.is_empty(),
                 Primitive::NonPlatedHole { hole } => !hole.machining.is_empty(),
                 _ => false,
             })
@@ -962,17 +962,13 @@ impl Item {
                     _ => return Err("A footprint cannot contain schematic primitives.".into()),
                 }
             }
-            let format = if !self.user_layers.is_empty()
+            let format = if pads.iter().any(footprint::RectPad::has_paste_openings) {
+                footprint::WINDOWED_PASTE_FORMAT
+            } else if !self.user_layers.is_empty()
                 || !self.layer_artwork.is_empty()
                 || !self.fields.is_empty()
                 || self.process.is_some()
-                || pads.iter().any(|pad| {
-                    pad.process.is_some()
-                        || pad.has_concave_polygon()
-                        || pad.has_analytic_lands()
-                        || !pad.machining.is_empty()
-                        || pad.has_paste_openings()
-                })
+                || pads.iter().any(|pad| pad.process.is_some() || pad.has_concave_polygon() || pad.has_analytic_lands() || !pad.machining.is_empty())
                 || non_plated_holes.iter().any(|hole| !hole.machining.is_empty())
                 || !self.outline_cutouts.is_empty()
                 || !self.outline_segments.is_empty()
@@ -1063,9 +1059,13 @@ impl Item {
                 | WIDE_SYMBOL_FORMAT
                 | PADSTACK_ITEM_FORMAT
                 | USER_ARTWORK_ITEM_FORMAT
+                | WINDOWED_PASTE_ITEM_FORMAT
         ) || (self.kind == Kind::Footprint && self.format != self.footprint_format())
             || (self.kind == Kind::Symbol
-                && matches!(self.format.as_str(), NPTH_FORMAT | SLOT_FORMAT | PADSTACK_ITEM_FORMAT | USER_ARTWORK_ITEM_FORMAT))
+                && matches!(
+                    self.format.as_str(),
+                    NPTH_FORMAT | SLOT_FORMAT | PADSTACK_ITEM_FORMAT | USER_ARTWORK_ITEM_FORMAT | WINDOWED_PASTE_ITEM_FORMAT
+                ))
             || (self.kind != Kind::Footprint
                 && (!self.user_layers.is_empty()
                     || !self.layer_artwork.is_empty()

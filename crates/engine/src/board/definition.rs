@@ -35,8 +35,11 @@ pub(crate) const LAYER_PADSTACK_FORMAT: &str = "pcbcraft-footprint/9";
 pub(crate) const POLYGON_PAD_FORMAT: &str = "pcbcraft-footprint/10";
 /// Footprint-local named user layers with shapes and literal stroke text.
 pub(crate) const USER_ARTWORK_FORMAT: &str = "pcbcraft-footprint/14";
+/// Format 14 plus separate (windowed) paste openings on a pad face. Written only when a pad
+/// carries a paste opening list, so other definitions keep their earlier format and bytes.
+pub(crate) const WINDOWED_PASTE_FORMAT: &str = "pcbcraft-footprint/15";
 /// Every native footprint format this build reads, oldest first.
-pub(crate) const FORMATS: [&str; 9] = [
+pub(crate) const FORMATS: [&str; 10] = [
     LEGACY_FORMAT,
     NPTH_FORMAT,
     SLOT_FORMAT,
@@ -46,6 +49,7 @@ pub(crate) const FORMATS: [&str; 9] = [
     LAYER_PADSTACK_FORMAT,
     POLYGON_PAD_FORMAT,
     USER_ARTWORK_FORMAT,
+    WINDOWED_PASTE_FORMAT,
 ];
 const MAX_MECHANICAL_HOLES: usize = 128;
 pub(crate) const BASIC_COMPONENT_IDS: [&str; 18] = [
@@ -543,7 +547,7 @@ impl RectPad {
             || self.pad_stack.as_ref().is_some_and(|stack| stack.has_concave_polygon())
     }
 
-    /// Whether a face carries separate paste openings, which need footprint format 14.
+    /// Whether a face carries separate paste openings, which need footprint format 15.
     pub(crate) fn has_paste_openings(&self) -> bool {
         self.pad_stack.as_ref().is_some_and(|stack| stack.has_paste_openings())
     }
@@ -806,6 +810,8 @@ impl FootprintDefinition {
     /// Keep the historical feature requirements while allowing any supported mix in formats 6
     /// and later. Versions 7, 8 and 9 allow orientation. Version 8 is used only when a pad
     /// has distinct opposite copper; version 9 is used only when a pad has a per-layer stack.
+    /// Version 15 is format 14 plus separate paste openings, and is used exactly when a pad
+    /// carries a paste opening list, so an older header with a list is refused.
     /// Pad and hole dimensions are validated separately.
     pub(crate) fn validate_format(&self) -> Result<(), String> {
         let has_format_14_content = !self.user_layers.is_empty()
@@ -818,23 +824,26 @@ impl FootprintDefinition {
             || !self.assets.is_empty()
             || !self.imported_body_models.is_empty()
             || !self.reference_images.is_empty()
-            || self.pads.iter().any(|pad| {
-                pad.process.is_some()
-                    || pad.has_concave_polygon()
-                    || pad.has_analytic_lands()
-                    || !pad.machining.is_empty()
-                    || pad.has_paste_openings()
-            })
+            || self
+                .pads
+                .iter()
+                .any(|pad| pad.process.is_some() || pad.has_concave_polygon() || pad.has_analytic_lands() || !pad.machining.is_empty())
             || self.non_plated_holes.iter().any(|hole| !hole.machining.is_empty())
             || !self.outline_cutouts.is_empty()
             || !self.outline_segments.is_empty()
             || !self.mechanical_slots.is_empty();
-        if self.format == USER_ARTWORK_FORMAT {
+        let has_paste_openings = self.pads.iter().any(RectPad::has_paste_openings);
+        if (self.format == WINDOWED_PASTE_FORMAT) != has_paste_openings {
+            return Err(format!(
+                "separate paste openings require {WINDOWED_PASTE_FORMAT}, and {WINDOWED_PASTE_FORMAT} requires a pad with separate paste openings"
+            ));
+        }
+        if matches!(self.format.as_str(), USER_ARTWORK_FORMAT | WINDOWED_PASTE_FORMAT) {
             return Ok(());
         }
         if has_format_14_content {
             return Err(format!(
-                "extended footprint artwork, concave pads, separate paste openings, outline paths, slots, machining and process rules require {USER_ARTWORK_FORMAT}"
+                "extended footprint artwork, concave pads, outline paths, slots, machining and process rules require {USER_ARTWORK_FORMAT}"
             ));
         }
         let has_polygon = self.pads.iter().any(RectPad::has_polygon);
@@ -930,7 +939,7 @@ impl FootprintDefinition {
                 && self.reference_images.is_empty()
                 && (self.layer_artwork.is_empty()
                     && !self.fields.iter().any(|field| field.visible && field.layer.is_some())
-                    && (!matches!(self.format.as_str(), CURRENT_FORMAT | USER_ARTWORK_FORMAT)
+                    && (!matches!(self.format.as_str(), CURRENT_FORMAT | USER_ARTWORK_FORMAT | WINDOWED_PASTE_FORMAT)
                         || (self.artwork.is_empty() && self.silkscreen.is_empty()))))
             || numbers.len() != self.pads.len()
             || self.pads.iter().any(|p| crate::schematic::PinNumber::new(&p.number).is_none())

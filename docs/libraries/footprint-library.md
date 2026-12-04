@@ -192,7 +192,7 @@ hole must fit inside the land; the design check reports the smallest copper
 margin around the opening. A [format 8 footprint](footprint-schema.md) can override the opposite-face
 copper of a circular plated pad. In format 9, **Pad Properties** can override
 copper on individual layers and define separate mask and paste openings.
-A format 14 pad can carry a [windowed paste pattern](footprint-schema-v14.md#windowed-paste-openings)
+A format 15 pad can carry a [windowed paste pattern](footprint-schema-v14.md#windowed-paste-openings)
 of several paste openings on one face.
 The connector's barrel still spans the board when an inner land is omitted.
 Fabrication export writes straight plated and non-plated slots in their

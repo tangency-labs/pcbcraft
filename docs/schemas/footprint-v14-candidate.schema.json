@@ -506,26 +506,9 @@
         "mounting_mask": {"$ref": "#/$defs/feature"},
         "mounting_paste": {"$ref": "#/$defs/feature"},
         "opposite_mask": {"$ref": "#/$defs/feature"},
-        "opposite_paste": {"$ref": "#/$defs/feature"},
-        "mounting_paste_openings": {"$ref": "#/$defs/paste_openings"},
-        "opposite_paste_openings": {"$ref": "#/$defs/paste_openings"}
+        "opposite_paste": {"$ref": "#/$defs/feature"}
       },
-      "minProperties": 1,
-      "allOf": [
-        {"not": {"required": ["mounting_paste", "mounting_paste_openings"]}},
-        {"not": {"required": ["opposite_paste", "opposite_paste_openings"]}}
-      ]
-    },
-    "paste_openings": {
-      "type": "array",
-      "minItems": 2,
-      "maxItems": 64,
-      "items": {
-        "allOf": [
-          {"$ref": "#/$defs/offset_land"},
-          {"properties": {"geometry": {"properties": {"shape": {"enum": ["rectangle", "rounded_rectangle", "circle", "oval"]}}}}}
-        ]
-      }
+      "minProperties": 1
     },
     "pad": {
       "type": "object",
