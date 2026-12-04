@@ -3466,10 +3466,11 @@ mod tests {
         session.apply(board::track::ADD_TRACKS, &back).expect("the area forbids only the front layer");
     }
 
-    /// #922: areas that forbid only pads do not count toward the keepout geometry limit
-    /// for added tracks, so they cannot block a legal track elsewhere on the board.
+    /// #922: only areas restricting the added kind of copper count toward the keepout
+    /// geometry limit, so pad-only areas cannot block a track and track-only areas cannot
+    /// block a via elsewhere on the board.
     #[test]
-    fn pad_only_rule_areas_do_not_block_added_tracks() {
+    fn unrelated_rule_areas_do_not_block_added_copper() {
         use board::{
             footprint_rule_area::{Restriction, RuleArea},
             padstack::CopperSelector,
@@ -3478,7 +3479,7 @@ mod tests {
             "{}{OUTLINE})",
             ROUTED_BOARD.strip_suffix(')').unwrap().replacen("(arc (start 10 10) (mid 11 9) (end 12 10)", "(segment (start 10 10) (end 12 10)", 1)
         );
-        let mut project = import(super::super::import(SCHEMATIC, "Pad-only areas").unwrap(), &source).unwrap().project;
+        let project = import(super::super::import(SCHEMATIC, "Unrelated areas").unwrap(), &source).unwrap().project;
         // Two placements of 17 areas with 250 points each exceed the 8,192-point placed limit.
         let ring: Vec<Point> = (0..250)
             .map(|i| {
@@ -3486,22 +3487,27 @@ mod tests {
                 Point { x_nm: (300_000.0 * angle.cos()).round() as i64, y_nm: 2_000_000 + (300_000.0 * angle.sin()).round() as i64 }
             })
             .collect();
-        let board = std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut project).board);
-        assert_eq!(board.footprints().len(), 2);
-        for definition in board.definitions.values_mut() {
-            std::sync::Arc::make_mut(definition).rule_areas = (0..17)
-                .map(|i| RuleArea {
-                    id: format!("pads-{i}"),
-                    name: None,
-                    boundary: ring.clone(),
-                    holes: Vec::new(),
-                    layers: vec![CopperSelector::Mounting],
-                    disallow: vec![Restriction::Pads],
-                })
-                .collect();
-        }
-        let mut session = crate::Session::default();
-        session.open_snapshot(project);
+        let restricted = |restriction| {
+            let mut project = project.clone();
+            let board = std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut project).board);
+            assert_eq!(board.footprints().len(), 2);
+            for definition in board.definitions.values_mut() {
+                std::sync::Arc::make_mut(definition).rule_areas = (0..17)
+                    .map(|i| RuleArea {
+                        id: format!("area-{i}"),
+                        name: None,
+                        boundary: ring.clone(),
+                        holes: Vec::new(),
+                        layers: vec![CopperSelector::Mounting],
+                        disallow: vec![restriction],
+                    })
+                    .collect();
+            }
+            let mut session = crate::Session::default();
+            session.open_snapshot(project);
+            session
+        };
+        let mut session = restricted(Restriction::Pads);
         let view = session.project().unwrap().boards().next().unwrap();
         let layer = view.setup().unwrap().copper_stack().last().unwrap().layer;
         let route = serde_json::json!({
@@ -3509,6 +3515,12 @@ mod tests {
             "points": [{"x_nm": 8_000_000, "y_nm": 8_300_000}, {"x_nm": 11_000_000, "y_nm": 8_300_000}],
         });
         session.apply(board::track::ADD_TRACKS, &route).expect("pad-only areas do not block a track");
+        let mut session = restricted(Restriction::Tracks);
+        let via = serde_json::json!({
+            "at": {"x_nm": 8_000_000, "y_nm": 8_300_000}, "via_diameter_nm": 600_000, "via_drill_nm": 300_000,
+            "expected_revision": session.revision(),
+        });
+        session.apply(board::track::ADD_VIA, &via).expect("track-only areas do not block a via");
     }
 
     #[test]

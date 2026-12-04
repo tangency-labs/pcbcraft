@@ -252,7 +252,17 @@ impl CopperKeepouts {
 pub(super) fn refuse_added_copper(view: BoardView<'_>, added: &BTreeSet<uuid::Uuid>) -> Result<(), crate::CommandError> {
     use super::geometry::Contour;
     use crate::CommandError;
-    let keepouts = CopperKeepouts::forbidding(view, &[Restriction::Tracks, Restriction::Vias]).map_err(CommandError::Unavailable)?;
+    let tracks: Vec<_> = view.tracks().iter().filter(|track| added.contains(&track.id)).collect();
+    let vias: Vec<_> = view.vias().iter().filter(|via| added.contains(&via.id)).collect();
+    // Only the areas restricting the added kinds count toward the geometry limit.
+    let kinds: Vec<_> = [(Restriction::Tracks, !tracks.is_empty()), (Restriction::Vias, !vias.is_empty())]
+        .into_iter()
+        .filter_map(|(kind, added)| added.then_some(kind))
+        .collect();
+    if kinds.is_empty() {
+        return Ok(());
+    }
+    let keepouts = CopperKeepouts::forbidding(view, &kinds).map_err(CommandError::Unavailable)?;
     let refuse = |contour: &Contour, layers: &[uuid::Uuid], restriction, what: &str| match keepouts.matches(contour, layers, restriction, None).next()
     {
         Some(Ok((owner, area))) => {
@@ -261,15 +271,13 @@ pub(super) fn refuse_added_copper(view: BoardView<'_>, added: &BTreeSet<uuid::Uu
         Some(Err(error)) => Err(CommandError::Unavailable(error)),
         None => Ok(()),
     };
-    if keepouts.has(Restriction::Tracks) {
-        for track in view.tracks().iter().filter(|track| added.contains(&track.id)) {
-            refuse(&Contour::segment(track.start, track.end, track.width_nm)?, &[track.layer], Restriction::Tracks, "track")?;
-        }
+    for track in tracks {
+        refuse(&Contour::segment(track.start, track.end, track.width_nm)?, &[track.layer], Restriction::Tracks, "track")?;
     }
-    if keepouts.has(Restriction::Vias) {
+    if !vias.is_empty() {
         let copper: Vec<_> =
             view.layers().into_iter().filter(|layer| layer.purpose == super::setup::LayerPurpose::Copper).map(|layer| layer.id).collect();
-        for via in view.vias().iter().filter(|via| added.contains(&via.id)) {
+        for via in vias {
             refuse(&Contour::segment(via.at, via.at, via.diameter_nm)?, &copper, Restriction::Vias, "via")?;
         }
     }
