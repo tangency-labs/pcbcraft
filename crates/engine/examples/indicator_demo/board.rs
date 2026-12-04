@@ -1,6 +1,6 @@
 //! Board composition for the original demo; placements and copper use public commands.
 use super::demo_support::Demo;
-use pcbcraft_engine::{INITIALIZE_BOARD_SETUP, PLACE_FOOTPRINT};
+use pcbcraft_engine::{ASSIGN_FOOTPRINT, INITIALIZE_BOARD_SETUP, PLACE_ASSIGNED_FOOTPRINT, PLACE_FOOTPRINT};
 use serde_json::json;
 use std::error::Error;
 
@@ -32,7 +32,23 @@ pub(super) fn build(demo: &mut Demo) -> Result<(), Box<dyn Error>> {
         } else {
             json!({"1":"1","2":"2"})
         };
-        session.apply(PLACE_FOOTPRINT,&json!({"symbol":demo.symbols[reference],"definition":definition,"mapping":mapping,"x_nm":x,"y_nm":y,"expected_revision":session.revision()}))?;
+        let symbol = &demo.symbols[reference];
+        if definition == "sot23" {
+            // Pin the revised legend with clearance around all three mask openings.
+            let component =
+                session.project().and_then(|p| p.symbols().iter().find(|s| s.id() == *symbol)).ok_or("missing transistor symbol")?.component_id();
+            session.apply(
+                ASSIGN_FOOTPRINT,
+                &json!({"component":component,"library":"basic-components","definition":definition,
+                "definition_revision":5,"mapping":mapping,"expected_revision":session.revision()}),
+            )?;
+            session.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":x,"y_nm":y,"expected_revision":session.revision()}))?;
+        } else {
+            session.apply(
+                PLACE_FOOTPRINT,
+                &json!({"symbol":symbol,"definition":definition,"mapping":mapping,"x_nm":x,"y_nm":y,"expected_revision":session.revision()}),
+            )?;
+        }
         let project = session.project().ok_or("missing project")?;
         let footprint = project
             .board_view(project.board_target().ok_or("missing board target")?)

@@ -1378,14 +1378,134 @@ fn a_power_flag_shown_in_another_body_style_refuses_the_file() {
     assert!(matches!(&refused, Err(CommandError::InvalidParams(m)) if m.contains("#FLG01 shows body style 2 of `power:PWR_FLAG`")), "{refused:?}");
 }
 
+/// An original KiCad 10 schematic with a symbol `L:Gate` of `units` units, each a normal body
+/// (a square, input pin `U1` on the left, output `U2` on the right, where `U` is the unit) and a
+/// passive pin `99` common to every unit. With `alternate`, the symbol declares
+/// `(body_styles demorgan)` and has a De Morgan body that differs: a circle, the input pin moved,
+/// an extra pin `U3` and the common pin moved. Part U1 places every unit, side by side, in body
+/// style `shown`.
+fn de_morgan_gates(units: u32, alternate: bool, shown: u32) -> String {
+    let pin = |kind: &str, x: f64, y: f64, angle: u32, name: &str, number: String| {
+        format!("(pin {kind} line (at {x} {y} {angle}) (length 2.54) (name \"{name}\") (number \"{number}\"))")
+    };
+    let mut bodies = format!(r#"(symbol "Gate_0_1" {})"#, pin("passive", 0.0, -5.08, 90, "C", "99".into()));
+    if alternate {
+        bodies += &format!(r#"(symbol "Gate_0_2" {})"#, pin("passive", 0.0, -7.62, 90, "C", "99".into()));
+    }
+    for unit in 1..=units {
+        bodies += &format!(
+            r#"(symbol "Gate_{unit}_1" (rectangle (start -2.54 -2.54) (end 2.54 2.54) (stroke (width 0.254)) (fill (type none))) {} {})"#,
+            pin("input", -5.08, 0.0, 0, "A", format!("{unit}1")),
+            pin("output", 5.08, 0.0, 180, "Y", format!("{unit}2")),
+        );
+        if alternate {
+            bodies += &format!(
+                r#"(symbol "Gate_{unit}_2" (circle (center 0 0) (radius 2.54) (stroke (width 0.254)) (fill (type none))) {} {} {})"#,
+                pin("input", -5.08, 1.27, 0, "A", format!("{unit}1")),
+                pin("output", 5.08, 0.0, 180, "Y", format!("{unit}2")),
+                pin("input", 0.0, 5.08, 270, "B", format!("{unit}3")),
+            );
+        }
+    }
+    let declared = if alternate { "(body_styles demorgan)" } else { "" };
+    let placed: String = (1..=units)
+        .map(|unit| {
+            format!(
+                r#"(symbol (lib_id "L:Gate") (at {:.2} 50.8 0) (unit {unit}) (body_style {shown}) (property "Reference" "U1") (property "Value" "Gate"))"#,
+                25.4 * f64::from(unit)
+            )
+        })
+        .collect();
+    format!(
+        r#"(kicad_sch (version 20260306) (generator "eeschema") (generator_version "10.0") (uuid "aaaaaaaa-0000-4000-8000-000000000835")
+        (paper "A4")
+        (lib_symbols (symbol "L:Gate" {declared} (property "Reference" "U") (property "Value" "Gate") {bodies}))
+        {placed})"#
+    )
+}
+
+/// Each placed symbol as reference, unit, terminal numbers, pin positions on the sheet and
+/// drawing, in reference and unit order.
+type Body = (String, String, Vec<String>, Vec<crate::schematic::Point>, Vec<crate::schematic::Shape>);
+
+/// The [`Body`] of every placed symbol of `project`.
+fn bodies(project: &Project) -> Vec<Body> {
+    let mut found: Vec<Body> = project
+        .symbols()
+        .iter()
+        .map(|symbol| {
+            let numbers = symbol.terminals().iter().map(|terminal| terminal.number().to_owned()).collect();
+            (project.reference(symbol), symbol.unit_id().to_owned(), numbers, symbol.pins(), symbol.unit_definition().graphics())
+        })
+        .collect();
+    found.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    found
+}
+
 #[test]
-fn a_kicad_10_symbol_that_declares_body_styles_refuses_the_file() {
-    // KiCad 10.0.8 writes `(body_styles demorgan)` on a symbol with a De Morgan style (#503). Until
-    // the setting is read, such a file is refused by name, even placed in the normal style.
-    let (control, _) = kicad10("jumper-control");
-    let declared = control.replace("(duplicate_pin_numbers_are_jumpers no)", "(duplicate_pin_numbers_are_jumpers no) (body_styles demorgan)");
-    let refused = import(&declared, "Declared");
-    assert!(matches!(&refused, Err(CommandError::InvalidParams(m)) if m.contains("library symbol setting `body_styles` left out")), "{refused:?}");
+fn a_de_morgan_symbol_placed_in_its_normal_body_imports_that_body() {
+    // KiCad 10 writes `(body_styles demorgan)` on a symbol with a De Morgan body (#503, #835).
+    // Placed in the normal body, the part imports exactly as the same symbol without the
+    // alternate body would: only the normal body's pins and drawing, and the common pin where
+    // the normal body puts it.
+    let imported = import(&de_morgan_gates(1, true, 1), "Declared").unwrap();
+    let control = import(&de_morgan_gates(1, false, 1), "Control").unwrap();
+    let found = bodies(&imported.project);
+    assert_eq!(found, bodies(&control.project));
+    let [(reference, _, numbers, _, drawing)] = found.as_slice() else { panic!("one placed symbol expected: {found:?}") };
+    assert_eq!(reference, "U1");
+    assert_eq!(numbers.iter().map(String::as_str).collect::<BTreeSet<_>>(), BTreeSet::from(["11", "12", "99"]));
+    assert!(!drawing.is_empty());
+    let note = "alternate (De Morgan) body of `L:Gate` left out";
+    assert!(imported.report.notes().any(|(what, count)| what == note && count == 1), "{:?}", imported.report.notes().collect::<Vec<_>>());
+    assert!(!control.report.notes().any(|(what, _)| what == note));
+    // Without the declaration, a file may not say which body a part shows, so an alternate body
+    // that differs still refuses the symbol.
+    let undeclared = de_morgan_gates(1, true, 1).replace("(body_styles demorgan)", "");
+    let refused = import(&undeclared, "Undeclared");
+    assert!(matches!(&refused, Err(CommandError::InvalidParams(m)) if m.contains("places, names, types or hides pins differently")), "{refused:?}");
+}
+
+#[test]
+fn a_de_morgan_symbol_placed_in_its_alternate_body_is_refused() {
+    let refused = import(&de_morgan_gates(1, true, 2), "Alternate");
+    assert!(matches!(&refused, Err(CommandError::InvalidParams(m)) if m.contains("U1 shows body style 2 of `L:Gate`")), "{refused:?}");
+    // One unit of several in the alternate body refuses the file too.
+    let one = de_morgan_gates(2, true, 1).replacen("(unit 2) (body_style 1)", "(unit 2) (body_style 2)", 1);
+    let refused = import(&one, "One alternate");
+    assert!(matches!(&refused, Err(CommandError::InvalidParams(m)) if m.contains("U1 shows body style 2 of `L:Gate`")), "{refused:?}");
+}
+
+#[test]
+fn a_body_styles_setting_other_than_de_morgan_is_refused_by_name() {
+    let declared = de_morgan_gates(1, true, 1);
+    for (setting, named) in [
+        (r#"(body_styles "Open" "Closed")"#, "library symbol setting `body_styles Open Closed` left out"),
+        ("(body_styles mystery)", "library symbol setting `body_styles mystery` left out"),
+        // A quoted string is not the bare `demorgan` keyword.
+        (r#"(body_styles "demorgan")"#, "library symbol setting `body_styles demorgan` left out"),
+    ] {
+        let refused = import(&declared.replace("(body_styles demorgan)", setting), "Other");
+        assert!(matches!(&refused, Err(CommandError::InvalidParams(m)) if m.contains(named)), "{setting}: {refused:?}");
+    }
+}
+
+#[test]
+fn every_unit_of_a_multi_unit_de_morgan_symbol_imports_its_normal_body() {
+    let imported = import(&de_morgan_gates(3, true, 1), "Declared").unwrap();
+    let control = import(&de_morgan_gates(3, false, 1), "Control").unwrap();
+    let found = bodies(&imported.project);
+    assert_eq!(found, bodies(&control.project));
+    let units: Vec<(&str, &str)> = found.iter().map(|(reference, unit, ..)| (reference.as_str(), unit.as_str())).collect();
+    assert_eq!(units, [("U1", "a"), ("U1", "b"), ("U1", "c")]);
+    for ((_, _, numbers, _, _), unit) in found.iter().zip(1..) {
+        let expected = BTreeSet::from([format!("{unit}1"), format!("{unit}2"), "99".to_owned()]);
+        assert_eq!(numbers.iter().cloned().collect::<BTreeSet<_>>(), expected);
+    }
+    // The units are one part, and the symbol is noted once.
+    assert_eq!(imported.project.components().count(), 1);
+    let note = "alternate (De Morgan) body of `L:Gate` left out";
+    assert!(imported.report.notes().any(|(what, count)| what == note && count == 1));
 }
 
 #[test]
