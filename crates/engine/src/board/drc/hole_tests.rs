@@ -230,8 +230,9 @@ fn resumable_hole_findings_match_the_synchronous_check() {
     }
 }
 
-/// A wide rule window is split inside one hole's candidate list: a one-unit budget takes more
-/// steps than there are holes and still yields exactly the findings of one large step.
+/// A wide rule window with many copper findings per hole is split inside one hole's candidate
+/// measurements and reporting: small budgets take more steps than there are holes and still
+/// yield exactly the findings of one large step.
 #[test]
 fn hole_steps_split_wide_candidate_windows_without_losing_findings() {
     let mut s = four_layers();
@@ -241,8 +242,12 @@ fn hole_steps_split_wide_candidate_windows_without_losing_findings() {
             via(&mut s, 10 * MM + column * MM, 10 * MM + row * MM);
         }
     }
-    track(&mut s, layer, (9 * MM, 10 * MM + 500_000), (15 * MM, 10 * MM + 500_000));
-    track(&mut s, layer, (9 * MM, 11 * MM + 500_000), (15 * MM, 11 * MM + 500_000));
+    for row in 0..4 {
+        track(&mut s, layer, (9 * MM, 9 * MM + 500_000 + row * MM), (15 * MM, 9 * MM + 500_000 + row * MM));
+    }
+    for column in 0..5 {
+        track(&mut s, layer, (9 * MM + 500_000 + column * MM, 8 * MM), (9 * MM + 500_000 + column * MM, 14 * MM));
+    }
     let spacing = crate::board::rules::HoleSpacing { hole_to_hole_nm: Some(20 * MM), hole_to_copper_nm: Some(20 * MM) };
     let run = |budget: usize| {
         let view = view(&s);
@@ -258,12 +263,41 @@ fn hole_steps_split_wide_candidate_windows_without_losing_findings() {
     let (expected, counts, total, one_step, holes) = run(usize::MAX);
     assert_eq!(one_step, 1);
     assert_eq!(counts.get(&Kind::HoleToHole), Some(&(12 * 11 / 2)));
-    assert!(counts.get(&Kind::HoleToCopper).is_some_and(|&count| count >= 12), "{counts:?}");
-    for budget in [1, 2, 5] {
+    // Every hole sees the other 11 via lands and the routed copper.
+    assert!(counts.get(&Kind::HoleToCopper).is_some_and(|&count| count >= 12 * 12), "{counts:?}");
+    for budget in [1, 2, 5, 64] {
         let (listed, split_counts, split_total, steps, _) = run(budget);
-        assert!(steps > holes * 2, "budget={budget} steps={steps}");
+        assert!(budget == 64 || steps > holes * 2, "budget={budget} steps={steps}");
         assert_eq!((listed, split_counts, split_total), (expected.clone(), counts.clone(), total), "budget={budget}");
     }
+}
+
+/// Dropping a job in the middle of the hole phase publishes nothing and leaves the session
+/// unchanged; a later job still matches the synchronous check.
+#[test]
+fn dropping_a_job_inside_the_hole_phase_cancels_it() {
+    let mut s = four_layers();
+    let layer = inner_layer(&s);
+    for column in 0..6 {
+        via(&mut s, 10 * MM + column * MM, 10 * MM);
+    }
+    track(&mut s, layer, (9 * MM, 10 * MM + 500_000), (16 * MM, 10 * MM + 500_000));
+    let board = view(&s).target.board;
+    let params = json!({"board":board,"hole_to_hole_nm":10 * MM,"hole_to_copper_nm":10 * MM});
+    let (revision, expected) = (s.revision(), s.check_design(&params).unwrap());
+    let mut job = s.design_check_job(&params).unwrap();
+    let mut steps = 0;
+    while !(job.progress().stage == "Hole spacing" && job.progress().completed > 0) {
+        assert!(!job.step(1), "the job finished before its hole phase was interrupted");
+        steps += 1;
+        assert!(steps < 100_000);
+    }
+    assert!(job.take_report().is_none());
+    drop(job);
+    assert_eq!(s.revision(), revision);
+    let mut job = s.design_check_job(&params).unwrap();
+    while !job.step(3) {}
+    assert_eq!(json!(job.take_report().unwrap()), expected);
 }
 
 /// Timing diagnostic for the added cost on a saved command-generated fixture. Set

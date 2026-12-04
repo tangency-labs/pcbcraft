@@ -114,17 +114,21 @@ impl HoleCheck {
     }
 
     /// Spend up to `budget` work units, returning true once every hole has been inspected.
-    /// A unit is one candidate query or one candidate measurement, so a wide rule window is
-    /// split across steps: the open candidate list, its offset and the nearest copper found
-    /// so far carry over, and each finding is pushed exactly once. A zero budget does no work.
+    /// A candidate query costs one unit per started [`CANDIDATES_PER_UNIT`] candidates (at
+    /// least one), and each measurement and each reported copper finding costs one unit, so a
+    /// wide rule window is split across steps. The open candidate list, its offset, the
+    /// nearest copper found so far and the reporting position carry over, and each finding is
+    /// pushed exactly once. A query is indivisible: a step that cannot afford one still runs
+    /// it, then yields. A zero budget does no work.
     pub(super) fn step(&mut self, geometry: &BoardGeometry, budget: usize, found: &mut Findings) -> bool {
         let mut remaining = budget;
         while self.next < self.holes.len() && remaining > 0 {
             let mut cursor = match self.cursor.take() {
                 Some(cursor) => cursor,
                 None => {
-                    remaining -= 1;
-                    self.open(self.next, self.copper_next || self.hole_to_hole.is_none(), geometry)
+                    let cursor = self.open(self.next, self.copper_next || self.hole_to_hole.is_none(), geometry);
+                    remaining = remaining.saturating_sub(cursor.candidates.len().div_ceil(CANDIDATES_PER_UNIT).max(1));
+                    cursor
                 }
             };
             let take = remaining.min(cursor.candidates.len() - cursor.offset);
@@ -142,7 +146,16 @@ impl HoleCheck {
                 break;
             }
             if cursor.copper {
-                self.report_copper(self.next, cursor.nearest, geometry, found);
+                let nearest = &mut cursor.nearest;
+                let report = cursor.report.get_or_insert_with(|| std::mem::take(nearest).into_iter().collect());
+                let emit = remaining.min(report.len() - cursor.reported);
+                self.report_copper(self.next, &report[cursor.reported..cursor.reported + emit], geometry, found);
+                cursor.reported += emit;
+                remaining -= emit;
+                if cursor.reported < report.len() {
+                    self.cursor = Some(cursor);
+                    break;
+                }
             }
             if !cursor.copper && self.hole_to_copper.is_some() {
                 self.copper_next = true;
@@ -162,7 +175,7 @@ impl HoleCheck {
             (true, _, Some(limit)) => geometry.candidates_near(bounds, limit as f64, &self.copper_layers),
             _ => Vec::new(),
         };
-        Cursor { copper, candidates, offset: 0, nearest: BTreeMap::new() }
+        Cursor { copper, candidates, offset: 0, nearest: BTreeMap::new(), report: None, reported: 0 }
     }
 
     /// Report candidate `other` if it is a later hole closer than the hole-to-hole limit to
@@ -207,17 +220,18 @@ impl HoleCheck {
         }
     }
 
-    /// Push one hole-to-copper finding per copper object recorded for hole `index`.
-    fn report_copper(&self, index: usize, nearest: BTreeMap<String, (f64, usize)>, geometry: &BoardGeometry, found: &mut Findings) {
+    /// Push one hole-to-copper finding per recorded copper object of hole `index`, in order.
+    fn report_copper(&self, index: usize, nearest: &[(String, (f64, usize))], geometry: &BoardGeometry, found: &mut Findings) {
         let hole = &self.holes[index];
         let limit = self.hole_to_copper.unwrap_or_default();
         for (name, (gap, candidate)) in nearest {
+            let (gap, candidate) = (*gap, *candidate);
             let message = if gap <= 0. {
                 format!("Drilled hole touches copper of another net; distance {} is below the {} rule", mm(0.), mm(limit as f64))
             } else {
                 format!("Hole-to-copper distance {} is below the {} rule", mm(gap), mm(limit as f64))
             };
-            found.push(violation(Kind::HoleToCopper, message, (&hole.name, &hole.contour), (&name, &geometry.items[candidate].contour)));
+            found.push(violation(Kind::HoleToCopper, message, (&hole.name, &hole.contour), (name, &geometry.items[candidate].contour)));
         }
     }
 }
@@ -229,7 +243,15 @@ struct Cursor {
     offset: usize,
     /// Nearest violating land per copper object, by name; used only when `copper`.
     nearest: BTreeMap<String, (f64, usize)>,
+    /// `nearest` in name order once every candidate is measured, and how much is reported.
+    report: Option<Vec<(String, (f64, usize))>>,
+    reported: usize,
 }
+
+/// Candidates collected per budget unit by one query. Collecting a candidate is one bounds
+/// test, a push and its share of a sort, far cheaper than measuring a contour gap (one unit),
+/// so a query that returns a few thousand candidates costs a few dozen units.
+const CANDIDATES_PER_UNIT: usize = 64;
 
 /// A strict minimum: equality passes, while contact or overlap fails even at a zero limit.
 fn violates(gap: f64, limit: i64) -> bool {
