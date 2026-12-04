@@ -168,7 +168,7 @@ sources are excluded.
 
 [![CI powered by Blacksmith](docs/sponsors/blacksmith-ci-powered.png)](https://www.blacksmith.sh/)
 
-Blacksmith sponsors PCBcraft's desktop Nightly and release builds.
+Blacksmith provides runners for PCBcraft's desktop previews, Nightly builds, and releases.
 
 ## License
 

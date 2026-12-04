@@ -50,7 +50,9 @@ route tool. Each takes `board` and `expected_revision`. Routing also takes a cop
 2–256 ordered `points`; each neighboring pair becomes one straight segment, all in
 one undo step. Optional `layer_changes`, a list of `{at, layer}` in increasing
 vertex order after the first, places a through via at `points[at]` and continues on
-that copper layer; a change at the last vertex ends the route on a via. Omitted
+that copper layer; a change at the last vertex ends the route on a via. The route
+starts on `layer`, so no change may sit at vertex 0; a refusal names the change,
+its vertex and the vertices it could use. Omitted
 width, via diameter and drill use the board routing preferences, including layer
 changes; explicit drills must be smaller than their pads.
 
@@ -252,7 +254,13 @@ pcbcraft-cli mcp --read-only --project path/to/project.pc
 The host sets this scope at startup; no MCP request can widen it. `inspect_project`
 reports `scope: "read_only"`. `describe_command` and `list_commands` report it
 in `structuredContent` and the second text part. The first text part keeps the
-unchanged command descriptor or catalog list.
+catalog's command descriptors, except that every command the session would
+refuse with `out_of_scope` carries `"allowed": false`, in the detailed and
+compact lists and in `describe_command`. Commands the session admits carry no
+`allowed` field, so an edit session's descriptors stay identical to the catalog.
+Pass `"allowed_only": true` to `list_commands` to list only the commands this
+session can run. The mark comes from the same check `execute` applies, and
+`catalog_revision` still covers the unmarked catalog.
 Queries, data exports and transient previews remain available; project edits,
 Undo/Redo, Cut and library-source changes return `out_of_scope` without changing
 the snapshot or the file. Startup does not recover an interrupted folder save;
@@ -266,7 +274,11 @@ filesystem permissions. It does not grant read-only access to a live editor:
 
 An MCP client can use `schematic.connect_pins` to join two terminals from
 `inspect_project`. Describe the command for its input shape, and send the current
-project revision with the two endpoints. The wire never touches a pin, label or
+project revision with the two endpoints. In a project with several sheets,
+`sheet` may be omitted: the wire goes on the sheet that holds both symbols. The
+command is refused with `invalid_params` naming the cause when a symbol is on no
+sheet, a symbol is on more than one sheet (pass `sheet`), or the two symbols are on
+different sheets; a given `sheet` must hold both. The wire never touches a pin, label or
 wire of another net: when the direct route would, it takes the shortest clear
 route with one or two bends on the grid, and when none exists the command is
 refused with `unavailable`; draw that wire with `bends` instead. Project inspection returns the wires,

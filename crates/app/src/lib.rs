@@ -259,6 +259,42 @@ enum Help {
     Connect,
 }
 
+/// The scoped live target `dialog:<kind>:<action>` of a button in a simple app-owned dialog.
+/// `kind` is the dialog's `kind` in `editor.inspect`'s `dialog` report, so a target names the
+/// dialog it acts on. The dialog publishes it with `controls::named_button`, which keeps the
+/// generic `button:<label>` name working beside it. With only `kind` it gives the scope
+/// `dialog:<kind>` for a shared form that appends its own `:<action>` names.
+macro_rules! dialog_target {
+    ($kind:literal) => {
+        concat!("dialog:", $kind)
+    };
+    ($kind:literal, $action:literal) => {
+        concat!("dialog:", $kind, ":", $action)
+    };
+}
+pub(crate) use dialog_target;
+
+/// The kind and scoped button targets of one name prompt.
+pub(crate) struct NamePrompt {
+    /// The prompt's `kind` in `editor.inspect`'s `dialog` report, which the browser build omits.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) kind: &'static str,
+    /// Submits the name.
+    pub(crate) ok: &'static str,
+    /// Closes the prompt without applying the name; reported as its `dismiss`.
+    pub(crate) cancel: &'static str,
+}
+
+/// The name prompt for `command`: kind `rename_project` for `project.rename`, otherwise the
+/// generic `name`, each with its `dialog:<kind>:ok` and `dialog:<kind>:cancel` targets.
+pub(crate) fn name_prompt(command: &str) -> NamePrompt {
+    if command == "project.rename" {
+        NamePrompt { kind: "rename_project", ok: dialog_target!("rename_project", "ok"), cancel: dialog_target!("rename_project", "cancel") }
+    } else {
+        NamePrompt { kind: "name", ok: dialog_target!("name", "ok"), cancel: dialog_target!("name", "cancel") }
+    }
+}
+
 #[derive(Debug, Default)]
 enum Dialog {
     #[default]
@@ -1556,22 +1592,26 @@ impl PcbApp {
 
     /// Select and center a Browser pick only in its originating view and revision. Selection is
     /// view state, so the project and its revision are unchanged; stale picks do not move a camera.
-    fn show_pick(&mut self, source: ViewInput, pick: project_browser::Pick) {
+    /// Returns whether the pick was selected; selection filters can exclude it.
+    fn show_pick(&mut self, source: ViewInput, pick: project_browser::Pick) -> bool {
         if self.views.active.workspace != Workspace::Schematic
             || self.home
             || !matches!(self.dialog, Dialog::None)
             || !self.views.active.accepts(source, &self.session)
         {
-            return;
+            return false;
         }
         self.select(if pick.wire { Selection::one_wire(pick.id) } else { Selection::one_symbol(pick.id) });
         self.views.active.camera.center_on(pick.at);
+        !self.views.active.schematic.selection.is_empty()
     }
 
     /// Apply a Browser intent after deferred view validation. Only the originating pane
     /// navigates; object picks then use the existing selection coordinator and camera methods.
-    /// Invalid targets select nothing, and native render slots return to the main host.
-    fn apply_browser_action(&mut self, source: ViewId, action: project_browser::Action) {
+    /// Invalid targets select nothing, and native render slots return to the main host. A zoomed
+    /// pick that was selected asks the view's camera to frame it once its canvas geometry settles;
+    /// navigation before then cancels that request.
+    fn apply_browser_action(&mut self, ctx: &egui::Context, source: ViewId, action: project_browser::Action) {
         use project_browser::Action;
         if let Action::ManageSheet { command, sheet } = action {
             self.begin_sheet_edit(source, command, sheet);
@@ -1606,7 +1646,7 @@ impl PcbApp {
                     project.board_view(target.board).and_then(|board| crate::inspection_selection::pad(board, target.pad)).is_some()
                 }
             },
-            Action::Schematic { sheet, pick } => project.for_sheet(*sheet).is_some_and(|project| {
+            Action::Schematic { sheet, pick, .. } => project.for_sheet(*sheet).is_some_and(|project| {
                 if pick.wire {
                     project.wires().iter().any(|wire| wire.id() == pick.id)
                 } else {
@@ -1631,20 +1671,50 @@ impl PcbApp {
             | Action::SetPage { .. }
             | Action::SetTemplate { .. }
             | Action::UpdatePcb => {}
-            Action::Schematic { pick, .. } => {
+            Action::Schematic { pick, zoom, .. } => {
                 if let Some(source) = self.views.active.input(&self.session) {
                     let at = pick.at;
-                    self.show_pick(source, pick);
+                    let selected = self.show_pick(source, pick);
                     self.views.active.camera.request_center(at);
+                    if zoom && selected {
+                        self.frame_browser_pick(ctx);
+                    }
                 }
             }
             Action::Inspection { source, modifiers } => self.pick_browser_inspection(source, modifiers),
-            Action::Footprint { id, at, .. } => {
-                self.views.select_board(std::collections::BTreeSet::from([id]), &self.session, self.preferences.selection_follow);
+            Action::Footprint { id, at, zoom, .. } => {
+                self.views.select_board(std::collections::BTreeSet::from([id.clone()]), &self.session, self.preferences.selection_follow);
                 self.views.active.camera.request_center(at);
+                // Selection filters can refuse a locked footprint and keep another selection,
+                // which Zoom to selection must not frame instead.
+                if zoom && self.views.active.board.selection.contains(&id) {
+                    self.frame_browser_pick(ctx);
+                }
             }
         }
         self.views.bind_main();
+    }
+
+    /// Frame the active view's new Browser pick once its canvas settles. The selected objects'
+    /// extent is captured now, so a document the pane just opened frames against its own new
+    /// geometry, and navigation before then cancels the request like a deferred center.
+    fn frame_browser_pick(&mut self, ctx: &egui::Context) {
+        let view = &mut self.views.active;
+        let bounds = if view.workspace == Workspace::Board {
+            let Some(project) = self.session.snapshot() else {
+                return;
+            };
+            let selection = board_clipboard::selection(&view.board, &project);
+            view.board
+                .target
+                .and_then(|target| project.board_view(target))
+                .map_or(egui::Rect::NOTHING, |board| view.camera.board_selection_bounds(board, &selection))
+        } else {
+            view.snapshot(&self.session).map_or(egui::Rect::NOTHING, |project| view.camera.selection_bounds(&project, &view.schematic.selection))
+        };
+        if view.camera.request_frame(bounds) {
+            ctx.request_repaint();
+        }
     }
 
     /// Show the command error or placement hint alongside the project name, and at the right
@@ -2741,6 +2811,7 @@ impl PcbApp {
             Dialog::Arrangement(edit) => self.arrangement_dialog(ctx, edit),
             Dialog::Name { command: id, mut text, mut error, mut focused } => {
                 let title = command(id).map_or(id, |c| c.title);
+                let prompt = name_prompt(id);
                 let (mut submit, mut cancel) = (false, false);
                 let closing = shell::dialog(ctx, "name_dialog", title, |ui| {
                     let label = ui.label("Name");
@@ -2754,8 +2825,8 @@ impl PcbApp {
                         ui.label(shell::error(error.as_str()));
                     }
                     ui.horizontal(|ui| {
-                        submit |= pcbcraft_chrome::controls::button(ui, "OK").clicked();
-                        cancel = pcbcraft_chrome::controls::button(ui, "Cancel").clicked();
+                        submit |= pcbcraft_chrome::controls::named_button(ui, true, "OK", prompt.ok).clicked();
+                        cancel = pcbcraft_chrome::controls::named_button(ui, true, "Cancel", prompt.cancel).clicked();
                     });
                 });
                 if submit {
@@ -2908,7 +2979,7 @@ impl PcbApp {
                     workspace::ribbon_licenses(ui);
                     pcbcraft_chrome::fonts::licenses(ui);
                     reporting = pcbcraft_chrome::controls::button(ui, "Report an Issue…").clicked();
-                    close = pcbcraft_chrome::controls::button(ui, "Close").clicked();
+                    close = pcbcraft_chrome::controls::named_button(ui, true, "Close", dialog_target!("about", "close")).clicked();
                 });
                 if reporting {
                     self.open_report();
@@ -2978,7 +3049,7 @@ impl PcbApp {
             if let Some(error) = &error {
                 ui.label(shell::error(error.as_str()));
             }
-            close = pcbcraft_chrome::controls::button(ui, "Close").clicked();
+            close = pcbcraft_chrome::controls::named_button(ui, true, "Close", dialog_target!("local_mcp", "close")).clicked();
         });
         if !(close || dismissed) {
             self.dialog = Dialog::LocalMcp { error, copied };
@@ -3092,6 +3163,7 @@ impl PcbApp {
         self.project_file_tick(ctx);
         self.autosave_tick(ctx, now);
         self.poll_remote_screenshots(ctx);
+        self.assistant.poll_chat_events(ctx);
     }
 
     /// Process explicit editor actions before timed Save on a painted pass. The framework

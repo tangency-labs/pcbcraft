@@ -124,6 +124,51 @@ fn unchanged_download_advances_the_sheet_header() {
     assert_eq!(baseline.unchanged(&reopened).as_deref(), Some(&current));
 }
 
+/// The browser encoder must retain a current non-default sheet with explicit parent pins,
+/// including when an edit to the root forces an incremental re-encoding.
+#[test]
+fn explicit_parent_pin_sheet_retains_exact_download_bytes() {
+    use pcbcraft_engine::kicad_import::hierarchy::{build_sheet_structure, load};
+
+    let root = r#"(kicad_sch (uuid "30000000-0000-4000-8000-000000000000")
+        (sheet (uuid "30000000-0000-4000-8000-000000000001") (at 10 20) (size 25 25)
+          (property "Sheetname" "Child") (property "Sheetfile" "child.kicad_sch")
+          (pin "OUT" output (at 35 23.23 0))))"#;
+    let child = r#"(kicad_sch (hierarchical_label "OUT" (shape output) (at 40 45 180)))"#;
+    let occurrences = load("root.kicad_sch", |file, _| Ok(if file == "root.kicad_sch" { root.into() } else { child.into() })).unwrap();
+    let imported = build_sheet_structure(&occurrences, "Parent pin download").unwrap();
+    let snapshot = Arc::new(imported.with_sheet_occurrences().unwrap());
+    let child = snapshot.child_sheet(snapshot.sheet_symbols()[0].id).unwrap();
+    let parent = snapshot.sheet_target();
+    let child_path = format!("sheets/{}.json", child.id());
+    let parent_path = format!("sheets/{}.json", parent.id());
+    let mut documents = encode_documents(snapshot).unwrap();
+    let header: serde_json::Value = serde_json::from_slice(&documents[&child_path]).unwrap();
+    assert_eq!(header["format"], "pcbcraft-sheet/11");
+    assert!(header["labels"][0]["parent_pin"].is_object());
+    documents.get_mut(&child_path).unwrap().extend_from_slice(b"\n \t");
+    let saved = decode_documents(&documents).unwrap();
+    assert!(!needs_layout(&saved));
+    let documents = Arc::new(documents);
+    let baseline = original_for_project(saved.clone(), documents.clone(), &saved).unwrap();
+    assert!(Arc::ptr_eq(&baseline.unchanged(&saved).expect("current sheet /11 must bypass no-op encoding"), &documents));
+
+    let mut session = Session::default();
+    session.open_snapshot(saved);
+    session
+        .apply(
+            "schematic.place_text",
+            &json!({"sheet":parent.id(),"text":"Only the parent changes","x_nm":0,"y_nm":0,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let edited = session.snapshot().unwrap();
+    assert!(baseline.unchanged(&edited).is_none());
+    let downloaded = encode(edited.clone(), Some(baseline));
+    assert_ne!(downloaded[&parent_path], documents[&parent_path]);
+    assert_eq!(downloaded[&child_path], documents[&child_path]);
+    assert_eq!(encode_documents(decode_documents(&downloaded).unwrap()).unwrap(), encode_documents(edited).unwrap());
+}
+
 /// An unchanged archive with an older instance document bypasses raw reuse once.
 #[test]
 fn unchanged_download_advances_the_instances_header() {

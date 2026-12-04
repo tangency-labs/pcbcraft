@@ -76,13 +76,15 @@ fn round_trip_keeps_board_scope_and_preserves_unused_bytes() {
     assert!(intent.profiles()[0].signals.windows(2).all(|rows| rows[0].signal_layer < rows[1].signal_layer));
     let stored = encode_documents(authored.clone()).unwrap();
     let board: Value = serde_json::from_slice(&stored[&path]).unwrap();
-    assert_eq!(board["format"], "pcbcraft-board/67");
+    assert_eq!(board["format"], "pcbcraft-board/68");
     assert_eq!(board["reference_intent"], json!(intent));
     assert_eq!(board["setup"], setup);
     assert!(stored.iter().filter(|(file, _)| *file != &path).all(|(file, value)| bytes.get(file) == Some(value)));
     let packed = encode_packed(authored.clone()).unwrap();
     assert_eq!(decode_packed(&packed).unwrap().documents, stored);
-    assert_eq!(encode_documents(decode_documents(&stored).unwrap()).unwrap(), stored);
+    let reopened = decode_documents(&stored).unwrap();
+    assert!(crate::persistence::has_current_write_formats(&stored, &reopened));
+    assert_eq!(encode_documents(reopened).unwrap(), stored);
     s.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
     s.apply("edit.redo", &json!({})).unwrap();
@@ -94,6 +96,60 @@ fn round_trip_keeps_board_scope_and_preserves_unused_bytes() {
     assert!(Arc::ptr_eq(&s.project().unwrap().board.reference_intent, &authored.board.reference_intent));
     edit(&mut s, SET_BOARD_SETUP, json!({"setup":setup,"reference_intent":{}}));
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
+}
+
+/// A board-local paste override keeps stock format 67 until it also has reference intent.
+/// Both records then survive the higher format, and clearing intent restores the stock bytes.
+#[test]
+fn reference_format_preserves_a_board_local_windowed_paste_override() {
+    use crate::board::padstack::{LandGeometry, OffsetLand, PadStack, SET_PAD_PROPERTIES};
+    use crate::schematic::Point;
+
+    let (mut s, layers, nets) = fixture();
+    let before = s.snapshot().unwrap();
+    let symbol = before.symbols()[0].id();
+    let setup = json!(before.board_setup().unwrap());
+    let path = before.board_document_path().unwrap();
+    edit(&mut s, crate::PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0}));
+    let view = s.project().unwrap().boards().next().unwrap();
+    let footprint = view.footprints().next().unwrap().id.clone();
+    let mut properties = view.pad_properties(&footprint, "1").unwrap().default.clone();
+    let mounting_paste_openings = [(-130_000, 0), (130_000, 0)]
+        .map(|(x_nm, y_nm)| OffsetLand {
+            geometry: LandGeometry {
+                width_nm: 200_000,
+                height_nm: 200_000,
+                rotation: 0,
+                shape: crate::board::definition::PadShape::Rectangle,
+                corner_radius_nm: 0,
+            },
+            offset: Point { x_nm, y_nm },
+        })
+        .into();
+    properties.pad_stack = Some(Box::new(PadStack { mounting_paste_openings, ..PadStack::default() }));
+    edit(&mut s, SET_PAD_PROPERTIES, json!({"footprint":footprint,"pad":"1","properties":properties}));
+    let stock = encode_documents(s.snapshot().unwrap()).unwrap();
+    let stock_doc: Value = serde_json::from_slice(&stock[&path]).unwrap();
+    assert_eq!(stock_doc["format"], "pcbcraft-board/67");
+    assert_eq!(encode_documents(decode_documents(&stock).unwrap()).unwrap(), stock);
+
+    edit(&mut s, SET_BOARD_SETUP, json!({"setup":setup,"reference_intent":candidate(&layers,&nets)}));
+    let combined = encode_documents(s.snapshot().unwrap()).unwrap();
+    let mut combined_doc: Value = serde_json::from_slice(&combined[&path]).unwrap();
+    assert_eq!(combined_doc["format"], "pcbcraft-board/68");
+    let reopened = decode_documents(&combined).unwrap();
+    assert_eq!(reopened.boards().next().unwrap().pad_properties(&footprint, "1").unwrap().effective, &properties);
+    assert_eq!(encode_documents(reopened).unwrap(), combined);
+
+    // An experimental /67 reference record must not decode, even when the paste data matches /67.
+    combined_doc["format"] = stock_doc["format"].clone();
+    let mut ambiguous = combined.clone();
+    ambiguous.insert(path, serde_json::to_vec(&combined_doc).unwrap());
+    assert!(decode_documents(&ambiguous).unwrap_err().contains("reference_intent requires board format 68 or 69"));
+    combined_doc.as_object_mut().unwrap().remove("reference_intent");
+    assert_eq!(combined_doc, stock_doc);
+    edit(&mut s, SET_BOARD_SETUP, json!({"setup":setup,"reference_intent":{}}));
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), stock);
 }
 
 /// Install one arc or one teardrop through its public command. The latter needs a closed
@@ -175,7 +231,7 @@ fn reference_only_setup_keeps_arcs_and_teardrops() {
         let after = encode_documents(s.snapshot().unwrap()).unwrap();
         let mut board_doc: Value = serde_json::from_slice(&after[&path]).unwrap();
         let before_doc: Value = serde_json::from_slice(&bytes[&path]).unwrap();
-        assert_eq!(board_doc["format"], "pcbcraft-board/67");
+        assert_eq!(board_doc["format"], "pcbcraft-board/68");
         assert_eq!(board_doc["reference_intent"]["plane_defaults"].as_array().unwrap().len(), 2);
         board_doc.as_object_mut().unwrap().remove("reference_intent");
         board_doc["format"] = before_doc["format"].clone();
@@ -261,7 +317,7 @@ fn split_reference_reaffirmation_keeps_the_unrelated_arc() {
     let after = encode_documents(s.snapshot().unwrap()).unwrap();
     let mut changed: Value = serde_json::from_slice(&after[&path]).unwrap();
     let original: Value = serde_json::from_slice(&before[&path]).unwrap();
-    assert_eq!(changed["format"], "pcbcraft-board/68");
+    assert_eq!(changed["format"], "pcbcraft-board/69");
     let reviews = changed["reference_intent"].as_object_mut().unwrap().remove("reviewed_lineage").unwrap();
     assert_eq!(reviews.as_array().unwrap().len(), 1);
     assert_eq!(reviews[0]["binding"], json!(default));
@@ -389,7 +445,7 @@ fn version_gate_preserves_local_nets_and_refuses_invalid_native_fields() {
     edit(&mut s, SET_BOARD_SETUP, json!({"setup":setup,"reference_intent":candidate(&layers,&nets)}));
     let encoded = encode_documents(s.snapshot().unwrap()).unwrap();
     let valid: Value = serde_json::from_slice(&encoded[&path]).unwrap();
-    assert_eq!(valid["format"], "pcbcraft-board/67");
+    assert_eq!(valid["format"], "pcbcraft-board/68");
     assert_eq!(valid["local_nets"], local["local_nets"]);
     assert_eq!(encode_documents(decode_documents(&encoded).unwrap()).unwrap(), encoded);
     let check = |value: &Value, reason: &str| {
@@ -400,7 +456,7 @@ fn version_gate_preserves_local_nets_and_refuses_invalid_native_fields() {
     };
     let mut invalid = valid.clone();
     invalid["format"] = json!("pcbcraft-board/66");
-    check(&invalid, "requires board format 67");
+    check(&invalid, "requires board format 68");
     invalid = valid.clone();
     invalid.as_object_mut().unwrap().remove("reference_intent");
     check(&invalid, "both formats require it");
@@ -538,10 +594,11 @@ fn surviving_uuid_requires_explicit_per_binding_reaffirmation() {
     assert_eq!(s.execute(PREVIEW_PLANE_ZONE, &args).unwrap()["plan"]["net"], json!(net));
     let acknowledged = encode_documents(s.snapshot().unwrap()).unwrap();
     let native: Value = serde_json::from_slice(&acknowledged[&board_path]).unwrap();
-    assert_eq!(native["format"], "pcbcraft-board/68");
+    assert_eq!(native["format"], "pcbcraft-board/69");
     let expected = descendant_only_digest(net, &[child]);
     assert_eq!(native["reference_intent"]["reviewed_lineage"], json!([{"binding":default,"branch_fingerprint":expected}]));
     let reopened = decode_documents(&acknowledged).unwrap();
+    assert!(crate::persistence::has_current_write_formats(&acknowledged, &reopened));
     assert_eq!(pair(&reopened), (Ready, Split));
     assert_eq!(encode_documents(reopened).unwrap(), acknowledged);
     s.apply("edit.undo", &Value::Null).unwrap();
@@ -589,11 +646,12 @@ fn surviving_uuid_requires_explicit_per_binding_reaffirmation() {
     // Exercise the historical wire format in the decoder, not a hand-edit in a product workflow.
     let raw = std::str::from_utf8(&acknowledged[&board_path]).unwrap();
     let historical =
-        raw.replace("pcbcraft-board/68", "pcbcraft-board/67").replace(&format!(r#""branch_fingerprint":"{expected}""#), r#""splits_seen":1"#);
+        raw.replace("pcbcraft-board/69", "pcbcraft-board/68").replace(&format!(r#""branch_fingerprint":"{expected}""#), r#""splits_seen":1"#);
     assert_ne!(raw, historical);
     let mut old_docs = acknowledged.clone();
     old_docs.insert(board_path.clone(), historical.into_bytes());
     let legacy = decode_documents(&old_docs).unwrap();
+    assert!(crate::persistence::has_current_write_formats(&old_docs, &legacy));
     assert_eq!(encode_documents(legacy.clone()).unwrap(), old_docs);
     assert_eq!(pair(&legacy), (Split, Split));
 
@@ -642,12 +700,12 @@ fn surviving_uuid_requires_explicit_per_binding_reaffirmation() {
     malformed.insert(board_path.clone(), serde_json::to_vec(&invalid).unwrap());
     assert!(decode_documents(&malformed).unwrap_err().contains("well-formed review rows"));
     invalid["reference_intent"]["reviewed_lineage"][0].as_object_mut().unwrap().remove("splits_seen");
-    invalid["format"] = json!("pcbcraft-board/67");
+    invalid["format"] = json!("pcbcraft-board/68");
     malformed.insert(board_path, serde_json::to_vec(&invalid).unwrap());
-    assert!(decode_documents(&malformed).unwrap_err().contains("exact reference review requires board format 68"));
+    assert!(decode_documents(&malformed).unwrap_err().contains("exact reference review requires board format 69"));
 }
 
-/// Historical /68 descendant-only encoding, independent of the current review implementation.
+/// Historical descendant-only encoding, independent of the current review implementation.
 fn descendant_only_digest(net: Uuid, branches: &[Uuid]) -> String {
     let mut digest = Sha256::new();
     digest.update(b"pcbcraft:reference-branches:1\0");

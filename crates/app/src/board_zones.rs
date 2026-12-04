@@ -56,7 +56,7 @@ impl PcbApp {
             });
             ui.horizontal(|ui| {
                 submit = controls::button(ui, "Draw").clicked();
-                cancel = controls::button(ui, "Cancel").clicked();
+                cancel = controls::named_button(ui, true, "Cancel", crate::dialog_target!("zone", "cancel")).clicked();
             });
         });
         if closing || cancel {

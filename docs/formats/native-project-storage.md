@@ -95,19 +95,23 @@ Opening or inspecting a supported older project leaves its files untouched.
 Folder saves and packed exports write `pcbcraft-project/68` for `project.json`,
 and `pcbcraft-sheet/10` for each schematic sheet (sheet/11 for the
 sheets described under [current sheet records](#current-sheet-records)). A registered board uses
-`pcbcraft-board/59` for `board.json` and `pcbcraft-instances/12` for `instances.json`.
+`pcbcraft-board/59` for `board.json` unless its authored records require one of the
+[other current board write formats](#current-board-records). The instance document uses `pcbcraft-instances/12`.
 Project version 68 adds optional authored electrical intent to version 63, and
 instances version 12 adds optional board-owned net intent to version 10. Version
 63 added optional net wire appearance to version 62. Version 62 added optional
 output recipes to version 61, which made designator locks optional. Earlier
 formats remain readable. The first save adopts the existing folder and occurrence
-migrations if needed. Subsequent unchanged saves are
-byte-stable, and clearing an optional record or undoing the edit that added it
-keeps the current format.
+migrations if needed. If a document already uses the format the current writer would
+select for its authored records, Save preserves its exact bytes when that document is
+unchanged, even after an edit elsewhere in the project. An unchanged download uses the
+same preservation rule. Older formats that the writer no longer selects still migrate
+on Save.
 
-Use one current write format per native document type. Add a version when the
-storage contract changes, and represent optional features as optional records
-within that version. Preserve stable identities and deterministic ordering.
+Prefer one current write format per native document type. Where existing authored
+records select a different current format, use that same rule to decide whether
+its bytes can be reused. Add a version when the storage contract changes, and
+preserve stable identities and deterministic ordering.
 Pinned library items retain their published format and revision. Changes to
 authored library items go through publication of a new revision.
 
@@ -361,14 +365,19 @@ same historical records.
 
 ### Current board records
 
+When authored features require different board formats, the writer picks the
+highest required version.
+
 Boards with authored plane defaults or signal reference profiles use
-`pcbcraft-board/67`, or `pcbcraft-board/68` when at least one binding has an
-exact split review. The nonempty `reference_intent` object lives alongside
-`setup`, not inside it, and its nested rows and binding selectors are named JSON
-objects, not positional arrays. Without an exact review, nonempty intent uses
-board/67; without reference intent, the writer chooses the format required by the
-other authored board records. The project board registry and instance document
-formats are unchanged.
+`pcbcraft-board/68`, or `pcbcraft-board/69` when at least one binding has an
+exact lineage review. Both formats require a nonempty `reference_intent` object
+alongside `setup`, not inside it. Its nested rows and binding selectors are named
+JSON objects, not positional arrays. Without reference intent, the writer chooses
+the format required by the other authored board records. The project board registry
+and instance document formats are unchanged. Experimental builds from [#892](https://github.com/tangency-labs/pcbcraft/pull/892)
+wrote reference intent as `/67` and exact reviews as `/68`. These experimental
+encodings are refused rather than interpreted as the current formats; there is
+no automatic migration.
 
 - `plane_defaults` contains `{ "layer": UUID, "net": UUID }` rows sorted by
   copper layer UUID, with at most one row per layer. A default does not create,
@@ -384,7 +393,7 @@ formats are unchanged.
   copper stack. Adjacency and specific copper roles are not required.
 - `reviewed_lineage` optionally stores `{ "binding": selector, "branch_fingerprint": hex }`
   when a new or changed binding selects a net with existing split descendants or
-  explicit resolutions, or when an unchanged binding is explicitly reaffirmed. Selectors are
+  explicit resolutions, or when such a binding is explicitly reaffirmed. Selectors are
   `{ "kind": "plane_default", "layer": UUID }` or
   `{ "kind": "profile_side", "profile": UUID, "signal_layer": UUID, "side": "above" | "below" }`.
   Rows sort by kind (defaults first), then by their UUID keys and side (above first),
@@ -402,10 +411,11 @@ formats are unchanged.
   remain readable but no longer authorize in the current reader. A mismatch
   requires reaffirmation, not a repair on open. A missing row authorizes only
   a net without descendants or recorded resolutions.
-  Historical `{ "binding": selector, "splits_seen": n }` rows with a positive,
-  bounded count remain readable and round-trip, but never authorize the binding.
-  Format 68 can contain other bindings with these historical rows. The engine
-  writes only one representation per row; neither field is accepted through
+  Historical `{ "binding": selector, "splits_seen": n }` rows with counts from
+  1 to 4,096 remain readable and round-trip even if the history changes. They
+  never authorize the binding. Format 68 accepts only these historical rows;
+  format 69 can mix historical rows and exact reviews on different bindings.
+  Each row has exactly one representation, and neither field is accepted through
   ordinary Board Setup authoring.
 
 The writer omits empty arrays and absent sides. The reader rejects explicit
@@ -416,12 +426,24 @@ requires an active net. If a split preserves the net UUID but adds a lineage
 branch, the binding needs explicit review before use. Profiles are selected
 explicitly, and neither fill nor geometric coverage results are stored.
 
-Boards with board-owned copper net assignments use `pcbcraft-board/66`. The
-`local_nets` array declares a positive numeric net ID and its display name, then
-assigns nets to existing board-owned pads by placement and pad number or to
-tracks, arcs and vias by object UUID. These assignments persist independently of
-physical copper contacts and need no schematic terminal. Boards without a local
-net table retain their existing storage format.
+Boards with a board-local pad override that lists
+[windowed paste openings](../libraries/footprint-schema-v14.md#windowed-paste-openings)
+require `pcbcraft-board/67` or later. The override's `pad_stack` carries
+`mounting_paste_openings` or `opposite_paste_openings` with the same rules as
+a `pcbcraft-footprint/15` definition. Format 67 also accepts every format 66
+record. An older board header that carries a list is refused, and format 67 without
+one is refused. An override with windows does not prevent writing a higher
+format when reference intent requires one. Pinned footprints keep their own format, so a library footprint
+with windows is stored as `pcbcraft-footprint/15` without changing the board
+format.
+
+Boards with board-owned copper net assignments use `pcbcraft-board/66` unless
+a newer format is required. Format 66 requires a nonempty `local_nets` array.
+The array is optional in formats 67–69 but must still be nonempty when present. It
+declares a positive numeric net ID and its display name, then assigns nets to
+existing board-owned pads by placement and pad number or to tracks, arcs and
+vias by object UUID. These assignments persist independently of physical copper
+contacts and need no schematic terminal.
 
 Boards with standalone silkscreen text use `pcbcraft-board/65`. A text
 drawing uses one point as its anchor, a physical `stroke_nm`, and an open,
@@ -700,7 +722,7 @@ advance the footprint format.
 | `project.json` | `pcbcraft-project/68` | Project UUID, name, numeric allocation watermark, board registration, ordered sheets and components, and optional authored records. Earlier project formats /5–/7, /9, /11–/17, /19–/24, /36, /39, /45, /47, /48, /51, /52, /56, /57 and /60–/63 remain readable. |
 | `<layout_root>/boards/<folder>/instances.json` | `pcbcraft-instances/12` | Board UUID, one circuit use and one occurrence per sheet, optional net registry and either membership representation. See [board instance records](#board-instance-records). |
 | `sheets/<sheet-uuid>.json` | `pcbcraft-sheet/10` (`/11` with explicit parent pin positions) | Sheet UUID, hierarchy, named anchors, unit placements, junctions and wires, with optional appearance, intent and page records. Versions /1–/9 remain readable. See [current sheet records](#current-sheet-records). |
-| `<layout_root>/boards/<folder>/board.json` (historically `board.json`) | `pcbcraft-board/59` (also reads `/1`–`/26`, `/34`, `/35`, `/37`, `/41`, `/42` and `/43`) | Footprints; version 2 adds layer/stackup setup, version 3 adds material reports and construction; version 4 supports footprint orientation; version 5 adds pinned physical footprint references and terminal mappings; version 6 stores physical silkscreen settings; version 7 separates component package assignments from placements; version 8 is the earlier local rectangle; version 9 stores layer-addressed Board Outline graphics; version 10 explicitly enables accepted update baselines; version 11 distinguishes pending desired package assignments from accepted geometry; version 12 stores copper tracks; version 13 adds through vias; version 14 adds bottom-side footprints; version 15 adds local reference offsets and printed text/appearance overrides; version 16 adds physical stroke widths on non-copper graphics; version 17 adds multi-pad and NC mappings; version 18 adds copper locks; version 19 adds board defaults; version 20 adds authored zone outlines; version 21 adds the placement origin; version 22 adds explicit assembly output profile revision adoptions; version 23 adds copper roles, base copper, copper thickness qualifiers and finished board thickness; version 24 adds explicit via net intent with optional profile and stack fields; version 25 adds thermal conductivity, thermal expansion, dielectric strength and CTI reports with optional earlier fields; version 26 adds exact circular copper tracks; version 34 adds placed-footprint lock metadata (storage only), with reports and earlier fields optional; version 35 carries arcs and active footprint locks together; version 37 adds straight-via teardrop intents and does not permit arcs; version 41 adds named copper-layer groups (written only when named groups exist) and retains earlier extensions; version 42 consolidates the vocabulary with optional records; version 43 adds optional test-point marks; version 59 adds the explicit zone island-removal policy |
+| `<layout_root>/boards/<folder>/board.json` (historically `board.json`) | [Current board formats](#current-board-records) `/59`–`/69` (also reads `/1`–`/26`, `/34`, `/35`, `/37`, `/41`, `/42` and `/43`) | Footprints; version 2 adds layer/stackup setup, version 3 adds material reports and construction; version 4 supports footprint orientation; version 5 adds pinned physical footprint references and terminal mappings; version 6 stores physical silkscreen settings; version 7 separates component package assignments from placements; version 8 is the earlier local rectangle; version 9 stores layer-addressed Board Outline graphics; version 10 explicitly enables accepted update baselines; version 11 distinguishes pending desired package assignments from accepted geometry; version 12 stores copper tracks; version 13 adds through vias; version 14 adds bottom-side footprints; version 15 adds local reference offsets and printed text/appearance overrides; version 16 adds physical stroke widths on non-copper graphics; version 17 adds multi-pad and NC mappings; version 18 adds copper locks; version 19 adds board defaults; version 20 adds authored zone outlines; version 21 adds the placement origin; version 22 adds explicit assembly output profile revision adoptions; version 23 adds copper roles, base copper, copper thickness qualifiers and finished board thickness; version 24 adds explicit via net intent with optional profile and stack fields; version 25 adds thermal conductivity, thermal expansion, dielectric strength and CTI reports with optional earlier fields; version 26 adds exact circular copper tracks; version 34 adds placed-footprint lock metadata (storage only), with reports and earlier fields optional; version 35 carries arcs and active footprint locks together; version 37 adds straight-via teardrop intents and does not permit arcs; version 41 adds named copper-layer groups (written only when named groups exist) and retains earlier extensions; version 42 consolidates the vocabulary with optional records; version 43 adds optional test-point marks; version 59 adds the explicit zone island-removal policy |
 | `library/symbols/<library>/<symbol>.r<revision>.json` | `pcbcraft-symbol/1` | One full pinned symbol copy, including its library ID |
 | `library/footprints/<library>/<footprint>.r<revision>.json` | [Footprint versions](../libraries/footprint-schema.md#compatibility-and-versioning) | One pinned physical footprint definition with copper lands, finished openings, provenance and any authored assembly orientation statement |
 | `library/lifecycle.json` | No own `format` field; optional, and accepted only with `project.json` format `pcbcraft-project/68` | Adopted publisher lifecycle assertions (full content) and project lifecycle policies; see the [lifecycle schema](../schemas/lifecycle-v1.schema.json) |
@@ -720,7 +742,9 @@ components immediately if they are outside the accepted baseline. Accepted
 footprints stay pending a [reviewed update](../pcb/single-board-update.md#initializing-accepted-state).
 The project must retain at least one sheet. Schematic editing commands and
 footprint placement take an explicit `sheet` UUID when more than one sheet exists;
-unknown or ambiguous targets never fall back to another sheet. A view’s active
+unknown or ambiguous targets never fall back to another sheet. The one exception,
+`schematic.connect_pins`, may omit it: it then targets the sheet holding both
+symbols, and refuses terminals on different sheets. A view’s active
 sheet belongs to user-local presentation state and is never saved in `project.json`.
 
 Version 5 remains readable with exactly one sheet. Its original default name

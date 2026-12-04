@@ -273,7 +273,13 @@ fn ready_reference_authority_requires_exact_matching_slot() {
 #[test]
 fn failed_fill_and_unresolved_authored_zone_are_not_modeled_absences() {
     let (mut s, layers, nets) = fixture();
-    add_zone(&mut s, layers[3], nets[0]);
+    edit(&mut s, crate::net_labels::ADD, json!({"style":"local","name":"DETACHED","x_nm":0,"y_nm":20_000_000}));
+    let label = s.project().unwrap().net_labels().last().unwrap().object_id();
+    edit(&mut s, crate::nets::PROMOTE, json!({"anchor":{"net_label":label}}));
+    let nets_json = s.project().unwrap().inspect_net_registry().unwrap();
+    let row = nets_json["nets"].as_array().unwrap().iter().find(|row| row["name"] == "DETACHED").unwrap();
+    let detached = serde_json::from_value(row["id"].clone()).unwrap();
+    add_zone(&mut s, layers[3], detached);
     let refs = json!({"above":{"layer":layers[0],"net":nets[2]},"below":{"layer":layers[3],"net":nets[2]}});
     // No Board Outline was authored: exercise the actual fill failure, not a stubbed slot.
     let mut fill = s.prepare_zone_fill(view(&s).target, false).unwrap();
@@ -287,9 +293,10 @@ fn failed_fill_and_unresolved_authored_zone_are_not_modeled_absences() {
     assert_eq!(row["reason"], reason);
     assert!(row.get("geometry").is_none());
 
-    let pins = pins(&s);
-    edit(&mut s, CONNECT_PINS, json!({"from":pins[1],"to":pins[2]}));
-    assert_eq!(view(&s).zone_net_state(nets[0]), "retired");
+    // Deleting a detached label has no unique successor to which the zone could migrate.
+    edit(&mut s, crate::net_labels::DELETE, json!({"id":label}));
+    assert_eq!(view(&s).zones()[0].net, detached);
+    assert_eq!(view(&s).zone_net_state(detached), "retired");
     assert_eq!(view(&s).zone_net_state(nets[2]), "active");
     let params = manual(&s, refs);
     let unresolved = s.execute(CHECK, &params).unwrap();
@@ -299,7 +306,7 @@ fn failed_fill_and_unresolved_authored_zone_are_not_modeled_absences() {
     assert!(row["reason"].as_str().unwrap().contains("authored zone"));
     assert!(row.get("geometry").is_none());
     assert!(view(&s).filled_zones().is_none());
-    let params = manual(&s, json!({"above":{"layer":layers[0],"net":nets[0]}}));
+    let params = manual(&s, json!({"above":{"layer":layers[0],"net":detached}}));
     assert!(matches!(s.execute(CHECK, &params), Err(CommandError::InvalidParams(reason)) if reason.contains("retired")));
 }
 

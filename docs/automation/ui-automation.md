@@ -29,7 +29,13 @@ When a document or window command is refused because a dialog is open, its error
 `details.dialog` and `inspect_editor`'s `dialog` give the dialog's `kind`, `window`
 and, for dialogs that publish one, a `dismiss` target. Click that target in that
 window to close the dialog without applying it, or locate the dialog's own controls
-with `ui.handles`, then retry the command. See
+with `ui.handles`, then retry the command. Every dialog has a dismiss target except
+the Add library action menu, which Escape (`ui.key` in its window) closes, and a KiCad
+import while it loads: UI input waits for the file job, so stop it with `file.abandon`
+and the reported `abandon_operation`. Simple dialogs scope their buttons
+by kind, such as `dialog:rename_project:ok` and `dialog:rename_project:cancel`, so
+`ui.handles` with prefix `dialog:<kind>:` lists them; dialogs bound to a view or
+document name their Cancel from that identity. See
 [the MCP guide](../mcp.md#live-mcp-in-the-desktop-editor) for the fields.
 
 ## Locate a control
@@ -243,7 +249,9 @@ and the row handle. Actions add `:menu:KEY` to that row handle. A sheet
 exposes `rename_sheet`, `delete_sheet`, `paper`, and `frame`, among other
 actions. Open `paper` to discover choices such as `paper:a3` and
 `paper:portrait`. Frame choices use `frame:none` or
-`frame:LIBRARY:NAME:REVISION`. The actions are available while their
+`frame:LIBRARY:NAME:REVISION`. Symbol and footprint rows in the view's
+own workspace expose `zoom_to_selection`, as do net rows that select a wire
+on the sheet; a net without a wire there has no row actions. The actions are available while their
 menu is open, with disabled actions reported in discovery.
 
 The footprint Properties modal uses

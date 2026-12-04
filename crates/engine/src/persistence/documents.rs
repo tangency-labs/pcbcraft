@@ -126,10 +126,13 @@ pub(crate) const BOARD_ONLY_FORMAT: &str = "pcbcraft-board/61";
 pub(crate) const FILLED_DRAWING_BOARD_FORMAT: &str = "pcbcraft-board/62";
 pub(crate) const ZONE_HOLES_BOARD_FORMAT: &str = "pcbcraft-board/63";
 pub(crate) const LOCAL_NETS_BOARD_FORMAT: &str = "pcbcraft-board/66";
+/// Format 66 vocabulary plus separate paste openings in a board-local pad override. Written
+/// only when such an override exists, so boards without one keep their earlier format.
+pub(crate) const WINDOWED_PASTE_BOARD_FORMAT: &str = "pcbcraft-board/67";
 /// Whole-layer defaults or named reference profiles require an intent-aware reader.
-pub(crate) const REFERENCE_INTENT_BOARD_FORMAT: &str = "pcbcraft-board/67";
+pub(crate) const REFERENCE_INTENT_BOARD_FORMAT: &str = "pcbcraft-board/68";
 /// Branch-specific review authority must not be accepted by a count-only reader.
-pub(super) const EXACT_REFERENCE_REVIEW_BOARD_FORMAT: &str = "pcbcraft-board/68";
+pub(super) const EXACT_REFERENCE_REVIEW_BOARD_FORMAT: &str = "pcbcraft-board/69";
 pub(crate) const POUR_KEEPOUT_BOARD_FORMAT: &str = "pcbcraft-board/64";
 pub(crate) const BOARD_TEXT_FORMAT: &str = "pcbcraft-board/65";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
@@ -543,6 +546,8 @@ pub fn is_document_path(path: &str) -> bool {
 /// and assembly profile adoptions. Earlier headers refuse via intent.
 /// Board format 25 requires a thermal/insulation material report and accepts assigned vias,
 /// assembly profiles and extended stack fields optionally. Earlier headers refuse the reports.
+/// Board formats 68 and 69 require nonempty reference intent and validate it against the board's
+/// copper stack and net registry. Only format 69 permits (and requires) an exact lineage review.
 pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     check_documents(documents)?;
     let mut project: ProjectDocument = parse_versioned(documents, ENTRY_POINT)?;
@@ -1181,19 +1186,27 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // Current boards use one record vocabulary. The older headers still require or forbid
     // particular records, while all versions share the record and geometry validators.
     let exact_reference_review = board.format == EXACT_REFERENCE_REVIEW_BOARD_FORMAT;
-    let has_reference_intent = exact_reference_review || board.format == REFERENCE_INTENT_BOARD_FORMAT;
-    if has_reference_intent != board.reference_intent.is_some() || board.reference_intent.as_ref().is_some_and(|intent| intent.is_empty()) {
-        return Err("board.json: reference_intent requires board format 67 or 68 and must be nonempty; both formats require it".into());
+    let supports_reference_intent = exact_reference_review || board.format == REFERENCE_INTENT_BOARD_FORMAT;
+    if supports_reference_intent != board.reference_intent.is_some() || board.reference_intent.as_ref().is_some_and(|intent| intent.is_empty()) {
+        return Err("board.json: reference_intent requires board format 68 or 69 and must be nonempty; both formats require it".into());
     }
     if exact_reference_review != board.reference_intent.as_ref().is_some_and(|intent| intent.has_exact_lineage()) {
-        return Err("board.json: exact reference review requires board format 68; format 68 requires at least one exact review".into());
+        return Err("board.json: exact reference review requires board format 69; format 69 requires at least one exact review".into());
     }
-    let supports_local_nets = has_reference_intent || board.format == LOCAL_NETS_BOARD_FORMAT;
-    if (!supports_local_nets && board.local_nets.is_some())
-        || (board.format == LOCAL_NETS_BOARD_FORMAT && board.local_nets.is_none())
+    let windowed_paste = board.format == WINDOWED_PASTE_BOARD_FORMAT;
+    let supports_windowed_paste = windowed_paste || supports_reference_intent;
+    let has_windowed_paste =
+        board.footprints.iter().any(|footprint| footprint.pad_overrides.values().any(crate::board::definition::RectPad::has_paste_openings));
+    if (has_windowed_paste && !supports_windowed_paste) || (windowed_paste && !has_windowed_paste) {
+        return Err("board.json: separate paste openings in a pad override require board format 67 or later, and format 67 requires one".into());
+    }
+    let supports_local_nets = supports_windowed_paste || board.format == LOCAL_NETS_BOARD_FORMAT;
+    let has_local_nets = board.local_nets.as_ref().is_some_and(|rows| !rows.is_empty());
+    if (board.format == LOCAL_NETS_BOARD_FORMAT && !has_local_nets)
+        || (!supports_local_nets && has_local_nets)
         || board.local_nets.as_ref().is_some_and(Vec::is_empty)
     {
-        return Err("board.json: a nonempty local net table requires board format 66 or later; format 66 requires it".into());
+        return Err("board.json: a local net table requires board format 66 or later, and format 66 requires a nonempty local net table".into());
     }
     let supports_text = supports_local_nets || board.format == BOARD_TEXT_FORMAT;
     if !supports_local_nets
@@ -1537,6 +1550,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         (
             EXACT_REFERENCE_REVIEW_BOARD_FORMAT
             | REFERENCE_INTENT_BOARD_FORMAT
+            | WINDOWED_PASTE_BOARD_FORMAT
             | LOCAL_NETS_BOARD_FORMAT
             | BOARD_TEXT_FORMAT
             | POUR_KEEPOUT_BOARD_FORMAT
@@ -1553,6 +1567,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         (
             EXACT_REFERENCE_REVIEW_BOARD_FORMAT
             | REFERENCE_INTENT_BOARD_FORMAT
+            | WINDOWED_PASTE_BOARD_FORMAT
             | LOCAL_NETS_BOARD_FORMAT
             | BOARD_TEXT_FORMAT
             | POUR_KEEPOUT_BOARD_FORMAT
@@ -1683,7 +1698,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             if used.insert(path.clone()) {
                 let bytes = documents.get(&path).ok_or_else(|| format!("{path}: missing pinned footprint"))?;
                 let definition = crate::board::definition::read_saved(bytes).or_else(|error| {
-                    refuse_newer_tag(&path, bytes, crate::board::definition::USER_ARTWORK_FORMAT)?;
+                    refuse_newer_tag(&path, bytes, crate::board::definition::WINDOWED_PASTE_FORMAT)?;
                     Err(format!("{path}: {error}"))
                 })?;
                 if definition.key() != key {
@@ -1854,13 +1869,13 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     Arc::make_mut(&mut project_data.board).pad_override_format = board.format == PAD_OVERRIDE_BOARD_FORMAT
         || (supports_board_only && project_data.board.footprints().iter().any(|footprint| !footprint.pad_overrides.is_empty()));
     for assignment in board.assignments.into_iter().flatten() {
-        if !assignment.valid(project_data) || project_data.board.assignments.contains_key(&assignment.component) {
+        if assignment.check(project_data).is_err() || project_data.board.assignments.contains_key(&assignment.component) {
             return Err("board.json: duplicate, unresolved or incompatible footprint assignment".into());
         }
         Arc::make_mut(&mut project_data.board).assignments.insert(assignment.component, assignment);
     }
     for assignment in footprint_choices.into_iter().flatten() {
-        if !assignment.valid(project_data) || project_data.schematic_packages.assignments.contains_key(&assignment.component) {
+        if assignment.check(project_data).is_err() || project_data.schematic_packages.assignments.contains_key(&assignment.component) {
             return Err("project.json: duplicate, unresolved or incompatible footprint choice".into());
         }
         Arc::make_mut(&mut project_data.schematic_packages).assignments.insert(assignment.component, assignment);
@@ -3318,6 +3333,8 @@ struct BoardChecks {
 struct BoardPlacementFormat {
     has_board_only: bool,
     has_pad_overrides: bool,
+    /// Whether a board-local pad override carries separate paste openings (board format 67).
+    has_windowed_overrides: bool,
 }
 
 impl BoardPlacementFormat {
@@ -3325,16 +3342,21 @@ impl BoardPlacementFormat {
     fn observe(&mut self, footprint: &Footprint) {
         self.has_board_only |= footprint.board_reference.is_some();
         self.has_pad_overrides |= !footprint.pad_overrides.is_empty();
+        self.has_windowed_overrides |= footprint.pad_overrides.values().any(crate::board::definition::RectPad::has_paste_openings);
     }
 }
 
-/// Select the native writer's generation. Placement facts are needed only if no higher
-/// format is required; metered writers supply them from their existing footprint pass.
+/// Select the native writer's generation, newest first, so a board without the records a
+/// header needs keeps its earlier format and bytes. Windowed pad overrides take precedence over
+/// other older records; metered writers supply placement facts from their existing footprint pass.
 fn board_write_format(board: &Board, placement_format: impl FnOnce() -> BoardPlacementFormat) -> &'static str {
+    let placements = placement_format();
     if board.reference_intent.has_exact_lineage() {
         EXACT_REFERENCE_REVIEW_BOARD_FORMAT
     } else if !board.reference_intent.is_empty() {
         REFERENCE_INTENT_BOARD_FORMAT
+    } else if placements.has_windowed_overrides {
+        WINDOWED_PASTE_BOARD_FORMAT
     } else if !board.local_nets.is_empty() {
         LOCAL_NETS_BOARD_FORMAT
     } else if board.drawings.as_ref().is_some_and(|graphics| graphics.items.iter().any(|drawing| drawing.text.is_some())) {
@@ -3345,15 +3367,12 @@ fn board_write_format(board: &Board, placement_format: impl FnOnce() -> BoardPla
         ZONE_HOLES_BOARD_FORMAT
     } else if board.drawings.as_ref().is_some_and(|graphics| graphics.items.iter().any(|item| item.filled)) {
         FILLED_DRAWING_BOARD_FORMAT
+    } else if placements.has_board_only {
+        BOARD_ONLY_FORMAT
+    } else if board.pad_override_format || placements.has_pad_overrides {
+        PAD_OVERRIDE_BOARD_FORMAT
     } else {
-        let placements = placement_format();
-        if placements.has_board_only {
-            BOARD_ONLY_FORMAT
-        } else if board.pad_override_format || placements.has_pad_overrides {
-            PAD_OVERRIDE_BOARD_FORMAT
-        } else {
-            CURRENT_BOARD_FORMAT
-        }
+        CURRENT_BOARD_FORMAT
     }
 }
 

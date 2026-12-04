@@ -295,7 +295,9 @@ impl ZoneValidation {
     }
 }
 impl Project {
-    /// Report the exact canonical net state without following merge or split successors.
+    /// Report a zone net's registry state. The edit that retires a net moves its zones to a
+    /// unique recorded successor (see `Project::reconcile_nets`); ambiguous, removed and older
+    /// historical identities stay on the zone and are reported here rather than guessed.
     pub fn zone_net_state(&self, net: Uuid) -> &'static str {
         let records = &self.net_registry.records;
         let state = records.binary_search_by_key(&net, |record| record.id).ok().map(|index| &records[index].state);

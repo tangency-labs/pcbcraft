@@ -576,38 +576,28 @@ fn exact_existing_proposal_wins_without_mutating_an_occupied_layer() {
 /// The same zone on an unselected layer is outside the shortcut's admission decision.
 #[test]
 fn retired_foreign_zone_refuses_both_preview_and_apply() {
-    let mut s = Session::default();
-    s.apply("project.new", &json!({"create_board":true})).unwrap();
-    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+    let (mut s, layer, net, _) = fixture();
+    let other = copper_layers(&s)[1];
     drawing(&mut s, &STOCK, true);
-    let [layer, other] = copper_layers(&s).try_into().unwrap();
-    let mut pins = Vec::new();
-    for x in 0..6 {
-        s.apply(crate::PLACE_RESISTOR, &json!({"x_nm":x*25_400_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
-        pins.push(json!({"symbol":s.project().unwrap().symbols().last().unwrap().id(),"terminal":"1"}));
-    }
-    let connect = |s: &mut Session, a: usize, b: usize| {
-        s.apply(crate::CONNECT_PINS, &json!({"from":pins[a],"to":pins[b],"expected_revision":s.revision()})).unwrap();
+    let board = view(&s).target.board;
+    let edit = |s: &mut Session, cmd, mut params: Value| {
+        params["expected_revision"] = json!(s.revision());
+        s.apply(cmd, &params).unwrap();
     };
-    connect(&mut s, 0, 1);
-    let net = s.project().unwrap().net_registry.records[0].id;
-    connect(&mut s, 2, 3);
-    let foreign = s.project().unwrap().net_registry.records.iter().find(|record| record.id != net).unwrap().id;
-    connect(&mut s, 4, 5);
-    let (board, setup) = (view(&s).target.board, view(&s).setup().unwrap().clone());
-    s.apply(
-        SET_BOARD_SETUP,
-        &json!({"board":board,"expected_revision":s.revision(),"setup":setup,
-        "reference_intent":{"plane_defaults":[{"layer":layer,"net":net},{"layer":other,"net":net}]}}),
-    )
-    .unwrap();
+    edit(&mut s, crate::net_labels::ADD, json!({"style":"local","name":"RETIRING_ZONE","x_nm":0,"y_nm":50_000_000}));
+    let label = s.project().unwrap().net_labels().last().unwrap().object_id();
+    edit(&mut s, crate::nets::PROMOTE, json!({"board":board,"anchor":{"net_label":label}}));
+    let nets_json = s.project().unwrap().inspect_net_registry().unwrap();
+    let row = nets_json["nets"].as_array().unwrap().iter().find(|row| row["name"] == "RETIRING_ZONE").unwrap();
+    let foreign = serde_json::from_value(row["id"].clone()).unwrap();
+    let retire = |s: &mut Session| edit(s, crate::net_labels::DELETE, json!({"id":label}));
 
     let args = params(&s, layer, Options::default());
     let initial = preview(&mut s, &args);
     let id = add_region(&mut s, layer, foreign, CUTOUT, &[], Options { priority: 10, ..Options::default() });
     let authored = view(&s).zones().to_vec();
 
-    connect(&mut s, 3, 4);
+    retire(&mut s);
     assert_eq!(view(&s).zone_net_state(foreign), "retired");
     for priority in [0, 10, 11] {
         let args = params(&s, layer, Options { priority, ..Options::default() });
@@ -632,7 +622,7 @@ fn retired_foreign_zone_refuses_both_preview_and_apply() {
     let active = preview(&mut s, &args);
     assert_eq!(active.plan.existing_zone, Some(exact));
     assert!(!accept(&mut s, args, &active).created);
-    connect(&mut s, 3, 4);
+    retire(&mut s);
     assert_eq!(view(&s).zone_net_state(foreign), "retired");
     let args = params(&s, layer, Options::default());
     let diagnostic = occupied_layer(&mut s, args, &active.acceptance, id);

@@ -930,69 +930,151 @@ fn working_documents_preserves_lock_bytes_after_refused_delete() {
     assert_eq!(encode_documents(decode_documents(&rewritten).unwrap()).unwrap(), rewritten);
 }
 
-/// A board emitted by the current writer keeps its exact source bytes on open, no-op Save,
-/// and a schematic-only edit, whether or not the board uses the reference intent format.
+/// An authored zone hole selects a current non-default board format. No-op native Save keeps
+/// the original archive; neither folder nor archive Save rewrites the board for a sheet edit.
 #[test]
-fn current_board_write_formats_retain_original_bytes() {
-    use pcbcraft_engine::{CONNECT_PINS, INITIALIZE_BOARD_SETUP, SET_BOARD_SETUP};
+fn zone_hole_board_format_retains_exact_native_bytes() {
+    use pcbcraft_engine::{CONNECT_PINS, INITIALIZE_BOARD_SETUP, board::zones::ADD_ZONE, nets};
 
     let dir = tempfile::tempdir().unwrap();
-    let mut authored = Session::default();
-    authored.apply("project.new", &json!({"name":"Board format retention","create_board":true})).unwrap();
-    apply(&mut authored, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name":"Zone hole save","create_board":true})).unwrap();
+    apply(&mut session, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
     for x_nm in [0, 25_400_000] {
-        apply(&mut authored, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":x_nm,"y_nm":0}));
+        apply(&mut session, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":x_nm,"y_nm":0}));
     }
-    let ids: Vec<_> = authored.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
-    apply(&mut authored, CONNECT_PINS, json!({"from":{"symbol":ids[0],"terminal":"1"},"to":{"symbol":ids[1],"terminal":"1"}}));
-    let plain = authored.snapshot().unwrap();
-    let setup = plain.board_setup().unwrap();
-    let layer = setup.copper_stack().next().unwrap().layer;
-    let registry = plain.inspect_net_registry().unwrap();
-    let net = &registry["nets"][0]["id"];
-    apply(&mut authored, SET_BOARD_SETUP, json!({"setup":setup,"reference_intent":{"plane_defaults":[{"layer":layer,"net":net}]}}));
+    let ids: Vec<_> = session.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
+    apply(&mut session, CONNECT_PINS, json!({"from":{"symbol":ids[0],"terminal":"1"},"to":{"symbol":ids[1],"terminal":"1"}}));
+    apply(&mut session, nets::PROMOTE, json!({"anchor":{"symbol":ids[0],"terminal":"1"}}));
+    let snapshot = session.snapshot().unwrap();
+    let layer = snapshot.board_setup().unwrap().copper_stack().next().unwrap().layer;
+    let registry = snapshot.inspect_net_registry().unwrap();
+    let ring = |a, b| [[a, a], [b, a], [b, b], [a, b]].map(|[x_nm, y_nm]| json!({"x_nm":x_nm,"y_nm":y_nm}));
+    apply(
+        &mut session,
+        ADD_ZONE,
+        json!({"layer":layer,"net":registry["nets"][0]["id"],"points":ring(0,8_000_000),"holes":[ring(2_000_000,4_000_000)]}),
+    );
+
+    let snapshot = session.snapshot().unwrap();
+    let board = snapshot.board_document_path().unwrap();
+    let sheet = format!("sheets/{}.json", snapshot.sheet_target().id());
+    let canonical = encode_documents(snapshot).unwrap();
+    let decoded: serde_json::Value = serde_json::from_slice(&canonical[&board]).unwrap();
+    assert_eq!(decoded["format"], "pcbcraft-board/63");
+    assert_eq!(decoded["zones"][0]["holes"].as_array().unwrap().len(), 1);
+    let mut fixture = canonical.clone();
+    fixture.get_mut(&board).unwrap().extend_from_slice(b"\n \t");
+    assert_eq!(encode_documents(decode_documents(&fixture).unwrap()).unwrap(), canonical);
+    let archive_bytes = encode_packed_documents(fixture.clone()).unwrap();
 
     let mut failures = Vec::new();
-    for (snapshot, format) in [(plain, CURRENT_BOARD_FORMAT), (authored.snapshot().unwrap(), "pcbcraft-board/67")] {
-        let board = snapshot.board_document_path().unwrap();
-        let sheet = format!("sheets/{}.json", snapshot.sheet_target().id());
-        let canonical = encode_documents(snapshot).unwrap();
-        assert_eq!(serde_json::from_slice::<serde_json::Value>(&canonical[&board]).unwrap()["format"], format);
-        let mut fixture = canonical.clone();
-        fixture.get_mut(&board).unwrap().extend_from_slice(b"\n \t");
-        assert_eq!(encode_documents(decode_documents(&fixture).unwrap()).unwrap(), canonical);
-
-        for archive in [false, true] {
-            for edit in [false, true] {
-                let destination = dir.path().join(format!("{}-{archive}-{edit}{}", format.replace('/', "-"), if archive { ".pc" } else { "" }));
-                if archive {
-                    fs::write(&destination, encode_packed_documents(fixture.clone()).unwrap()).unwrap();
-                } else {
-                    folder::save(&destination, None, &fixture, &mut |_| Ok(())).unwrap();
-                }
-                let opened = load(&destination).unwrap();
-                assert!(opened.opened.is_none(), "fixture should not need any opening migration");
-                assert_eq!(opened.target.documents.as_deref(), Some(&fixture));
-                let label = format!("{format} archive={archive} edit={edit}");
-                if opened.target.needs_upgrade() {
-                    failures.push(format!("{label}: open incorrectly reports that Save will upgrade"));
-                }
-                let mut editor = Session::default();
-                editor.open_snapshot(opened.snapshot.clone());
-                if edit {
-                    apply(&mut editor, MOVE_SYMBOL, json!({"symbol":ids[0],"x_nm":0,"y_nm":2_540_000}));
-                }
-                save(editor.snapshot().unwrap(), Some((opened.snapshot, opened.target)), None).unwrap();
-                let reopened = load(&destination).unwrap();
-                let written = reopened.target.documents.as_ref().unwrap();
-                assert_eq!(written[&sheet] != fixture[&sheet], edit, "{label}: only the edit should change the sheet");
-                if written[&board] != fixture[&board] {
-                    failures.push(format!("{label}: Save rewrites the original board bytes"));
-                }
+    for archive in [false, true] {
+        for edit in [false, true] {
+            let label = format!("archive={archive} edit={edit}");
+            let path = dir.path().join(format!("{archive}-{edit}{}", if archive { ".pc" } else { "" }));
+            if archive {
+                fs::write(&path, &archive_bytes).unwrap();
+            } else {
+                folder::save(&path, None, &fixture, &mut |_| Ok(())).unwrap();
+            }
+            let opened = load(&path).unwrap();
+            assert!(opened.opened.is_none());
+            assert_eq!(opened.target.documents.as_deref(), Some(&fixture));
+            if opened.target.needs_upgrade() {
+                failures.push(format!("{label}: Open incorrectly reports that Save will upgrade"));
+            }
+            let mut editor = Session::default();
+            editor.open_snapshot(opened.snapshot.clone());
+            if edit {
+                apply(&mut editor, MOVE_SYMBOL, json!({"symbol":ids[0],"x_nm":0,"y_nm":2_540_000}));
+            }
+            save(editor.snapshot().unwrap(), Some((opened.snapshot, opened.target)), None).unwrap();
+            let reopened = load(&path).unwrap();
+            let written = reopened.target.documents.as_ref().unwrap();
+            assert_eq!(written[&sheet] != fixture[&sheet], edit, "{label}");
+            assert!(fixture.iter().filter(|(name, _)| *name != &board && *name != &sheet).all(|(name, bytes)| &written[name] == bytes));
+            if written[&board] != fixture[&board] {
+                failures.push(format!("{label}: Save rewrites the original board bytes"));
+            }
+            if archive && !edit && fs::read(path).unwrap() != archive_bytes {
+                failures.push(format!("{label}: no-op Save rewrites the packed file"));
             }
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// No-op saves and schematic-only edits preserve noncanonical board bytes in folders and
+/// archives, whether the writer selects the default header or either reference header.
+#[test]
+fn reference_intent_formats_retain_exact_native_bytes() {
+    use pcbcraft_engine::{CONNECT_PINS, DELETE_WIRE, INITIALIZE_BOARD_SETUP, SET_BOARD_SETUP};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    apply(&mut session, INITIALIZE_BOARD_SETUP, json!({"copper_layers":4}));
+    for x in 0..4 {
+        apply(&mut session, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":x*25_400_000,"y_nm":0}));
+    }
+    let symbols: Vec<_> = session.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
+    for (from, to) in [(0, 1), (1, 2), (2, 3)] {
+        apply(&mut session, CONNECT_PINS, json!({"from":{"symbol":symbols[from],"terminal":"1"},"to":{"symbol":symbols[to],"terminal":"1"}}));
+    }
+    let original = session.snapshot().unwrap();
+    let path = original.board_document_path().unwrap();
+    let sheet = format!("sheets/{}.json", original.sheet_target().id());
+    let plain = encode_documents(original.clone()).unwrap();
+    let setup = original.board_setup().unwrap();
+    let layer = setup.copper_stack().nth(1).unwrap().layer;
+    let setup = json!(setup);
+    let net = original.inspect_net_registry().unwrap()["nets"][0]["id"].clone();
+    apply(&mut session, SET_BOARD_SETUP, json!({"setup":setup,"reference_intent":{"plane_defaults":[{"layer":layer,"net":net}]}}));
+    let declared = encode_documents(session.snapshot().unwrap()).unwrap();
+    let split = original.wires()[1].id();
+    apply(&mut session, DELETE_WIRE, json!({"wire":split}));
+    apply(&mut session, SET_BOARD_SETUP, json!({"setup":setup,"review_reference_bindings":[{"kind":"plane_default","layer":layer}]}));
+    let reviewed = encode_documents(session.snapshot().unwrap()).unwrap();
+
+    for (format, canonical) in [(CURRENT_BOARD_FORMAT, plain), ("pcbcraft-board/68", declared), ("pcbcraft-board/69", reviewed)] {
+        let board: serde_json::Value = serde_json::from_slice(&canonical[&path]).unwrap();
+        assert_eq!(board["format"], format);
+        let mut documents = canonical.clone();
+        documents.get_mut(&path).unwrap().extend_from_slice(b"\n \t");
+        assert_eq!(encode_documents(decode_documents(&documents).unwrap()).unwrap(), canonical);
+        let archive_bytes = encode_packed_documents(documents.clone()).unwrap();
+        for archive in [false, true] {
+            for edit in [false, true] {
+                let label = format!("{}-{archive}-{edit}", format.replace('/', "-"));
+                let destination = dir.path().join(format!("{label}{}", if archive { ".pc" } else { "" }));
+                if archive {
+                    fs::write(&destination, &archive_bytes).unwrap();
+                } else {
+                    folder::save(&destination, None, &documents, &mut |_| Ok(())).unwrap();
+                }
+                let loaded = load(&destination).unwrap();
+                assert!(!loaded.target.needs_upgrade(), "{label}");
+                assert!(loaded.opened.is_none(), "{label}: fixture should not need any opening migration");
+                assert_eq!(loaded.target.documents.as_deref(), Some(&documents), "{label}");
+                let mut editor = Session::default();
+                editor.open_snapshot(loaded.snapshot.clone());
+                if edit {
+                    // An added, disconnected symbol is schematic-only and cannot change net lineage.
+                    apply(&mut editor, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":25_400_000}));
+                }
+                save(editor.snapshot().unwrap(), Some((loaded.snapshot, loaded.target)), None).unwrap();
+                let reopened = load(&destination).unwrap();
+                assert!(!reopened.target.needs_upgrade(), "{label}");
+                let written = reopened.target.documents.as_ref().unwrap();
+                assert_eq!(written[&path], documents[&path], "{label}: Save rewrites original board bytes");
+                assert_eq!(written[&sheet] != documents[&sheet], edit, "{label}: only the edit should change the sheet");
+                if archive && !edit {
+                    assert_eq!(fs::read(&destination).unwrap(), archive_bytes, "{label}: no-op Save rewrites the packed file");
+                }
+            }
+        }
+    }
 }
 
 /// First Save and Save As migrate a historical board once. Named layer groups and their
