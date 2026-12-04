@@ -83,8 +83,11 @@ release of the same workspace version has a higher package revision.
 
 ## Prepare a release
 
-See [Releasing PCBcraft](../releasing.md) for workspace versioning, release
-branch qualification, and GitHub draft publication.
+Run **Actions → Release PCBcraft → Run workflow** to build the current `release`
+branch on Blacksmith. Select **Publish release** to create the version tag and
+publish after packaging passes; leave it unchecked to stage a draft. Full CI
+runs separately. See [Releasing PCBcraft](../releasing.md) for versioning and the
+complete process.
 
 ## Build locally
 

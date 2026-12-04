@@ -12,6 +12,19 @@ base for `pkgver()`, with a Git revision suffix for development builds.
 The current [0.2.0 preparation record](releases/0.2.0.md) tracks the candidate notes
 and qualification evidence.
 
+## Workflows
+
+| Workflow | Purpose |
+| --- | --- |
+| Release PCBcraft | Manually build the `release` branch and stage or publish a versioned release |
+| PCBcraft Nightly | Scheduled or manual rolling builds of `main` |
+| Desktop preview packages | Build a selected revision for testing without a release or tag |
+| CI | Validate code separately from building releases |
+| Publish web app | Deploy a published stable release; invoked automatically or rerun on its tag |
+
+The desktop and browser build workflows are shared implementations. There is
+one versioned release entry point, and CI does not stage releases.
+
 ## Prepare the version
 
 - After the first stable release, use a minor bump for new capabilities. Use a
@@ -32,11 +45,25 @@ minor release, advance it to the reviewed development changes. For a patch,
 merge the reviewed fixes and version update into `release`. Use the normal
 review process to reconcile any divergence.
 
-A push to `release` runs full CI and builds the desktop packages from that exact
-commit after all checks pass. The **Prepare desktop release** job verifies the
-package checksums and stages a GitHub draft targeting the built commit. You can
-also dispatch **CI** with `release` selected. Review the run for the intended
-commit before checking its draft.
+Open **Actions → Release PCBcraft → Run workflow**. The workflow always reads
+and builds the current `release` branch, even when launched from `main`; there is
+no separate source or tag field to fill in. It pins that commit once and uses it
+for every package and the release tag.
+
+The workflow reads the workspace version and builds Linux, Windows and macOS
+packages in parallel on Blacksmith. Packaging runs its CLI/fixture smoke checks
+and verifies the download checksums before staging a draft for that exact commit.
+
+Leave **Publish release** unchecked to review the draft and test its downloads.
+Select it to publish in the same run after packaging passes; GitHub creates
+`vX.Y.Z` at the built commit when the draft is published. Existing published
+releases are not replaced, and a moved release branch or tag stops publication.
+The workflow does not wait for the full test suite. Full CI remains available
+separately through pushes to `release` or manual **CI** runs.
+
+Release CI also uses Blacksmith, except the Windows native-window presentation
+smoke test, which needs a GitHub-hosted desktop. Normal `main` and pull-request CI
+retain their existing runner configuration.
 
 The job refreshes assets only for a draft targeting the same commit. Review any
 existing draft targeting an older commit before staging a replacement. Published
@@ -47,15 +74,18 @@ them. GitHub can reject draft creation when the candidate changes workflows
 relative to the default branch, since the Actions token cannot write workflows.
 
 [Qualify the downloads](testing/desktop-builds-and-releases.md#qualify-the-downloads)
-and review the release notes before publishing the draft. Publishing is a
-separate maintainer action. GitHub creates the version tag at the draft’s target
-commit when it publishes an untagged release.
+and review the release notes before publishing a staged draft from GitHub
+Releases. When **Publish release** is selected in the workflow, that run publishes
+automatically after packaging succeeds.
 
 ## Publish the browser app
 
 Publishing the latest stable GitHub release builds and deploys the browser app
-from that release tag. The tag must match the workspace version in the tagged
-commit. Pull requests and branch CI still build the browser app for validation.
+from that release tag. Workflow publication explicitly dispatches **Publish web
+app** on the new tag because the Actions token does not emit another release
+workflow event. If that dispatch fails after the desktop release is published,
+rerun **Publish web app** on the published tag; do not rebuild or replace the
+release. The tag must match the workspace version in the tagged commit. Pull requests and branch CI still build the browser app for validation.
 
 After this workflow reaches `main`, open the `github-pages` environment in
 GitHub's repository settings before publishing the first stable release. Under
