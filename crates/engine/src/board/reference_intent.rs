@@ -776,15 +776,6 @@ impl<'a> BoardView<'a> {
             .map(move |record| ReferenceNetName { id: record.id, name: reference_record_name(project, record).unwrap_or("Unresolved net") })
     }
 
-    /// Resolve a reported UUID without walking the registry. The shared graph and its lookup
-    /// caches may initialize, so snapshot report workers use this rather than painted controls.
-    pub fn reference_net_name(self, net: Uuid) -> Option<&'a str> {
-        let project = self.project();
-        let records = &project.net_registry.records;
-        let record = &records[records.binary_search_by_key(&net, |record| record.id).ok()?];
-        matches!(record.state, State::Active {}).then(|| reference_record_name(project, record)).flatten()
-    }
-
     /// Borrow authored intent for this board, without inferring connections or promoting a net.
     pub fn reference_intent(self) -> &'a ReferenceIntent {
         self.project().board.reference_intent.intent()
