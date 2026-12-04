@@ -1,0 +1,287 @@
+//! Base assembly outputs: a per-part BOM, a grouped BOM and a placement file, generated from one
+//! project snapshot for one physical board.
+//!
+//! The BOM counts physical part instances, so a multi-unit part is one row. It lists every part
+//! that belongs on the board (not `exclude_from_board`) and is not `exclude_from_bom`, placed or
+//! not. Do-not-populate parts stay in the per-part BOM marked `DNP` and are left out of the grouped
+//! quantities and the placement file. The placement file lists the placed parts with a schematic
+//! owner that are populated and not `exclude_from_position_files`, in the generic
+//! `viewed_from_top` frame of [`super::origin::Frame::place`]. Assembly profiles are not applied.
+//!
+//! Every file is UTF-8 CSV with CRLF line ends, RFC 4180 quoting (only cells holding a comma,
+//! a double quote or a line break are quoted) and rows in natural reference order. Cells are
+//! written as authored: a value that starts with `=` is not prefixed or altered.
+use super::{
+    Footprint,
+    assignment::Assignment,
+    fabrication::{Archive, Manifest, Output, file_part, mm},
+    origin::{BottomSide, Resolved},
+};
+use crate::{CommandError, Project, Session, schematic::PartInstance};
+use serde_json::{Value, json};
+use std::{
+    borrow::Cow,
+    cmp::Ordering,
+    collections::{BTreeMap, btree_map::Entry},
+};
+
+/// Generate the Base BOM and placement files of a board without editing it.
+pub const EXPORT_ASSEMBLY: &str = "pcb.export_assembly";
+
+/// Standard fields with their own columns, after Manufacturer and MPN.
+const NAMED: [(&str, &str); 2] = [("datasheet", "Datasheet"), ("description", "Description")];
+/// Standard fields that are the Manufacturer and MPN columns.
+const ORDERING: [&str; 2] = ["manufacturer", "manufacturer_part_number"];
+
+/// The suggested archive name, using the same portable project-name rules as its members.
+pub fn archive_name(project: &str) -> String {
+    format!("{}-assembly.zip", file_part(project))
+}
+
+impl Session {
+    /// Generate the addressed board's Base BOM, grouped BOM and placement file without editing.
+    pub fn export_assembly(&self, params: &Value) -> Result<Vec<Output>, CommandError> {
+        self.assembly(params).map(|(_, files)| files)
+    }
+
+    /// Capture the same files and their manifest in one deterministic ZIP without editing.
+    pub fn export_assembly_archive(&self, params: &Value) -> Result<Archive, CommandError> {
+        Archive::new(&self.export_assembly(params)?).map_err(CommandError::Unavailable)
+    }
+
+    /// Return the file text, the resolved placement origin and the ZIP manifest's member records.
+    pub(crate) fn assembly_report(&self, params: &Value) -> Result<Value, CommandError> {
+        let (origin, files) = self.assembly(params)?;
+        let manifest = Manifest::from_outputs(&files, false);
+        Ok(json!({"files": files, "origin": origin, "manifest": manifest}))
+    }
+
+    fn assembly(&self, params: &Value) -> Result<(Resolved, Vec<Output>), CommandError> {
+        let project = self.open_project()?;
+        let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
+        let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+        let origin = view.placement_origin().map_err(CommandError::Unavailable)?;
+        let project = view.project();
+        unsynchronized(project)?;
+        let stem = file_part(&project.name);
+        let files = Tables::new(project, origin).files(&stem);
+        Ok((origin, files))
+    }
+}
+
+/// Refuse a board whose placed parts no longer match the schematic: the BOM would then list
+/// parts the board does not carry, or packages it does not have. Update PCB resolves each.
+fn unsynchronized(project: &Project) -> Result<(), CommandError> {
+    let assignments = project.package_assignments();
+    let [mut removed, mut package, mut mapping] = [Vec::new(), Vec::new(), Vec::new()];
+    for footprint in project.board.footprints() {
+        let Some(owner) = footprint.schematic_owner() else { continue };
+        let reference = footprint.reference_on(project).unwrap_or("?");
+        if !project.component_is_board_eligible(owner) {
+            removed.push(reference);
+            continue;
+        }
+        let Some(wanted) = assignments.get(&owner) else { continue };
+        match Assignment::from_placement(footprint) {
+            Some(placed) if placed == *wanted => {}
+            Some(placed) if placed.key() == wanted.key() => mapping.push(reference),
+            _ => package.push(reference),
+        }
+    }
+    let mut reasons = Vec::new();
+    for (references, reason) in [
+        (removed, "removed from the schematic or kept off the board"),
+        (package, "assigned a different package"),
+        (mapping, "given a different pad map"),
+    ] {
+        if !references.is_empty() {
+            reasons.push(format!("{} {reason}", natural_list(references)));
+        }
+    }
+    if reasons.is_empty() {
+        return Ok(());
+    }
+    Err(CommandError::Unavailable(format!(
+        "The board does not match the schematic: {}. Apply Update PCB, then export the BOM and placement files again.",
+        reasons.join("; ")
+    )))
+}
+
+fn natural_list(mut references: Vec<&str>) -> String {
+    references.sort_by(|a, b| reference_order(a, b));
+    references.join(", ")
+}
+
+/// One BOM part: its row cells after the reference, and how it is populated.
+struct Part<'a> {
+    part: &'a PartInstance,
+    cells: Vec<String>,
+}
+
+/// The three tables of one snapshot, sharing one column set.
+struct Tables<'a> {
+    origin: Resolved,
+    /// Parts that belong on the board, in natural reference order.
+    parts: Vec<&'a PartInstance>,
+    /// Custom field columns: lower-case name to the header spelling first seen.
+    custom: BTreeMap<String, &'a str>,
+    /// Each part's placement; board-only placements have no part.
+    placed: BTreeMap<u64, &'a Footprint>,
+    /// Each part's package name: its package choice's definition, else a legacy placement's.
+    footprints: BTreeMap<u64, String>,
+}
+
+impl<'a> Tables<'a> {
+    fn new(project: &'a Project, origin: Resolved) -> Self {
+        let mut parts: Vec<_> = project.components.values().filter(|part| !part.metadata.attributes.exclude_from_board).collect();
+        parts.sort_by(|a, b| reference_order(a.reference(), b.reference()).then(a.ordinal.cmp(&b.ordinal)));
+        let mut custom = BTreeMap::new();
+        for part in parts.iter().filter(|part| !part.metadata.attributes.exclude_from_bom) {
+            for (id, field) in &part.metadata.fields {
+                if !ORDERING.contains(&id.as_str()) && !NAMED.iter().any(|(named, _)| named == id) {
+                    custom.entry(field.name.to_lowercase()).or_insert(field.name.as_str());
+                }
+            }
+        }
+        let placed: BTreeMap<_, _> =
+            project.board.footprints().iter().filter_map(|footprint| Some((footprint.schematic_owner()?, footprint))).collect();
+        let mut footprints: BTreeMap<_, _> = project
+            .effective_package_assignments()
+            .into_values()
+            .map(|assignment| {
+                let name = project
+                    .assignment_definition(&assignment.key())
+                    .map_or_else(|| assignment.definition.clone(), |definition| definition.name.clone());
+                (assignment.component, name)
+            })
+            .collect();
+        for (owner, footprint) in &placed {
+            footprints.entry(*owner).or_insert_with(|| {
+                project.board.definition_for(footprint).map_or_else(|| footprint.definition.clone(), |definition| definition.name.clone())
+            });
+        }
+        Self { origin, parts, custom, placed, footprints }
+    }
+
+    fn files(&self, stem: &str) -> Vec<Output> {
+        let bom: Vec<_> = self.parts.iter().filter(|part| !part.metadata.attributes.exclude_from_bom).map(|part| self.bom_part(part)).collect();
+        vec![
+            Output { name: format!("{stem}-BOM.csv"), contents: self.bom(&bom) },
+            Output { name: format!("{stem}-BOM_Grouped.csv"), contents: self.grouped(&bom) },
+            Output { name: format!("{stem}-Placement.csv"), contents: self.placement() },
+        ]
+    }
+
+    /// Value, Footprint, Manufacturer, MPN, then the named and custom field cells.
+    fn bom_part(&self, part: &'a PartInstance) -> Part<'a> {
+        let field = |id: &str| part.metadata.fields.get(id).map_or("", |field| field.value.as_str()).to_owned();
+        let mut cells = vec![part.display_value().into_owned(), self.footprint(part)];
+        cells.extend(ORDERING.iter().chain(NAMED.iter().map(|(id, _)| id)).map(|id| field(id)));
+        cells.extend(self.custom.keys().map(|name| {
+            part.metadata
+                .fields
+                .iter()
+                .filter(|(id, _)| !ORDERING.contains(&id.as_str()) && !NAMED.iter().any(|(named, _)| named == id))
+                .find(|(_, field)| field.name.to_lowercase() == *name)
+                .map_or(String::new(), |(_, field)| field.value.clone())
+        }));
+        Part { part, cells }
+    }
+
+    fn footprint(&self, part: &PartInstance) -> String {
+        self.footprints.get(&part.ordinal).cloned().unwrap_or_default()
+    }
+
+    fn columns(&self) -> impl Iterator<Item = &str> {
+        ["Value", "Footprint", "Manufacturer", "MPN"].into_iter().chain(NAMED.iter().map(|(_, header)| *header)).chain(self.custom.values().copied())
+    }
+
+    fn bom(&self, parts: &[Part]) -> String {
+        let header = std::iter::once("Reference").chain(self.columns()).chain(["DNP", "Component ID", "Quantity"]);
+        let rows = parts.iter().map(|Part { part, cells }| {
+            let dnp = if part.metadata.attributes.do_not_populate { "DNP" } else { "" };
+            std::iter::once(part.reference())
+                .chain(cells.iter().map(String::as_str))
+                .chain([dnp, &part.id(), "1"])
+                .map(cell)
+                .collect::<Vec<_>>()
+                .join(",")
+        });
+        csv(std::iter::once(header.map(cell).collect::<Vec<_>>().join(",")).chain(rows))
+    }
+
+    /// Populated parts with equal cells share a row; references keep their natural order.
+    fn grouped(&self, parts: &[Part]) -> String {
+        let mut groups: Vec<(&[String], Vec<&str>)> = Vec::new();
+        let mut index = BTreeMap::<&[String], usize>::new();
+        for Part { part, cells } in parts.iter().filter(|part| !part.part.metadata.attributes.do_not_populate) {
+            match index.entry(cells.as_slice()) {
+                Entry::Occupied(entry) => groups[*entry.get()].1.push(part.reference()),
+                Entry::Vacant(entry) => {
+                    entry.insert(groups.len());
+                    groups.push((cells, vec![part.reference()]));
+                }
+            }
+        }
+        let header = std::iter::once("References").chain(self.columns()).chain(["Quantity"]);
+        let rows = groups.iter().map(|(cells, references)| {
+            let quantity = references.len().to_string();
+            std::iter::once(references.join(","))
+                .chain(cells.iter().cloned())
+                .chain([quantity])
+                .map(|text| cell(&text).into_owned())
+                .collect::<Vec<_>>()
+                .join(",")
+        });
+        csv(std::iter::once(header.map(cell).collect::<Vec<_>>().join(",")).chain(rows))
+    }
+
+    /// Placed, populated parts measured from the origin in millimeters, X right and Y up.
+    fn placement(&self) -> String {
+        let frame = self.origin.frame();
+        let header = "Reference,Value,Footprint,X (mm),Y (mm),Rotation (deg),Side,Component ID".to_owned();
+        let rows = self
+            .parts
+            .iter()
+            .filter(|part| !part.metadata.attributes.do_not_populate && !part.metadata.attributes.exclude_from_position_files)
+            .filter_map(|part| {
+                let footprint = self.placed.get(&part.ordinal)?;
+                let placed = frame.place(footprint.reference_point(), footprint.rotation, footprint.bottom, BottomSide::ViewedFromTop);
+                let side = if footprint.bottom { "bottom" } else { "top" };
+                let row = [
+                    part.reference().to_owned(),
+                    part.display_value().into_owned(),
+                    self.footprint(part),
+                    mm(placed.at.x_nm, 4),
+                    mm(placed.at.y_nm, 4),
+                    placed.rotation.to_string(),
+                    side.to_owned(),
+                    part.id(),
+                ];
+                Some(row.iter().map(|text| cell(text)).collect::<Vec<_>>().join(","))
+            });
+        csv(std::iter::once(header).chain(rows))
+    }
+}
+
+fn csv(lines: impl Iterator<Item = String>) -> String {
+    lines.map(|line| line + "\r\n").collect()
+}
+
+/// RFC 4180: quote a cell that holds a comma, a double quote or a line break, doubling quotes.
+fn cell(text: &str) -> Cow<'_, str> {
+    if text.contains([',', '"', '\r', '\n']) { format!("\"{}\"", text.replace('"', "\"\"")).into() } else { text.into() }
+}
+
+/// Order references by their letter prefix, then by the number they end with, so R2 precedes R10.
+fn reference_order(a: &str, b: &str) -> Ordering {
+    fn split(text: &str) -> (&str, &str) {
+        let prefix = text.trim_end_matches(|c: char| c.is_ascii_digit());
+        (prefix, text[prefix.len()..].trim_start_matches('0'))
+    }
+    let ((prefix_a, number_a), (prefix_b, number_b)) = (split(a), split(b));
+    prefix_a.cmp(prefix_b).then(number_a.len().cmp(&number_b.len())).then(number_a.cmp(number_b)).then(a.cmp(b))
+}
+
+#[cfg(test)]
+mod tests;

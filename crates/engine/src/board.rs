@@ -8,6 +8,7 @@ use std::{
 };
 
 pub mod arc;
+pub mod assembly;
 pub mod assembly_profile;
 pub mod assignment;
 pub mod class_rules;

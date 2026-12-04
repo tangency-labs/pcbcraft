@@ -7116,6 +7116,19 @@
         "type": "object"
       }
     },
+    "pcb.export_assembly": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
     "pcb.export_fabrication": {
       "params": {
         "additionalProperties": false,
