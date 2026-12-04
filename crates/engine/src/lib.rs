@@ -4646,15 +4646,15 @@ impl Session {
         if id == UNROUTE_CONNECTION {
             return self.unroute_connection(params);
         }
+        if id == PREVIEW_BOARD_SETUP {
+            return self.preview_board_setup_with_commit(params, || Ok(()));
+        }
         self.apply(id, params)?;
         if id == no_connect::CHECK {
             return self.no_connect_report();
         }
         if id == PREVIEW_UPDATE {
             return Ok(json!({"revision":self.revision,"board_update_preview":self.board_update_report()}));
-        }
-        if id == PREVIEW_BOARD_SETUP {
-            return Ok(json!({"revision":self.revision,"board_setup_preview":self.board_setup_preview()}));
         }
         if id == CHECK_DESIGN {
             return Ok(json!({"revision":self.revision,"design_check":self.check_design(params)?}));
@@ -4677,6 +4677,13 @@ impl Session {
     /// from their prepared publication path, which also serves direct prepared commits.
     /// Board cut checks the encoded clipboard limit even though only the revision is returned.
     pub fn apply(&mut self, id: &str, params: &Value) -> Result<u64, CommandError> {
+        if id == SET_BOARD_SETUP {
+            return self.apply_board_setup_with_commit(params, || Ok(()));
+        }
+        if id == PREVIEW_BOARD_SETUP {
+            self.cache_board_setup_preview(params, || Ok::<_, CommandError>(()))?;
+            return Ok(self.revision);
+        }
         self.authorize_command(id)?;
         self.refuse_stale(id, params)?;
         if id == board::clipboard::CUT {
@@ -5208,11 +5215,9 @@ impl Session {
             SET_FOOTPRINT_REFERENCE_TEXT => self.set_footprint_reference_text(params)?,
             DELETE_FOOTPRINTS => self.delete_footprints(params)?,
             INITIALIZE_BOARD_SETUP => self.initialize_board_setup(params)?,
-            SET_BOARD_SETUP => self.set_board_setup(params)?,
             INSPECT_LAYER_GROUPS => {
                 self.execute(id, params)?;
             }
-            PREVIEW_BOARD_SETUP => self.preview_board_setup(params)?,
             CANCEL_BOARD_SETUP_PREVIEW => self.cancel_board_setup_preview(params)?,
             SET_RULES => self.set_rules(params)?,
             SET_PLACEMENT_ORIGIN => self.set_placement_origin(params)?,

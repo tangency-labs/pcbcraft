@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::materials::{self, Construction, Material};
-use crate::{CommandError, Session, fresh_id};
+use crate::{CommandError, SET_BOARD_SETUP, Session, fresh_id};
 
 #[cfg(test)]
 mod tests;
@@ -789,24 +789,39 @@ impl Session {
         Ok(())
     }
 
-    /// Validate the entire candidate before one atomic edit. Renames and thickness/material
-    /// edits preserve identity. Populated topology changes require explicit consent and compatible
-    /// surviving layer roles/surface IDs; occupied drawing-layer and track-layer removals are always rejected.
-    /// Catalog reordering alone is a no-op and does not advance revision or clear redo.
-    /// Existing pinned material revisions cannot be rewritten; use a new revision and explicit references.
-    /// Optional silkscreen settings join the same validated edit, retaining no-op history semantics.
-    pub(crate) fn set_board_setup(&mut self, params: &Value) -> Result<(), CommandError> {
+    /// Apply `pcb.set_board_setup` as one undoable edit and return the resulting revision.
+    /// The usual scope, revision, command parameters and setup preview token checks apply.
+    /// After validation, the synchronous callback runs immediately before publishing an authored
+    /// change or clearing a cached preview. Refusal preserves the snapshot, revision, history,
+    /// preview and edit observer. An authored no-op does not advance revision and skips the
+    /// callback if there is no preview to clear.
+    pub fn apply_board_setup_with_commit<E: From<CommandError>>(
+        &mut self,
+        params: &Value,
+        authorize: impl FnOnce() -> Result<(), E>,
+    ) -> Result<u64, E> {
+        self.authorize_command(SET_BOARD_SETUP)?;
+        self.refuse_stale(SET_BOARD_SETUP, params)?;
+        self.validate_project_command(SET_BOARD_SETUP, params)?;
         self.check_revision(params)?;
         self.validate_board_setup_token(params)?;
         if let Some(project) = self.board_setup_candidate(params)? {
-            self.change(project)?;
+            let (project, highest) = self.prepare_change(project)?;
+            authorize()?;
+            self.publish_prepared_change(project, highest);
+            self.report_committed(SET_BOARD_SETUP, params);
+        } else if self.setup_preview.is_some() {
+            authorize()?;
+            self.setup_preview = None;
         }
-        self.setup_preview = None;
-        Ok(())
+        Ok(self.revision())
     }
 
     /// Build the same candidate for Preview and Apply, checking setup-specific constraints.
-    /// Shared edit preparation checks cross-project invariants before any publication.
+    /// Keep the profile identity and pinned material revisions. Populated topology changes need
+    /// explicit consent and compatible surviving bindings; occupied drawing and track layers
+    /// must remain valid. A catalog reorder alone is a no-op. Optional silkscreen settings are
+    /// included in the candidate. Shared edit preparation then checks cross-project invariants.
     pub(super) fn board_setup_candidate(&self, params: &Value) -> Result<Option<crate::Project>, CommandError> {
         let project = self.open_project()?;
         let (setup, _) = groups::candidate(project, &params["setup"])?;
