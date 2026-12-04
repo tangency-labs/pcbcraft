@@ -3800,6 +3800,7 @@ fn finish_track_menu_commits_the_open_leg_and_its_via_move() {
 #[test]
 fn shove_drag_previews_connected_ends_and_publishes_the_neighbor() {
     let mut h = routable();
+    h.state_mut().views.active.board.tracks.direct_track_drag = false;
     let p = |x, y| Point { x_nm: x, y_nm: y };
     let joint = p(2_540_000, -5_080_000);
     let pinned = p(2_540_000, -2_540_000);
@@ -3892,6 +3893,7 @@ fn router_settings_govern_held_track_drags() {
             click(&mut h, "Router policy");
             click(&mut h, policy);
         }
+        click(&mut h, "Use router policy for track drags");
         click(&mut h, "Router Settings position");
         click(&mut h, "Dock left");
         assert_eq!(h.state().views.active.board.tracks.policy().0, mode);
@@ -4012,6 +4014,7 @@ fn held_track_drag_validates_the_release_position() {
     let p = |x_nm, y_nm| Point { x_nm, y_nm };
     for validated in [false, true] {
         let mut h = routable();
+        h.state_mut().views.active.board.tracks.direct_track_drag = false;
         let start = p(2_540_000, -5_080_000);
         let end = p(7_620_000, -5_080_000);
         add_track(&mut h, start, end);
@@ -4042,6 +4045,7 @@ fn held_track_drag_validates_the_release_position() {
 #[test]
 fn connected_track_drags_work_after_removing_pours() {
     let mut h = routable();
+    h.state_mut().views.active.board.tracks.direct_track_drag = false;
     let p = |x_nm, y_nm| Point { x_nm, y_nm };
     let joint = p(2_540_000, -5_080_000);
     let fixed = p(2_540_000, -2_540_000);
@@ -4100,6 +4104,62 @@ fn connected_track_drags_work_after_removing_pours() {
         h.state_mut().run("edit.undo", &json!({}));
         h.run();
         assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    }
+}
+
+/// The default warns about a nearby track and commits the exact held release,
+/// even when it differs from the last preview. D uses the same policy.
+#[test]
+fn direct_track_drag_accepts_clearance_by_default() {
+    let mut h = routable();
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let start = p(2_540_000, -5_080_000);
+    let end = p(7_620_000, -5_080_000);
+    let segment = add_track(&mut h, start, end);
+    let fixed = p(2_540_000, -2_540_000);
+    let follower = add_track(&mut h, fixed, start);
+    let blocker_end = p(6_300_000, -7_920_000);
+    add_track(&mut h, p(4_200_000, -7_920_000), blocker_end);
+    let original = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    assert!(h.state().views.active.board.tracks.direct_track_drag);
+    assert_eq!(h.state().views.active.board.tracks.policy().0, pcbcraft_engine::board::route::Mode::Walkaround);
+    let pickup = p(5_080_000, -5_080_000);
+    let preview = p(pickup.x_nm, -7_620_000);
+    for held in [true, false] {
+        let revision = h.state().session.revision();
+        let press = at(&h, pickup);
+        h.hover_at(press);
+        h.run();
+        if held {
+            h.drag_at(press);
+        } else {
+            h.key_press(Key::D);
+        }
+        h.run();
+        h.hover_at(at(&h, preview));
+        h.run_steps(240);
+        assert_eq!(h.state().views.active.board.tracks.preparation_status().as_deref(), Some("Clearance violations in preview"));
+        assert!(collision_track_ends_at(&h, at(&h, blocker_end)));
+        assert_eq!(h.state().session.revision(), revision);
+        let dx = if held { 1_270_000 } else { 0 };
+        let final_target = p(preview.x_nm + dx, preview.y_nm);
+        if held {
+            let pos = at(&h, final_target);
+            h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        } else {
+            click_route(&mut h, final_target);
+        }
+        h.run_steps(240);
+        assert_eq!(h.state().message, None);
+        assert_eq!(h.state().session.revision(), revision + 1);
+        let moved = tracks(&h);
+        let segment = moved.iter().find(|track| track.id == segment).unwrap();
+        let follower = moved.iter().find(|track| track.id == follower).unwrap();
+        assert_eq!((segment.start, segment.end), (p(start.x_nm + dx, preview.y_nm), p(end.x_nm + dx, preview.y_nm)));
+        assert_eq!((follower.start, follower.end), (fixed, segment.start));
+        h.state_mut().run("edit.undo", &json!({}));
+        h.run();
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), original);
     }
 }
 

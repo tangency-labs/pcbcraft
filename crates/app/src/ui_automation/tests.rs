@@ -992,6 +992,28 @@ fn an_overlay_cancels_a_coordinate_press_only_if_it_covers_the_target() {
     }
 }
 
+/// The router-assisted drag setting has a named target and toggles without editing the board.
+#[test]
+fn named_direct_track_drag_setting_uses_router_controls() {
+    for theme in [crate::ThemeChoice::Dark, crate::ThemeChoice::Light] {
+        let mut h = ready_board();
+        h.state_mut().preferences.theme = theme;
+        let state = &mut h.state_mut().views.active.board;
+        state.router_settings_open = true;
+        assert!(state.tracks.direct_track_drag);
+        h.run();
+        let revision = h.state().session.revision();
+        let name = "router:use_policy_for_track_drags";
+        let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":name})).unwrap();
+        assert!(handles["handles"].as_array().unwrap().iter().any(|target| target["name"] == name && target["enabled"] == true));
+        let at = command(&mut h, "ui.at", json!({"window":0,"handle":name})).unwrap();
+        command(&mut h, "ui.click", json!({"window":0,"target":{"handle":name},"layout":at["layout"]})).unwrap();
+        assert_eq!(finish(&mut h)["state"], "completed");
+        assert!(!h.state().views.active.board.tracks.direct_track_drag);
+        assert_eq!(h.state().session.revision(), revision);
+    }
+}
+
 /// Exercise view-scoped filter and physical-layer targets through ordinary editor input.
 #[test]
 fn named_board_layers_and_filters_work_at_both_widths_and_themes() {

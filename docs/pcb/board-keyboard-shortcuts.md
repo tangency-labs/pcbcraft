@@ -91,7 +91,7 @@ shared focus gates still apply.
 | R / Shift+R | Rotate 90° | Rotates the hovered or single-selected footprint, or the active move/placement preview, counterclockwise and clockwise. The board has no mirror keys |
 | F | Flip side | Moves the hovered or single-selected footprint (or move draft) to the opposite board side |
 | U | Select connected copper | Seeds from copper under the pointer, or selected copper when no copper is hovered, including when the pointer is outside the canvas; expands to the connected set allowed by visibility and selection filters |
-| D | Drag track segment | Requires a track under the pointer (not over a footprint); moves the segment, click commits |
+| D | Drag track segment | Picks up a track under the pointer and stretches its attached legs. Click to place. Copper clearance conflicts are warnings by default |
 | ` (backtick) | Highlight net | Highlights the net under the pointer, respecting copper-layer visibility; over empty space it clears the highlight |
 | Esc | Cancel | Order: a pending DRC job first, then movement, measure, tracks, zones, drawing, a move draft, reference drag, placement preview, box selection, then the selection itself; panels, popups and dialogs come earlier still |
 | Right-click | Cancel / menu | Cancels an in-progress gesture; on an idle canvas opens the clipboard context menu |

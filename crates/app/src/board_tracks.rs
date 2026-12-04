@@ -107,6 +107,7 @@ struct SegmentDrag {
     layer: Option<String>,
     track: Uuid,
     mode: Mode,
+    allow_clearance_violations: bool,
     held: bool,
     previewed: bool,
     anchor: Point,
@@ -121,6 +122,7 @@ pub(super) struct State {
     planning: planning::Planning,
     mode: Mode,
     merge_same_net: bool,
+    pub(super) direct_track_drag: bool,
     preview_target: Option<(Point, bool)>,
     snap: Option<(String, Point, RouteContact)>,
     snap_source: Option<ViewInput>,
@@ -172,6 +174,7 @@ impl Default for State {
             planning: Default::default(),
             mode: Mode::default(),
             merge_same_net: false,
+            direct_track_drag: true,
             preview_target: None,
             snap: None,
             snap_source: None,
@@ -1267,7 +1270,8 @@ pub(super) fn interact(
             source,
             layer: active.map(str::to_owned),
             track,
-            mode: state.mode,
+            mode: if state.direct_track_drag { Mode::Highlight } else { state.mode },
+            allow_clearance_violations: state.direct_track_drag,
             held: !drag_segment,
             previewed: false,
             anchor: camera.snap(origin, rect),
@@ -1299,7 +1303,10 @@ pub(super) fn interact(
             let global = ctx.layer_transform_to_global(response.layer_id).map_or(position, |transform| transform * position);
             response.interact_rect.contains(position) && ctx.layer_id_at(global) == Some(response.layer_id)
         });
-        if lost_pointer || released && (!release_over_canvas || !segment.previewed || !state.preparation.ready()) {
+        // Direct drags can submit the release position for final validation even
+        // if the worker hasn't finished the latest preview.
+        let requires_preview = !segment.allow_clearance_violations && (!segment.previewed || !state.preparation.ready());
+        if lost_pointer || released && (!release_over_canvas || requires_preview) {
             if release_over_canvas && !segment.ends.is_empty() {
                 out.error = Some(state.preparation.refusal().unwrap_or("Hold the drag until its preview is validated.").into());
             }
@@ -1313,7 +1320,10 @@ pub(super) fn interact(
                 state.preparation.cancel();
             } else {
                 let tracks: Vec<_> = segment.ends.iter().map(|(id, start, end)| json!({"track":id,"start":start,"end":end})).collect();
-                let params = json!({"board":view.target.board,"tracks":tracks,"mode":segment.mode,"expected_revision":segment.source.revision});
+                let mut params = json!({"board":view.target.board,"tracks":tracks,"mode":segment.mode,"expected_revision":segment.source.revision});
+                if segment.allow_clearance_violations {
+                    params["allow_clearance_violations"] = json!(true);
+                }
                 let edit = Command::new(segment.source, pcbcraft_engine::RESHAPE_TRACKS, params);
                 if commit {
                     state.committed_ends = std::mem::take(&mut segment.ends);

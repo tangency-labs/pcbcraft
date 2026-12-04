@@ -1604,6 +1604,73 @@ fn a_zoned_board_allows_via_shove_and_track_drag_after_removing_pours() {
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), after);
 }
 
+/// A direct drag can place with copper clearance below the rule on a filled
+/// board. It retains the attached leg and still refuses a contact or lock.
+#[test]
+fn direct_track_drag_warns_and_commits_with_pours_enabled() {
+    let mut s = crate::board::track::tests::routed_fixture();
+    crate::board::drc::tests::outline(&mut s);
+    let layer = copper_layers(&s)[0];
+    let fixed = p(20, 120);
+    let joint = p(20, 140);
+    let follower = add(&mut s, vec![fixed, joint], 250_000)[0];
+    let segment = add(&mut s, vec![joint, p(80, 140)], 250_000)[0];
+    let obstacle = add(&mut s, vec![p(40, 173), p(60, 173)], 250_000)[0];
+    let anchor = s.snapshot().unwrap().inspect_net_registry().unwrap()["nets"][0]["anchor"].clone();
+    s.apply(
+        crate::board::zones::ADD_ZONE,
+        &json!({"layer":layer,"target":{"kind":"derived","anchor":anchor},
+        "points":[p(0,50),p(100,50),p(100,90),p(0,90)],"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    s.apply(crate::REFILL_ZONES, &json!({})).unwrap();
+    assert!(view(&s).completed_zone_fill().is_some());
+    let zones = view(&s).zones().to_vec();
+    let original = encode_documents(s.snapshot().unwrap()).unwrap();
+    let revision = s.revision();
+    let mut params = json!({"mode":"highlight","expected_revision":revision,"tracks":[
+        {"track":segment,"start":p(20,170),"end":p(80,170)},
+        {"track":follower,"start":fixed,"end":p(20,170)}
+    ]});
+    assert!(s.apply(crate::RESHAPE_TRACKS, &params).unwrap_err().to_string().contains("Remove pours"));
+    params["allow_clearance_violations"] = json!(true);
+    let mut overlap = params.clone();
+    overlap["tracks"][0]["start"] = json!(p(20, 173));
+    overlap["tracks"][0]["end"] = json!(p(80, 173));
+    overlap["tracks"][1]["end"] = json!(p(20, 173));
+    assert!(s.apply(crate::RESHAPE_TRACKS, &overlap).is_err());
+    assert_eq!(s.revision(), revision);
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), original);
+
+    let mut job = s.prepare_copper_edit(crate::RESHAPE_TRACKS, &params).unwrap();
+    while !job.step(256) {}
+    let prepared = job.take_result().unwrap().unwrap();
+    assert_eq!(prepared.drag_clearance_collisions(), &BTreeSet::from([obstacle.to_string()]));
+    s.commit_copper_edit(prepared).unwrap();
+    assert_eq!(s.revision(), revision + 1);
+    let board = view(&s);
+    let attached = board.tracks().iter().find(|track| track.id == follower).unwrap();
+    assert_eq!((attached.start, attached.end), (fixed, p(20, 170)));
+    assert!(board.zone_fill_enabled());
+    assert_eq!(board.zones(), zones);
+    let report = board.check_design(board.effective_rules().values);
+    assert!(
+        report
+            .violations
+            .iter()
+            .any(|violation| { violation.kind == crate::board::drc::Kind::Clearance && violation.items.contains(&obstacle.to_string()) })
+    );
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), original);
+    let revision = s.revision();
+    let board = view(&s).target.board;
+    s.apply(SET_COPPER_LOCKED, &json!({"board":board,"tracks":[follower],"locked":true,"expected_revision":revision})).unwrap();
+    params["expected_revision"] = json!(s.revision());
+    assert!(s.apply(crate::RESHAPE_TRACKS, &params).unwrap_err().to_string().contains("unlocked"));
+    params["mode"] = json!("walkaround");
+    assert!(s.apply(crate::RESHAPE_TRACKS, &params).unwrap_err().to_string().contains("Highlight collisions"));
+}
+
 /// On four copper layers a moved through via carries followers of three widths on outer and
 /// inner copper. Each keeps its ID, layer, width and far end, meets the new via center and stays
 /// in the via's copper island, apart from the incoming route, with no clearance violation. The

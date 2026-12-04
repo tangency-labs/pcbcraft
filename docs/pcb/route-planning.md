@@ -189,27 +189,34 @@ straight-only copper.
 
 ## Track shove
 
-Open **Layout › Route › Router Settings** to choose the policy for new routes,
-holding and dragging a track, or pressing **D** over a track. The setting belongs
-to the current PCB pane and takes effect as soon as it changes. Router Settings
-can stay open while working on the board. Use its position menu to float it or
-dock it on either side. Finish or cancel a captured edit before changing policy.
+Open **Layout › Route › Router Settings** to choose the policy for new routes.
+By default, click-drag and **D** move a segment directly and stretch its attached
+legs. The preview highlights copper clearance conflicts, and you can place the
+move with those warnings. Locks, protected contacts, mechanical restrictions,
+and shorts still block placement. Enable **Use router policy for track drags**
+when you want the selected policy to handle drags as well.
+
+Router Settings apply to the current PCB pane. The panel can stay open while
+you work, either floating or docked on either side. Finish or cancel the active
+edit before changing its policy.
 
 - **Highlight collisions** marks existing tracks, pads and vias that block the
-  proposal. The proposed trace keeps its layer color. A conflicted proposal
-  cannot be placed.
+  proposal. A proposal with a collision cannot be placed.
 - **Walkaround** detours the proposed copper around fixed obstacles. For a drag,
   it can replace a dragged leg with a path between the same proposed endpoints.
 - **Shove** displaces eligible unlocked tracks. **Shove through vias** also lets
   the gesture displace eligible through vias and carry their attached ends.
 
-A held drag starts from the pressed segment and stretches connected ends. Hold
-until the preview is ready, then release on the canvas to publish that exact
-proposal in one undo step. Esc cancels. **M** and dragging a multi-item selection
-still translate the entire selection. If the board has copper zones, use
-**Layout → Board → Remove pours** before dragging a segment. It keeps the zone
-outlines and settings, so you can use **Pour copper** after the edit.
-**Shove through vias** can also move eligible vias while pours are removed.
+Release a direct drag on the canvas to validate and place that exact position.
+When using a router policy for a held drag, wait for its validated preview before
+releasing. Each placement is one undo step. Esc cancels. **M** and dragging a
+multi-item selection translate the entire selection.
+
+Direct drags can leave pours enabled. The preview checks routed copper, and
+zone fills update from the new board revision after placement. For router-assisted
+drags on a zoned board, use **Layout → Board → Remove pours** first. It keeps zone
+outlines and settings so you can use **Pour copper** afterward. **Shove through
+vias** can move eligible vias while pours are removed.
 When a drag fails and the router identifies blocking copper, the canvas
 highlights that obstacle in any drag policy.
 
@@ -358,6 +365,9 @@ For MCP, use `pcb.plan_route` with `mode: "shove_vias"`. Pass both the returned
 segments being dragged in `tracks`, starting with the selected segment.
 The command plans the neighboring displacements during its normal copper
 preparation and validates them before publication.
+With `mode: "highlight"`, `allow_clearance_violations: true` places the
+requested reshape when copper clearance is the only violation. DRC continues
+to use the board's authored rules.
 
 This slice covers through vias hit by the incoming geometry and up to 256
 directly dragged segments on one layer. The route solver keeps vias fixed while

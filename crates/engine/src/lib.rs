@@ -2732,6 +2732,12 @@ const CATALOG: &[Command] = &[
                 summary: "Use highlight, walkaround, shove or shove_vias for a connected drag of up to 256 segments. Remove pours first on a board with zones.",
                 kind: ParamKind::DragMode,
             },
+            Param {
+                name: "allow_clearance_violations",
+                required: false,
+                summary: "In highlight mode, allow copper-clearance violations while preserving locks, direct contacts and net isolation",
+                kind: ParamKind::Flag,
+            },
             Param { name: "tracks", required: true, summary: "Each track UUID with its new start and end", kind: ParamKind::TrackEnds },
         ],
     },

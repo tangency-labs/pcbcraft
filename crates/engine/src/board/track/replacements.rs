@@ -145,6 +145,8 @@ pub(super) struct Validation {
     final_origins: Vec<Option<usize>>,
     final_displaced: Vec<bool>,
     collisions: Option<BTreeSet<String>>,
+    allow_clearance: bool,
+    clearance_collisions: BTreeSet<String>,
     blocked_candidate: bool,
     merge_same_net: bool,
     groups: BTreeMap<usize, usize>,
@@ -172,7 +174,8 @@ impl Validation {
         let dragged: Vec<Ends> = params.get("tracks").map(|_| param(params, "tracks")).transpose()?.unwrap_or_default();
         let drag_ends = dragged.iter().map(|row| (row.track.to_string(), [row.start, row.end])).collect();
         let mut joints: BTreeSet<_> = dragged.iter().map(|row| row.track).chain(moves.iter().map(|m| m.via)).collect();
-        if !joints.is_empty() {
+        let allow_clearance = params["allow_clearance_violations"].as_bool() == Some(true);
+        if !joints.is_empty() && !allow_clearance {
             crate::board::route::check_joint_drag_pours(view)?;
         }
         let mut chain_paths = changes.tracks.clone();
@@ -238,6 +241,8 @@ impl Validation {
             final_origins: Vec::new(),
             final_displaced: Vec::new(),
             collisions: None,
+            allow_clearance,
+            clearance_collisions: BTreeSet::new(),
             blocked_candidate: false,
             merge_same_net: params.get("merge_same_net").and_then(Value::as_bool).unwrap_or(false),
             origins,
@@ -257,6 +262,11 @@ impl Validation {
     pub(super) fn collect_collisions(mut self, enabled: bool) -> Self {
         self.collisions = enabled.then(BTreeSet::new);
         self
+    }
+
+    /// Take the copper addresses accepted under the explicit clearance override.
+    pub(super) fn take_clearance_collisions(&mut self) -> BTreeSet<String> {
+        std::mem::take(&mut self.clearance_collisions)
     }
 
     /// Preserve each source island as one final physical island, including interior pad and
@@ -355,7 +365,8 @@ impl Validation {
                 } else {
                     same_net || same_island
                 };
-                let violates = if self.final_geometry.is_tie_bridge(decision.second) {
+                let tie_bridge = self.final_geometry.is_tie_bridge(decision.second);
+                let violates = if tie_bridge {
                     // The disposable query retains original intent for displacement checks.
                     // Bridge contact instead needs the independently resolved final copper.
                     let exact = self
@@ -367,6 +378,12 @@ impl Validation {
                     decision.conflicting_nets || (other.mechanical && (decision.clearance_violation || joint_contact)) || (!exempt && needs_clearance)
                 };
                 if violates {
+                    if self.allow_clearance && !tie_bridge && !other.mechanical && !decision.touches && !decision.conflicting_nets {
+                        if let Some(original) = self.final_origins[decision.second] {
+                            self.clearance_collisions.insert(source.objects()[original].name.clone());
+                        }
+                        continue;
+                    }
                     let Some(collisions) = &mut self.collisions else {
                         return Err(CommandError::InvalidParams("The compound route violates copper clearance or intended net membership.".into()));
                     };

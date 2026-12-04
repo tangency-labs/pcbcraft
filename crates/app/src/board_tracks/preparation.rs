@@ -117,6 +117,9 @@ impl Preparation {
         if let Some(notice) = &self.notice {
             return Some(notice.clone());
         }
+        if self.ready() && !self.collisions.is_empty() {
+            return Some("Clearance violations in preview".into());
+        }
         self.wanted.as_ref().map(|_| {
             self.queue
                 .progress()
@@ -161,7 +164,10 @@ impl Preparation {
                     })
                 });
                 match result {
-                    Ok(Some(edit)) => self.ready = Some(Ready { key: wanted.key.clone(), edit }),
+                    Ok(Some(edit)) => {
+                        self.collisions.clone_from(edit.drag_clearance_collisions());
+                        self.ready = Some(Ready { key: wanted.key.clone(), edit });
+                    }
                     Ok(None) => {}
                     Err(error) => {
                         let commit = wanted.commit;

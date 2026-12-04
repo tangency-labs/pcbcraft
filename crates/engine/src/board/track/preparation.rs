@@ -66,6 +66,7 @@ impl CopperPreparation {
 /// by a client boolean; publication consumes this value and rechecks current source authority.
 pub struct PreparedCopperEdit {
     displacements: Option<replacements::Changes>,
+    clearance_collisions: BTreeSet<String>,
     source: Source,
     candidate: Option<Arc<Project>>,
     /// Highest ID allocated when `Session::prepare_change_from_snapshot` already validated and
@@ -86,6 +87,10 @@ impl PreparedCopperEdit {
     /// Via centers belonging to this validated drag preview.
     pub fn drag_vias(&self) -> &[replacements::ViaMove] {
         self.displacements.as_ref().map_or(&[], |c| c.vias.as_slice())
+    }
+    /// Existing copper highlighted by a legal drag with the clearance override enabled.
+    pub fn drag_clearance_collisions(&self) -> &BTreeSet<String> {
+        &self.clearance_collisions
     }
     /// Captured policies explain changed-copper validation, with source identities and conflicts.
     /// Unchanged copper is not certified by this edit and may retain existing violations.
@@ -228,6 +233,9 @@ impl Session {
         }
         self.validate_copper_admission(command, params)?;
         self.check_revision(params)?;
+        if params["allow_clearance_violations"].as_bool() == Some(true) && params["mode"].as_str() != Some("highlight") {
+            return Err(CommandError::InvalidParams("Allowing clearance violations requires Highlight collisions mode.".into()));
+        }
         if (command == RESHAPE_TRACKS && params.get("mode").is_some() || params["via_moves"].as_array().is_some_and(|moves| !moves.is_empty()))
             && params.get("expected_revision").is_none()
         {
@@ -337,6 +345,7 @@ impl CopperEditJob {
         self.phase = 5;
         self.result = Some(Ok(PreparedCopperEdit {
             displacements: None,
+            clearance_collisions: BTreeSet::new(),
             source: source.clone(),
             candidate: candidate.map(Arc::new),
             prepared_highest: None,
@@ -454,8 +463,11 @@ impl CopperEditJob {
             candidate = Some(Arc::new(prepared));
             prepared_highest = Some(highest);
         }
+        let clearance_collisions =
+            self.replacement_validation.as_mut().map_or_else(BTreeSet::new, replacements::Validation::take_clearance_collisions);
         self.result = Some(Ok(PreparedCopperEdit {
             displacements: if self.command == RESHAPE_TRACKS { self.displacements.take() } else { None },
+            clearance_collisions,
             source: self.context.source.clone(),
             candidate,
             prepared_highest,
@@ -477,7 +489,8 @@ impl CopperEditJob {
                 Err(std::sync::TryLockError::Poisoned(_)) => return Err(CommandError::Unavailable("Drag obstacle preparation failed.".into())),
             };
             let Some(query) = query else { return Ok(false) };
-            self.drag = Some(crate::board::route::Search::drag(query, param(&self.params, "tracks")?, param(&self.params, "mode")?));
+            let allow_clearance = self.params["allow_clearance_violations"].as_bool() == Some(true);
+            self.drag = Some(crate::board::route::Search::drag(query, param(&self.params, "tracks")?, param(&self.params, "mode")?, allow_clearance));
         }
         let Some(plan) = self.drag.as_mut().and_then(|s| s.step(budget.min(8))) else { return Ok(false) };
         self.drag = None;
@@ -560,6 +573,7 @@ impl CopperEditJob {
                     self.phase = 5;
                     self.result = Some(Ok(PreparedCopperEdit {
                         displacements: None,
+                        clearance_collisions: BTreeSet::new(),
                         source: self.context.source.clone(),
                         candidate: self.candidate.take(),
                         prepared_highest: None,
@@ -795,6 +809,7 @@ impl CopperEditJob {
     fn finish_pitch(&mut self) {
         self.result = Some(Ok(PreparedCopperEdit {
             displacements: None,
+            clearance_collisions: BTreeSet::new(),
             source: self.context.source.clone(),
             candidate: self.candidate.take(),
             prepared_highest: None,
