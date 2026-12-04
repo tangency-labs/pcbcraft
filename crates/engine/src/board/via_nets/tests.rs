@@ -548,7 +548,7 @@ fn a_retired_zone_net_refusal_names_the_net_and_the_target_parameter() {
     let revision = s.revision();
 
     let error = run(&mut s, crate::ADD_VIA, json!({"at":{"x_nm":-30_000_000,"y_nm":-30_000_000}})).unwrap_err().to_string();
-    assert!(error.contains(&format!("belongs to net {net}, which is retired")), "{error}");
+    assert!(error.contains(&format!("has a net that is retired: net {net}")), "{error}");
     assert!(!error.contains("unnamed"), "{error}");
     assert_target_hint(&s, &error);
     assert_eq!(s.revision(), revision);
@@ -641,4 +641,123 @@ fn a_zone_via_in_empty_copper_adds_no_whole_board_work() {
     let (inside, assigned) = passes(&mut s, -30_000_000);
     assert_eq!((unassigned, assigned), (None, Some(net)));
     assert_eq!(inside, outside, "placing inside the zone added (island passes, footprint projections)");
+}
+
+/// The active registry records for the routed fixture's two nets: the first holds a stored anchor
+/// on `component`, the second holds none. Identity comes from typed record anchors, not names,
+/// display order or the order in which components were allocated.
+fn nets_by_component(s: &Session, component: u64) -> (Uuid, Uuid) {
+    let project = s.project().unwrap();
+    let active: Vec<_> = project.net_registry.records.iter().filter(|record| matches!(record.state, State::Active {})).collect();
+    assert_eq!(active.len(), 2, "{active:?}");
+    let holds = |record: &&&crate::nets::Record| std::iter::once(&record.primary).chain(&record.fallbacks).any(|anchor| anchor.object == component);
+    let with = active.iter().find(holds).unwrap().id;
+    let without = active.iter().find(|record| !holds(record)).unwrap().id;
+    (with, without)
+}
+
+/// A persistent chooser target for `net` in the session's current project and scope.
+fn persistent_target(s: &Session, net: Uuid) -> Value {
+    let project = s.project().unwrap();
+    json!({"kind":"persistent","project":project.id,"scope":project.net_scope(),"net":net})
+}
+
+/// Every zone and explicit via sits on the active `net`, and the design check reports no zone
+/// or via net left on an unusable identity.
+fn assert_board_follows(s: &Session, net: Uuid) {
+    assert_eq!(s.project().unwrap().zone_net_state(net), "active");
+    assert!(view(s).zones().iter().all(|zone| zone.net == net));
+    assert!(view(s).vias().iter().all(|via| via.net_assignment.is_some_and(|address| address.net == net)));
+    assert!(view(s).inspect_vias().iter().all(|row| row["net_state"] == "active"));
+    let report = view(s).check_design(Rules::default());
+    let unresolved: Vec<_> =
+        report.violations.iter().filter(|v| matches!(v.kind, Kind::ViaNetUnresolved | Kind::ZoneNetUnavailable)).map(|v| &v.message).collect();
+    assert!(unresolved.is_empty(), "{unresolved:?}");
+}
+
+/// #842: deleting the symbol that holds a net's primary anchor, while the net continues through
+/// other terminals, keeps its zone and explicit via on a live identity. Undo restores the earlier
+/// board itself and every saved document apart from the retained numeric-ID watermark.
+#[test]
+fn deleting_a_symbol_on_a_continuing_net_keeps_zones_and_vias_live() {
+    let mut s = routed_fixture();
+    let layers = copper_layers(&s);
+    let symbols: Vec<_> = s.project().unwrap().symbols.iter().map(|symbol| (symbol.id(), symbol.component)).collect();
+    // Close the triangle on the shared net so it continues whichever symbol is deleted.
+    run(&mut s, crate::CONNECT_PINS, json!({"from":{"symbol":symbols[1].0,"terminal":"1"},"to":{"symbol":symbols[2].0,"terminal":"1"}})).unwrap();
+    let (net, _) = nets_by_component(&s, symbols[0].1);
+    let target = persistent_target(&s, net);
+    assert_eq!(zone(&mut s, &target, layers[0], &square(-30_000_000, 5_000_000)), net);
+    via(&mut s, Some(&target), -30_000_000);
+    let primary = s.project().unwrap().net_registry.record(net).unwrap().primary.object;
+    let holder = symbols.iter().find(|(_, component)| *component == primary).unwrap().0.clone();
+    let before_delete = s.snapshot().unwrap();
+    let before = encode_documents(before_delete.clone()).unwrap();
+    run(&mut s, crate::DELETE_SYMBOL, json!({"symbol":holder})).unwrap();
+    assert_board_follows(&s, net);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert!(Arc::ptr_eq(&s.snapshot().unwrap().board, &before_delete.board));
+    crate::board::net_successors::assert_restored_documents(&encode_documents(s.snapshot().unwrap()).unwrap(), &before);
+}
+
+/// #853: joining two meaningful nets retires both identities in favor of a fresh merged one.
+/// Their zones and explicit vias follow the recorded successor in the same edit. Undo restores the
+/// earlier board itself and both original targets (only the numeric-ID watermark stays raised);
+/// Redo restores the merged state byte for byte.
+#[test]
+fn merging_two_nets_moves_their_zones_and_vias_to_the_merged_net() {
+    let mut s = routed_fixture();
+    let layers = copper_layers(&s);
+    let symbols: Vec<_> = s.project().unwrap().symbols.iter().map(|symbol| (symbol.id(), symbol.component)).collect();
+    let (a, b) = nets_by_component(&s, symbols[0].1);
+    let (first, second) = (persistent_target(&s, a), persistent_target(&s, b));
+    assert_eq!(zone(&mut s, &first, layers[0], &square(-30_000_000, 5_000_000)), a);
+    assert_eq!(zone(&mut s, &second, layers[0], &square(10_000_000, 5_000_000)), b);
+    via(&mut s, Some(&first), -30_000_000);
+    via(&mut s, Some(&second), 10_000_000);
+    let before_merge = s.snapshot().unwrap();
+    let before = encode_documents(before_merge.clone()).unwrap();
+    // The first symbol's terminal 1 is on the first net; the second symbol's terminal 2 on the other.
+    run(&mut s, crate::CONNECT_PINS, json!({"from":{"symbol":symbols[0].0,"terminal":"1"},"to":{"symbol":symbols[1].0,"terminal":"2"}})).unwrap();
+    let merged = view(&s).zones()[0].net;
+    assert!(![a, b].contains(&merged));
+    for source in [a, b] {
+        let record = s.project().unwrap().net_registry.record(source).unwrap();
+        assert!(matches!(&record.state, State::Retired { successors, .. } if successors == &vec![merged]), "{:?}", record.state);
+    }
+    assert_board_follows(&s, merged);
+    let after = encode_documents(s.snapshot().unwrap()).unwrap();
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert!(Arc::ptr_eq(&s.snapshot().unwrap().board, &before_merge.board));
+    crate::board::net_successors::assert_restored_documents(&encode_documents(s.snapshot().unwrap()).unwrap(), &before);
+    s.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), after);
+}
+
+/// A locked via keeps its saved assignment when a merge retires its net: the assignment is part
+/// of the locked record, so it stays on the retired identity and keeps its review finding, while
+/// the unlocked via and the zones follow the merged successor in the same edit.
+#[test]
+fn merging_nets_leaves_a_locked_via_on_its_saved_target() {
+    let mut s = routed_fixture();
+    let layers = copper_layers(&s);
+    let symbols: Vec<_> = s.project().unwrap().symbols.iter().map(|symbol| (symbol.id(), symbol.component)).collect();
+    let (a, b) = nets_by_component(&s, symbols[0].1);
+    let (first, second) = (persistent_target(&s, a), persistent_target(&s, b));
+    zone(&mut s, &first, layers[0], &square(-30_000_000, 5_000_000));
+    let locked = via(&mut s, Some(&first), -30_000_000);
+    let free = via(&mut s, Some(&second), 10_000_000);
+    let board = view(&s).target.board;
+    run(&mut s, crate::SET_COPPER_LOCKED, json!({"board":board,"vias":[locked],"locked":true})).unwrap();
+    run(&mut s, crate::CONNECT_PINS, json!({"from":{"symbol":symbols[0].0,"terminal":"1"},"to":{"symbol":symbols[1].0,"terminal":"2"}})).unwrap();
+    let merged = view(&s).zones()[0].net;
+    assert!(![a, b].contains(&merged));
+    let net_of = |s: &Session, id: Uuid| view(s).vias().iter().find(|via| via.id == id).unwrap().net_assignment.unwrap().net;
+    assert_eq!(net_of(&s, locked), a, "a locked via keeps its saved target");
+    assert_eq!(net_of(&s, free), merged);
+    let report = view(&s).check_design(Rules::default());
+    let unresolved: Vec<_> = report.violations.iter().filter(|v| v.kind == Kind::ViaNetUnresolved).collect();
+    assert_eq!(unresolved.len(), 1, "{unresolved:?}");
+    assert_eq!(unresolved[0].items, vec![locked.to_string()]);
+    assert!(unresolved[0].message.contains("continues as") && unresolved[0].message.contains(&merged.to_string()), "{}", unresolved[0].message);
 }
