@@ -124,7 +124,7 @@ struct MoveDraft {
 struct SegmentDrag {
     source: ViewInput,
     layer: Option<String>,
-    geometry: pcbcraft_engine::board::movement::TrackDrag,
+    geometry: Arc<pcbcraft_engine::board::movement::TrackDrag>,
     mode: Mode,
     free: bool,
     slide: bool,
@@ -135,7 +135,6 @@ struct SegmentDrag {
     drop: Option<DragDrop>,
     stop: Option<ClearanceStop>,
     pointer_preview: Option<((i64, i64), Vec<Replacement>)>,
-    clear_paths: Vec<Replacement>,
     previous_tracks: Vec<Replacement>,
     previous_vias: Vec<ViaMove>,
     pickup: Point,
@@ -391,7 +390,7 @@ impl State {
     /// route keeps its captured displacements until its single copper edit is published.
     pub(super) fn displacements(&self) -> (&[Replacement], &[ViaMove]) {
         if let Some(drag) = &self.segment
-            && (!self.preparation.ready() || drag.placing)
+            && (!self.preparation.ready() || drag.drop.is_some())
             && !drag.paths.is_empty()
         {
             return (&drag.previous_tracks, &drag.previous_vias);
@@ -413,7 +412,12 @@ impl State {
             Some(drag) => match (&drag.stop, &drag.drop) {
                 (Some(stop), _) => &stop.paths,
                 (_, Some(drop)) => &drop.preview,
-                _ => drag.pointer_preview.as_ref().map_or(&drag.paths, |(_, paths)| paths),
+                _ => drag
+                    .pointer_preview
+                    .as_ref()
+                    .map(|(_, paths)| paths.as_slice())
+                    .or_else(|| self.preparation.shove_landing().map(|s| s.paths.as_slice()))
+                    .unwrap_or(&drag.paths),
             },
             None => &self.committed_paths,
         }
@@ -609,14 +613,8 @@ impl State {
     }
     /// Current preparation state for the focused route's status bar.
     pub(super) fn preparation_status(&self) -> Option<String> {
-        if let Some(stop) = self
-            .segment
-            .as_ref()
-            .filter(|drag| matches!(drag.mode, Mode::Shove | Mode::ShoveVias))
-            .and_then(|drag| drag.stop.as_ref())
-            .filter(|stop| !stop.blockers.is_empty())
-        {
-            Some(if stop.settled { "Shove reached the clearance limit" } else { "Finding the clearance limit" }.into())
+        if self.segment.is_some() && self.preparation.shove_landing().is_some() {
+            Some("Shove reached the clearance limit".into())
         } else if self.planning.status().is_some() && !self.planning.current_ready() {
             self.planning.status()
         } else {
@@ -812,6 +810,12 @@ fn side_layer(view: BoardView<'_>, side: Side, hidden: &BTreeSet<String>) -> Opt
         .filter(|id| !hidden.contains(id))
 }
 
+/// The routing grid attracts a pointer only within the visible snap radius.
+fn grid_target(pointer: Pos2, camera: &Camera, rect: Rect, snap_to_grid: bool) -> Point {
+    let grid = camera.snap(pointer, rect);
+    if snap_to_grid && camera.screen(grid, rect).distance(pointer) <= GRID_SNAP_PX { grid } else { camera.unsnapped(pointer, rect) }
+}
+
 /// Resolve the click target for a route. Nearby pads and track ends on its layer and through
 /// vias keep their exact positions. A new route can also start along the body of a track.
 /// Free points use a nearby grid point unless Ctrl is held.
@@ -854,8 +858,7 @@ fn route_target(
             Some(RouteContact::Copper(track.id)),
         );
     }
-    let grid = camera.snap(pointer, rect);
-    (if snap_to_grid && camera.screen(grid, rect).distance(pointer) <= GRID_SNAP_PX { grid } else { free }, None)
+    (grid_target(pointer, camera, rect, snap_to_grid), None)
 }
 
 /// The KiCad-style two-leg posture from `a` to `b`: one straight run along the major axis and one
@@ -1396,7 +1399,7 @@ pub(super) fn interact(
             state.segment = Some(SegmentDrag {
                 source,
                 layer: active.map(str::to_owned),
-                geometry,
+                geometry: Arc::new(geometry),
                 mode: state.drag_policy.router(),
                 free: state.drag_policy == DragPolicy::Free,
                 slide,
@@ -1410,12 +1413,11 @@ pub(super) fn interact(
                     ClearanceStop::new(width)
                 }),
                 pointer_preview: None,
-                clear_paths: Vec::new(),
                 previous_tracks: Vec::new(),
                 previous_vias: Vec::new(),
                 pickup: camera.unsnapped(origin, rect),
                 path_error: None,
-                anchor: if slide || state.drag_policy == DragPolicy::Free { camera.unsnapped(origin, rect) } else { camera.snap(origin, rect) },
+                anchor: grid_target(origin, camera, rect, !slide && state.drag_policy != DragPolicy::Free && !ui.input(|i| i.modifiers.ctrl)),
                 offset: (0, 0),
                 paths: Vec::new(),
             });
@@ -1431,7 +1433,7 @@ pub(super) fn interact(
         let offset = release.or(pointer).filter(|_| !segment.placing).map_or_else(
             || segment.stop.as_ref().map_or(segment.offset, |stop| stop.target),
             |pointer| {
-                let at = if segment.free || segment.slide { camera.unsnapped(pointer, rect) } else { camera.snap(pointer, rect) };
+                let at = grid_target(pointer, camera, rect, !segment.free && !segment.slide && !ui.input(|i| i.modifiers.ctrl));
                 (at.x_nm - segment.anchor.x_nm, at.y_nm - segment.anchor.y_nm)
             },
         );
@@ -1449,41 +1451,16 @@ pub(super) fn interact(
         }
         let drop_requested = !segment.placing && (released || !segment.held && response.clicked_by(primary));
         let shove = matches!(segment.mode, Mode::Shove | Mode::ShoveVias);
-        if !segment.placing && shove && segment.stop.as_ref().is_some_and(|stop| stop.target != offset) {
-            segment.stop = None;
-        }
-        if (offset != segment.offset || drop_requested) && state.preparation.ready() && (!segment.placing || shove && segment.stop.is_some()) {
+        if (offset != segment.offset || drop_requested) && state.preparation.ready() && !segment.placing {
             let (paths, vias) = state.preparation.drag_displacements();
             segment.previous_tracks = paths.iter().filter(|r| !segment.paths.iter().any(|path| path.track == r.track)).cloned().collect();
             segment.previous_vias = vias.to_vec();
             if shove {
-                segment.last_clear = segment.offset;
-                segment.clear_paths = segment.paths.iter().map(|p| paths.iter().find(|r| r.track == p.track).unwrap_or(p).clone()).collect();
+                segment.last_clear = state.preparation.shove_landing().map_or(segment.offset, |landing| landing.offset);
             }
-        }
-        if shove
-            && segment.stop.is_none()
-            && !segment.placing
-            && offset == segment.offset
-            && state.preparation.refusal().is_some()
-            && !state.preparation.collisions.is_empty()
-        {
-            let visual = if segment.last_clear == (0, 0) { segment.paths.clone() } else { segment.clear_paths.clone() };
-            // Search just to screen precision. The copper worker independently validates
-            // each landing, including all changes to neighboring tracks and vias.
-            let here = rect.center();
-            let dx = camera.unsnapped(here + egui::vec2(1., 0.), rect).x_nm - camera.unsnapped(here, rect).x_nm;
-            segment.stop =
-                Some(ClearanceStop::blocked_shove(offset, segment.last_clear, visual, &state.preparation.collisions, dx.unsigned_abs() as f64));
         }
         if drop_requested {
-            if shove
-                && let Some(stop) = &mut segment.stop
-                && stop.has_clear_landing()
-            {
-                stop.finish_at_clear();
-            }
-            if segment.stop.is_none() && !segment.free {
+            if segment.stop.is_none() && !segment.free && !shove {
                 let preview =
                     if offset == segment.offset { segment.paths.clone() } else { segment.paths_at(offset).unwrap_or_else(|_| segment.paths.clone()) };
                 segment.drop = Some(DragDrop::new(offset, preview));
@@ -1499,7 +1476,7 @@ pub(super) fn interact(
         let refusal = segment.path_error.as_deref().or_else(|| state.preparation.refusal());
         let offset = if segment.placing
             && (offset == segment.offset || segment.stop.as_ref().is_some_and(|stop| stop.target == offset))
-            && (segment.free || state.preparation.collisions.is_empty())
+            && (shove || segment.free || state.preparation.collisions.is_empty())
             && let Some(reason) = refusal
         {
             // A refusal without obstacle geometry has no boundary to search. Finish at
@@ -1513,11 +1490,10 @@ pub(super) fn interact(
             }
             segment.boundary = None;
             clear
-        } else if segment.free {
+        } else if segment.free || shove {
             offset
         } else if let Some(stop) = &mut segment.stop {
-            let paths = if shove && ready && segment.offset == segment.last_clear { &segment.clear_paths } else { &segment.paths };
-            stop.advance(offset, segment.offset, paths, ready, refusal.is_some(), &state.preparation.collisions)
+            stop.advance(offset, segment.offset, &segment.paths, ready, refusal.is_some(), &state.preparation.collisions)
         } else {
             segment.drop_offset(offset, ready, refusal.is_some())
         };
@@ -1580,11 +1556,26 @@ pub(super) fn interact(
                 }
                 let edit = Command::new(segment.source, pcbcraft_engine::RESHAPE_TRACKS, params);
                 if commit {
-                    state.committed_paths = std::mem::take(&mut segment.paths);
+                    state.committed_paths =
+                        state.preparation.shove_landing().map(|landing| landing.paths.clone()).unwrap_or_else(|| std::mem::take(&mut segment.paths));
                     out.command = Some(edit);
                 } else {
                     let sizes = (state.width_nm, state.via_diameter_nm, state.via_drill_nm);
-                    let _ = state.preparation.request(edit, active.map(str::to_owned), sizes, false);
+                    if shove {
+                        let center = rect.center();
+                        let pixel_nm = camera.unsnapped(center + egui::vec2(1., 0.), rect).x_nm.abs_diff(camera.unsnapped(center, rect).x_nm);
+                        let cursor = pcbcraft_engine::board::track::preparation::ShoveCursor {
+                            geometry: segment.geometry.clone(),
+                            pickup: segment.pickup,
+                            slide: segment.slide,
+                            target: offset,
+                            previous_clear: segment.last_clear,
+                            pixel_nm,
+                        };
+                        state.preparation.request_shove(edit, active.map(str::to_owned), sizes, cursor);
+                    } else {
+                        let _ = state.preparation.request(edit, active.map(str::to_owned), sizes, false);
+                    }
                 }
             }
             if commit {

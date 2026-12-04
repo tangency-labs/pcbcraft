@@ -1206,6 +1206,55 @@ fn connected_drag_pushes_a_neighbor() {
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), after);
 }
 
+/// A parallel run can slide into the available clearance when a percentage of
+/// pointer travel would overshoot it. The exact solution keeps both returns attached.
+#[test]
+fn connected_drag_shoves_a_parallel_run_to_its_clearance_boundary() {
+    tight_parallel_drag(false, 340_000, -560_000, 110_000);
+    tight_parallel_drag(true, 240_416, -395_982, 77_783);
+}
+
+/// Exercise the same corridor on axis and 45-degree lines. In the rotated
+/// corridor the exact distance falls between lattice points and needs outward rounding.
+fn tight_parallel_drag(diagonal: bool, dropped_y: i64, rail_y: i64, displacement: i64) {
+    let mut s = board();
+    let point = |x_nm, y_nm| if diagonal { Point { x_nm: x_nm - y_nm, y_nm: x_nm + y_nm } } else { Point { x_nm, y_nm } };
+    let outline = view(&s).layers().into_iter().find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Outline).unwrap().id;
+    s.apply(
+        crate::ADD_DRAWING,
+        &json!({"layer":outline,"closed":true,"points":[point(-2_000_000,-1_300_000),point(12_000_000,-1_300_000),
+            point(12_000_000,3_000_000),point(-2_000_000,3_000_000)],"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let picked = [point(1_000_000, 1_590_000), point(2_000_000, 590_000), point(8_000_000, 590_000), point(9_000_000, 1_590_000)];
+    let neighbor = [point(-1_000_000, 1_000_000), point(0, 0), point(10_000_000, 0), point(11_000_000, 1_000_000)];
+    add(&mut s, picked.to_vec(), 250_000);
+    add(&mut s, neighbor.to_vec(), 250_000);
+    let rail = add(&mut s, vec![point(-1_300_000, rail_y), point(11_300_000, rail_y)], 250_000)[0];
+    s.apply(SET_COPPER_LOCKED, &json!({"board":view(&s).target.board,"tracks":[rail],"locked":true,"expected_revision":s.revision()})).unwrap();
+    let original_rail = view(&s).tracks().iter().find(|track| track.id == rail).unwrap().clone();
+    let id = |a, b| view(&s).tracks().iter().find(|track| track.start == a && track.end == b).unwrap().id;
+    let neighbor_middle = id(neighbor[1], neighbor[2]);
+    let slide = 590_000 - dropped_y;
+    let dropped = [picked[0], point(2_000_000 + slide, dropped_y), point(8_000_000 - slide, dropped_y), picked[3]];
+    let rows: Vec<_> = [1, 0, 2].into_iter().map(|i| json!({"track":id(picked[i],picked[i+1]),"start":dropped[i],"end":dropped[i+1]})).collect();
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let revision = s.revision();
+    s.apply(crate::RESHAPE_TRACKS, &json!({"tracks":rows,"mode":"shove","expected_revision":revision})).unwrap();
+    let shifted = [neighbor[0], point(displacement, -displacement), point(10_000_000 - displacement, -displacement), neighbor[3]];
+    assert_eq!(s.revision(), revision + 1);
+    let saved = view(&s);
+    assert!(saved.tracks().contains(&original_rail));
+    assert!(saved.tracks().iter().any(|track| track.id == neighbor_middle && [track.start, track.end] == [shifted[1], shifted[2]]));
+    assert!(shifted.windows(2).all(|leg| saved.tracks().iter().any(|track| [track.start, track.end] == [leg[0], leg[1]])));
+    assert!(!query(&s).exhaustive_pairs().decisions.iter().any(|d| d.clearance_violation || d.conflicting_nets));
+    let after = encode_documents(s.snapshot().unwrap()).unwrap();
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    s.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), after);
+}
+
 /// Shove bends the grabbed stroke around a fixed via and then displaces the
 /// unlocked track in its new path. The via and locked track stay fixed.
 #[test]

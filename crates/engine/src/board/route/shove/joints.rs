@@ -358,8 +358,18 @@ pub(in crate::board::route) async fn drag(
             return Err(CommandError::InvalidParams("Drag distinct unlocked segments on one layer without collapsing them.".into()));
         }
         if !row.bends.is_empty() {
-            if [row.start, row.end] != [track.start, track.end] {
-                return Err(CommandError::InvalidParams("A bent drag must retain both original ends.".into()));
+            // A soft corner may move with its adjoining track. Keep an endpoint
+            // captured on a pad or via fixed even when the return takes a new shape.
+            for (source_end, proposed) in [(track.start, row.start), (track.end, row.end)] {
+                if source_end != proposed {
+                    let cap = Contour::capsule(source_end, source_end, track.width_nm as f64 / 2.);
+                    for index in query.candidates(&cap, &[track.layer])? {
+                        let object = &query.objects()[index];
+                        if matches!(object.kind, ObjectKind::Pad | ObjectKind::Via) && object.contour.touches(&cap) {
+                            return Err(CommandError::InvalidParams("The dragged track must retain its pad or via contact.".into()));
+                        }
+                    }
+                }
             }
             let clearance = query.authority().clearance_nm() as f64;
             if !chains::legal_stroke(&points, drag_return_spacing(&points, track.width_nm as f64 + clearance)).await {

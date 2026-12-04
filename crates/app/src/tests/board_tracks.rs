@@ -2954,12 +2954,13 @@ fn d_drags_a_segment_and_keeps_neighbors_attached() {
     h.run_steps(100);
     assert_eq!(h.state().message, None);
     assert_eq!(h.state().session.revision(), revision + 1, "one edit for the segment and its neighbors");
-    let up = |x: i64| Point { x_nm: x, y_nm: 1_270_000 };
-    let key = |a: Point, b: Point| (a.x_nm, a.y_nm, b.x_nm, b.y_nm);
-    let ends: std::collections::BTreeSet<_> = tracks(&h).iter().map(|t| key(t.start, t.end)).collect();
-    let expected =
-        std::collections::BTreeSet::from([key(p(1_270_000), up(3_810_000)), key(up(3_810_000), up(6_350_000)), key(up(6_350_000), p(8_890_000))]);
-    assert_eq!(ends, expected, "the route stays connected");
+    let up = |x: i64| Point { x_nm: x, y_nm: lifted.y_nm };
+    let expected = [p(1_270_000), p(2_540_000), up(3_810_000), up(6_350_000), p(7_620_000), p(8_890_000)];
+    let copper = tracks(&h);
+    assert_eq!(copper.len(), expected.len() - 1);
+    for leg in expected.windows(2) {
+        assert!(copper.iter().any(|t| [t.start, t.end] == leg), "missing reconnected leg {leg:?} in {copper:?}");
+    }
 }
 
 /// With nothing selected, Properties summarizes the board: outline size, copper layers,
@@ -3088,13 +3089,16 @@ fn d_keeps_t_junctions_attached() {
 
     let revision = h.state().session.revision();
     drag(&mut h, mm(4, 3), mm(5, 3));
-    assert_eq!(ends(&h, stub), (mm(4, 2), mm(5, 4)), "the end on the bus holds while the far end moves");
+    assert_eq!(ends(&h, stub), (mm(5, 3), mm(5, 4)), "the picked span moves to the pointer");
+    let connector = tracks(&h).into_iter().find(|t| t.start == mm(4, 2) && t.end == mm(5, 3)).expect("a return joins the span to the bus");
+
     assert_eq!(ends(&h, bus), (mm(1, 2), mm(7, 2)), "the bus does not move");
     assert_eq!(h.state().session.revision(), revision + 1);
 
     drag(&mut h, mm(2, 2), mm(2, 1));
     assert_eq!(ends(&h, bus), (mm(1, 1), mm(7, 1)));
-    assert_eq!(ends(&h, stub), (mm(4, 1), mm(5, 4)), "the stub's end follows the bus it meets");
+    assert_eq!(ends(&h, connector.id), (mm(4, 1), mm(5, 3)), "the attached end follows the bus");
+    assert_eq!(ends(&h, stub), (mm(5, 3), mm(5, 4)), "the far end retains its connection");
     assert_eq!(h.state().session.revision(), revision + 2);
 }
 
@@ -3847,7 +3851,9 @@ fn shove_drag_previews_connected_ends_and_publishes_the_neighbor() {
             h.step();
             let preview = &h.state().views.active.board.tracks;
             assert!(preview.replacements().iter().any(|r| r.track == rail), "the pushed rail stays displayed during the next solve");
-            assert_eq!(preview.displayed_drag_paths().iter().find(|e| e.track == segment).unwrap().points[0].x_nm, joint.x_nm + 1_270_000);
+            let grabbed = preview.displayed_drag_paths().iter().find(|e| e.track == segment).unwrap();
+            assert_eq!(grabbed.points[0], p(joint.x_nm, target.y_nm), "the attached vertical leg keeps its direction");
+            assert_eq!(grabbed.points.last().unwrap().x_nm, 7_620_000 + 1_270_000);
             h.key_press(Key::Escape);
             h.run();
             assert!(h.state().views.active.board.tracks.replacements().is_empty());
@@ -3896,7 +3902,8 @@ fn moving_pointer_keeps_shove_work_alive_and_places_the_release() {
         h.step();
         let preview = &h.state().views.active.board.tracks;
         let grabbed = preview.displayed_drag_paths().iter().find(|path| path.track == segment).unwrap();
-        assert_eq!(grabbed.points[0], p(joint.x_nm + x - target.x_nm, target.y_nm));
+        assert_eq!(grabbed.points[0], p(joint.x_nm, target.y_nm));
+        assert_eq!(grabbed.points.last().unwrap().x_nm, 7_620_000 + x - target.x_nm);
         if preview.replacements().iter().any(|path| path.track == rail) {
             pushed = true;
             break;
@@ -4281,7 +4288,7 @@ fn direct_track_drag_accepts_clearance_by_default() {
         let moved = tracks(&h);
         let segment = moved.iter().find(|track| track.id == segment).unwrap();
         let follower = moved.iter().find(|track| track.id == follower).unwrap();
-        assert_eq!((segment.start, segment.end), (p(start.x_nm + dx, preview.y_nm), p(end.x_nm + dx, preview.y_nm)));
+        assert_eq!((segment.start, segment.end), (p(start.x_nm, preview.y_nm), p(end.x_nm + dx, preview.y_nm)));
         assert_eq!((follower.start, follower.end), (fixed, segment.start));
         h.state_mut().run("edit.undo", &json!({}));
         h.run();
@@ -4289,7 +4296,7 @@ fn direct_track_drag_accepts_clearance_by_default() {
     }
 }
 
-/// A segment ending on a via can be placed by pivoting around the connected end.
+/// The via stays fixed while a return joins it to the translated pickup span.
 #[test]
 fn track_drag_keeps_its_via_endpoint_anchored() {
     let mut h = routable();
@@ -4312,7 +4319,9 @@ fn track_drag_keeps_its_via_endpoint_anchored() {
     assert_eq!(h.state().session.revision(), revision + 1, "{:?}", h.state().message);
     let laid = tracks(&h);
     let leg = laid.iter().find(|t| t.id == segment).unwrap();
-    assert_eq!((leg.start, leg.end), (fixed, p(end.x_nm, -6_350_000)));
+    assert_eq!((leg.start, leg.end), (p(fixed.x_nm + 1_270_000, -6_350_000), p(end.x_nm, -6_350_000)));
+    assert!(laid.iter().any(|t| t.start == fixed && t.end == leg.start));
+    assert_eq!(vias(&h)[0].at, fixed);
 }
 
 /// Dragging the middle of a pad-to-via trace reroutes it without moving the
@@ -4426,11 +4435,9 @@ fn clearance_slide_and_free_drag_follow_subgrid_pointer_motion() {
                 h.state().message
             )
         });
-        if policy == DragPolicy::Stop {
-            assert_eq!((primary.points[0].x_nm, primary.points[1].y_nm), (left.x_nm, right.y_nm));
-            assert!((primary.points[1].x_nm - right.x_nm - dx).abs() < 100);
-        } else {
-            assert!((primary.points[0].x_nm - left.x_nm - dx).abs() < 100);
+        assert_eq!((primary.points[0].x_nm, primary.points[1].y_nm), (left.x_nm, right.y_nm));
+        assert!((primary.points[1].x_nm - right.x_nm - dx).abs() < 100);
+        if policy == DragPolicy::Free {
             assert!(state.routing_collisions().is_some_and(|hit| hit.contains(&rail.to_string())));
         }
         click_route_with_modifiers(&mut h, target, Modifiers::NONE);

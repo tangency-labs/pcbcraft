@@ -808,11 +808,8 @@ pub(super) fn show(
             let mut physical_pads = footprint.pads.iter();
             for pad in &mut pads {
                 if let Some(drag_ends) = &drag_ends {
-                    let attached = physical_pads.find(|physical| physical.number == pad.number).is_some_and(|physical| {
-                        drag_ends
-                            .iter()
-                            .any(|(&layer, ends)| physical.copper_land_on(layer).is_some_and(|land| ends.iter().any(|&end| land.contains_point(end))))
-                    });
+                    let attached =
+                        physical_pads.find(|physical| physical.number == pad.number).is_some_and(|physical| pad_touches_drag(physical, drag_ends));
                     pad.color = Some(board::copper_emphasis(pad.color.unwrap_or(color), Some(attached)));
                 } else if inspected.is_some_and(|numbers| numbers.contains(&pad.number)) {
                     pad.color = Some(board::copper_emphasis(pad.color.unwrap_or(color), Some(true)));
@@ -1593,7 +1590,27 @@ fn drag_pad_contacts(view: BoardView<'_>, state: &crate::board_tracks::State, hi
             add(path.track, [start, end]);
         }
     }
+    for points in ends.values_mut() {
+        points.sort_unstable_by_key(|point| (point.x_nm, point.y_nm));
+        points.dedup();
+    }
     ends
+}
+
+/// Check exact physical-layer contact after pruning the x-sorted endpoints against each effective land's bounds.
+fn pad_touches_drag(pad: &PadView, ends: &BTreeMap<uuid::Uuid, Vec<Point>>) -> bool {
+    ends.iter().any(|(&layer, points)| {
+        let Some(land) = pad.copper_land_on(layer) else { return false };
+        // Outward rounding and a nanometre of slack retain the exact predicate's boundary tolerance.
+        let [left, top, right, bottom] = land.contour().bounds();
+        let (left, top) = (left.floor() as i64 - 1, top.floor() as i64 - 1);
+        let (right, bottom) = (right.ceil() as i64 + 1, bottom.ceil() as i64 + 1);
+        let first = points.partition_point(|point| point.x_nm < left);
+        points[first..]
+            .iter()
+            .take_while(|point| point.x_nm <= right)
+            .any(|&point| (top..=bottom).contains(&point.y_nm) && land.contains_point(point))
+    })
 }
 
 /// Use the same visible copper layer for drawing and pad picking.
@@ -2018,6 +2035,34 @@ mod tests {
         let center = |number: &str| pads.iter().find(|pad| pad.number == number).unwrap().center;
         let (slot, land) = (center("1"), center("2"));
         placed_fixture(&item, true, (slot.x_nm - land.x_nm, slot.y_nm - land.y_nm))
+    }
+
+    /// Drag emphasis follows a displaced land and honors suppressed copper and rounded ends.
+    #[test]
+    fn drag_pad_contact_uses_exact_layer_land() {
+        use pcbcraft_engine::board::view::ResolvedPadStack;
+
+        let session = slot_overlap_fixture();
+        let view = session.project().unwrap().boards().next().unwrap();
+        let footprint = view.footprints().next().unwrap();
+        let mut pad = footprint.pads.iter().find(|pad| pad.number == "1").unwrap().clone();
+        let Some(CopperLayers::Resolved { layers, .. }) = pad.copper_layers.as_ref() else { panic!("expected resolved copper") };
+        let [front, back] = [layers[0], layers[1]];
+        let original = pad.copper_land_on(front).unwrap();
+        let mut stack = ResolvedPadStack::default();
+        stack.copper.extend([(front, None), (back, Some(original.clone()))]);
+        stack.transform(|point| Point { x_nm: point.x_nm + 5_000_000, ..point }, |layer| layer, 0, false);
+        pad.stack = Some(Box::new(stack));
+
+        let moved = pad.copper_land_on(back).unwrap();
+        let [_, top, right, _] = moved.contour().bounds();
+        let tangent = Point { x_nm: right as i64, y_nm: moved.center.y_nm };
+        let corner = Point { y_nm: top as i64, ..tangent };
+        assert!(moved.contains_point(tangent));
+        assert!(!moved.contains_point(corner));
+        assert!(!pad_touches_drag(&pad, &BTreeMap::from([(front, vec![original.center, tangent])])));
+        assert!(!pad_touches_drag(&pad, &BTreeMap::from([(back, vec![original.center, corner])])));
+        assert!(pad_touches_drag(&pad, &BTreeMap::from([(back, vec![original.center, corner, tangent])])));
     }
 
     /// Publish `item` and place it at the origin; with `overlap`, place a second copy at `second`.

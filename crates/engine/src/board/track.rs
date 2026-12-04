@@ -1810,9 +1810,12 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
                 if changes.is_none() {
                     return Err(CommandError::InvalidParams("Track bends require a connected drag mode.".into()));
                 }
+                // The replacement owns this whole stroke. Keep the source direction
+                // available when choosing which resulting leg keeps its identity.
                 bent_drags.insert(ends.track);
+            } else {
+                (tracks[position].start, tracks[position].end) = (ends.start, ends.end);
             }
-            (tracks[position].start, tracks[position].end) = (ends.start, ends.end);
         }
         added.extend(unique);
     } else if command == SET_TRACK_WIDTH {

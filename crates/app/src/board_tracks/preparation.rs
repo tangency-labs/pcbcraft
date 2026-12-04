@@ -6,7 +6,7 @@ use crate::{
 };
 use pcbcraft_engine::{
     Session,
-    board::track::preparation::{CopperEditJob, CopperPreparation, PreparedCopperEdit},
+    board::track::preparation::{CopperEditJob, CopperPreparation, PreparedCopperEdit, ShoveCursor, ShoveLanding},
 };
 use serde_json::Value;
 
@@ -19,6 +19,7 @@ struct Key {
     sizes: (i64, i64, i64),
 }
 struct Wanted {
+    shove: Option<ShoveCursor>,
     key: Key,
     generation: u64,
     commit: bool,
@@ -71,12 +72,24 @@ impl Preparation {
         self.generation = self.generation.wrapping_add(1);
         self.queue.cancel();
         self.ready = self.ready.take().filter(|ready| ready.key == key);
-        self.wanted = Some(Wanted { key, generation: self.generation, commit });
+        self.wanted = Some(Wanted { shove: None, key, generation: self.generation, commit });
         self.notice = None;
         self.collisions.clear();
         self.failed = false;
         self.retryable_failure = false;
         Ok(())
+    }
+    /// Keep the cursor geometry with its generation so boundary refinement can finish on the copper worker.
+    pub(super) fn request_shove(&mut self, edit: Command, layer: Option<String>, sizes: (i64, i64, i64), cursor: ShoveCursor) {
+        if self.request(edit, layer, sizes, false).is_ok()
+            && let Some(wanted) = &mut self.wanted
+        {
+            wanted.shove = Some(cursor);
+        }
+    }
+    /// A clamped preview belongs to the same validated edit that is promoted on release.
+    pub(super) fn shove_landing(&self) -> Option<&ShoveLanding> {
+        self.ready.as_ref()?.edit.shove_landing()
     }
     /// Revoke publication immediately; worker cancellation remains cooperative and never joins.
     pub(super) fn cancel(&mut self) {
@@ -211,7 +224,9 @@ impl Preparation {
                 }
                 let context = self.context.as_ref().ok_or("route source unavailable")?;
                 let wanted = self.wanted.as_ref().ok_or("route request canceled")?;
-                let job = if wanted.key.command == pcbcraft_engine::ADD_TRACKS {
+                let job = if let Some(cursor) = &wanted.shove {
+                    session.prepare_shove_cursor_with(context, &wanted.key.params, cursor.clone())
+                } else if wanted.key.command == pcbcraft_engine::ADD_TRACKS {
                     session.prepare_interactive_route_with(context, &wanted.key.params)
                 } else {
                     session.prepare_copper_edit_with(context, wanted.key.command, &wanted.key.params)

@@ -192,13 +192,15 @@ straight-only copper.
 Open **Layout › Route › Router Settings**. **Routing new tracks** sets the
 policy for new routes, and **Dragging existing tracks** independently sets how
 connected copper moves. **Highlight collisions** is the default for dragging.
-Grab a track with the mouse, or point at it and press **D**. When both ends of a straight
-segment touch pads or vias, dragging its middle adds bends while both contacts
-stay in place. The canvas dims surrounding geometry so you can follow the
-proposed path. Grabbing
-a member of a connected, same-layer track selection moves the selected segments
-together and stretches the attached legs. Segments that form a continuous
-forward bend can share a clearance envelope. When the selected policy blocks
+Grab a track with the mouse, or point at it and press **D**. On a horizontal,
+vertical or 45° run, ordinary corners can slide along the adjoining tracks.
+When a corner runs out of room or a pad or via holds an end, the preview can
+add a return bend that keeps the moved span under the pickup. As you move back,
+the preview rebuilds from the original copper, so an unnecessary bend disappears.
+An adjoining track drawn at another angle can keep its original direction at the
+far end. The canvas dims the surrounding board. Grabbing a member of a connected,
+same-layer selection moves the group together and reshapes its attached legs.
+Segments that form a continuous forward bend can share a clearance envelope. When the selected policy blocks
 a drop, the editor searches back along the drag for a verified position and
 eases the track back there. A drop with no room to move leaves the original
 copper in place.
@@ -260,7 +262,9 @@ turns. The solver can continue a previously displayed guide to the new cursor or
 change the incoming elbow.
 
 When a connected drag reaches another trace, Shove first tries sliding the
-struck trace's nearby legs along their existing directions. The motion comes
+struck trace's nearby legs along their existing directions. For parallel tracks
+it can calculate how far the neighbor needs to move from their widths and
+required spacing, including when a fixed track bounds the far side. The motion comes
 from the leg that hits the neighbor, so a follower pivot at the other end of a
 selection does not determine the push. A nearby trace can move in turn. Fixed
 contacts and clearance still govern the result, and Shove tries its ordinary

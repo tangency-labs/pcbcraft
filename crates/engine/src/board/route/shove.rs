@@ -202,6 +202,7 @@ struct Push {
     piece: usize,
     hit: usize,
     collision: [Point; 2],
+    lateral: Option<(usize, [Point; 2])>,
 }
 
 /// Source queue with the originating route-piece direction retained through a cascade.
@@ -214,6 +215,7 @@ struct Propagation<'a> {
     incoming: Option<Push>,
     contact_exemptions: Option<&'a BTreeSet<String>>,
     original_anchors: Option<&'a [Anchor]>,
+    drag_directions: Option<&'a [(Point, Point)]>,
     blocker: &'a mut Option<String>,
     stats: &'a mut ShoveStats,
     progress: &'a AtomicUsize,
@@ -285,15 +287,20 @@ impl Propagation<'_> {
                     *self.blocker = Some(object.name.clone());
                     return Ok(false);
                 }
+                let collision = [contour.core[0], contour.core[1]];
+                let direction = self.drag_directions.and_then(|directions| directions.get(piece).or_else(|| directions.last())).copied();
+                let (from, toward) = self.incoming.map(|push| (push.from, push.toward)).or(direction).unwrap_or((collision[0], collision[1]));
+                let order = self.incoming.map_or(piece, |push| push.piece);
                 if self.queue.insert(owner) {
-                    self.pushes.entry(owner).or_insert_with(|| {
-                        let collision = [contour.core[0], contour.core[1]];
-                        let mut push = self.incoming.unwrap_or(Push { from: collision[0], toward: collision[1], piece, hit: hit.second, collision });
-                        push.hit = hit.second;
-                        push.collision = collision;
-                        push
-                    });
+                    self.pushes.entry(owner).or_insert(Push { from, toward, piece: order, hit: hit.second, collision, lateral: None });
                     self.stats.queued_tracks += self.chains.units[&owner].members.len();
+                }
+                if (self.drag_directions.is_some() || self.original_anchors.is_some())
+                    && let Some(push) = self.pushes.get_mut(&owner)
+                    && push.lateral.is_none()
+                    && let Some(offsets) = local::parallel_offsets(contour, &object.contour, clearance, from, toward)
+                {
+                    push.lateral = Some((hit.second, offsets));
                 }
             }
             self.stats.maximum_queue = self.stats.maximum_queue.max(self.queue.iter().map(|i| self.chains.units[i].members.len()).sum());
@@ -837,6 +844,7 @@ impl<'a> Search<'a> {
                 incoming: None,
                 contact_exemptions: None,
                 original_anchors: None,
+                drag_directions: self.drag_directions.as_deref(),
                 blocker: &mut plan.blocker,
                 stats: &mut stats,
                 progress,
@@ -844,14 +852,6 @@ impl<'a> Search<'a> {
             }
             .enqueue(query, &route, nets, islands)
             .await?;
-        if let Some(directions) = &self.drag_directions {
-            for push in pushes.values_mut() {
-                if let Some(&(from, toward)) = directions.get(push.piece).or_else(|| directions.last()) {
-                    push.from = from;
-                    push.toward = toward;
-                }
-            }
-        }
         incomplete |= segment_count > MAX_TRACKS;
         let (mut corridor, reverse_displacements, displacement_flipped, displacement_posture, keep_bends) = match strategy {
             Cascade::Local => (None, false, request.flipped, request.posture, false),
@@ -1022,6 +1022,7 @@ impl<'a> Search<'a> {
                 incoming: Some(incoming),
                 contact_exemptions: contacts.as_ref(),
                 original_anchors: matches!(strategy, Cascade::Local).then_some(chain.anchors.as_slice()),
+                drag_directions: None,
                 blocker: &mut plan.blocker,
                 stats: &mut stats,
                 progress,
