@@ -14,8 +14,9 @@ use uuid::Uuid;
 
 /// Boundary vertices returned when the request gives no `max_points`.
 pub const DEFAULT_POINTS: usize = 16_384;
-/// Largest accepted `max_points`. An arc vertex serializes to roughly 120 bytes, so a full reply
-/// stays well inside the live MCP reply limit.
+/// Largest accepted `max_points`. This bounds the vertex list, not the complete reply: island
+/// bounds and the status diagnostics add to it, so the live dispatcher checks the whole frame and
+/// refuses one over its limit with `cap_exceeded`.
 pub const MAX_POINTS: usize = 65_536;
 
 /// What a geometry inspection returns: optional zone and region filters and a vertex budget.

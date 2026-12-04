@@ -260,6 +260,12 @@ together with it, and an island with more than 65,536 vertices never fits. Such
 islands can stay unreadable through this command even at the largest budget;
 `omitted_islands` counts them.
 
+`max_points` bounds the vertices, not the whole reply: island bounds and the
+status diagnostics add to it. The live editor checks the complete reply against
+its 16 MiB frame limit before sending it. An inspection over the limit is refused
+as `cap_exceeded` and changes nothing; lower `max_points` or narrow `zones` or
+`region` and ask again. Headless MCP replies have no frame limit.
+
 ## Holes in a zone outline
 
 Import preserves enclosed holes in a KiCad zone outline. The canvas shows their
