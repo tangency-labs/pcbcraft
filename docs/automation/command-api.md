@@ -12,8 +12,17 @@ The built-in Assistant requests the compact list to stay within its tool
 output limit and uses `describe_command` to get an individual command's full
 descriptor. Builds from before the `detail` option was added reject that
 argument, so omit it when requesting full descriptors from those builds. A
-second text part, also given as the result's `structuredContent`, reads
-`{"command_api_version": 1, "catalog_revision": "<64 hex digits>", "capabilities": ["command_api", "error_codes", "version_check", "deprecation_warnings"]}`.
+second text part reads
+`{"command_api_version": 1, "catalog_revision": "<64 hex digits>", "capabilities": ["command_api", "error_codes", "version_check", "deprecation_warnings"]}`,
+plus `scope` in a headless session. The result's `structuredContent` holds the
+same fields and the listed commands under `commands`, so a client that reads
+only `structuredContent` gets the same list as the first text part. Both lists
+honor `filter`, `detail`, and `allowed_only`. The `catalog_revision` covers the
+unfiltered catalog. A headless `describe_command`
+likewise returns `{"command": <descriptor>, "scope": "edit"}` as
+`structuredContent`; its first text part is the descriptor and its second
+`{"scope": "edit"}`. A live editor's `describe_command` returns the descriptor
+as text only.
 These are three separate things:
 
 - `command_api_version` is one number for the whole public command contract,
@@ -156,8 +165,9 @@ Marking a deprecation changes discovery and its catalog revision, not the
 command contract snapshot or the API version.
 
 A successful call that uses something deprecated still returns its ordinary
-result as the first MCP text part. A second text part, also given as
-`structuredContent`, carries `{"warnings": [...]}`. Each entry has `code`
+result as the first MCP text part. A second text part carries
+`{"warnings": [...]}`, and `structuredContent` carries
+`{"result": <the result>, "warnings": [...]}`. Each entry has `code`
 (`deprecated`), `command`, `parameter` (`null` for a whole command), `since`,
 `replacement` and a human-readable `message`. Passing a deprecated parameter
 explicitly counts as use even when its value is `null` and the command accepts

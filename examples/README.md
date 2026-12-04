@@ -8,6 +8,8 @@ The [two-transistor LED flasher](flasher.md) remains available as a second demo.
 Open [`sensor-node/project.json`](sensor-node/project.json) on desktop, or upload
 [`sensor-node.pc`](sensor-node.pc) in the browser. Both forms carry exact native
 symbol and footprint copies, so they open offline. Save a copy before editing.
+Both demos are also built into the app: choose them under **Example projects**
+on Home to open a fresh, unsaved copy that the first Save stores elsewhere.
 
 | References | Role | Package |
 | --- | --- | --- |
