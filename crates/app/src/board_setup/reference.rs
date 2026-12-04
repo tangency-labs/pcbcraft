@@ -633,7 +633,8 @@ fn show_review(ui: &mut Ui, review: &PlaneZoneReview, unit: units::Unit) {
 
 impl PcbApp {
     /// Submit only the visible review from this modal's board, revision and selected layer. An
-    /// error clears the prior review, not other drafts; Create is a normal shared Undo step.
+    /// error clears the prior review, not other drafts. Only a committed Create rebinds
+    /// the modal and invalidates revision-bound choices; confirming an existing zone does not.
     pub(super) fn reference_action(&mut self, ctx: &Context, edit: &mut Edit, action: Action) {
         let Some(board) = edit.board else { return };
         let generation = &mut edit.reference.generation;
@@ -666,10 +667,12 @@ impl PcbApp {
                     if let Some(error) = self.message.take() {
                         Some(error)
                     } else {
-                        let created = review.plan.existing_zone.is_none();
-                        self.refresh_setup_rule_context(edit);
+                        let changed = self.session.revision() != edit.source.revision;
+                        if changed {
+                            self.refresh_setup_rule_context(edit);
+                        }
                         edit.reference.generation.notice = Some(
-                            if created {
+                            if changed {
                                 "Zone outline created. Use the normal Pour copper controls to inspect the fill."
                             } else {
                                 "The reviewed zone already exists. No change made."

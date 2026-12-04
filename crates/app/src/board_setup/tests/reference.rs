@@ -579,7 +579,8 @@ fn named_plane_review_refuses_split_mixed_layer_and_confirms_exact_match_without
 }
 
 /// Named controls stage only the binding chosen by the user, and the modal's normal Apply
-/// makes one shared edit. Reopening, plain Apply, and Cancel do not reaffirm a split net.
+/// makes one shared edit. Reopening, plain Apply, and Cancel do not reaffirm a split net;
+/// confirming an existing plane zone on a different net must preserve the pending choice.
 #[test]
 fn named_split_reaffirmation_is_explicit_per_binding() {
     use pcbcraft_engine::board::reference_intent::{ReferenceBinding, ReferenceBindingState, ReferenceSide};
@@ -611,9 +612,14 @@ fn named_split_reaffirmation_is_explicit_per_binding() {
         app,
         SET_BOARD_SETUP,
         json!({"board":f.board,"setup":setup,"reference_intent":{
-        "plane_defaults":[{"layer":f.layers[1],"net":f.ground}],"profiles":[{"id":profile,"name":"Return",
+        "plane_defaults":[{"layer":f.layers[1],"net":f.ground},{"layer":f.layers[2],"net":f.supply}],"profiles":[{"id":profile,"name":"Return",
         "signals":[{"signal_layer":f.layers[0],"below":{"layer":f.layers[1],"net":f.ground}}]}]}}),
     );
+    let generation_args = |revision| json!({"board":f.board,"layer":f.layers[2],"expected_revision":revision});
+    let mut create = generation_args(h.state().session.revision());
+    create["acceptance"] = rpc(&mut h, PREVIEW_PLANE_ZONE, create.clone()).unwrap()["acceptance"].clone();
+    let created = rpc(&mut h, APPLY_PLANE_ZONE, create).unwrap();
+    assert_eq!(created["created"], true);
     assert_eq!(binding_states(&h), (ReferenceBindingState::Ready, ReferenceBindingState::Ready));
     run(h.state_mut(), pcbcraft_engine::DELETE_WIRE, json!({"wire":old_wire}));
     h.run();
@@ -622,6 +628,13 @@ fn named_split_reaffirmation_is_explicit_per_binding() {
     let revision = h.state().session.revision();
     let split_bytes = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     let reaffirm = format!("{REF}:default:{}:reaffirm", f.layers[1]);
+    let mut confirm = generation_args(revision);
+    let review = rpc(&mut h, PREVIEW_PLANE_ZONE, confirm.clone()).unwrap();
+    assert_eq!(review["plan"]["existing_zone"], created["zone"]);
+    confirm["acceptance"] = review["acceptance"].clone();
+    let result = rpc(&mut h, APPLY_PLANE_ZONE, confirm).unwrap();
+    assert_eq!(result["created"], false);
+    assert_eq!(result["zone"], created["zone"]);
     open(&mut h);
     select(&mut h, &format!("{REF}:default:layer"), f.layers[1]);
     named(&mut h, "button:Apply board setup");
@@ -635,6 +648,20 @@ fn named_split_reaffirmation_is_explicit_per_binding() {
     open(&mut h);
     select(&mut h, &format!("{REF}:default:layer"), f.layers[1]);
     named(&mut h, &reaffirm);
+    let pending = "Reaffirmation pending. Apply board setup to save it.";
+    h.get_by_label(pending);
+    named(&mut h, &format!("{REF}:tab:generate"));
+    select(&mut h, &format!("{REF}:generate:layer"), f.layers[2]);
+    named(&mut h, &format!("{REF}:generate:preview"));
+    h.get_by_label("Confirm existing zone");
+    named(&mut h, &format!("{REF}:generate:create"));
+    h.get_by_label("The reviewed zone already exists. No change made.");
+    assert!(handles(&mut h, &format!("{REF}:generate:create")).is_empty());
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), split_bytes);
+    assert_eq!(binding_states(&h), split);
+    named(&mut h, &format!("{REF}:tab:defaults"));
+    h.get_by_label(pending);
     named(&mut h, "button:Apply board setup");
     assert_eq!(h.state().session.revision(), revision + 1);
     assert_eq!(binding_states(&h), (ReferenceBindingState::Ready, ReferenceBindingState::Split));
