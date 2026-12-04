@@ -1206,9 +1206,12 @@ fn excluded_at(
         .filter_map(|(footprint, _)| excluded_row(filters.footprints, "footprints", footprint.locked, filters))
         .collect();
     let all = crate::board_tracks::Kinds::ALL;
+    // As selection does, vias are reachable only while some copper layer is shown.
+    let vias_visible = project.layers().iter().any(|layer| layer.purpose == LayerPurpose::Copper && !hidden.contains(&layer.id.to_string()));
     for id in crate::board_tracks::copper_choices(pointer, camera, rect, project, hidden, all, state.active_layer.as_deref()) {
         let via = project.vias().binary_search_by_key(&id, |via| via.id).ok().and_then(|index| project.vias().get(index));
         let row = match via {
+            Some(_) if !vias_visible => None,
             Some(via) => excluded_row(filters.vias, "vias", via.locked, filters),
             None => {
                 let track = project.tracks().binary_search_by_key(&id, |track| track.id).ok().and_then(|index| project.tracks().get(index));

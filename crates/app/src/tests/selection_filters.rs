@@ -840,6 +840,40 @@ fn board_clicks_on_locked_or_all_filtered_objects_say_so() {
     assert!(shows_hint(&h, "Every selection filter is off"));
 }
 
+/// With every copper layer hidden a via cannot be selected whatever the filters say, so with
+/// Vias off a click on it names no filter; with a copper layer shown again it names Vias.
+#[test]
+fn a_via_behind_hidden_copper_is_not_blamed_on_the_vias_filter() {
+    let mut h = board_fixture();
+    let copper: Vec<String> = h
+        .state()
+        .session
+        .project()
+        .and_then(|p| p.boards().next())
+        .map(|board| {
+            board
+                .layers()
+                .iter()
+                .filter(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper)
+                .map(|layer| layer.id.to_string())
+                .collect()
+        })
+        .unwrap();
+    assert_eq!(copper.len(), 2);
+    h.state_mut().views.active.board.hidden_layers.extend(copper.iter().cloned());
+    h.run();
+    let via = at(&h, 10, 0);
+    click_canvas_at(&mut h, via);
+    assert!(h.state().views.active.board.tracks.selected.is_empty(), "hidden copper blocks the via with Vias on");
+    click(&mut h, "Select vias");
+    click_canvas_at(&mut h, via);
+    assert!(!shows_any_hint(&h), "Reset filters could not make the via selectable: {:?}", h.state().views.active.board.filter_hint);
+    h.state_mut().views.active.board.hidden_layers.remove(&copper[0]);
+    h.run();
+    click_canvas_at(&mut h, via);
+    assert!(shows_hint(&h, "Selection filters exclude vias"));
+}
+
 /// The first of `points` where a plain click with every filter on picks something `picked` sees.
 fn first_picked(h: &mut Harness<'static, PcbApp>, points: impl IntoIterator<Item = egui::Pos2>, picked: impl Fn(&PcbApp) -> bool) -> egui::Pos2 {
     for point in points {
