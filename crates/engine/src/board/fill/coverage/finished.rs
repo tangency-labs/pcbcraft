@@ -10,6 +10,8 @@ use crate::board::{
 use pcbcraft_geometry::planar::TOLERANCE_NM;
 use std::{cell::OnceCell, collections::BTreeMap, sync::Arc};
 
+#[cfg(test)]
+mod tests;
 pub(in crate::board) mod transition;
 
 /// Share the current fill's preparation, or prepare/capture the same ordinary geometry on the
@@ -203,7 +205,7 @@ fn prove(
         return budget.sample();
     }
     budget.sample()?;
-    let (ordinary, ordinary_complete) = match ordinary_candidates(geometry, bounds(&inside)?, reference.layer, track, budget) {
+    let (mut ordinary, ordinary_complete) = match ordinary_candidates(geometry, bounds(&inside)?, reference.layer, track, budget) {
         Ok(nodes) => (nodes, true),
         // Do not use an arbitrary prefix of ordinary copper. The deferred regions were
         // already admitted by the scan budget and can use the remaining Boolean budget.
@@ -223,6 +225,8 @@ fn prove(
     // Use only accepted singleton material. A circular operand (or a circular edge in its
     // ownership proof) cannot contribute, but may turn out not to be needed. Keep the bounds
     // of the attempted contributor, not the bounds of an arc elsewhere in its contact group.
+    // Keep node identities in candidate order so a contributor proved irrelevant here also
+    // stays out of advisory attribution.
     let mut unresolved = Vec::new();
     for &node in &ordinary {
         if inside.is_empty() {
@@ -239,7 +243,7 @@ fn prove(
         match operand {
             Ok(Some(material)) => inside = budget.boolean(&inside, &material, Operation::Difference)?,
             Ok(None) => (),
-            Err(Stop::UnsupportedCircularContour) => unresolved.push(envelope),
+            Err(Stop::UnsupportedCircularContour) => unresolved.push((node, envelope)),
             Err(error) => return Err(error),
         }
     }
@@ -256,13 +260,20 @@ fn prove(
         return Err(Stop::WorkLimit);
     }
     if !unresolved.is_empty() && !inside.is_empty() {
-        let residual = bounds(&inside)?;
-        for envelope in unresolved {
+        // A single enclosing box may include supported copper between separate gaps.
+        // Require clearance from each actual residual piece, using the proof scan budget.
+        for piece in inside.islands() {
             budget.sample()?;
-            if near(residual, envelope) {
-                return Err(Stop::UnsupportedCircularContour);
+            let residual = bounds(&piece)?;
+            for &(_, envelope) in &unresolved {
+                budget.scan()?;
+                if near(residual, envelope) {
+                    return Err(Stop::UnsupportedCircularContour);
+                }
             }
         }
+        let mut irrelevant = unresolved.into_iter().map(|(node, _)| node).peekable();
+        ordinary.retain(|node| irrelevant.next_if_eq(node).is_none());
     }
     report.state = if inside.is_empty() && !any_physical_deficit { State::Covered } else { State::Uncovered };
     if !inside.is_empty() {

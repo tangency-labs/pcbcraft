@@ -4,6 +4,9 @@ use crate::board::{clearance::ObjectKind, track::Via};
 use pcbcraft_geometry::planar::TOLERANCE_NM;
 use std::collections::BTreeSet;
 
+#[cfg(test)]
+mod tests;
+
 /// Failure to admit this scoped model is distinct from inability to calculate it.
 pub(in crate::board) enum Failure {
     Unsupported(String),
@@ -247,9 +250,14 @@ impl<'a> LocalMaterial<'a> {
             if result.is_empty() {
                 return Ok(result);
             }
-            if near(envelope, hole.bounds()) {
+            let hole_bounds = hole.bounds();
+            if near(envelope, hole_bounds) {
                 budget.scan()?;
-                result = budget.boolean(&result, &contour_region(hole)?, Operation::Difference)?;
+                // A clearance void can already exclude the whole bore. Only a proved
+                // exclusion skips the exact cut, which may split the island far from the via.
+                if result.may_intersect_box(hole_bounds).map_err(geometry_error)? {
+                    result = budget.boolean(&result, &contour_region(hole)?, Operation::Difference)?;
+                }
             }
         }
         for opening in self.geometry.mechanical_candidates(envelope, &[layer], cuts::BOUND_RESERVE_NM) {
