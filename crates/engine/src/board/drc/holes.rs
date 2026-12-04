@@ -60,8 +60,8 @@ pub(super) fn board_holes(view: BoardView<'_>, rules: &HoleSpacing) -> Vec<Hole>
     view.footprints().flat_map(|footprint| footprint_holes(&footprint).collect::<Vec<_>>()).collect()
 }
 
-/// A resumable drill-spacing pass. Each step inspects a bounded number of holes against their
-/// local neighbours; a pass with both rules unset finishes on its first step with no findings.
+/// A resumable drill-spacing pass. Each step does a bounded number of candidate queries and
+/// measurements against each hole's local neighbours; a pass with both rules unset finishes on its first step with no findings.
 pub(super) struct HoleCheck {
     holes: Vec<Hole>,
     tree: Tree,
@@ -70,7 +70,12 @@ pub(super) struct HoleCheck {
     copper_layers: Vec<Uuid>,
     /// Copper items of each hole's own object (via land, pad lands and barrels), by name.
     owners: HashMap<String, Vec<usize>>,
+    /// The hole being inspected; holes before it are finished.
     next: usize,
+    /// The open candidate list of hole `next`, when a step stopped inside it.
+    cursor: Option<Cursor>,
+    /// Hole `next` has finished its hole-to-hole pass and needs its hole-to-copper pass.
+    copper_next: bool,
 }
 
 impl HoleCheck {
@@ -95,7 +100,7 @@ impl HoleCheck {
             copper_layers =
                 view.layers().into_iter().filter(|layer| layer.purpose == crate::board::setup::LayerPurpose::Copper).map(|layer| layer.id).collect();
         }
-        Self { holes, tree, hole_to_hole, hole_to_copper, copper_layers, owners, next: 0 }
+        Self { holes, tree, hole_to_hole, hole_to_copper, copper_layers, owners, next: 0, cursor: None, copper_next: false }
     }
 
     /// Holes this pass inspects, for progress reporting.
@@ -108,74 +113,122 @@ impl HoleCheck {
         self.next
     }
 
-    /// Inspect up to `budget` further holes, returning true once every hole has been inspected.
+    /// Spend up to `budget` work units, returning true once every hole has been inspected.
+    /// A unit is one candidate query or one candidate measurement, so a wide rule window is
+    /// split across steps: the open candidate list, its offset and the nearest copper found
+    /// so far carry over, and each finding is pushed exactly once. A zero budget does no work.
     pub(super) fn step(&mut self, geometry: &BoardGeometry, budget: usize, found: &mut Findings) -> bool {
-        let end = self.next.saturating_add(budget).min(self.holes.len());
-        for index in self.next..end {
-            if let Some(limit) = self.hole_to_hole {
-                self.check_hole_pairs(index, limit, found);
-            }
-            if let Some(limit) = self.hole_to_copper {
-                self.check_hole_copper(index, limit, geometry, found);
-            }
-        }
-        self.next = end;
-        end == self.holes.len()
-    }
-
-    /// Report each later hole closer than `limit` to hole `index`, so every pair is visited
-    /// once. Overlapping or touching holes always violate, even with a zero limit; holes of
-    /// the same object are never compared.
-    fn check_hole_pairs(&self, index: usize, limit: i64, found: &mut Findings) {
-        let hole = &self.holes[index];
-        for other in self.tree.candidates(hole.contour.bounds(), limit as f64) {
-            let near = &self.holes[other];
-            if other <= index || near.name == hole.name {
-                continue;
-            }
-            let gap = hole.contour.gap(&near.contour);
-            if violates(gap, limit) {
-                let message = if gap <= 0. {
-                    format!("Drilled holes overlap or touch; distance {} is below the {} rule", mm(0.), mm(limit as f64))
+        let mut remaining = budget;
+        while self.next < self.holes.len() && remaining > 0 {
+            let mut cursor = match self.cursor.take() {
+                Some(cursor) => cursor,
+                None => {
+                    remaining -= 1;
+                    self.open(self.next, self.copper_next || self.hole_to_hole.is_none(), geometry)
+                }
+            };
+            let take = remaining.min(cursor.candidates.len() - cursor.offset);
+            for &candidate in &cursor.candidates[cursor.offset..cursor.offset + take] {
+                if cursor.copper {
+                    self.measure_copper(self.next, candidate, geometry, &mut cursor.nearest);
                 } else {
-                    format!("Hole-to-hole distance {} is below the {} rule", mm(gap), mm(limit as f64))
-                };
-                found.push(violation(Kind::HoleToHole, message, (&hole.name, &hole.contour), (&near.name, &near.contour)));
+                    self.measure_pair(self.next, candidate, found);
+                }
             }
+            cursor.offset += take;
+            remaining -= take;
+            if cursor.offset < cursor.candidates.len() {
+                self.cursor = Some(cursor);
+                break;
+            }
+            if cursor.copper {
+                self.report_copper(self.next, cursor.nearest, geometry, found);
+            }
+            if !cursor.copper && self.hole_to_copper.is_some() {
+                self.copper_next = true;
+            } else {
+                self.next += 1;
+                self.copper_next = false;
+            }
+        }
+        self.next == self.holes.len()
+    }
+
+    /// Query the candidates of hole `index` for one rule. Without a rule the list is empty.
+    fn open(&self, index: usize, copper: bool, geometry: &BoardGeometry) -> Cursor {
+        let bounds = self.holes[index].contour.bounds();
+        let candidates = match (copper, self.hole_to_hole, self.hole_to_copper) {
+            (false, Some(limit), _) => self.tree.candidates(bounds, limit as f64),
+            (true, _, Some(limit)) => geometry.candidates_near(bounds, limit as f64, &self.copper_layers),
+            _ => Vec::new(),
+        };
+        Cursor { copper, candidates, offset: 0, nearest: BTreeMap::new() }
+    }
+
+    /// Report candidate `other` if it is a later hole closer than the hole-to-hole limit to
+    /// hole `index`, so every pair is visited once. Overlapping or touching holes always
+    /// violate, even with a zero limit; holes of the same object are never compared.
+    fn measure_pair(&self, index: usize, other: usize, found: &mut Findings) {
+        let (hole, near) = (&self.holes[index], &self.holes[other]);
+        let Some(limit) = self.hole_to_hole else { return };
+        if other <= index || near.name == hole.name {
+            return;
+        }
+        let gap = hole.contour.gap(&near.contour);
+        if violates(gap, limit) {
+            let message = if gap <= 0. {
+                format!("Drilled holes overlap or touch; distance {} is below the {} rule", mm(0.), mm(limit as f64))
+            } else {
+                format!("Hole-to-hole distance {} is below the {} rule", mm(gap), mm(limit as f64))
+            };
+            found.push(violation(Kind::HoleToHole, message, (&hole.name, &hole.contour), (&near.name, &near.contour)));
         }
     }
 
-    /// Report copper of another net, or of no net, closer than `limit` to hole `index` on any
-    /// copper layer. The hole's own lands and barrel, and copper on the same physical island
-    /// or the same single resolved net as them, are excluded. Each copper object is reported
-    /// once per hole, at its nearest land.
-    fn check_hole_copper(&self, index: usize, limit: i64, geometry: &BoardGeometry, found: &mut Findings) {
+    /// Record copper candidate `candidate` in `nearest` when it is of another net, or of no
+    /// net, and closer than the hole-to-copper limit to hole `index`. The hole's own lands and
+    /// barrel, and copper on the same physical island or the same single resolved net as
+    /// them, are excluded. Only the nearest land of each copper object is kept.
+    fn measure_copper(&self, index: usize, candidate: usize, geometry: &BoardGeometry, nearest: &mut BTreeMap<String, (f64, usize)>) {
         let hole = &self.holes[index];
+        let Some(limit) = self.hole_to_copper else { return };
         let owners = self.owners.get(&hole.name).map_or(&[][..], Vec::as_slice);
-        let mut nearest = BTreeMap::<&str, (f64, usize)>::new();
-        for candidate in geometry.candidates_near(hole.contour.bounds(), limit as f64, &self.copper_layers) {
-            let item = &geometry.items[candidate];
-            if item.mechanical
-                || !matches!(item.kind, ObjectKind::Pad | ObjectKind::Track | ObjectKind::Via)
-                || item.name == hole.name
-                || owners.iter().any(|&owner| same_net(&geometry.items[owner], item))
-            {
-                continue;
-            }
-            let gap = hole.contour.clearance_gap(&item.contour, hole.contour.gap(&item.contour), limit as f64);
-            if violates(gap, limit) && nearest.get(item.name.as_str()).is_none_or(|(best, _)| gap < *best) {
-                nearest.insert(&item.name, (gap, candidate));
-            }
+        let item = &geometry.items[candidate];
+        if item.mechanical
+            || !matches!(item.kind, ObjectKind::Pad | ObjectKind::Track | ObjectKind::Via)
+            || item.name == hole.name
+            || owners.iter().any(|&owner| same_net(&geometry.items[owner], item))
+        {
+            return;
         }
+        let gap = hole.contour.clearance_gap(&item.contour, hole.contour.gap(&item.contour), limit as f64);
+        if violates(gap, limit) && nearest.get(item.name.as_str()).is_none_or(|(best, _)| gap < *best) {
+            nearest.insert(item.name.clone(), (gap, candidate));
+        }
+    }
+
+    /// Push one hole-to-copper finding per copper object recorded for hole `index`.
+    fn report_copper(&self, index: usize, nearest: BTreeMap<String, (f64, usize)>, geometry: &BoardGeometry, found: &mut Findings) {
+        let hole = &self.holes[index];
+        let limit = self.hole_to_copper.unwrap_or_default();
         for (name, (gap, candidate)) in nearest {
             let message = if gap <= 0. {
                 format!("Drilled hole touches copper of another net; distance {} is below the {} rule", mm(0.), mm(limit as f64))
             } else {
                 format!("Hole-to-copper distance {} is below the {} rule", mm(gap), mm(limit as f64))
             };
-            found.push(violation(Kind::HoleToCopper, message, (&hole.name, &hole.contour), (name, &geometry.items[candidate].contour)));
+            found.push(violation(Kind::HoleToCopper, message, (&hole.name, &hole.contour), (&name, &geometry.items[candidate].contour)));
         }
     }
+}
+
+/// One rule's candidate list for the hole being inspected, resumable across steps.
+struct Cursor {
+    copper: bool,
+    candidates: Vec<usize>,
+    offset: usize,
+    /// Nearest violating land per copper object, by name; used only when `copper`.
+    nearest: BTreeMap<String, (f64, usize)>,
 }
 
 /// A strict minimum: equality passes, while contact or overlap fails even at a zero limit.

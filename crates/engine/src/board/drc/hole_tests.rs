@@ -230,6 +230,42 @@ fn resumable_hole_findings_match_the_synchronous_check() {
     }
 }
 
+/// A wide rule window is split inside one hole's candidate list: a one-unit budget takes more
+/// steps than there are holes and still yields exactly the findings of one large step.
+#[test]
+fn hole_steps_split_wide_candidate_windows_without_losing_findings() {
+    let mut s = four_layers();
+    let layer = inner_layer(&s);
+    for row in 0..3 {
+        for column in 0..4 {
+            via(&mut s, 10 * MM + column * MM, 10 * MM + row * MM);
+        }
+    }
+    track(&mut s, layer, (9 * MM, 10 * MM + 500_000), (15 * MM, 10 * MM + 500_000));
+    track(&mut s, layer, (9 * MM, 11 * MM + 500_000), (15 * MM, 11 * MM + 500_000));
+    let spacing = crate::board::rules::HoleSpacing { hole_to_hole_nm: Some(20 * MM), hole_to_copper_nm: Some(20 * MM) };
+    let run = |budget: usize| {
+        let view = view(&s);
+        let geometry = crate::board::clearance::BoardGeometry::try_with_arcs(view).unwrap();
+        let mut check = holes::HoleCheck::new(view, &geometry, holes::board_holes(view, &spacing), &spacing);
+        let (mut found, mut steps) = (Findings::default(), 1);
+        while !check.step(&geometry, budget, &mut found) {
+            steps += 1;
+            assert!(steps < 100_000);
+        }
+        (found.listed.into_values().collect::<Vec<_>>(), found.counts, found.total, steps, check.len())
+    };
+    let (expected, counts, total, one_step, holes) = run(usize::MAX);
+    assert_eq!(one_step, 1);
+    assert_eq!(counts.get(&Kind::HoleToHole), Some(&(12 * 11 / 2)));
+    assert!(counts.get(&Kind::HoleToCopper).is_some_and(|&count| count >= 12), "{counts:?}");
+    for budget in [1, 2, 5] {
+        let (listed, split_counts, split_total, steps, _) = run(budget);
+        assert!(steps > holes * 2, "budget={budget} steps={steps}");
+        assert_eq!((listed, split_counts, split_total), (expected.clone(), counts.clone(), total), "budget={budget}");
+    }
+}
+
 /// Timing diagnostic for the added cost on a saved command-generated fixture. Set
 /// `PCB_HOLE_FIXTURE` to an uncompressed fixture JSON and `PCB_HOLE_ITERATIONS` (default 5).
 #[test]
