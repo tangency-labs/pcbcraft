@@ -309,6 +309,9 @@ pub struct CopperPresentation {
     /// Intent membership index behind each routed object's entry in `names`, so a caller can
     /// look up the persistent net of the same island without re-resolving it.
     pub(crate) routed_members: BTreeMap<Uuid, usize>,
+    /// The membership table that indexed `routed_members` when it was the accepted persistent
+    /// memberships; `None` when board intent was empty and indices are raw net indices.
+    pub(crate) accepted_intent: Option<super::via_nets::Memberships>,
 }
 
 /// Why routed copper in a [`CopperPresentation`] has no single resolved display net.
@@ -446,6 +449,7 @@ impl<'a> BoardView<'a> {
         let join_pads = vias.iter().any(|v| v.net_assignment.is_some());
         let physical_representatives = join_pads.then(|| members.iter().map(|nodes| nodes.first().copied()).collect::<Vec<_>>());
         let members = if join_pads { with_logical_pad_contacts(&lands, &copper, members, &DirectPadTies::capture(self)) } else { members };
+        let intent_is_accepted = include_ids || self.project().board_intent_is_accepted();
         let intent = if include_ids { self.project().accepted_net_memberships() } else { self.project().board_intent_memberships() };
         let intrinsic = super::via_nets::node_membership_with_arcs(self.project(), items, &intent);
         let mut gaps = vec![None; members.len()];
@@ -516,7 +520,8 @@ impl<'a> BoardView<'a> {
         } else {
             Vec::new()
         };
-        Ok(CopperPresentation { copper, names: nets, net_memberships, net_ids, net_gaps, routed_members })
+        let accepted_intent = intent_is_accepted.then_some(intent);
+        Ok(CopperPresentation { copper, names: nets, net_memberships, net_ids, net_gaps, routed_members, accepted_intent })
     }
 }
 

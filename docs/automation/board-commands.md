@@ -200,8 +200,11 @@ from the same copper islands that resolve via nets, computed once per board:
 
 - `net`: the island's display net name, or null.
 - `net_id`: the UUID of the active persistent net behind that same name, for
-  persistent targets and `nets.*` commands; null when `net` is null or the net
-  has not been promoted to a persistent identity (see `net_registry`).
+  persistent targets and `nets.*` commands. It comes from the membership that
+  named `net`, and must have the same registry name. It is null when `net` is
+  null, when the net has no single active persistent identity (see
+  `net_registry`), and for board-local nets such as those from KiCad import,
+  which have none; it never names a different net.
 - `net_status`: `resolved` when `net` is set; `none` when the island reaches no
   net (floating copper, or pads without a net); `conflict` when the island's pads,
   board assignments or via targets name two or more nets (a short, which
