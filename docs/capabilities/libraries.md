@@ -173,7 +173,10 @@ changes nothing and works in headless, read-only and live MCP sessions; see
 `library.prepare_model_import` reads one STEP file sent as base64 (at most
 8 MiB) with its name, license, redistribution and source, and returns a
 validated model record and the asset path and SHA-256 for a native library,
-without writing files. It runs in headless MCP; see
+without writing files. It runs in headless MCP. In the desktop app,
+`app.library_import_model` imports a STEP file of up to 64 MiB by path into a
+writable native library on a worker thread, and the model then appears in
+`library.search` as a `model` item; see
 [importing a 3D model](../libraries/native-library-sources.md#importing-a-3d-model).
 
 [Lifecycle assertions](../libraries/native-library-sources.md#lifecycle-assertions) are separate

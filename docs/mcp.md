@@ -319,7 +319,11 @@ and changes nothing; see
 `library.prepare_model_import` prepares a 3D model record and its asset
 identity from STEP bytes sent as `step_base64` (at most 8 MiB decoded). It
 keeps its reply with `inspect:false`, never echoes the bytes and writes nothing.
-It is headless only; an open editor refuses it as `unavailable`; see
+It is headless only; an open editor refuses it as `unavailable` and names the
+window command `app.library_import_model`, which imports a file of up to 64 MiB
+by path, publishes it to a writable library on a worker thread and reports the
+result in `library_editors.notice`. Headless MCP answers that command with
+`needs_live_editor`; see
 [importing a 3D model](libraries/native-library-sources.md#importing-a-3d-model).
 
 It also lists presentation commands, marked `"scope": "window"`, which run through

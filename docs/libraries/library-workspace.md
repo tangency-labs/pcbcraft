@@ -20,6 +20,13 @@ type, colors, spacing and interaction states define the visual treatment.
 | Browser lifecycle | One-time folder or bundle reads under native limits; remember names without disk handles or contents; reload shows Needs reopening and supplies no items until reopened. Remove forgets the entry; Delete is unavailable. |
 | Shared state | Per-pane browsing state and existing view placement/lifecycle. Live MCP can choose and inspect Library. Browsing and source changes preserve project bytes, revision, dirty state and undo history. |
 
+3D model import (#86) is a host command with no form yet:
+`app.library_import_model` imports a `.step`/`.stp` file by path into a
+registered writable folder library. The read, the STEP check and the write run on
+the same publication worker as Publish, so the editor loop never reads the file,
+and its result appears in the library notice and `library_editors.publication`.
+See [importing a 3D model](native-library-sources.md#importing-a-3d-model).
+
 The mockups also illustrate later work. New library, New symbol, New footprint,
 New generic part, Edit, Edit copy and the part form belong to #308/#309. Category/Package/Manufacturer/Value filtering and Compare to
 #311; update availability and adoption to #312. Descriptive part metadata

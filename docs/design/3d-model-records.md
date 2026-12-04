@@ -3,8 +3,10 @@
 **Status: proposed contract, partly implemented.** The engine reads, validates
 and canonically writes `pcbcraft-model/1` records, and native library folders and
 bundles load them from `models/*.json` as their own item kind (`model` in
-`library.search`). Nothing reads geometry bytes yet, and no part binding, project
-pin, panel or saved project uses a model record. This page settles the
+`library.search`). Model import reads a STEP file, checks every solid, and
+publishes the record with its asset `models/assets/<sha256>.step`
+(`library.prepare_model_import`, `app.library_import_model`). No part binding,
+project pin, panel or saved project uses a model record yet. This page settles the
 shared contract for [#86](https://github.com/tangency-labs/pcbcraft/issues/86)
 so that later slices can build on it: the standalone 3D view, STEP export, the
 board solid and `board/1` for the Craft bridge
@@ -366,6 +368,8 @@ height stands in for a missing model in a mechanical output.
 4. Binding authoring end to end: the `pcbcraft-part/7` codec and the package
    model control, so a binding can be set, saved and reopened. Parts without a
    binding keep saving as format 6.
-5. Model import through a shared command.
+5. Model import through a shared command (implemented: `library.prepare_model_import`
+   prepares inline STEP of up to 8 MiB without writing, and the desktop's
+   `app.library_import_model` imports up to 64 MiB by path and publishes it).
 
 The 3D view, STEP export and `board/1` follow from these.
