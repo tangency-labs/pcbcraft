@@ -98,6 +98,29 @@ isn't on your PATH, set its command to the full path of the binary in
 `target/debug`. Close the setup dialog before editing. The copied configuration
 grants access to this window until you disable the connection or close the app.
 
+The editor answers most requests within two seconds. Work it runs on a background
+worker while the window keeps responding gets up to ten minutes: `pcb.check_design`,
+prepared copper edits, `pcb.apply_footprint_revision` and `schematic.complete_packages`.
+The copied configuration passes `--wait 630`, so the client outlasts that wait. If such a job
+has not started applying its result when the wait ends, the reply is `cancelled` with the wait
+in `details.wait_s`, and nothing changed. A job that was already applying its result when the
+wait ended is allowed to finish, so a later `no_reply` from the client does not mean nothing
+changed: inspect the project before retrying. Any other request that runs out of time closes
+without a reply, which the client reports as `no_reply`, because it may already have run.
+When you start the bridge yourself, with `--connect` or `--connection-file`, pass
+`--wait 630` too: with a shorter wait, a long design check can end in `no_reply` before the
+editor answers.
+
+Large Board Setup Preview and Apply requests work with an updated native editor and
+CLI. The CLI switches automatically when the complete request does not fit the
+legacy 64 KiB first frame. For these requests, pass `inspect: false` and inspect
+separately after Apply. The editor authenticates the small first frame before
+accepting a body of at most 16 MiB, with one large Setup request in progress per
+app. Preview and Apply still use their ordinary revision and review-token
+checks, and Apply is one Undo step. Older editors refuse this transfer; use an
+updated editor or a headless session. The CLI never retries an edit after a lost
+reply.
+
 ### Start a local connection from the command line
 
 For a script that needs the desktop editor, reserve a new connection file path
@@ -150,9 +173,12 @@ the selected symbol origins, net-label anchors and wire vertices, snapped so gri
 points stay on the grid; mirroring twice on the same axis restores the group. An
 empty selection, an unknown ID or an item on another sheet is refused unchanged.
 
-`schematic.set_symbol_fields` applies reference, value and optional `rotation`,
-`x_nm` and `y_nm` together as one revision-checked undo step, matching the schematic
-Properties inspector. Omitted placement fields retain their values. Coordinates
+`schematic.set_symbol_fields` applies `reference`, `value`, `rotation`, `x_nm`
+and `y_nm` together as one revision-checked undo step, matching the schematic
+Properties inspector. Each is optional and an omitted one retains its value, so
+`{symbol, value, expected_revision}` changes only the value. A request that names
+none of `reference`, `value`, `designator_locked`, `metadata`, `field_layout`,
+`rotation`, `x_nm` or `y_nm` is refused with `invalid_params`. Coordinates
 are integer nanometres; GUI unit suffixes are converted before the same command
 validation runs. Position changes retain attached wires and use the ordinary
 exact-contact rules, with optional `auto_heal`. A failed field or contact check
@@ -209,15 +235,35 @@ dialog is open, otherwise `{"kind", "title", "window", "dismiss"}`: a stable
 snake_case `kind` (such as `rename_project`, `preferences` or `save_as`), the
 dialog's `title` when it is fixed, the `window` ID (as in `windows[].id`) that
 draws it, and `dismiss`, a named UI target that cancels or closes the dialog
-without applying it. `title` and `dismiss` are omitted for dialogs that have none;
-`dismiss` exists only while the dialog is drawn. A command refused while the
+without applying it. `title` is omitted for dialogs whose heading depends on their
+state. Every dialog reports `dismiss` except `add_library`, an anchored action menu
+that Escape (`ui.key`) or a click outside closes, and `kicad_import` while it loads:
+UI input waits for the file job, so that report gives `abandon_operation`, the
+`file.operation.id` to pass to `file.abandon` instead. The target exists only while
+the dialog is drawn; the completed and failed import reports name
+`file:import:kicad:close`. Simple app-owned dialogs, such as Rename Project, About, the paste
+options, Rules, Board Rules and Board setup, name their buttons
+`dialog:<kind>:<action>` (for example `dialog:rename_project:cancel` and
+`dialog:rename_project:ok`) beside the generic `button:<label>` names. Dialogs bound
+to a view, sheet, board object or library document report their own scoped Cancel,
+such as `sheet_edit:<view>:<command>:<sheet>:cancel`, `routing_size:<view>:width:cancel`
+or `pin_remap:<document>:cancel`, so the target is unique while it is drawn. A few
+dismiss targets do more than close: `copper_pour`'s cancels the running pour and
+removes derived copper until the next explicit pour, as **Remove Pours** does
+(outlines, revision and history are unchanged),
+`board_color` and `agent` return to the Rules or Preferences dialog they came from,
+and `library_pin_table` reports `pin_table:<document>:discard` while its
+discard question replaces the footer. The Add agent form keeps its fields and Save
+disabled for automated input; only its Cancel accepts it. A command refused while the
 editor is held fails with `unavailable`, a message naming the blocker and
 `details.blocker`: `dialog` (with `details.dialog`, the same object as
 inspection), `file_operation` or `project_action` (a save decision or project
 close in progress). A refusal for another reason that comes first, such as an
 inline text edit in progress, has its own message and no `details.blocker`, even
 while a dialog is open. To recover from a dialog, `ui.click` its `dismiss` target, or
-find the dialog's controls with `ui.handles` for `window`, then retry the command.
+find the dialog's controls with `ui.handles` for `window`, then retry the command. The
+refusal for the Add library menu says to press Escape in its window, and the refusal
+for a loading import names `file.abandon` with its operation ID.
 Its `file` object gives
 the open project's saved `location` (`path` and `format`), the
 running `operation` (`id`, `kind` and known `destination`) and the `last`

@@ -1247,6 +1247,91 @@ fn rotated_rectangular_and_obround_pad_fallbacks_retain_geometry() {
     }
 }
 
+/// Windowed paste at a non-right-angle placement: each opening is written separately on the
+/// mounting paste layer only. The rectangle becomes one filled region with its exact placed
+/// corners and the oval one round-ended stroke; nothing is flashed for the full land, and the
+/// openings follow a flip to the bottom paste layer. Positions are checked against the pad
+/// centre in output coordinates (Y up), not only against the engine's resolved openings.
+#[test]
+fn windowed_paste_at_a_non_right_angle_writes_separate_regions_and_strokes() {
+    use crate::board::{
+        definition::{WINDOWED_PASTE_FORMAT, basic_components},
+        padstack::{LandGeometry, OffsetLand, PadStack, tests::place_windowed},
+        setup::Side,
+    };
+    const OFFSET: i64 = 150_000;
+    let opening = |shape, width_nm, height_nm, x_nm| OffsetLand {
+        geometry: LandGeometry { width_nm, height_nm, rotation: 0, shape, corner_radius_nm: 0 },
+        offset: Point { x_nm, y_nm: 0 },
+    };
+    let mut definition = (*basic_components("resistor-0402").unwrap()).clone();
+    definition.format = WINDOWED_PASTE_FORMAT.into();
+    definition.pads[0].pad_stack = Some(Box::new(PadStack {
+        mounting_paste_openings: vec![opening(PadShape::Rectangle, 200_000, 200_000, -OFFSET), opening(PadShape::Oval, 150_000, 300_000, OFFSET)],
+        ..PadStack::default()
+    }));
+    let (mut s, id, origin) = place_windowed(definition);
+    let out = |p: Point| Point { x_nm: p.x_nm, y_nm: -p.y_nm };
+    let length = |a: Point, b: Point| ((b.x_nm - a.x_nm) as f64).hypot((b.y_nm - a.y_nm) as f64);
+    for bottom in [false, true] {
+        let side = if bottom { "back" } else { "front" };
+        s.apply(
+            crate::SET_FOOTPRINT_TRANSFORM,
+            &json!({"footprint":id,"x_nm":origin.x_nm,"y_nm":origin.y_nm,"rotation":30,"side":side,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+        let pad = view(&s).footprint(&id).unwrap().pads.into_iter().find(|pad| pad.number == "1").unwrap();
+        let (mounting, other) = if bottom { (Side::Back, Side::Front) } else { (Side::Front, Side::Back) };
+        assert!(pad.paste_openings(other).is_empty());
+        let [rectangle, oval] = pad.paste_openings(mounting) else { panic!("expected two openings, got {:?}", pad.paste_openings(mounting)) };
+
+        // The openings sit 150 µm either side of the pad centre on the footprint X axis, turned
+        // 30°. Seen from the top a back-side footprint is mirrored, so only the top checks sense.
+        let center = out(pad.center);
+        let (r, o) = (out(rectangle.center), out(oval.center));
+        assert!((r.x_nm + o.x_nm - 2 * center.x_nm).abs() <= 1 && (r.y_nm + o.y_nm - 2 * center.y_nm).abs() <= 1);
+        assert!((length(center, r) - OFFSET as f64).abs() <= 2.);
+        let (dx, dy) = ((o.x_nm - r.x_nm) as f64, (o.y_nm - r.y_nm) as f64);
+        assert!((dy.abs() / dx.abs() - 30_f64.to_radians().tan()).abs() < 1e-4, "axis {dx}, {dy}");
+        if !bottom {
+            let (cos, sin) = (30_f64.to_radians().cos(), 30_f64.to_radians().sin());
+            assert!((dx - 2. * OFFSET as f64 * cos).abs() <= 2. && (dy - 2. * OFFSET as f64 * sin).abs() <= 2., "axis {dx}, {dy}");
+        }
+
+        let outputs = view(&s).fabrication_outputs().unwrap();
+        let [copper, _, paste] = surface_files(bottom);
+        let read = read_gerber(&outputs, paste);
+        // The rectangle is one filled region with its exact placed corners and 200 µm sides.
+        let corners = rectangle.corners;
+        let expected: Vec<_> = corners.iter().chain(std::iter::once(&corners[0])).map(|&p| out(p)).collect();
+        assert_eq!(read.regions.iter().filter(|region| **region == expected).count(), 1);
+        for pair in expected.windows(2) {
+            assert!((length(pair[0], pair[1]) - 200_000.).abs() <= 2.);
+        }
+        // The oval is one stroke of its 150 µm width, centred on the opening, 150 µm long along
+        // the footprint Y axis and so across the line joining the two openings.
+        let [(a, b, aperture)] = read.strokes.as_slice() else { panic!("expected one stroke, got {:?}", read.strokes) };
+        assert_eq!(aperture.kind, 'C');
+        assert!((aperture.width - 150_000).abs() <= 1);
+        assert!((a.x_nm + b.x_nm - 2 * o.x_nm).abs() <= 1 && (a.y_nm + b.y_nm - 2 * o.y_nm).abs() <= 1);
+        assert!((length(*a, *b) - 150_000.).abs() <= 2.);
+        let (sx, sy) = ((b.x_nm - a.x_nm) as f64, (b.y_nm - a.y_nm) as f64);
+        assert!((sx * dx + sy * dy).abs() / (length(*a, *b) * dx.hypot(dy)) < 1e-4);
+        // Nothing is flashed for pad 1's full land; pad 2 keeps its one derived opening.
+        assert!(read.flashes.iter().all(|(point, _)| *point != center));
+        assert!(read.rounded_flashes.iter().all(|(point, _)| *point != center));
+        assert_eq!(read.regions.len() + read.flashes.len() + read.rounded_flashes.len(), 2);
+
+        // No opening reaches the other paste face or the copper of the mounting face.
+        let opposite = read_gerber(&outputs, surface_files(!bottom)[2]);
+        assert!(opposite.regions.is_empty() && opposite.strokes.is_empty());
+        assert!(opposite.flashes.is_empty() && opposite.rounded_flashes.is_empty());
+        let copper = read_gerber(&outputs, copper);
+        assert!(!copper.regions.contains(&expected));
+        assert!(copper.strokes.iter().all(|(_, _, aperture)| aperture.width != 150_000));
+    }
+}
+
 /// Read exact corner diameters and verify the whole union: four circles centered on the
 /// inner contour, one diameter-wide strip along each edge, and a filled closed inner outline.
 /// Ucamco Gerber 2026.05 §§4.5.1.3, 4.5.1.4 and 4.5.1.6 specify the parsed primitives.

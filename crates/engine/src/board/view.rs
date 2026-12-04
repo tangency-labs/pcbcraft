@@ -165,6 +165,9 @@ pub struct ResolvedPadStack {
     aperture_copper: Vec<(Uuid, PadLand)>,
     /// Index order is front mask, back mask, front paste, back paste.
     apertures: [Option<Option<PadLand>>; 4],
+    /// Separate windowed paste openings on the front and back faces. A nonempty face also
+    /// stores an explicitly empty single paste aperture so nothing derives one from copper.
+    paste_openings: [Vec<PadLand>; 2],
     aperture_error: Option<&'static str>,
 }
 
@@ -188,12 +191,13 @@ impl ResolvedPadStack {
             *id = layer(*id);
             move_land(land);
         }
-        for land in self.apertures.iter_mut().flatten().flatten() {
+        for land in self.apertures.iter_mut().flatten().flatten().chain(self.paste_openings.iter_mut().flatten()) {
             move_land(land);
         }
         if flip {
             self.apertures.swap(0, 1);
             self.apertures.swap(2, 3);
+            self.paste_openings.swap(0, 1);
         }
     }
 }
@@ -305,6 +309,13 @@ impl PadView {
     pub fn aperture_override(&self, side: Side, paste: bool) -> Option<Option<PadLand>> {
         let index = usize::from(side == Side::Back) + usize::from(paste) * 2;
         self.stack.as_ref()?.apertures[index].clone()
+    }
+
+    /// Separate paste openings on one board face, in board coordinates. Empty unless the pad
+    /// authors a windowed pattern for that face; [`Self::aperture_override`] then reports an
+    /// explicitly empty single paste opening on the same face.
+    pub fn paste_openings(&self, side: Side) -> &[PadLand] {
+        self.stack.as_ref().map_or(&[], |stack| &stack.paste_openings[usize::from(side == Side::Back)])
     }
 
     /// Resolve the plotted opening on this mask face, including authored suppression.
@@ -628,18 +639,7 @@ impl<'a> BoardView<'a> {
                 .or_else(|| component.map(|component| component.reference()))
                 .or_else(|| historical.map(|component| component.reference.as_str()))?;
             let definition = self.project.board.definition_for(footprint);
-            let value =
-                component.map(|component| component.display_value()).or_else(|| historical.map(|part| part.display_value())).unwrap_or_else(|| {
-                    definition
-                        .map_or("", |definition| {
-                            definition
-                                .fields
-                                .iter()
-                                .find(|field| field.role == super::user_artwork::FieldRole::Value)
-                                .map_or(definition.name.as_str(), |field| field.value.as_str())
-                        })
-                        .into()
-                });
+            let value = footprint.display_value(self.project);
             let pins = footprint.terminals_by_pad();
             let jumpers =
                 definition.filter(|definition| !definition.jumper_groups.is_empty() && self.has_accepted_connectivity()).and_then(|definition| {
@@ -1084,9 +1084,17 @@ pub(super) fn resolve_pad_stack(
         }
         resolved.apertures = [&stack.mounting_mask, &stack.opposite_mask, &stack.mounting_paste, &stack.opposite_paste]
             .map(|feature| feature.as_ref().map(|feature| feature.place_on(pad.center, footprint)));
+        for (index, mounting) in [true, false].into_iter().enumerate() {
+            let openings = stack.paste_openings(mounting);
+            if !openings.is_empty() {
+                resolved.apertures[2 + index] = Some(None);
+                resolved.paste_openings[index] = openings.iter().filter_map(|land| land.place_on(pad.center, footprint)).collect();
+            }
+        }
         if footprint.bottom {
             resolved.apertures.swap(0, 1);
             resolved.apertures.swap(2, 3);
+            resolved.paste_openings.swap(0, 1);
         }
         return Some(resolved);
     }

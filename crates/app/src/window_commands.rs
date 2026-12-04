@@ -1765,11 +1765,15 @@ mod live {
     }
 
     /// Include the prospective review and dialog in the same inspection the editor will return
-    /// after publishing a pin remap preview. Without a preview, report the current state.
-    pub(crate) fn inspect_editor_with_remap(app: &PcbApp, pin_remap: Option<Value>) -> Value {
+    /// after publishing a pin remap preview for the given library document. Without a preview,
+    /// report the current state.
+    pub(crate) fn inspect_editor_with_remap(app: &PcbApp, pin_remap: Option<(u64, Value)>) -> Value {
         let dialog_open = pin_remap.is_some() || !matches!(app.dialog, Dialog::None);
         #[cfg(not(target_arch = "wasm32"))]
-        let dialog = if pin_remap.is_some() { Some(app.pin_remap_dialog_report()) } else { app.dialog_report() };
+        let dialog = match &pin_remap {
+            Some((document, _)) => Some(app.pin_remap_dialog_report(*document)),
+            None => app.dialog_report(),
+        };
         let windows: Vec<Value> = app
             .views
             .hosts
@@ -1874,7 +1878,7 @@ mod live {
             "workspace": app.workspace_key(),
             "message": app.message,
             "windows": windows,
-            "library_editors":pin_remap.map_or_else(|| app.library_editors.inspect(), |review| app.library_editors.inspect_with_remap(review)),
+            "library_editors":pin_remap.map_or_else(|| app.library_editors.inspect(), |(_, review)| app.library_editors.inspect_with_remap(review)),
             "library_destinations":app.inspect_library_destinations(),
             "library_item_deletion":app.inspect_library_item_deletion(),
             "part_dependency_updates":app.part_updates,
@@ -2356,7 +2360,11 @@ mod live {
                 ("view.open_sheet", Some((view, _)), _) => {
                     let project = self.session.project().ok_or("no project is open")?;
                     let sheet = project.resolve_sheet(params["sheet"].as_str()).map_err(|e| e.to_string())?;
-                    self.apply_browser_action(view, crate::project_browser::Action::OpenDocument(crate::editor_view::DocumentTarget::Sheet(sheet)));
+                    self.apply_browser_action(
+                        ctx,
+                        view,
+                        crate::project_browser::Action::OpenDocument(crate::editor_view::DocumentTarget::Sheet(sheet)),
+                    );
                 }
                 ("view.set_workspace", Some((view, _)), _) => {
                     let workspace = if params["workspace"].as_str() == Some("board") { Workspace::Board } else { Workspace::Schematic };

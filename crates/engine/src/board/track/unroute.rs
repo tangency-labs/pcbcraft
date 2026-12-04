@@ -265,29 +265,38 @@ struct Cut {
     unrouted: Vec<Value>,
 }
 
-/// Find a removable arm on a stable shortest contact path, reserving the paths back to `to`
-/// from every other pad. Refuse alternate routes or collateral breaks instead of cutting more
-/// than the selected arm. Validate before the deletion code sees any IDs.
-/// Find candidate deletions on the captured board and refuse cuts that would break another connection.
+/// Find an exclusive arm on a stable shortest contact path using the resolved copper of
+/// each pad layer, including plated barrels where a land is omitted. Reserve the paths
+/// back to `to` from every other pad and refuse alternate routes or collateral breaks.
 async fn plan(view: BoardView<'_>, from: &Value, to: &Value) -> Result<Cut, CommandError> {
     let mut lands = Vec::new();
     let addresses = [from, to].map(|value| (value["footprint"].as_str(), value["pad"].as_str()));
     let mut endpoints = [None; 2];
     let project = view.project();
-    let mut artwork_ids = BTreeSet::new();
+    let mut projection_ids = BTreeSet::new();
     for footprint in project.board.footprints() {
         yield_unit().await;
-        if project.board.definition_for(footprint).is_some_and(super::super::pad_groups::has_pad_copper) {
-            artwork_ids.insert(format!("footprint-{}", footprint.id));
+        if !footprint.pad_overrides.is_empty()
+            || project
+                .board
+                .definition_for(footprint)
+                .is_some_and(|definition| definition.has_padstacks() || super::super::pad_groups::has_pad_copper(definition))
+        {
+            projection_ids.insert(format!("footprint-{}", footprint.id));
         }
     }
     let mut resolved = BTreeMap::new();
-    for footprint in view.footprints_for_ids(&artwork_ids) {
+    for footprint in view.footprints_for_ids(&projection_ids) {
         yield_unit().await;
-        if let Some(error) = &footprint.pad_copper_error {
-            return Err(CommandError::Unavailable(error.clone()));
+        if let Some(error) = footprint.pad_copper_error {
+            return Err(CommandError::Unavailable(error));
         }
-        resolved.insert(footprint.id.clone(), super::lands_from_footprints(std::iter::once(footprint)));
+        let mut projected = Vec::new();
+        for pad in footprint.pads {
+            yield_unit().await;
+            projected.extend(super::split_lands(&footprint.id, pad));
+        }
+        resolved.insert(footprint.id, projected);
     }
     for footprint in project.board.footprints() {
         yield_unit().await;
@@ -296,9 +305,6 @@ async fn plan(view: BoardView<'_>, from: &Value, to: &Value) -> Result<Cut, Comm
             continue;
         }
         let Some(definition) = project.board.definition_for(footprint) else { continue };
-        if definition.has_padstacks() || !footprint.pad_overrides.is_empty() {
-            return Err(CommandError::Unavailable("Unroute connection does not yet support layer-specific plated pads.".into()));
-        }
         let id = format!("footprint-{}", footprint.id);
         if let Some(projected) = resolved.remove(&id) {
             for land in projected {
@@ -366,7 +372,7 @@ async fn plan(view: BoardView<'_>, from: &Value, to: &Value) -> Result<Cut, Comm
     }
     // Routed islands don't count direct pad-on-pad overlaps, and no track cut separates a
     // pad from one it touches. Overlaps elsewhere get the post-cut connectivity checks.
-    for pad in std::iter::once(from).chain(contacts.pad_links[from].iter().copied()) {
+    for pad in contacts.pad_nodes(from) {
         if !contacts.contacts(pad, true).await.is_empty() {
             return Err(CommandError::InvalidParams("The pad to detach overlaps another pad; delete copper explicitly.".into()));
         }
@@ -563,10 +569,12 @@ struct Contacts {
     layers: Vec<Vec<Uuid>>,
     index: Index,
     pads: usize,
-    pad_links: Vec<Vec<usize>>,
+    pad_group: Vec<Option<usize>>,
+    pad_groups: Vec<Vec<usize>>,
 }
 impl Contacts {
-    /// Project one geometry node at a time, then build the global hierarchy cooperatively.
+    /// Project one geometry node at a time and build the hierarchy cooperatively.
+    /// Store each plated pad's layer groups once, even when the board has many layers.
     async fn new(lands: &[Land], tracks: &[Track], vias: &[Via]) -> Self {
         let mut contours = Vec::new();
         let mut bounds = Vec::new();
@@ -595,24 +603,38 @@ impl Contacts {
             yield_unit().await;
             by_pad.entry(&land.key).or_default().push(index);
         }
-        let mut pad_links = vec![Vec::new(); lands.len()];
-        for group in by_pad.values().filter(|group| group.len() > 1) {
-            for &index in group {
+        let mut pad_group = vec![None; lands.len()];
+        let mut pad_groups = Vec::new();
+        for group in by_pad.into_values().filter(|group| group.len() > 1) {
+            for &index in &group {
                 yield_unit().await;
-                pad_links[index].extend(group.iter().copied().filter(|&other| other != index));
+                pad_group[index] = Some(pad_groups.len());
             }
+            pad_groups.push(group);
         }
-        Self { contours, bounds, layers, index, pads: lands.len(), pad_links }
+        Self { contours, bounds, layers, index, pads: lands.len(), pad_group, pad_groups }
+    }
+
+    /// Visit the addressed land and every other projection of the same physical pad.
+    fn pad_nodes(&self, node: usize) -> impl Iterator<Item = usize> + '_ {
+        let group = self.pad_group.get(node).copied().flatten();
+        std::iter::once(node).chain(group.into_iter().flat_map(|group| self.pad_groups[group].iter().copied()).filter(move |&other| other != node))
     }
 
     /// Prune disjoint subtrees and decide exact contacts in increasing source-ID order.
     /// Direct pad overlap remains strict; routed contacts remain inclusive.
     async fn contacts(&self, node: usize, pads_only: bool) -> Vec<usize> {
-        let linked = self.pad_links.get(node).map_or(&[][..], Vec::as_slice);
-        let mut result = if pads_only { Vec::new() } else { linked.to_vec() };
+        let group = self.pad_group.get(node).copied().flatten();
+        let mut result = Vec::new();
+        if !pads_only {
+            for other in self.pad_nodes(node).skip(1) {
+                yield_unit().await;
+                result.push(other);
+            }
+        }
         for other in self.index.query(self.bounds[node]).await {
             yield_unit().await;
-            if other == node || linked.contains(&other) || (pads_only && other >= self.pads) {
+            if other == node || group.is_some_and(|group| self.pad_group.get(other) == Some(&Some(group))) || (pads_only && other >= self.pads) {
                 continue;
             }
             let touching = if pads_only {
@@ -624,7 +646,7 @@ impl Contacts {
                 result.push(other);
             }
         }
-        if !pads_only && !linked.is_empty() {
+        if !pads_only && group.is_some() {
             result.sort_unstable();
         }
         result

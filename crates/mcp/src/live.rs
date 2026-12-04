@@ -26,6 +26,8 @@ const MAX_CREDENTIAL_FILE: u64 = 4096;
 const TIMEOUT: Duration = Duration::from_secs(5);
 const VERSIONED_EXECUTE: &str = "engine.execute_versioned";
 
+pub mod setup_upload;
+
 /// Existing live JSON success-frame bound, including the result wrapper and excluding LF.
 /// Hosts may preflight the same transport contract before publishing transient review authority.
 pub const MAX_REPLY_BYTES: usize = 16 << 20;
@@ -145,9 +147,16 @@ impl Remote {
         // method instead, so a pinned edit never runs without a version check.
         let method = if method == "engine.execute" && !params["version"].is_null() { VERSIONED_EXECUTE } else { method };
         let request = json!({"method": method, "params": params});
-        let mut peer = Connection::connect(self.port, &self.token, request, self.wait).map_err(|error| {
+        let (first, upload) = match setup_upload::payload(&request, self.token.secret().len())? {
+            Some((header, bytes)) => (header, Some(bytes)),
+            None => (request, None),
+        };
+        let mut peer = Connection::connect(self.port, &self.token, first, self.wait).map_err(|error| {
             Failure::new(ErrorCode::ConnectionFailed, format!("Could not send request to the PCBCraft editor on port {}: {error}", self.port))
         })?;
+        if let Some(bytes) = upload {
+            setup_upload::send_body(&mut peer, &bytes)?;
+        }
         const LOST_REPLY: &str = "No reply from the PCBCraft editor. Check the connection and inspect the project before retrying an edit.";
         let reply = peer
             .receive(MAX_REPLY_BYTES)
@@ -326,9 +335,9 @@ pub fn call_editor(editor: &mut dyn Editor, request: &Value) -> Result<Value, Fa
     call_editor_with_package_commit(editor, request, || Ok(()))
 }
 
-/// Dispatch through the same live policy, letting the host authorize effectful package completion
-/// and bulk component edits after preparation and reply-size validation. Previews and no-ops
-/// do not invoke the supplied authorization.
+/// Dispatch through the same live policy, letting the host authorize effectful package completion,
+/// bulk component edits and compact Board Setup Apply after preparation. Previews and no-ops do
+/// not invoke the supplied authorization.
 pub fn call_editor_with_package_commit(
     editor: &mut dyn Editor,
     request: &Value,
@@ -405,6 +414,16 @@ fn call_editor_with_commit_limit(
                     }
                     Ok(())
                 });
+            }
+            if id == pcbcraft_engine::PREVIEW_BOARD_SETUP {
+                check_deferred_version(id, params)?;
+                return editor.session().preview_board_setup_with_commit(&params["params"], authorize);
+            }
+            if id == pcbcraft_engine::SET_BOARD_SETUP {
+                check_deferred_version(id, params)?;
+                let session = editor.session();
+                let revision = session.apply_board_setup_with_commit(&params["params"], authorize)?;
+                return Ok(if params["inspect"] == false { json!({"revision": revision}) } else { session.inspect() });
             }
             if !is_window_command(id) {
                 let result = call_session(editor.session(), method, params)?;
