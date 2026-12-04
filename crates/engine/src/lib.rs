@@ -858,7 +858,7 @@ impl ParamKind {
                 if !value.as_array().is_some_and(|arcs| arcs.len() <= board::arc::MAX_ARCS) {
                     return Err("must contain at most 4096 exact circular arc records");
                 }
-                serde_json::from_value::<Vec<board::arc::ArcTrack>>(value.clone())
+                board::arc::parse_records(value)
                     .map_err(|_| "must contain exact circular arc records")
                     .and_then(|arcs| arcs.iter().try_for_each(|arc| arc.validate()).map_err(|_| "invalid circular arc geometry"))
             }

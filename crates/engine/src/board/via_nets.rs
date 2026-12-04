@@ -84,8 +84,10 @@ impl BoardView<'_> {
 
     /// Inspect tracks, circular arcs and vias with their resolved copper nets from one island
     /// pass, so a board inspection resolves connectivity once. Each record gains `net` (the
-    /// island's display net or null), `net_status` and `connected_to_pad`; vias also report
-    /// `assignment_mode` and `net_state`. `net_status` is `resolved` when `net` is set,
+    /// island's display net or null), `net_id`, `net_status` and `connected_to_pad`; vias also
+    /// report `assignment_mode` and `net_state`. `net_id` is the active persistent net of the
+    /// same island membership that names `net`, or null when `net` is null or that membership
+    /// has no single active persistent net. `net_status` is `resolved` when `net` is set,
     /// `conflict` when the island's contacts name two or more nets, `unresolved` when an
     /// explicit via assignment on it targets an inactive net, and `none` when it reaches no net.
     /// Unsupported geometry such as teardrops leaves the derived fields null, sets `net_status`
@@ -98,11 +100,14 @@ impl BoardView<'_> {
         }
         let membership = self.copper_presentation(false);
         let pad_islands: BTreeSet<_> = membership.as_ref().map(|p| p.copper.pads.values().copied().collect()).unwrap_or_default();
+        let net_ids =
+            membership.as_ref().ok().filter(|p| !p.routed_members.is_empty()).map(|_| persistent_net_ids(self.project())).unwrap_or_default();
         let resolve = |mut value: Value, id: Uuid| {
             match &membership {
                 Ok(presentation) => {
                     let net = presentation.names.get(&id);
                     value["net"] = json!(net);
+                    value["net_id"] = json!(presentation.routed_members.get(&id).and_then(|member| net_ids.get(member)));
                     value["net_status"] = json!(match (net, presentation.net_gaps.get(&id)) {
                         (Some(_), _) => "resolved",
                         (None, Some(gap)) => gap.as_str(),
@@ -112,6 +117,7 @@ impl BoardView<'_> {
                 }
                 Err(error) => {
                     value["net"] = Value::Null;
+                    value["net_id"] = Value::Null;
                     value["net_status"] = json!("geometry_error");
                     value["connected_to_pad"] = Value::Null;
                     value["geometry_error"] = json!(error);
@@ -133,6 +139,24 @@ impl BoardView<'_> {
                 .collect(),
         }
     }
+}
+
+/// Map each intent membership index to its active persistent net, keeping only memberships that
+/// exactly one active net claims. Display names come from board intent memberships, which are
+/// either these accepted memberships or, without board-local nets or via assignments, the same
+/// baseline or schematic net indices they alias, so a lookup by the naming membership agrees.
+fn persistent_net_ids(project: &Project) -> BTreeMap<usize, Uuid> {
+    let mut claims = BTreeMap::<usize, Vec<Uuid>>::new();
+    for (&net, &member) in &project.accepted_net_memberships().ids {
+        claims.entry(member).or_default().push(net);
+    }
+    claims
+        .into_iter()
+        .filter_map(|(member, nets)| match nets[..] {
+            [net] => Some((member, net)),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Board inspection rows for routed copper, each carrying its resolved net; see

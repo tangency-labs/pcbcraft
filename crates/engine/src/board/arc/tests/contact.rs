@@ -50,13 +50,25 @@ fn arc_joins_same_net_pads_and_clears_ratsnest_airwire() {
     let row = s.inspect()["project"]["boards"][0]["arcs"][0].clone();
     assert_eq!(row["id"], json!(arc.id));
     assert_eq!((&row["net"], &row["net_status"], &row["connected_to_pad"]), (&json!("ACCEPTED"), &json!("resolved"), &json!(true)));
-    assert_eq!(v.inspect_routed().arcs, vec![row]);
-
+    assert_eq!(v.inspect_routed().arcs, vec![row.clone()]);
     let after_edges = v.ratsnest().unwrap().lines.iter().filter(|l| l.net == accepted_net).count();
     assert_eq!(after_edges, 1);
     let shorts = v.copper_shorts().unwrap();
     assert_eq!(shorts.total, 0);
     assert!(shorts.violations.is_empty());
+    // Inspected rows go back to `pcb.set_arc_tracks` unchanged: derived fields are ignored.
+    let revision = s.revision();
+    let mut replay = params(&s, &[]);
+    replay["arcs"] = json!([row]);
+    replay["dry_run"] = json!(true);
+    let result = s.execute(SET_ARCS, &replay).unwrap();
+    assert_eq!((&result["arc_tracks"]["changed"], &result["arc_tracks"]["after"]), (&json!(false), &json!([arc])));
+    replay["dry_run"] = json!(false);
+    s.apply(SET_ARCS, &replay).unwrap();
+    assert_eq!(s.revision(), revision, "an equal list is a no-op");
+    replay["arcs"][0]["bogus"] = json!(1);
+    assert!(s.apply(SET_ARCS, &replay).is_err(), "other unknown fields are still refused");
+    assert_eq!(s.revision(), revision);
 }
 
 /// Direct pad contacts resolve intent without renumbering the physical islands used by the view.

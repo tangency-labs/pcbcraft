@@ -199,6 +199,9 @@ Board inspection reports it on every record in `tracks`, `arcs` and `vias`,
 from the same copper islands that resolve via nets, computed once per board:
 
 - `net`: the island's display net name, or null.
+- `net_id`: the UUID of the active persistent net behind that same name, for
+  persistent targets and `nets.*` commands; null when `net` is null or the net
+  has not been promoted to a persistent identity (see `net_registry`).
 - `net_status`: `resolved` when `net` is set; `none` when the island reaches no
   net (floating copper, or pads without a net); `conflict` when the island's pads,
   board assignments or via targets name two or more nets (a short, which
@@ -210,9 +213,10 @@ from the same copper islands that resolve via nets, computed once per board:
 - `connected_to_pad`: whether the island reaches a pad, or null with a
   `geometry_error`.
 
-These fields are derived and read-only. `pcb.set_arc_tracks` takes the exact
-record fields only, so leave them out when sending inspected arcs back, or take
-the records from its dry-run `arc_tracks.before` list.
+These fields are derived and read-only. `pcb.set_arc_tracks` accepts and
+ignores `net`, `net_id`, `net_status`, `connected_to_pad` and `geometry_error`
+on its records, so inspected arcs can be sent back unchanged; any other unknown
+field is still refused. Saved records never contain them.
 
 ## Footprint moves and dragged tracks
 

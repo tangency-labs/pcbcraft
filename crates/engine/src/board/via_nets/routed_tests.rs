@@ -21,9 +21,9 @@ fn track_rows(s: &Session) -> BTreeMap<Uuid, Value> {
         .collect()
 }
 
-/// Net, status and pad contact of one inspected row, for compact comparison.
-fn resolution(row: &Value) -> (Value, Value, Value) {
-    (row["net"].clone(), row["net_status"].clone(), row["connected_to_pad"].clone())
+/// Net, persistent ID, status and pad contact of one inspected row, for compact comparison.
+fn resolution(row: &Value) -> (Value, Value, Value, Value) {
+    (row["net"].clone(), row["net_id"].clone(), row["net_status"].clone(), row["connected_to_pad"].clone())
 }
 
 /// A routed connection between two pads of one net names that net on every segment, while
@@ -45,14 +45,18 @@ fn routed_track_reports_its_net_and_floating_track_reports_none() {
     let routed: BTreeSet<Uuid> = view(&s).tracks().iter().map(|t| t.id).collect();
     route(&mut s, front, &[Point { x_nm: -30_000_000, y_nm: -30_000_000 }, Point { x_nm: -25_000_000, y_nm: -30_000_000 }]).unwrap();
 
+    // The fixture's accepted net already has an active persistent identity in the registry.
+    let registry = s.project().unwrap().inspect_net_registry().unwrap();
+    let net_id = registry["nets"].as_array().unwrap().iter().find(|row| row["name"] == json!(net)).unwrap()["id"].clone();
+    assert!(net_id.is_string(), "{registry}");
     let rows = track_rows(&s);
     assert_eq!(rows.len(), routed.len() + 1);
     for (id, row) in &rows {
         assert!(row.get("geometry_error").is_none(), "{row}");
         if routed.contains(id) {
-            assert_eq!(resolution(row), (json!(net), json!("resolved"), json!(true)), "{row}");
+            assert_eq!(resolution(row), (json!(net), net_id.clone(), json!("resolved"), json!(true)), "{row}");
         } else {
-            assert_eq!(resolution(row), (Value::Null, json!("none"), json!(false)), "{row}");
+            assert_eq!(resolution(row), (Value::Null, Value::Null, json!("none"), json!(false)), "{row}");
         }
     }
     // The shared pass gives the board view the same rows the project inspection reports.
@@ -76,5 +80,5 @@ fn track_bridging_two_nets_reports_conflict() {
     s.open_snapshot(Arc::new(shorted));
 
     let rows = track_rows(&s);
-    assert_eq!(resolution(&rows[&id]), (Value::Null, json!("conflict"), json!(true)));
+    assert_eq!(resolution(&rows[&id]), (Value::Null, Value::Null, json!("conflict"), json!(true)));
 }

@@ -67,7 +67,7 @@ invalid targets, stale requests and canceled preparation do not change history.
 GUI, live MCP and headless MCP share these commands.
 
 Board inspection includes `net_assignment` when authored, `assignment_mode`,
-`net_state`, resolved `net`, `net_status` and `connected_to_pad`, the last three
+`net_state`, resolved `net`, `net_id`, `net_status` and `connected_to_pad`, the last four
 shared with tracks and arcs (see [resolved nets of routed copper](../automation/board-commands.md#resolved-nets-of-routed-copper)).
 `connected_to_pad` describes physical pad contact; an assignment alone never
 makes it true. A conflicting island has no single resolved display net

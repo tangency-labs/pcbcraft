@@ -67,8 +67,11 @@ fn circular_arc_diffs_and_native_bytes_match_live_and_headless() {
     let mut inspected = h["project"]["boards"][0]["arcs"].clone();
     for arc in inspected.as_array_mut().unwrap() {
         let arc = arc.as_object_mut().unwrap();
-        assert_eq!((&arc["net"], &arc["net_status"], &arc["connected_to_pad"]), (&Value::Null, &json!("none"), &json!(false)));
-        for derived in ["net", "net_status", "connected_to_pad"] {
+        assert_eq!(
+            (&arc["net"], &arc["net_id"], &arc["net_status"], &arc["connected_to_pad"]),
+            (&Value::Null, &Value::Null, &json!("none"), &json!(false))
+        );
+        for derived in ["net", "net_id", "net_status", "connected_to_pad"] {
             arc.remove(derived);
         }
     }

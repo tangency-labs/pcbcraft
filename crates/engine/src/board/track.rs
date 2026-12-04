@@ -306,6 +306,9 @@ pub struct CopperPresentation {
     /// Why a routed track, via or arc has no entry in `names` when its island reaches intent
     /// that cannot name one net. Objects in islands that reach no net at all are absent.
     pub net_gaps: BTreeMap<Uuid, NetGap>,
+    /// Intent membership index behind each routed object's entry in `names`, so a caller can
+    /// look up the persistent net of the same island without re-resolving it.
+    pub(crate) routed_members: BTreeMap<Uuid, usize>,
 }
 
 /// Why routed copper in a [`CopperPresentation`] has no single resolved display net.
@@ -480,15 +483,18 @@ impl<'a> BoardView<'a> {
         };
         let mut nets = BTreeMap::new();
         let mut net_gaps = BTreeMap::new();
+        let mut routed_members = BTreeMap::new();
         for ((nodes, &member), gap) in members.iter().zip(&island_net).zip(&gaps) {
             if let Some(gap) = *gap {
                 net_gaps.extend(nodes.iter().filter_map(|&n| routed_id(n)).map(|id| (id, gap)));
                 continue;
             }
-            let name = member.and_then(|member| intent.names.get(&member).cloned().or_else(|| nodes.iter().find_map(|n| lands.get(*n)?.net.clone())));
+            let Some(member) = member else { continue };
+            let name = intent.names.get(&member).cloned().or_else(|| nodes.iter().find_map(|n| lands.get(*n)?.net.clone()));
             let Some(name) = name else { continue };
             for id in nodes.iter().filter_map(|&n| routed_id(n)) {
                 nets.insert(id, name.clone());
+                routed_members.insert(id, member);
             }
         }
         let net_memberships = if let Some(representatives) = physical_representatives {
@@ -510,7 +516,7 @@ impl<'a> BoardView<'a> {
         } else {
             Vec::new()
         };
-        Ok(CopperPresentation { copper, names: nets, net_memberships, net_ids, net_gaps })
+        Ok(CopperPresentation { copper, names: nets, net_memberships, net_ids, net_gaps, routed_members })
     }
 }
 
