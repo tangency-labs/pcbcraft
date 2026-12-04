@@ -326,10 +326,16 @@ impl Session {
     /// `dry_run: true` plans and refuses the same way but publishes nothing.
     pub(crate) fn align_footprints(&mut self, params: &Value) -> Result<DraggedTracks, CommandError> {
         let planned = self.aligned_footprints(params)?;
-        if let Some(next) = planned.next.filter(|_| !is_dry_run(params)) {
-            self.change(next)?;
-        }
+        self.commit_planned_move(planned.next, params)?;
         Ok(planned.dragged)
+    }
+
+    /// Prepare a planned move's candidate through the shared transaction validation, including
+    /// locked-copper protection, and publish it unless `params` asks for a dry run. A dry run is
+    /// refused exactly as the edit would be and publishes nothing; `None` does nothing.
+    fn commit_planned_move(&mut self, next: Option<Project>, params: &Value) -> Result<(), CommandError> {
+        let Some(next) = next else { return Ok(()) };
+        if is_dry_run(params) { self.prepare_change(next).map(drop) } else { self.change(next) }
     }
 
     /// Plan [`Self::align_footprints`] without publishing it: the unprepared candidate, or `None`
@@ -377,7 +383,7 @@ pub(crate) struct MoveFeedback {
 impl MoveFeedback {
     /// Feedback for a request that moves nothing: no overlaps are reported.
     pub(crate) fn unchanged(dragged: DraggedTracks) -> Self {
-        let courtyards = super::drc::CourtyardOverlaps { board: dragged.board, overlaps: Vec::new() };
+        let courtyards = super::drc::CourtyardOverlaps { board: dragged.board, ..Default::default() };
         Self { dragged, courtyards }
     }
 
@@ -385,8 +391,8 @@ impl MoveFeedback {
     /// footprints and their neighbours on its board. A project without a board reports none.
     pub(crate) fn new(next: &Project, moved: &std::collections::BTreeSet<String>, dragged: DraggedTracks) -> Self {
         let view = next.board_target().and_then(|target| next.board_view(target));
-        let overlaps = view.map(|view| view.courtyard_overlaps_involving(moved)).unwrap_or_default();
-        Self { courtyards: super::drc::CourtyardOverlaps { board: dragged.board, overlaps }, dragged }
+        let courtyards = view.map(|view| view.courtyard_overlaps_involving(moved)).unwrap_or_default();
+        Self { courtyards: super::drc::CourtyardOverlaps { board: dragged.board, ..courtyards }, dragged }
     }
 
     /// Add `dragged_tracks` and `courtyard_overlaps` to `reply`, and `dry_run: true` for a dry run.
@@ -495,9 +501,7 @@ impl Session {
     /// `dry_run: true` plans and refuses the same way but publishes nothing.
     pub(crate) fn set_footprint_transform(&mut self, params: &Value) -> Result<DraggedTracks, CommandError> {
         let planned = self.transformed_footprint(params)?;
-        if let Some(next) = planned.next.filter(|_| !is_dry_run(params)) {
-            self.change(next)?;
-        }
+        self.commit_planned_move(planned.next, params)?;
         Ok(planned.dragged)
     }
 

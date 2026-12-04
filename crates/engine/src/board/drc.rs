@@ -749,16 +749,18 @@ impl BoardView<'_> {
     /// pair; the list follows placement pair order. Only moved courtyards are resolved up front;
     /// a neighbour is resolved when the square from [`courtyard::reach_nm`] around its center
     /// overlaps a moved courtyard on its side, so pair work scales with the moved set rather than
-    /// the board. Unknown IDs and footprints without courtyards are ignored; nothing is filled or
-    /// edited.
-    pub(crate) fn courtyard_overlaps_involving(self, moved: &std::collections::BTreeSet<String>) -> Vec<Violation> {
+    /// the board. Every pair is checked so the total stays exact, but only the first
+    /// [`MAX_REPORTED_COURTYARD_OVERLAPS`] findings are retained. Unknown IDs and footprints
+    /// without courtyards are ignored; nothing is filled or edited.
+    pub(crate) fn courtyard_overlaps_involving(self, moved: &std::collections::BTreeSet<String>) -> CourtyardOverlaps {
+        let mut found = CourtyardOverlaps { board: Some(self.target.board), ..CourtyardOverlaps::default() };
         let ordinal = |id: &str| crate::schematic::wiring::parse_id(id, "footprint-").unwrap_or_default();
         let moved: Vec<(u64, courtyard::Courtyard)> = self
             .footprints_for_ids(moved)
             .filter_map(|footprint| Some((ordinal(&footprint.id), courtyard::Courtyard::capture(&footprint)?)))
             .collect();
         if moved.is_empty() {
-            return Vec::new();
+            return found;
         }
         let board = &self.project().board;
         let mut reaches = std::collections::HashMap::new();
@@ -786,7 +788,6 @@ impl BoardView<'_> {
             .chain(neighbours.into_iter().map(|(id, courtyard)| (id, false, courtyard)))
             .collect();
         all.sort_by_key(|(id, _, _)| *id);
-        let mut found = Vec::new();
         for (i, (_, a_moved, a)) in all.iter().enumerate() {
             for (_, b_moved, b) in &all[i + 1..] {
                 if (*a_moved || *b_moved)
@@ -809,19 +810,30 @@ pub const MAX_REPORTED_COURTYARD_OVERLAPS: usize = 256;
 pub struct CourtyardOverlaps {
     /// The board that was checked, or `None` when the project has no board.
     pub board: Option<Uuid>,
-    /// Every overlap, in design-check pair order.
+    /// The first [`MAX_REPORTED_COURTYARD_OVERLAPS`] overlaps, in design-check pair order.
     pub overlaps: Vec<Violation>,
+    /// Every overlap found, including those not retained.
+    pub count: usize,
 }
 
 impl CourtyardOverlaps {
+    /// Count one more overlap, retaining it only while fewer than
+    /// [`MAX_REPORTED_COURTYARD_OVERLAPS`] are held.
+    pub fn push(&mut self, overlap: Violation) {
+        self.count += 1;
+        if self.overlaps.len() < MAX_REPORTED_COURTYARD_OVERLAPS {
+            self.overlaps.push(overlap);
+        }
+    }
+
     /// The command-result form: `board`, the total `count`, whether the list was `truncated`,
     /// and at most [`MAX_REPORTED_COURTYARD_OVERLAPS`] `overlaps` in the design check's
     /// violation shape (`kind`, `message`, `at`, `items`).
     pub fn report(&self) -> Value {
         json!({
             "board": self.board,
-            "count": self.overlaps.len(),
-            "truncated": self.overlaps.len() > MAX_REPORTED_COURTYARD_OVERLAPS,
+            "count": self.count,
+            "truncated": self.count > self.overlaps.len(),
             "overlaps": self.overlaps.iter().take(MAX_REPORTED_COURTYARD_OVERLAPS).collect::<Vec<_>>(),
         })
     }

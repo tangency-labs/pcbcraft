@@ -1342,7 +1342,7 @@ fn courtyard_move_report_matches_the_design_check_on_a_routed_board() {
     assert_eq!(reply["courtyard_overlaps"]["count"], expected.len());
 }
 
-/// The report lists at most the documented number of overlaps and still counts every one.
+/// The report retains at most the documented number of overlaps and still counts every one.
 #[test]
 fn courtyard_overlap_reports_are_bounded() {
     use crate::board::drc::{CourtyardOverlaps, Kind, MAX_REPORTED_COURTYARD_OVERLAPS, Violation};
@@ -1354,11 +1354,53 @@ fn courtyard_overlap_reports_are_bounded() {
         nets: Vec::new(),
     };
     let all = MAX_REPORTED_COURTYARD_OVERLAPS + 1;
-    let overlaps = CourtyardOverlaps { board: None, overlaps: (0..all).map(overlap).collect() };
+    let mut overlaps = CourtyardOverlaps::default();
+    for n in 0..all {
+        overlaps.push(overlap(n));
+    }
+    assert_eq!((overlaps.count, overlaps.overlaps.len()), (all, MAX_REPORTED_COURTYARD_OVERLAPS));
     let report = overlaps.report();
     assert_eq!((report["count"].clone(), report["truncated"].clone()), (json!(all), json!(true)));
     assert_eq!(report["overlaps"].as_array().unwrap().len(), MAX_REPORTED_COURTYARD_OVERLAPS);
     assert_eq!(report["overlaps"][0], json!(overlap(0)));
-    let exact = CourtyardOverlaps { overlaps: overlaps.overlaps[..MAX_REPORTED_COURTYARD_OVERLAPS].to_vec(), ..overlaps };
+    let mut exact = CourtyardOverlaps::default();
+    for n in 0..MAX_REPORTED_COURTYARD_OVERLAPS {
+        exact.push(overlap(n));
+    }
     assert_eq!(exact.report()["truncated"], false);
+}
+
+/// More mutually overlapping moved courtyards than the report retains: every pair is counted,
+/// the first pairs in design-check order are kept, and the report says it was truncated.
+#[test]
+fn many_overlapping_moved_courtyards_are_counted_but_bounded() {
+    use crate::board::drc::MAX_REPORTED_COURTYARD_OVERLAPS;
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    // 24 placements at one spot: 276 overlapping pairs, more than the 256 retained.
+    let n = 24;
+    for index in 0..n {
+        s.apply(PLACE_RESISTOR, &json!({"x_nm":index as i64 * 5_080_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+        let symbol = s.inspect()["project"]["schematic"]["symbols"][index]["id"].clone();
+        s.apply(
+            PLACE_FOOTPRINT,
+            &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+    }
+    let view = crate::board::track::tests::view(&s);
+    let moved: std::collections::BTreeSet<String> = view.footprint_ids().collect();
+    let found = view.courtyard_overlaps_involving(&moved);
+    let pairs = n * (n - 1) / 2;
+    assert!(pairs > MAX_REPORTED_COURTYARD_OVERLAPS);
+    assert_eq!((found.count, found.overlaps.len()), (pairs, MAX_REPORTED_COURTYARD_OVERLAPS));
+    // The first pairs in placement order are kept, each equal to its design-check finding
+    // (the design check lists its findings in its own canonical order).
+    assert_eq!(found.overlaps[0].items, ["footprint-3", "footprint-5"]);
+    assert_eq!(found.overlaps[1].items, ["footprint-3", "footprint-7"]);
+    let expected = design_check_courtyards(&s);
+    assert_eq!(expected.as_array().unwrap().len(), pairs);
+    assert!(found.overlaps.iter().all(|overlap| expected.as_array().unwrap().contains(&json!(overlap))));
+    let report = found.report();
+    assert_eq!((report["count"].clone(), report["truncated"].clone()), (json!(pairs), json!(true)));
 }
