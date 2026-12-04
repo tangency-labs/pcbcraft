@@ -311,8 +311,9 @@ impl PcbApp {
         }));
     }
 
-    /// Rebind retained drafts only after this setup host's own validated command. Never adopt
-    /// an external edit or a changed view/target/epoch; retained fields remain inspectable on error.
+    /// Rebind retained drafts only after this setup host's own validated command advances
+    /// the revision. A successful no-op keeps reviews intact. A changed view/target/epoch
+    /// is still refused, even for a no-op.
     fn refresh_setup_rule_context(&self, edit: &mut Edit) -> bool {
         let previous = edit.source;
         let mut source = previous;
@@ -320,6 +321,10 @@ impl PcbApp {
         if !self.views.view(source.view()).is_some_and(|view| view.accepts(source, &self.session)) {
             edit.error = Some("The originating view changed. Close and reopen Board setup.".into());
             return false;
+        }
+        if source.revision == previous.revision {
+            edit.error = None;
+            return true;
         }
         let Some(project) = self.session.snapshot() else {
             return false;

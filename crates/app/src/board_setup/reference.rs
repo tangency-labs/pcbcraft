@@ -668,9 +668,7 @@ impl PcbApp {
                         Some(error)
                     } else {
                         let changed = self.session.revision() != edit.source.revision;
-                        if changed {
-                            self.refresh_setup_rule_context(edit);
-                        }
+                        self.refresh_setup_rule_context(edit);
                         edit.reference.generation.notice = Some(
                             if changed {
                                 "Zone outline created. Use the normal Pour copper controls to inspect the fill."

@@ -378,6 +378,73 @@ fn named_plane_review_is_read_only_and_creation_matches_the_command() {
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
+/// A successful no-op rule save retains the exact open plane review. A real rule edit
+/// revokes it; only a new preview may create the zone, as a separate Undo step.
+#[test]
+fn named_plane_review_survives_noop_board_defaults_but_not_a_real_edit() {
+    use pcbcraft_engine::board::rules::Values;
+
+    let (mut h, f) = fixture(1600.);
+    let view = h.state().views.active.id().0;
+    let layer = f.layers[1];
+    let revision = h.state().session.revision();
+    let setup = json!(h.state().session.project().unwrap().board_setup().unwrap());
+    rpc(
+        &mut h,
+        SET_BOARD_SETUP,
+        json!({"board":f.board,"expected_revision":revision,"setup":setup,"reference_intent":{"plane_defaults":[{"layer":layer,"net":f.ground}]}}),
+    )
+    .unwrap();
+    let values = Values { clearance_nm: 350_000, ..Values::default() };
+    let revision = h.state().session.revision();
+    rpc(&mut h, pcbcraft_engine::SET_RULES, json!({"board":f.board,"expected_revision":revision,"rules":values})).unwrap();
+    let revision = h.state().session.revision();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let mut checked = json!({"board":f.board,"layer":layer,"expected_revision":revision});
+    let old = rpc(&mut h, PREVIEW_PLANE_ZONE, checked.clone()).unwrap();
+    checked["acceptance"] = old["acceptance"].clone();
+    h.run();
+    open(&mut h);
+    named(&mut h, &format!("{REF}:tab:generate"));
+    let preview = format!("{REF}:generate:preview");
+    let create = format!("{REF}:generate:create");
+    named(&mut h, &preview);
+    h.get_by_label("Create plane zone");
+    named(&mut h, "board_setup:page:board_defaults");
+    named(&mut h, "button:Apply board defaults");
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    named(&mut h, "board_setup:page:reference_planes");
+    assert!(
+        handles(&mut h, &create).iter().any(|row| row["name"] == create && row["enabled"] == true),
+        "unchanged rules must retain the enabled plane review action"
+    );
+
+    named(&mut h, "board_setup:page:board_defaults");
+    named(&mut h, &format!("board_rules:{view}:{}:builtin", f.board));
+    named(&mut h, "button:Apply board defaults");
+    assert_eq!(h.state().session.revision(), revision + 1);
+    let edited = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    assert_ne!(edited, before);
+    named(&mut h, "board_setup:page:reference_planes");
+    assert!(handles(&mut h, &create).is_empty(), "an actual rule edit must discard a prior review");
+    named(&mut h, "button:Cancel");
+    checked["expected_revision"] = json!(revision + 1);
+    assert!(rpc(&mut h, APPLY_PLANE_ZONE, checked).unwrap_err().contains("preview changed"));
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), edited);
+    open(&mut h);
+    named(&mut h, &format!("{REF}:tab:generate"));
+    named(&mut h, &preview);
+    named(&mut h, &create);
+    assert_eq!(h.state().session.revision(), revision + 2);
+    assert_eq!(h.state().session.project().unwrap().boards().next().unwrap().zones().len(), 1);
+    named(&mut h, "button:Cancel");
+    rpc(&mut h, "edit.undo", json!({})).unwrap();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), edited);
+    rpc(&mut h, "edit.undo", json!({})).unwrap();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
 /// The actual Board Setup action confirms an exact existing zone on a board with an
 /// off-layer arc, but a new-zone action is not shown for the other saved layer.
 #[test]
