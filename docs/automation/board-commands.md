@@ -1,5 +1,23 @@
 # MCP board and connectivity commands
 
+## Creating a board
+
+`pcb.create_board` adds the project's first board. Without `setup` the board has
+only its Board Outline layer and no copper. Initialize the setup before adding
+tracks, zones or footprints that require a stackup. Simple footprints can be
+placed before initialization. The reply carries `next`:
+`{"command":"pcb.initialize_board_setup","board":"<board uuid>","reason":"..."}`,
+also when `inspect: false` reduces the reply to the revision. Call
+`pcb.initialize_board_setup` with an even `copper_layers` count from 2 through 64
+and the current `expected_revision` next. A board created with `setup` already has
+its layers and its reply has no `next`.
+
+When `setup` is omitted, initializing keeps the IDs of the technical layers the
+board already reports, including the Board Outline layer, so outline drawings stay
+on it and an ID read before initializing still addresses the same layer. A
+complete `setup` supplied by the caller is adopted as given: keep those layer IDs
+in it to preserve them. Only the board document changes.
+
 ## Placement origin
 
 `pcb.set_placement_origin` requires an explicit `board`, `expected_revision` and
@@ -187,6 +205,37 @@ Standalone via net intent uses `pcb.add_via` with optional `target`, or
 `pcb.set_via_net` with `vias` and either `target` or `automatic: true`. Both share
 revision-checked GUI transactions. See [via net assignments](../pcb/via-net-assignments.md)
 for target qualification, inspection and unresolved-state behavior.
+
+## Footprint moves and dragged tracks
+
+`pcb.set_footprint_transform` and `pcb.align_footprints` carry the ends of tracks
+that sit on a moved pad on the track's layer; the rest of each track stretches
+(see [align to a reference footprint](../pcb/align-to-reference-footprint.md)).
+Their result names those tracks in `dragged_tracks`, taken from the same pass
+that moves them:
+
+```json
+{"revision": 12, "dragged_tracks": {
+  "board": "<board uuid>", "count": 1, "truncated": false,
+  "tracks": [{"id": "<track uuid>", "layer": "<layer uuid>", "width_nm": 250000, "locked": false,
+              "start": {"x_nm": 1000000, "y_nm": 1000000}, "end": {"x_nm": 0, "y_nm": 2000000}}]}}
+```
+
+Each entry has the shape of a track in the board inspection, with its committed
+ends, in track-ID order. Identity, layer and width never change; tracks carry no
+net of their own, so the net comes from board connectivity. `count` is the total
+number of dragged tracks. The list stops at 256 entries (`truncated: true` when
+more moved); read the board back for the rest. A move that drags nothing, or an
+unchanged transform that makes no edit, reports `count: 0` and an empty list.
+
+With the default `inspect: true`, `dragged_tracks` is added beside the project
+inspection. With `inspect: false` the result is only `revision` and
+`dragged_tracks`. Undo restores the tracks with the footprints in one step.
+In an open editor, a move whose complete reply (the inspection with
+`dragged_tracks`) would exceed the 16 MiB live reply limit is refused with
+`cap_exceeded` before anything changes; retry it with `inspect: false`.
+Set-pitch distribution (`pitch_nm`) runs as a prepared copper edit and does not
+report its dragged tracks yet, and neither does `pcb.move_items`.
 
 ## Route planning and connected drags
 

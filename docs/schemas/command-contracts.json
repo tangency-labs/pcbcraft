@@ -15305,8 +15305,6 @@
         },
         "required": [
           "symbol",
-          "reference",
-          "value",
           "expected_revision"
         ],
         "type": "object"
