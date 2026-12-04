@@ -237,6 +237,13 @@ clicking a choice: `via_protection:board_default` or
 value such as `via_protection:filled_capped`. After changing the selection,
 discover its handles again.
 
+In PCB Layout, **Analyze → Checks → Voltage Drop** is available through
+`toolbar:Checks:Voltage Drop`. The trial publishes named controls under
+`voltage_drop:VIEW_ID`, including `source`, `add_load`, `rise`, `budget`,
+`conditions`, `run`, and `close`. Discover the current pad choices and result
+rows after opening the relevant chooser or running the trial. Their keys are
+opaque. For the semantic command path, see [DC voltage drop](../pcb/voltage-drop.md#commands).
+
 The Parts Catalog uses `catalog:search` in both presentations. A result
 uses `catalog:item:KIND:[LIBRARY,ID,REVISION]`, where the address after
 `KIND:` is a JSON array and `KIND` is `part` or `symbol`. For example,

@@ -1301,6 +1301,28 @@ mod live {
             ],
         },
         WindowCommand {
+            id: "view.locate_track",
+            title: "Locate Straight Track",
+            summary: "Center and select one editable straight track on the addressed PCB Layout pane. Copies a track ID from inspection or an analysis result; does not verify the analysis or edit the project.",
+            params: &[
+                VIEW,
+                Param { name: "board", summary: "Physical board UUID from the pane or report", required: true, kind: Kind::Object },
+                Param { name: "track", summary: "Exact straight-track UUID", required: true, kind: Kind::Object },
+                Param {
+                    name: "expected_revision",
+                    summary: "Revision of the current track or analysis result",
+                    required: true,
+                    kind: Kind::Integer { min: 0, max: i64::MAX, step: 1 },
+                },
+                Param {
+                    name: "history_root_revision",
+                    summary: "Current editor project opening from inspect_editor",
+                    required: true,
+                    kind: Kind::Integer { min: 0, max: i64::MAX, step: 1 },
+                },
+            ],
+        },
+        WindowCommand {
             id: "view.highlight_net",
             title: "Highlight Net",
             summary: "Highlight a net across schematic and PCB views, or clear it. Uses a source in the addressed pane and the current project opening and revision. The action follows the existing Follow selection preference, preserving zoom, focus and history.",
@@ -1828,6 +1850,12 @@ mod live {
                 });
                 // Added outside the literal above, which is at serde_json's macro recursion limit.
                 entry["grid_snap"] = json!(view.camera.snap_enabled());
+                if view.workspace == Workspace::Board && !view.auxiliary() {
+                    entry["board"]["target"] = json!(view.board.target);
+                    entry["board"]["selected_straight_track"] = json!(view.board.target
+                        .and_then(|target| app.session.project()?.board_view(target))
+                        .and_then(|board| crate::board_clipboard::selected_straight_track(view, board)));
+                }
                 entry["highlighted_net"] = view.target().and_then(|target| {
                     app.views.net_probe_for(id, &app.session).map(|probe| probe.inspect(id, target))
                 }).unwrap_or(Value::Null);
@@ -2239,6 +2267,18 @@ mod live {
                     self.views.sync(&self.session);
                 }
                 ("view.set_panel_position", Some((view, _)), _) => self.set_panel_position(view, params)?,
+                ("view.locate_track", Some((view, _)), _) => {
+                    let project = self.session.project().ok_or("Open a project first.")?;
+                    let board = project.resolve_board(params["board"].as_str()).map_err(|error| error.to_string())?;
+                    let track = params["track"].as_str().and_then(|id| id.parse().ok()).ok_or("Choose a straight track UUID.")?;
+                    self.locate_straight_track(
+                        view,
+                        board,
+                        track,
+                        params["history_root_revision"].as_u64().ok_or("The project opening is required.")?,
+                        params["expected_revision"].as_u64().ok_or("The result revision is required.")?,
+                    )?;
+                }
                 ("view.highlight_net", Some((id, _)), _) => {
                     if params["expected_revision"].as_u64() != Some(self.session.revision())
                         || params["history_root_revision"].as_u64() != Some(self.session.history_root_revision())
