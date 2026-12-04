@@ -627,18 +627,7 @@ impl<'a> BoardView<'a> {
                 .or_else(|| component.map(|component| component.reference()))
                 .or_else(|| historical.map(|component| component.reference.as_str()))?;
             let definition = self.project.board.definition_for(footprint);
-            let value =
-                component.map(|component| component.display_value()).or_else(|| historical.map(|part| part.display_value())).unwrap_or_else(|| {
-                    definition
-                        .map_or("", |definition| {
-                            definition
-                                .fields
-                                .iter()
-                                .find(|field| field.role == super::user_artwork::FieldRole::Value)
-                                .map_or(definition.name.as_str(), |field| field.value.as_str())
-                        })
-                        .into()
-                });
+            let value = footprint.display_value(self.project);
             let pins = footprint.terminals_by_pad();
             let jumpers =
                 definition.filter(|definition| !definition.jumper_groups.is_empty() && self.has_accepted_connectivity()).and_then(|definition| {

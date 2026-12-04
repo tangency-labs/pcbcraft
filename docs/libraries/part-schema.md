@@ -326,7 +326,11 @@ Examples include `1 fF`, `1 aF`, `1 PHz` and `1 EHz`; larger values keep exa
 and are rejected without rounding. Zero has no prefix and ratios show the plain decimal.
 Every significant digit is kept and nothing is rounded, so the shown text parses
 back to the same stored value: submitting it unchanged is a no-op. Display never
-changes saved data, MCP output or the component's stored Value text.
+changes saved data or the component's stored Value text, and MCP `value` fields
+keep the canonical form (`0.000001 F`). The schematic symbols and components in
+project inspection, and board footprints, also report `display_value`: the text
+drawn on the sheet, board and fabrication layers (`1 µF`). Free-text values are
+reported unchanged.
 
 `library.parse_quantity` accepts a declared quantity and up to 128 input bytes.
 It recognizes decimal/scientific input, compatible base units and case-sensitive
