@@ -544,6 +544,26 @@ fn footprint_preview_bounds_dense_single_pad_replies() {
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
 }
 
+/// A revision whose only change is a pad's list of separate paste openings is refused by name,
+/// not reported as an unchanged pad that Apply would accept.
+#[test]
+fn footprint_preview_refuses_a_revision_that_changes_only_paste_windows() {
+    use crate::board::padstack::{LandGeometry, OffsetLand, PadStack};
+    let opening = |x_nm| OffsetLand {
+        geometry: LandGeometry { width_nm: 100_000, height_nm: 100_000, rotation: 0, shape: PadShape::Rectangle, corner_radius_nm: 0 },
+        offset: crate::schematic::Point { x_nm, y_nm: 0 },
+    };
+    let (mut session, _, params) = fixture(
+        |pad| pad.pad_stack = Some(Box::new(PadStack { mounting_paste_openings: vec![opening(-100_000), opening(100_000)], ..PadStack::default() })),
+        false,
+    );
+    let revision = session.revision();
+    let error = session.execute(PREVIEW_FOOTPRINT_REVISION, &params).unwrap_err();
+    assert_eq!(error.code(), crate::error_codes::ErrorCode::Unavailable);
+    assert!(error.to_string().contains("separate paste openings"), "{error}");
+    assert_eq!(session.revision(), revision);
+}
+
 /// Target errors, unavailable catalog content, and a conflicting latest revision never substitute
 /// another board, instance, footprint or older candidate.
 #[test]
