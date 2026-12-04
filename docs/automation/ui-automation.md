@@ -114,7 +114,12 @@ For reference planes, open `board_setup:page:reference_planes`. The three
 `board_setup:reference:tab:KEY` choices are `defaults`, `profiles`, and
 `generate`. In Generate, the `board_setup:reference:generate:layer` chooser
 lists saved defaults; `preview`, `discard`, and `create` use that same
-prefix. Review a split binding with `board_setup:reference:default:LAYER_ID:reaffirm`
+prefix. Expand `board_setup:reference:generate:options` for `priority`,
+`clearance_override`, `clearance` (when enabled), `thermal_gap`, `spoke_width`,
+`connection`, `minimum_island_area`, and `remove_unconnected_islands` under that
+options prefix. The `connection` choices are `thermal`, `solid`, and `none`.
+Finish editing numeric input before previewing; changing settings retires the old
+preview. Review a split binding with `board_setup:reference:default:LAYER_ID:reaffirm`
 or `board_setup:reference:profile:PROFILE_ID:SIGNAL_LAYER_ID:SIDE:reaffirm`
 (`SIDE` is `above` or `below`), then apply Board Setup. In Layout, open
 `tab:Analyze` and `toolbar:Checks:Reference copper`.

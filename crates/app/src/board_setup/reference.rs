@@ -7,7 +7,7 @@ use pcbcraft_engine::board::{
         PlaneDefault, ReferenceBinding, ReferenceBindingState, ReferenceIntent, ReferenceProfile, ReferenceSide, ReferenceTarget, SignalReferences,
     },
     view::BoardView,
-    zones::Connection,
+    zones::{Connection, Options},
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -225,6 +225,8 @@ impl Draft {
     pub(super) fn context_changed(&mut self) {
         self.choices = None;
         self.reaffirmed.clear();
+        self.generation.option_input_pending = false;
+        self.generation.reset_option_input = true;
         self.invalidate_review();
     }
 
@@ -239,6 +241,9 @@ struct Generation {
     layer: Option<Uuid>,
     review: Option<PlaneZoneReview>,
     notice: Option<String>,
+    options: Options,
+    option_input_pending: bool,
+    reset_option_input: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -326,7 +331,9 @@ impl Edit {
                 }
                 None
             }
-            Tab::Generate => draft.generation.show(ui, choices, &draft.original, nets, self.unit, self.profile_ticket.is_none()),
+            Tab::Generate => {
+                draft.generation.show(ui, choices, &draft.original, nets, (self.unit, self.source.revision), self.profile_ticket.is_none())
+            }
         })
         .inner
     }
@@ -542,7 +549,7 @@ impl Generation {
         choices: &BoardChoices,
         intent: &ReferenceIntent,
         nets: &[(Uuid, String)],
-        unit: units::Unit,
+        (unit, revision): (units::Unit, u64),
         available: bool,
     ) -> Option<Action> {
         let saved = &choices.saved_defaults;
@@ -560,6 +567,9 @@ impl Generation {
             if self.layer != before {
                 self.review = None;
                 self.notice = None;
+                self.options = Options::default();
+                self.option_input_pending = false;
+                self.reset_option_input = true;
             }
             let needs_review = self.layer.is_some_and(|layer| choices.needs_review.contains_key(&ReferenceBinding::PlaneDefault { layer }));
             if let Some(net) = self.layer.and_then(|layer| intent.plane_default(layer)) {
@@ -569,10 +579,29 @@ impl Generation {
             if needs_review {
                 ui.label("The saved default needs review. Update or reaffirm it under Plane defaults, then apply Board setup.");
             }
+            if let Some(layer) = self.layer {
+                let key = format!("{HANDLE}:generate:options");
+                let before = self.options.clone();
+                controls::named_collapsing(ui, "plane_zone_options", "Zone settings", false, None, key.clone(), |ui| {
+                    ui.push_id(layer, |ui| {
+                        if std::mem::take(&mut self.reset_option_input) {
+                            crate::board_zones::discard_options_input(ui, &key);
+                        }
+                        self.option_input_pending = crate::board_zones::edit_options(ui, &mut self.options, &key, unit, (revision, true));
+                    });
+                });
+                if self.option_input_pending || self.options != before {
+                    self.review = None;
+                    self.notice = None;
+                }
+                if self.option_input_pending {
+                    ui.label(shell::dim("Finish or cancel the input in Zone settings before previewing."));
+                }
+            }
             let mut action = None;
             if controls::named_button(
                 ui,
-                available && self.layer.is_some() && !needs_review,
+                available && self.layer.is_some() && !needs_review && !self.option_input_pending,
                 "Preview whole-board zone",
                 format!("{HANDLE}:generate:preview"),
             )
@@ -615,11 +644,10 @@ fn show_review(ui: &mut Ui, review: &PlaneZoneReview, unit: units::Unit) {
         Connection::Solid => "Solid",
         Connection::None => "None",
     };
-    let clearance = settings.clearance_nm.map_or_else(|| "board rules".to_owned(), length);
+    let exact = |nm| units::edit_label(nm, unit);
+    let clearance = settings.clearance_nm.map_or_else(|| "board rules".to_owned(), exact);
     ui.label(format!("Priority {} · {connection} connection · Clearance: {clearance}", settings.priority));
-    if settings.connection == Connection::Thermal {
-        ui.label(format!("Thermal gap: {} · Spoke width: {}", length(settings.thermal_gap_nm), length(settings.spoke_width_nm)));
-    }
+    ui.label(format!("Thermal gap: {} · Spoke width: {}", exact(settings.thermal_gap_nm), exact(settings.spoke_width_nm)));
     ui.label(if settings.remove_unconnected_islands { "Unconnected islands: Remove" } else { "Unconnected islands: Keep" });
     if settings.min_island_area_nm2 > 0 {
         ui.label(format!("Minimum island area: {} nm²", settings.min_island_area_nm2));
@@ -641,47 +669,51 @@ impl PcbApp {
         let Some(layer) = generation.layer else { return };
         let mut params = json!({"board":board.board,"expected_revision":edit.source.revision,"layer":layer});
         generation.notice = None;
-        edit.error =
-            match action {
-                Action::Preview => {
-                    generation.review = None;
-                    match self.session.execute(PREVIEW_PLANE_ZONE, &params).map_err(|error| error.to_string()).and_then(|result| {
-                        serde_json::from_value::<PlaneZoneReview>(result).map_err(|error| format!("Could not read zone review: {error}"))
-                    }) {
-                        Ok(review) => {
-                            generation.review = Some(review);
-                            None
+        edit.error = match action {
+            Action::Preview => {
+                generation.review = None;
+                params["options"] = json!(generation.options);
+                match self.session.execute(PREVIEW_PLANE_ZONE, &params).map_err(|error| error.to_string()).and_then(|result| {
+                    serde_json::from_value::<PlaneZoneReview>(result).map_err(|error| format!("Could not read zone review: {error}"))
+                }) {
+                    Ok(review) => {
+                        generation.review = Some(review);
+                        None
+                    }
+                    Err(error) => Some(error),
+                }
+            }
+            Action::Create => {
+                let Some(review) = generation.review.take().filter(|review| {
+                    review.board == board.board
+                        && review.expected_revision == edit.source.revision
+                        && review.plan.layer == layer
+                        && review.plan.options == generation.options
+                        && !generation.option_input_pending
+                }) else {
+                    return;
+                };
+                params["acceptance"] = Value::String(review.acceptance);
+                params["options"] = json!(review.plan.options);
+                self.run(APPLY_PLANE_ZONE, &params);
+                if let Some(error) = self.message.take() {
+                    Some(error)
+                } else {
+                    let changed = self.session.revision() != edit.source.revision;
+                    self.refresh_setup_rule_context(edit);
+                    edit.reference.generation.notice = Some(
+                        if changed {
+                            "Zone outline created. Use the normal Pour copper controls to inspect the fill."
+                        } else {
+                            "The reviewed zone already exists. No change made."
                         }
-                        Err(error) => Some(error),
-                    }
+                        .into(),
+                    );
+                    self.repaint_editors(ctx);
+                    return;
                 }
-                Action::Create => {
-                    let Some(review) = generation.review.take().filter(|review| {
-                        review.board == board.board && review.expected_revision == edit.source.revision && review.plan.layer == layer
-                    }) else {
-                        return;
-                    };
-                    params["acceptance"] = Value::String(review.acceptance);
-                    params["options"] = json!(review.plan.options);
-                    self.run(APPLY_PLANE_ZONE, &params);
-                    if let Some(error) = self.message.take() {
-                        Some(error)
-                    } else {
-                        let changed = self.session.revision() != edit.source.revision;
-                        self.refresh_setup_rule_context(edit);
-                        edit.reference.generation.notice = Some(
-                            if changed {
-                                "Zone outline created. Use the normal Pour copper controls to inspect the fill."
-                            } else {
-                                "The reviewed zone already exists. No change made."
-                            }
-                            .into(),
-                        );
-                        self.repaint_editors(ctx);
-                        return;
-                    }
-                }
-            };
+            }
+        };
         ctx.request_repaint();
     }
 }
