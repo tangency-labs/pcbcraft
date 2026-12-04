@@ -1091,3 +1091,88 @@ fn finished_remote_cutout_revokes_inherited_strip_ownership() {
     assert!(findings.iter().any(|f| f["kind"] == "unresolved_copper" && f["object"] == json!(strip)));
     assert!(!findings.iter().any(|f| f["kind"] == "outside_stock" || f["kind"] == "wrong_net_copper"));
 }
+
+/// Saved defaults, profiles and reviewed generation are declarations, not copper semantics.
+/// Stripping every saved binding and re-pouring leaves the authored zone record untouched and
+/// reproduces the profile-driven verdict row exactly through a plain manual comparison.
+#[test]
+fn ordinary_zones_reproduce_generated_reference_artwork_and_verdicts() {
+    use crate::board::plane_zone::{APPLY_PLANE_ZONE, PREVIEW_PLANE_ZONE};
+
+    let (mut s, layers, nets) = fixture();
+    add_stock(&mut s);
+    let target = view(&s).target;
+    let setup = view(&s).setup().unwrap().clone();
+    let below = json!({"layer":layers[3],"net":nets[0]});
+    let mapping = json!({"signal_layer":layers[1],"below":below});
+    edit(
+        &mut s,
+        SET_BOARD_SETUP,
+        json!({"setup":setup,"reference_intent":{
+            "plane_defaults":[{"layer":layers[3],"net":nets[0]}],
+            "profiles":[{"id":PROFILE,"name":"Below","signals":[mapping]}]}}),
+    );
+    let mut args = json!({"board":target.board,"layer":layers[3],"expected_revision":s.revision(),
+        "options":serde_json::to_value(Options { connection: Connection::Solid, ..Options::default() }).unwrap()});
+    let review = s.execute(PREVIEW_PLANE_ZONE, &args).unwrap();
+    args["acceptance"] = review["acceptance"].clone();
+    let created = s.execute(APPLY_PLANE_ZONE, &args).unwrap();
+    assert_eq!(created["created"], true, "{created}");
+    let zone = view(&s).zones()[0].clone();
+    let mut pour = s.prepare_zone_fill(target, false).unwrap();
+    assert!(pour.step(1) && pour.take_result().unwrap().is_some());
+    let mut params = request(&s);
+    params["profile"] = json!(PROFILE);
+    let with_intent = s.execute(CHECK, &params).unwrap();
+    let row = with_intent["reference_copper"]["references"][0].clone();
+    assert_eq!(row["status"], "evaluated", "{row}");
+    assert_eq!(row["geometry"]["state"], "covered", "{row}");
+    assert_eq!(row["geometry"]["matching"][0]["zone"], json!(zone.id), "{row}");
+    let generation = with_intent["reference_copper"]["fill_generation"].clone();
+
+    // Remove the whole declaration layer: no defaults, no profiles, no generation shortcut.
+    let setup = view(&s).setup().unwrap().clone();
+    edit(&mut s, SET_BOARD_SETUP, json!({"setup":setup,"reference_intent":{}}));
+    assert!(view(&s).zones().first().is_some_and(|authored| *authored == zone), "clearing intent retargeted the zone");
+    let mut pour = s.prepare_zone_fill(target, false).unwrap();
+    assert!(pour.step(1) && pour.take_result().unwrap().is_some());
+    let params = manual(&s, json!({"below":below}));
+    let plain = s.execute(CHECK, &params).unwrap();
+    assert!(plain["reference_copper"].get("profile").is_none());
+    assert_ne!(plain["reference_copper"]["fill_generation"], generation, "the second verdict reused the first pour");
+    assert_eq!(plain["reference_copper"]["references"][0], row, "manual verdict differs from the profile verdict");
+}
+
+/// Authority follows history, not content: Undo and Redo revoke a captured reference report
+/// even when the restored project is byte-identical to the one the report was captured from.
+#[test]
+fn undo_and_redo_revoke_a_captured_reference_report() {
+    let (mut s, layers, nets) = fixture();
+    add_stock(&mut s);
+    add_zone(&mut s, layers[3], nets[0]);
+    let target = view(&s).target;
+    let mut pour = s.prepare_zone_fill(target, false).unwrap();
+    assert!(pour.step(1) && pour.take_result().unwrap().is_some());
+    let params = manual(&s, json!({"below":{"layer":layers[3],"net":nets[0]}}));
+    let captured = encode_documents(s.snapshot().unwrap()).unwrap();
+    let mut held = s.reference_check_job(&params).unwrap();
+    assert!(held.source().is_current(&s));
+    edit(
+        &mut s,
+        ADD_TRACKS,
+        json!({"board":target.board,"layer":layers[1],"width_nm":250_000,
+        "points":[{"x_nm":0,"y_nm":1_000_000},{"x_nm":4_000_000,"y_nm":1_000_000}]}),
+    );
+    assert!(!held.source().is_current(&s), "an authored edit must revoke the capture");
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), captured, "undo did not restore the capture state");
+    assert!(!held.source().is_current(&s), "restored content must not restore authority");
+    s.apply("edit.redo", &Value::Null).unwrap();
+    assert_ne!(encode_documents(s.snapshot().unwrap()).unwrap(), captured);
+    assert!(!held.source().is_current(&s), "redo must keep the capture revoked");
+    // No new pour started, so the captured slot is still owned and the engine can still hand
+    // out its report; only the host-facing session check above stops that report publishing.
+    assert!(held.step());
+    assert!(held.take_report().is_some(), "the old slot stays owned until a new pour replaces it");
+    assert!(!held.source().is_current(&s));
+}
