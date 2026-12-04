@@ -384,6 +384,31 @@ fn save_after_a_drive_remap_updates_the_opened_share() {
     assert_eq!(fixture.files.recent.entries()[0].path, drive.join("board.pc"));
 }
 
+/// A startup open loads the share that `canonical_path` resolved, not whatever the shown drive
+/// letter names by the time the loader runs. A directory symlink stands in for the drive.
+#[cfg(unix)]
+#[test]
+fn startup_open_after_a_drive_remap_loads_the_resolved_share() {
+    let fixture = Fixture::open();
+    let (share_a, share_b) = (fixture.dir.path().join("share-a"), fixture.dir.path().join("share-b"));
+    for share in [&share_a, &share_b] {
+        fs::create_dir(share).unwrap();
+        fs::copy(&fixture.path, share.join("board.pc")).unwrap();
+    }
+    let drive = fixture.dir.path().join("N");
+    std::os::unix::fs::symlink(&share_a, &drive).unwrap();
+    let (resolved, _) = pcbcraft_storage::canonical_path(&drive.join("board.pc")).unwrap();
+    // Linux never produces a drive spelling, so the test uses the one Windows shows.
+    let shown = drive.join("board.pc");
+
+    fs::remove_file(&drive).unwrap();
+    std::os::unix::fs::symlink(&share_b, &drive).unwrap();
+    let saved = load_as(&resolved, &shown).unwrap();
+
+    assert_eq!(saved.target.path(), fs::canonicalize(&share_a).unwrap().join("board.pc"));
+    assert_eq!(saved.target.shown_path(), shown);
+}
+
 /// On Windows an archive's save lock is created hidden, like a folder's, through
 /// `pcbcraft_storage::open_lock_file`.
 #[cfg(windows)]

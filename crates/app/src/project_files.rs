@@ -359,9 +359,15 @@ impl ProjectFiles {
         std::thread::Builder::new()
             .name("pcbcraft-open-recent".to_owned())
             .spawn(move || {
-                // Only the shown spelling is kept: `native::load` resolves it again for file operations.
-                let path = if resolve { pcbcraft_storage::canonical_path(&path).map(|(_, shown)| shown).unwrap_or(path) } else { path };
-                let result = native::load(&path).map(Outcome::Opened).map_err(|error| format!("Could not open {}: {error}", path.display()));
+                // Load the resolved path, so a drive remapped after this lookup can't swap the share;
+                // the shown spelling is for display only.
+                let result = match resolve.then(|| pcbcraft_storage::canonical_path(&path).ok()).flatten() {
+                    Some((resolved, shown)) => {
+                        native::load_as(&resolved, &shown).map_err(|error| format!("Could not open {}: {error}", shown.display()))
+                    }
+                    None => native::load(&path).map_err(|error| format!("Could not open {}: {error}", path.display())),
+                }
+                .map(Outcome::Opened);
                 let _ = send.send(result);
                 ctx.request_repaint();
             })

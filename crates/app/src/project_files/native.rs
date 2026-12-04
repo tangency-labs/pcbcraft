@@ -136,6 +136,11 @@ pub(super) fn load(path: &Path) -> Result<Saved, String> {
     load_resolved(&path, &shown).map_err(|error| folder::spell_as_shown(error, &path, &shown))
 }
 
+/// Load a target already resolved by `pcbcraft_storage::canonical_path`, keeping `shown` for display.
+pub(super) fn load_as(path: &Path, shown: &Path) -> Result<Saved, String> {
+    load_resolved(path, shown).map_err(|error| folder::spell_as_shown(error, path, shown))
+}
+
 /// Load the project at the resolved `path`, keeping `shown` as its display spelling.
 fn load_resolved(path: &Path, shown: &Path) -> Result<Saved, String> {
     let path = path.to_owned();
