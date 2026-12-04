@@ -628,19 +628,20 @@ impl BoardSetup {
         self.stackup.strata.iter().map(Stratum::thickness_nm).sum()
     }
 
-    /// Build an unapplied initial setup, retaining existing technical-layer identities so old
-    /// Board Outline drawings stay attached. The board and its history remain unchanged.
-    pub(super) fn initial(board: &super::Board, copper_layers: u64) -> Result<Self, CommandError> {
-        let mut setup = Self::preset(copper_layers)?;
-        if let Some(data) = &board.drawings
-            && !data.layers.is_empty()
-        {
-            setup.layers.retain(|layer| layer.purpose != LayerPurpose::Outline);
-            setup.layers.extend(data.layers.iter().cloned());
-            setup = Self::try_from(SetupRecords { materials: setup.materials, layers: setup.layers, stackup: setup.stackup })
-                .map_err(CommandError::InvalidParams)?;
+    /// Build an unapplied initial setup for an unconfigured board, retaining the identities of
+    /// every technical layer it already resolves: authored drawing layers and the virtual Board
+    /// Outline whose derived ID a caller may already hold. Outline drawings therefore stay
+    /// attached. A board that already has a setup is refused; use its existing catalog instead.
+    /// The board and its history remain unchanged.
+    pub(super) fn initial(view: super::view::BoardView<'_>, copper_layers: u64) -> Result<Self, CommandError> {
+        if view.setup().is_some() {
+            return Err(CommandError::Unavailable("board setup already exists; edit it with pcb.set_board_setup".to_owned()));
         }
-        Ok(setup)
+        let mut setup = Self::preset(copper_layers)?;
+        // Without a setup the resolved catalog holds only technical layers, and always one outline.
+        setup.layers.retain(|layer| layer.purpose != LayerPurpose::Outline);
+        setup.layers.extend(view.layers());
+        Self::try_from(SetupRecords { materials: setup.materials, layers: setup.layers, stackup: setup.stackup }).map_err(CommandError::InvalidParams)
     }
 
     /// Initialize any supported even copper-layer count without inventing material or thickness.
@@ -787,7 +788,9 @@ impl Session {
     /// Create the initial topology once. Populated boards require explicit opt-in to resolve
     /// existing ComponentSide/AllCopper bindings through the engine's front/all-copper rules;
     /// marker-only pads remain markers. Placements, definitions and mappings are unchanged.
-    /// Existing technical drawing layers are promoted with their original identities. Optional
+    /// Without a supplied `setup`, existing technical drawing layers, including the Board Outline
+    /// layer a board created without a setup reports, are promoted with their original
+    /// identities; a supplied setup is adopted as given, so the caller keeps those IDs. Optional
     /// silkscreen settings and a supplied complete setup draft are validated before publication;
     /// occupied drawing layers must remain valid in the adopted catalog.
     pub(crate) fn initialize_board_setup(&mut self, params: &Value) -> Result<(), CommandError> {
@@ -809,7 +812,9 @@ impl Session {
             }
             setup
         } else {
-            BoardSetup::initial(&project.board, count)?
+            let target = project.resolve_board(None)?;
+            let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+            BoardSetup::initial(view, count)?
         };
         let mut project = project.clone();
         let board = std::sync::Arc::make_mut(&mut project.board);

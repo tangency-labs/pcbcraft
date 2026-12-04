@@ -2483,10 +2483,39 @@ fn optional_board_creation_is_discoverable_revision_checked_and_undoable() {
     ));
     assert_eq!(created["project"]["boards"][0]["name"], "Controller");
     let board = created["project"]["boards"][0]["id"].clone();
+    assert_eq!(created["next"]["command"], pcbcraft_engine::INITIALIZE_BOARD_SETUP);
+    assert_eq!(created["next"]["board"], board);
     let undone = body(&call(&mut server, "execute", json!({"command":"edit.undo","params":{}})));
     assert_eq!(undone["project"]["boards"], json!([]));
     let redone = body(&call(&mut server, "execute", json!({"command":"edit.redo","params":{}})));
     assert_eq!(redone["project"]["boards"][0]["id"], board);
+}
+
+/// A board created without a setup names the setup command as its next step, also when
+/// inspection is suppressed; a board created with a setup does not.
+#[test]
+fn board_creation_without_setup_names_the_setup_step() {
+    let create = |setup: Option<Value>, inspect: bool| {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({})).unwrap();
+        let mut params = json!({"expected_revision":session.revision()});
+        if let Some(setup) = setup {
+            params["setup"] = setup;
+        }
+        let result =
+            crate::backend::call_session(&mut session, "engine.execute", &json!({"command":"pcb.create_board","inspect":inspect,"params":params}))
+                .unwrap();
+        (result, session.project().unwrap().board_target().unwrap().board)
+    };
+    for inspect in [false, true] {
+        let (result, board) = create(None, inspect);
+        assert_eq!(result["next"]["command"], pcbcraft_engine::INITIALIZE_BOARD_SETUP);
+        assert_eq!(result["next"]["board"], json!(board));
+        assert!(result["next"]["reason"].as_str().unwrap().contains("copper"));
+        let setup = pcbcraft_engine::board::setup::BoardSetup::new_board_draft(2).unwrap();
+        let (result, _) = create(Some(json!(setup)), inspect);
+        assert!(result.get("next").is_none(), "{result}");
+    }
 }
 
 /// Opt-in accepted history retains the physical object through the same headless commands.
@@ -2566,6 +2595,44 @@ fn populated_setup_and_footprint_deletion_are_discoverable_shared_commands() {
     assert_eq!(removed["project"]["board"]["assignments"][0]["placed"], false);
     assert_eq!(removed["project"]["schematic"], original["project"]["schematic"]);
     assert_eq!(execute(&mut s, "edit.undo", json!({}))["project"], configured["project"]);
+}
+
+/// A footprint move adds its `dragged_tracks` report to the project inspection, and keeps it
+/// as the whole answer, beside the revision, when inspection is suppressed.
+#[test]
+fn footprint_moves_report_dragged_tracks_with_and_without_inspection() {
+    use pcbcraft_engine::{PLACE_FOOTPRINT, SET_FOOTPRINT_TRANSFORM};
+    let mut s = server();
+    let execute = |s: &mut Server, command: &str, params: Value, inspect: bool| {
+        body(&call(s, "execute", json!({"command":command,"params":params,"inspect":inspect})))
+    };
+    let created = execute(&mut s, "project.new", json!({"create_board":true}), true);
+    let placed_symbol = execute(&mut s, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0,"expected_revision":created["revision"]}), true);
+    let symbol = placed_symbol["project"]["schematic"]["symbols"][0]["id"].clone();
+    let placed = execute(
+        &mut s,
+        PLACE_FOOTPRINT,
+        json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"2","2":"1"},"x_nm":0,"y_nm":0,"expected_revision":placed_symbol["revision"]}),
+        true,
+    );
+    let board = placed["project"]["board"]["id"].clone();
+    let footprint = placed["project"]["board"]["footprints"][0]["id"].clone();
+    let none = json!({"board":board,"count":0,"truncated":false,"tracks":[]});
+    let moved = execute(
+        &mut s,
+        SET_FOOTPRINT_TRANSFORM,
+        json!({"footprint":footprint,"x_nm":1_000_000,"y_nm":0,"rotation":0,"expected_revision":placed["revision"]}),
+        true,
+    );
+    assert!(moved["project"].is_object());
+    assert_eq!(moved["dragged_tracks"], none);
+    let turned = execute(
+        &mut s,
+        SET_FOOTPRINT_TRANSFORM,
+        json!({"footprint":footprint,"x_nm":1_000_000,"y_nm":0,"rotation":90,"expected_revision":moved["revision"]}),
+        false,
+    );
+    assert_eq!(turned, json!({"revision":moved["revision"].as_u64().unwrap() + 1,"dragged_tracks":none}));
 }
 
 /// The shared dispatcher retains clipboard payloads with inspect:false, while paste remains

@@ -430,6 +430,17 @@ fn call_editor_with_commit_limit(
                 let revision = session.apply_board_setup_with_commit(&params["params"], authorize)?;
                 return Ok(if params["inspect"] == false { json!({"revision": revision}) } else { session.inspect() });
             }
+            if params["inspect"].as_bool() != Some(false) && pcbcraft_engine::reports_dragged_tracks(id, &params["params"]) {
+                check_deferred_version(id, params)?;
+                return editor.session().execute_footprint_move_with_reply_check(id, &params["params"], |reply| {
+                    check_execute_reply_size(request, reply, reply_limit).map_err(|_| {
+                        Failure::new(
+                            ErrorCode::CapExceeded,
+                            "The footprint move's reply, the project inspection with `dragged_tracks`, exceeds the 16 MiB live reply limit; no edit was applied. Retry with `inspect: false`.",
+                        )
+                    })
+                });
+            }
             if !is_window_command(id) {
                 let result = call_session(editor.session(), method, params)?;
                 if matches!(id, "edit.undo" | "edit.redo") {
@@ -671,6 +682,57 @@ mod reply_size_tests {
         assert_eq!(editor.0.revision(), revision + 1);
         editor.0.apply("edit.undo", &Value::Null).unwrap();
         assert!(Arc::ptr_eq(&before, &editor.0.snapshot().unwrap()));
+    }
+
+    /// A footprint move whose complete reply, inspection plus `dragged_tracks`, would not fit the
+    /// live frame is refused before publication: project, revision and Undo/Redo stay as they
+    /// were. The same move fits at exactly its size, and `inspect: false` still answers.
+    #[test]
+    fn footprint_move_reply_limit_refuses_before_commit() {
+        use pcbcraft_engine::{PLACE_FOOTPRINT, PLACE_RESISTOR, SET_FOOTPRINT_TRANSFORM};
+
+        let mut editor = TestEditor(Session::default());
+        editor.0.execute("project.new", &json!({"create_board":true})).unwrap();
+        let placed = editor.0.execute(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":editor.0.revision()})).unwrap();
+        let symbol = placed["project"]["schematic"]["symbols"][0]["id"].clone();
+        let placed = editor
+            .0
+            .execute(
+                PLACE_FOOTPRINT,
+                &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"2","2":"1"},"x_nm":0,"y_nm":0,"expected_revision":editor.0.revision()}),
+            )
+            .unwrap();
+        let footprint = placed["project"]["board"]["footprints"][0]["id"].clone();
+        let request = |x_nm: i64, revision: u64, inspect: bool| {
+            json!({"method":"engine.execute","params":{"command":SET_FOOTPRINT_TRANSFORM,"inspect":inspect,"params":{
+                "footprint":footprint,"x_nm":x_nm,"y_nm":0,"rotation":0,"expected_revision":revision}}})
+        };
+        let first = request(1_000_000, editor.0.revision(), true);
+        let moved = call_editor(&mut editor, &first).unwrap();
+        assert!(moved["project"].is_object() && moved["dragged_tracks"].is_object(), "{moved}");
+        let size = serde_json::to_vec(&success_reply(&first, moved)).unwrap().len();
+        // Undo leaves a Redo step, so a refusal must also keep Redo available.
+        editor.0.apply("edit.undo", &Value::Null).unwrap();
+        let before = editor.0.snapshot().unwrap();
+        let inspection = editor.0.inspect();
+        assert_eq!(inspection["can_redo"], true);
+
+        let retry = request(1_000_000, editor.0.revision(), true);
+        let error = call_editor_with_commit_limit(&mut editor, &retry, size - 1, || Ok(())).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::CapExceeded.as_str());
+        assert!(error.message().contains("`inspect: false`"), "{error}");
+        assert!(Arc::ptr_eq(&before, &editor.0.snapshot().unwrap()));
+        assert_eq!(editor.0.inspect(), inspection);
+
+        let applied = call_editor_with_commit_limit(&mut editor, &retry, size, || Ok(())).unwrap();
+        assert_eq!(serde_json::to_vec(&success_reply(&retry, applied.clone())).unwrap().len(), size);
+        assert_eq!(applied["revision"], inspection["revision"].as_u64().unwrap() + 1);
+        assert_eq!(applied["can_redo"], false);
+
+        let bare = request(2_000_000, editor.0.revision(), false);
+        let answered = call_editor_with_commit_limit(&mut editor, &bare, size - 1, || Ok(())).unwrap();
+        assert_eq!(answered["revision"], applied["revision"].as_u64().unwrap() + 1);
+        assert!(answered["dragged_tracks"].is_object() && answered.get("project").is_none(), "{answered}");
     }
 
     /// Package completion enforces the exact live frame cap before publication and on dry runs,
