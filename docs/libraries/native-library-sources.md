@@ -744,8 +744,12 @@ On the desktop, `new`, `add` and `relocate` accept an absolute `path` instead of
 the picker, so an agent can finish the step without a person. `new` with `path`
 also takes optional `name` (default: the folder name), `library_id` (default:
 derived from the name, as the form does) and `license` (default:
-`MIT OR Apache-2.0`). It applies the form's ID rules and writes through the same
-create path, so an existing folder is refused unchanged. The library is
+`MIT OR Apache-2.0`). The command refuses a `name` or `library_id` longer than
+64 characters and a `license` longer than 128, the library manifest's own limits.
+It applies the form's ID rules and writes through the same
+create path, so an existing folder is refused unchanged. A folder path longer than
+4096 UTF-8 bytes is refused before it registers, from `path` or a picker, because
+saved registrations keep at most that length. The library is
 registered when `inspect_editor` shows it as a source.
 
 `app.library_catalog_edit` addresses a Parts Library `view` and opens its selected

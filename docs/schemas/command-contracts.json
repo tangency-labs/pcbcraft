@@ -16366,17 +16366,17 @@
             "type": "string"
           },
           "library_id": {
-            "maxLength": 80,
+            "maxLength": 64,
             "minLength": 1,
             "type": "string"
           },
           "license": {
-            "maxLength": 80,
+            "maxLength": 128,
             "minLength": 1,
             "type": "string"
           },
           "name": {
-            "maxLength": 80,
+            "maxLength": 64,
             "minLength": 1,
             "type": "string"
           },

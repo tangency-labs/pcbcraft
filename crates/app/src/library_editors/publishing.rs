@@ -624,7 +624,7 @@ impl PcbApp {
                 else {
                     return Ok(Completion::Cancelled(return_to));
                 };
-                let locator = path.to_str().filter(|s| s.len() <= 4096).ok_or("Choose a UTF-8 folder path of at most 4096 bytes.")?.to_owned();
+                let locator = crate::native_sources::folder_locator(&path)?;
                 let parsed = pcbcraft_storage::library::publishing::create(&path, &manifest)?;
                 Ok(Completion::Created { source, path: locator, parsed: Arc::new(parsed), generation, return_to })
             });
