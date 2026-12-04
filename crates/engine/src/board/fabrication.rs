@@ -1042,6 +1042,10 @@ impl BoardView<'_> {
                 if let Some(land) = pad.aperture_override(surface, true).unwrap_or_else(inherited) {
                     gerber.pad(&land, *placed_cardinal && land.cardinal, ApertureFunction::Material)?;
                 }
+                // A windowed stencil flashes each separate opening; its single aperture is empty.
+                for land in pad.paste_openings(surface) {
+                    gerber.pad(land, *placed_cardinal && land.cardinal, ApertureFunction::Material)?;
+                }
             }
             board_graphics(&mut gerber, self, LayerPurpose::Paste, Some(surface), selection);
             footprint_process_graphics(&mut gerber, &process_graphics, &layers, LayerPurpose::Paste, surface, selection);

@@ -44,7 +44,8 @@
   and preserving internal connections/no-connect markers.
 - G and group dragging retain external connections.
 - Drawing-bound overlap warnings with compact amber counts, reference tooltips and a right-click
-  chooser for hidden symbols.
+  chooser for hidden symbols; agents read the same groups with
+  [`schematic.check_overlaps`](../automation/board-commands.md#overlapping-symbols).
 - Directional boxes, modifier selection, Ctrl/Cmd+A Select All on the current sheet respecting
   Selection filters, and group move/delete for components, wires and named-net anchors.
 - System clipboard copy/cut/paste and duplicate across panes/windows/instances, pinned native

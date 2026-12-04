@@ -62,7 +62,7 @@ fn protection_round_trips_and_unprotected_boards_keep_their_bytes() {
     let original = save(&session);
     assert_eq!(encode_documents(decode_documents(&original).unwrap()).unwrap(), original);
     let plain: Value = serde_json::from_str(&board_text(&original)).unwrap();
-    assert_ne!(plain["format"], "pcbcraft-board/67");
+    assert_ne!(plain["format"], "pcbcraft-board/68");
     assert!(plain.get("via_protection").is_none());
 
     let revision = session.revision();
@@ -72,7 +72,7 @@ fn protection_round_trips_and_unprotected_boards_keep_their_bytes() {
     let plugged = save(&session);
     let changed = changed_lines(&board_text(&original), &board_text(&plugged));
     assert_eq!(changed.len(), 2, "{changed:?}");
-    assert!(changed[0].contains("pcbcraft-board/67"), "{changed:?}");
+    assert!(changed[0].contains("pcbcraft-board/68"), "{changed:?}");
     assert!(changed[1].contains(&via.to_string()) && changed[1].contains("\"protection\":\"plugged\""), "{changed:?}");
     assert_eq!(encode_documents(decode_documents(&plugged).unwrap()).unwrap(), plugged);
 
@@ -139,7 +139,7 @@ fn invalid_requests_are_refused_and_locked_vias_accept_protection() {
     assert!(view(&session).vias()[0].locked);
 }
 
-/// The native reader refuses protection under an older header, a format 67 header without any
+/// The native reader refuses protection under an older header, a format 68 header without any
 /// protection, an explicit null and an unknown value.
 #[test]
 fn native_reader_refuses_malformed_protection() {
@@ -156,19 +156,19 @@ fn native_reader_refuses_malformed_protection() {
         decode_documents(&documents)
     };
     let plain_format = serde_json::from_str::<Value>(&board_text(&plain)).unwrap()["format"].clone();
-    assert!(edit(&protected, &|board| board["format"] = plain_format.clone()).unwrap_err().contains("format 67"));
-    assert!(edit(&plain, &|board| board["format"] = json!("pcbcraft-board/67")).unwrap_err().contains("format 67"));
+    assert!(edit(&protected, &|board| board["format"] = plain_format.clone()).unwrap_err().contains("format 68"));
+    assert!(edit(&plain, &|board| board["format"] = json!("pcbcraft-board/68")).unwrap_err().contains("format 68"));
     assert!(edit(&protected, &|board| board["vias"][0]["protection"] = Value::Null).is_err());
     assert!(edit(&protected, &|board| board["vias"][0]["protection"] = json!("capped")).is_err());
     assert!(edit(&plain, &|board| board["via_protection"] = Value::Null).is_err());
     assert!(
         edit(&plain, &|board| {
-            board["format"] = json!("pcbcraft-board/67");
+            board["format"] = json!("pcbcraft-board/68");
             board["via_protection"] = json!("plugged");
         })
         .is_ok()
     );
-    assert!(edit(&protected, &|board| board["format"] = json!("pcbcraft-board/68")).unwrap_err().contains("newer"));
+    assert!(edit(&protected, &|board| board["format"] = json!("pcbcraft-board/69")).unwrap_err().contains("newer"));
     assert_eq!(persistence::CURRENT_BOARD_FORMAT, plain_format, "unprotected boards keep the current write format");
 }
 

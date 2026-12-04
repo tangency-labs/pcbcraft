@@ -82,7 +82,7 @@ could not tell apart; move one of the vias.
 ## Storage
 
 A via's `protection` field and the board's `via_protection` field require
-[board format 67](../formats/native-project-storage.md#current-board-records).
+[board format 68](../formats/native-project-storage.md#current-board-records).
 Both are omitted when absent, so boards without protection keep their format
 and bytes. Changing one via's protection changes only that via's row and the
 format line.
