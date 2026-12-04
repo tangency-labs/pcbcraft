@@ -4924,17 +4924,23 @@ impl Session {
     /// same way. Plane-zone review checks arcs only when its plan would create copper intent.
     /// Those geometry operations still refuse active teardrops. Reference inspection observes
     /// completed fill or a known empty layer, without interpreting unrelated copper.
+    /// Setup requests with explicit reference metadata defer the copper restriction to shared
+    /// candidate preparation; all other authored board fields must remain unchanged.
     /// Fabrication checks its copper support in the writer because a configured run can leave copper out.
     fn validate_project_command(&self, id: &str, params: &Value) -> Result<(), CommandError> {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
         check_params(command, params)?;
+        let reviews_reference_intent = matches!(id, SET_BOARD_SETUP | PREVIEW_BOARD_SETUP)
+            && (params.get("reference_intent").is_some() || params.get("review_reference_bindings").is_some());
         let check_copper_geometry = id.starts_with("pcb.")
+            && !reviews_reference_intent
             && !matches!(
                 id,
                 INSPECT_LAYER_GROUPS
                     | SET_OUTPUT_RECIPE
                     | CHECK_ASSEMBLY
                     | EXPORT_FABRICATION
+                    | CANCEL_BOARD_SETUP_PREVIEW
                     | board::reference_check::CHECK
                     | board::reference_check::transition::CHECK
             );
@@ -5985,11 +5991,11 @@ impl Session {
                 Arc::make_mut(&mut project.board).local_nets = Arc::new(nets);
             }
             board::track::protect_locked(previous, &project)?;
-            if !previous.board.arcs.is_empty() && previous.board.arcs == project.board.arcs && previous.board != project.board {
-                return Err(CommandError::Unavailable(board::arc::UNSUPPORTED.into()));
-            }
-            if !previous.board.teardrops.is_empty() && previous.board.teardrops == project.board.teardrops && previous.board != project.board {
-                return Err(CommandError::Unavailable(board::teardrop::UNSUPPORTED.into()));
+            let retains_arcs = !previous.board.arcs.is_empty() && previous.board.arcs == project.board.arcs;
+            let retains_teardrops = !previous.board.teardrops.is_empty() && previous.board.teardrops == project.board.teardrops;
+            if (retains_arcs || retains_teardrops) && Self::board_changed_beyond_reference_intent(&previous.board, &mut project.board) {
+                let reason = if retains_arcs { board::arc::UNSUPPORTED } else { board::teardrop::UNSUPPORTED };
+                return Err(CommandError::Unavailable(reason.into()));
             }
         }
         // Materialize the legacy board address on the first physical edit, preserving
@@ -6073,6 +6079,22 @@ impl Session {
             board::teardrop::validate(&project).map_err(CommandError::InvalidParams)?;
         }
         Ok((project, highest))
+    }
+
+    /// Reference intent does not affect physical copper. Compare the complete candidate with
+    /// only this field temporarily restored; every other board field remains subject to the guard.
+    fn board_changed_beyond_reference_intent(before: &Arc<board::Board>, after: &mut Arc<board::Board>) -> bool {
+        if Arc::ptr_eq(before, after) {
+            return false;
+        }
+        if before.reference_intent == after.reference_intent {
+            return before != after;
+        }
+        let candidate = Arc::make_mut(after);
+        let intent = std::mem::replace(&mut candidate.reference_intent, before.reference_intent.clone());
+        let changed = before.as_ref() != &*candidate;
+        candidate.reference_intent = intent;
+        changed
     }
 
     /// Prepare and publish an edit, retaining the allocation watermark and bounded undo history.
