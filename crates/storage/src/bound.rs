@@ -110,14 +110,8 @@ impl Directory {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound && !create => return Ok(None),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                #[cfg(unix)]
-                let created = rustix::fs::mkdirat(self.file.as_ref(), name, Mode::from_raw_mode(0o777)).map_err(io::Error::from);
-                #[cfg(not(unix))]
-                let created = fs::create_dir(self.path.join(name));
-                match created {
-                    Ok(()) => self.sync()?,
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                    Err(error) => return Err(error),
+                if self.make_dir(name)? {
+                    self.sync()?;
                 }
                 open()?
             }
@@ -130,6 +124,23 @@ impl Directory {
             #[cfg(windows)]
             ancestors: self.ancestors.iter().cloned().chain(std::iter::once(self.file.clone())).collect(),
         }))
+    }
+
+    /// Create one directory entry through this parent. Returns `true` only when this call made
+    /// it, and `false` when the name already existed, whether a folder made by another process,
+    /// a file or a link; callers that remove what they created must record only `true`. Nothing
+    /// is opened or synced here, so the caller can record ownership before any later step fails.
+    pub(super) fn make_dir(&self, name: &str) -> io::Result<bool> {
+        component(name)?;
+        #[cfg(unix)]
+        let created = rustix::fs::mkdirat(self.file.as_ref(), name, Mode::from_raw_mode(0o777)).map_err(io::Error::from);
+        #[cfg(not(unix))]
+        let created = fs::create_dir(self.path.join(name));
+        match created {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// Open a regular leaf through this parent and reject symlinks, reparse points and special files.
