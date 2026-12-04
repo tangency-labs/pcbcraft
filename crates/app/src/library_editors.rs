@@ -107,6 +107,15 @@ impl Editors {
         ))
     }
 
+    /// Whether a symbol or footprint document is open for the published identity `library`/`id`
+    /// of `kind`, whatever its revision or whether it has unsaved edits. Documents that were
+    /// never published, or that are copies under a new identity, do not match.
+    pub(crate) fn definition_open(&self, kind: pcbcraft_engine::library::sources::Kind, library: &str, id: &str) -> bool {
+        self.documents.keys().any(|doc| {
+            self.published_drawing(*doc).is_some_and(|(open, reference)| open == kind && reference.library == library && reference.id == id)
+        })
+    }
+
     /// Runtime ID of the open part document with the same kind, library and id as `record`,
     /// whatever its revision. Used to switch to it instead of opening a second copy.
     pub(crate) fn open_part_with(&self, record: &pcbcraft_engine::part_authoring::Record) -> Option<u64> {

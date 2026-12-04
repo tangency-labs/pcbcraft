@@ -144,6 +144,10 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         Dialog::AddLibrary(_) => (ADD_LIBRARY, None, None),
         Dialog::DeleteLibrary(_) => ("delete_library", Some("Delete library"), fixed(dialog_target!("delete_library", "cancel"))),
         #[cfg(not(target_arch = "wasm32"))]
+        Dialog::DeleteLibraryItem(draft) if draft.command() == "app.library_delete_symbol" => {
+            ("delete_library_item", Some("Delete symbol"), fixed("delete_library_symbol:cancel"))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         Dialog::DeleteLibraryItem(_) => ("delete_library_item", Some("Delete part"), fixed("delete_library_part:cancel")),
         Dialog::NativePart(_) => ("part_selection", Some("Part selection"), fixed("native_part_selection:cancel")),
         Dialog::PasteOptions(_) => ("paste_options", Some("Paste Options"), fixed(dialog_target!("paste_options", "cancel"))),
