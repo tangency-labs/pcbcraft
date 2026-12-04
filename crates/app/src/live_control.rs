@@ -2644,6 +2644,18 @@ mod item_delete_tests {
         assert!(editor.refusal("app.library_delete_symbol").is_none());
         assert!(editor.refusal("app.library_delete_part").is_some());
     }
+    /// A footprint review lets only `app.library_delete_footprint` through its modal guard (#707).
+    #[test]
+    fn footprint_review_passes_only_the_footprint_command() {
+        let (_temp, mut app, key) = crate::native_sources::items::tests::footprint_fixture();
+        let ctx = egui::Context::default();
+        app.begin_library_item_delete(&ctx, "deletable-footprint", &key).unwrap();
+        crate::native_sources::items::tests::finish(&mut app, &ctx);
+        let editor = LiveEditor { app: &mut app, ctx: &ctx };
+        assert!(editor.refusal("app.library_delete_footprint").is_none());
+        assert!(editor.refusal("app.library_delete_symbol").is_some());
+        assert!(editor.refusal("app.library_delete_part").is_some());
+    }
 }
 
 #[cfg(test)]
