@@ -953,6 +953,74 @@ fn click_handle(h: &mut Harness<'_, PcbApp>, handle: &str) {
     h.run();
 }
 
+/// A DRC finding row is a live target scoped to its view. A named click selects and frames the
+/// reported track as a pointer click does, without editing the project; once an edit makes the
+/// result out of date the row stays listed but its target is disabled.
+#[test]
+fn named_drc_finding_selects_and_frames_its_track() {
+    use pcbcraft_engine::schematic::Point;
+    let mut h = ready();
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id().0;
+    h.state_mut().run_window_command(&ctx, "view.set_workspace", &json!({"view":view,"workspace":"board"})).unwrap();
+    h.state_mut().browser.open = false;
+    h.run();
+    let view = h.state().views.active.id().0;
+    let top = {
+        let project = h.state().session.project().unwrap();
+        project.boards().next().unwrap().layers().into_iter().find(|layer| layer.name == "Top").unwrap().id.to_string()
+    };
+    let ends = [Point { x_nm: 40_000_000, y_nm: 30_000_000 }, Point { x_nm: 45_000_000, y_nm: 30_000_000 }];
+    let revision = h.state().session.revision();
+    // Narrower than the default minimum track width, so the check reports this one track.
+    h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":50_000,"points":ends,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    let track = h.state().session.project().unwrap().boards().next().unwrap().tracks()[0].id;
+    h.state_mut().views.active.camera.center_on(Point { x_nm: 0, y_nm: 0 });
+    h.state_mut().run_drc();
+    for _ in 0..1000 {
+        h.step();
+        if !h.state().views.active.board.drc.pending() {
+            break;
+        }
+    }
+    h.run();
+    assert!(!h.state().views.active.board.drc.pending(), "checker did not complete");
+    let board = h.state().views.active.board.target.unwrap().board;
+    let report = h.state().session.check_design(&json!({"board":board})).unwrap();
+    let index = report["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|finding| finding["kind"] == "track_width" && finding["items"] == json!([track.to_string()]))
+        .expect("a track width finding for the narrow track");
+    let shown = |h: &Harness<'_, PcbApp>, at: Point| {
+        let camera = &h.state().views.active.camera;
+        camera.shows(egui::Rect::from_pos(camera.screen(at, egui::Rect::ZERO)))
+    };
+    assert!(!ends.iter().any(|&end| shown(&h, end)), "the track starts outside the view");
+
+    let handle = format!("board_drc:{view}:finding:{index}");
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("board_drc:{view}:")})).unwrap();
+    assert!(handles["handles"].as_array().unwrap().iter().any(|target| target["name"] == handle && target["enabled"] == true), "{handles}");
+    let before = h.state().session.inspect();
+    click_handle(&mut h, &handle);
+    assert_eq!(h.state().views.active.board.tracks.selected, std::collections::BTreeSet::from([track]));
+    assert!(ends.iter().all(|&end| shown(&h, end)), "the track is framed");
+    assert_eq!(h.state().session.inspect(), before, "selecting a finding edits nothing");
+
+    let revision = h.state().session.revision();
+    let moved = [Point { x_nm: 40_000_000, y_nm: 35_000_000 }, Point { x_nm: 45_000_000, y_nm: 35_000_000 }];
+    h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":250_000,"points":moved,"expected_revision":revision}));
+    h.run();
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("board_drc:{view}:")})).unwrap();
+    assert!(handles["handles"].as_array().unwrap().iter().any(|target| target["name"] == handle && target["enabled"] == false), "{handles}");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":handle})).unwrap_err().contains("disabled"));
+}
+
 /// Folding a Browser group only changes visibility, while its named child uses normal selection.
 #[test]
 fn named_browser_rows_follow_folding_and_select_the_same_symbol() {
