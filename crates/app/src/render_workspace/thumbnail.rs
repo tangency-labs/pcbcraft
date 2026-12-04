@@ -6,24 +6,30 @@ use egui::{Color32, ColorImage, Painter, Pos2, Rect, TextureHandle, TextureOptio
 use pcbcraft_board_solid::display_board;
 use pcbcraft_chrome::render_workspace::Visibility;
 use pcbcraft_engine::{
-    board::{setup::Side, user_artwork::Artwork, view::BoardView},
+    board::{
+        setup::{Layer, LayerPurpose, Side},
+        user_artwork::Artwork,
+        view::BoardView,
+    },
     library_graphics::Geometry,
 };
 use solidcore_record::Vec3;
-use solidcraft_viewport::{Camera, vec::Vec3Ops};
+use solidcraft_viewport::{
+    Camera,
+    vec::{Bounds, Vec3Ops},
+};
 
 use super::{
-    copper::RASTER_OFFSET_MM,
+    copper::{MM_PER_NM, RASTER_OFFSET_MM},
     scene::{self, Detail, Selection},
 };
 
 const SIZE: [usize; 2] = [384, 216];
-/// Twenty micrometers is below one pixel on a typical card-sized board, where reference
-/// lettering is too small to read. All fixed silkscreen remains visible.
-const DETAIL: Detail = Detail { chord_nm: 20_000, footprint_references: false };
-const MAX_INPUT: usize = 4096;
-const MAX_TRIANGLES: usize = 48_000;
-const MAX_PIXEL_TESTS: usize = 12_000_000;
+/// Twenty micrometers is below one pixel on a typical card-sized board.
+const CHORD_NM: i64 = 20_000;
+const MAX_BOARD_INPUT: usize = 12_000;
+const MAX_BOARD_SILK_INPUT: usize = 2_048;
+const MAX_RASTER_WORK: usize = 12_000_000;
 
 /// One transparent still image owned by the preview cache. Upload lazily on the UI thread.
 pub(crate) struct Thumbnail(Mutex<Picture>);
@@ -49,45 +55,32 @@ impl Thumbnail {
 
     /// Preserve the geometry provider or preview budget failure for diagnostics.
     fn build(board: BoardView<'_>) -> Result<ColorImage, String> {
-        if !within_input_budget(board) {
-            return Err("board exceeds the preview input budget".into());
-        }
-        let (stock, thickness) = display_board(board, DETAIL.chord_nm).map_err(|error| format!("board substrate: {error}"))?;
-        if stock.triangles.len() > MAX_TRIANGLES {
-            return Err("substrate exceeds the preview triangle budget".into());
-        }
+        let layers = scene::layers(board);
+        let detail = thumbnail_detail(board, &layers).ok_or("board exceeds the preview input budget")?;
+        let (stock, thickness) = display_board(board, detail.chord_nm).map_err(|error| format!("board substrate: {error}"))?;
         let camera = Camera::default().looking_from(Vec3::new(0.27, -0.68, 1.0));
         let (right, up, back) = camera.basis();
+        let project = |point: Vec3| Vec3::new(point.dot(right), -point.dot(up), point.dot(back));
+        let stock_points = || stock.positions_nm.iter().map(|&[x, y, z]| Vec3::new(x as f64, y as f64, z as f64) * MM_PER_NM);
+        let origin = bounds(stock_points()).center();
+        let mut raster = Raster::new(bounds(stock_points().map(|point| project(point - origin))))?;
         let light = Vec3::new(-0.4, -0.6, 1.0).normalized().unwrap_or(Vec3::Z);
         // The camera looks onto the front face. Inner and rear artwork are hidden by the stock.
-        let layers = scene::layers(board)
-            .iter()
-            .enumerate()
-            .filter(|(_, layer)| layer.side == Some(Side::Front))
-            .fold(0, |mask, (index, _)| mask | scene::layer_bit(index));
+        let layers =
+            layers.iter().enumerate().filter(|(_, layer)| layer.side == Some(Side::Front)).fold(0, |mask, (index, _)| mask | scene::layer_bit(index));
         // Saved previews use authored geometry and never start or depend on a copper-pour job.
         let selection = Selection { layers, visibility: Visibility { pours: false, ..Visibility::ALL }, fill: None, artwork_only: false };
-        let mut triangles = Vec::new();
-        let mut exceeded = false;
-        scene::visit_with_detail(&stock, board, thickness.nm(), RASTER_OFFSET_MM, DETAIL, selection, |material, _, points, normals| {
-            if triangles.len() == MAX_TRIANGLES {
-                exceeded = true;
-                return;
-            }
+        scene::visit_with_detail(&stock, board, thickness.nm(), RASTER_OFFSET_MM, detail, selection, |material, _, points, normals| {
             let normal = (normals[0] + normals[1] + normals[2]) * (1.0 / 3.0);
             if normal.dot(back) <= 0.0 {
                 return;
             }
-            let points = points.map(|p| Vec3::new(p.dot(right), -p.dot(up), p.dot(back)));
             let [r, g, b, _] = material.rgba();
             let strength = 0.68 + 0.38 * normal.dot(light).max(0.0);
             let shade = |channel| (f64::from(channel) * strength).round().min(255.0) as u8;
-            triangles.push(Triangle { points, color: Color32::from_rgb(shade(r), shade(g), shade(b)) });
+            raster.draw(points.map(project), Color32::from_rgb(shade(r), shade(g), shade(b)));
         })?;
-        if exceeded {
-            return Err("board surfaces exceed the preview triangle budget".into());
-        }
-        rasterize(&triangles).map_err(str::to_owned)
+        raster.finish().map_err(str::to_owned)
     }
 
     /// Fit the still within the card without stretching it. Transparent pixels show the shared
@@ -111,17 +104,23 @@ impl Thumbnail {
     }
 }
 
-/// Bound tessellation admission using authored items and path complexity. Footprint definitions
-/// can be inspected before resolving their placed pads, outlines and artwork.
-fn within_input_budget(board: BoardView<'_>) -> bool {
+/// Bound the work of the physical board independently of the optional front silkscreen.
+/// Board-level ink can contain many separate clipped polygons, so a dense drawing may use
+/// the same physical board and footprint ink with its board-level silkscreen hidden.
+fn thumbnail_detail(board: BoardView<'_>, layers: &[Layer]) -> Option<Detail> {
     let footprint_ids = board.footprint_ids();
     let cost = board.tracks().len() + 4 * board.arc_tracks().len() + 4 * board.vias().len() + footprint_ids.len();
-    let Some(mut remaining) = MAX_INPUT.checked_sub(cost) else { return false };
+    let mut remaining = MAX_BOARD_INPUT.checked_sub(cost)?;
+    let mut board_silk = 0;
+    let front_mask = layers.iter().find(|layer| layer.side == Some(Side::Front) && layer.purpose == LayerPurpose::Mask).map(|layer| layer.id);
+    let front_silk = layers.iter().find(|layer| layer.side == Some(Side::Front) && layer.purpose == LayerPurpose::Silkscreen).map(|layer| layer.id);
+    let outline = board.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Outline).map(|layer| layer.id).collect::<Vec<_>>();
     for drawing in board.drawings() {
-        let Some(left) = remaining.checked_sub(drawing.points.len() + drawing.text.as_ref().map_or(0, |text| 8 * text.content.len())) else {
-            return false;
-        };
-        remaining = left;
+        if Some(drawing.layer) == front_silk {
+            board_silk += drawing.points.len() + drawing.text.as_ref().map_or(0, |text| 8 * text.content.len());
+        } else if Some(drawing.layer) == front_mask || outline.contains(&drawing.layer) {
+            remaining = remaining.checked_sub(drawing.points.len())?;
+        }
     }
     for id in footprint_ids {
         let Some(definition) = board.footprint_definition(&id) else { continue };
@@ -138,10 +137,9 @@ fn within_input_budget(board: BoardView<'_>) -> bool {
                 _ => 8,
             })
             .sum::<usize>();
-        let Some(left) = remaining.checked_sub(cost) else { return false };
-        remaining = left;
+        remaining = remaining.checked_sub(cost)?;
     }
-    true
+    Some(Detail { chord_nm: CHORD_NM, footprint_references: false, board_silkscreen: board_silk <= MAX_BOARD_SILK_INPUT })
 }
 
 /// Estimate the number of path points a parameterized graphic can contribute to the scene.
@@ -156,43 +154,66 @@ fn graphic_cost(geometry: &Geometry) -> usize {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Triangle {
-    /// Orthographic coordinates, with screen Y down and depth increasing toward the eye.
-    points: [Vec3; 3],
-    color: Color32,
-}
-
-/// Fit projected geometry with breathing room, then use depth to preserve cutouts, plated
-/// walls and overlapping surfaces. Return no partial image when the pixel work exceeds the cap.
-fn rasterize(triangles: &[Triangle]) -> Result<ColorImage, &'static str> {
-    let [width, height] = SIZE.map(|dimension| dimension as f64);
-    let mut bounds = solidcraft_viewport::vec::Bounds::EMPTY;
-    for &point in triangles.iter().flat_map(|triangle| &triangle.points) {
+/// Bounds in the supplied frame, ignoring any non-finite vertices.
+fn bounds(points: impl IntoIterator<Item = Vec3>) -> Bounds {
+    let mut bounds = Bounds::EMPTY;
+    for point in points {
         bounds.add(point);
     }
-    let pixels_per_mm = 0.88 * (width / (bounds.max.x - bounds.min.x)).min(height / (bounds.max.y - bounds.min.y));
-    if bounds.is_empty() || !pixels_per_mm.is_finite() || pixels_per_mm <= 0.0 {
-        return Err("no finite visible board surface");
+    bounds
+}
+
+/// Fixed-size orthographic image with per-pixel depth so triangles can be consumed as the
+/// 3D scene emits them. Raster work and retained memory are independent of triangle storage.
+struct Raster {
+    center: Vec3,
+    pixels_per_mm: f64,
+    colors: Vec<Color32>,
+    depths: Vec<f64>,
+    budget: Option<usize>,
+}
+
+impl Raster {
+    /// Frame the complete stock silhouette with a margin for raised copper, mask and ink.
+    fn new(bounds: Bounds) -> Result<Self, &'static str> {
+        let [width, height] = SIZE.map(|dimension| dimension as f64);
+        let pixels_per_mm = 0.88 * (width / (bounds.max.x - bounds.min.x)).min(height / (bounds.max.y - bounds.min.y));
+        if bounds.is_empty() || !pixels_per_mm.is_finite() || pixels_per_mm <= 0.0 {
+            return Err("no finite visible board surface");
+        }
+        let size = SIZE[0] * SIZE[1];
+        Ok(Self {
+            center: bounds.center(),
+            pixels_per_mm,
+            colors: vec![Color32::TRANSPARENT; size],
+            depths: vec![f64::NEG_INFINITY; size],
+            budget: Some(MAX_RASTER_WORK),
+        })
     }
 
-    let center = bounds.center();
-    let size = SIZE[0] * SIZE[1];
-    let mut colors = vec![Color32::TRANSPARENT; size];
-    let mut depths = vec![f64::NEG_INFINITY; size];
-    let mut budget = MAX_PIXEL_TESTS;
-    for triangle in triangles {
-        let [a, b, c] = triangle
-            .points
-            .map(|point| Vec3::new((point.x - center.x) * pixels_per_mm + width * 0.5, (point.y - center.y) * pixels_per_mm + height * 0.5, point.z));
-        let area = edge(a, b, c.x, c.y);
-        if area.abs() < 1e-9 {
-            continue;
-        }
-        let inverse_area = area.recip();
+    /// Rasterize one orthographic triangle. Screen Y increases down and depth increases toward
+    /// the eye. Once the work budget is consumed, no further pixels are tested.
+    fn draw(&mut self, points: [Vec3; 3], color: Color32) {
+        let Some(budget) = self.budget else { return };
+        let [width, height] = SIZE.map(|dimension| dimension as f64);
+        let [a, b, c] = points.map(|point| {
+            Vec3::new(
+                (point.x - self.center.x) * self.pixels_per_mm + width * 0.5,
+                (point.y - self.center.y) * self.pixels_per_mm + height * 0.5,
+                point.z,
+            )
+        });
         let xs = pixel_span([a.x, b.x, c.x], width);
         let ys = pixel_span([a.y, b.y, c.y], height);
-        budget = budget.checked_sub(xs.len() * ys.len()).ok_or("board exceeds the preview raster work budget")?;
+        self.budget = budget.checked_sub(1 + xs.len() * ys.len());
+        if self.budget.is_none() {
+            return;
+        }
+        let area = edge(a, b, c.x, c.y);
+        if area.abs() < 1e-9 {
+            return;
+        }
+        let inverse_area = area.recip();
         for y in ys {
             for x in xs.clone() {
                 let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
@@ -204,17 +225,24 @@ fn rasterize(triangles: &[Triangle]) -> Result<ColorImage, &'static str> {
                 }
                 let depth = wa * a.z + wb * b.z + wc * c.z;
                 let index = y * SIZE[0] + x;
-                if depth > depths[index] {
-                    depths[index] = depth;
-                    colors[index] = triangle.color;
+                if depth > self.depths[index] {
+                    self.depths[index] = depth;
+                    self.colors[index] = color;
                 }
             }
         }
     }
-    if !colors.iter().any(|&color| color != Color32::TRANSPARENT) {
-        return Err("board surface contains no visible pixels");
+
+    /// A completed image may be composited at any aspect ratio; incomplete data is discarded.
+    fn finish(self) -> Result<ColorImage, &'static str> {
+        if self.budget.is_none() {
+            return Err("board exceeds the preview raster work budget");
+        }
+        if !self.colors.iter().any(|&color| color != Color32::TRANSPARENT) {
+            return Err("board surface contains no visible pixels");
+        }
+        Ok(ColorImage::new(SIZE, self.colors))
     }
-    Ok(ColorImage::new(SIZE, colors))
 }
 
 /// The signed 2D cross product for a pixel relative to an oriented triangle edge.
@@ -236,11 +264,16 @@ mod tests {
     /// Depth wins in either submission order and empty areas remain transparent.
     #[test]
     fn raster_keeps_nearer_surface_and_clear_background() {
-        let triangle = |z, color| Triangle { points: [Vec3::new(-1.0, -1.0, z), Vec3::new(1.0, -1.0, z), Vec3::new(0.0, 1.0, z)], color };
-        let front = triangle(1.0, Color32::GREEN);
-        let rear = triangle(-1.0, Color32::RED);
-        let image = rasterize(&[front, rear]).unwrap();
-        assert_eq!(image, rasterize(&[rear, front]).unwrap());
+        let points = |z| [Vec3::new(-1.0, -1.0, z), Vec3::new(1.0, -1.0, z), Vec3::new(0.0, 1.0, z)];
+        let scene = bounds(points(0.0));
+        let mut front_first = Raster::new(scene).unwrap();
+        front_first.draw(points(1.0), Color32::GREEN);
+        front_first.draw(points(-1.0), Color32::RED);
+        let mut rear_first = Raster::new(scene).unwrap();
+        rear_first.draw(points(-1.0), Color32::RED);
+        rear_first.draw(points(1.0), Color32::GREEN);
+        let image = front_first.finish().unwrap();
+        assert_eq!(image, rear_first.finish().unwrap());
         assert_eq!(image.pixels[SIZE[0] * (SIZE[1] / 2) + SIZE[0] / 2], Color32::GREEN);
         assert_eq!(image.pixels[0], Color32::TRANSPARENT);
     }
@@ -248,9 +281,39 @@ mod tests {
     /// Pathological overlap uses the same work limit as ordinary board geometry.
     #[test]
     fn raster_rejects_images_beyond_the_pixel_budget() {
-        let triangle = Triangle { points: [Vec3::ZERO, Vec3::X, Vec3::Y], color: Color32::GREEN };
-        let triangles = vec![triangle; 500];
-        assert_eq!(rasterize(&triangles), Err("board exceeds the preview raster work budget"));
+        let points = [Vec3::ZERO, Vec3::X, Vec3::Y];
+        let mut raster = Raster::new(bounds(points)).unwrap();
+        for _ in 0..500 {
+            raster.draw(points, Color32::GREEN);
+        }
+        assert_eq!(raster.finish(), Err("board exceeds the preview raster work budget"));
+    }
+
+    /// Dense physical boards can still produce a 3D card. Optional front artwork has its own
+    /// budget, so it cannot force an otherwise usable board to fall back to layout.
+    #[test]
+    fn dense_board_admission_is_independent_of_board_silkscreen() {
+        use std::fmt::Write;
+
+        let schematic = "(kicad_sch (version 20231120) (lib_symbols))";
+        let project = pcbcraft_engine::kicad_import::import(schematic, "Thumbnail capacity").unwrap();
+        let mut source = String::from("(kicad_pcb (version 20260206) (gr_rect (start 0 0) (end 50 40) (layer \"Edge.Cuts\"))");
+        for index in 0..1_100 {
+            let (x, y) = (index % 44 + 2, index / 44 + 2);
+            write!(source, "(via (at {x} {y}) (size 0.65) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") (net 0))").unwrap();
+        }
+        let bare = pcbcraft_engine::kicad_import::board::import(project.clone(), &format!("{source})")).unwrap().project;
+        let bare_board = bare.boards().next().unwrap();
+        assert_eq!(bare_board.vias().len(), 1_100);
+        assert!(thumbnail_detail(bare_board, &scene::layers(bare_board)).unwrap().board_silkscreen);
+
+        for index in 0..40 {
+            writeln!(source, r#"(gr_text "TEST ART" (at 46 {index}) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))"#).unwrap();
+        }
+        source.push(')');
+        let decorated = pcbcraft_engine::kicad_import::board::import(project, &source).unwrap().project;
+        let board = decorated.boards().next().unwrap();
+        assert!(!thumbnail_detail(board, &scene::layers(board)).unwrap().board_silkscreen);
     }
 
     /// Both original bundled boards produce visible material and transparent margins. Asset
@@ -273,6 +336,24 @@ mod tests {
             assert!(green_pixels > 1_000, "{} rendered only {green_pixels} green mask pixels", example.id);
             if let Some(dir) = std::env::var_os("PCBCRAFT_THUMBNAIL_TEST_DIR") {
                 let file = std::path::PathBuf::from(dir).join(format!("{}.png", example.id));
+                let rgba: Vec<_> = image.pixels.iter().flat_map(|color| color.to_array()).collect();
+                image::save_buffer(file, &rgba, SIZE[0] as u32, SIZE[1] as u32, image::ColorType::Rgba8).unwrap();
+            }
+        }
+    }
+    /// Optional local replay for user boards, preserving their saved documents.
+    #[test]
+    fn local_saved_board_pictures() {
+        let Ok(paths) = std::env::var("PCBCRAFT_THUMBNAIL_PROJECTS") else { return };
+        let paths: Vec<String> = serde_json::from_str(&paths).unwrap();
+        for (index, path) in paths.iter().enumerate() {
+            let project = pcbcraft_storage::preview(std::path::Path::new(path)).unwrap();
+            let board = project.boards().next().unwrap();
+            let started = std::time::Instant::now();
+            let image = Thumbnail::build(board).unwrap_or_else(|error| panic!("{path}: {error}"));
+            eprintln!("{path}: 3D {:?}, {} pixels", started.elapsed(), image.pixels.len());
+            if let Some(dir) = std::env::var_os("PCBCRAFT_THUMBNAIL_TEST_DIR") {
+                let file = std::path::PathBuf::from(dir).join(format!("recent-{index}.png"));
                 let rgba: Vec<_> = image.pixels.iter().flat_map(|color| color.to_array()).collect();
                 image::save_buffer(file, &rgba, SIZE[0] as u32, SIZE[1] as u32, image::ColorType::Rgba8).unwrap();
             }

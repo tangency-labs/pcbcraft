@@ -99,10 +99,11 @@ pub(super) struct Selection<'a> {
 pub(super) struct Detail {
     pub(super) chord_nm: i64,
     pub(super) footprint_references: bool,
+    pub(super) board_silkscreen: bool,
 }
 
 impl Detail {
-    pub(super) const STANDARD: Self = Self { chord_nm: super::copper::CHORD_NM, footprint_references: true };
+    pub(super) const STANDARD: Self = Self { chord_nm: super::copper::CHORD_NM, footprint_references: true, board_silkscreen: true };
 }
 
 /// Visit the full board or selected copper layers in millimeters relative to the board center.

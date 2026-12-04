@@ -34,7 +34,7 @@ pub(super) fn visit(
     selection: Selection<'_>,
     mut emit: impl FnMut(Material, uuid::Uuid, [Vec3; 3]),
 ) -> Result<()> {
-    let Detail { chord_nm, footprint_references } = detail;
+    let Detail { chord_nm, footprint_references, board_silkscreen } = detail;
     let layers = scene::layers(board);
     let selected: Vec<_> = layers
         .iter()
@@ -108,7 +108,8 @@ pub(super) fn visit(
                 }
             }
             for drawing in drawings.iter().filter(|drawing| {
-                selected.iter().any(|layer| layer.id == drawing.layer && layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(side))
+                board_silkscreen
+                    && selected.iter().any(|layer| layer.id == drawing.layer && layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(side))
             }) {
                 if let Some(width) = drawing.stroke_nm.filter(|_| drawing.text.is_some()) {
                     for path in drawing.text_paths() {
