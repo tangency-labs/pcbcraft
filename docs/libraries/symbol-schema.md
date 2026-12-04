@@ -95,8 +95,8 @@ source keeps its existing format and bytes.
 
 The native parser, the project's pinned copy, `library.read_symbol`, resolved
 part inspection, library copies and publication retain the record exactly, and
-the Parts Library preview shows its reference. Opening a version-9 symbol in the
-symbol editor uses `pcbcraft-library-item/12`, which keeps the record across
+the Parts Library preview shows its reference, kind and locator. Opening a
+version-9 symbol in the symbol editor uses `pcbcraft-library-item/12`, which keeps the record across
 edits and **Edit copy**, and shows it under **Original source**. The editor's
 `metadata` operation sets it through `symbol_settings.source`: a record moves
 the draft to `pcbcraft-library-item/12` and exports version 9, an explicit

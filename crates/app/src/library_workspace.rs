@@ -1260,6 +1260,8 @@ impl PcbApp {
                 chrome::detail(ui, "Units", &symbol.units().len().to_string());
                 if let Some(source) = &symbol.source {
                     chrome::detail(ui, "Source", &source.reference);
+                    chrome::detail(ui, "Source kind", &source.kind);
+                    chrome::detail(ui, "Source locator", &source.locator);
                 }
             }
             if let Some(footprint) = item.footprint() {
