@@ -461,6 +461,48 @@ impl Chains {
         self.owner[a] == self.owner[b]
     }
 
+    /// Close legs on the same forward-going bend have overlapping clearance
+    /// envelopes. Follow the ordered source run through each proposed stroke
+    /// so a folded return or a separate branch still needs clearance.
+    pub(super) fn same_corner<'a>(&self, a: usize, b: usize, path: impl Fn(usize) -> Option<([Point; 2], &'a [Point])>) -> bool {
+        if !self.same_run(a, b) {
+            return false;
+        }
+        let Some(chain) = self.units.get(&self.owner[a]) else { return false };
+        let position = |i| chain.members.iter().position(|m| m.0 == i);
+        let (Some(from), Some(to)) = (position(a), position(b)) else { return false };
+        let mut cone: Option<Cone> = None;
+        let mut previous = None;
+        let mut legs = 0;
+        for &(member, reverse) in &chain.members[from.min(to)..=from.max(to)] {
+            let Some((mut ends, bends)) = path(member) else { return false };
+            if reverse {
+                ends.reverse();
+            }
+            if previous.is_some_and(|end| end != ends[0]) {
+                return false;
+            }
+            legs += bends.len() + 1;
+            if legs >= MAX_POINTS {
+                return false;
+            }
+            let mut start = ends[0];
+            for end in (0..bends.len()).map(|i| bends[if reverse { bends.len() - 1 - i } else { i }]).chain(std::iter::once(ends[1])) {
+                if let Some(cone) = &mut cone {
+                    cone.extend(start, end);
+                    if !cone.corner {
+                        return false;
+                    }
+                } else {
+                    cone = Some(Cone::new(start, end));
+                }
+                start = end;
+            }
+            previous = Some(ends[1]);
+        }
+        true
+    }
+
     /// Same trace or an existing external trace contact. Internal candidate geometry
     /// must pass `validate_paths` before this permission can authorize a transaction.
     pub fn contact(&self, a: usize, b: usize) -> bool {
@@ -669,7 +711,9 @@ impl Validation {
         Self {
             future: Box::pin(async move {
                 let chains = capture(&query).await?;
-                chains.validate_paths(&query, &replacements, merge).await?;
+                if !replacements.is_empty() {
+                    chains.validate_paths(&query, &replacements, merge).await?;
+                }
                 Ok(chains)
             }),
         }

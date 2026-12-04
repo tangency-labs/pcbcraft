@@ -457,7 +457,7 @@ impl ParamKind {
             Self::ViaMoves => board::track::replacements::via_moves_schema(),
             Self::TrackReplacements => board::track::replacements::schema(),
             Self::TrackEnds => {
-                json!({"type":"array","minItems":1,"maxItems":board::track::MAX_TRACKS,"items":{"type":"object","properties":{"track":{"type":"string","format":"uuid"},"start":point_schema(),"end":point_schema()},"required":["track","start","end"],"additionalProperties":false}})
+                json!({"type":"array","minItems":1,"maxItems":board::track::MAX_TRACKS,"items":{"type":"object","properties":{"track":{"type":"string","format":"uuid"},"start":point_schema(),"end":point_schema(),"bends":{"type":"array","maxItems":board::track::MAX_PATH_POINTS-2,"items":point_schema()}},"required":["track","start","end"],"additionalProperties":false}})
             }
             Self::AlignMode => json!({"type":"string","enum":ALIGN_MODES}),
             Self::FootprintPitch => json!({"type":"integer","minimum":1,"maximum":board::transform::MAX_FOOTPRINT_PITCH_NM}),
@@ -953,6 +953,12 @@ impl ParamKind {
                                 && Self::Point.validate(&item["start"]).is_ok()
                                 && Self::Point.validate(&item["end"]).is_ok()
                                 && Self::DrawingId.validate(&item["track"]).is_ok()
+                                && item.get("bends").is_none_or(|value| {
+                                    value.as_array().is_some_and(|points| {
+                                        points.len() <= board::track::MAX_PATH_POINTS - 2
+                                            && points.iter().all(|point| Self::Point.validate(point).is_ok())
+                                    })
+                                })
                         })
                 }) =>
             {
@@ -1158,7 +1164,7 @@ pub struct Command {
 
 impl Command {
     /// Describe the command and its required inputs for discovery by MCP clients. Sheet-scoped
-    /// commands gain an optional `sheet`; `schematic.connect_pins` describes inferring it.
+    /// commands gain an optional `sheet`. Connected reshape flags describe which drag mode accepts them.
     pub fn to_json(&self) -> Value {
         let mut params: Map<String, Value> = self
             .params
@@ -1183,6 +1189,10 @@ impl Command {
             schema["dependentRequired"] = json!({"x_nm":["y_nm"], "y_nm":["x_nm"]});
         }
         if self.id == RESHAPE_TRACKS {
+            schema["allOf"] = json!(["allow_copper_collisions", "allow_clearance_violations"].map(|flag| json!({
+                "if": {"required": [flag], "properties": {(flag): {"const": true}}},
+                "then": {"required": ["mode"], "properties": {"mode": {"const": "highlight"}}}
+            })));
             schema["if"] = json!({"required":["mode"]});
             schema["then"] = json!({"properties":{"tracks":{"maxItems":board::track::MAX_PATH_POINTS}}});
         }
@@ -2741,17 +2751,34 @@ const CATALOG: &[Command] = &[
     Command {
         id: RESHAPE_TRACKS,
         title: "Reshape Tracks",
-        summary: "Set new start and end points for addressed track segments in one undo step, keeping layers and widths. Refused if a segment would collapse or reshaped copper would join two different nets.",
+        summary: "Set new start and end points for addressed track segments in one undo step, keeping layers and widths. A segment cannot collapse. Shorts are refused unless a connected highlight drag explicitly allows copper collisions.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
             Param {
                 name: "mode",
                 required: false,
-                summary: "Use highlight, walkaround, shove or shove_vias for a connected drag of up to 256 segments on a board without authored zones",
+                summary: "Use highlight, walkaround, shove or shove_vias for a connected drag of up to 256 segments. Track shove and collision-warning drags can run with pours enabled.",
                 kind: ParamKind::DragMode,
             },
-            Param { name: "tracks", required: true, summary: "Each track UUID with its new start and end", kind: ParamKind::TrackEnds },
+            Param {
+                name: "allow_copper_collisions",
+                required: false,
+                summary: "Permit clearance violations and copper overlaps, including shorts, in a connected highlight drag. Use pcb.check_design after placement for collision details.",
+                kind: ParamKind::Flag,
+            },
+            Param {
+                name: "allow_clearance_violations",
+                required: false,
+                summary: "In highlight mode, allow copper-clearance violations while preserving locks, direct contacts and net isolation",
+                kind: ParamKind::Flag,
+            },
+            Param {
+                name: "tracks",
+                required: true,
+                summary: "Each track UUID with its start, end and optional intermediate bends for a connected drag",
+                kind: ParamKind::TrackEnds,
+            },
         ],
     },
     Command {
@@ -3012,7 +3039,7 @@ const CATALOG: &[Command] = &[
             Param {
                 name: "mode",
                 required: false,
-                summary: "walkaround (default) detours, highlight shows a blocked path at collisions, shove moves eligible tracks, and shove_vias also moves eligible through vias on boards without zones",
+                summary: "walkaround (default) detours, highlight shows a blocked path at collisions, shove moves eligible tracks, and shove_vias also moves eligible through vias when pours are removed or the board has no zones",
                 kind: ParamKind::RouteMode,
             },
             Param {
