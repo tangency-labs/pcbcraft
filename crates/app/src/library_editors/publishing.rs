@@ -616,7 +616,7 @@ impl PcbApp {
         let id = params["library_id"].as_str().map_or_else(|| collection_id(&name), str::to_owned);
         let license = params["license"].as_str().map_or_else(|| NewLibrary::default().license, str::to_owned);
         let manifest = engine::new_library(&id, &name, &license)?;
-        let folder = path.to_str().ok_or("Choose a UTF-8 folder path of at most 4096 bytes.")?.to_owned();
+        let folder = crate::native_sources::folder_locator(&path)?;
         self.create_native_library(ctx, manifest, Some(folder), None)
     }
 
@@ -657,7 +657,7 @@ impl PcbApp {
                         None => return Ok(Completion::Cancelled(return_to)),
                     },
                 };
-                let locator = path.to_str().filter(|s| s.len() <= 4096).ok_or("Choose a UTF-8 folder path of at most 4096 bytes.")?.to_owned();
+                let locator = crate::native_sources::folder_locator(&path)?;
                 let parsed = pcbcraft_storage::library::publishing::create(&path, &manifest)?;
                 Ok(Completion::Created { source, path: locator, parsed: Arc::new(parsed), generation, return_to })
             });
