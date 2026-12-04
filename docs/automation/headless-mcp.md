@@ -23,6 +23,13 @@ transactions as PCB Layout. A derived typed net target is promoted in the same
 undo step as creation; inspection reports authored zone records and current net
 identity state. These commands do not create conductive fill.
 
+`pcb.inspect_zone_fill` reports the current fill without starting a pour. With
+`geometry: true` it also returns each zone's filled copper as outer loops and
+holes in board nanometres, with lines and exact arcs. Optional `zones` and
+`region` filters and a `max_points` limit bound the vertices, and `truncated`
+reports omitted islands. In the live editor a complete reply over the 16 MiB
+frame limit is refused as `cap_exceeded`. See [fill geometry](../pcb/copper-zone-outlines.md#fill-geometry).
+
 `pcb.move_items` takes `board`, `expected_revision`, a mixed `items` selection
 and integer `dx_nm`/`dy_nm` displacements. It translates the complete selection in
 one transaction, preserving identities and carrying unselected track ends on moved

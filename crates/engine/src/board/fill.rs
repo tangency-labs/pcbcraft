@@ -20,6 +20,7 @@ use uuid::Uuid;
 mod arcs;
 mod cache;
 mod cuts;
+pub(crate) mod inspect;
 pub(crate) mod reference;
 mod templates;
 pub mod worker;
