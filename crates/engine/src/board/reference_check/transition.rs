@@ -396,13 +396,10 @@ impl Job {
                 }
             }
         }
-        let mut nets = legs.iter().flat_map(|leg| leg.references.iter().map(|row| row.reference.net));
-        if let Some(net) = nets.next()
-            && nets.any(|other| other != net)
-        {
+        if reference_nets_differ(&first.references, &second.references) {
             return unsupported(
                 "different_reference_nets",
-                "Different reference nets require an explicitly supported return network, not a stitching via.",
+                "The two legs require different sets of reference nets. This requires an explicitly supported return network, not a stitching via.",
             );
         }
         let Some(via) = &self.return_via else { return ReturnContact::NotChecked };
@@ -484,6 +481,13 @@ fn resolve_via(view: BoardView<'_>, id: Uuid) -> Result<Via, CommandError> {
         .and_then(|index| vias.get(index))
         .cloned()
         .ok_or_else(|| CommandError::NotFound("Choose an existing through via on the addressed board.".into()))
+}
+
+/// At most two sides per leg: compare net membership, not side order or multiplicity.
+/// Equal sets are not proof that any two physical references share a return path.
+fn reference_nets_differ(first: &[ResultRow], second: &[ResultRow]) -> bool {
+    let has_net_missing_from = |from: &[ResultRow], to: &[ResultRow]| from.iter().any(|a| !to.iter().any(|b| a.reference.net == b.reference.net));
+    has_net_missing_from(first, second) || has_net_missing_from(second, first)
 }
 
 /// A nominated via needs exactly one reference side on each of its two signal legs.

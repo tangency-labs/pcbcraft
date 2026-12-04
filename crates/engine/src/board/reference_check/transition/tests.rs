@@ -441,6 +441,94 @@ fn optional_return_contact_is_independent_of_the_two_leg_results() {
     }
 }
 
+/// Compare both identified legs, not heterogeneity within one leg. Two inner signal
+/// legs can retain the same GND/VDD requirements while still needing multiple contact witnesses.
+#[test]
+fn dual_sided_legs_compare_reference_net_sets_without_pairing_sides() {
+    let mut fixture = fixture();
+    let board = view(&fixture.session).target.board;
+    let [front, first, second, back] = fixture.layers;
+    let tracks: Vec<_> = view(&fixture.session).tracks().iter().map(|track| track.id).collect();
+    edit(&mut fixture.session, "pcb.delete_tracks", json!({"board":board,"tracks":tracks,"vias":[fixture.signal]}));
+    edit(
+        &mut fixture.session,
+        "pcb.add_tracks",
+        json!({"board":board,"layer":front,"width_nm":250_000,
+            "points":[point((5_000_000,10_000_000)),point((8_000_000,10_000_000)),point(SIGNAL_AT),point((23_000_000,10_000_000)),point((25_000_000,10_000_000))],
+            "layer_changes":[{"at":1,"layer":first},{"at":2,"layer":second},{"at":3,"layer":back}],
+            "via_diameter_nm":600_000,"via_drill_nm":300_000}),
+    );
+    let view = view(&fixture.session);
+    fixture.signal = view.vias().iter().find(|via| json!(via.at) == point(SIGNAL_AT)).unwrap().id;
+    let setup = view.setup().unwrap().clone();
+    edit(&mut fixture.session, crate::net_labels::ADD, json!({"style":"local","name":"VDD","x_nm":30_000_000,"y_nm":30_000_000}));
+    let label = fixture.session.project().unwrap().net_labels().last().unwrap().object_id();
+    edit(&mut fixture.session, "nets.promote", json!({"anchor":{"net_label":label}}));
+    let nets = fixture.session.project().unwrap().inspect_net_registry().unwrap();
+    let vdd: Uuid = serde_json::from_value(nets["nets"].as_array().unwrap().iter().find(|row| row["name"] == "VDD").unwrap()["id"].clone()).unwrap();
+    let ground = fixture.nets[1];
+    let above = |net| json!({"layer":front,"net":net});
+    let below = |net| json!({"layer":back,"net":net});
+    let mapping = |layer, above_net: Option<Uuid>, below_net: Uuid| {
+        let mut signal = json!({"signal_layer":layer,"below":below(below_net)});
+        if let Some(net) = above_net {
+            signal["above"] = above(net);
+        }
+        signal
+    };
+    let mut last = None;
+    for (a, b, c, d, warning) in [
+        (Some(vdd), ground, Some(vdd), ground, false),
+        (Some(vdd), ground, Some(ground), vdd, false),
+        (Some(vdd), ground, Some(ground), ground, true),
+        (Some(ground), ground, None, ground, false),
+        (Some(vdd), ground, None, ground, true),
+    ] {
+        let signals = [mapping(first, a, b), mapping(second, c, d)];
+        edit(
+            &mut fixture.session,
+            "pcb.set_board_setup",
+            json!({"board":board,"setup":setup,"reference_intent":{"profiles":[{"id":PROFILE,"name":"Two legs","signals":signals}]}}),
+        );
+        fixture.refill();
+        let with = fixture.run();
+        assert_eq!(with["topology"]["status"], "identified", "{with:#}");
+        assert_eq!(with["topology"]["signal_net"], json!(fixture.nets[0]));
+        assert!(with["fill_generation"].is_u64());
+        let legs = with["legs"].as_array().unwrap();
+        assert_eq!(legs.len(), 2);
+        for (layer, upper, lower) in [(first, a, b), (second, c, d)] {
+            let leg = legs.iter().find(|leg| leg["signal_layer"] == json!(layer)).unwrap();
+            let rows = leg["references"].as_array().unwrap();
+            assert_eq!(rows.len(), 1 + usize::from(upper.is_some()));
+            if let Some(net) = upper {
+                assert_eq!(rows[0]["side"], "above");
+                assert_eq!(rows[0]["reference"], above(net));
+            }
+            let row = rows.last().unwrap();
+            assert_eq!(row["side"], "below");
+            assert_eq!(row["reference"], below(lower));
+            assert!(rows.iter().all(|row| row["status"] == "evaluated"));
+        }
+        if let Some(former) = last.replace(with["topology"].clone()) {
+            assert_eq!(former, with["topology"]);
+        }
+        let mut params = fixture.request();
+        params.as_object_mut().unwrap().remove("return_via");
+        let without = fixture.session.execute(CHECK, &params).unwrap()["reference_transition"].clone();
+        assert_eq!(without["legs"], with["legs"]);
+        assert_eq!(without["topology"], with["topology"]);
+        assert_eq!(without["fill_generation"], with["fill_generation"]);
+        if warning {
+            assert_eq!(with["return_contact"]["code"], "different_reference_nets", "{with:#}");
+            assert_eq!(without["return_contact"], with["return_contact"]);
+        } else {
+            assert_eq!(with["return_contact"]["code"], "reference_sides", "{with:#}");
+            assert_eq!(without["return_contact"], json!({"status":"not_checked"}));
+        }
+    }
+}
+
 /// A historical UUID cannot establish a different-net handoff. With a nominated via
 /// the unresolved binding makes contact unavailable; both physical leg rows remain independent.
 #[test]
