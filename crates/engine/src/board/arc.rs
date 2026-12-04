@@ -50,6 +50,12 @@ pub struct ArcTrack {
     pub direction: Direction,
 }
 impl ArcTrack {
+    /// The swept centerline length (radius times sweep), rounded to the nanometre; `None`
+    /// when the arc's geometry does not resolve.
+    pub fn length_nm(&self) -> Option<i64> {
+        geometry::ArcGeometry::from_track(self).ok().map(|arc| (arc.radius() * arc.sweep()).round() as i64)
+    }
+
     /// Exact squared radius in nm²; out-of-range center/start coordinates return an error.
     pub fn radius_squared_nm2(&self) -> Result<i128, String> {
         if !crate::wire::valid_point(&self.center) || !crate::wire::valid_point(&self.start) {

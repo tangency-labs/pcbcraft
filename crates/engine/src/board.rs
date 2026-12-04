@@ -56,6 +56,7 @@ pub mod power;
 pub mod ratsnest;
 pub mod reference;
 pub mod route;
+pub mod route_length;
 pub mod rules;
 pub mod setup;
 #[cfg(test)]
