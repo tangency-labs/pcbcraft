@@ -1,0 +1,184 @@
+use super::*;
+use crate::{
+    SET_FOOTPRINT_REFERENCE_OFFSET, SET_FOOTPRINT_TRANSFORM,
+    board::track::tests::{routed_fixture, view},
+    persistence::encode_documents,
+};
+use serde_json::json;
+
+/// The inked board box of one placement's printed reference.
+fn reference_box(session: &Session, id: &str) -> Box2 {
+    let footprint = view(session).footprints().find(|f| f.id == id).unwrap();
+    ink(footprint.graphics.iter().filter(|graphic| graphic.reference)).unwrap()
+}
+
+/// Board boxes of every copper land of one placement.
+fn pad_boxes(session: &Session, id: &str) -> Vec<Box2> {
+    view(session).footprints().find(|f| f.id == id).unwrap().pads.iter().filter_map(pad_area).collect()
+}
+
+/// Footprint IDs in ascending ID order.
+fn ids(session: &Session) -> Vec<String> {
+    let mut ids: Vec<_> = view(session).footprint_ids().collect();
+    ids.sort_by_key(|id| crate::schematic::wiring::parse_id(id, "footprint-"));
+    ids
+}
+
+/// Move a placement through the shared transform command.
+fn place(session: &mut Session, id: &str, x_nm: i64, y_nm: i64, rotation: u16) {
+    let board = view(session).target.board;
+    session
+        .apply(
+            SET_FOOTPRINT_TRANSFORM,
+            &json!({"board":board,"footprint":id,"x_nm":x_nm,"y_nm":y_nm,"rotation":rotation,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+}
+
+/// Run the tidy command on these footprints.
+fn tidy(session: &mut Session, footprints: &[&str], include_moved: Option<bool>) -> Result<u64, CommandError> {
+    let mut params = json!({"board":view(session).target.board,"footprints":footprints,"expected_revision":session.revision()});
+    if let Some(include_moved) = include_moved {
+        params["include_moved"] = json!(include_moved);
+    }
+    session.apply(TIDY_REFERENCES, &params)
+}
+
+/// Three 0402 resistors: `a` at the origin, `b` turned a quarter so its pads stand across the
+/// whole of `a`'s default reference, and the third far away.
+fn crowded() -> (Session, String, String) {
+    let mut session = routed_fixture();
+    let ids = ids(&session);
+    let (a, b) = (ids[0].clone(), ids[1].clone());
+    place(&mut session, &a, 0, 0, 0);
+    let text = reference_box(&session, &a);
+    place(&mut session, &b, (text[0] + text[2]) / 2, (text[1] + text[3]) / 2, 90);
+    place(&mut session, &ids[2], 20_000_000, 20_000_000, 0);
+    assert!(pad_boxes(&session, &b).iter().any(|pad| overlaps(*pad, text)), "the neighbour covers the default reference");
+    (session, a, b)
+}
+
+/// A neighbour's pads above the part push its reference to the next side, below, clear of every
+/// pad and reference, in one undo step that leaves the neighbour alone.
+#[test]
+fn crowded_neighbour_moves_the_reference_below_in_one_undo_step() {
+    let (mut session, a, b) = crowded();
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    let neighbour = reference_box(&session, &b);
+    let revision = session.revision();
+    tidy(&mut session, &[&a], None).unwrap();
+    assert_eq!(session.revision(), revision + 1, "one edit");
+    let moved = reference_box(&session, &a);
+    let gap = view(&session).silkscreen().pad_clearance_nm;
+    assert!(moved[1] > 0, "the reference now sits below the part: {moved:?}");
+    for pad in pad_boxes(&session, &a).into_iter().chain(pad_boxes(&session, &b)) {
+        assert!(!overlaps(moved, inflate(pad, gap)), "clear of every pad");
+    }
+    assert!(!overlaps(moved, neighbour), "clear of the neighbour's reference");
+    assert_eq!(reference_box(&session, &b), neighbour, "an unrequested reference stays");
+    let placement = session.project().unwrap().board.placement(parse(&a)).unwrap().clone();
+    assert!(placement.reference_offset.is_some());
+    assert_eq!(placement.x_nm, 0, "the package does not move");
+
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before, "one Undo restores the board");
+}
+
+/// The same board gives the same choice whatever the request order, and running it again is a no-op.
+#[test]
+fn the_choice_is_deterministic_and_repeating_it_changes_nothing() {
+    let (mut first, a, b) = crowded();
+    let mut second = Session::default();
+    second.open_snapshot(first.snapshot().unwrap());
+    tidy(&mut first, &[&a, &b], None).unwrap();
+    tidy(&mut second, &[&b, &a], None).unwrap();
+    let saved = encode_documents(first.snapshot().unwrap()).unwrap();
+    assert_eq!(saved, encode_documents(second.snapshot().unwrap()).unwrap());
+    let revision = first.revision();
+    tidy(&mut first, &[&a, &b], Some(true)).unwrap();
+    assert_eq!(first.revision(), revision, "clear references stay put");
+    assert_eq!(encode_documents(first.snapshot().unwrap()).unwrap(), saved);
+}
+
+/// References that are already clear, and references the user moved, are left unchanged unless
+/// the request includes moved ones.
+#[test]
+fn clear_and_user_moved_references_stay_unless_asked() {
+    let mut spread = routed_fixture();
+    let all = ids(&spread);
+    let before = encode_documents(spread.snapshot().unwrap()).unwrap();
+    let revision = spread.revision();
+    tidy(&mut spread, &all.iter().map(String::as_str).collect::<Vec<_>>(), None).unwrap();
+    assert_eq!(spread.revision(), revision, "no edit when every reference is clear");
+    assert_eq!(encode_documents(spread.snapshot().unwrap()).unwrap(), before);
+
+    let (mut session, a, _) = crowded();
+    let board = view(&session).target.board;
+    session
+        .apply(
+            SET_FOOTPRINT_REFERENCE_OFFSET,
+            &json!({"board":board,"footprint":a,"offset":{"x_nm":10_000,"y_nm":0},"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let revision = session.revision();
+    tidy(&mut session, &[&a], None).unwrap();
+    assert_eq!(session.revision(), revision, "a user-moved reference stays");
+    tidy(&mut session, &[&a], Some(true)).unwrap();
+    assert_eq!(session.revision(), revision + 1, "include_moved re-places it");
+    assert!(reference_box(&session, &a)[1] > 0);
+}
+
+/// A board edge across the default reference blocks it like a pad; the reference moves inside.
+#[test]
+fn board_edge_across_the_reference_moves_it_inside() {
+    let mut session = routed_fixture();
+    let a = ids(&session)[0].clone();
+    place(&mut session, &a, 0, 0, 0);
+    let text = reference_box(&session, &a);
+    place(&mut session, &a, 0, -1_000_000 - (text[1] + text[3]) / 2, 0);
+    crate::board::drc::tests::outline_square(&mut session, -10, -1, 40);
+    let revision = session.revision();
+    tidy(&mut session, &[&a], None).unwrap();
+    assert_eq!(session.revision(), revision + 1);
+    let moved = reference_box(&session, &a);
+    assert!(moved[1] >= -1_000_000, "inside the top edge: {moved:?}");
+}
+
+/// Unknown targets and stale revisions refuse the edit without touching the board.
+#[test]
+fn invalid_requests_change_nothing() {
+    let (mut session, a, _) = crowded();
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert!(tidy(&mut session, &[&a, "footprint-99999"], None).is_err());
+    let stale = json!({"footprints":[a],"expected_revision":session.revision() - 1});
+    assert!(session.apply(TIDY_REFERENCES, &stale).is_err());
+    assert!(session.apply(TIDY_REFERENCES, &json!({"footprints":[],"expected_revision":session.revision()})).is_err());
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Undoing the footprint's quarter turns and mirroring recovers the local displacement exactly.
+#[test]
+fn local_delta_inverts_quarter_turns_and_mirroring() {
+    let local = Point { x_nm: 300, y_nm: -700 };
+    for rotation in [0, 90, 180, 270] {
+        for bottom in [false, true] {
+            let mirrored = if bottom { -local.x_nm } else { local.x_nm };
+            let (x_nm, y_nm) = super::super::super::rotate(mirrored, local.y_nm, rotation);
+            assert_eq!(local_delta(Point { x_nm, y_nm }, rotation, bottom), local, "rotation {rotation}, bottom {bottom}");
+        }
+    }
+}
+
+/// An outline edge that passes through a box blocks it; one that only touches it does not.
+#[test]
+fn edge_crossing_ignores_touching() {
+    let area = [0, 0, 10, 10];
+    assert!(crosses(area, Point { x_nm: -5, y_nm: 5 }, Point { x_nm: 15, y_nm: 5 }));
+    assert!(!crosses(area, Point { x_nm: -5, y_nm: 10 }, Point { x_nm: 15, y_nm: 10 }));
+    assert!(!crosses(area, Point { x_nm: 20, y_nm: 0 }, Point { x_nm: 20, y_nm: 10 }));
+}
+
+/// Parse a footprint address used by these tests.
+fn parse(id: &str) -> u64 {
+    crate::schematic::wiring::parse_id(id, "footprint-").unwrap()
+}
