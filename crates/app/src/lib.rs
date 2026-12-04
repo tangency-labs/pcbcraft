@@ -3148,20 +3148,21 @@ impl PcbApp {
         #[cfg(target_arch = "wasm32")]
         let visible = self.views.hosts.get(&editor_layout::HostId::ROOT).filter(|_| !self.home).map(|host| host.layout.visible_views());
         for view in self.views.all_mut() {
-            #[cfg(target_arch = "wasm32")]
-            if view.board.reference_check.pending()
-                && (view.workspace != Workspace::Board || !visible.as_ref().is_some_and(|ids| ids.contains(&view.id())))
-            {
-                view.board.reference_check.cancel();
-            }
-            // Canvas input runs after the card paints. Match the final selection before
-            // either host can accept a completion for a check the user has left.
-            if view.board.reference_check.pending()
-                && let Some(board) = view.board.target.and_then(|target| self.session.project()?.board_view(target))
-            {
-                let selection = Self::reference_check_selection(&view.board, board);
-                if view.board.reference_check.cancel_changed_selection(selection) {
-                    ctx.request_repaint();
+            if view.board.reference_check.pending() {
+                // An auxiliary presentation (such as Parts Library) can replace the board
+                // canvas without changing the workspace or view ID.
+                let board_presented = view.workspace == Workspace::Board && !view.auxiliary();
+                #[cfg(target_arch = "wasm32")]
+                let board_presented = board_presented && visible.as_ref().is_some_and(|ids| ids.contains(&view.id()));
+                if !board_presented {
+                    view.board.reference_check.cancel();
+                } else if let Some(board) = view.board.target.and_then(|target| self.session.project()?.board_view(target)) {
+                    // Canvas input runs after the card paints. Match the final selection before
+                    // either host can accept a completion for a check the user has left.
+                    let selection = Self::reference_check_selection(&view.board, board);
+                    if view.board.reference_check.cancel_changed_selection(selection) {
+                        ctx.request_repaint();
+                    }
                 }
             }
             if view.board.reference_check.poll(&self.session, view.board.target) {

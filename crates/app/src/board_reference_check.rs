@@ -1076,6 +1076,64 @@ mod tests {
         assert_eq!(encode_documents(app.session.snapshot().unwrap()).unwrap(), bytes);
     }
 
+    /// An auxiliary presentation can hide the board canvas without hiding its layout leaf.
+    /// The post-paint host must retire pending work before polling, even though its source and selection still match.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn reference_check_cancels_when_parts_library_replaces_board_canvas() {
+        use crate::{PcbApp, Workspace, editor_layout::HostId};
+        use egui_kittest::kittest::Queryable;
+        use pcbcraft_engine::{ADD_TRACKS, REFILL_ZONES, schematic::Point};
+
+        let mut h = crate::tests::fill_harness();
+        let app = h.state_mut();
+        let target = app.views.active.board.target.unwrap();
+        let view = app.session.project().unwrap().board_view(target).unwrap();
+        let (reference, net) = (view.zones()[0].layer, view.zones()[0].net);
+        let signal = view.setup().unwrap().copper_stack().last().unwrap().layer;
+        let points = [Point { x_nm: 2_000_000, y_nm: 0 }, Point { x_nm: 5_000_000, y_nm: 0 }];
+        app.session
+            .apply(
+                ADD_TRACKS,
+                &json!({"board":target.board,"layer":signal,"width_nm":250_000,"points":points,"expected_revision":app.session.revision()}),
+            )
+            .unwrap();
+        app.session.execute(REFILL_ZONES, &json!({"board":target.board})).unwrap();
+        let track = app.session.project().unwrap().board_view(target).unwrap().tracks()[0].id;
+        let board = &mut app.views.active.board;
+        board.set_layer(&signal.to_string(), true, Some(true));
+        board.tracks.selected = [track].into();
+        board.reference_check.open = true;
+        h.run();
+
+        let app = h.state_mut();
+        let id = app.views.active.id();
+        let view = app.session.project().unwrap().board_view(target).unwrap();
+        let card = &mut app.views.active.board.reference_check;
+        card.manual_layer = Some(reference);
+        card.manual_net = ManualReferenceNet::choose(view, net);
+        let submission = Submission::Track { track, choice: Choice::Manual { layer: reference, net, above: true }, method: Method::ZoneFill };
+        card.run(&app.session, target, submission);
+        assert!(card.pending() && card.queue.current(&app.session, Some(target)));
+        // Enter the auxiliary presentation without native release_input cancelling first;
+        // Web release_input intentionally does not retire a check when focus alone moves.
+        app.views.active.library = Some(Default::default());
+        h.step();
+
+        let app = h.state();
+        let pane = &app.views.active;
+        assert_eq!(pane.id(), id);
+        assert_eq!(pane.workspace, Workspace::Board);
+        assert!(pane.library.is_some() && app.views.hosts[&HostId::ROOT].layout.visible_views().contains(&id));
+        assert!(h.query_by_label("PCB canvas").is_none());
+        let view = app.session.project().unwrap().board_view(target).unwrap();
+        let card = &pane.board.reference_check;
+        assert!(card.matches_submission(PcbApp::reference_check_selection(&pane.board, view)));
+        assert!(!card.pending());
+        assert_eq!(card.notice.as_deref(), Some("Reference check canceled."));
+        assert!(card.result.is_none());
+    }
+
     /// The real row renderer presents an incomplete finished-material proof and still
     /// offers a locator for a confirmed bore, without presenting any uncertain range.
     #[test]

@@ -7,6 +7,7 @@ import test from 'node:test';
 
 const source = readFileSync(new URL('../browser_worker.rs', import.meta.url), 'utf8');
 const js = source.match(/inline_js = r#"([\s\S]*?)"#/)[1];
+// `reference_smoke_manifest_decodes_in_engine` exercises the exact zero-chunk payload in Rust.
 const manifestBytes = readFileSync(new URL('reference_smoke_manifest.json', import.meta.url));
 
 async function harness(context) {
@@ -130,7 +131,7 @@ test('owned chunk count/total/per-buffer limits and one ordered transfer', async
     api.zone_worker_cancel(countBound);
     assert.throws(() => api.reference_worker_start(id, new Uint8Array(2049)), /transport bound/);
     assert.equal(workers.length, 0);
-    const manifest = Uint8Array.from(manifestBytes);
+    const manifest = bytes(42);
     api.reference_worker_start(id, manifest);
     assert.match(await opened[0].text(), /import init, \{pcbcraft_reference_worker as run\}/);
     assert.match(await opened[0].text(), /self\.postMessage\(\{ok:true, value\}, \[value\.buffer\]\)/);
@@ -144,7 +145,7 @@ test('owned chunk count/total/per-buffer limits and one ordered transfer', async
     let ran = false;
     const result = await executeReference(opened[0], request, (manifest, chunks) => {
         ran = true;
-        assert.deepEqual(manifest, Uint8Array.from(manifestBytes));
+        assert.deepEqual(manifest, bytes(42));
         assert.deepEqual(chunks, [bytes(1, 2, 3, 4), bytes(5, 6)]);
         assert.equal(chunks[1].buffer, request.pages[1].buffer, 'unpacking must not copy');
         return bytes(9);
@@ -202,14 +203,15 @@ test('full count and fragmentation cases bound native transfers and preserve eve
     }
 });
 
-test('generated worker rejects malformed framing before calling Wasm', async t => {
+test('generated worker forwards the zero-chunk smoke payload and rejects malformed framing', async t => {
     const {api, reserve, workers, opened} = await harness(t);
     const id = reserve();
-    api.reference_worker_start(id, bytes(1));
+    api.reference_worker_start(id, Uint8Array.from(manifestBytes));
     const {manifest,pages,lengths} = workers[0].requests[0];
     assert.deepEqual(pages, []);
     assert.deepEqual(lengths, new Uint32Array());
-    const result = await executeReference(opened[0], {manifest,pages,lengths}, (_, chunks) => {
+    const result = await executeReference(opened[0], {manifest,pages,lengths}, (received, chunks) => {
+        assert.deepEqual(received, Uint8Array.from(manifestBytes));
         assert.deepEqual(chunks, []);
         return bytes(9);
     });

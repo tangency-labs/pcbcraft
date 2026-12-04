@@ -40,6 +40,18 @@ pub(crate) fn board() -> Harness<'static, PcbApp> {
     h
 }
 
+/// Validate the exact zero-chunk fixture sent by the Node transport smoke test using the
+/// same engine evaluator and reply codec as the packaged Wasm export.
+#[test]
+fn reference_smoke_manifest_decodes_in_engine() {
+    use pcbcraft_engine::board::reference_check::{ZoneWorkerReport, evaluate_zone_worker};
+
+    let manifest = include_bytes!("../board_drc/jobs/browser_worker/reference_smoke_manifest.json");
+    let reply =
+        evaluate_zone_worker(manifest, &[], &std::sync::atomic::AtomicBool::new(false)).expect("Node smoke manifest is a valid engine request");
+    ZoneWorkerReport::decode(&reply.encode().unwrap()).expect("engine reply is valid for the host");
+}
+
 #[test]
 fn automatic_fill_updates_real_canvas_and_ratsnest_without_an_authored_edit() {
     let mut h = board();
