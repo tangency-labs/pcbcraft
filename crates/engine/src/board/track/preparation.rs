@@ -438,17 +438,14 @@ impl CopperEditJob {
     }
     /// Finish the existing path immediately after its own checks. Compound routes reach this
     /// only after replacement validation, avoiding an extra browser batch for ordinary edits.
-    /// For `MERGE_TRACKS`, run shared candidate validation and document-size checking here on
+    /// For `MERGE_TRACKS` and `REPLACE_TRACK_PATH`, run shared candidate validation and document-size checking here on
     /// the worker so committing on the editor thread only publishes the prepared snapshot.
-    /// A `REPLACE_TRACK_PATH` dry run keeps its report and drops the validated candidate.
+    /// `REPLACE_TRACK_PATH` is prepared the same way; its dry run keeps the report and drops
+    /// the candidate only after those checks pass.
     fn finish_prepared(&mut self) -> Result<(), CommandError> {
         let mut candidate = self.candidate.take();
-        // A dry run validates the whole replacement but publishes nothing.
-        if self.command == REPLACE_TRACK_PATH && self.params["dry_run"].as_bool() == Some(true) {
-            candidate = None;
-        }
         let mut prepared_highest = None;
-        if self.command == MERGE_TRACKS
+        if matches!(self.command, MERGE_TRACKS | REPLACE_TRACK_PATH)
             && let Some(project) = candidate.take()
         {
             let (prepared, highest) = Session::prepare_change_from_snapshot(
@@ -459,6 +456,11 @@ impl CopperEditJob {
             )?;
             candidate = Some(Arc::new(prepared));
             prepared_highest = Some(highest);
+        }
+        // A dry run passes the same transaction checks as an applied replacement, then
+        // publishes nothing: no revision, history or observer change.
+        if self.command == REPLACE_TRACK_PATH && self.params["dry_run"].as_bool() == Some(true) {
+            (candidate, prepared_highest) = (None, None);
         }
         self.result = Some(Ok(PreparedCopperEdit {
             displacements: if self.command == RESHAPE_TRACKS { self.displacements.take() } else { None },

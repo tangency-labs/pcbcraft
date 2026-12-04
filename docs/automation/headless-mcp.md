@@ -180,10 +180,15 @@ new path must also keep every contact the run had: each pad, other track, arc tr
 via that the run's copper touches must still touch the new path, on its layer and at
 its width, by the same contact test the connectivity uses. A narrower `width_nm` or
 another `layer` that would drop such a contact, leaving an airwire, is refused and the
-contact is named. Zone fills are not checked here; refill and run the design check. The result is `revision` plus `replace_track_path`:
+contact is named. A touched plated pad counts on whichever of its layers the new path
+uses, so a path moved to the back may keep the contact through the pad's back land. A
+board-authored net assignment (such as on imported routing) shared by every segment of
+the run is carried to the new segments; a run whose segments carry different
+assignments, or only some of which carry one, is refused. Zone fills are not checked here; refill and run the design check. The result is `revision` plus `replace_track_path`:
 `removed` (the run in chain order), `added` (the new track UUIDs in path order),
 `segments`, `layer`, `width_nm` and `dry_run`. With `dry_run` true the same checks
-run, `added` is empty and nothing changes. The reply is the same with
+run, including the transaction checks an applied edit passes, `added` is empty and
+nothing changes. The reply is the same with
 `inspect: false`, and an open editor prepares it off the editor thread like the other
 track edits.
 

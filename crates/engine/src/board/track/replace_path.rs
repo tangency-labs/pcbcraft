@@ -86,9 +86,10 @@ fn resolve_run(tracks: &[Track], ids: &[Uuid]) -> Result<Run, CommandError> {
 /// widths needs `width_nm`. Every pad, track, arc or via the run touched must still touch the
 /// new path, so a narrower width or another layer cannot silently drop a connection. Returns the reply envelope `{"replace_track_path": …}`, whose
 /// `removed` lists the run in chain order and `added` the new IDs in path order (empty on a dry
-/// run); preparation adds `revision` on completion. Counts,
+/// run); preparation adds `revision` on completion. A board-authored net shared by the whole
+/// run is carried to the new segments; a run of mixed assignments is refused. Counts,
 /// geometry and copper layers are checked again by the caller's candidate validation.
-pub(super) fn replace(project: &Project, tracks: &mut Vec<Track>, params: &Value, added: &mut BTreeSet<Uuid>) -> Result<Value, CommandError> {
+pub(super) fn replace(project: &Project, tracks: &mut Vec<Track>, params: &Value, added: &mut BTreeSet<Uuid>) -> Result<Replaced, CommandError> {
     let ids: Vec<Uuid> = param(params, "tracks")?;
     let run = resolve_run(tracks, &ids)?;
     let points: Vec<Point> = param(params, "points")?;
@@ -123,6 +124,7 @@ pub(super) fn replace(project: &Project, tracks: &mut Vec<Track>, params: &Value
     let old: Vec<&Track> =
         run.order.iter().filter_map(|id| view.tracks().binary_search_by_key(id, |t| t.id).ok().map(|i| &view.tracks()[i])).collect();
     keep_contacts(&run_contacts(view, &old)?, &points, layer, width_nm)?;
+    let assigned = authored_net(project, &run.order)?;
     validate_counts(tracks.len() - run.order.len() + points.len() - 1, project.board.vias.len()).map_err(CommandError::InvalidParams)?;
     let removed: BTreeSet<Uuid> = run.order.iter().copied().collect();
     tracks.retain(|track| !removed.contains(&track.id));
@@ -134,14 +136,39 @@ pub(super) fn replace(project: &Project, tracks: &mut Vec<Track>, params: &Value
         path.push(id);
         tracks.push(Track { id, locked: false, layer, width_nm, start: pair[0], end: pair[1] });
     }
-    Ok(json!({"replace_track_path": {
+    let origins = assigned.map(|original| path.iter().map(|&fragment| (fragment, original)).collect());
+    let report = json!({"replace_track_path": {
         "dry_run": dry_run,
         "removed": run.order,
         "added": if dry_run { Vec::new() } else { path },
         "segments": points.len() - 1,
         "layer": layer,
         "width_nm": width_nm,
-    }}))
+    }});
+    Ok(Replaced { report, origins })
+}
+
+/// The replacement's reply and, when the run carries a board-authored net, the origin map that
+/// gives every new segment that net through [`super::super::local_nets::LocalNets::with_track_fragments`].
+pub(super) struct Replaced {
+    pub(super) report: Value,
+    /// New segment ID to a run segment carrying the shared authored net.
+    pub(super) origins: Option<BTreeMap<Uuid, Uuid>>,
+}
+
+/// The run segment whose board-authored net every new segment should inherit, or `None` when
+/// no segment of the run has one. A run whose segments carry different authored nets, or only
+/// some of which carry one, is refused: the new path could not keep both.
+fn authored_net(project: &Project, run: &[Uuid]) -> Result<Option<Uuid>, CommandError> {
+    let nets = &project.board.local_nets;
+    let Some(&first) = run.first() else { return Ok(None) };
+    let net = nets.copper(first);
+    if let Some(other) = run.iter().find(|&&id| nets.copper(id) != net) {
+        return Err(CommandError::InvalidParams(format!(
+            "the run mixes board net assignments (track {first} and track {other} differ); replace runs that share one assignment"
+        )));
+    }
+    Ok(net.map(|_| first))
 }
 
 /// One piece of copper outside the run that the run touches, with the layers it occupies.
@@ -172,7 +199,8 @@ fn capsules(segments: impl Iterator<Item = (Point, Point)>, half: f64) -> Vec<(C
 
 /// Collect the pads, other straight and arc tracks and vias that the run's segments touch, by
 /// the island builder's own layer and contact tests. The run's own segments are excluded, and
-/// only copper near the run's bounding box is projected. Zone fills are not islands here and
+/// only copper near the run's bounding box is projected. Every layer group of a touched pad is
+/// included, so [`keep_contacts`] can accept a path that meets that pad on another layer. Zone fills are not islands here and
 /// are left to refill and DRC. Invalid arc geometry is an error, as for island building.
 fn run_contacts(view: BoardView<'_>, run: &[&Track]) -> Result<Vec<Contact>, CommandError> {
     let layer = run[0].layer;
@@ -191,10 +219,12 @@ fn run_contacts(view: BoardView<'_>, run: &[&Track]) -> Result<Vec<Contact>, Com
     for via in view.vias() {
         candidates.push((format!("via {}", via.id), None, CopperShape::Linear(PadContour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.))));
     }
-    for land in lands_from_footprints(view.footprints_meeting(reach)).into_iter().filter(|land| land.layers.contains(&layer)) {
-        candidates.push((format!("pad {} of {}", land.key.1, land.key.0), Some(land.layers.clone()), CopperShape::Linear(land.contour())));
+    let pad_name = |land: &Land| format!("pad {} of {}", land.key.1, land.key.0);
+    let lands = lands_from_footprints(view.footprints_meeting(reach));
+    for land in lands.iter().filter(|land| land.layers.contains(&layer)) {
+        candidates.push((pad_name(land), Some(land.layers.clone()), CopperShape::Linear(land.contour())));
     }
-    Ok(candidates
+    let mut contacts: Vec<Contact> = candidates
         .into_iter()
         .filter_map(|(name, layers, shape)| {
             let bounds = shape.bounds();
@@ -205,7 +235,16 @@ fn run_contacts(view: BoardView<'_>, run: &[&Track]) -> Result<Vec<Contact>, Com
                 bounds,
             })
         })
-        .collect())
+        .collect();
+    // A touched pad may keep its contact through its land on another layer, such as a plated
+    // pad's separate back-side land when the path moves to the back.
+    let touched: BTreeSet<String> = contacts.iter().map(|c| c.name.clone()).collect();
+    for land in lands.iter().filter(|land| !land.layers.contains(&layer) && touched.contains(&pad_name(land))) {
+        let shape = CopperShape::Linear(land.contour());
+        let bounds = shape.bounds();
+        contacts.push(Contact { name: pad_name(land), layers: Some(land.layers.clone()), shape, bounds });
+    }
+    Ok(contacts)
 }
 
 /// Refuse a path that would leave copper the run touched: each contact must still meet a new

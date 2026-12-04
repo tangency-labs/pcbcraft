@@ -1695,6 +1695,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
     let mut vias = project.board.vias.clone();
     let mut added = BTreeSet::new();
     let mut report = None;
+    let mut fragments = None;
     if let Some(RouteAddition { mut layer, points, changes }) = route {
         let explicit_width = params.get("width_nm").map(|_| param(params, "width_nm")).transpose()?;
         let width_nm = match &policy {
@@ -1811,7 +1812,9 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
         }
         added.extend(unique);
     } else if command == REPLACE_TRACK_PATH {
-        report = Some(replace_path::replace(project, &mut tracks, params, &mut added)?);
+        let replaced = replace_path::replace(project, &mut tracks, params, &mut added)?;
+        report = Some(replaced.report);
+        fragments = replaced.origins;
     } else if command == SET_TRACK_WIDTH {
         let changed = ids(params, "tracks", |id| tracks.binary_search_by_key(id, |track| track.id).is_ok())?;
         if changed.is_empty() {
@@ -1866,7 +1869,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
     let board = std::sync::Arc::make_mut(&mut next.board);
     board.tracks = tracks;
     board.vias = vias;
-    if let Some(origins) = &replacements
+    if let Some(origins) = replacements.as_ref().or(fragments.as_ref())
         && let Some(nets) = board.local_nets.with_track_fragments(origins)
     {
         board.local_nets = std::sync::Arc::new(nets);

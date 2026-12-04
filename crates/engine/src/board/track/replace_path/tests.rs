@@ -158,3 +158,103 @@ fn a_narrower_path_that_drops_a_contact_is_refused() {
     assert_eq!(reply["replace_track_path"]["removed"], json!([middle]));
     assert_eq!(s.revision(), revision + 1);
 }
+
+/// A dry run passes the same shared transaction preparation as an applied replacement before
+/// it discards the candidate, and still changes nothing.
+#[test]
+fn a_dry_run_runs_the_transaction_checks() {
+    let (mut s, middle, a, b) = detoured();
+    let revision = s.revision();
+    let before = crate::pin_functions::FULL_PREPARATIONS.get();
+    replace(&mut s, json!({"tracks":[middle],"points":meander(a, b),"dry_run":true})).unwrap();
+    assert_eq!(crate::pin_functions::FULL_PREPARATIONS.get(), before + 1, "the dry run prepared the transaction");
+    assert_eq!(s.revision(), revision);
+}
+
+/// A bare two-layer board with one two-segment run on front copper, returning the run's IDs
+/// in path order and the front layer.
+fn bare_run() -> (Session, Vec<Uuid>, Uuid) {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+    let front = copper_layers(&s)[0];
+    let points = [Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 3_000_000, y_nm: 0 }, Point { x_nm: 6_000_000, y_nm: 0 }];
+    route(&mut s, front, &points).unwrap();
+    let ids = points.windows(2).map(|pair| view(&s).tracks().iter().find(|t| t.start == pair[0]).unwrap().id).collect();
+    (s, ids, front)
+}
+
+/// Give `assigned` tracks one board-authored net, as a KiCad import does.
+fn assign_local_net(s: &mut Session, assigned: &[Uuid]) {
+    use crate::board::local_nets::{LocalNets, Row};
+    let mut project = (*s.snapshot().unwrap()).clone();
+    let mut rows = vec![Row::Net { id: 1, name: "SIG".into() }];
+    rows.extend(assigned.iter().map(|&object| Row::Copper { object, net: 1 }));
+    let nets = LocalNets::from_rows(rows, &project.board).unwrap();
+    std::sync::Arc::make_mut(&mut project.board).local_nets = std::sync::Arc::new(nets);
+    s.open_snapshot(std::sync::Arc::new(project));
+}
+
+/// A run whose segments all carry one board-authored net passes it to every new segment and
+/// drops the old rows; Undo restores the original assignment.
+#[test]
+fn a_shared_authored_net_follows_the_new_path() {
+    let (mut s, run, _) = bare_run();
+    assign_local_net(&mut s, &run);
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let a = Point { x_nm: 0, y_nm: 0 };
+    let b = Point { x_nm: 6_000_000, y_nm: 0 };
+    let reply = replace(&mut s, json!({"tracks":run,"points":meander(a, b)})).unwrap();
+    let added: Vec<Uuid> = serde_json::from_value(reply["replace_track_path"]["added"].clone()).unwrap();
+    let nets = &s.project().unwrap().board.local_nets;
+    let net = nets.copper(added[0]).expect("the new path keeps the authored net");
+    assert!(added.iter().all(|id| nets.copper(*id) == Some(net)));
+    assert!(run.iter().all(|id| nets.copper(*id).is_none()), "the removed run's rows are dropped");
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+}
+
+/// A run with an assigned and an unassigned segment is refused, also on a dry run.
+#[test]
+fn a_run_of_mixed_authored_nets_is_refused() {
+    let (mut s, run, _) = bare_run();
+    assign_local_net(&mut s, &run[..1]);
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let path = [Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 3_000_000, y_nm: 1_000_000 }, Point { x_nm: 6_000_000, y_nm: 0 }];
+    for dry_run in [true, false] {
+        let error = replace(&mut s, json!({"tracks":run,"points":path,"dry_run":dry_run})).unwrap_err();
+        assert!(error.contains("mixes board net assignments"), "{error}");
+    }
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+}
+
+/// A plated pad whose back land is larger than its front land: a run touching the front land
+/// can move to the back, where the back land still touches it, and a run reaching only the
+/// back land cannot move to the front.
+#[test]
+fn a_touched_pad_is_checked_on_the_destination_layer() {
+    use crate::board::{padstack::tests::route_edit_fixture, view::CopperLayers};
+    let mut s = route_edit_fixture();
+    let footprint = view(&s).footprints().next().unwrap();
+    let (footprint_id, pad, other) = (footprint.id.clone(), footprint.pads[0].clone(), footprint.pads[1].center);
+    let Some(CopperLayers::Resolved { layers, .. }) = &pad.copper_layers else { panic!("expected physical layers") };
+    let (front, back) = (layers[0], *layers.last().unwrap());
+    let (center, number) = (pad.center, pad.number.clone());
+    let step =
+        |n: i64| Point { x_nm: center.x_nm + n * (center.x_nm - other.x_nm).signum(), y_nm: center.y_nm + n * (center.y_nm - other.y_nm).signum() };
+    let width = 100_000;
+    let points = [step(700_000), step(3_000_000)];
+    s.apply(ADD_TRACKS, &json!({"layer":front,"width_nm":width,"points":points,"expected_revision":s.revision()})).unwrap();
+    let run = view(&s).tracks()[0].id;
+    let reply = replace(&mut s, json!({"tracks":[run],"points":points,"layer":back})).unwrap();
+    let moved: Vec<Uuid> = serde_json::from_value(reply["replace_track_path"]["added"].clone()).unwrap();
+
+    let far = [step(1_100_000), step(3_000_000)];
+    s.apply(DELETE_TRACKS, &json!({"tracks":moved,"expected_revision":s.revision()})).unwrap();
+    s.apply(ADD_TRACKS, &json!({"layer":back,"width_nm":width,"points":far,"expected_revision":s.revision()})).unwrap();
+    let run = view(&s).tracks()[0].id;
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let error = replace(&mut s, json!({"tracks":[run],"points":far,"layer":front})).unwrap_err();
+    assert!(error.contains(&format!("pad {number} of {footprint_id}")), "{error}");
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+}
