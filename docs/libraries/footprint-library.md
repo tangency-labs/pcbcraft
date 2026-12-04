@@ -34,7 +34,10 @@ its assignment before it can place; a stale form closes without changing data.
 `library`, `definition`, `definition_revision`, explicit `mapping`, optional
 `unconnected_pads` and `expected_revision`. Mapping values are a pad ID or a
 nonempty pad-ID list. Native part instances open their package/requirements
-form so the selected package retains its definition-owned map. `pcb.place_assigned_footprint` takes the board/component,
+form so the selected package retains its definition-owned map; `pcb.assign_footprint`
+refuses another footprint or map for them, naming the selected package, and
+`part.set_selection` chooses another package variant. A refused map names the
+missing or unknown terminals and pads. `pcb.place_assigned_footprint` takes the board/component,
 `x_nm`, `y_nm` and revision, resolving solely from the project. Both use the same
 engine command catalog in GUI, live and headless MCP. `inspect_project` reports
 `project.footprint_assignments` with `placed` status and a null `board` for
@@ -192,6 +195,8 @@ hole must fit inside the land; the design check reports the smallest copper
 margin around the opening. A [format 8 footprint](footprint-schema.md) can override the opposite-face
 copper of a circular plated pad. In format 9, **Pad Properties** can override
 copper on individual layers and define separate mask and paste openings.
+A format 15 pad can carry a [windowed paste pattern](footprint-schema-v14.md#windowed-paste-openings)
+of several paste openings on one face.
 The connector's barrel still spans the board when an inner land is omitted.
 Fabrication export writes straight plated and non-plated slots in their
 respective drill files, using the finished slot width. See the

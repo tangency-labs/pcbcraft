@@ -137,7 +137,7 @@ fn higher_priority_foreign_fill_reserves_the_larger_zone_clearance() {
 }
 
 /// Add authored intent through production commands to the accepted physical fixture.
-fn fixture(connection: Connection, min_area: u64) -> Session {
+pub(in crate::board) fn fixture(connection: Connection, min_area: u64) -> Session {
     let mut s = routed_fixture();
     super::super::drc::tests::outline(&mut s);
     let pad = {
@@ -339,7 +339,8 @@ fn cancellation_and_replaced_sources_never_publish_partial_or_current_copper() {
     assert!(!old.source().is_current(&s));
     assert!(new.source().is_current(&s));
     assert!(old.step(1));
-    assert!(old.take_result().unwrap().is_some());
+    // A captured slot displaced by another source no longer yields even an obsolete fill.
+    assert!(old.take_result().unwrap().is_none());
     assert!(view(&s).filled_zones().is_none());
 }
 
@@ -670,6 +671,7 @@ fn browser_fill_failure_continues_other_checks_but_invalid_responses_fail() {
     let mut missing = wire.clone();
     missing["diagnostics"] = serde_json::Value::Null;
     assert!(job.accept_browser_zones(&missing.to_string()).unwrap_err().contains("omitted checker diagnostics"));
+    assert!(view(&s).filled_zones().is_none(), "malformed success must not publish material");
     let mut broken = wire.clone();
     broken["result"]["Ok"]["members"] = json!([[999999999]]);
     assert!(job.accept_browser_zones(&broken.to_string()).is_err());
@@ -698,6 +700,85 @@ fn incremental_checks_retain_the_fill_used_for_zone_diagnostics() {
         while !job.step(32) {}
         assert_eq!(json!(job.take_report().unwrap()), expected, "browser={browser}");
     }
+}
+
+/// Browser DRC cannot consume a winning-looking reply when the same slot already recorded
+/// an unavailable fill; equal independently computed material may reuse the canonical winner.
+#[test]
+fn browser_checker_uses_only_canonical_same_slot_material() {
+    for failure in [false, true] {
+        let s = fixture(Connection::Solid, 0);
+        let target = view(&s).target;
+        let mut fill_job = s.prepare_zone_fill(target, false).unwrap();
+        let params = json!({"board":target.board});
+        let mut checker = s.design_check_job(&params).unwrap();
+        let request = checker.browser_zone_request().unwrap().unwrap();
+        let response = super::worker::execute(&request);
+        assert!(serde_json::from_str::<serde_json::Value>(&response).unwrap()["result"]["Ok"].is_object());
+        let expected = if failure {
+            assert!(s.fail_zone_fill(fill_job.source(), "Automatic fill worker failed".into()));
+            assert!(view(&s).filled_zones().unwrap().is_err());
+            None
+        } else {
+            let request = fill_job.worker_request().unwrap();
+            Some(fill_job.accept_worker_response(&super::worker::execute(&request)).unwrap().unwrap())
+        };
+        if expected.is_some() {
+            let mut wrong: serde_json::Value = serde_json::from_str(&response).unwrap();
+            let clearance = &mut wrong["result"]["Ok"]["zones"][0]["clearance_nm"];
+            *clearance = json!(clearance.as_i64().unwrap() + 1);
+            assert!(checker.accept_browser_zones(&wrong.to_string()).unwrap_err().contains("published material"));
+        }
+        checker.accept_browser_zones(&response).unwrap();
+        assert!(checker.source().is_current(&s));
+        while !checker.step(32) {}
+        let report = checker.take_report().unwrap();
+        let unavailable = super::super::drc::Kind::ZoneFillUnavailable;
+        if let Some(expected) = expected {
+            assert!(!report.counts.contains_key(&unavailable));
+            assert!(Arc::ptr_eq(&view(&s).filled_zones().unwrap().unwrap(), &expected));
+        } else {
+            assert!(report.counts.contains_key(&unavailable));
+            assert_eq!(view(&s).filled_zones().unwrap().unwrap_err(), "Automatic fill worker failed");
+        }
+        assert_eq!(json!(report), s.check_design(&params).unwrap());
+    }
+}
+
+/// An older native DRC paused before its zone phase must not claim the cache from a
+/// newer authored board that has already filled. Reject publication even if drained.
+#[test]
+fn late_native_check_keeps_newer_authored_fill_current() {
+    let mut session = fixture(Connection::Solid, 0);
+    let board = view(&session).target;
+    let params = json!({"board":board.board});
+    let mut late = session.design_check_job(&params).unwrap();
+    while late.progress().stage != "Dimensions and shorts" {
+        assert!(!late.step(7));
+    }
+    assert!(late.source().is_current(&session));
+    assert!(view(&session).filled_zones().is_none());
+    let zone = view(&session).zones()[0].id;
+    session.apply(
+        super::super::zones::SET_ZONE,
+        &json!({"board":board.board,"zone":zone,"options":Options{connection:Connection::None,..Options::default()},"expected_revision":session.revision()}),
+    ).unwrap();
+    assert_eq!(session.execute(REFILL_ZONES, &params).unwrap()["zone_fill"]["result"]["state"], "ready");
+    let (generation, fill) = view(&session).completed_zone_fill().unwrap();
+    let bytes = crate::persistence::encode_documents(session.snapshot().unwrap()).unwrap();
+    let revision = session.revision();
+    assert!(!late.source().is_current(&session));
+    while !late.step(7) {}
+    assert!(!late.source().is_current(&session));
+    let (still_current, current) = view(&session).completed_zone_fill().expect("obsolete native DRC displaced the newer fill");
+    assert_eq!(still_current, generation);
+    assert!(Arc::ptr_eq(&current, &fill));
+    let mut fresh = session.design_check_job(&params).unwrap();
+    while !fresh.step(7) {}
+    assert!(fresh.source().is_current(&session));
+    assert_eq!(json!(fresh.take_report().unwrap()), session.check_design(&params).unwrap());
+    assert_eq!(session.revision(), revision);
+    assert_eq!(crate::persistence::encode_documents(session.snapshot().unwrap()).unwrap(), bytes);
 }
 
 /// A stricter diagnostic threshold checks retained foreign-zone material without regenerating it.
@@ -952,7 +1033,7 @@ fn complex_clearance_does_not_send_all_the_planes_holes_through_the_boolean_budg
 
 /// Two Board Outline rectangles of equal size, one around every fixture footprint and one empty,
 /// under one zone of a pad's net. The zone fills one island on each.
-fn two_islands(remove_unconnected_islands: bool) -> Session {
+pub(super) fn two_islands(remove_unconnected_islands: bool) -> Session {
     let mut s = routed_fixture();
     super::super::drc::tests::outline(&mut s);
     let outline = view(&s).layers().into_iter().find(|layer| layer.purpose == super::super::setup::LayerPurpose::Outline).unwrap().id;
