@@ -1373,6 +1373,12 @@ const CATALOG: &[Command] = &[
         params: &[],
     },
     Command {
+        id: schematic::overlaps::CHECK,
+        title: "Check Symbol Overlaps",
+        summary: "Read-only check that groups symbols whose drawings overlap on each sheet, by the rule behind the editor's overlap badge. Pin leads, fields and drawing text extents are excluded. Edits nothing.",
+        params: &[],
+    },
+    Command {
         id: clipboard_text::LABELS,
         title: "Prepare net-name text paste",
         summary: "Convert 1–256 plain net-name lines into a portable fragment without editing the destination. Labels are electrical, with explicit scope and spacing.",
@@ -4255,6 +4261,7 @@ impl Session {
             | pin_functions::SET
             | no_connect::SET
             | no_connect::CHECK
+            | schematic::overlaps::CHECK
             | net_classes::CREATE
             | net_classes::UPDATE
             | net_classes::REMOVE
@@ -4698,6 +4705,9 @@ impl Session {
         if id == no_connect::CHECK {
             return self.no_connect_report();
         }
+        if id == schematic::overlaps::CHECK {
+            return self.symbol_overlap_report();
+        }
         if id == PREVIEW_UPDATE {
             return Ok(json!({"revision":self.revision,"board_update_preview":self.board_update_report()}));
         }
@@ -5029,6 +5039,7 @@ impl Session {
                 | pin_functions::SET
                 | no_connect::SET
                 | no_connect::CHECK
+                | schematic::overlaps::CHECK
                 | net_classes::CREATE
                 | net_classes::UPDATE
                 | net_classes::REMOVE
@@ -5170,7 +5181,7 @@ impl Session {
             pin_functions::SET => {
                 self.set_pin_function(params)?;
             }
-            no_connect::CHECK => {
+            no_connect::CHECK | schematic::overlaps::CHECK => {
                 self.open_project()?;
             }
             net_classes::CREATE | net_classes::UPDATE | net_classes::REMOVE => self.edit_net_class(id, params)?,
