@@ -146,7 +146,8 @@ fn pad_lands(pad: &PadView, layer: Option<Uuid>) -> Vec<PadLand> {
     }
 }
 
-/// Copper bounding box of a pad's effective lands, or None when it has no copper on the
+/// Copper bounding box of a pad's effective lands, including pad-owned analytic copper beyond
+/// the land corners (`PadLand::bounds_points`), or None when it has no copper on the
 /// requested layer. A legacy center-only marker has no land and is boxed at its centre when no
 /// layer is requested, because its copper is not known to be on any particular layer.
 fn pad_box(pad: &PadView, layer: Option<Uuid>) -> Option<[f64; 4]> {
@@ -154,7 +155,7 @@ fn pad_box(pad: &PadView, layer: Option<Uuid>) -> Option<[f64; 4]> {
     if lands.is_empty() {
         return (layer.is_none() && pad.copper.is_none()).then(|| points_box([pad.center])).flatten();
     }
-    points_box(lands.iter().flat_map(|land| land.corners))
+    points_box(lands.iter().flat_map(|land| land.bounds_points()))
 }
 
 /// Resolved copper layers of a pad; None for an unconfigured or marker pad.

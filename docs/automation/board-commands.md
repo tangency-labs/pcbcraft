@@ -301,7 +301,8 @@ Straight tracks and vias are selected only when their round-ended copper
 reaches the rectangle. Footprints, pads, arcs and zones are selected when their
 copper bounding box meets it, which can include an object that only comes near
 a corner. A pad's box covers its effective copper: the land on `layer`, or
-every land when no layer is given, including pad-stack overrides. A layer
+every land when no layer is given, including pad-stack overrides and pad-owned
+copper artwork joined to a land. A layer
 whose override omits copper contributes nothing, so the pad is not listed for
 that layer. A footprint's `copper_bounds` is the union of its pads' boxes.
 Net names are the snapshot-local connectivity labels that project inspection

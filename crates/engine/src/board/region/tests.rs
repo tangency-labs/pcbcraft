@@ -370,3 +370,68 @@ fn refuses_a_board_with_teardrops() {
     let direct = session.region_query(&json!({"bounds":bounds(mm(240., 240.), mm(260., 260.))}));
     assert!(matches!(direct, Err(CommandError::Unavailable(_))), "the query refuses on its own too");
 }
+
+/// Pad-owned copper artwork joined to a land extends the pad's copper beyond the land
+/// corners; a region touching only that extra copper still finds the pad, and the reported
+/// `copper_bounds` covers it.
+#[test]
+fn pads_include_pad_owned_copper_beyond_the_land_corners() {
+    use crate::{
+        board::{
+            definition::USER_ARTWORK_FORMAT,
+            user_artwork::{Artwork, CopperOwner, LayerRef, LocalSide},
+        },
+        library_graphics::{Fill, Geometry, Graphic},
+    };
+    use std::sync::Arc;
+
+    let mut session = routed_fixture();
+    let footprint = view(&session).footprints().next().unwrap().id;
+    let mut snapshot = session.snapshot().unwrap();
+    let physical = Arc::make_mut(&mut Arc::make_mut(&mut snapshot).board);
+    let key = physical.footprints()[0].key().unwrap();
+    let mut definition = physical.definitions[&key].as_ref().clone();
+    let pad = definition.pads.iter().find(|pad| pad.number == "1").unwrap().center;
+    definition.revision += 1;
+    definition.format = USER_ARTWORK_FORMAT.into();
+    // A 0.2 mm wide strap from the land's centre 3 mm outward, joined to the land.
+    definition.layer_artwork.push(Artwork::Shape {
+        layer: LayerRef::Copper { side: LocalSide::Mounting, owner: CopperOwner::Pad { number: "1".into() } },
+        shape: Graphic {
+            geometry: Geometry::Rectangle {
+                min: Point { x_nm: pad.x_nm - 100_000, y_nm: pad.y_nm },
+                max: Point { x_nm: pad.x_nm + 100_000, y_nm: pad.y_nm + 3_000_000 },
+            },
+            stroke_nm: 0,
+            fill: Fill::Solid,
+        },
+    });
+    physical.footprints[0].definition_revision = definition.revision;
+    physical.definitions.insert((key.0, key.1, definition.revision), Arc::new(definition));
+    session.open_snapshot(snapshot);
+
+    let placed = view(&session).footprint(&footprint).unwrap();
+    assert_eq!(placed.pad_copper_error, None);
+    // The strap is compiled into the mounting layer's effective land.
+    let front = copper_layers(&session)[0];
+    let land = placed.pads.iter().find(|pad| pad.number == "1").unwrap().copper_land_on(front).unwrap();
+    let corners = super::points_box(land.corners).unwrap();
+    let extent = super::points_box(land.bounds_points()).unwrap();
+    // The side where the strap reaches farthest past the land corners.
+    let reach = [corners[0] - extent[0], corners[1] - extent[1], extent[2] - corners[2], extent[3] - corners[3]];
+    let side = (0..4).max_by(|a, b| reach[*a].total_cmp(&reach[*b])).unwrap();
+    assert!(reach[side] > 1_000_000., "the strap extends the copper: {reach:?}");
+    let (cx, cy) = (((corners[0] + corners[2]) / 2.) as i64, ((corners[1] + corners[3]) / 2.) as i64);
+    let beyond = |edge: f64, sign: f64| (edge + sign * reach[side] / 2.) as i64;
+    let at = match side {
+        0 => Point { x_nm: beyond(corners[0], -1.), y_nm: cy },
+        1 => Point { x_nm: cx, y_nm: beyond(corners[1], -1.) },
+        2 => Point { x_nm: beyond(corners[2], 1.), y_nm: cy },
+        _ => Point { x_nm: cx, y_nm: beyond(corners[3], 1.) },
+    };
+    let reply = query(&mut session, json!({"bounds":bounds(at, at),"kinds":["pads","footprints"]})).unwrap();
+    let objects = reply["region"]["objects"].as_array().unwrap();
+    let found = objects.iter().find(|o| o["kind"] == "pad" && o["footprint"] == json!(footprint) && o["pad"] == "1").expect("the strap's pad");
+    assert_eq!(found["copper_bounds"], super::box_json(extent));
+    assert!(objects.iter().any(|o| o["kind"] == "footprint" && o["id"] == json!(footprint)));
+}
