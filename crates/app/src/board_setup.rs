@@ -350,7 +350,8 @@ impl PcbApp {
 
     /// Host physical setup and shared rule pages in one window with independent drafts.
     /// Each Save/Apply uses its existing command and retains other pending pages; external
-    /// revisions expire the host. First-board setup publishes ownership and settings together;
+    /// revisions expire the host. An unchanged Apply that stays open retains the plane review.
+    /// First-board setup publishes ownership and settings together;
     /// Cancel discards its draft without an edit. Existing boards retain independent rule saves.
     /// Only this form's pending profile job blocks publication; abandoned jobs retain their slot.
     pub(super) fn board_setup_dialog(&mut self, ctx: &Context, mut edit: Box<Edit>) {
@@ -538,13 +539,16 @@ impl PcbApp {
                         if !edit.pending_rule_pages() {
                             return;
                         }
+                        let changed = self.session.revision() != edit.source.revision;
                         if self.refresh_setup_rule_context(&mut edit) {
                             // Keep the containing host open over remaining unsaved rule content.
                             if let Some(board) = self.session.project().and_then(|project| edit.board.and_then(|target| project.board_view(target)))
                                 && let Some(setup) = board.setup()
                             {
                                 edit.candidate = Candidate::new(setup.clone(), edit.unit);
-                                edit.reference = reference::Draft::new(board.reference_intent().clone());
+                                if changed {
+                                    edit.reference = reference::Draft::new(board.reference_intent().clone());
+                                }
                                 edit.original_copper = setup.stackup().strata.len().div_ceil(2) as u64;
                                 edit.silkscreen =
                                     [board.silkscreen().text_height_nm, board.silkscreen().stroke_width_nm, board.silkscreen().pad_clearance_nm]

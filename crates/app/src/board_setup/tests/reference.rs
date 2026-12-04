@@ -581,6 +581,85 @@ fn named_plane_review_survives_noop_board_defaults_but_not_a_real_edit() {
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
+/// Physical Setup Apply should retain a custom zone plan only when no revision changed.
+/// An independent pending rule draft keeps the same modal open across both outcomes.
+#[test]
+fn named_plane_preview_survives_only_unchanged_physical_apply() {
+    let (mut h, f) = fixture(1600.);
+    let view = h.state().views.active.id().0;
+    let layer = f.layers[1];
+    let before_snapshot = h.state().session.snapshot().unwrap();
+    let setup = json!(before_snapshot.board_setup().unwrap());
+    let revision = h.state().session.revision();
+    rpc(
+        &mut h,
+        SET_BOARD_SETUP,
+        json!({"board":f.board,"expected_revision":revision,"setup":setup,"reference_intent":{"plane_defaults":[{"layer":layer,"net":f.ground}]}}),
+    )
+    .unwrap();
+    let revision = h.state().session.revision();
+    let snapshot = h.state().session.snapshot().unwrap();
+    let before = encode_documents(snapshot.clone()).unwrap();
+    let options = Options { connection: Connection::Solid, ..Options::default() };
+    let mut checked = json!({"board":f.board,"layer":layer,"expected_revision":revision,"options":options});
+    checked["acceptance"] = rpc(&mut h, PREVIEW_PLANE_ZONE, checked.clone()).unwrap()["acceptance"].clone();
+    let set_text = |h: &mut Harness<'_, PcbApp>, key: &str, label: &str, text: &str| {
+        h.get_by_role_and_label(egui::Role::TextInput, label).scroll_to_me();
+        h.run();
+        named(h, key);
+        input(h, "ui.key", json!({"window":0,"key":"A","modifiers":{"command":true}}));
+        input(h, "ui.text", json!({"window":0,"text":text}));
+    };
+    h.run();
+    open(&mut h);
+    named(&mut h, &format!("{REF}:tab:generate"));
+    let scope = format!("{REF}:generate:options");
+    let create = format!("{REF}:generate:create");
+    let solid = "Priority 0 · Solid connection · Clearance: board rules";
+    named(&mut h, &scope);
+    select(&mut h, &format!("{scope}:connection"), "solid");
+    named(&mut h, &scope);
+    named(&mut h, &format!("{REF}:generate:preview"));
+    h.get_by_label(solid);
+
+    named(&mut h, "board_setup:page:board_defaults");
+    let rules = format!("board_rules:{view}:{}", f.board);
+    named(&mut h, &format!("{rules}:builtin"));
+    set_text(&mut h, &format!("{rules}:clearance_nm"), "Copper clearance", "0.42 mm");
+    named(&mut h, "board_setup:page:reference_planes");
+    named(&mut h, "button:Apply board setup");
+    assert!(matches!(&h.state().dialog, Dialog::BoardSetup(_)));
+    assert_eq!(h.state().session.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    assert!(
+        handles(&mut h, &create).iter().any(|row| row["name"] == create && row["enabled"] == true),
+        "unchanged physical setup lost the reviewed zone"
+    );
+    h.get_by_label(solid);
+
+    named(&mut h, "board_setup:page:layers");
+    let name = snapshot.board_setup().unwrap().layers().iter().find(|value| value.id == layer).unwrap().name.as_str();
+    set_text(&mut h, &format!("board_setup:layer:{layer}:name"), &format!("Layer name {name}"), "Reference copper retained ID");
+    named(&mut h, "button:Apply board setup");
+    assert_eq!(h.state().session.revision(), revision + 1);
+    let board = h.state().session.project().unwrap().boards().next().unwrap();
+    assert_eq!(board.reference_intent().plane_default(layer), Some(f.ground));
+    assert!(board.setup().unwrap().layers().iter().any(|value| value.id == layer && value.name == "Reference copper retained ID"));
+    assert!(board.authored_rules().is_none());
+    assert!(board.zones().is_empty());
+    named(&mut h, "board_setup:page:board_defaults");
+    assert_eq!(h.get_by_role_and_label(egui::Role::TextInput, "Copper clearance").value().as_deref(), Some("0.42 mm"));
+    named(&mut h, "board_setup:page:reference_planes");
+    named(&mut h, &format!("{REF}:tab:generate"));
+    assert!(handles(&mut h, &create).is_empty(), "a real setup revision must revoke the old review");
+    named(&mut h, "button:Cancel");
+    checked["expected_revision"] = json!(revision + 1);
+    assert!(rpc(&mut h, APPLY_PLANE_ZONE, checked).unwrap_err().contains("preview changed"));
+    rpc(&mut h, "edit.undo", json!({})).unwrap();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
 /// The actual Board Setup action confirms an exact existing zone on a board with an
 /// off-layer arc, but a new-zone action is not shown for the other saved layer.
 #[test]
