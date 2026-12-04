@@ -85,6 +85,9 @@ under both plating bounds. The model's boundaries are explicit, never silent:
   sub-lengths. Width-only overlaps on straight tracks are approximated with a
   shift bounded by the overlap length; width-only overlaps on arcs are
   `unsupported` as ambiguous.
+- **Track ends inside a pad or via** join the land at the track's own end,
+  wherever inside the land it lies; the land's copper is ideal. The same copper
+  connectivity, without resistances, backs [route length](route-length.md).
 - **Pad and pin barrels are not modeled**; vias are.
 - **Recesses are not removed from routed copper in the model.** It can return a
   drop for an intact modeled track even where machining would cut the actual

@@ -133,11 +133,19 @@ pub struct Track {
 }
 
 impl Track {
-    /// Inspection always exposes lock state, including the default false omitted from native files.
+    /// Inspection always exposes lock state, including the default false omitted from native files,
+    /// and the centerline length from start to end as `length_nm`, rounded to the nanometre.
+    /// Neither field is stored.
     pub fn inspect(&self) -> Value {
         let mut value = json!(self);
         value["locked"] = json!(self.locked);
+        value["length_nm"] = json!(self.length_nm());
         value
+    }
+
+    /// The centerline length from start to end, rounded to the nanometre.
+    pub fn length_nm(&self) -> i64 {
+        super::power::voltage_drop::graph::track_length_nm(self).round() as i64
     }
 
     /// Reject nil identities, out-of-range widths or coordinates, and zero-length segments.
