@@ -7,7 +7,7 @@ release workflows reuse the same packaging jobs.
 
 | Target | Package |
 | --- | --- |
-| Linux x86-64 | RPM, DEB, and portable tarball with the editor and CLI, built on Ubuntu 22.04 |
+| Linux x86-64 | AppImage, RPM, DEB, and portable tarball with the editor and CLI, built on Ubuntu 22.04 |
 | Windows x64 | Portable ZIP with `pcbcraft.exe` and `pcbcraft-cli.exe`, built with MSVC |
 | macOS Apple silicon | DMG with `PCBCraft.app` and its bundled CLI |
 
@@ -18,6 +18,12 @@ reuses the existing packaging script, which checks the bundle signature. The
 preview workflow uses ad-hoc signing on macOS. A broadly distributed macOS
 release needs Developer ID signing and notarization. Windows preview binaries
 are unsigned.
+
+On Linux x86-64, make the AppImage executable with
+`chmod +x ./pcbcraft-<version>-linux-x86_64.AppImage`, then open it. The
+AppImage extracts to a private temporary directory while PCBcraft runs and
+uses the host’s Linux graphics libraries. Pass `--cli` to run the included CLI,
+for example `./pcbcraft-<version>-linux-x86_64.AppImage --cli --version`.
 
 Install the Linux RPM on Fedora with `sudo dnf install ./<downloaded-file>.rpm`
 or the DEB on Debian or Ubuntu with `sudo apt install ./<downloaded-file>.deb`.
@@ -31,6 +37,27 @@ from the app bundle.
 ```sh
 /Applications/PCBCraft.app/Contents/MacOS/pcbcraft-cli --version
 ```
+
+## Update the desktop app
+
+Official desktop packages check GitHub for a newer stable version when you
+open PCBcraft and once a day while it stays open. When a release is available,
+**Update available** appears in the top bar on Home and in the editor. Click it
+to open the update dialog. You can turn off background checks in
+**Preferences → Updates**.
+
+To check manually, choose **Help → Check for Updates…** in the editor or
+**Check for Updates…** on Home. PCBcraft verifies any package it downloads
+against that release’s SHA-256 manifest.
+Nightly builds compare their workspace version against the stable release, so
+the check won’t offer an older stable build or a second build of the same version.
+
+For a running Linux AppImage, **Install AppImage Update** replaces the verified
+image in the same location. Save your work, quit PCBcraft and reopen the image
+to run the new version. For DEB and RPM, save the matching package and install
+it through the package manager. The Windows ZIP and Linux tarball downloads
+can be extracted into a new folder. On macOS, PCBcraft opens the verified disk
+image so you can replace the application after quitting.
 
 ## Nightlies
 
@@ -73,7 +100,7 @@ match [the bundle packaging script](../../packaging/macos/package.sh) before
 building on macOS.
 
 ```sh
-cargo build --locked --release -p pcbcraft -p pcbcraft-cli
+cargo build --locked --release -p pcbcraft -p pcbcraft-cli -p pcbcraft-appimage
 python3 -B scripts/package-desktop.py linux-x86_64 --bin-dir target/release --output dist/preview
 ```
 
