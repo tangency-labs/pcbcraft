@@ -1824,6 +1824,140 @@ fn transition_fixture(session: &mut pcbcraft_engine::Session) -> (uuid::Uuid, uu
     (serde_json::from_value(board.clone()).unwrap(), profile, via_at(signal_at), via_at(nominee_at))
 }
 
+/// A physical layer rename changes its title, not its saved default, profile binding or copper.
+/// A current locator nevertheless requires a check against the new authored revision.
+#[test]
+fn named_reference_layer_rename_preserves_profile_and_rechecks_current_fill() {
+    use pcbcraft_engine::{SET_BOARD_SETUP, board::reference_check::CHECK, persistence::encode_documents};
+
+    let mut h = crate::tests::harness();
+    h.set_size(egui::vec2(1600., 1050.));
+    h.state_mut().run("project.new", &json!({"name":"Layer identity control","create_board":true}));
+    let (board, profile, _, _) = transition_fixture(&mut h.state_mut().session);
+    let snapshot = h.state().session.snapshot().unwrap();
+    let target = snapshot.board_target().unwrap();
+    let view = snapshot.board_view(target).unwrap();
+    let signal_layer = view.setup().unwrap().copper_stack().next().unwrap().layer;
+    let track = view.tracks().iter().find(|track| track.layer == signal_layer).unwrap().id;
+    let reference = view.reference_intent().profile(profile).unwrap().signal(signal_layer).unwrap().below.unwrap();
+    let mut intent = json!(view.reference_intent());
+    intent["plane_defaults"] = json!([reference]);
+    let app = h.state_mut();
+    let setup = app.session.inspect()["project"]["board"]["setup"].clone();
+    let base_name = setup["layers"].as_array().unwrap().iter().find(|row| row["id"] == json!(reference.layer)).unwrap()["name"].as_str().unwrap();
+    let renamed = "Ground reference inner";
+    app.session
+        .execute(SET_BOARD_SETUP, &json!({"board":board,"setup":setup,"reference_intent":intent,"expected_revision":app.session.revision()}))
+        .unwrap();
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.run();
+    let view_id = h.state().views.active.id().0;
+    command(&mut h, "view.set_workspace", json!({"view":view_id,"workspace":"board"})).unwrap();
+    h.state_mut().browser.open = false;
+    h.run();
+    let view_id = h.state().views.active.id().0;
+    let at = project(&mut h, view_id, 9_000_000, 10_000_000).unwrap();
+    assert_eq!(at["uncovered"], true, "{at}");
+    command(&mut h, "ui.click", json!({"window":0,"layout":at["layout"],"target":{"x":at["x"],"y":at["y"]}})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    h.run();
+    assert_eq!(h.state().views.active.board.tracks.selected, [track].into());
+    click_handle(&mut h, "tab:Analyze");
+    click_handle(&mut h, "toolbar:Checks:Reference copper");
+    click_handle(&mut h, "reference_copper:profile");
+    click_handle(&mut h, &format!("reference_copper:profile:{profile}"));
+
+    let oracle = |h: &mut Harness<'_, PcbApp>| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let status = h.state().session.zone_fill_status(target).unwrap();
+            let state = &status["zone_fill"]["result"]["state"];
+            if state == "ready" {
+                break;
+            }
+            assert!(state == "pending" && Instant::now() < deadline, "{status}");
+            tick(h);
+            std::thread::yield_now();
+        }
+        let revision = h.state().session.revision();
+        command(h, CHECK, json!({"board":board,"track":track,"profile":profile,"expected_revision":revision})).unwrap()["reference_copper"].clone()
+    };
+    let locate = format!("reference_copper:locate:{}:0", reference.layer);
+    let location = |h: &Harness<'_, PcbApp>| {
+        let app = h.state();
+        let state = &app.views.active.board;
+        let board = app.session.project().unwrap().board_view(target).unwrap();
+        state.reference_check.location(&app.session, target, PcbApp::reference_check_selection(state, board))
+    };
+    let click_check_and_locate = |h: &mut Harness<'_, PcbApp>, name: &str, expected: &Value| {
+        click_handle(h, "reference_copper:check");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while command(h, "ui.at", json!({"window":0,"handle":locate})).is_err() {
+            assert!(Instant::now() < deadline, "Reference locator was not published");
+            tick(h);
+            std::thread::yield_now();
+        }
+        h.get_by_label(&format!("Below · {name}"));
+        h.get_by_label("Expected net: GND");
+        click_handle(h, &locate);
+        let marker = location(h).unwrap();
+        assert_eq!(marker.layer, reference.layer);
+        assert_eq!(json!(marker.bounds_nm), expected["references"][0]["geometry"]["findings"][0]["bounds_nm"]);
+        assert_eq!(h.state().views.active.board.tracks.selected, [track].into());
+    };
+    let before = oracle(&mut h);
+    assert_eq!(before["profile"], json!(profile));
+    assert_eq!(before["references"][0]["reference"], json!(reference));
+    assert_eq!(before["references"][0]["geometry"]["findings"][0]["kind"], "missing_expected");
+    click_check_and_locate(&mut h, base_name, &before);
+    let revision = h.state().session.revision();
+    let opening = h.state().session.history_root_revision();
+    let fill_before = h.state().session.zone_fill_status(target).unwrap()["zone_fill"]["result"].clone();
+    assert!(fill_before["zones"].as_array().unwrap().iter().any(|zone| zone["layer"] == json!(reference.layer) && zone["islands"] == 1));
+    let bytes = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    click_handle(&mut h, &format!("board_layers:{view_id}:setup"));
+    replace_named_text(&mut h, &format!("board_setup:layer:{}:name", reference.layer), renamed);
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
+    click_handle(&mut h, "button:Apply board setup");
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert_eq!(h.state().session.history_root_revision(), opening);
+    assert_eq!(h.state().views.active.id().0, view_id);
+    assert!(h.state().views.active.board.reference_check.open);
+    assert_eq!(h.state().views.active.board.tracks.selected, [track].into());
+    assert!(location(&h).is_none() && command(&mut h, "ui.at", json!({"window":0,"handle":locate})).is_err());
+    h.get_by_label("The board or fill changed. Check again before using the result.");
+
+    let updated = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let path = snapshot.board_document_path().unwrap();
+    assert_eq!(bytes.keys().collect::<Vec<_>>(), updated.keys().collect::<Vec<_>>());
+    assert_eq!(bytes.keys().filter(|key| bytes[*key] != updated[*key]).collect::<Vec<_>>(), [&path]);
+    let mut old_board: Value = serde_json::from_slice(&bytes[&path]).unwrap();
+    let new_board: Value = serde_json::from_slice(&updated[&path]).unwrap();
+    let layer = old_board["setup"]["layers"].as_array_mut().unwrap().iter_mut().find(|row| row["id"] == json!(reference.layer)).unwrap();
+    assert_eq!(layer["name"], base_name);
+    layer["name"] = json!(renamed);
+    assert_eq!(new_board, old_board, "a name-only edit must preserve all authored identity and copper");
+    let after = oracle(&mut h);
+    assert_ne!(after["fill_generation"].as_u64().unwrap(), before["fill_generation"].as_u64().unwrap());
+    assert_eq!(h.state().session.zone_fill_status(target).unwrap()["zone_fill"]["result"], fill_before);
+    assert_eq!(after["references"], before["references"]);
+    assert!(location(&h).is_none() && command(&mut h, "ui.at", json!({"window":0,"handle":locate})).is_err());
+    click_check_and_locate(&mut h, renamed, &after);
+    assert!(h.query_by_label(&format!("Below · {base_name}")).is_none());
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), updated);
+
+    click_handle(&mut h, "button:Undo");
+    assert_eq!(h.state().session.revision(), revision + 2);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
+    assert!(location(&h).is_none());
+    let restored = oracle(&mut h);
+    assert_eq!(restored["references"], before["references"]);
+    click_check_and_locate(&mut h, base_name, &restored);
+}
+
 /// Named native input selects a saved profile and explicit return via, locates engine evidence,
 /// preserves edit selection, and revokes its marker on a different selection or the same-revision unfill.
 #[test]
