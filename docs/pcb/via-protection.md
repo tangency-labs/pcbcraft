@@ -29,8 +29,9 @@ selected via in one undo step. Locked vias accept the change, since protection
 does not move or resize copper.
 
 When neither the via nor the board has a protection, the via is *unspecified*.
-It is exported as before: solder mask covers it on both faces and the
-fabrication package states no requirement.
+It is exported as before. No via-specific mask opening is written for it, so
+solder mask covers it on both faces unless a pad opening or authored mask
+artwork exposes it. The fabrication package states no requirement.
 
 The board default has no editor control yet; set it with the command below.
 

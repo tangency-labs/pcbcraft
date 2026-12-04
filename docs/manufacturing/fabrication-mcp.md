@@ -17,7 +17,9 @@ outline, plus one Excellon plated drill file. Boards with placed circular non-pl
 holes also get a separate non-plated drill file. When drill files are selected and a
 via has a stated [protection](../pcb/via-protection.md#fabrication-output), the set
 also contains `-Via-Protection.csv`, listing those vias with their IPC-4761 type; the
-mask files open only the via faces that protection leaves uncovered. Export requires a board setup, a
+mask files write a via's own opening only on the faces its protection leaves
+uncovered. Pad openings and authored mask artwork are written independently and
+can still expose a covered face. Export requires a board setup, a
 resolvable placement origin, and at least one closed Board Outline loop. The Gerber
 profile includes the closed loops and omits open outline paths. Copper zones are
 written from the board's current fill as conductor regions in their layer's copper
