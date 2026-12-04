@@ -16,6 +16,8 @@ use std::sync::Arc;
 /// Largest decoded STEP file `library.prepare_model_import` accepts inline. Base64 and JSON
 /// framing must fit the 16 MiB MCP frame, as for [`crate::kicad_import`]'s text limit.
 pub const MAX_TRANSPORT_BYTES: usize = 8 << 20;
+/// Longest padded base64 text of [`MAX_TRANSPORT_BYTES`].
+pub const MAX_TRANSPORT_BASE64: usize = MAX_TRANSPORT_BYTES.div_ceil(3) * 4;
 
 /// File up axis as entered; `z` is the identity and is not stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -48,6 +50,11 @@ impl Metadata {
     /// `app.library_import_model`; unknown fields and missing required fields are refused.
     pub fn parse(value: &Value) -> Result<Self, String> {
         Self::deserialize(value).map_err(|error| format!("Invalid model metadata: {error}"))
+    }
+
+    /// The record ID: the given one, or one derived from `name` with the file-name slug rule.
+    pub fn item_id(&self) -> String {
+        self.id.clone().unwrap_or_else(|| file_names::slug(&self.name))
     }
 
     /// The canonical source frame: Z up and a zero offset are the identity and are omitted.
@@ -106,6 +113,66 @@ impl Publication for Prepared {
     }
 }
 
+/// JSON schema of the metadata object, published by both import commands.
+pub fn metadata_schema() -> Value {
+    let text = |max: usize| json!({"type":"string","minLength":1,"maxLength":max});
+    let axis = json!({"type":"integer","minimum":-super::parts::MAX_ORIGIN_OFFSET_NM,"maximum":super::parts::MAX_ORIGIN_OFFSET_NM});
+    json!({"type":"object","additionalProperties":false,"required":["name","license","redistribution","source"],"properties":{
+        "id":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[a-z0-9]([a-z0-9-]*[a-z0-9])?$"},
+        "name":text(64),"license":text(128),
+        "redistribution":{"type":"string","enum":["allowed","not_allowed","unknown"]},
+        "source":{"type":"object","additionalProperties":false,"required":["kind","reference","locator"],
+            "properties":{"kind":text(64),"reference":text(2048),"locator":text(1024)}},
+        "up_axis":{"type":"string","enum":["z","y"]},
+        "origin_offset":{"type":"object","additionalProperties":false,"required":["x_nm","y_nm","z_nm"],
+            "properties":{"x_nm":axis,"y_nm":axis,"z_nm":axis}}},
+        "description":"Model record metadata: optional portable id (derived from name when omitted, and then it must be new), name, license, redistribution (allowed, not_allowed or unknown; no default), source {kind, reference, locator}, optional up_axis (z default, or y) and origin_offset in nanometres"})
+}
+
+/// Decode the inline STEP of `library.prepare_model_import`, refusing more than
+/// [`MAX_TRANSPORT_BYTES`] before decoding.
+pub fn decode_inline(text: &str) -> Result<Vec<u8>, String> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let too_large = || {
+        format!(
+            "Inline STEP is limited to {} MiB so the request fits the MCP frame; import a larger file from a path with app.library_import_model in the desktop app.",
+            MAX_TRANSPORT_BYTES >> 20
+        )
+    };
+    if text.len() > MAX_TRANSPORT_BASE64 {
+        return Err(too_large());
+    }
+    let bytes = STANDARD.decode(text).map_err(|error| format!("`step_base64` is not standard padded base64: {error}"))?;
+    if bytes.len() > MAX_TRANSPORT_BYTES {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
+
+/// Highest known revision of the metadata's record ID: in the destination contents or the
+/// loaded catalog, whichever is later.
+pub fn latest_revision(destination: &NativeSource, catalog: &super::sources::Catalog, metadata: &Metadata) -> u32 {
+    let id = metadata.item_id();
+    let local = destination.items().iter().filter(|item| item.key.kind == Kind::Model && item.key.id == id).map(|item| item.key.revision).max();
+    local.unwrap_or(0).max(catalog.highest_revision(destination.library(), Kind::Model, &id))
+}
+
+/// Run `library.prepare_model_import` on checked parameters: transported destination documents,
+/// metadata and inline STEP. Writes nothing and accepts no path.
+pub fn execute(params: &Value, catalog: &super::sources::Catalog) -> Result<Value, String> {
+    let metadata = Metadata::parse(&params["metadata"])?;
+    let bytes = decode_inline(params["step_base64"].as_str().unwrap_or_default())?;
+    let documents: Documents = serde_json::from_value(params["documents"].clone()).map_err(|error| error.to_string())?;
+    let destination = NativeSource::load(&documents)?;
+    if !destination.problems().is_empty() {
+        return Err(destination.problems().join("\n"));
+    }
+    let manifest = documents.get("library.json").ok_or("Missing library manifest")?;
+    let latest = latest_revision(&destination, catalog, &metadata);
+    let base = params["base_revision"].as_u64().and_then(|revision| u32::try_from(revision).ok());
+    prepare(&bytes, &metadata, &destination, manifest, latest, base, params["allow_older"] == true).map(|prepared| prepared.inspect())
+}
+
 /// Refuse an empty file or one larger than a record may describe, before reading it.
 pub fn check_size(len: usize) -> Result<(), String> {
     if len == 0 {
@@ -158,18 +225,12 @@ pub fn prepare(
     if destination.library() != library {
         return Err("The destination documents do not match the library manifest.".into());
     }
-    let id = match &metadata.id {
-        Some(id) => id.clone(),
-        None => {
-            let id = file_names::slug(&metadata.name);
-            if latest > 0 {
-                return Err(format!(
-                    "A model with ID {id:?} already exists in {library}. Pass `id` to publish a new revision of it, or choose another name."
-                ));
-            }
-            id
-        }
-    };
+    let id = metadata.item_id();
+    if metadata.id.is_none() && latest > 0 {
+        return Err(format!(
+            "A model with ID {id:?} already exists in {library}. Pass `id` to publish a new revision of it, or choose another name."
+        ));
+    }
     if latest > 0 && base.is_none_or(|base| latest > base) && !allow_older {
         return Err(format!("Revision {latest} is available. Importing without basing on it may omit its changes; confirm before importing."));
     }

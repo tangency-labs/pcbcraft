@@ -51,7 +51,8 @@
 - [3D model records](../design/3d-model-records.md) load from `models/` and appear in search
   and the library list. A part's package can bind one with an alignment, or be marked
   as having no body, in `pcbcraft-part/7`. Projects do not pin model records yet and
-  no geometry is read.
+  no geometry is read. A STEP file can be
+  [prepared as a model record](../libraries/native-library-sources.md#importing-a-3d-model).
 - Native part placement and typed requirements.
 - External footprint assignment.
 - Complete project pinning and offline reopen after source relocation/removal.
@@ -175,6 +176,12 @@ placement in nanometres. It reads a loaded library record, or the definition
 pinned in the open project for a placed symbol, including imported symbols. It
 changes nothing and works in headless, read-only and live MCP sessions; see
 [reading a symbol definition](../libraries/native-library-sources.md#reading-a-symbol-definition).
+
+`library.prepare_model_import` reads one STEP file sent as base64 (at most
+8 MiB) with its name, license, redistribution and source, and returns a
+validated model record and the asset path and SHA-256 for a native library,
+without writing files. It runs in headless MCP; see
+[importing a 3D model](../libraries/native-library-sources.md#importing-a-3d-model).
 
 [Lifecycle assertions](../libraries/native-library-sources.md#lifecycle-assertions) are separate
 publisher records. With the publishing source loaded, projects can preview, adopt

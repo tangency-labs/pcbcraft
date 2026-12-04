@@ -1,5 +1,8 @@
 use super::*;
-use crate::library::parts::{ModelRecord, UpAxis};
+use crate::library::{
+    parts::{ModelRecord, UpAxis},
+    sources::PREPARE_MODEL_IMPORT,
+};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -152,4 +155,47 @@ fn a_derived_id_that_already_exists_is_refused() {
     let published = destination(first.documents());
     let error = prepare_box(&published, metadata(json!({"license":"MIT"})), 1, Some(1), false).unwrap_err();
     assert!(error.contains("box-body") && error.contains("`id`"), "{error}");
+}
+
+/// The shared command returns the address, record document and asset identity, never the bytes,
+/// and changes no project or catalog. It is headless-only, so an open editor never reads STEP on
+/// its loop.
+#[test]
+fn the_prepare_command_returns_the_record_and_asset_without_the_bytes() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let mut session = crate::Session::default();
+    let encoded = STANDARD.encode(BOX);
+    let params = json!({"documents":{"library.json":manifest()},"metadata":metadata(json!({})),"step_base64":encoded});
+    let result = session.execute(PREPARE_MODEL_IMPORT, &params).unwrap();
+    let sha = format!("{:x}", Sha256::digest(BOX));
+    assert_eq!(result["address"], json!({"library":"workshop","id":"box-body","revision":1}));
+    assert_eq!(result["asset"], json!({"path":format!("models/assets/{sha}.step"),"sha256":sha,"size_bytes":BOX.len()}));
+    assert_eq!(result["saved"], false);
+    let record = ModelRecord::read(result["documents"]["models/box-body-r1.json"].as_str().unwrap()).unwrap();
+    assert_eq!(record.geometry.sha256, sha);
+    assert!(!result.to_string().contains(&encoded[..64]));
+    assert!(session.libraries().search("", Some(Kind::Model)).is_empty());
+    assert!(crate::headless_only(PREPARE_MODEL_IMPORT));
+
+    let mut invalid = params.clone();
+    invalid["step_base64"] = json!("not base64!");
+    assert_eq!(session.execute(PREPARE_MODEL_IMPORT, &invalid).unwrap_err().code(), crate::error_codes::ErrorCode::InvalidParams);
+    let mut path = params;
+    path["path"] = json!("/tmp/box.step");
+    assert!(session.execute(PREPARE_MODEL_IMPORT, &path).is_err());
+}
+
+/// Inline STEP is capped at 8 MiB so the escaped frame fits the 16 MiB transports; the refusal
+/// names the desktop command for larger files.
+#[test]
+fn inline_step_is_capped_at_8_mib() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let at_limit = STANDARD.encode(vec![0_u8; MAX_TRANSPORT_BYTES]);
+    assert_eq!(decode_inline(&at_limit).unwrap().len(), MAX_TRANSPORT_BYTES);
+    let over = STANDARD.encode(vec![0_u8; MAX_TRANSPORT_BYTES + 1]);
+    assert!(decode_inline(&over).unwrap_err().contains("app.library_import_model"));
+    let mut session = crate::Session::default();
+    let params = json!({"documents":{"library.json":manifest()},"metadata":metadata(json!({})),"step_base64":over});
+    let error = session.execute(PREPARE_MODEL_IMPORT, &params).unwrap_err();
+    assert!(error.to_string().contains("app.library_import_model"), "{error}");
 }

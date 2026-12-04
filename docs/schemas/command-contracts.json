@@ -589,6 +589,135 @@
         "type": "object"
       }
     },
+    "library.prepare_model_import": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "allow_older": {
+            "type": "boolean"
+          },
+          "base_revision": {
+            "maximum": 4294967295,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "documents": {
+            "additionalProperties": {
+              "maxLength": 1048576,
+              "type": "string"
+            },
+            "maxProperties": 8192,
+            "type": "object"
+          },
+          "metadata": {
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "maxLength": 64,
+                "minLength": 1,
+                "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$",
+                "type": "string"
+              },
+              "license": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              "name": {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              "origin_offset": {
+                "additionalProperties": false,
+                "properties": {
+                  "x_nm": {
+                    "maximum": 100000000,
+                    "minimum": -100000000,
+                    "type": "integer"
+                  },
+                  "y_nm": {
+                    "maximum": 100000000,
+                    "minimum": -100000000,
+                    "type": "integer"
+                  },
+                  "z_nm": {
+                    "maximum": 100000000,
+                    "minimum": -100000000,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "x_nm",
+                  "y_nm",
+                  "z_nm"
+                ],
+                "type": "object"
+              },
+              "redistribution": {
+                "enum": [
+                  "allowed",
+                  "not_allowed",
+                  "unknown"
+                ],
+                "type": "string"
+              },
+              "source": {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "maxLength": 64,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "locator": {
+                    "maxLength": 1024,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "reference": {
+                    "maxLength": 2048,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "reference",
+                  "locator"
+                ],
+                "type": "object"
+              },
+              "up_axis": {
+                "enum": [
+                  "z",
+                  "y"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "name",
+              "license",
+              "redistribution",
+              "source"
+            ],
+            "type": "object"
+          },
+          "step_base64": {
+            "maxLength": 11184812,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "documents",
+          "metadata",
+          "step_base64"
+        ],
+        "type": "object"
+      }
+    },
     "library.prepare_part_publication": {
       "params": {
         "additionalProperties": false,
