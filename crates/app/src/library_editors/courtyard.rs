@@ -49,6 +49,12 @@ pub(crate) struct CourtyardDraft {
 }
 
 impl CourtyardDraft {
+    /// The dialog's Cancel target `courtyard_generate:<document>:cancel`, which
+    /// `editor.inspect` reports as its dismiss.
+    pub(crate) fn dismiss_target(&self) -> String {
+        format!("courtyard_generate:{}:cancel", self.document)
+    }
+
     /// Capture the active footprint document, pane and revision so background changes cannot
     /// misdirect the generation transaction.
     pub(super) fn new(document: u64, view: crate::ViewId, doc: &Document) -> Self {
@@ -547,7 +553,7 @@ impl PcbApp {
             }
             ui.horizontal(|ui| {
                 apply |= controls::named_button(ui, true, "Generate", format!("{scope}:generate")).clicked();
-                cancel = controls::named_button(ui, true, "Cancel", format!("{scope}:cancel")).clicked();
+                cancel = controls::named_button(ui, true, "Cancel", draft.dismiss_target()).clicked();
             });
         });
         if apply {

@@ -11,11 +11,11 @@ use pcbcraft_engine::{
     Project, UNTITLED,
     persistence::{
         Documents, ENTRY_POINT, Encoding, decode_documents, decode_packed, encode_deflated_packed_documents, encode_documents,
-        encode_packed_documents, read_bytes,
+        encode_packed_documents, has_current_write_formats, read_bytes,
     },
 };
 
-use super::{Outcome, SaveFormat, Saved, Upgrades, file_name_for, has_current_write_formats, retain_unchanged_documents};
+use super::{Outcome, SaveFormat, Saved, Upgrades, file_name_for, retain_unchanged_documents};
 use pcbcraft_storage as folder;
 
 #[derive(Clone, Debug)]
