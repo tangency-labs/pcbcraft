@@ -34,6 +34,17 @@ pins occupy the left edge; output and tri-state pins occupy the right. Direction
 does not yet enforce electrical rules. Up to 64 labels fit on a sheet, with stable
 slots so removing one does not move neighboring pins.
 
+Drag a sheet pin, or hover it and press **M** or **G** and then click, to move it
+along the outline. The pin snaps to the nearest grid point on the nearest edge, so
+it slides along an edge and jumps to another one as the pointer crosses over;
+corners and a point held by another pin are refused. Attached wires stretch with
+it, and **Esc** cancels. A moved pin keeps its place through renames, direction
+changes, other labels coming and going, sheet moves and resizes; a resize that
+would cut through it is refused. Pins that were never moved keep the automatic
+layout above and skip a slot a moved pin holds. Agents use
+`schematic.move_sheet_pin` with the sheet symbol `id`, the pin's `label-N` and a
+point on the outline.
+
 The sheet name sits above its outline. Drag either the body or name to move the
 sheet, preserving the initial grab offset. Click to select it, then drag any of
 its four corner handles to resize; the opposite corner stays fixed and the

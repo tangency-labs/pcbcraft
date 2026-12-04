@@ -1157,7 +1157,7 @@ Sheet/11 can record an explicit `parent_pin` on a hierarchical label. Its
 `edge` is `left`, `right`, `top` or `bottom`, and `offset_nm` measures
 from the top on vertical edges or from the left on horizontal edges. This
 preserves pin locations imported from KiCad, including locations outside the
-native pin slots. The pin moves with its parent symbol and follows its edge
+native pin slots, and records pins moved with `schematic.move_sheet_pin`. The pin moves with its parent symbol and follows its edge
 when the symbol is resized. An optional label `orientation` (`left`, `right`,
 `up` or `down`) controls where the child-side glyph extends from its wire anchor
 independently of electrical direction. The optional `imported_aliases` list
