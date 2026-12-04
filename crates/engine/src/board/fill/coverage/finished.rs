@@ -67,7 +67,9 @@ pub(in crate::board) fn analyze(
 
 /// Clip stock and all openings independently of copper ownership. Each disjoint physical cut
 /// contributes its own deficit witness. Only query ordinary copper if enclosing retained zones
-/// leave a residual in the stock outside every bore. Attribution cannot spend the proof budget.
+/// leave a residual in the stock outside every bore. If ordinary candidate collection hits
+/// its bound, the already collected retained islands can still prove the whole residual;
+/// a partial result cannot diagnose a gap. Attribution cannot spend the proof budget.
 fn prove(
     view: BoardView<'_>,
     geometry: &BoardGeometry,
@@ -177,15 +179,13 @@ fn prove(
         return budget.sample();
     }
     budget.sample()?;
-    let mut ordinary = Vec::new();
-    for node in geometry.on_layer(bounds(&inside)?, reference.layer, cuts::BOUND_RESERVE_NM) {
-        if !geometry.items[node].mechanical {
-            budget.scan()?;
-            if !barrel_only(geometry, node) {
-                ordinary.push(node);
-            }
-        }
-    }
+    let (ordinary, ordinary_complete) = match ordinary_candidates(geometry, bounds(&inside)?, reference.layer, budget) {
+        Ok(nodes) => (nodes, true),
+        // Do not use an arbitrary prefix of ordinary copper. The deferred regions were
+        // already admitted by the scan budget and can use the remaining Boolean budget.
+        Err(Stop::WorkLimit) => (Vec::new(), false),
+        Err(error) => return Err(error),
+    };
     let mut ownership = Ownership {
         stock: &stock,
         plated: &plated,
@@ -228,6 +228,9 @@ fn prove(
         }
     }
     budget.sample()?;
+    if !ordinary_complete && !inside.is_empty() {
+        return Err(Stop::WorkLimit);
+    }
     if !unresolved.is_empty() && !inside.is_empty() {
         let residual = bounds(&inside)?;
         for envelope in unresolved {
@@ -248,6 +251,21 @@ fn prove(
         }
     }
     budget.sample()
+}
+
+/// Collect ordinary candidates in stable order under the shared scan bound. A failed
+/// collection has no usable prefix for coverage or attribution.
+fn ordinary_candidates(geometry: &BoardGeometry, envelope: [f64; 4], layer: Uuid, budget: &mut Budget<'_>) -> Checked<Vec<usize>> {
+    let mut ordinary = Vec::new();
+    for node in geometry.on_layer(envelope, layer, cuts::BOUND_RESERVE_NM) {
+        if !geometry.items[node].mechanical {
+            budget.scan()?;
+            if !barrel_only(geometry, node) {
+                ordinary.push(node);
+            }
+        }
+    }
+    Ok(ordinary)
 }
 
 /// Attribute only the proved residual; an unknown contributor never counts as a wrong net.

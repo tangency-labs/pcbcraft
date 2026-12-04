@@ -701,6 +701,31 @@ fn finished_covering_zone_does_not_spend_budget_on_box_only_tracks() {
     assert_eq!(view(&s).vias().len(), 1);
     assert_eq!(check(&mut s), baseline, "only box-overlapping ordinary copper was added");
 
+    // Now split the same belt into two overlapping retained zones. Neither envelope
+    // encloses the whole track, but their exact union still covers the projection.
+    let first_zone = view(&s).zones()[0].id;
+    let second_half =
+        |start| [point(start + 1_000_000, start), point(19_400_000, 18_400_000), point(18_400_000, 19_400_000), point(start, start + 1_000_000)];
+    let first_half = [point(1_000_000, 0), point(11_500_000, 10_500_000), point(10_500_000, 11_500_000), point(0, 1_000_000)];
+    edit(&mut s, SET_ZONE, json!({"board":board,"zone":first_zone,"points":first_half}));
+    edit(
+        &mut s,
+        ADD_ZONE,
+        json!({"board":board,"layer":layers[2],"net":nets[0],"points":second_half(10_000_000),"options":Options{connection:Connection::Solid,..Options::default()}}),
+    );
+    let second_zone = view(&s).zones().iter().find(|zone| zone.id != first_zone).unwrap().id;
+    assert_eq!(check(&mut s), baseline, "two retained pieces cover the same capsule despite the dense ordinary candidates");
+
+    // If that bounded alternative leaves material unaccounted for, the ordinary
+    // search did not finish: do not conclude a gap merely from the pours.
+    edit(&mut s, SET_ZONE, json!({"board":board,"zone":second_zone,"points":second_half(11_500_000)}));
+    let fill = s.execute("pcb.refill_zones", &json!({"board":board})).unwrap();
+    assert_eq!(fill["zone_fill"]["result"]["state"], "ready", "{fill}");
+    let request = finished(&s, signal, json!({"below":{"layer":layers[2],"net":nets[0]}}));
+    let result = s.execute(CHECK, &request).unwrap();
+    assert_eq!(result["reference_copper"]["references"][0]["geometry"]["state"], "incomplete", "{result}");
+    edit(&mut s, SET_ZONE, json!({"board":board,"zone":second_zone,"points":second_half(10_000_000)}));
+
     // The same covering retained fill cannot patch a real plated circular bore placed exactly
     // on the diagonal; the 90 µm radius is strictly inside the 125 µm capsule radius.
     let center = point(10_000_000, 10_000_000);
