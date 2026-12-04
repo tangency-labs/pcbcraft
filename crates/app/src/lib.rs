@@ -32,6 +32,7 @@ mod board_rules;
 mod board_setup;
 mod board_tracks;
 mod board_update;
+mod board_voltage_drop;
 mod board_workspace;
 mod board_zones;
 mod canvas_camera;
@@ -255,6 +256,42 @@ enum Help {
     Report,
     #[cfg(not(target_arch = "wasm32"))]
     Connect,
+}
+
+/// The scoped live target `dialog:<kind>:<action>` of a button in a simple app-owned dialog.
+/// `kind` is the dialog's `kind` in `editor.inspect`'s `dialog` report, so a target names the
+/// dialog it acts on. The dialog publishes it with `controls::named_button`, which keeps the
+/// generic `button:<label>` name working beside it. With only `kind` it gives the scope
+/// `dialog:<kind>` for a shared form that appends its own `:<action>` names.
+macro_rules! dialog_target {
+    ($kind:literal) => {
+        concat!("dialog:", $kind)
+    };
+    ($kind:literal, $action:literal) => {
+        concat!("dialog:", $kind, ":", $action)
+    };
+}
+pub(crate) use dialog_target;
+
+/// The kind and scoped button targets of one name prompt.
+pub(crate) struct NamePrompt {
+    /// The prompt's `kind` in `editor.inspect`'s `dialog` report, which the browser build omits.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) kind: &'static str,
+    /// Submits the name.
+    pub(crate) ok: &'static str,
+    /// Closes the prompt without applying the name; reported as its `dismiss`.
+    pub(crate) cancel: &'static str,
+}
+
+/// The name prompt for `command`: kind `rename_project` for `project.rename`, otherwise the
+/// generic `name`, each with its `dialog:<kind>:ok` and `dialog:<kind>:cancel` targets.
+pub(crate) fn name_prompt(command: &str) -> NamePrompt {
+    if command == "project.rename" {
+        NamePrompt { kind: "rename_project", ok: dialog_target!("rename_project", "ok"), cancel: dialog_target!("rename_project", "cancel") }
+    } else {
+        NamePrompt { kind: "name", ok: dialog_target!("name", "ok"), cancel: dialog_target!("name", "cancel") }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -2765,6 +2802,7 @@ impl PcbApp {
             Dialog::Arrangement(edit) => self.arrangement_dialog(ctx, edit),
             Dialog::Name { command: id, mut text, mut error, mut focused } => {
                 let title = command(id).map_or(id, |c| c.title);
+                let prompt = name_prompt(id);
                 let (mut submit, mut cancel) = (false, false);
                 let closing = shell::dialog(ctx, "name_dialog", title, |ui| {
                     let label = ui.label("Name");
@@ -2778,8 +2816,8 @@ impl PcbApp {
                         ui.label(shell::error(error.as_str()));
                     }
                     ui.horizontal(|ui| {
-                        submit |= pcbcraft_chrome::controls::button(ui, "OK").clicked();
-                        cancel = pcbcraft_chrome::controls::button(ui, "Cancel").clicked();
+                        submit |= pcbcraft_chrome::controls::named_button(ui, true, "OK", prompt.ok).clicked();
+                        cancel = pcbcraft_chrome::controls::named_button(ui, true, "Cancel", prompt.cancel).clicked();
                     });
                 });
                 if submit {
@@ -2932,7 +2970,7 @@ impl PcbApp {
                     workspace::ribbon_licenses(ui);
                     pcbcraft_chrome::fonts::licenses(ui);
                     reporting = pcbcraft_chrome::controls::button(ui, "Report an Issue…").clicked();
-                    close = pcbcraft_chrome::controls::button(ui, "Close").clicked();
+                    close = pcbcraft_chrome::controls::named_button(ui, true, "Close", dialog_target!("about", "close")).clicked();
                 });
                 if reporting {
                     self.open_report();
@@ -3002,7 +3040,7 @@ impl PcbApp {
             if let Some(error) = &error {
                 ui.label(shell::error(error.as_str()));
             }
-            close = pcbcraft_chrome::controls::button(ui, "Close").clicked();
+            close = pcbcraft_chrome::controls::named_button(ui, true, "Close", dialog_target!("local_mcp", "close")).clicked();
         });
         if !(close || dismissed) {
             self.dialog = Dialog::LocalMcp { error, copied };

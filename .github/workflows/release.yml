@@ -56,7 +56,6 @@ jobs:
     uses: ./.github/workflows/desktop-preview.yml
     with:
       artifact-prefix: pcbcraft-release
-      use-blacksmith: true
 
   draft:
     name: Stage draft release

@@ -14,6 +14,38 @@ never presented as authored intent. Authored declarations from
 currents from a later SPICE integration will join as further input modes
 through the same provenance field.
 
+## Check a routed net in PCB Layout
+
+Select one editable straight track and open **Analyze → Checks → Voltage Drop**.
+A new trial takes the board and net from the selection. Reopening a trial keeps
+its net. To try a different net, select one of its tracks and click **Change
+trial from selection**. Check the net shown on the card before choosing the
+source and load pads and entering the operating currents. A pad on the net is
+a candidate, not proof that it sources or draws current. Board copper thickness
+is read from setup, not entered again.
+
+Use existing design or manufacturer information for the operating conditions.
+A component rating is not a load current, and a total supply current does not
+specify how it divides among branches. A trial temperature rise is an explicit
+resistivity assumption, not a thermal prediction. The voltage budget is
+optional; without one the check does not make a pass/fail judgment.
+
+Start with the per-load results. If a budget is given, an interval that crosses
+it is inconclusive; no optimistic-bound finding alone is not a pass. Choose a
+listed straight track to center and select it, edit **Properties → Width**, then
+run the same conditions again. Track contributions describe the listed solver
+edges, not the improvement a particular load is guaranteed to see. Run DRC
+separately for geometric constraints. The layout workflow refuses target nets
+with authored zones, placed net ties, or unsupported pad copper. This includes
+pad copper that failed to compile and analytic pad outlines whose track
+junctions the resistive model cannot locate. The workflow also refuses a board
+when the shared post-machining checks find an unsupported recess, such as one
+that can disconnect a pad from its plated barrel. It also refuses a target net
+whose modeled copper touches a projected non-plated drill, slot, or recess on
+any of its copper layers: the solver assumes intact copper and cannot estimate
+partial material removal. This check is not a substitute for DRC or fabrication
+review. The explicit query below retains its existing behavior and limitations.
+
 ## Method
 
 Copper resistance follows `R = ρ(T) · L / (w · t)` per segment, with
@@ -54,16 +86,44 @@ under both plating bounds. The model's boundaries are explicit, never silent:
   shift bounded by the overlap length; width-only overlaps on arcs are
   `unsupported` as ambiguous.
 - **Pad and pin barrels are not modeled**; vias are.
+- **Recesses are not removed from routed copper in the model.** It can return a
+  drop for an intact modeled track even where machining would cut the actual
+  track. It does not estimate the resistance of partially removed copper.
 - A layer whose finished copper thickness or stackup distance is unspecified
   leaves the net's drops `unknown` with that reason, never a guessed value.
-- A net with more than 4096 copper objects refuses: the contact walk is
-  quadratic, and the cap keeps any single request well under a second.
+- A net with more than 4096 copper objects refuses. This bounds the pairwise
+  contact walk on the target net, not the cost of preparing the whole board.
 
 ## Commands
 
-The request takes an addressed board, one scoped net target — persistent or
+In a live editor, start with `inspect_editor` and read the addressed Layout
+view's `board.target.board`, `board.selected_straight_track`, and
+`history_root_revision`. `pcb.voltage_drop_context` accepts the explicit board
+UUID and `track` UUID and returns the current revision, the scoped `net.target`,
+and pads with exact addresses and readable designators. It is a read-only
+lookup, also available headless, and does not choose a source, load, or current.
+Pass those addresses unchanged to `pcb.analyze_voltage_drop`. Gather any
+operating inputs from the design and available references before asking for
+missing information.
+
+To locate a listed straight `object` in Layout, call `view.locate_track` with
+the view ID, `board`, `track`, the report's `expected_revision`, and the pane's
+`history_root_revision`. It selects and centers this track without changing
+the project or certifying the report. Use the existing width command for an
+explicit edit, then refresh the context if the board revision changed before
+reusing the same analysis conditions. Do not reuse source/load bindings if the
+network or pin mapping changed.
+
+The analysis request takes an addressed board, one scoped net target — persistent or
 derived — a source pad, one to sixty-four load pads with their currents, the
 allowed temperature rise, and an optional `max_drop` limit in volts.
+
+Send the `value` as a [canonical decimal string](../libraries/part-schema.md#canonical-quantities)
+with its exact base `unit`: `A` for load current, `K` for temperature rise and
+`V` for the drop limit. For example, send `"0.3"`, not `"0.300"` or the JSON
+number `0.3`. To convert padded or SI-prefixed text, call `library.parse_quantity`
+with `{"quantity":"voltage","value":"20 mV"}` (use `"current"` for `"300 mA"`).
+Copy only the returned `value` and `unit` into the analysis request, not `type`.
 
 ```json
 {

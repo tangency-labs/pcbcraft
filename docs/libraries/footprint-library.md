@@ -34,7 +34,10 @@ its assignment before it can place; a stale form closes without changing data.
 `library`, `definition`, `definition_revision`, explicit `mapping`, optional
 `unconnected_pads` and `expected_revision`. Mapping values are a pad ID or a
 nonempty pad-ID list. Native part instances open their package/requirements
-form so the selected package retains its definition-owned map. `pcb.place_assigned_footprint` takes the board/component,
+form so the selected package retains its definition-owned map; `pcb.assign_footprint`
+refuses another footprint or map for them, naming the selected package, and
+`part.set_selection` chooses another package variant. A refused map names the
+missing or unknown terminals and pads. `pcb.place_assigned_footprint` takes the board/component,
 `x_nm`, `y_nm` and revision, resolving solely from the project. Both use the same
 engine command catalog in GUI, live and headless MCP. `inspect_project` reports
 `project.footprint_assignments` with `placed` status and a null `board` for
@@ -75,6 +78,10 @@ has a nominal 1.0 × 0.5 mm body, while 0603 is approximately 1.6 × 0.8 mm.
 Copper dimensions describe land bounds, not a 3D model. SMD revision 2 uses
 original rounded corners with radius 25% of the shorter land dimension; saved
 revision 1 definitions retain their rectangular copper and graphics.
+
+SOT-23 revision 5 breaks the body outline around the solder-mask openings, so
+the complete printed outline clears the flasher board's mask-clearance rule.
+The flasher pins revision 5, and older projects retain their pinned revision.
 
 | Definition | Pad width × height | Pad centers | Dimensional reference |
 |---|---|---|---|

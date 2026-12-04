@@ -538,9 +538,15 @@ fn file_completions_keep_their_owner_and_release_disconnected_workers() {
     let send = editors.files.stand_in();
     send.send(Ok(io::Outcome::Opened(Box::new((*before).clone())))).unwrap();
     editors.poll();
+    // The identity is already open: no second document, no failed open, the open one is shown
+    // and its unsaved edit is untouched (the file was not loaded over it).
     assert_eq!(editors.documents.len(), 2);
     assert_eq!(editors.documents[&id].session.snapshot(), before);
-    assert!(editors.notice.as_ref().unwrap().contains("already open"));
+    assert!(editors.documents[&id].session.dirty());
+    assert_eq!(editors.active, Some(id));
+    assert_eq!(editors.pending_document, Some(id));
+    assert_eq!(editors.take_failed_open(), None);
+    assert_eq!(editors.notice.as_deref(), Some("This library item is already open; switched to it. The file was not loaded."));
 }
 
 /// Explicit source view IDs select the correct immutable definition, preserve project bytes,
@@ -2441,17 +2447,19 @@ fn failed_open_is_shown_in_the_active_workspace() {
     assert_eq!(h.state().library_editors.notice(), Some("Could not save"));
 }
 
-/// An item the editor refuses after decoding (here: already open) is a failed open too, so its
-/// error reaches the shell. The refusal clears the open target, a later save error stays a
-/// library notice, and that newer result replaces the shown open error instead of hiding
-/// behind it. An unrelated shell message is never cleared by a library result.
+/// A picked file whose identity is already open switches to that document instead of failing:
+/// no error reaches the shell and the document is untouched. A file the editor still refuses
+/// (here: the document limit) is a failed open, so its error reaches the shell. The refusal
+/// clears the open target, a later save error stays a library notice, and that newer result
+/// replaces the shown open error instead of hiding behind it. An unrelated shell message is
+/// never cleared by a library result.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn refused_open_is_reported_and_newer_library_results_replace_it() {
+fn reopened_identity_switches_and_refused_open_is_reported_and_replaced() {
     let ctx = Context::default();
     let mut app = PcbApp::default();
     let item = Item::new(Kind::Footprint).unwrap();
-    app.library_editors.open(item.clone(), true).unwrap();
+    let id = app.library_editors.open(item.clone(), true).unwrap();
     // The frame loop places that first document before any later open completes.
     app.library_editors.pending_document = None;
     let send = app.library_editors.files.stand_in();
@@ -2459,7 +2467,23 @@ fn refused_open_is_reported_and_newer_library_results_replace_it() {
     send.send(Ok(io::Outcome::Opened(Box::new(item)))).unwrap();
     app.library_editors.poll();
     app.adopt_opened_library(&ctx);
-    let refused = "This library item is already open; its current edits were kept.";
+    assert_eq!(app.message, None);
+    assert_eq!(app.library_editors.open_target, None);
+    assert_eq!(app.library_editors.documents.len(), 1);
+    assert_eq!(app.views.active.definition, Some(id));
+    assert_eq!(app.library_editors.notice(), Some("This library item is already open; switched to it. The file was not loaded."));
+
+    // A new identity beyond the document limit is still refused and reported.
+    for _ in 0..3 {
+        app.library_editors.open(Item::new(Kind::Symbol).unwrap(), false).unwrap();
+    }
+    app.library_editors.pending_document = None;
+    let send = app.library_editors.files.stand_in();
+    app.library_editors.open_target = Some(app.views.active.id());
+    send.send(Ok(io::Outcome::Opened(Box::new(Item::new(Kind::Symbol).unwrap())))).unwrap();
+    app.library_editors.poll();
+    app.adopt_opened_library(&ctx);
+    let refused = "Close a library document before opening another (maximum four).";
     assert_eq!(app.message.as_deref(), Some(refused));
     assert_eq!(app.library_editors.open_target, None);
 

@@ -155,6 +155,17 @@ pub(super) fn viewport(host: HostId) -> ViewportId {
 }
 
 impl PcbApp {
+    /// Whether the addressed host's catalog owns modal input, without rebinding the render slot.
+    pub(super) fn host_catalog_is_modal(&self, host: HostId) -> bool {
+        if host == self.views.host {
+            return self.parts.is_modal();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.windows.panels.get(&host).is_some_and(|panels| panels.parts.is_modal());
+        #[cfg(target_arch = "wasm32")]
+        false
+    }
+
     /// Read host presentation without exchanging its render slot or cached document objects.
     pub(super) fn saved_editor_panels(&self, host: HostId) -> crate::arrangements::PanelState {
         if host == self.views.host {

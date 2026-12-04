@@ -108,8 +108,8 @@ impl BoardView<'_> {
 /// A through via spans every copper layer, so a zone on any copper layer counts. Copper the via
 /// already touches decides first: when it has a net, the via stays automatic. One distinct active
 /// zone net becomes a retained assignment. Different nets, or a zone whose net is not active,
-/// refuse the placement and name the nets, so the caller chooses one explicitly. Returns the
-/// assigned address, or `None` when the via stays automatic.
+/// refuse the placement, naming each net with its UUID and showing the `target` form that
+/// chooses one explicitly. Returns the assigned address, or `None` when the via stays automatic.
 pub(super) fn inherit_zone_net(next: &mut Project, via: Uuid) -> Result<Option<NetAddress>, CommandError> {
     let Some(placed) = next.board.vias.iter().find(|v| v.id == via).cloned() else {
         return Ok(None);
@@ -135,26 +135,32 @@ pub(super) fn inherit_zone_net(next: &mut Project, via: Uuid) -> Result<Option<N
         }
     }
     let rows = next.inspect_net_registry().unwrap_or(Value::Null);
+    // Registry records keep no name, so a retired or ambiguous net (no current network row) is
+    // identified by its UUID alone; its former name is not recoverable without inference.
     let name = |net: Uuid| {
         rows["nets"]
             .as_array()
             .and_then(|rows| rows.iter().find(|row| row["id"] == json!(net)))
             .and_then(|row| row["name"].as_str())
             .filter(|name| !name.is_empty())
-            .map_or_else(|| "an unnamed net".to_owned(), str::to_owned)
+            .map_or_else(|| format!("net {net}"), |name| format!("{name} (net {net})"))
     };
     if let Some(&net) = nets.iter().find(|&&net| next.zone_net_state(net) != "active") {
         return Err(CommandError::InvalidParams(format!(
-            "A zone here belongs to {}, which is {}; choose the via net explicitly.",
-            name(net),
-            next.zone_net_state(net)
+            "A zone here has a net that is {}; choose the via net explicitly: {}",
+            next.inactive_net_detail(net),
+            target_hint(next, "<an active net ID>")
         )));
     }
     let mut nets = nets.into_iter();
     let (Some(net), None) = (nets.next(), nets.next()) else {
         let names: Vec<_> =
             next.board.zones.iter().filter(|zone| zone.contains(at)).map(|zone| name(zone.net)).collect::<BTreeSet<_>>().into_iter().collect();
-        return Err(CommandError::InvalidParams(format!("Zones of several nets contain this point ({}); choose the via net.", names.join(", "))));
+        return Err(CommandError::InvalidParams(format!(
+            "Zones of several nets contain this point ({}); choose the via net: {}",
+            names.join(", "),
+            target_hint(next, "<one of these net IDs>")
+        )));
     };
     let address = NetAddress { project: next.id, scope: next.net_scope(), net };
     let board = std::sync::Arc::make_mut(&mut next.board);
@@ -162,6 +168,16 @@ pub(super) fn inherit_zone_net(next: &mut Project, via: Uuid) -> Result<Option<N
         placed.net_assignment = Some(address);
     }
     Ok(Some(address))
+}
+
+/// Tell a caller refused by [`inherit_zone_net`] how to name the via net: `pcb.add_via` takes it
+/// only as `target`, never as a `net` parameter. The persistent form is filled with this project
+/// and its current net scope; `net` is the placeholder for the net UUID the caller picks.
+fn target_hint(project: &Project, net: &str) -> String {
+    let persistent = json!({"kind": "persistent", "project": project.id, "scope": project.net_scope(), "net": net});
+    format!(
+        "pass `target` to `pcb.add_via` as {persistent} (or a derived {{\"kind\":\"derived\",\"anchor\":...}} target), or pick the net with the ribbon's Via net button, then place the via again."
+    )
 }
 
 /// One node's intrinsic intent: pad membership or an active authored via target, never a name.

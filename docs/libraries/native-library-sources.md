@@ -217,9 +217,17 @@ lexical order, with `before` and `after` land geometry and board positions, thei
 change flags, and `center_shift_nm` for a same-number pair. An added or removed
 land has one absent side. Renumbering appears as an addition and removal; the
 query does not pair them or resolve the pad map. `delta.pad_numbers_changed`
-reports whether the complete number sets differ. The mask/paste fields describe
-nominal pad openings (native lands have no independent process expansions), not
-separate technical-layer artwork. A geometry-identical revision has no pad rows.
+reports whether the complete number sets differ. The mask/paste fields list the
+board faces with a pad opening, including mask and paste overrides from a
+[per-layer pad stack](footprint-schema.md#per-layer-pad-stacks), not process
+expansions or separate technical-layer artwork. A change to an override alone
+reports `mask` or `paste` without a copper contact check. A revision whose pinned
+or candidate footprint has layer-specific copper (an opposite-face land or a pad
+stack copper entry) is refused as `unavailable`. On a board without Board Setup,
+a revision that adds any pad stack is refused as `unavailable` by both the review
+and `pcb.apply_footprint_revision`, naming `pcb.initialize_board_setup`, because a
+placed pad stack needs a copper stackup. A geometry-identical revision
+has no pad rows.
 
 A `loose_ends` row means an existing straight track cap or through via touches
 the old pad on shared copper but would no longer touch its same-number
@@ -731,7 +739,8 @@ choices; `type` is 0 All, 1 Symbol, 2 Footprint, 3 Generic part, 4 Orderable par
 the ordinary confirmation. Source folder I/O never runs on the editor thread.
 
 `app.library_catalog_edit` addresses a Parts Library `view` and opens its selected
-exact symbol/footprint; `copy: true` creates a new identity. `app.library_browse`
+exact symbol/footprint/part/orderable, or switches to the open document when that
+identity is already open (for symbols, footprints, parts and orderables alike); `copy: true` creates a new identity. `app.library_browse`
 accepts `definition_revision` with `item` to select an older revision explicitly.
 `app.library_publish` takes `document`, `expected_revision`, a registered writable
 `source`, and optional `allow_older` or `copy`. A different destination library

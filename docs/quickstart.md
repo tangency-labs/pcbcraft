@@ -412,8 +412,9 @@ Save/reopen retains the flag; copy and paste carry it even when ordinary paste
 renumbers the new instance's reference.
 
 GUI, headless MCP and the live connection share `schematic.set_symbol_fields`.
-Include `symbol`, `reference`, `value`, current `expected_revision`, and optional
-boolean `designator_locked` (omit it to retain the current lock). Include `sheet`
+Include `symbol`, current `expected_revision` and the fields to change:
+`reference`, `value` and boolean `designator_locked` are each optional, and an
+omitted one keeps its current state, but at least one edit must be named. Include `sheet`
 when several sheets exist. `symbol` takes the placed unit's `symbol-N` address,
 not its owner's `component-N` inspection address. `dry_run: true` validates the
 ordinary transaction first, then encodes the original and candidate, and returns `{revision, provisional: true, changes}` without changing project state
@@ -865,7 +866,8 @@ current `expected_revision`, and `sheet.set_template` to choose its frame from
 `template.list`. `parameter.set` stores values such as a sheet's
 `Title` or the project's `Revision`, and `parameter.resolve` shows what a text
 such as `Rev @sheet.Revision` reads on a sheet. Each inspected sheet includes its own schematic;
-omitting `sheet` is accepted only when one sheet exists. `view.open_sheet` takes
+omitting `sheet` is accepted only when one sheet exists, except that
+`schematic.connect_pins` then uses the sheet holding both symbols. `view.open_sheet` takes
 `view` and `sheet` to navigate a live editor pane without editing the project.
 
 The live editor also offers window commands, including
