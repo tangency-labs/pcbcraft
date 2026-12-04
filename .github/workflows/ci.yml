@@ -113,7 +113,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.native == 'true'
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
-    timeout-minutes: 45
+    timeout-minutes: ${{ needs.changes.outputs.mode == 'full' && 150 || 45 }}
     env:
       CARGO_BUILD_JOBS: ${{ vars.CI_BUILD_JOBS || '4' }}
     steps:
@@ -158,7 +158,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.windows == 'true'
     runs-on: ${{ vars.CI_RUNNER_WINDOWS || 'windows-latest' }}
-    timeout-minutes: 105
+    timeout-minutes: 150
     env:
       CARGO_BUILD_JOBS: ${{ vars.CI_BUILD_JOBS_WINDOWS || '2' }}
     steps:
@@ -220,7 +220,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.macos == 'true'
     runs-on: ${{ vars.CI_RUNNER_MACOS || 'macos-latest' }}
-    timeout-minutes: 105
+    timeout-minutes: 150
     env:
       CARGO_BUILD_JOBS: ${{ vars.CI_BUILD_JOBS_MACOS || '2' }}
     steps:
