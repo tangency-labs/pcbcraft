@@ -750,6 +750,18 @@ choices; `type` is 0 All, 1 Symbol, 2 Footprint, 3 Generic part, 4 Orderable par
 `relocate`, `remove`, `delete`, `export`, and desktop `new` (a metadata form and folder picker). Add/relocate/export open host pickers, and Delete retains
 the ordinary confirmation. Source folder I/O never runs on the editor thread.
 
+On the desktop, `new`, `add` and `relocate` accept an absolute `path` instead of
+the picker, so an agent can finish the step without a person. `new` with `path`
+also takes optional `name` (default: the folder name), `library_id` (default:
+derived from the name, as the form does) and `license` (default:
+`MIT OR Apache-2.0`). The command refuses a `name` or `library_id` longer than
+64 characters and a `license` longer than 128, the library manifest's own limits.
+It applies the form's ID rules and writes through the same
+create path, so an existing folder is refused unchanged. A folder path longer than
+4096 UTF-8 bytes is refused before it registers, from `path` or a picker, because
+saved registrations keep at most that length. The library is
+registered when `inspect_editor` shows it as a source.
+
 `app.library_catalog_edit` addresses a Parts Library `view` and opens its selected
 exact symbol/footprint/part/orderable, or switches to the open document when that
 identity is already open (for symbols, footprints, parts and orderables alike); `copy: true` creates a new identity. `app.library_browse`

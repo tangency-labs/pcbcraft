@@ -11,6 +11,15 @@ use std::sync::{
 };
 
 pub(super) const STORAGE_KEY: &str = "pcbcraft.native-library-sources.v1";
+/// Largest saved folder path in UTF-8 bytes; `Sources::restore` drops a list holding a longer one.
+const MAX_PATH_BYTES: usize = 4096;
+pub(crate) const PATH_LIMIT_MESSAGE: &str = "Choose a UTF-8 folder path of at most 4096 bytes.";
+
+/// The saved form of a library folder. Refuses a path that is not UTF-8 or longer than
+/// `MAX_PATH_BYTES`, so every folder that registers also survives `Sources::restore`.
+pub(crate) fn folder_locator(path: &std::path::Path) -> Result<String, String> {
+    path.to_str().filter(|s| s.len() <= MAX_PATH_BYTES).map(str::to_owned).ok_or_else(|| PATH_LIMIT_MESSAGE.into())
+}
 
 /// Personal locators never enter project documents. Browser registrations retain names only.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -88,7 +97,7 @@ impl Sources {
                             && r.source.len() <= 64
                             && r.source.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
                             && (cfg!(target_arch = "wasm32") || !r.path.is_empty())
-                            && r.path.len() <= 4096
+                            && r.path.len() <= MAX_PATH_BYTES
                     })
                     && entries.iter().map(|r| &r.source).collect::<std::collections::BTreeSet<_>>().len() == entries.len()
             })
@@ -162,9 +171,16 @@ impl Sources {
         Ok(())
     }
 
-    /// Open a desktop picker inside the worker. Cancel preserves registration, catalog and prior status.
+    /// Open a desktop picker inside the worker, or read `folder` without one when a live client
+    /// names it. Cancel preserves registration, catalog and prior status.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn pick_folder(&mut self, source: String, ctx: &egui::Context, generation: u64) -> Result<(), String> {
+    pub(super) fn pick_folder(
+        &mut self,
+        source: String,
+        ctx: &egui::Context,
+        generation: u64,
+        folder: Option<std::path::PathBuf>,
+    ) -> Result<(), String> {
         if self.job.is_some() || self.mutation.is_some() {
             return Err("A library read is already running".into());
         }
@@ -175,14 +191,13 @@ impl Sources {
         std::thread::Builder::new()
             .name("pcbcraft-library-picker".into())
             .spawn(move || {
-                let result = rfd::FileDialog::new()
-                    .set_title("Native PCBcraft library folder")
-                    .pick_folder()
+                let result = folder
+                    .or_else(|| rfd::FileDialog::new().set_title("Native PCBcraft library folder").pick_folder())
                     .map(|path| {
                         if let Some(name) = path.file_name().map(|name| name.to_string_lossy().into_owned()) {
                             let _ = picked_name.set(name);
                         }
-                        let locator = path.to_str().ok_or("Library folder path is not valid UTF-8")?.to_owned();
+                        let locator = folder_locator(&path)?;
                         let writable = pcbcraft_storage::library::writable(&path);
                         pcbcraft_storage::library::load(&path).map(|source| (Arc::new(source), Some(locator), writable))
                     })
@@ -232,7 +247,7 @@ impl Sources {
                         else {
                             return Ok(None);
                         };
-                        let locator = destination.to_str().ok_or("Library folder path is not valid UTF-8")?.to_owned();
+                        let locator = folder_locator(&destination)?;
                         pcbcraft_storage::library::install_bundle(&bytes, &destination).map(|source| Some((Arc::new(source), Some(locator), true)))
                     })
                     .transpose();
@@ -255,8 +270,18 @@ impl Sources {
     }
 
     /// A request slot spans browser selection and reads; removing it invalidates completion.
+    /// The browser cannot name a folder path, so `folder` is refused.
     #[cfg(target_arch = "wasm32")]
-    pub(super) fn pick_folder(&mut self, source: String, ctx: &egui::Context, generation: u64) -> Result<(), String> {
+    pub(super) fn pick_folder(
+        &mut self,
+        source: String,
+        ctx: &egui::Context,
+        generation: u64,
+        folder: Option<std::path::PathBuf>,
+    ) -> Result<(), String> {
+        if folder.is_some() {
+            return Err("A library folder path needs the desktop app".into());
+        }
         if self.job.is_some() || self.mutation.is_some() {
             return Err("A library read is already running".into());
         }

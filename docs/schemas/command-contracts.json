@@ -16527,6 +16527,26 @@
             ],
             "type": "string"
           },
+          "library_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "license": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "path": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
           "source": {
             "maxLength": 80,
             "minLength": 1,
