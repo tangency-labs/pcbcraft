@@ -1,5 +1,23 @@
 # MCP board and connectivity commands
 
+## Creating a board
+
+`pcb.create_board` adds the project's first board. Without `setup` the board has
+only its Board Outline layer and no copper. Initialize the setup before adding
+tracks, zones or footprints that require a stackup. Simple footprints can be
+placed before initialization. The reply carries `next`:
+`{"command":"pcb.initialize_board_setup","board":"<board uuid>","reason":"..."}`,
+also when `inspect: false` reduces the reply to the revision. Call
+`pcb.initialize_board_setup` with an even `copper_layers` count from 2 through 64
+and the current `expected_revision` next. A board created with `setup` already has
+its layers and its reply has no `next`.
+
+When `setup` is omitted, initializing keeps the IDs of the technical layers the
+board already reports, including the Board Outline layer, so outline drawings stay
+on it and an ID read before initializing still addresses the same layer. A
+complete `setup` supplied by the caller is adopted as given: keep those layer IDs
+in it to preserve them. Only the board document changes.
+
 ## Placement origin
 
 `pcb.set_placement_origin` requires an explicit `board`, `expected_revision` and

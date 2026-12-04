@@ -264,7 +264,13 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
                         | pcbcraft_engine::library::check::CHECK
                 )
             {
-                session.execute_without_inspection(id, &params["params"]).map_err(Failure::from)
+                let mut result = session.execute_without_inspection(id, &params["params"]).map_err(Failure::from)?;
+                if id == pcbcraft_engine::board::identity::CREATE_BOARD
+                    && let Some(next) = session.create_board_next()
+                {
+                    result["next"] = next;
+                }
+                Ok(result)
             } else {
                 session.execute(id, &params["params"]).map_err(Failure::from)
             }
