@@ -10,6 +10,9 @@ use serde_json::{Map, Value, json};
 
 use crate::{Dialog, PcbApp, dialog_target, editor_layout::HostId, name_prompt};
 
+/// The pin remap review's kind and title, shared by the open dialog and its preflight report.
+const PIN_REMAP: (&str, Option<&str>) = ("library_pin_remap", Some("Remap symbol pins"));
+
 /// The open dialog as live clients see it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DialogReport {
@@ -163,7 +166,7 @@ fn describe(dialog: &Dialog) -> Option<Description> {
         }
         Dialog::LibraryArray(_) => ("library_array", Some("Create Array"), fixed(dialog_target!("library_array", "cancel"))),
         Dialog::LibraryCourtyard(draft) => ("library_courtyard", Some("Generate Courtyard"), owned(draft.dismiss_target())),
-        Dialog::LibraryPinRemap(draft) => ("library_pin_remap", Some("Remap symbol pins"), owned(draft.dismiss_target())),
+        Dialog::LibraryPinRemap(draft) => (PIN_REMAP.0, PIN_REMAP.1, owned(draft.dismiss_target())),
         Dialog::LibraryPinTable(draft) => ("library_pin_table", Some("Pin table preview"), owned(draft.dismiss_target())),
         Dialog::LibraryPinList(_) => ("library_pin_list", Some("Pin table"), fixed("library_pin_list:cancel")),
         Dialog::LibraryPublish(_) => ("library_publish", None, fixed("library_publish:cancel")),
@@ -207,6 +210,14 @@ impl PcbApp {
             dismiss = fixed("part_publish:cancel");
         }
         Some(DialogReport { kind, title, window: self.dialog_host().0, dismiss })
+    }
+
+    /// Report the pin remap review that will open in the main window after preflight passes,
+    /// with the same document-scoped Cancel target the open dialog publishes.
+    pub(crate) fn pin_remap_dialog_report(&self, document: u64) -> DialogReport {
+        let (kind, title) = PIN_REMAP;
+        let dismiss = owned(crate::library_editors::remap::dismiss_target(document));
+        DialogReport { kind, title, window: self.views.main.0, dismiss }
     }
 
     /// What holds live commands: an open dialog (unless `dialog_exempt`, for a command that acts
