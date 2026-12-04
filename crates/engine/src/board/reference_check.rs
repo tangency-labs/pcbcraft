@@ -181,17 +181,29 @@ enum LayerBasis {
     Unresolved(String),
 }
 
-/// Resolve saved binding state before coverage. A retired or ambiguous authored zone is not
-/// an empty layer, even if the fill worker omitted it or hasn't started yet.
+/// A saved UUID is not a current target while its specific binding requires review.
+/// Manual targets have already been validated when captured.
+fn saved_binding_blocker(view: BoardView<'_>, profile: Option<Uuid>, signal_layer: Uuid, side: Side) -> Option<String> {
+    let state = view.reference_binding_state(ReferenceBinding::ProfileSide { profile: profile?, signal_layer, side });
+    (state != Some(ReferenceBindingState::Ready)).then(|| {
+        let state = state.map_or("missing", |state| state.as_str());
+        format!("The saved reference binding is {state}; review its identity in Board Setup.")
+    })
+}
+
+/// Resolve saved identity before interpreting physical coverage on this layer.
 fn layer_basis(view: BoardView<'_>, profile: Option<Uuid>, signal_layer: Uuid, side: Side, reference: ReferenceTarget) -> LayerBasis {
-    if let Some(profile) = profile {
-        let state = view.reference_binding_state(ReferenceBinding::ProfileSide { profile, signal_layer, side });
-        if state != Some(ReferenceBindingState::Ready) {
-            let state = state.map_or("missing", |state| state.as_str());
-            return LayerBasis::Unresolved(format!("The saved reference binding is {state}; review its identity in Board Setup."));
-        }
+    if let Some(reason) = saved_binding_blocker(view, profile, signal_layer, side) {
+        LayerBasis::Unresolved(reason)
+    } else {
+        physical_layer_basis(view, reference.layer)
     }
-    let mut zones = view.zones().iter().filter(|zone| zone.layer == reference.layer);
+}
+
+/// A retired or ambiguous authored zone is not an empty layer, even if the fill worker
+/// omitted it. This does not determine the identity of the requested reference.
+fn physical_layer_basis(view: BoardView<'_>, layer: Uuid) -> LayerBasis {
+    let mut zones = view.zones().iter().filter(|zone| zone.layer == layer);
     let Some(first) = zones.next() else { return LayerBasis::NoAuthoredZones };
     if std::iter::once(first).chain(zones).any(|zone| view.zone_net_state(zone.net) != "active") {
         LayerBasis::Unresolved("An authored zone on the reference layer has an unresolved net; review the zone before interpreting coverage.".into())

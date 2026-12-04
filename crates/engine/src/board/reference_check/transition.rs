@@ -379,9 +379,23 @@ impl Job {
         Some(result)
     }
 
-    /// Classify the explicit, equal-net model without making full-track coverage a bridge precondition.
+    /// Classify only current targets. Distinct nets require a separate supported model even
+    /// without a nominee; full projected coverage is not a precondition for local contact.
     fn return_contact(&self, prepared: &Prepared, legs: &[Leg]) -> ReturnContact {
         let [first, second] = legs else { return ReturnContact::NotChecked };
+        if first.references.is_empty() || second.references.is_empty() {
+            return if self.return_via.is_some() { missing_contact_sides() } else { ReturnContact::NotChecked };
+        }
+        let Some(view) = self.view() else {
+            return ReturnContact::Unavailable { reason: "Captured board unavailable.".into() };
+        };
+        for leg in legs {
+            for row in &leg.references {
+                if let Some(reason) = saved_binding_blocker(view, self.requirements.profile, leg.signal_layer, row.side) {
+                    return if self.return_via.is_some() { ReturnContact::Unavailable { reason } } else { ReturnContact::NotChecked };
+                }
+            }
+        }
         let mut nets = legs.iter().flat_map(|leg| leg.references.iter().map(|row| row.reference.net));
         if let Some(net) = nets.next()
             && nets.any(|other| other != net)
@@ -393,7 +407,7 @@ impl Job {
         }
         let Some(via) = &self.return_via else { return ReturnContact::NotChecked };
         let ([a], [b]) = (first.references.as_slice(), second.references.as_slice()) else {
-            return unsupported("reference_sides", "A direct return-via witness requires one reference side on each signal leg.");
+            return missing_contact_sides();
         };
         if a.reference.layer == b.reference.layer || a.reference.net == prepared.signal_net {
             return unsupported(
@@ -410,11 +424,8 @@ impl Job {
                 },
             };
         };
-        let Some(view) = self.view() else {
-            return ReturnContact::Unavailable { reason: "Captured board unavailable.".into() };
-        };
-        for (leg, row) in [(first, a), (second, b)] {
-            if let LayerBasis::Unresolved(reason) = layer_basis(view, self.requirements.profile, leg.signal_layer, row.side, row.reference) {
+        for row in [a, b] {
+            if let LayerBasis::Unresolved(reason) = physical_layer_basis(view, row.reference.layer) {
                 return ReturnContact::Unavailable { reason };
             }
             if let Basis::Observation(Evidence::Unavailable { reason } | Evidence::Pending { reason }) =
@@ -473,6 +484,11 @@ fn resolve_via(view: BoardView<'_>, id: Uuid) -> Result<Via, CommandError> {
         .and_then(|index| vias.get(index))
         .cloned()
         .ok_or_else(|| CommandError::NotFound("Choose an existing through via on the addressed board.".into()))
+}
+
+/// A nominated via needs exactly one reference side on each of its two signal legs.
+fn missing_contact_sides() -> ReturnContact {
+    unsupported("reference_sides", "A direct return-via witness requires one reference side on each signal leg.")
 }
 
 /// Stable explanation codes distinguish unsupported models from missing geometry or known separation.

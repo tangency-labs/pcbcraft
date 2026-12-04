@@ -399,8 +399,95 @@ fn transition_ignores_an_arc_only_after_proving_nominal_land_separation() {
     }
 }
 
-/// Different-net and branched transitions never imply a stitch, while omitting a nominee
-/// still permits both legs to be checked. Manual keys cannot hide an additional branch.
+/// Adding a nominee does not change coverage or topology. Valid different target nets always
+/// require a separate return model; omitting the nominee skips only the direct via contact.
+#[test]
+fn optional_return_contact_is_independent_of_the_two_leg_results() {
+    let mut fixture = fixture();
+    fixture.refill();
+    let params = fixture.request();
+    let same = fixture.run();
+    assert_eq!(same["topology"]["status"], "identified", "{same:#}");
+    assert_eq!(same["return_contact"]["status"], "direct_both", "{same:#}");
+    let mut manual = params;
+    manual.as_object_mut().unwrap().remove("profile");
+    let [first, second] = same["legs"].as_array().unwrap().as_slice() else { panic!("two legs expected") };
+    let first_id = first["track"].as_str().unwrap();
+    let second_id = second["track"].as_str().unwrap();
+    for (net, nominated_status) in [(fixture.nets[1], "direct_both"), (fixture.nets[0], "unsupported")] {
+        manual["return_via"] = json!(fixture.ret);
+        manual["references"] = json!({(first_id):{"below":{"layer":fixture.layers[1],"net":fixture.nets[1]}},
+            (second_id):{"above":{"layer":fixture.layers[2],"net":net}}});
+        let with_nominee = fixture.session.execute(CHECK, &manual).unwrap()["reference_transition"].clone();
+        assert_eq!(with_nominee["return_contact"]["status"], nominated_status, "{with_nominee:#}");
+        if net != fixture.nets[1] {
+            assert_eq!(with_nominee["return_contact"]["code"], "different_reference_nets", "{with_nominee:#}");
+        }
+        manual.as_object_mut().unwrap().remove("return_via");
+        let without = fixture.session.execute(CHECK, &manual).unwrap()["reference_transition"].clone();
+        assert_eq!(without["topology"], same["topology"]);
+        assert_eq!(without["fill_generation"], same["fill_generation"]);
+        assert_eq!(without["legs"], with_nominee["legs"]);
+        assert_eq!(without["legs"][1]["references"][0]["reference"]["net"], json!(net));
+        assert!(without.get("return_via").is_none());
+        if net == fixture.nets[1] {
+            assert_eq!(without["return_contact"], json!({"status":"not_checked"}), "{without:#}");
+        } else {
+            assert_eq!(
+                without["return_contact"], with_nominee["return_contact"],
+                "an active different-net handoff still needs a warning without a nominee"
+            );
+        }
+    }
+}
+
+/// A historical UUID cannot establish a different-net handoff. With a nominated via
+/// the unresolved binding makes contact unavailable; both physical leg rows remain independent.
+#[test]
+fn retired_reference_binding_does_not_classify_a_different_net_handoff() {
+    let mut fixture = fixture();
+    let board = view(&fixture.session).target.board;
+    let at = point((30_000_000, 30_000_000));
+    edit(&mut fixture.session, crate::net_labels::ADD, json!({"style":"local","name":"DETACHED","x_nm":at["x_nm"],"y_nm":at["y_nm"]}));
+    let label = fixture.session.project().unwrap().net_labels().last().unwrap().object_id();
+    edit(&mut fixture.session, "nets.promote", json!({"board":board,"anchor":{"net_label":label}}));
+    let (setup, mut intent, detached) = {
+        let view = view(&fixture.session);
+        let registry = view.project().inspect_net_registry().unwrap();
+        let net = registry["nets"].as_array().unwrap().iter().find(|record| record["name"] == "DETACHED").unwrap()["id"].clone();
+        (view.setup().unwrap().clone(), json!(view.reference_intent()), net)
+    };
+    let bottom =
+        intent["profiles"][0]["signals"].as_array_mut().unwrap().iter_mut().find(|row| row["signal_layer"] == json!(fixture.layers[3])).unwrap();
+    bottom["above"]["net"] = detached.clone();
+    edit(&mut fixture.session, "pcb.set_board_setup", json!({"board":board,"setup":setup,"reference_intent":intent}));
+    fixture.refill();
+    let active = fixture.run();
+    assert_eq!(active["return_contact"]["code"], "different_reference_nets", "{active:#}");
+    assert_eq!(active["legs"][1]["references"][0]["status"], "evaluated");
+    edit(&mut fixture.session, crate::net_labels::DELETE, json!({"id":label}));
+    fixture.refill();
+    let retired = fixture.run();
+    assert_eq!(retired["topology"], active["topology"]);
+    assert_eq!(retired["legs"][0], active["legs"][0]);
+    let row = &retired["legs"][1]["references"][0];
+    assert_eq!(row["reference"]["net"], detached);
+    assert_eq!(row["status"], "unavailable");
+    assert!(row["reason"].as_str().unwrap().contains("saved reference binding is retired"), "{row}");
+    assert_eq!(retired["return_contact"], json!({"status":"unavailable","reason":row["reason"]}), "{retired:#}");
+    let mut params = fixture.request();
+    params.as_object_mut().unwrap().remove("return_via");
+    let no_nominee = fixture.session.execute(CHECK, &params).unwrap()["reference_transition"].clone();
+    assert_eq!(no_nominee["legs"], retired["legs"]);
+    assert_eq!(no_nominee["return_contact"], json!({"status":"not_checked"}));
+    fixture.session.execute("edit.undo", &json!({})).unwrap();
+    fixture.refill();
+    let restored = fixture.run();
+    assert_eq!(restored["legs"], active["legs"]);
+    assert_eq!(restored["return_contact"], active["return_contact"]);
+}
+
+/// Branched transitions never imply a stitch. Manual keys cannot hide an additional branch.
 #[test]
 fn unsupported_return_models_and_extra_local_leg_do_not_pass() {
     let mut fixture = fixture();
