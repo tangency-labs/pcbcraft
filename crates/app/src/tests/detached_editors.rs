@@ -2623,7 +2623,7 @@ fn command_search_opened_in_a_detached_window_runs_on_its_sheet() {
     assert!(matches!(h.state().dialog, Dialog::CommandSearch(_)), "Ctrl+K in the detached window opens command search");
     // Type into whichever window shows the box, so the sheet check also reads a misplaced box.
     let line = r#"schematic.place_resistor {"x_nm": 0, "y_nm": 0}"#;
-    let in_main = h.query_by_label("Search commands").is_some();
+    let in_main = h.query_by_role_and_label(egui::accesskit::Role::TextInput, "Search commands").is_some();
     if in_main {
         focus(&mut h, &peer, false);
         h.input_mut().events.push(Event::Text(line.into()));

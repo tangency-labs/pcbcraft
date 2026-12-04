@@ -257,6 +257,100 @@ pub fn command_search_field(ui: &mut Ui, query: &mut String, invalid: bool, focu
     response
 }
 
+/// The window that shows open command search, kept for this frame's ribbons.
+fn command_search_window() -> egui::Id {
+    egui::Id::unique("pcbcraft_command_search_window")
+}
+
+/// The ribbon's Search commands control in the window `ctx` draws now.
+fn command_search_anchor_id(ctx: &egui::Context) -> egui::Id {
+    egui::Id::unique("pcbcraft_command_search_anchor").with(ctx.viewport_id())
+}
+
+/// Say which window shows open command search, `None` when it is closed. Set it once per frame
+/// before the ribbons are drawn: that window's ribbon gives its control's place to the field.
+pub fn set_command_search_window(ctx: &egui::Context, window: Option<egui::ViewportId>) {
+    ctx.data_mut(|data| data.insert_temp(command_search_window(), window));
+}
+
+/// Open command search is shown in the window `ctx` draws now.
+pub fn command_search_open_here(ctx: &egui::Context) -> bool {
+    ctx.data(|data| data.get_temp::<Option<egui::ViewportId>>(command_search_window())).flatten() == Some(ctx.viewport_id())
+}
+
+/// Remember where this window's ribbon put its Search commands control, for the open field.
+pub fn set_command_search_anchor(ctx: &egui::Context, rect: egui::Rect) {
+    let id = command_search_anchor_id(ctx);
+    ctx.data_mut(|data| data.insert_temp(id, rect));
+}
+
+/// Paint the closed Search commands control in `rect` the way the toolkit draws its closed
+/// command search field: an input surface with the magnifier, the hint and the `shortcut` keycap,
+/// or just the magnifier when `rect` is narrower than the hint needs. It is painted rather than
+/// built from the toolkit's field, whose one fixed identity belongs to the open search, so every
+/// window's ribbon can show the control while one of them shows the open field.
+pub(crate) fn paint_command_search_closed(ui: &Ui, rect: egui::Rect, shortcut: &str, hovered: bool) {
+    use egui::{FontId, Rect, pos2, vec2};
+    let t = solidcraft_theme::Tokens::get();
+    let painter = ui.painter();
+    let ink = if hovered { t.form_primary } else { t.control_border };
+    painter.rect(rect, kit::CommandSearch::field_radius(0.0, false), t.input_fill(), t.control_border_stroke(ink), egui::StrokeKind::Inside);
+    let icon = vec2(t.space_16, t.space_16);
+    if rect.width() + 0.5 < kit::CommandSearch::closed_width(ui.ctx(), Some(shortcut)) {
+        kit::icons::paint_icon(painter, Rect::from_center_size(rect.center(), icon), "zoom", 1.0);
+        return;
+    }
+    let left = rect.left() + t.space_4;
+    kit::icons::paint_icon(painter, Rect::from_min_size(pos2(left, rect.center().y - icon.y / 2.0), icon), "zoom", 1.0);
+    let hint = painter.layout_no_wrap(solidcraft_ui_text::tr_label("Search commands").to_owned(), FontId::proportional(t.font_button), t.form_dim);
+    painter.galley(pos2(left + icon.x + t.space_4, rect.center().y - hint.size().y / 2.0), hint, t.form_dim);
+    let cap = painter.layout_no_wrap(shortcut.to_owned(), FontId::monospace(t.font_small), t.form_dim);
+    let size = cap.size() + vec2(t.space_4, t.space_4);
+    let key = Rect::from_min_size(pos2(rect.right() - t.space_4 - size.x, rect.center().y - size.y / 2.0), size);
+    t.container_rect(painter, key, t.radius_xl.saturating_sub(t.space_6 as u8), t.dialog_footer, t.dialog_rule);
+    painter.galley(key.min + vec2(t.space_2, t.space_2), cap, t.form_dim);
+}
+
+/// Open command search, expanded in place from the ribbon's Search commands control: the focused
+/// field takes the control's place and grows to the left, and the results sheet unfolds directly
+/// below it. A window without the control shows it at its top right. `add` fills the sheet and
+/// gets the query as typed this frame; `command_line` picks the footer for a typed
+/// `id {values}` line. Returns whether a click landed outside the field and the sheet.
+pub fn command_search_popup(
+    ctx: &egui::Context,
+    query: &mut String,
+    invalid: bool,
+    focus: bool,
+    command_line: bool,
+    add: impl FnOnce(&mut Ui, &str),
+) -> bool {
+    let t = solidcraft_theme::Tokens::get();
+    let screen = ctx.content_rect().shrink(t.space_8);
+    let id = command_search_anchor_id(ctx);
+    let anchor = ctx
+        .data(|data| data.get_temp::<egui::Rect>(id))
+        .unwrap_or_else(|| egui::Rect::from_min_size(screen.right_top() - egui::vec2(t.space_24, 0.0), egui::vec2(t.space_24, t.space_24)));
+    let width = kit::CommandSearch::width().min(screen.width());
+    let left = (anchor.right() - width).max(screen.left());
+    let height = t.control_height + t.space_8;
+    let top = (anchor.center().y - height / 2.0).max(screen.top());
+    let area = egui::Area::new(egui::Id::unique("pcbcraft_command_search")).order(egui::Order::Foreground).fixed_pos(egui::pos2(left, top)).show(
+        ctx,
+        |ui| {
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing.y = t.space_4;
+            command_search_field(ui, query, invalid, focus);
+            kit::CommandSearch::sheet(ui, width, 1.0, command_line, |ui| add(ui, query));
+        },
+    );
+    area.response.clicked_elsewhere()
+}
+
+/// The results sheet's heading: Commands and how many match.
+pub fn command_search_heading(ui: &mut Ui, count: usize) {
+    kit::CommandSearch::heading(ui, "Commands", count);
+}
+
 /// One command search result in the shared toolkit's search row: the title with the typed text
 /// in bold and the command id below it. A command that needs typed values carries a `{ }` badge.
 pub fn command_search_row(ui: &mut Ui, query: &str, title: &str, id: &str, highlighted: bool, needs_values: bool) -> Response {

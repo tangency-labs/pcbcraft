@@ -601,6 +601,10 @@ const WORKSPACES: workspace::Workspaces<'static> = workspace::Workspaces {
     ],
     footer: "Symbol and footprint definitions keep their own histories while schematic and PCB views share the project.",
     native_windows: !IN_BROWSER,
+    #[cfg(not(target_arch = "wasm32"))]
+    search: Some(COMMAND_SEARCH),
+    #[cfg(target_arch = "wasm32")]
+    search: None,
 };
 
 impl PcbApp {
@@ -1424,18 +1428,8 @@ impl PcbApp {
         let tabs: &[&str] = if board { &BOARD_RIBBON_TABS } else { &RIBBON_TABS };
         let has_project = self.session.project().is_some();
         let mut quick = Vec::new();
+        // Fit stays one click away beside Search commands; the Net Inspector toggle lives on View.
         if self.ribbon_tab != VIEW_TAB {
-            if !board {
-                quick.push(RibbonTool {
-                    icon: ToolIcon::Nets,
-                    label: "Nets",
-                    description: "Toggle Net Inspector",
-                    shortcut: "",
-                    enabled: has_project,
-                    active: has_project && self.net_inspector.open,
-                    menu_check: Some(CheckKind::Toggle),
-                });
-            }
             quick.push(RibbonTool {
                 icon: ToolIcon::Fit,
                 label: "Fit",
@@ -1472,14 +1466,12 @@ impl PcbApp {
             },
         );
         self.ribbon_tab = order[tab];
-        if let Some(action) = response.quick {
-            if !board && action == 0 {
-                if let Err(error) = self.set_panel(ui.ctx(), Panel::Nets, !self.net_inspector.open) {
-                    self.message = Some(error);
-                }
-            } else {
-                self.fit_view(self.views.active.id());
-            }
+        if response.quick.is_some() {
+            self.fit_view(self.views.active.id());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if response.search {
+            self.open_command_search(ui.ctx());
         }
         if let Some(pick) = response.workspace {
             self.pick_workspace(ui.ctx(), pick);
@@ -3256,6 +3248,12 @@ impl PcbApp {
         self.poll_library_sources(&ctx);
         let before = (self.session.revision(), self.preferences, std::mem::discriminant(&self.dialog), self.home, self.library_editors.stamp());
         self.sync_style(&ctx);
+        // The window showing open command search draws it in place of its ribbon control.
+        #[cfg(not(target_arch = "wasm32"))]
+        pcbcraft_chrome::controls::set_command_search_window(
+            &ctx,
+            matches!(self.dialog, Dialog::CommandSearch(_)).then(|| editor_windows::viewport(self.window_dialog_host().unwrap_or(self.views.main))),
+        );
         let _language_scope = pcbcraft_chrome::i18n::scope(self.preferences.language);
         self.checkpoint_arrangements();
         self.library_editors.poll();

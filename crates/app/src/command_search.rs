@@ -10,6 +10,9 @@ use serde_json::{Value, json};
 
 use crate::{Dialog, PcbApp, editor_view::ViewId, live_control::LiveEditor};
 
+/// The most the result list takes before it scrolls: eight rows, as the toolkit draws them.
+const ROWS_HEIGHT: f32 = 8.0 * 38.0;
+
 /// A command as the box lists it, read from its `engine.commands` descriptor.
 #[derive(Clone, Debug)]
 struct Entry {
@@ -55,6 +58,8 @@ pub(super) struct Search {
     /// Why the last Enter did not run a command.
     error: Option<String>,
     entries: Vec<Entry>,
+    /// The box has been drawn; a click outside it closes it from then on.
+    shown: bool,
     /// The editor that opened the box. Its window draws the box, and commands run from it fill
     /// in that editor's view and sheet; a closed editor leaves both to the main window.
     pub(super) view: Option<ViewId>,
@@ -114,6 +119,12 @@ impl Search {
         self.entries.iter().map(|entry| entry.id.as_str()).collect()
     }
 
+    /// The text in the field.
+    #[cfg(test)]
+    pub(super) fn query(&self) -> &str {
+        &self.query
+    }
+
     /// The title of the highlighted match, the one Enter acts on.
     #[cfg(test)]
     pub(super) fn highlighted(&self) -> Option<&str> {
@@ -147,20 +158,32 @@ impl PcbApp {
         }
     }
 
-    /// Draw command search. Up and Down move the highlight; Enter or a click acts on the
-    /// highlighted command (see [`Self::pick_command`]); Escape, the close button or a click
-    /// outside closes the box without running anything.
+    /// Draw command search, expanded in place from the ribbon's Search commands control with the
+    /// matches directly below the field. Up and Down move the highlight; Enter or a click acts on
+    /// the highlighted command (see [`Self::pick_command`]), and Shift+Enter keeps the box open
+    /// after a run; Tab fills in the highlighted command's id. Escape or a click outside closes
+    /// the box without running anything, even when Enter arrives in the same frame.
     pub(super) fn command_search_dialog(&mut self, ctx: &Context, mut search: Box<Search>) {
-        // The arrows are taken before the field sees them. Enter is only read: the field gives
+        // The keys are taken before the field sees them. Enter is only read: the field gives
         // up focus on it, so asking for focus again puts the caret at the end of new text.
-        let (up, down) =
-            ctx.input_mut(|input| (input.consume_key(Modifiers::NONE, Key::ArrowUp), input.consume_key(Modifiers::NONE, Key::ArrowDown)));
-        let enter = ctx.input(|input| input.key_pressed(Key::Enter));
+        let (up, down, tab, escape) = ctx.input_mut(|input| {
+            (
+                input.consume_key(Modifiers::NONE, Key::ArrowUp),
+                input.consume_key(Modifiers::NONE, Key::ArrowDown),
+                input.consume_key(Modifiers::NONE, Key::Tab),
+                input.consume_key(Modifiers::NONE, Key::Escape),
+            )
+        });
+        let (enter, keep_open) =
+            ctx.input(|input| (input.key_pressed(Key::Enter), input.modifiers.matches_exact(Modifiers::SHIFT) && input.key_pressed(Key::Enter)));
+        let opened = !std::mem::replace(&mut search.shown, true);
         let mut clicked = None;
-        let closed = shell::dialog_width(ctx, "command_search", "Search Commands", 520.0, |ui| {
-            let before = search.query.clone();
-            let focus = std::mem::take(&mut search.focus);
-            controls::command_search_field(ui, &mut search.query, search.error.is_some(), focus);
+        let focus = std::mem::take(&mut search.focus);
+        let before = search.query.clone();
+        let command_line = typed(&search.query).is_some();
+        let (mut query, invalid) = (std::mem::take(&mut search.query), search.error.is_some());
+        let outside = controls::command_search_popup(ctx, &mut query, invalid, focus, command_line, |ui, query| {
+            search.query = query.to_owned();
             let query_changed = search.query != before;
             if query_changed {
                 search.index = 0;
@@ -176,9 +199,10 @@ impl PcbApp {
                 search.index.min(last)
             };
             let highlight = if typed(&search.query).is_some() { "" } else { search.query.as_str() };
-            ui.add_space(8.0);
+            controls::command_search_heading(ui, matches.len());
             // A fixed height keeps the box still while typing narrows the list.
-            egui::ScrollArea::vertical().max_height(ctx.content_rect().height() * 0.5).auto_shrink([false, false]).show(ui, |ui| {
+            let rows = (ctx.content_rect().height() * 0.5).min(ROWS_HEIGHT);
+            egui::ScrollArea::vertical().max_height(rows).min_scrolled_height(rows).auto_shrink([false, false]).show(ui, |ui| {
                 for (row, entry) in matches.iter().filter_map(|&position| search.entries.get(position)).enumerate() {
                     let response = controls::command_search_row(ui, highlight, &entry.title, &entry.id, row == search.index, !entry.needs.is_empty());
                     // A new query moves the highlight to the first match, which may sit above a scrolled list.
@@ -203,10 +227,20 @@ impl PcbApp {
             };
             note_line(ui, note);
         });
+        // The opening click lands outside the box that it opens.
+        if escape || (outside && !opened) {
+            return;
+        }
+        if tab && let Some(entry) = search.entry(search.index) {
+            search.query = format!("{} {{{}", entry.id, if entry.needs.is_empty() { "}" } else { "" });
+            search.error = None;
+            search.focus = true;
+            self.dialog = Dialog::CommandSearch(search);
+            return;
+        }
         match clicked.or(enter.then_some(search.index)) {
-            Some(row) => self.pick_command(ctx, search, row),
-            None if !closed => self.dialog = Dialog::CommandSearch(search),
-            None => {}
+            Some(row) => self.pick_command(ctx, search, row, keep_open),
+            None => self.dialog = Dialog::CommandSearch(search),
         }
     }
 
@@ -214,7 +248,7 @@ impl PcbApp {
     /// or put the id of one that does in the field, followed by `{` for its values. A refusal, a
     /// failure, an unknown id or invalid JSON keeps the box open with the reason, unless the
     /// command opened a dialog of its own; then the reason goes to the status bar.
-    fn pick_command(&mut self, ctx: &Context, mut search: Box<Search>, row: usize) {
+    fn pick_command(&mut self, ctx: &Context, mut search: Box<Search>, row: usize, keep_open: bool) {
         let entry = search.entry(row).cloned();
         let outcome = match (typed(&search.query), entry) {
             (Some((id, _)), None) => Err(format!("`{id}` is not a command")),
@@ -232,6 +266,11 @@ impl PcbApp {
             (None, None) => Err("No command matches".to_owned()),
         };
         match outcome {
+            Ok(()) if keep_open && matches!(self.dialog, Dialog::None) => {
+                self.message = None;
+                search.focus = true;
+                self.dialog = Dialog::CommandSearch(search);
+            }
             Ok(()) => self.message = None,
             Err(reason) if matches!(self.dialog, Dialog::None) => {
                 search.error = Some(reason);
