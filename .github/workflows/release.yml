@@ -51,6 +51,77 @@ jobs:
               print("sha=" + subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(), file=output)
           PY
 
+  tests:
+    name: Test ${{ matrix.platform }}
+    needs: version
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux
+            runner: blacksmith-8vcpu-ubuntu-2404
+            jobs: '8'
+          - platform: windows
+            runner: blacksmith-8vcpu-windows-2025
+            jobs: '8'
+          - platform: macos
+            runner: blacksmith-6vcpu-macos-15
+            jobs: '6'
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_BUILD_JOBS: ${{ matrix.jobs }}
+      CI_MODE: full
+    steps:
+      - name: Use Git for Windows checkout line endings
+        if: matrix.platform == 'windows'
+        run: git config --global core.autocrlf true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          prefix-key: ci-profile-v2
+          shared-key: ${{ matrix.platform }}-native
+          cache-workspace-crates: false
+          save-if: true
+      - name: Install schema validator
+        if: matrix.platform != 'macos'
+        run: python -m pip install 'jsonschema==4.23.0'
+      - name: Repository script regressions
+        if: matrix.platform != 'macos'
+        run: python -B -m unittest discover -s scripts -p 'test_*.py'
+      - name: Browser diagnostic-page regressions
+        if: matrix.platform != 'macos'
+        run: node --no-warnings --experimental-vm-modules --test scripts/test-performance-page.cjs scripts/test-rendered-performance-page.cjs
+      - name: Linux repository checks
+        if: matrix.platform == 'linux'
+        run: |
+          cargo fmt --all --check
+          python -B scripts/check-markdown-links.py
+          python -B scripts/check-library-schemas.py
+          python -B scripts/check-footprint-schemas.py
+          node scripts/test-native-library-picker.cjs
+      - name: Full Linux workspace tests and Clippy
+        if: matrix.platform == 'linux'
+        run: python -B scripts/ci/native.py
+      - name: Full Windows workspace tests and Clippy
+        if: matrix.platform == 'windows'
+        run: python -X utf8 -B scripts/ci/windows.py --artifacts ci-artifacts
+      - name: Full macOS workspace tests
+        if: matrix.platform == 'macos'
+        run: cargo test --locked --profile ci --workspace
+
   packages:
     needs: version
     permissions:
@@ -62,7 +133,7 @@ jobs:
 
   draft:
     name: Stage draft release
-    needs: [version, packages]
+    needs: [version, tests, packages]
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 15
     permissions:

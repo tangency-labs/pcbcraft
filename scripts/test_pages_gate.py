@@ -44,7 +44,7 @@ def job_allowed(job, *, workflow=WORKFLOW, ancestor_results=(), cancelled=False,
               "needs.changes.outputs.mode": "full",
               "needs.web.result": "success",
               "needs.nightly-packages.result": "success", "needs.version.result": "success",
-              "needs.draft.result": "success",
+              "needs.draft.result": "success", "needs.tests.result": "success", "needs.packages.result": "success",
               "github.ref": "refs/heads/main", "github.event_name": "push",
               "github.event.repository.private": False, "github.event.release.draft": False,
               "github.event.release.prerelease": False, "inputs.publish": False, **changes}
@@ -88,14 +88,17 @@ class PagesGateTests(unittest.TestCase):
         self.assertEqual(needs(graph["checks"]), validation)
         self.assertEqual(needs(jobs(PAGES_RELEASE)["pages-deploy"]), {"web"})
         self.assertNotIn("prepare-release", graph)
+        source = WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn("push:\n    branches: [main]", source)
 
-    def test_manual_release_builds_without_ci_and_publication_is_explicit(self):
+    def test_manual_release_requires_its_own_tests_and_explicit_publication(self):
         workflow = WORKFLOW.with_name("release.yml")
         graph = jobs(workflow)
-        self.assertEqual(set(graph), {"version", "packages", "draft", "publish"})
+        self.assertEqual(set(graph), {"version", "tests", "packages", "draft", "publish"})
         self.assertFalse(needs(graph["version"]))
         self.assertEqual(needs(graph["packages"]), {"version"})
-        self.assertEqual(needs(graph["draft"]), {"version", "packages"})
+        self.assertEqual(needs(graph["tests"]), {"version"})
+        self.assertEqual(needs(graph["draft"]), {"version", "tests", "packages"})
         self.assertEqual(needs(graph["publish"]), {"version", "draft"})
         self.assertIn("ref: release", graph["version"])
         self.assertIn("ref: ${{ needs.version.outputs.sha }}", graph["packages"])
@@ -114,6 +117,21 @@ class PagesGateTests(unittest.TestCase):
         for result in ("failure", "cancelled", "skipped"):
             self.assertFalse(job_allowed("publish", workflow=workflow,
                 ancestor_results=(result,), **{"github.event_name": "workflow_dispatch", "inputs.publish": True}))
+
+    def test_release_tests_use_the_pinned_source_and_failures_block_drafts(self):
+        workflow = WORKFLOW.with_name("release.yml")
+        block = jobs(workflow)["tests"]
+        self.assertIn("ref: ${{ needs.version.outputs.sha }}", block)
+        self.assertIn("CI_MODE: full", block)
+        self.assertIn("python -B scripts/ci/native.py", block)
+        self.assertIn("python -X utf8 -B scripts/ci/windows.py --artifacts ci-artifacts", block)
+        self.assertIn("cargo test --locked --profile ci --workspace", block)
+        self.assertNotIn("continue-on-error", block)
+        self.assertNotIn("scripts/ci/window_smoke.py", block)
+        for job in ("tests", "packages"):
+            for result in ("failure", "cancelled", "skipped"):
+                self.assertFalse(job_allowed("draft", workflow=workflow, **{f"needs.{job}.result": result}))
+        self.assertTrue(job_allowed("draft", workflow=workflow))
 
     def test_pages_workflow_runs_only_for_published_stable_public_releases(self):
         source = PAGES_RELEASE.read_text(encoding="utf-8")

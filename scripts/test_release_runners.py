@@ -30,6 +30,11 @@ class ReleaseRunnerTests(unittest.TestCase):
                 if "runs-on:" not in block:
                     continue
                 with self.subTest(workflow=workflow.name, job=name):
+                    if "runs-on: ${{ matrix.runner }}" in block:
+                        labels = re.findall(r"^            runner: (\S+)$", block, re.MULTILINE)
+                        self.assertEqual(len(labels), 3)
+                        self.assertTrue(all(label.startswith("blacksmith-") for label in labels))
+                        continue
                     selected = runner(block, "refs/heads/release", {"CI_RUNNER": "custom-linux",
                                       "CI_RUNNER_WINDOWS": "custom-windows", "CI_RUNNER_MACOS": "custom-macos"})
                     if name == "windows-smoke":

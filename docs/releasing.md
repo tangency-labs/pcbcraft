@@ -50,20 +50,25 @@ and builds the current `release` branch, even when launched from `main`; there i
 no separate source or tag field to fill in. It pins that commit once and uses it
 for every package and the release tag.
 
-The workflow reads the workspace version and builds Linux, Windows and macOS
-packages in parallel on Blacksmith. Packaging runs its CLI/fixture smoke checks
-and verifies the download checksums before staging a draft for that exact commit.
+The workflow runs Linux, Windows and macOS workspace tests and builds their
+packages in parallel on Blacksmith, all from the pinned commit. Linux and Windows
+also run Clippy, the short performance harness and repository script regressions;
+Linux checks formatting and schemas. Packaging runs its CLI/fixture smoke checks
+and verifies the download checksums. Every test platform and package build must
+pass before the workflow stages or publishes a release.
 
 Leave **Publish release** unchecked to review the draft and test its downloads.
-Select it to publish in the same run after packaging passes; GitHub creates
+Select it to publish in the same run after tests and packaging pass; GitHub creates
 `vX.Y.Z` at the built commit when the draft is published. Existing published
 releases are not replaced, and a moved release branch or tag stops publication.
-The workflow does not wait for the full test suite. Full CI remains available
-separately through pushes to `release` or manual **CI** runs.
-
-Release CI also uses Blacksmith, except the Windows native-window presentation
-smoke test, which needs a GitHub-hosted desktop. Normal `main` and pull-request CI
-retain their existing runner configuration.
+The release workflow runs its own tests rather than waiting for a separate CI
+run, and no job in it uses a GitHub-hosted runner. The real Windows window
+presentation smoke test needs a desktop and is not part of this headless release
+path. For broader qualification, use **CI → Run workflow** on `release`; that
+separate run includes browser/WASI and dependency checks, with the Windows
+presentation smoke test on a GitHub-hosted desktop. Pushing `release` does not
+also start duplicate CI. Normal `main` and pull-request CI retain their existing
+runner configuration.
 
 The job refreshes assets only for a draft targeting the same commit. Review any
 existing draft targeting an older commit before staging a replacement. Published
