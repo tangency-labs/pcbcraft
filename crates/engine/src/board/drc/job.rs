@@ -571,7 +571,7 @@ mod tests {
             let mut listed = Vec::new();
             let mut offset = Some(0);
             while let Some(at) = offset {
-                let report = page_of(count, Page { offset: at, limit });
+                let report = page_of(count, Page { offset: at, limit, fingerprint: None });
                 assert_eq!((report.total, report.counts[&Kind::Clearance]), (count, count));
                 assert_eq!((report.offset, report.limit), (at, limit));
                 assert_eq!(report.violations.len(), limit.min(count - at));
@@ -581,7 +581,7 @@ mod tests {
             assert_eq!(listed, expected, "count={count} limit={limit}");
         }
         for offset in [2_500, 2_501, MAX_PAGE_OFFSET as usize] {
-            let report = page_of(2_500, Page { offset, limit: MAX_LISTED });
+            let report = page_of(2_500, Page { offset, limit: MAX_LISTED, fingerprint: None });
             assert!(report.violations.is_empty());
             assert_eq!((report.total, report.next_offset), (2_500, None));
         }

@@ -645,6 +645,46 @@ fn paged_reports_list_every_counted_finding_once_in_canonical_order() {
     }
 }
 
+/// Removing the pours between page requests keeps the revision but changes the findings. The
+/// report's fingerprint changes with them, so a later page that names the first page's
+/// fingerprint is marked stale, through `execute` and the resumable job alike; refilling
+/// restores the fingerprint and the page continues the first one again.
+#[test]
+fn a_page_read_after_the_fill_changed_is_marked_stale() {
+    use crate::board::{
+        fill::{REFILL_ZONES, UNFILL_ZONES, tests::fixture},
+        zones::Connection,
+    };
+    let mut s = fixture(Connection::Solid, 0);
+    let board = view(&s).target.board;
+    let first = s.execute(CHECK_DESIGN, &json!({"board":board,"limit":1})).unwrap()["design_check"].clone();
+    let fingerprint = first["fingerprint"].as_str().unwrap().to_owned();
+    assert_eq!(fingerprint.len(), 32);
+    assert!(first.get("stale").is_none(), "a request without a fingerprint has no stale flag");
+    let next = json!({"board":board,"offset":1,"limit":1,"fingerprint":fingerprint});
+    let page = |s: &Session| s.check_design(&next).unwrap();
+    let job = |s: &Session| {
+        let mut job = s.design_check_job(&next).unwrap();
+        while !job.step(7) {}
+        json!(job.take_report().unwrap())
+    };
+    for report in [page(&s), job(&s)] {
+        assert_eq!((report["fingerprint"].as_str(), report["stale"].clone()), (Some(fingerprint.as_str()), json!(false)), "{report}");
+    }
+
+    let revision = s.revision();
+    s.execute(UNFILL_ZONES, &json!({"board":board})).unwrap();
+    assert_eq!(s.revision(), revision, "removing pours keeps the revision");
+    for report in [page(&s), job(&s)] {
+        assert_ne!(report["fingerprint"].as_str(), Some(fingerprint.as_str()), "{report}");
+        assert_eq!(report["stale"], true, "{report}");
+    }
+    s.execute(REFILL_ZONES, &json!({"board":board})).unwrap();
+    assert_eq!(page(&s)["stale"], false, "the refilled pours give the first page's findings again");
+    assert!(matches!(s.check_design(&json!({"fingerprint":"XYZ"})), Err(CommandError::InvalidParams(_))));
+    assert!(matches!(s.execute(CHECK_DESIGN, &json!({"fingerprint":7})), Err(CommandError::InvalidParams(_))));
+}
+
 /// Page fields outside their integer ranges are refused by the shared command path and by a
 /// direct check, before any checking work; rule overrides still combine with a valid page.
 #[test]

@@ -43,27 +43,71 @@ pub const MAX_PAGE_OFFSET: u64 = u32::MAX as u64;
 /// Which window of the canonical finding order (kind, position, items, discovery order) one
 /// report lists. The same board, rules, copper pour state and page always list the same
 /// findings, so consecutive pages neither overlap nor skip. Removing or refilling pours keeps
-/// the revision but changes the findings, so pages read across such a change don't partition
-/// one report.
+/// the revision but can change the findings, so every report carries a [`Fingerprint`] of its
+/// complete finding set; a page request that names the first page's fingerprint learns through
+/// [`Report::stale`] whether its findings still partition the same set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Page {
     /// Findings skipped from the start of the canonical order.
     pub offset: usize,
     /// Most findings listed, from 1 to [`MAX_LISTED`].
     pub limit: usize,
+    /// The fingerprint of the report this page continues, when the caller names one.
+    pub fingerprint: Option<Fingerprint>,
 }
 
 impl Default for Page {
     /// The first [`MAX_LISTED`] findings, the report's historical listing.
     fn default() -> Self {
-        Self { offset: 0, limit: MAX_LISTED }
+        Self { offset: 0, limit: MAX_LISTED, fingerprint: None }
+    }
+}
+
+/// An order-independent digest of every finding of one check, listed or not: the wrapping sum
+/// of each finding's SHA-256 prefix. Two checks with the same findings have the same
+/// fingerprint whatever page they list, and a changed, added or removed finding changes it
+/// except with negligible probability. Serialized as 32 lowercase hex digits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Fingerprint([u64; 2]);
+
+impl Fingerprint {
+    /// Add one finding's digest; the result does not depend on the order findings arrive in.
+    fn add(&mut self, violation: &Violation) {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(serde_json::to_vec(violation).unwrap_or_default());
+        for (lane, chunk) in self.0.iter_mut().zip(digest.chunks_exact(8)) {
+            let mut bytes = [0; 8];
+            bytes.copy_from_slice(chunk);
+            *lane = lane.wrapping_add(u64::from_be_bytes(bytes));
+        }
+    }
+
+    /// Read 32 lowercase hex digits, as [`Self`] serializes; anything else is `None`.
+    pub fn parse(text: &str) -> Option<Self> {
+        if text.len() != 32 || !text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+            return None;
+        }
+        Some(Self([u64::from_str_radix(&text[..16], 16).ok()?, u64::from_str_radix(&text[16..], 16).ok()?]))
+    }
+}
+
+impl std::fmt::Display for Fingerprint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:016x}{:016x}", self.0[0], self.0[1])
+    }
+}
+
+impl Serialize for Fingerprint {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
     }
 }
 
 impl Page {
-    /// Read the optional `offset` (0 to [`MAX_PAGE_OFFSET`], default 0) and `limit` (1 to
-    /// [`MAX_LISTED`], default [`MAX_LISTED`]) request fields. Null, negative, fractional,
-    /// string or out-of-range values are `invalid_params`; other fields are ignored here.
+    /// Read the optional `offset` (0 to [`MAX_PAGE_OFFSET`], default 0), `limit` (1 to
+    /// [`MAX_LISTED`], default [`MAX_LISTED`]) and `fingerprint` (an earlier report's 32 hex
+    /// digits) request fields. Null, negative, fractional, string or out-of-range numbers and a
+    /// malformed fingerprint are `invalid_params`; other fields are ignored here.
     pub fn from_params(params: &Value) -> Result<Self, CommandError> {
         let read = |name: &str, min: u64, max: u64| -> Result<Option<usize>, CommandError> {
             let Some(value) = params.get(name) else {
@@ -77,9 +121,18 @@ impl Page {
                 .ok_or_else(|| CommandError::InvalidParams(format!("{name} must be an integer from {min} to {max}")))
         };
         let defaults = Self::default();
+        let fingerprint = params
+            .get("fingerprint")
+            .map(|value| {
+                value.as_str().and_then(Fingerprint::parse).ok_or_else(|| {
+                    CommandError::InvalidParams("fingerprint must be the 32 lowercase hex digits of an earlier report's fingerprint".into())
+                })
+            })
+            .transpose()?;
         Ok(Self {
             offset: read("offset", 0, MAX_PAGE_OFFSET)?.unwrap_or(defaults.offset),
             limit: read("limit", 1, MAX_LISTED as u64)?.unwrap_or(defaults.limit),
+            fingerprint,
         })
     }
 
@@ -188,6 +241,13 @@ pub struct Report {
     pub limit: usize,
     /// Offset of the next page, or null when this page reaches the last finding.
     pub next_offset: Option<usize>,
+    /// Digest of every finding of this check; equal on every page of the same finding set.
+    pub fingerprint: Fingerprint,
+    /// Present when the request named a `fingerprint`: true when this check's findings differ
+    /// from that report's (after removing or refilling pours, say), so this page does not
+    /// continue it and the caller should read again from offset 0.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale: Option<bool>,
 }
 
 /// Count every finding while retaining only the canonical positions up to the requested page's
@@ -198,6 +258,7 @@ struct Findings {
     counts: BTreeMap<Kind, usize>,
     ambiguous_outlines: std::collections::BTreeSet<Vec<String>>,
     total: usize,
+    fingerprint: Fingerprint,
     page: Page,
 }
 
@@ -216,6 +277,7 @@ impl Findings {
             return;
         }
         let key = (violation.kind, violation.at.x_nm, violation.at.y_nm, violation.items.clone(), self.total);
+        self.fingerprint.add(&violation);
         *self.counts.entry(violation.kind).or_default() += 1;
         self.total += 1;
         let retained = self.page.retained();
@@ -228,13 +290,26 @@ impl Findings {
     }
     /// Produce the deterministic page after every phase has completed: skip `offset` canonical
     /// findings, list at most `limit`, and name the next page's offset while findings remain.
-    /// An offset at or past `total` lists nothing and has no next page.
+    /// An offset at or past `total` lists nothing and has no next page. A page that names a
+    /// fingerprint is marked stale when this check's fingerprint differs.
     fn finish(self, rules: Rules, sources: BTreeMap<String, super::rules::Source>) -> Report {
-        let Page { offset, limit } = self.page;
+        let Page { offset, limit, fingerprint: requested } = self.page;
         let violations: Vec<_> = self.listed.into_values().skip(offset).take(limit).collect();
         let end = offset.saturating_add(violations.len());
         let next_offset = (end < self.total).then_some(end);
-        Report { rules, sources, class_rules: None, violations, counts: self.counts, total: self.total, offset, limit, next_offset }
+        Report {
+            rules,
+            sources,
+            class_rules: None,
+            violations,
+            counts: self.counts,
+            total: self.total,
+            offset,
+            limit,
+            next_offset,
+            fingerprint: self.fingerprint,
+            stale: requested.map(|requested| requested != self.fingerprint),
+        }
     }
 }
 
@@ -1217,7 +1292,7 @@ impl Session {
             overrides = json!({});
         }
         if let Some(fields) = overrides.as_object_mut() {
-            for name in ["board", "offset", "limit"] {
+            for name in ["board", "offset", "limit", "fingerprint"] {
                 fields.remove(name);
             }
         }
