@@ -34,8 +34,11 @@ impl PcbApp {
     }
 
     /// Bind views to the newly adopted project and show the conversion report.
-    pub(super) fn finish_kicad_import(&mut self, report: Report) {
+    pub(super) fn finish_kicad_import(&mut self, report: Report, standalone_board: bool) {
         self.views.bind_opened_project(&self.session);
+        if standalone_board {
+            self.views.switch_workspace(self.views.active.id(), crate::Workspace::Board, &self.session);
+        }
         for view in self.views.all_mut() {
             view.fit_opened_project();
         }

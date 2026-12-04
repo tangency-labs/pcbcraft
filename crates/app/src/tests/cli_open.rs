@@ -25,6 +25,69 @@ fn a_startup_path_opens_the_project_without_a_picker() {
     }
 }
 
+#[test]
+fn startup_live_mcp_serves_the_opened_project_and_the_dialog_revokes_it() {
+    use pcbcraft_mcp::{Backend, live::Remote};
+    use std::time::{Duration, Instant};
+
+    let (copy, project) = dual_led_copy();
+    let connection = copy.path().join("editor.json");
+    let mut h = Harness::builder().with_size(egui::vec2(1000.0, 700.0)).build_eframe(|cc| {
+        let mut app = PcbApp::new(cc).with_startup_project(project.clone());
+        app.set_startup_live_mcp(connection.clone());
+        app
+    });
+    h.step();
+    finish_file(&mut h);
+    assert!(h.state().session.project().is_some());
+    assert!(connection.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(connection.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    let mut remote = Remote::from_connection_file(&connection).unwrap();
+    let (send, replies) = std::sync::mpsc::channel();
+    std::thread::scope(|threads| {
+        threads.spawn(|| send.send(remote.call("project.inspect", json!({}))).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let project = loop {
+            h.step();
+            if let Ok(result) = replies.try_recv() {
+                break result.unwrap();
+            }
+            assert!(Instant::now() < deadline, "the live editor did not answer");
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        assert_eq!(project["project"], h.state().session.inspect()["project"]);
+    });
+
+    h.state_mut().dialog = Dialog::LocalMcp { error: None, copied: false };
+    // Lay out the dialog and process the click without waiting for the listener's repaints.
+    h.run_steps(2);
+    h.get_by_label("Disable connection").click();
+    h.step();
+    assert!(h.state().live_control.is_none());
+    assert!(!connection.exists());
+    assert!(remote.call("project.inspect", json!({})).is_err());
+}
+
+#[test]
+fn startup_live_mcp_preserves_an_existing_file_and_keeps_the_connection_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let connection = dir.path().join("editor.json");
+    std::fs::write(&connection, "existing file").unwrap();
+    let mut h = harness();
+    h.state_mut().set_startup_live_mcp(connection.clone());
+    h.run();
+    assert!(h.state().live_control.is_none());
+    assert_eq!(std::fs::read_to_string(connection).unwrap(), "existing file");
+    assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    assert!(h.state().message.as_deref().is_some_and(|message| message.contains("Could not start the local MCP connection")));
+    assert_eq!(h.state().startup_reports.len(), 1);
+}
+
 /// A board first shown after the schematic uses its own canvas to fit off-origin geometry.
 #[test]
 fn a_startup_project_fits_pcb_layout_when_first_shown() {
@@ -96,11 +159,18 @@ fn a_startup_project_fits_pcb_layout_when_first_shown() {
 fn a_failed_startup_open_keeps_home_usable() {
     let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join("gone");
-    let mut h = Harness::builder().with_size(egui::vec2(1000.0, 700.0)).build_eframe(|cc| PcbApp::new(cc).with_startup_project(missing.clone()));
+    let connection = dir.path().join("editor.json");
+    let mut h = Harness::builder().with_size(egui::vec2(1000.0, 700.0)).build_eframe(|cc| {
+        let mut app = PcbApp::new(cc).with_startup_project(missing.clone());
+        app.set_startup_live_mcp(connection.clone());
+        app
+    });
     h.step();
     finish_file(&mut h);
     assert!(h.state().home, "a failed startup open keeps Home");
     assert!(h.state().session.project().is_none());
+    assert!(h.state().live_control.is_none());
+    assert!(!connection.exists());
     assert!(!h.state().startup_open_pending, "the failed startup open consumed its terminal-report flag once");
     let message = h.state().message.clone().unwrap();
     assert!(message.contains("Could not open") && message.contains(&missing.display().to_string()), "status error: {message}");

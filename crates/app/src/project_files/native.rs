@@ -11,11 +11,11 @@ use pcbcraft_engine::{
     Project, UNTITLED,
     persistence::{
         Documents, ENTRY_POINT, Encoding, decode_documents, decode_packed, encode_deflated_packed_documents, encode_documents,
-        encode_packed_documents, read_bytes,
+        encode_packed_documents, has_current_write_formats, read_bytes,
     },
 };
 
-use super::{Outcome, SaveFormat, Saved, Upgrades, file_name_for, has_current_write_formats, retain_unchanged_documents};
+use super::{Outcome, SaveFormat, Saved, Upgrades, file_name_for, retain_unchanged_documents};
 use pcbcraft_storage as folder;
 
 #[derive(Clone, Debug)]
@@ -106,7 +106,7 @@ pub(super) fn pick_project_file(directory: Option<&Path>) -> Option<PathBuf> {
 /// Choose one interchange entry point. The file type determines the import scope.
 #[cfg(not(test))]
 pub(super) fn pick_kicad_source() -> Option<PathBuf> {
-    rfd::FileDialog::new().set_title("Import").add_filter("KiCad files", &["kicad_pro", "kicad_sch"]).pick_file()
+    rfd::FileDialog::new().set_title("Import").add_filter("KiCad files", &["kicad_pro", "kicad_sch", "kicad_pcb"]).pick_file()
 }
 
 /// Locate a renamed or relocated root when a selected KiCad project has no same-stem schematic.

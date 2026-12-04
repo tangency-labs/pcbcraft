@@ -9,15 +9,15 @@
 //! neither gets one warning.
 use super::{
     Footprint,
-    definition::{CopperBinding, FootprintDefinition, GraphicPurpose, Key, PadShape, RectPad},
+    definition::{CopperBinding, FootprintDefinition, GraphicPurpose, Key, PadShape},
     fabrication::DEFAULT_SILK_NM,
-    silkscreen::{self, Settings},
+    silkscreen::Settings,
     view::BoardView,
 };
 use crate::{
     CommandError, Session,
     library_graphics::{Fill, Geometry},
-    schematic::{Point, TextAlign},
+    schematic::TextAlign,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -67,39 +67,6 @@ impl Frame {
     fn point(&self, x: i64, y: i64) -> Doubled {
         (2 * i128::from(x) - self.pivot.0, 2 * i128::from(y) - self.pivot.1)
     }
-
-    /// The same doubled offset as a board point, for the shared silkscreen clipping. Definition
-    /// offsets are bounded far below a quarter of the `i64` range, so the value always fits.
-    fn local(&self, point: Point) -> Point {
-        let (x, y) = self.point(point.x_nm, point.y_nm);
-        Point { x_nm: x as i64, y_nm: y as i64 }
-    }
-
-    /// The definition's lands scaled into the doubled frame, for clipping in that frame.
-    fn pads(&self, definition: &FootprintDefinition) -> Vec<RectPad> {
-        definition
-            .pads
-            .iter()
-            .map(|pad| RectPad { center: self.local(pad.center), width_nm: 2 * pad.width_nm, height_nm: 2 * pad.height_nm, ..pad.clone() })
-            .collect()
-    }
-}
-
-/// Clip silkscreen centerlines in the doubled frame exactly as the board does, with the
-/// clearance and the stroke that sets the clipping margin both doubled to match. Clipping
-/// about the pivot keeps a drawing that is symmetric on the board symmetric here. Return the
-/// visible nonzero segments, and whether clipping removed any part of the paths.
-fn clipped(paths: Vec<Vec<Point>>, pads: &[RectPad], style: Settings, stroke_nm: i64) -> (Vec<(Doubled, Doubled)>, bool) {
-    let whole: Vec<_> = paths.iter().flat_map(|path| path.windows(2).filter(|pair| pair[0] != pair[1]).map(<[Point]>::to_vec)).collect();
-    let style = Settings { stroke_width_nm: 2 * stroke_nm, pad_clearance_nm: 2 * style.pad_clearance_nm, ..style };
-    // Clipping returns visible polylines; compare and report them as nonzero segments.
-    let visible: Vec<_> = silkscreen::clipped(paths, pads, style)
-        .iter()
-        .flat_map(|path| path.windows(2).filter(|pair| pair[0] != pair[1]).map(<[Point]>::to_vec).collect::<Vec<_>>())
-        .collect();
-    let changed = visible != whole;
-    let doubled = |point: Point| (i128::from(point.x_nm), i128::from(point.y_nm));
-    (visible.into_iter().map(|pair| (doubled(pair[0]), doubled(pair[1]))).collect(), changed)
 }
 
 /// Put a rectangle's size and rotation in one form: width at most height, and the rotation
@@ -293,22 +260,17 @@ fn normalize_marks(inked: Vec<(Ink, Mark)>) -> Vec<(Ink, Mark)> {
 
 /// Collect the silkscreen and fabrication drawing of a definition turned by `q` quarter turns,
 /// each piece with its ink. The assembly drawing comes from the fabrication layer, so a mark
-/// there counts as much as one in the silkscreen. Courtyards mark nothing. Silkscreen paths
-/// and artwork are taken as printed: the board's pad clearance clips them first, so a stroke
-/// that the board removes from the print cannot mark the part.
+/// there counts as much as one in the silkscreen. Courtyards mark nothing. Complete legend
+/// ink is retained; solder-mask clearance is checked separately by board DRC.
 fn marks(definition: &FootprintDefinition, frame: &Frame, q: u8, style: Settings) -> Vec<(Ink, Mark)> {
     let at = |x: i64, y: i64| turn(frame.point(x, y), q);
-    let pads = frame.pads(definition);
-    let closed_path = |points: &[Point], closed: bool| {
-        let mut points: Vec<_> = points.iter().map(|point| frame.local(*point)).collect();
-        if closed && points.first() != points.last() {
-            points.push(points[0]);
-        }
-        points
-    };
-    let paths: Vec<_> = definition.silkscreen.iter().map(|silk| closed_path(&silk.points, silk.closed)).collect();
-    let (visible, _) = clipped(paths, &pads, style, style.stroke_width_nm);
-    let mut inked: Vec<_> = visible.into_iter().map(|(a, b)| ((0, style.stroke_width_nm, 0), segment(turn(a, q), turn(b, q)))).collect();
+    let mut inked = Vec::new();
+    for silk in &definition.silkscreen {
+        let points: Vec<_> = silk.points.iter().map(|point| at(point.x_nm, point.y_nm)).collect();
+        let mut marks = Vec::new();
+        path(&points, silk.closed, &mut marks);
+        inked.extend(marks.into_iter().map(|mark| ((0, style.stroke_width_nm, 0), mark)));
+    }
     for rect in &definition.graphics {
         let Some(layer) = marking_layer(rect.purpose) else { continue };
         let mut marks = Vec::new();
@@ -334,16 +296,6 @@ fn marks(definition: &FootprintDefinition, frame: &Frame, q: u8, style: Settings
             Fill::Solid => 1,
             Fill::Background => 2,
         };
-        if artwork.purpose == GraphicPurpose::Silkscreen {
-            let paths = artwork.graphic.paths().iter().map(|points| closed_path(points, artwork.graphic.closed())).collect();
-            // A clipped drawing is compared by its visible segments; whole ones keep their
-            // exact form below.
-            if let (visible, true) = clipped(paths, &pads, style, artwork.graphic.stroke_nm) {
-                let ink = (layer, artwork.graphic.stroke_nm, fill);
-                inked.extend(visible.into_iter().map(|(a, b)| (ink, segment(turn(a, q), turn(b, q)))));
-                continue;
-            }
-        }
         match &artwork.graphic.geometry {
             Geometry::Line { from, to } => marks.push(segment(at(from.x_nm, from.y_nm), at(to.x_nm, to.y_nm))),
             Geometry::Rectangle { min, max } => {
@@ -388,8 +340,7 @@ fn marks(definition: &FootprintDefinition, frame: &Frame, q: u8, style: Settings
 /// The test uses exact centers and ordinary pad forms. Where analytic lands make a shape
 /// comparison uncertain, it looks for another pad cue or a printed mark.
 ///
-/// Silkscreen counts as the board prints it with `silkscreen`, its effective settings: a
-/// stroke that pad clearance clips away does not mark the part.
+/// Silkscreen uses the effective board stroke width. Clearance violations belong to board DRC.
 ///
 /// A definition without pads shows nothing and is not marked.
 pub fn orientation_marked(definition: &FootprintDefinition, silkscreen: Settings) -> bool {
@@ -497,7 +448,7 @@ mod tests;
 fn mixed_analytic_pads_keep_independent_orientation_cues() {
     use super::{
         compound_pad::{Anchor, CompoundPad, Primitive},
-        definition::{SilkPath, USER_ARTWORK_FORMAT, basic_components},
+        definition::{RectPad, SilkPath, USER_ARTWORK_FORMAT, basic_components},
     };
 
     let mut definition = basic_components("resistor-0402").unwrap().as_ref().clone();
@@ -505,7 +456,7 @@ fn mixed_analytic_pads_keep_independent_orientation_cues() {
     definition.silkscreen.clear();
     definition.graphics.clear();
     definition.artwork.clear();
-    let point = |x_nm, y_nm| Point { x_nm, y_nm };
+    let point = |x_nm, y_nm| crate::schematic::Point { x_nm, y_nm };
     let ordinary =
         RectPad { center: point(-2_000_000, 0), shape: PadShape::Circle, width_nm: 500_000, height_nm: 500_000, ..definition.pads[0].clone() };
     let right = RectPad { number: "2".into(), center: point(2_000_000, 0), ..ordinary.clone() };

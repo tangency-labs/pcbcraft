@@ -1,4 +1,4 @@
-//! Convert board geometry onto its matching imported schematic in one snapshot.
+//! Convert KiCad board geometry and connectivity into one native snapshot.
 
 use super::Imported;
 use crate::{
@@ -51,12 +51,69 @@ pub fn import_with_settings(imported: Imported, text: &str, settings: Option<&se
 /// Import native file identities supplied by the storage caller's explicit source context.
 /// Unresolved model paths are preserved as provenance.
 pub fn import_with_model_files(
-    mut imported: Imported,
+    imported: Imported,
     text: &str,
     settings: Option<&serde_json::Value>,
     resolve_model: &mut dyn FnMut(&str) -> Option<board::footprint_assets::Asset>,
 ) -> Result<Imported, CommandError> {
+    convert(imported, text, settings, resolve_model, false)
+}
+
+/// Import a routed board and its own electrical assignments without schematic components.
+/// The new project's IDs are seeded by `name` and `text`, so the same board gives the same project.
+pub fn import_standalone(
+    name: &str,
+    text: &str,
+    resolve_model: &mut dyn FnMut(&str) -> Option<board::footprint_assets::Asset>,
+) -> Result<Imported, CommandError> {
+    let _ids = crate::id_entropy::SeededScope::new(&[b"kicad-standalone-board", name.as_bytes(), text.as_bytes()]);
+    let mut session = crate::Session::default();
+    let name = super::symbols::clip(name, 200).unwrap_or_else(|| "Imported".into());
+    session.apply("project.new", &serde_json::json!({"name":name}))?;
+    let project = session.snapshot().ok_or_else(|| CommandError::NotFound("imported project is missing".into()))?;
+    convert(Imported { project, report: Default::default() }, text, None, resolve_model, true)
+}
+
+/// Resolve every distinct model path once, in source order, keyed by path. The sorted map is
+/// both the lookup for conversion and the deterministic seed input for the resolved metadata.
+fn resolve_models(
+    footprints: &[source::Footprint],
+    resolve_model: &mut dyn FnMut(&str) -> Option<board::footprint_assets::Asset>,
+) -> BTreeMap<String, Option<board::footprint_assets::Asset>> {
+    let mut models = BTreeMap::new();
+    for model in footprints.iter().flat_map(|footprint| &footprint.models) {
+        if !models.contains_key(&model.path) {
+            models.insert(model.path.clone(), resolve_model(&model.path));
+        }
+    }
+    models
+}
+
+/// Convert geometry once in either mode. Only paired imports consult schematic terminals.
+/// New IDs are seeded by the incoming project's ID, the board text, the settings and the
+/// metadata `resolve_model` returns for each referenced model path, so a reproducible
+/// schematic import followed by the same board and model files gives the same project,
+/// while changed model bytes (a different SHA-256) change the imported footprint library pin.
+/// `resolve_model` is called once per distinct path, in source order.
+fn convert(
+    mut imported: Imported,
+    text: &str,
+    settings: Option<&serde_json::Value>,
+    resolve_model: &mut dyn FnMut(&str) -> Option<board::footprint_assets::Asset>,
+    standalone: bool,
+) -> Result<Imported, CommandError> {
+    let settings_text = settings.map(serde_json::Value::to_string).unwrap_or_default();
     let source = source::read_board(text).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
+    let models = resolve_models(&source.footprints, resolve_model);
+    let models_seed = serde_json::to_vec(&models).map_err(|error| CommandError::Unavailable(format!("model metadata: {error}")))?;
+    let _ids = crate::id_entropy::SeededScope::new(&[
+        b"kicad-board",
+        imported.project.id().as_bytes(),
+        &[u8::from(standalone), u8::from(settings.is_some())],
+        text.as_bytes(),
+        settings_text.as_bytes(),
+        &models_seed,
+    ]);
     let copper = if source.copper_layers.is_empty() { vec!["F.Cu".to_owned(), "B.Cu".to_owned()] } else { source.copper_layers };
     if copper.first().map(String::as_str) != Some("F.Cu")
         || copper.last().map(String::as_str) != Some("B.Cu")
@@ -106,10 +163,12 @@ pub fn import_with_model_files(
     let mut pad_nets = BTreeMap::new();
     let mut next = project.allocation_high_water();
     let mut asset_payloads = (*project.asset_payloads).clone();
-    let library = format!("kicad-{}", project.id().simple());
+    // Drawn under the board seed, not taken from the schematic-derived project ID, so a
+    // board-only edit that changes a saved definition also changes its library pin.
+    let library = format!("kicad-{}", crate::fresh_id()?.simple());
     for footprint in &source.footprints {
         let error = |why: String| CommandError::InvalidParams(format!("KiCad footprint {}: {why}", footprint.reference));
-        let owner = if footprint.board_only {
+        let owner = if standalone || footprint.board_only {
             crate::schematic::check_reference(&footprint.reference).map_err(error)?;
             None
         } else {
@@ -148,7 +207,7 @@ pub fn import_with_model_files(
         let mut imported_body_models = Vec::with_capacity(footprint.models.len());
         for source_model in &footprint.models {
             let mut model = convert_body_model(source_model);
-            if let Some(asset) = resolve_model(&source_model.path) {
+            if let Some(asset) = models.get(&source_model.path).cloned().flatten() {
                 model.asset = Some(asset.id.clone());
                 if !assets.iter().any(|existing| existing == &asset) {
                     assets.push(asset);
@@ -214,10 +273,18 @@ pub fn import_with_model_files(
             let angle = (pad.at.angle_mdeg.rem_euclid(360_000) - i32::from(rotation) * 1_000).rem_euclid(360_000);
             let anchor = local(pad.at.position, bottom);
             let net = source_net(pad.net.as_ref(), &source.net_names).map_err(pad_error)?;
-            if owner.is_none() && net.is_some() {
+            if !standalone && owner.is_none() && net.is_some() {
                 return Err(pad_error("board-only pad has an explicit net; importing board-only net connections is unsupported"));
             }
             let has_copper = pad.layers.iter().any(|layer| layer == "*.Cu" || copper.contains(layer));
+            if standalone && net.is_some() {
+                if !has_copper {
+                    return Err(pad_error("its assigned net has no copper layer"));
+                }
+                if pad.kind == PadKind::NonPlated {
+                    return Err(pad_error("the assigned net on a non-plated hole or slot cannot be preserved"));
+                }
+            }
             let non_plated_slot = pad.kind == PadKind::NonPlated && pad.drill.is_some_and(|drill| drill.oval);
             let mut clearances = if has_copper || non_plated_slot {
                 process::Clearances::resolve(source.version, source.process_clearances, footprint.process_clearances, pad.process_clearances)
@@ -313,8 +380,11 @@ pub fn import_with_model_files(
                 }
                 mapping.entry(pad.number.clone()).or_default().push(number);
             } else {
-                if net.is_some() {
-                    return Err(pad_error("its connected pad has no matching schematic terminal"));
+                if let Some(net) = net {
+                    if !standalone {
+                        return Err(pad_error("its connected pad has no matching schematic terminal"));
+                    }
+                    pad_nets.insert((format!("footprint-{next}"), number.clone()), net);
                 }
                 unconnected.push(number);
             }
@@ -372,7 +442,18 @@ pub fn import_with_model_files(
                 omitted_copper,
             );
         }
+        let mut printed_reference = None;
         for (index, source) in footprint.fields.iter().enumerate() {
+            if let Some(artwork) = source.artwork.as_ref().filter(|artwork| matches!(artwork.layer.as_str(), "F.SilkS" | "B.SilkS")) {
+                printed_reference =
+                    convert_printed_reference(artwork, source.visible, &definition, rotation, bottom, board.silkscreen.unwrap_or_default());
+                if printed_reference.is_none() {
+                    imported
+                        .report
+                        .note(&format!("footprint {:?}: printed reference has unsupported styling, position or face", footprint.reference));
+                }
+                continue;
+            }
             use board::user_artwork::{Artwork, Field, FieldRole};
             let role = match source.name.as_str() {
                 "Reference" => FieldRole::Reference,
@@ -459,17 +540,23 @@ pub fn import_with_model_files(
             crate::library::parts::mapping::validate(&mapping, &unconnected, &part.definition, &definition).map_err(error)?;
         }
         let mut placed = board::Footprint::new(next, owner.map_or(0, |(component, _)| component), 0, local(footprint.at.position, false));
-        placed.board_reference = footprint.board_only.then(|| footprint.reference.clone());
+        placed.board_reference = (standalone || footprint.board_only).then(|| footprint.reference.clone());
         placed.library = Some(library.clone());
         placed.definition.clone_from(&definition.id);
         placed.mapping = Some(mapping);
         placed.unconnected_pads = unconnected;
         placed.rotation = rotation;
         placed.bottom = bottom;
+        if let Some((text, offset)) = printed_reference {
+            placed.reference_text = Some(text);
+            placed.reference_offset = (offset != board::DEFAULT_REFERENCE_OFFSET).then_some(offset);
+        }
         board.definitions.insert(definition.key(), Arc::new(definition));
         board.append(placed).map_err(|why| error(why.into()))?;
     }
-    verify_nets(&project, &terminals, &source_nets)?;
+    if !standalone {
+        verify_nets(&project, &terminals, &source_nets)?;
+    }
     board::padstack::validate_board(&board).map_err(CommandError::InvalidParams)?;
     project.board = Arc::new(board);
     project.asset_payloads = Arc::new(asset_payloads);
@@ -484,17 +571,29 @@ pub fn import_with_model_files(
         imported.report.note(&error);
     }
     silkscreen::import(&mut project, &source.silk_polygons, &source.silk_text, &mut imported.report)?;
-    routing::import(&mut project, &copper, &source.routes, &source.net_names, &pad_nets, &source_nets, &mut imported.report)?;
-    let complete_keepouts = zones::import_pour_keepouts(&mut project, &source.pour_keepouts, &copper, &mut imported.report)?;
-    zones::import(
+    routing::import(
         &mut project,
-        &source.zones,
-        &source.net_names,
         &copper,
-        &source_nets,
-        source.zone_record_count - complete_keepouts,
+        &source.routes,
+        &source.net_names,
+        &pad_nets,
+        (!standalone).then_some(&source_nets),
         &mut imported.report,
     )?;
+    let complete_keepouts = zones::import_pour_keepouts(&mut project, &source.pour_keepouts, &copper, &mut imported.report)?;
+    if standalone {
+        imported.report.add("standalone copper zones left out; tracks, arcs, vias and pad assignments retained", source.zones.len());
+    } else {
+        zones::import(
+            &mut project,
+            &source.zones,
+            &source.net_names,
+            &copper,
+            &source_nets,
+            source.zone_record_count - complete_keepouts,
+            &mut imported.report,
+        )?;
+    }
     for (note, count) in source.notes.iter() {
         imported.report.add(note, count);
     }
@@ -954,6 +1053,33 @@ fn convert_layer_artwork(
     };
     item.validate().ok()?;
     Some(item)
+}
+
+/// Convert a mounting-face reference to editable native print settings.
+/// Unsupported glyph stretch, reflection or fractional rotation is reported by the caller.
+fn convert_printed_reference(
+    artwork: &source::Artwork,
+    visible: bool,
+    definition: &FootprintDefinition,
+    rotation: u16,
+    bottom: bool,
+    settings: board::silkscreen::Settings,
+) -> Option<(board::reference::Text, Point)> {
+    let source::ArtworkShape::Text(text) = &artwork.shape else { return None };
+    if artwork.layer != if bottom { "B.SilkS" } else { "F.SilkS" } || text.width_nm != text.height_nm || text.mirrored != bottom {
+        return None;
+    }
+    let style = footprint_text_style(text, rotation, bottom);
+    let appearance = board::reference::Text {
+        size: Some(board::reference::Size { height_nm: text.height_nm, stroke_width_nm: text.thickness_nm }),
+        rotation: Some(degrees(style.rotation_mdeg as i32).ok()?),
+        align: style.horizontal,
+        visible: Some(visible),
+        ..Default::default()
+    };
+    appearance.validate().ok()?;
+    let offset = definition.reference_offset_for_ink(&text.content, settings, &appearance, local(text.at, bottom), style.vertical?)?;
+    Some((appearance, offset))
 }
 
 /// Convert the source's written text style to footprint-local rotation and reflection.
@@ -1714,6 +1840,85 @@ mod tests {
         assert!(error.to_string().contains("trapezoid sides cross"), "{error}");
     }
 
+    /// IDs invented for records KiCad gives none (here the outline and the segment without a
+    /// UUID) and for the project, board, layers and fields follow from the source, so the same
+    /// files give byte-identical documents. A different board gives different invented IDs.
+    #[test]
+    fn reimporting_the_same_sources_gives_identical_documents() {
+        use crate::persistence::encode_documents;
+        let outline = r#" (gr_rect (start 0 0) (end 25 25) (stroke (width 0.05) (type default)) (layer "Edge.Cuts")))"#;
+        let board = format!("{}{outline}", ROUTED_BOARD.strip_suffix(')').unwrap());
+        let run = |board: &str| {
+            let schematic = super::super::import(SCHEMATIC, "Repeatable").unwrap();
+            let project = import(schematic, board).unwrap().project;
+            (project.board_target().unwrap().board, encode_documents(project).unwrap())
+        };
+        let (first_board, first) = run(&board);
+        let (second_board, second) = run(&board);
+        assert_eq!(first_board, second_board);
+        assert_eq!(first.keys().collect::<Vec<_>>(), second.keys().collect::<Vec<_>>());
+        for (path, bytes) in &first {
+            assert!(second[path] == *bytes, "{path} differs between identical imports");
+        }
+        let (other_board, _) = run(&board.replace("(end 25 25)", "(end 25 26)"));
+        assert_ne!(first_board, other_board);
+        assert_ne!(crate::fresh_id().unwrap(), crate::fresh_id().unwrap());
+    }
+
+    /// A board-only edit that changes a footprint's pads gives that footprint a different
+    /// library pin, while the schematic-derived project ID stays the same.
+    #[test]
+    fn a_board_only_pad_edit_changes_the_imported_footprint_pin() {
+        let pins = |board: &str| {
+            let schematic = super::super::import(SCHEMATIC, "Repeatable").unwrap();
+            let project = import(schematic, board).unwrap().project;
+            let pins: Vec<_> = project.board.footprints().iter().map(|footprint| (footprint.library.clone(), footprint.definition.clone())).collect();
+            (project.id(), pins)
+        };
+        let wide = ROUTED_BOARD.replacen("(at 0 -4) (size 0.8 0.8)", "(at 0 -4) (size 0.9 0.9)", 1);
+        assert_ne!(wide, ROUTED_BOARD);
+        let (project, original) = pins(ROUTED_BOARD);
+        let (same_project, edited) = pins(&wide);
+        assert_eq!(project, same_project);
+        assert_eq!(original, pins(ROUTED_BOARD).1);
+        for (before, after) in original.iter().zip(&edited) {
+            assert_ne!(before.0, after.0, "a changed board must not reuse the library pin {before:?}");
+        }
+    }
+
+    /// Review of #896: same source text, different resolved model bytes must not reuse the
+    /// library pin, and the same model bytes must give byte-identical output.
+    #[test]
+    fn changed_model_bytes_change_the_imported_footprint_pin() {
+        use board::footprint_assets::{Asset, MediaType, Storage};
+        let source = MECHANICAL_BOARD.replace(
+            r#"(property "Reference" "R1")"#,
+            r#"(property "Reference" "R1") (model "body.step" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0)))"#,
+        );
+        let packed = |digit: &str| {
+            let schematic = super::super::import(MECHANICAL_SCHEMATIC, "Model bytes").unwrap();
+            let mut resolve = |path: &str| {
+                (path == "body.step").then(|| Asset {
+                    id: "body-model".into(),
+                    sha256: digit.repeat(64),
+                    media_type: MediaType::Step,
+                    path: path.into(),
+                    storage: Storage::LibraryRelative,
+                })
+            };
+            let project = import_with_model_files(schematic, &source, None, &mut resolve).unwrap().project;
+            let pins: Vec<_> = project.board.footprints().iter().map(|footprint| footprint.library.clone()).collect();
+            (pins, crate::persistence::encode_packed(project).unwrap())
+        };
+        let (pins, bytes) = packed("a");
+        assert_eq!((pins.clone(), bytes), packed("a"));
+        let (changed, _) = packed("b");
+        assert_eq!(pins.len(), changed.len());
+        for (before, after) in pins.iter().zip(&changed) {
+            assert_ne!(before, after, "changed model bytes must not reuse the library pin");
+        }
+    }
+
     /// A front arc, through via and back track share the schematic net after offline reopen.
     #[test]
     fn routed_copper_connects_layers_and_reopens() {
@@ -1741,6 +1946,81 @@ mod tests {
         assert_eq!(names[&track.id], names[&arc.id]);
         assert_eq!(names[&via.id], names[&arc.id]);
         assert!(!names.contains_key(&inner.id));
+    }
+
+    /// Standalone nets survive a native edit and offline reopen without logical terminals.
+    #[test]
+    fn standalone_board_keeps_pad_and_isolated_route_nets() {
+        use crate::persistence::{decode_packed, encode_packed};
+        let source = ROUTED_BOARD.replace("(layer \"In1.Cu\") (net 0)", "(layer \"In1.Cu\") (net \"isolated\")");
+        let imported = import_standalone("Board alone", &source, &mut |_| None).unwrap();
+        let project = imported.project;
+        assert!(project.components.is_empty());
+        assert!(project.all_symbols().next().is_none());
+        let target = project.board_target().unwrap();
+        let view = project.board_view(target).unwrap();
+        let placements: Vec<_> = view.footprints().collect();
+        assert!(placements.iter().all(|footprint| footprint.component.is_empty()));
+        assert_eq!(placements[0].reference, "R1");
+        assert_eq!(placements[1].reference, "R2");
+        let front = &placements[0].pads[1];
+        let back = &placements[1].pads[0];
+        assert_eq!(front.net.as_deref(), Some("joined"));
+        assert_eq!(back.net_membership, front.net_membership);
+        assert_eq!(placements[0].pads[0].net, None);
+
+        let mut arcs = view.arc_tracks().to_vec();
+        arcs[0].width_nm = 220_000;
+        let mut session = crate::Session::default();
+        session.open_snapshot(project.clone());
+        session.apply(board::arc::SET_ARCS, &json!({"board":target.board,"arcs":arcs,"expected_revision":session.revision()})).unwrap();
+        let saved = encode_packed(session.snapshot().unwrap()).unwrap();
+        let reopened = decode_packed(&saved).unwrap().project;
+        assert_eq!(encode_packed(reopened.clone()).unwrap(), saved);
+        let after = reopened.board_view(target).unwrap();
+        assert_eq!(after.arc_tracks(), arcs);
+        let (copper, names) = after.copper_with_nets().unwrap();
+        let arc = after.arc_tracks()[0].id;
+        let via = after.vias()[0].id;
+        assert_eq!(copper.pads[&(placements[0].id.clone(), front.number.clone())], copper.arcs[&arc]);
+        assert_eq!(copper.pads[&(placements[1].id.clone(), back.number.clone())], copper.vias[&via]);
+        assert_eq!(names[&arc], "joined");
+        assert_eq!(names[&via], "joined");
+        for track in after.tracks() {
+            let expected = if copper.tracks[&track.id] == copper.vias[&via] { "joined" } else { "isolated" };
+            assert_eq!(names[&track.id], expected);
+        }
+    }
+
+    /// A non-plated drill with a wildcard copper layer must still preserve or refuse its net.
+    #[test]
+    fn standalone_board_refuses_netted_non_plated_drills() {
+        for (shape, size, drill) in [("circle", "1 1", "1"), ("oval", "2 1", "oval 2 1")] {
+            let source = format!(
+                r#"(kicad_pcb (version 20260206)
+                  (footprint "Original:Mount" (layer "F.Cu") (at 10 10) (property "Reference" "H1")
+                    (pad "1" np_thru_hole {shape} (at 0 0) (size {size}) (drill {drill})
+                      (layers "*.Cu" "*.Mask") (net "mount"))))"#
+            );
+            let error = import_standalone("Board alone", &source, &mut |_| None).unwrap_err().to_string();
+            assert!(error.contains(r#"footprint H1: pad "1" (record 1)"#), "{error}");
+            assert!(error.contains("assigned net on a non-plated hole or slot cannot be preserved"), "{error}");
+        }
+    }
+
+    /// A removed route cannot leave a dangling stored assignment or reassign it to another route.
+    #[test]
+    fn standalone_board_removes_deleted_route_assignment() {
+        use crate::persistence::{decode_packed, encode_packed};
+        let imported = import_standalone("Board alone", ROUTED_BOARD, &mut |_| None).unwrap();
+        let mut session = crate::Session::default();
+        let target = imported.project.board_target().unwrap();
+        session.open_snapshot(imported.project);
+        session.apply(board::arc::SET_ARCS, &json!({"board":target.board,"arcs":[],"expected_revision":session.revision()})).unwrap();
+        let bytes = encode_packed(session.snapshot().unwrap()).unwrap();
+        let reopened = decode_packed(&bytes).unwrap().project;
+        assert!(reopened.board.arcs.is_empty());
+        assert_eq!(encode_packed(reopened).unwrap(), bytes);
     }
 
     /// Refuse changed copper connectivity and malformed geometry without returning a project.
@@ -2352,6 +2632,72 @@ mod tests {
         let moved = session.project().unwrap().boards().next().unwrap().footprints().next().unwrap();
         let moved_span = vec![point(21_000_000, 19_000_000), point(25_000_000, 19_000_000)];
         assert!(moved.user_graphics.iter().any(|graphic| graphic.points == moved_span));
+    }
+
+    /// Front properties and legacy back references generate the same physical paths
+    /// used by Layout, 3D, and fabrication, including after a save and placement move.
+    #[test]
+    fn printed_footprint_references_keep_their_face_and_follow_the_footprint() {
+        use crate::board::setup::Side;
+
+        let source = r#"(kicad_pcb (version 20260206)
+          (gr_rect (start 0 0) (end 40 40) (layer "Edge.Cuts"))
+          (footprint "Test:Front" (layer "F.Cu") (at 10 10 90) (attr board_only)
+            (property "Reference" "R1" (at 4 -3 90) (layer "F.SilkS") (effects (font (size 0.6 0.6) (thickness 0.1))))
+            (pad "1" smd rect (at 0 0 90) (size 1 1) (layers "F.Cu")))
+          (footprint "Test:Back" (layer "B.Cu") (at 20 20 180) (attr board_only)
+            (fp_text reference "R2" (at -4 3 135) (layer "B.SilkS") (effects (font (size 0.6 0.6) (thickness 0.1)) (justify mirror)))
+            (pad "1" smd rect (at 0 0 180) (size 1 1) (layers "B.Cu")))
+          (footprint "Test:Hidden" (layer "F.Cu") (at 29 29) (attr board_only)
+            (property "Reference" "R3" (at 3 3) (layer "F.SilkS") (hide yes) (effects (font (size 0.6 0.6) (thickness 0.1))))
+            (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu"))))"#;
+        let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Printed references").unwrap(), source).unwrap();
+        assert!(!imported.report.notes().any(|(note, _)| note.contains("artwork left out") || note.contains("printed reference")));
+        let bytes = crate::persistence::encode_packed(imported.project).unwrap();
+        let project = crate::persistence::decode_packed(&bytes).unwrap().project;
+        assert_eq!(crate::persistence::encode_packed(project.clone()).unwrap(), bytes);
+        let mut session = crate::Session::default();
+        session.open_snapshot(project);
+        let view = session.project().unwrap().boards().next().unwrap();
+        let footprints: Vec<_> = view.footprints().collect();
+        for (reference, side, target) in [("R1", Side::Front, [7_000_000, 6_000_000]), ("R2", Side::Back, [24_000_000, 17_000_000])] {
+            let footprint = footprints.iter().find(|footprint| footprint.reference == reference).unwrap();
+            let printed: Vec<_> = footprint.graphics.iter().filter(|graphic| graphic.reference).collect();
+            assert!(!printed.is_empty(), "{reference}");
+            assert!(printed.iter().all(|graphic| graphic.side == side && graphic.stroke_nm == Some(100_000)));
+            assert!(
+                printed
+                    .iter()
+                    .flat_map(|graphic| &graphic.points)
+                    .all(|point| { (point.x_nm - target[0]).abs() < 1_000_000 && (point.y_nm - target[1]).abs() < 1_000_000 }),
+                "{reference} ink must remain near its rotated source anchor"
+            );
+        }
+        let hidden = footprints.iter().find(|footprint| footprint.reference == "R3").unwrap();
+        assert!(!hidden.reference_appearance.visible);
+        assert!(!hidden.graphics.iter().any(|graphic| graphic.reference));
+        let outputs = view.fabrication_outputs().unwrap();
+        for face in ["Top", "Bottom"] {
+            let filename = format!("-Silkscreen_{face}.gbr");
+            let gerber = outputs.iter().find(|file| file.name.ends_with(&filename)).unwrap();
+            assert!(gerber.contents.contains("D01*"));
+        }
+
+        let first = footprints.iter().find(|footprint| footprint.reference == "R1").unwrap();
+        let first_id = first.id.clone();
+        let before = first.graphics.iter().find(|graphic| graphic.reference).unwrap().points[0];
+        session
+            .apply(
+                crate::SET_FOOTPRINT_TRANSFORM,
+                &serde_json::json!({
+                    "footprint":first_id, "x_nm":12_000_000, "y_nm":13_000_000, "side":"front", "rotation":90,
+                    "expected_revision":session.revision(),
+                }),
+            )
+            .unwrap();
+        let moved = session.project().unwrap().boards().next().unwrap().footprints().find(|footprint| footprint.id == first_id).unwrap();
+        let after = moved.graphics.iter().find(|graphic| graphic.reference).unwrap().points[0];
+        assert_eq!((after.x_nm - before.x_nm, after.y_nm - before.y_nm), (2_000_000, 3_000_000));
     }
 
     #[test]
@@ -3190,6 +3536,117 @@ mod tests {
         let fixed = Request { fixed: vec![FixedCopper::Via { at: request.target, diameter_nm: 600_000 }], ..back };
         let refusal = session.plan_route(&query, &fixed, 1_024, &|| false).unwrap_err();
         assert!(refusal.to_string().contains("Track and via exclusion"), "{refusal}");
+    }
+
+    /// #922: committing copper directly is refused where route planning is, so a client
+    /// cannot place a track or via inside a footprint rule area that forbids it.
+    #[test]
+    fn footprint_keepout_refuses_added_tracks_and_vias() {
+        let source = format!(
+            r#"{}{OUTLINE}
+            (footprint "Original:Rules" (layer "F.Cu") (at 10 10 90) (attr board_only) (property "Reference" "H1")
+              (zone (net 0) (layer "F.Cu") (name "Track and via exclusion")
+                (keepout (tracks not_allowed) (vias not_allowed) (pads allowed) (copperpour allowed) (footprints allowed))
+                (polygon (pts (xy 9.5 8) (xy 12.5 8) (xy 12.5 10.6) (xy 9.5 10.6))))))"#,
+            ROUTED_BOARD.strip_suffix(')').unwrap().replacen("(arc (start 10 10) (mid 11 9) (end 12 10)", "(segment (start 10 10) (end 12 10)", 1)
+        );
+        let project = import(super::super::import(SCHEMATIC, "Track keepout edits").unwrap(), &source).unwrap().project;
+        let mut session = crate::Session::default();
+        session.open_snapshot(project);
+        let view = session.project().unwrap().boards().next().unwrap();
+        let layers: Vec<_> = view.setup().unwrap().copper_stack().map(|layer| layer.layer).collect();
+        let owner = view.footprints().find(|footprint| footprint.reference == "H1").unwrap().id.clone();
+        let area = format!("rule area Track and via exclusion (owner {owner})");
+        let route = |layer| {
+            serde_json::json!({
+                "layer": layer, "width_nm": 200_000,
+                "points": [{"x_nm": 8_000_000, "y_nm": 8_300_000}, {"x_nm": 11_000_000, "y_nm": 8_300_000}],
+            })
+        };
+        let before = session.snapshot().unwrap();
+        let mut refuse = |command, mut params: serde_json::Value| {
+            params["expected_revision"] = session.revision().into();
+            let error = session.apply(command, &params).unwrap_err().to_string();
+            assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()), "a refusal leaves the board unchanged");
+            error
+        };
+        let error = refuse(board::track::ADD_TRACKS, route(layers[0]));
+        assert!(error.starts_with("This track would enter") && error.contains(&area), "{error}");
+        let via = serde_json::json!({"at": {"x_nm": 11_000_000, "y_nm": 8_300_000}, "via_diameter_nm": 600_000, "via_drill_nm": 300_000});
+        let error = refuse(board::track::ADD_VIA, via);
+        assert!(error.starts_with("This via would enter") && error.contains(&area), "{error}");
+        let mut back = route(*layers.last().unwrap());
+        back["expected_revision"] = session.revision().into();
+        session.apply(board::track::ADD_TRACKS, &back).expect("the area forbids only the front layer");
+
+        // One edit adding both kinds: in a via-only area the back-layer track is legal, but
+        // the via its layer change places at the last vertex is not.
+        let via_only = source.replace("(tracks not_allowed)", "(tracks allowed)");
+        let mut session = crate::Session::default();
+        session.open_snapshot(import(super::super::import(SCHEMATIC, "Via keepout route").unwrap(), &via_only).unwrap().project);
+        let layers: Vec<_> = session.project().unwrap().boards().next().unwrap().setup().unwrap().copper_stack().map(|layer| layer.layer).collect();
+        let mut mixed = route(*layers.last().unwrap());
+        mixed["layer_changes"] = serde_json::json!([{"at": 1, "layer": layers[0]}]);
+        mixed["expected_revision"] = session.revision().into();
+        let error = session.apply(board::track::ADD_TRACKS, &mixed).unwrap_err().to_string();
+        assert!(error.starts_with("This via would enter") && error.contains("rule area Track and via exclusion"), "{error}");
+    }
+
+    /// #922: only areas restricting the added kind of copper count toward the keepout
+    /// geometry limit, so pad-only areas cannot block a track and track-only areas cannot
+    /// block a via elsewhere on the board.
+    #[test]
+    fn unrelated_rule_areas_do_not_block_added_copper() {
+        use board::{
+            footprint_rule_area::{Restriction, RuleArea},
+            padstack::CopperSelector,
+        };
+        let source = format!(
+            "{}{OUTLINE})",
+            ROUTED_BOARD.strip_suffix(')').unwrap().replacen("(arc (start 10 10) (mid 11 9) (end 12 10)", "(segment (start 10 10) (end 12 10)", 1)
+        );
+        let project = import(super::super::import(SCHEMATIC, "Unrelated areas").unwrap(), &source).unwrap().project;
+        // Two placements of 17 areas with 250 points each exceed the 8,192-point placed limit.
+        let ring: Vec<Point> = (0..250)
+            .map(|i| {
+                let angle = std::f64::consts::TAU * f64::from(i) / 250.0;
+                Point { x_nm: (300_000.0 * angle.cos()).round() as i64, y_nm: 2_000_000 + (300_000.0 * angle.sin()).round() as i64 }
+            })
+            .collect();
+        let restricted = |restriction| {
+            let mut project = project.clone();
+            let board = std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut project).board);
+            assert_eq!(board.footprints().len(), 2);
+            for definition in board.definitions.values_mut() {
+                std::sync::Arc::make_mut(definition).rule_areas = (0..17)
+                    .map(|i| RuleArea {
+                        id: format!("area-{i}"),
+                        name: None,
+                        boundary: ring.clone(),
+                        holes: Vec::new(),
+                        layers: vec![CopperSelector::Mounting],
+                        disallow: vec![restriction],
+                    })
+                    .collect();
+            }
+            let mut session = crate::Session::default();
+            session.open_snapshot(project);
+            session
+        };
+        let mut session = restricted(Restriction::Pads);
+        let view = session.project().unwrap().boards().next().unwrap();
+        let layer = view.setup().unwrap().copper_stack().last().unwrap().layer;
+        let route = serde_json::json!({
+            "layer": layer, "width_nm": 200_000, "expected_revision": session.revision(),
+            "points": [{"x_nm": 8_000_000, "y_nm": 8_300_000}, {"x_nm": 11_000_000, "y_nm": 8_300_000}],
+        });
+        session.apply(board::track::ADD_TRACKS, &route).expect("pad-only areas do not block a track");
+        let mut session = restricted(Restriction::Tracks);
+        let via = serde_json::json!({
+            "at": {"x_nm": 8_000_000, "y_nm": 8_300_000}, "via_diameter_nm": 600_000, "via_drill_nm": 300_000,
+            "expected_revision": session.revision(),
+        });
+        session.apply(board::track::ADD_VIA, &via).expect("track-only areas do not block a via");
     }
 
     #[test]

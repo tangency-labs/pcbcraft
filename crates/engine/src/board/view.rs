@@ -165,6 +165,9 @@ pub struct ResolvedPadStack {
     aperture_copper: Vec<(Uuid, PadLand)>,
     /// Index order is front mask, back mask, front paste, back paste.
     apertures: [Option<Option<PadLand>>; 4],
+    /// Separate windowed paste openings on the front and back faces. A nonempty face also
+    /// stores an explicitly empty single paste aperture so nothing derives one from copper.
+    paste_openings: [Vec<PadLand>; 2],
     aperture_error: Option<&'static str>,
 }
 
@@ -188,12 +191,13 @@ impl ResolvedPadStack {
             *id = layer(*id);
             move_land(land);
         }
-        for land in self.apertures.iter_mut().flatten().flatten() {
+        for land in self.apertures.iter_mut().flatten().flatten().chain(self.paste_openings.iter_mut().flatten()) {
             move_land(land);
         }
         if flip {
             self.apertures.swap(0, 1);
             self.apertures.swap(2, 3);
+            self.paste_openings.swap(0, 1);
         }
     }
 }
@@ -305,6 +309,18 @@ impl PadView {
     pub fn aperture_override(&self, side: Side, paste: bool) -> Option<Option<PadLand>> {
         let index = usize::from(side == Side::Back) + usize::from(paste) * 2;
         self.stack.as_ref()?.apertures[index].clone()
+    }
+
+    /// Separate paste openings on one board face, in board coordinates. Empty unless the pad
+    /// authors a windowed pattern for that face; [`Self::aperture_override`] then reports an
+    /// explicitly empty single paste opening on the same face.
+    pub fn paste_openings(&self, side: Side) -> &[PadLand] {
+        self.stack.as_ref().map_or(&[], |stack| &stack.paste_openings[usize::from(side == Side::Back)])
+    }
+
+    /// Resolve the plotted opening on this mask face, including authored suppression.
+    pub(super) fn solder_mask_opening(&self, side: Side, copper_layer: Option<Uuid>) -> Option<PadLand> {
+        self.aperture_override(side, false).unwrap_or_else(|| copper_layer.and_then(|layer| self.aperture_copper_land_on(layer)))
     }
 
     /// A physical process opening could not be derived from this placement.
@@ -492,11 +508,12 @@ impl<'a> BoardView<'a> {
     }
 
     /// Clone an existing setup or build a disposable initial draft with the requested copper
-    /// count and retained drawing-layer IDs. New IDs may fail to allocate; no document changes.
+    /// count and retained technical-layer IDs, including the virtual Board Outline's. New IDs may
+    /// fail to allocate; no document changes.
     pub fn setup_draft(self, copper_layers: u64) -> Result<super::setup::BoardSetup, crate::CommandError> {
         match self.setup() {
             Some(setup) => Ok(setup.clone()),
-            None => super::setup::BoardSetup::initial(&self.project.board, copper_layers),
+            None => super::setup::BoardSetup::initial(self, copper_layers),
         }
     }
 
@@ -622,18 +639,7 @@ impl<'a> BoardView<'a> {
                 .or_else(|| component.map(|component| component.reference()))
                 .or_else(|| historical.map(|component| component.reference.as_str()))?;
             let definition = self.project.board.definition_for(footprint);
-            let value =
-                component.map(|component| component.display_value()).or_else(|| historical.map(|part| part.display_value())).unwrap_or_else(|| {
-                    definition
-                        .map_or("", |definition| {
-                            definition
-                                .fields
-                                .iter()
-                                .find(|field| field.role == super::user_artwork::FieldRole::Value)
-                                .map_or(definition.name.as_str(), |field| field.value.as_str())
-                        })
-                        .into()
-                });
+            let value = footprint.display_value(self.project);
             let pins = footprint.terminals_by_pad();
             let jumpers =
                 definition.filter(|definition| !definition.jumper_groups.is_empty() && self.has_accepted_connectivity()).and_then(|definition| {
@@ -691,6 +697,8 @@ impl<'a> BoardView<'a> {
                         let net = net_membership.and_then(|index| {
                             if let Some((baseline, _)) = &accepted { baseline.net_name(index) } else { Some(graph().net_name(index)) }
                         });
+                        let local = self.project.board.local_nets.pad(super::Pad { board: None, footprint: footprint.id, number: pad });
+                        let (net_membership, net) = local.map_or((net_membership, net), |(member, name)| (Some(member), Some(name.to_owned())));
                         PadView {
                             number: pad.as_str().to_owned(),
                             center,
@@ -997,7 +1005,6 @@ fn build_graphics(project: &Project, footprint: &super::Footprint, reference: &s
             reference: false,
         })
         .collect();
-    let pads = || definition.pads.iter().map(|pad| footprint.pad_overrides.get(&pad.number).unwrap_or(pad));
     for artwork in &definition.artwork {
         for mut points in artwork.graphic.paths() {
             if artwork.graphic.closed()
@@ -1006,50 +1013,26 @@ fn build_graphics(project: &Project, footprint: &super::Footprint, reference: &s
             {
                 points.push(first);
             }
-            if artwork.purpose == super::definition::GraphicPurpose::Silkscreen {
-                let style = super::silkscreen::Settings { stroke_width_nm: artwork.graphic.stroke_nm, ..style };
-                result.extend(super::silkscreen::clipped(vec![points], pads(), style).into_iter().map(|path| GraphicView {
-                    purpose: artwork.purpose,
-                    side,
-                    points: path.into_iter().map(|p| footprint.point(p)).collect(),
-                    stroke_nm: Some(artwork.graphic.stroke_nm),
-                    closed: false,
-                    exact: false,
-                    reference: false,
-                }));
-            } else {
-                result.push(GraphicView {
-                    purpose: artwork.purpose,
-                    side,
-                    points: points.into_iter().map(|p| footprint.point(p)).collect(),
-                    stroke_nm: Some(artwork.graphic.stroke_nm),
-                    closed: artwork.graphic.closed(),
-                    exact: matches!(
-                        artwork.graphic.geometry,
-                        crate::library_graphics::Geometry::Rectangle { .. } | crate::library_graphics::Geometry::Polyline { closed: true, .. }
-                    ),
-                    reference: false,
-                });
-            }
+            result.push(GraphicView {
+                purpose: artwork.purpose,
+                side,
+                points: points.into_iter().map(|p| footprint.point(p)).collect(),
+                stroke_nm: Some(artwork.graphic.stroke_nm),
+                closed: artwork.graphic.closed(),
+                exact: matches!(
+                    artwork.graphic.geometry,
+                    crate::library_graphics::Geometry::Rectangle { .. } | crate::library_graphics::Geometry::Polyline { closed: true, .. }
+                ),
+                reference: false,
+            });
         }
     }
-    let paths: Vec<_> = definition
-        .silkscreen
-        .iter()
-        .map(|path| {
-            let mut points = path.points.clone();
-            if path.closed {
-                points.push(points[0]);
-            }
-            points
-        })
-        .collect();
-    result.extend(super::silkscreen::clipped(paths, pads(), style).into_iter().map(|path| GraphicView {
+    result.extend(definition.silkscreen.iter().map(|path| GraphicView {
         purpose: super::definition::GraphicPurpose::Silkscreen,
         side,
-        points: path.into_iter().map(|point| footprint.point(point)).collect(),
+        points: path.points.iter().map(|&point| footprint.point(point)).collect(),
         stroke_nm: Some(style.stroke_width_nm),
-        closed: false,
+        closed: path.closed,
         exact: false,
         reference: false,
     }));
@@ -1057,8 +1040,7 @@ fn build_graphics(project: &Project, footprint: &super::Footprint, reference: &s
     result
 }
 
-/// Place generated lettering at the automatic anchor plus the library and placement offsets. Clip after moving
-/// so the displayed paths and fabrication both use the actual position relative to copper.
+/// Place the complete generated lettering at the automatic anchor plus the library and placement offsets.
 fn reference_graphics(project: &Project, footprint: &super::Footprint, reference: &str, offset: Point) -> Vec<GraphicView> {
     let Some(definition) = project.board.definition_for(footprint) else { return Vec::new() };
     let style = project.board.silkscreen.unwrap_or_default();
@@ -1102,9 +1084,17 @@ pub(super) fn resolve_pad_stack(
         }
         resolved.apertures = [&stack.mounting_mask, &stack.opposite_mask, &stack.mounting_paste, &stack.opposite_paste]
             .map(|feature| feature.as_ref().map(|feature| feature.place_on(pad.center, footprint)));
+        for (index, mounting) in [true, false].into_iter().enumerate() {
+            let openings = stack.paste_openings(mounting);
+            if !openings.is_empty() {
+                resolved.apertures[2 + index] = Some(None);
+                resolved.paste_openings[index] = openings.iter().filter_map(|land| land.place_on(pad.center, footprint)).collect();
+            }
+        }
         if footprint.bottom {
             resolved.apertures.swap(0, 1);
             resolved.apertures.swap(2, 3);
+            resolved.paste_openings.swap(0, 1);
         }
         return Some(resolved);
     }
