@@ -191,6 +191,26 @@ fn tree_keeps_items_with_the_same_name_apart() {
     }
 }
 
+/// The tree reuses its sorted rows across frames until the catalog changes, then shows the
+/// changed library without a stale row (#619).
+#[test]
+#[allow(clippy::unwrap_used)]
+fn tree_rows_are_cached_until_the_catalog_changes() {
+    let names = |count: usize| (0..count).map(|index| format!("Part {index}")).collect::<Vec<_>>();
+    let mut h = tree_fixture("cached", symbol_library("cached", "Cached", &names(3)), 950.);
+    let rows = |h: &Harness<'_, PcbApp>| h.state().views.active.library.as_ref().unwrap().tree_cache.rows[&("cached".to_owned(), 1)].clone();
+    let first = rows(&h);
+    h.run();
+    assert!(Arc::ptr_eq(&first, &rows(&h)), "an unchanged catalog reuses the rows");
+    assert_eq!(first.len(), 3);
+
+    h.state_mut().session.install_library_source("cached", symbol_library("cached", "Cached", &names(4))).unwrap();
+    h.run();
+    assert_eq!(rows(&h).len(), 4, "a catalog change recomputes the rows");
+    assert_eq!(h.state().views.active.library.as_ref().unwrap().tree_cache.counts["cached"][1], 4);
+    assert!(h.query_by_label("Part 3 in Cached").is_some());
+}
+
 /// Tree counts follow the item list: each identity once, however many revisions it has (#619).
 #[test]
 fn tree_counts_each_identity_once() {
