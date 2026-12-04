@@ -161,6 +161,44 @@ mod tests {
         assert_eq!(references[2]["offset"]["z_nm"], 250_000);
     }
 
+    /// Review of #896: identical schematic, board and model path with different local STEP
+    /// bytes give a different footprint library pin; identical bytes give identical archives.
+    #[test]
+    fn changed_local_model_bytes_change_the_footprint_pin() {
+        let import = |model_bytes: &[u8]| {
+            let source = tempfile::tempdir().unwrap();
+            let folder = source.path();
+            std::fs::write(folder.join("body.step"), model_bytes).unwrap();
+            std::fs::write(
+                folder.join("Board.kicad_sch"),
+                r#"(kicad_sch (version 20231120) (paper "A4") (lib_symbols)
+                   (uuid "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee") (sheet_instances (path "/" (page "1"))))"#,
+            )
+            .unwrap();
+            std::fs::write(
+                folder.join("Board.kicad_pcb"),
+                r#"(kicad_pcb (version 20260206)
+                   (footprint "Original:Model" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "H1")
+                     (pad "1" smd circle (at 0 0) (size 0.4 0.4) (layers "F.Cu"))
+                     (model "body.step" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0)))))"#,
+            )
+            .unwrap();
+            let project = import_project(&folder.join("Board.kicad_sch"), Some(&folder.join("Board.kicad_pcb"))).unwrap().project;
+            let archive = encode_packed(project.clone()).unwrap();
+            let pin = encode_documents(project)
+                .unwrap()
+                .values()
+                .filter_map(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).ok())
+                .find(|record| record["format"] == "pcbcraft-footprint/14")
+                .map(|definition| definition["library"].clone())
+                .unwrap();
+            (pin, archive)
+        };
+        let (pin, archive) = import(b"ISO-10303-21; first model bytes");
+        assert_eq!((pin.clone(), archive), import(b"ISO-10303-21; first model bytes"));
+        assert_ne!(pin, import(b"ISO-10303-21; second model bytes").0);
+    }
+
     /// The issue #875 demo: every random-ID source a paired import reaches.
     const DEMO_SCHEMATIC: &str = r#"(kicad_sch
   (version 20231120)

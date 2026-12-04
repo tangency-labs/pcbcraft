@@ -74,9 +74,27 @@ pub fn import_standalone(
     convert(Imported { project, report: Default::default() }, text, None, resolve_model, true)
 }
 
+/// Resolve every distinct model path once, in source order, keyed by path. The sorted map is
+/// both the lookup for conversion and the deterministic seed input for the resolved metadata.
+fn resolve_models(
+    footprints: &[source::Footprint],
+    resolve_model: &mut dyn FnMut(&str) -> Option<board::footprint_assets::Asset>,
+) -> BTreeMap<String, Option<board::footprint_assets::Asset>> {
+    let mut models = BTreeMap::new();
+    for model in footprints.iter().flat_map(|footprint| &footprint.models) {
+        if !models.contains_key(&model.path) {
+            models.insert(model.path.clone(), resolve_model(&model.path));
+        }
+    }
+    models
+}
+
 /// Convert geometry once in either mode. Only paired imports consult schematic terminals.
-/// New IDs are seeded by the incoming project's ID, the board text and the settings, so a
-/// reproducible schematic import followed by the same board gives the same project.
+/// New IDs are seeded by the incoming project's ID, the board text, the settings and the
+/// metadata `resolve_model` returns for each referenced model path, so a reproducible
+/// schematic import followed by the same board and model files gives the same project,
+/// while changed model bytes (a different SHA-256) change the imported footprint library pin.
+/// `resolve_model` is called once per distinct path, in source order.
 fn convert(
     mut imported: Imported,
     text: &str,
@@ -85,14 +103,17 @@ fn convert(
     standalone: bool,
 ) -> Result<Imported, CommandError> {
     let settings_text = settings.map(serde_json::Value::to_string).unwrap_or_default();
+    let source = source::read_board(text).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
+    let models = resolve_models(&source.footprints, resolve_model);
+    let models_seed = serde_json::to_vec(&models).map_err(|error| CommandError::Unavailable(format!("model metadata: {error}")))?;
     let _ids = crate::id_entropy::SeededScope::new(&[
         b"kicad-board",
         imported.project.id().as_bytes(),
         &[u8::from(standalone), u8::from(settings.is_some())],
         text.as_bytes(),
         settings_text.as_bytes(),
+        &models_seed,
     ]);
-    let source = source::read_board(text).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
     let copper = if source.copper_layers.is_empty() { vec!["F.Cu".to_owned(), "B.Cu".to_owned()] } else { source.copper_layers };
     if copper.first().map(String::as_str) != Some("F.Cu")
         || copper.last().map(String::as_str) != Some("B.Cu")
@@ -186,7 +207,7 @@ fn convert(
         let mut imported_body_models = Vec::with_capacity(footprint.models.len());
         for source_model in &footprint.models {
             let mut model = convert_body_model(source_model);
-            if let Some(asset) = resolve_model(&source_model.path) {
+            if let Some(asset) = models.get(&source_model.path).cloned().flatten() {
                 model.asset = Some(asset.id.clone());
                 if !assets.iter().any(|existing| existing == &asset) {
                     assets.push(asset);
@@ -1862,6 +1883,39 @@ mod tests {
         assert_eq!(original, pins(ROUTED_BOARD).1);
         for (before, after) in original.iter().zip(&edited) {
             assert_ne!(before.0, after.0, "a changed board must not reuse the library pin {before:?}");
+        }
+    }
+
+    /// Review of #896: same source text, different resolved model bytes must not reuse the
+    /// library pin, and the same model bytes must give byte-identical output.
+    #[test]
+    fn changed_model_bytes_change_the_imported_footprint_pin() {
+        use board::footprint_assets::{Asset, MediaType, Storage};
+        let source = MECHANICAL_BOARD.replace(
+            r#"(property "Reference" "R1")"#,
+            r#"(property "Reference" "R1") (model "body.step" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0)))"#,
+        );
+        let packed = |digit: &str| {
+            let schematic = super::super::import(MECHANICAL_SCHEMATIC, "Model bytes").unwrap();
+            let mut resolve = |path: &str| {
+                (path == "body.step").then(|| Asset {
+                    id: "body-model".into(),
+                    sha256: digit.repeat(64),
+                    media_type: MediaType::Step,
+                    path: path.into(),
+                    storage: Storage::LibraryRelative,
+                })
+            };
+            let project = import_with_model_files(schematic, &source, None, &mut resolve).unwrap().project;
+            let pins: Vec<_> = project.board.footprints().iter().map(|footprint| footprint.library.clone()).collect();
+            (pins, crate::persistence::encode_packed(project).unwrap())
+        };
+        let (pins, bytes) = packed("a");
+        assert_eq!((pins.clone(), bytes), packed("a"));
+        let (changed, _) = packed("b");
+        assert_eq!(pins.len(), changed.len());
+        for (before, after) in pins.iter().zip(&changed) {
+            assert_ne!(before, after, "changed model bytes must not reuse the library pin");
         }
     }
 

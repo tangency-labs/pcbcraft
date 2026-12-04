@@ -50,7 +50,9 @@ into a fresh destination writes the same folder names, file names and bytes.
 A change to a schematic source file changes all of those derived IDs. A change
 only to the board source file changes the board-derived IDs, including the
 library that pins the imported footprints, and leaves the project, sheet and
-schematic IDs unchanged. The guarantee covers imports into a
+schematic IDs unchanged. The board-derived IDs also cover what the importer
+resolves outside the source text: a change to the bytes of a referenced local
+3D model file (its SHA-256) changes the footprint library pin too. The guarantee covers imports into a
 fresh destination: importing into an open session keeps that session's ID
 allocation watermark, so IDs are never reused after Undo. IDs created by later
 edits stay random.
