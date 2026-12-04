@@ -78,17 +78,13 @@ pub(crate) mod chains;
 mod locks;
 mod merge;
 pub mod preparation;
-#[cfg(test)]
-mod profile_connectivity;
+pub(in crate::board) mod profile_connectivity;
 #[cfg(test)]
 mod profile_connectivity_tests;
-#[cfg(test)]
-mod profile_material;
-#[cfg(test)]
-mod profile_pieces;
+pub(in crate::board) mod profile_material;
+pub(in crate::board) mod profile_pieces;
 pub mod replacements;
-#[cfg(test)]
-use profile_connectivity::profile_pad_connections;
+pub(in crate::board) use profile_connectivity::profile_pad_connections;
 /// A directly dragged segment retains its source UUID, layer and width.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

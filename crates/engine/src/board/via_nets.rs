@@ -74,13 +74,26 @@ impl BoardView<'_> {
 
     /// Inspect authored intent independently of resolved island membership and physical pad contact.
     /// Unsupported teardrop geometry leaves derived fields null and reports its error, while
-    /// retaining the authored assignment and its registry state.
+    /// retaining the authored assignment and its registry state. On boards with an authored
+    /// Board Outline, `connected_to_pad` comes from the board-profile-clipped physical model
+    /// instead: zone copper is omitted without a current Ready fill (a proven connection stays
+    /// proven; an apparent disconnect it could heal stays unknown), and a refusal to resolve
+    /// the physical geometry leaves the field null with `geometry_error`.
     pub fn inspect_vias(self) -> Vec<Value> {
         if self.vias().is_empty() {
             return Vec::new();
         }
         let membership = self.copper_with_nets();
         let pad_islands: BTreeSet<_> = membership.as_ref().map(|(copper, _)| copper.pads.values().copied().collect()).unwrap_or_default();
+        let profile = match (&membership, self.authored_outline().is_empty()) {
+            // The authored channel decides the whole row when it cannot resolve; footprint-owned
+            // cutouts cannot exist without an authored outline, so this gate covers them too.
+            (Err(_), _) | (Ok(_), true) => None,
+            (Ok(_), false) => {
+                let fill = self.filled_zones().and_then(Result::ok);
+                Some(super::track::profile_pad_connections(self, fill.as_deref(), || Ok(())))
+            }
+        };
         self.vias()
             .iter()
             .map(|via| {
@@ -90,7 +103,20 @@ impl BoardView<'_> {
                 match &membership {
                     Ok((copper, nets)) => {
                         value["net"] = json!(nets.get(&via.id));
-                        value["connected_to_pad"] = json!(copper.vias.get(&via.id).is_some_and(|island| pad_islands.contains(island)));
+                        value["connected_to_pad"] = match &profile {
+                            Some(Ok(answers)) => match answers.get(&via.id) {
+                                Some(Some(true)) => json!(true),
+                                Some(Some(false)) => json!(false),
+                                // Unknown includes both boundary ambiguity and, without a current
+                                // fill, a disconnect that unseen zone copper could heal.
+                                _ => Value::Null,
+                            },
+                            Some(Err(message)) => {
+                                value["geometry_error"] = json!(message);
+                                Value::Null
+                            }
+                            None => json!(copper.vias.get(&via.id).is_some_and(|island| pad_islands.contains(island))),
+                        };
                     }
                     Err(error) => {
                         value["net"] = Value::Null;

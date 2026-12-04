@@ -761,3 +761,40 @@ fn merging_nets_leaves_a_locked_via_on_its_saved_target() {
     assert_eq!(unresolved[0].items, vec![locked.to_string()]);
     assert!(unresolved[0].message.contains("continues as") && unresolved[0].message.contains(&merged.to_string()), "{}", unresolved[0].message);
 }
+
+/// A board whose outline layer also carries a stray open line cannot resolve strict stock:
+/// the row keeps the authored net but reports the physical refusal, not a made-up verdict.
+/// Boards with no authored outline at all keep the authored contact answer unchanged.
+#[test]
+fn an_unresolvable_profile_refuses_physical_contact_honestly() {
+    let mut s = routed_fixture();
+    let target = targets(&s).remove(0);
+    let outline = {
+        let layers = view(&s).layers();
+        layers.iter().find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Outline).unwrap().id
+    };
+    let rect = |x: i64, y: i64, x2: i64, y2: i64| {
+        vec![Point { x_nm: x, y_nm: y }, Point { x_nm: x2, y_nm: y }, Point { x_nm: x2, y_nm: y2 }, Point { x_nm: x, y_nm: y2 }]
+    };
+    let via_id = via(&mut s, Some(&target), -30_000_000);
+    // The legacy gate: with no outline drawing at all, the row answers from the authored model.
+    let authored = view(&s).inspect_vias().into_iter().find(|row| row["id"] == json!(via_id)).unwrap();
+    assert_eq!(authored["connected_to_pad"], false, "an outline-less board keeps the authored answer");
+
+    run(
+        &mut s,
+        crate::board::drawing::ADD_DRAWING,
+        json!({"layer":outline,"points":rect(-40_000_000, -40_000_000, 40_000_000, 40_000_000),"closed":true}),
+    )
+    .unwrap();
+    run(
+        &mut s,
+        crate::board::drawing::ADD_DRAWING,
+        json!({"layer":outline,"points":vec![Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 5_000_000, y_nm: 0 }],"closed":false}),
+    )
+    .unwrap();
+    let refused = view(&s).inspect_vias().into_iter().find(|row| row["id"] == json!(via_id)).unwrap();
+    assert_eq!(refused["connected_to_pad"], Value::Null);
+    assert!(refused["geometry_error"].as_str().unwrap().contains("Cannot resolve strict Board Outline"), "{}", refused["geometry_error"]);
+    assert!(refused["net"].is_string(), "the authored net channel is unaffected");
+}

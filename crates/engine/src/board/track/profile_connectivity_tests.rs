@@ -46,7 +46,8 @@ fn observe(session: &mut Session, target: BoardTarget, via: Uuid, case: &str, ex
     let physical = super::profile_pad_connections(view, fill, || Ok(())).unwrap_or_else(|error| panic!("{case}: {error}"));
     assert_eq!(physical, BTreeMap::from([(via, Some(expected))]), "{case}: nominal profile connectivity");
 
-    // The opt-in report must not replace the public modeled result, even for this same snapshot.
+    // The public row now answers from the same board-profile-clipped model: the #937 replay's
+    // severed case reports the physical severance instead of the authored island merge.
     let inspection = session.inspect();
     let board_id = json!(target.board);
     let board = inspection["project"]["boards"].as_array().unwrap().iter().find(|row| row["id"] == board_id).unwrap();
@@ -54,7 +55,7 @@ fn observe(session: &mut Session, target: BoardTarget, via: Uuid, case: &str, ex
     assert_eq!(vias.len(), 1, "{case}");
     assert_eq!(vias[0]["id"], json!(via), "{case}");
     assert_eq!(vias[0]["at"], json!(VIA_AT), "{case}");
-    assert_eq!(vias[0]["connected_to_pad"], true, "{case}: public modeled connectivity");
+    assert_eq!(vias[0]["connected_to_pad"], expected, "{case}: public board-profile-clipped connectivity");
 
     let mut drc = session.execute(CHECK_DESIGN, &board_params).unwrap();
     assert_eq!(session.revision(), revision, "{case}: derived calls must not create edits");
@@ -155,6 +156,10 @@ fn stock_connectivity_intact_severed_and_bypass() {
     // The edit leaves zone IDs, layers and nets unchanged while invalidating the retained slot.
     assert!(super::profile_pad_connections(after_cut, Some(&fill), || Ok(())).unwrap_err().contains("exact current Ready"));
     let severed = observe(&mut session, target, via, "severed", false);
+    // Transitional duality: ratsnest and DRC stay on the authored island model, so the severed
+    // bridge still draws no airwire while the row reports the physical severance.
+    let severed_view = session.project().unwrap().board_view(target).unwrap();
+    assert_eq!(severed_view.ratsnest().unwrap().lines.len(), 0, "ratsnest keeps the authored model");
     let re_poured = session.project().unwrap().board_view(target).unwrap();
     assert!(super::profile_pad_connections(re_poured, Some(&fill), || Ok(())).unwrap_err().contains("exact current Ready"));
     assert_eq!(severed["counts"], json!({"edge_clearance":1}));
@@ -217,11 +222,16 @@ fn omitted_zone_copper_suppresses_unproven_disconnects() {
     let unfilled = session.project().unwrap().board_view(target).unwrap();
     let report = super::profile_pad_connections(unfilled, None, || Ok(())).unwrap();
     assert_eq!(report[&via], None, "unseen zone copper could bridge the pad and via");
+    let row = unfilled.inspect_vias().into_iter().find(|row| row["id"] == json!(via)).unwrap();
+    assert_eq!(row["connected_to_pad"], Value::Null, "the public row carries the same unknown");
+    assert!(row.get("geometry_error").is_none(), "an omission is not an error");
     session.execute(REFILL_ZONES, &json!({"board":board})).unwrap();
     let ready = session.project().unwrap().board_view(target).unwrap();
     let (_, fill) = ready.completed_zone_fill().expect("refill produces a Ready fill");
     let report = super::profile_pad_connections(ready, Some(&fill), || Ok(())).unwrap();
     assert_eq!(report[&via], Some(false), "with zone copper visible the separate pours stay separate");
+    let row = ready.inspect_vias().into_iter().find(|row| row["id"] == json!(via)).unwrap();
+    assert_eq!(row["connected_to_pad"], false, "the public row answers once the fill is Ready");
 }
 
 /// A bottom track that overshoots the board edge still connects the pad and via inside its
@@ -293,7 +303,12 @@ fn stock_connectivity_around_cutter_tips_needs_a_neck() {
         match tip {
             80_000 => assert_eq!(observed.unwrap(), Some(true)),
             120_000 => assert_eq!(observed.unwrap(), Some(false)),
-            _ => assert_eq!(observed.unwrap(), None, "a point pinch is boundary ambiguity, not a verdict"),
+            _ => {
+                assert_eq!(observed.unwrap(), None, "a point pinch is boundary ambiguity, not a verdict");
+                let row = view.inspect_vias().into_iter().find(|row| row["id"] == json!(via)).unwrap();
+                assert_eq!(row["connected_to_pad"], Value::Null, "the public row carries the ambiguity");
+                assert!(row.get("geometry_error").is_none(), "an unknown is not an error");
+            }
         }
     }
 }

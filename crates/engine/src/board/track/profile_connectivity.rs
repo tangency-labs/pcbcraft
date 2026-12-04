@@ -1,6 +1,6 @@
 //! Prototype for shared nominal stock connectivity; not yet an inspection/publication path.
 use super::{BoardView, CopperShape, IslandBuilder, PadContour, compares_every_pair, find, join, profile_material};
-use crate::board::fill::Fill;
+use crate::{Point, board::fill::Fill};
 use pcbcraft_geometry::planar::{Operation, Regions, TOLERANCE_NM};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
@@ -55,10 +55,30 @@ fn regions(contour: &PadContour) -> Result<std::borrow::Cow<'_, Regions>, String
     }
 }
 
+/// Any authored core vertex of an unresolved conductor strictly inside the other conductor's
+/// copper proves a positive-area overlap — a small wedge at the vertex lies inside both —
+/// without running an exact Boolean on the pair. Only unresolved cores are probed: a resolved
+/// face's inline points are an arbitrary construction seed, not a geometric feature. This is
+/// the interior witness the arc endpoints already use, generalized to capsules and area cores;
+/// it makes absorbed same-zone contacts cheap against a large resolved island.
+fn interior_vertex(a: &PadContour, b: &PadContour) -> bool {
+    let inside = |point: Point, other: &PadContour| other.boundary_margin_nm(point) > TOLERANCE_NM;
+    let probe = |x: &PadContour, y: &PadContour| {
+        y.resolved_regions().is_some()
+            && x.resolved_regions().is_none()
+            && x.arc_geometry().is_none()
+            && x.vertices().iter().any(|&point| inside(point, y))
+    };
+    probe(a, b) || probe(b, a)
+}
+
 /// Classify two already prepared pieces on one layer. A positive gap outside the checked
 /// envelope is separate. Simple negative distance is penetration; for zero/rounded gaps
 /// use an analytic intersection rather than promoting tangency to a connection.
 fn contact(a: &PadContour, b: &PadContour, overlays: &mut usize) -> Result<Contact, String> {
+    if interior_vertex(a, b) {
+        return Ok(Contact::Definite);
+    }
     let gap = match (a.resolved_regions(), b.resolved_regions()) {
         (Some(region), _) => b.gap_to_region(region).map_err(|e| e.to_string())?,
         (_, Some(region)) => a.gap_to_region(region).map_err(|e| e.to_string())?,
@@ -99,7 +119,7 @@ fn contact(a: &PadContour, b: &PadContour, overlays: &mut usize) -> Result<Conta
 /// authored island IDs. Require this immutable source's current Ready slot at both ends (no
 /// refill). A future host must still check that the source is its active session at publication.
 /// `None` for a via means only a boundary-sensitive path could connect it.
-pub(super) fn profile_pad_connections(
+pub(in crate::board) fn profile_pad_connections(
     view: BoardView<'_>,
     fill: Option<&Fill>,
     mut check: impl FnMut() -> Result<(), String>,
