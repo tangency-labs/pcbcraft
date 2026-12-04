@@ -238,6 +238,37 @@ fn invalid_fill_geometry_and_missing_provenance_are_errors() {
     assert!(analyze_cancellable(&reference, &track(), L2, GND, None).unwrap_err().contains("has no bounds"));
 }
 
+/// Stop during a foreign-only scan instead of traversing every foreign island or charging
+/// those islands against the expected-net Boolean proof budget.
+#[test]
+fn cancellation_does_not_scan_the_rest_of_the_foreign_islands() {
+    use std::{cell::Cell, sync::atomic::Ordering};
+
+    let canceled = AtomicBool::new(false);
+    let consumed = Cell::new(0);
+    let material = plane();
+    let islands = || {
+        (0..4).map(|i| {
+            consumed.set(consumed.get() + 1);
+            if i == 1 {
+                canceled.store(true, Ordering::Release);
+            }
+            ZoneIsland { zone: Uuid::from_u128(9), net: VCC, component: None, material: IslandMaterial::Profile(&material) }
+        })
+    };
+    let mut budget = Budget::new(1, Some(&canceled));
+    assert!(matches!(prove(islands(), GND, &material, bounds(&material).unwrap(), &mut budget), Err(Stop::Unavailable(_))));
+    assert_eq!(consumed.get(), 2);
+    assert_eq!(budget.remaining_candidates, MAX_SCANNED_ISLANDS);
+    assert_eq!(budget.remaining_booleans, 1);
+
+    consumed.set(0);
+    canceled.store(false, Ordering::Release);
+    let mut report = check(&fill(Vec::new(), &[]));
+    assert!(matches!(matching_evidence(islands(), GND, &material, None, &mut report, Some(&canceled)), Err(Stop::Unavailable(_))));
+    assert_eq!(consumed.get(), 2);
+}
+
 /// A pre-canceled query and a segment outside the authored track range return no coverage result.
 #[test]
 fn invalid_track_and_cancellation_are_errors() {

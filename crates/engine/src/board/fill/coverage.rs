@@ -351,7 +351,11 @@ fn prove<'a>(
     let mut deferred = Vec::new();
     let mut missing = projected.clone();
     let mut missing_bounds = projected_bounds;
-    for island in islands.filter(|island| island.net == net) {
+    for island in islands {
+        if island.net != net {
+            budget.sample()?;
+            continue;
+        }
         budget.scan()?;
         let Some((region, envelope)) = island.material.candidate(missing_bounds)? else { continue };
         if !encloses(envelope, projected_bounds) {
@@ -394,7 +398,11 @@ fn matching_evidence<'a>(
 ) -> Checked<()> {
     report.matching.extend(witness);
     let mut budget = Budget::new(MAX_EVIDENCE_BOOLEANS, canceled);
-    for island in islands.filter(|island| island.net == net) {
+    for island in islands {
+        if island.net != net {
+            budget.sample()?;
+            continue;
+        }
         budget.scan()?;
         let Some((region, _)) = island.material.candidate(report.projected_bounds_nm)? else { continue };
         let component = island.required_component()?;
@@ -424,7 +432,11 @@ fn deficit_evidence<'a>(
     let mut budget = Budget::new(MAX_EVIDENCE_BOOLEANS, canceled);
     let missing_bounds = bounds(missing)?;
     let mut voids = missing.clone();
-    for island in islands.filter(|island| island.net != net) {
+    for island in islands {
+        if island.net == net {
+            budget.sample()?;
+            continue;
+        }
         budget.scan()?;
         let Some((region, _)) = island.material.candidate(missing_bounds)? else { continue };
         if report.findings.len() == MAX_FINDINGS {

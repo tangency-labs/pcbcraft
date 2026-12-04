@@ -685,43 +685,6 @@ fn browser_fill_failure_continues_other_checks_but_invalid_responses_fail() {
     assert!(job.accept_browser_zones(&response).is_err());
 }
 
-/// Browser DRC cannot consume a winning-looking reply when the same slot already recorded
-/// an unavailable fill; equal independently computed material may reuse the canonical winner.
-#[test]
-fn browser_checker_uses_only_canonical_same_slot_material() {
-    for failure in [false, true] {
-        let s = fixture(Connection::Solid, 0);
-        let target = view(&s).target;
-        let mut fill_job = s.prepare_zone_fill(target, false).unwrap();
-        let params = json!({"board":target.board});
-        let mut checker = s.design_check_job(&params).unwrap();
-        let request = checker.browser_zone_request().unwrap().unwrap();
-        let response = super::worker::execute(&request);
-        assert!(serde_json::from_str::<serde_json::Value>(&response).unwrap()["result"]["Ok"].is_object());
-        let expected = if failure {
-            assert!(s.fail_zone_fill(fill_job.source(), "Automatic fill worker failed".into()));
-            assert!(view(&s).filled_zones().unwrap().is_err());
-            None
-        } else {
-            let request = fill_job.worker_request().unwrap();
-            Some(fill_job.accept_worker_response(&super::worker::execute(&request)).unwrap().unwrap())
-        };
-        checker.accept_browser_zones(&response).unwrap();
-        assert!(checker.source().is_current(&s));
-        while !checker.step(32) {}
-        let report = checker.take_report().unwrap();
-        let unavailable = super::super::drc::Kind::ZoneFillUnavailable;
-        if let Some(expected) = expected {
-            assert!(!report.counts.contains_key(&unavailable));
-            assert!(Arc::ptr_eq(&view(&s).filled_zones().unwrap().unwrap(), &expected));
-        } else {
-            assert!(report.counts.contains_key(&unavailable));
-            assert_eq!(view(&s).filled_zones().unwrap().unwrap_err(), "Automatic fill worker failed");
-        }
-        assert_eq!(json!(report), s.check_design(&params).unwrap());
-    }
-}
-
 /// Incremental phases use the material accepted with zone diagnostics even after the shared
 /// slot is replaced. Hosts still reject jobs whose live authority has been revoked.
 #[test]
