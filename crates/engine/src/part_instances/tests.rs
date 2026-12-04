@@ -305,6 +305,29 @@ fn displayed_primary_value_survives_history_and_reopen() {
     assert_eq!(shown(&session), "4.7 kΩ");
 }
 
+/// Inspection reports the SI value drawn on the schematic symbol, the component and its board
+/// footprint next to the stored canonical value, so MCP clients can check the shown text (#844).
+#[test]
+fn inspection_reports_displayed_primary_value_beside_stored_value() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    session.execute(sources::LOAD, &json!({"source":"native-parts","documents":documents()})).unwrap();
+    let params = placement(&session, false);
+    apply(&mut session, PLACE_PART, params);
+    let (symbol, component) = {
+        let project = session.project().unwrap();
+        (project.symbols()[0].id(), project.components().next().unwrap().id())
+    };
+    apply(&mut session, crate::SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":"R1","value":"4.7k"}));
+    apply(&mut session, crate::PLACE_ASSIGNED_FOOTPRINT, json!({"component":component,"x_nm":0,"y_nm":0}));
+    let project = session.project().unwrap();
+    let inspected = project.inspect_schematic();
+    assert_eq!((&inspected["symbols"][0]["value"], &inspected["symbols"][0]["display_value"]), (&json!("4700 Ohm"), &json!("4.7 kΩ")));
+    let part = project.components().next().unwrap().inspect();
+    assert_eq!((&part["value"], &part["display_value"]), (&json!("4700 Ohm"), &json!("4.7 kΩ")));
+    assert_eq!(project.board.footprints()[0].inspect(project)["display_value"], "4.7 kΩ");
+}
+
 /// Every mapped land participates in accepted copper connectivity, including a terminal with no wire.
 #[test]
 fn multipad_and_nc_packages_are_versioned_and_preserved_offline() {

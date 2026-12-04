@@ -15,7 +15,7 @@ aggregate `checks` result reports whether the selected stage passed.
 | Code PR without `approved-for-ci` | Repository checks, formatting and quick native compile |
 | Code PR with `approved-for-ci` | Repository checks, formatting, affected-package Clippy and unit/integration tests, plus command-contract comparison |
 | PR changing Cargo manifests, Cargo.lock or deny.toml | Dependency license/source/ban checks in addition to its selected stage |
-| Main code push, merge group, nightly or manual workflow | Full native workspace suite, doctests and opt-in harness; Windows and macOS tests, browser packaging, WASI and dependency checks |
+| Main code push, merge group or manual CI run | Full native workspace suite, doctests and opt-in harness; Windows and macOS tests, browser packaging, WASI and dependency checks |
 | Release branch push or manual run on `release` | Full CI, followed by desktop packaging and a GitHub release draft |
 | Unrelated label change on an approved PR | Repository checks and reuse of an actual approved native pass for the identical head and merge commit; no new native build |
 
@@ -32,7 +32,7 @@ branch when a full run is needed before merge.
 
 A green PR result means its selected checks passed, not that every platform was
 qualified. PCBcraft currently has no merge queue or branch protection. Full
-coverage therefore runs after code lands on main and nightly, unless requested
+coverage therefore runs after code lands on main, unless requested
 manually beforehand. If a merge queue is enabled later, the existing merge-group
 trigger runs the full suite before its group lands. This policy reduces PR work;
 it does not establish a faster full cold build or enforce a GitHub merge rule.
@@ -117,12 +117,9 @@ stages, package consumers, label changes, unknown inputs, strict completion and
 exact-revision reuse. Actual full Windows desktop qualification requires a full
 hosted run; local Linux results do not establish it.
 
-[Desktop packages](desktop-builds-and-releases.md) are available from the manual
-preview workflow. The daily scheduled CI run and manual CI runs on `main` build
-nightly packages alongside the platform checks and stage them as workflow
-artifacts. CI updates the rolling
-Nightly prerelease after all checks and package builds succeed and the commit
-is still current.
+The [desktop builds guide](desktop-builds-and-releases.md) covers the manual
+preview workflow and the standalone Nightly workflow. Nightly builds and
+publishes desktop packages from `main` independently of the full CI suite.
 
 On `release`, full CI qualifies the exact candidate commit and stages a draft
 with the same native packages. See [Releasing PCBcraft](../releasing.md) for
