@@ -1991,6 +1991,165 @@ fn cold_reference_reveal_repairs_wrong_net_zone_through_properties() {
     assert_eq!(std::fs::read(&path).unwrap(), archive);
 }
 
+/// One representative per side is not a complete component comparison if an advisory
+/// scan ran out of work. A real fill must preserve Covered independently of that summary.
+#[test]
+fn named_reference_two_sides_withhold_group_summary_on_incomplete_evidence() {
+    use pcbcraft_engine::{
+        ADD_DRAWING, ADD_TRACKS, ADD_VIA, REFILL_ZONES, SET_BOARD_SETUP,
+        board::{
+            reference_check::CHECK,
+            setup::LayerPurpose,
+            zones::{ADD_ZONE, Connection, Options},
+        },
+        persistence::encode_documents,
+    };
+    let mut h = crate::tests::harness();
+    h.set_size(egui::vec2(1600., 1050.));
+    let mut s = pcbcraft_engine::Session::default();
+    s.execute("project.new", &json!({"create_board":true})).unwrap();
+    let target = s.project().unwrap().board_target().unwrap();
+    let board = target.board;
+    let profile = uuid::Uuid::from_u128(0x2644);
+    let point = |x_nm, y_nm| json!({"x_nm":x_nm,"y_nm":y_nm});
+    let rect = |x, y, w| [point(x, y), point(x + w, y), point(x + w, y + w), point(x, y + w)];
+    let edit = |s: &mut pcbcraft_engine::Session, command, mut params: Value| {
+        if command != REFILL_ZONES {
+            params["expected_revision"] = json!(s.revision());
+        }
+        s.execute(command, &params).unwrap_or_else(|error| panic!("{command}: {error}"));
+    };
+    edit(&mut s, pcbcraft_engine::INITIALIZE_BOARD_SETUP, json!({"board":board,"copper_layers":4}));
+    edit(&mut s, pcbcraft_engine::net_labels::ADD, json!({"name":"GND","style":"global","x_nm":0,"y_nm":0}));
+    let registry = s.project().unwrap().inspect_net_registry().unwrap();
+    let net: uuid::Uuid =
+        serde_json::from_value(registry["nets"].as_array().unwrap().iter().find(|row| row["name"] == "GND").unwrap()["id"].clone()).unwrap();
+    let current = s.project().unwrap().board_view(target).unwrap();
+    let outline = current.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let setup = current.setup().unwrap().clone();
+    let [above, signal, below, _]: [uuid::Uuid; 4] = setup.copper_stack().map(|copper| copper.layer).collect::<Vec<_>>().try_into().unwrap();
+    edit(&mut s, ADD_DRAWING, json!({"board":board,"layer":outline,"closed":true,"points":rect(-2000000,-2000000,23000000)}));
+    edit(&mut s, ADD_TRACKS, json!({"board":board,"layer":signal,"width_nm":250000,"points":[point(6000000,6000000),point(18000000,18000000)]}));
+    let track = s.project().unwrap().board_view(target).unwrap().tracks().iter().find(|track| track.start.y_nm == 6000000).unwrap().id;
+    let options = Options { connection: Connection::Solid, ..Options::default() };
+    let belt = [point(4_000_000, 3_000_000), point(19_400_000, 18_400_000), point(18_400_000, 19_400_000), point(3_000_000, 4_000_000)];
+    for layer in [above, below] {
+        edit(&mut s, ADD_ZONE, json!({"board":board,"layer":layer,"net":net,"options":options,"points":belt}));
+    }
+    edit(
+        &mut s,
+        SET_BOARD_SETUP,
+        json!({"board":board,"setup":setup,"reference_intent":{"profiles":[{"id":profile,"name":"Diagonal references","signals":[{"signal_layer":signal,"above":{"layer":above,"net":net},"below":{"layer":below,"net":net}}]}]}}),
+    );
+    let add_island = |s: &mut pcbcraft_engine::Session, i: i64| {
+        let x = 6_500_000 + i % 8 * 400_000;
+        let y = 13_000_000 + i / 8 * 500_000;
+        edit(s, ADD_ZONE, json!({"board":board,"layer":below,"net":net,"options":options,"points":rect(x,y,150000)}));
+    };
+    for i in 0..32 {
+        add_island(&mut s, i);
+    }
+    let via_target = json!({"kind":"persistent","project":target.project,"scope":{"kind":"board","id":board},"net":net});
+    h.state_mut().session.open_snapshot(s.snapshot().unwrap());
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.run();
+    let view = h.state().views.active.id().0;
+    command(&mut h, "view.set_workspace", json!({"view":view,"workspace":"board"})).unwrap();
+    h.run();
+    let view = h.state().views.active.id().0;
+    click_handle(&mut h, &format!("board_layer:{view}:{signal}:activate"));
+    let at = project(&mut h, view, 12_000_000, 12_000_000).unwrap();
+    assert_eq!(at["uncovered"], true, "{at}");
+    command(&mut h, "ui.click", json!({"window":0,"layout":at["layout"],"target":{"x":at["x"],"y":at["y"]}})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    h.run();
+    assert_eq!(h.state().views.active.board.tracks.selected, [track].into());
+    click_handle(&mut h, "tab:Analyze");
+    click_handle(&mut h, "toolbar:Checks:Reference copper");
+    click_handle(&mut h, "reference_copper:profile");
+    click_handle(&mut h, &format!("reference_copper:profile:{profile}"));
+    let check = |h: &mut Harness<'_, PcbApp>| {
+        edit(&mut h.state_mut().session, REFILL_ZONES, json!({"board":board}));
+        h.run();
+        click_handle(h, "reference_copper:check");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while h.state().views.active.board.reference_check.pending() {
+            assert!(Instant::now() < deadline, "Check did not finish");
+            tick(h);
+            std::thread::yield_now();
+        }
+        h.run();
+        let revision = h.state().session.revision();
+        let report =
+            command(h, CHECK, json!({"board":board,"track":track,"profile":profile,"expected_revision":revision})).unwrap()["reference_copper"]
+                .clone();
+        assert_eq!(report["profile"], json!(profile));
+        assert!(report["fill_generation"].is_u64());
+        let rows = report["references"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for (row, (side, layer)) in rows.iter().zip([("above", above), ("below", below)]) {
+            assert_eq!(row["side"], side);
+            assert_eq!(row["reference"], json!({"layer":layer,"net":net}));
+            assert_eq!(row["geometry"]["method"], "projected_track_capsule_zone_fill");
+            assert_eq!(row["geometry"]["state"], "covered", "{report}");
+            assert_eq!(row["geometry"]["matching"].as_array().unwrap().len(), 1);
+        }
+        report
+    };
+    let same = "Same modeled fill group on both sides. Finished connectivity is not verified.";
+    let different = "Different modeled fill groups. Finished connectivity is not verified.";
+    let omitted = "Some findings or matching groups were omitted.";
+    let disconnected = check(&mut h);
+    h.get_by_label(different);
+    assert_ne!(
+        disconnected["references"][0]["geometry"]["matching"][0]["component"],
+        disconnected["references"][1]["geometry"]["matching"][0]["component"]
+    );
+    edit(
+        &mut h.state_mut().session,
+        ADD_VIA,
+        json!({"board":board,"at":point(4_500_000,4_500_000),"via_diameter_nm":600000,"via_drill_nm":300000,"target":via_target}),
+    );
+    let common = check(&mut h);
+    h.get_by_label(same);
+    assert!(h.query_by_label(omitted).is_none());
+    let first = &common["references"][0];
+    let second = &common["references"][1];
+    assert_eq!(first["geometry"]["matching"][0]["component"], second["geometry"]["matching"][0]["component"]);
+    assert_eq!(second["geometry"]["evidence_truncated"], false);
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    add_island(&mut h.state_mut().session, 32);
+    h.run();
+    h.get_by_label("The board or fill changed. Check again before using the result.");
+    assert!(h.query_by_label(same).is_none());
+    let truncated = check(&mut h);
+    assert_ne!(truncated["fill_generation"], common["fill_generation"]);
+    assert_eq!(&truncated["references"][0], first);
+    let mut expected = second.clone();
+    expected["geometry"]["evidence_truncated"] = json!(true);
+    assert_eq!(truncated["references"][1], expected);
+    assert!(h.query_by_label(same).is_none() && h.query_by_label(different).is_none());
+    h.get_by_label(omitted);
+    let witness = &expected["geometry"]["matching"][0];
+    let group = witness["component"]["copper"].as_u64().unwrap();
+    let section = format!("reference_copper:matching:{below}");
+    click_handle(&mut h, &section);
+    click_handle(&mut h, &format!("{section}:copper:{group}"));
+    let app = h.state();
+    let state = &app.views.active.board;
+    let board_view = app.session.project().unwrap().board_view(target).unwrap();
+    let marker = state.reference_check.location(&app.session, target, PcbApp::reference_check_selection(state, board_view)).unwrap();
+    assert_eq!(marker.layer, below);
+    assert_eq!(json!(marker.zone), witness["zone"]);
+    assert_eq!(json!(marker.bounds_nm), witness["bounds_nm"]);
+    click_handle(&mut h, "button:Undo");
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    assert_eq!(check(&mut h)["references"], common["references"]);
+    h.get_by_label(same);
+}
+
 /// A physical layer rename changes its title, not its saved default, profile binding or copper.
 /// A current locator nevertheless requires a check against the new authored revision.
 #[test]
