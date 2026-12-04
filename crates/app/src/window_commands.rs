@@ -700,6 +700,26 @@ mod live {
             ],
         },
         WindowCommand {
+            id: "app.library_delete_symbol",
+            title: "Delete Library Symbol",
+            summary: "Prepare deletion of all revisions of a selected symbol in a writable folder. Parts in loaded libraries that use it block deletion; libraries that are not loaded cannot be checked. Inspect the token, then explicitly confirm; project pins, parts and footprints are retained.",
+            params: &[
+                VIEW,
+                Param {
+                    name: "phase",
+                    summary: "Prepare, confirm the reviewed token, or cancel without deleting",
+                    required: false,
+                    kind: Kind::Choice(&["prepare", "confirm", "cancel"]),
+                },
+                Param {
+                    name: "token",
+                    summary: "Exact confirmation token from inspect_editor.library_item_deletion",
+                    required: false,
+                    kind: Kind::Query,
+                },
+            ],
+        },
+        WindowCommand {
             id: "app.library_browse",
             title: "Browse Library",
             summary: "Browse registered sources or exact project pins without changing project revision/history. Inspect its selection through inspect_editor.",
@@ -1548,6 +1568,17 @@ mod live {
             }],
         },
         WindowCommand {
+            id: "file.open_example",
+            title: "Open Example",
+            summary: "Open a fresh, unsaved copy of a bundled example project in place of the current project, as Home's Example projects cards do. The copy has no location: file.save is refused until file.save_as gives it one, and the bundled example is never changed. Refused while the current project has unsaved changes. Track the background result by file.operation.id and file.last in inspect_editor, as with file.open.",
+            params: &[Param {
+                name: "example",
+                summary: "The example's stable ID: sensor-node or dual-led",
+                required: true,
+                kind: Kind::Choice(crate::example_projects::IDS),
+            }],
+        },
+        WindowCommand {
             id: "file.import_kicad",
             title: "Import KiCad Project",
             summary: "Import a KiCad project with its companions, a schematic hierarchy, or a standalone board into a new unsaved project. Refuses to replace unsaved changes. Track the background result using file.operation.id and file.last in inspect_editor.",
@@ -1765,11 +1796,15 @@ mod live {
     }
 
     /// Include the prospective review and dialog in the same inspection the editor will return
-    /// after publishing a pin remap preview. Without a preview, report the current state.
-    pub(crate) fn inspect_editor_with_remap(app: &PcbApp, pin_remap: Option<Value>) -> Value {
+    /// after publishing a pin remap preview for the given library document. Without a preview,
+    /// report the current state.
+    pub(crate) fn inspect_editor_with_remap(app: &PcbApp, pin_remap: Option<(u64, Value)>) -> Value {
         let dialog_open = pin_remap.is_some() || !matches!(app.dialog, Dialog::None);
         #[cfg(not(target_arch = "wasm32"))]
-        let dialog = if pin_remap.is_some() { Some(app.pin_remap_dialog_report()) } else { app.dialog_report() };
+        let dialog = match &pin_remap {
+            Some((document, _)) => Some(app.pin_remap_dialog_report(*document)),
+            None => app.dialog_report(),
+        };
         let windows: Vec<Value> = app
             .views
             .hosts
@@ -1874,7 +1909,7 @@ mod live {
             "workspace": app.workspace_key(),
             "message": app.message,
             "windows": windows,
-            "library_editors":pin_remap.map_or_else(|| app.library_editors.inspect(), |review| app.library_editors.inspect_with_remap(review)),
+            "library_editors":pin_remap.map_or_else(|| app.library_editors.inspect(), |(_, review)| app.library_editors.inspect_with_remap(review)),
             "library_destinations":app.inspect_library_destinations(),
             "library_item_deletion":app.inspect_library_item_deletion(),
             "part_dependency_updates":app.part_updates,
@@ -2012,7 +2047,10 @@ mod live {
                 self.bind_editor_host(self.views.main);
                 return result;
             }
-            if matches!(id, "app.library_source" | "app.library_browse" | "app.library_catalog_edit" | "app.library_delete_part") {
+            if matches!(
+                id,
+                "app.library_source" | "app.library_browse" | "app.library_catalog_edit" | "app.library_delete_part" | "app.library_delete_symbol"
+            ) {
                 return self.library_workspace_command(ctx, id, params);
             }
             if id.starts_with("app.part_") {
@@ -2356,7 +2394,11 @@ mod live {
                 ("view.open_sheet", Some((view, _)), _) => {
                     let project = self.session.project().ok_or("no project is open")?;
                     let sheet = project.resolve_sheet(params["sheet"].as_str()).map_err(|e| e.to_string())?;
-                    self.apply_browser_action(view, crate::project_browser::Action::OpenDocument(crate::editor_view::DocumentTarget::Sheet(sheet)));
+                    self.apply_browser_action(
+                        ctx,
+                        view,
+                        crate::project_browser::Action::OpenDocument(crate::editor_view::DocumentTarget::Sheet(sheet)),
+                    );
                 }
                 ("view.set_workspace", Some((view, _)), _) => {
                     let workspace = if params["workspace"].as_str() == Some("board") { Workspace::Board } else { Workspace::Schematic };
@@ -2505,6 +2547,19 @@ mod live {
                     self.begin_kicad_import(crate::project_files::KiCadInput::Paths { source: path, board }, ctx)?;
                 }
                 ("file.abandon", _, _) => self.stop_waiting_for_file(params["operation"].as_u64())?,
+                ("file.open_example", _, _) => {
+                    // As with file.open, a live client saves first instead of answering the GUI's question.
+                    if self.files.dirty(&self.session) {
+                        return Err(
+                            "The open project has unsaved changes. Save them first, or discard them in the editor, before opening an example."
+                                .to_owned(),
+                        );
+                    }
+                    let example = crate::example_projects::find(params["example"].as_str().unwrap_or_default()).ok_or("Unknown example project.")?;
+                    self.files.open_example(example, self.session.revision(), ctx)?;
+                    self.message = None;
+                    self.file_notice = None;
+                }
                 ("file.open", _, _) => {
                     // The GUI asks Save / Don't Save here; a live client saves first instead.
                     if self.files.dirty(&self.session) {

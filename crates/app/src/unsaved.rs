@@ -19,6 +19,8 @@ pub(crate) enum Then {
     /// Start an empty project in PCB layout after the same save decision as New Project.
     NewBoard,
     Open,
+    /// Open a fresh copy of the bundled example with this stable ID.
+    OpenExample(&'static str),
     #[cfg(not(target_arch = "wasm32"))]
     ImportKiCad,
     /// Capture the chosen path so a save can reorder history without changing the destination.
@@ -187,6 +189,7 @@ impl PcbApp {
             Then::CloseProject => self.unload_project(),
             Then::NewBoard => self.start_new_project_in(crate::editor_view::Workspace::Board),
             Then::Open => self.pick_project_file(ctx),
+            Then::OpenExample(id) => self.begin_example_open(id, ctx),
             #[cfg(not(target_arch = "wasm32"))]
             Then::ImportKiCad => self.pick_kicad_source(ctx),
             #[cfg(not(target_arch = "wasm32"))]
