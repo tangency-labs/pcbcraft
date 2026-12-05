@@ -290,6 +290,8 @@ enum ParamKind {
     SheetId,
     CopperLayers,
     HierarchyId,
+    /// A parent sheet pin, addressed by its child label's `label-N` ID.
+    SheetPinId,
     Direction,
     SheetExtent,
     /// An ISO paper size spelling, such as `a4`.
@@ -505,6 +507,7 @@ impl ParamKind {
             Self::RouteBudget => board::route::budget_schema(),
             Self::SheetExtent => json!({"type":"integer","minimum":1,"maximum":2*MAX_CENTER_NM}),
             Self::HierarchyId => json!({"type":"string", "pattern":"^(sheet-symbol|label)-[1-9][0-9]*$"}),
+            Self::SheetPinId => json!({"type":"string", "pattern":"^label-[1-9][0-9]*$"}),
             Self::Direction => json!({"type":"string", "enum":hierarchy::Direction::ALL.map(hierarchy::Direction::as_str)}),
             Self::Paper => json!({"type":"string", "enum":sheets::page::Paper::ALL.map(sheets::page::Paper::as_str)}),
             Self::Orientation => json!({"type":"string", "enum":sheets::page::Orientation::ALL.map(sheets::page::Orientation::as_str)}),
@@ -1071,6 +1074,8 @@ impl ParamKind {
             Self::Terminal if Terminal::parse(value).is_some() => Ok(()),
             Self::Selection => Err("must contain bounded unique symbol and wire ID lists"),
             Self::HierarchyId => Err("must identify a sheet symbol or hierarchical label"),
+            Self::SheetPinId if value.as_str().and_then(|s| schematic::wiring::parse_id(s, "label-")).is_some() => Ok(()),
+            Self::SheetPinId => Err("must identify a sheet pin by its label ID"),
             Self::SheetExtent => Err("must be a positive extent within schematic bounds"),
             Self::Direction => Err("must be input, output, bidirectional, tri_state or passive"),
             Self::Paper => Err("must be a4, a3, a2, a1 or a0"),
@@ -1584,6 +1589,33 @@ const CATALOG: &[Command] = &[
         title: "Move Sheet Symbol",
         summary: "Move a sheet symbol and its connected pins. Undoable.",
         params: &[HIERARCHY_OBJECT, ANCHOR_X, ANCHOR_Y, EXPECTED_REVISION],
+    },
+    Command {
+        id: hierarchy::MOVE_SHEET_PIN,
+        title: "Move Sheet Pin",
+        summary: "Move a sheet pin to the nearest grid point on its sheet symbol's outline, on any edge; attached wires follow. Refuses corners, points off the outline and occupied points. Undoable.",
+        params: &[
+            Param { required: true, name: "id", summary: "Sheet-symbol ID from inspection", kind: ParamKind::HierarchyId },
+            Param {
+                required: true,
+                name: "pin",
+                summary: "The pin's label ID (its `sheet_pin` endpoint in inspection)",
+                kind: ParamKind::SheetPinId,
+            },
+            Param {
+                required: true,
+                name: "x_nm",
+                summary: "Target X in nanometers on the outline, snapped to the grid",
+                kind: ParamKind::Coordinate,
+            },
+            Param {
+                required: true,
+                name: "y_nm",
+                summary: "Target Y in nanometers on the outline, snapped to the grid",
+                kind: ParamKind::Coordinate,
+            },
+            EXPECTED_REVISION,
+        ],
     },
     Command {
         id: hierarchy::REMOVE_SHEET,
@@ -4266,6 +4298,7 @@ impl Session {
             | hierarchy::PLACE_SHEET
             | hierarchy::RESIZE_SHEET
             | hierarchy::MOVE_SHEET
+            | hierarchy::MOVE_SHEET_PIN
             | hierarchy::REMOVE_SHEET
             | hierarchy::ADD_LABEL
             | hierarchy::EDIT_LABEL
@@ -5264,6 +5297,7 @@ impl Session {
             | hierarchy::PLACE_SHEET
             | hierarchy::RESIZE_SHEET
             | hierarchy::MOVE_SHEET
+            | hierarchy::MOVE_SHEET_PIN
             | hierarchy::REMOVE_SHEET
             | hierarchy::ADD_LABEL
             | hierarchy::EDIT_LABEL
