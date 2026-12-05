@@ -225,6 +225,30 @@ fn values_that_do_not_fit_are_skipped() {
     full.validate().unwrap();
 }
 
+/// A change that frees stale fields and adds new ones still fits a field list already at the limit.
+#[test]
+fn a_full_field_list_frees_stale_fields_before_adding_new_ones() {
+    let mut session = session();
+    place(&mut session, Some("test-resistor-100m"));
+    let project = session.snapshot().unwrap();
+    let selection = project.components().last().unwrap().part.clone().unwrap();
+    let mut previous = selection.clone();
+    Arc::make_mut(previous.manufacturer.as_mut().unwrap()).datasheet = None;
+    let mut next = selection;
+    Arc::make_mut(next.manufacturer.as_mut().unwrap()).specifications.clear();
+    let mut metadata = Metadata::default();
+    super::super::library_fields::fill(&mut metadata, None, Some(&previous)).unwrap();
+    let mut index = 0;
+    while metadata.fields.len() < 64 {
+        metadata.fields.insert(format!("00000000-0000-4000-8000-{index:012}"), Field { name: format!("Own {index}"), value: String::new() });
+        index += 1;
+    }
+    super::super::library_fields::fill(&mut metadata, Some(&previous), Some(&next)).unwrap();
+    assert_eq!(metadata.fields["datasheet"].value, "https://example.invalid/test-resistor.pdf");
+    assert!(!metadata.fields.values().any(|field| field.name == "Marking"));
+    metadata.validate().unwrap();
+}
+
 /// Filled fields use the ordinary field storage and survive save and reopen.
 #[test]
 fn filled_fields_survive_save_and_reopen() {

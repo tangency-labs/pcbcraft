@@ -70,7 +70,8 @@ fn find(metadata: &Metadata, slot: &Slot) -> Option<String> {
 /// Move instance fields from what `previous` supplied to what `next` supplies.
 ///
 /// A field is changed only when it is absent, empty or still equal to the previous selection's
-/// value; otherwise the user's text stays. A value `next` lacks removes such an untouched field.
+/// value; otherwise the user's text stays. A value `next` lacks removes such an untouched field;
+/// removals run before additions, so a swap fits the field limit when the net count does.
 /// A value that would break field validation (length, control characters, a duplicate name or
 /// the 64-field limit) is skipped, and any stale previous value in its slot is removed.
 /// New custom fields get fresh UUIDs.
@@ -82,7 +83,9 @@ pub(crate) fn fill(metadata: &mut Metadata, previous: Option<&Selection>, next: 
     let new = supplied(next);
     let mut removed = Vec::new();
     let slots: std::collections::BTreeSet<_> = old.keys().chain(new.keys()).cloned().collect();
-    for slot in slots {
+    // Removals first, so freed fields make room under the field limit for the additions.
+    let (gone, kept): (Vec<_>, Vec<_>) = slots.into_iter().partition(|slot| !new.contains_key(slot));
+    for slot in gone.into_iter().chain(kept) {
         let old_value = old.get(&slot).map(|(_, value)| value);
         let id = find(metadata, &slot);
         let current = id.as_ref().and_then(|id| metadata.fields.get(id));
