@@ -85,6 +85,7 @@ fn lettering_on_a_solid_fill_uses_the_surface_colour() {
     output.textures_delta.clear();
     // The fill spans 160..240 on screen (two grid steps of 20 points on each side).
     let fill = Rect::from_min_max(pos2(160., 160.), pos2(240., 240.));
+    // Lettering is drawn as round-ended segments (#759): single segments and end discs.
     let lettering: Vec<_> = output
         .shapes
         .iter()
@@ -93,6 +94,10 @@ fn lettering_on_a_solid_fill_uses_the_surface_colour() {
                 egui::epaint::ColorMode::Solid(color) => Some((color, shape.clip_rect, Rect::from_points(&path.points))),
                 _ => None,
             },
+            egui::Shape::LineSegment { points, stroke } => Some((stroke.color, shape.clip_rect, Rect::from_points(points))),
+            egui::Shape::Circle(circle) => {
+                Some((circle.fill, shape.clip_rect, Rect::from_center_size(circle.center, egui::Vec2::splat(2. * circle.radius))))
+            }
             _ => None,
         })
         .collect();

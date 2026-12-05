@@ -865,7 +865,10 @@ fn merge_refuses_sheet_cap_overflows_with_cap_exceeded() {
     assert_eq!(s.revision(), rev);
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
 
-    // 2. Wire cap overflow: 2050 parent + 2050 child > MAX_WIRES (4096).
+    // 2. Wire cap overflow: 2050 parent + 2050 child > MAX_WIRES (4096). The wire limit is
+    // project-wide and the loader refuses such a project, so the snapshot is opened in memory
+    // without a save/load round trip: this exercises the merge's own guard, which must refuse
+    // with CapExceeded before the candidate reaches validation.
     let mut sw = Session::default();
     sw.apply("project.new", &json!({})).unwrap();
     let main_w = sw.project().unwrap().sheet_target();
@@ -895,8 +898,9 @@ fn merge_refuses_sheet_cap_overflows_with_cap_exceeded() {
         }
     }
     wproj.numeric_id_high_water = Some(wid);
-    let wdocs = encode_documents(Arc::new(wproj)).unwrap();
-    sw.open_snapshot(decode_documents(&wdocs).unwrap());
+    forget_connectivity(&mut wproj);
+    assert!(decode_documents(&encode_documents(Arc::new(wproj.clone())).unwrap()).is_err(), "the loader refuses more than MAX_WIRES wires");
+    sw.open_snapshot(Arc::new(wproj));
 
     let wbefore = sw.snapshot().unwrap();
     let wrev = sw.revision();

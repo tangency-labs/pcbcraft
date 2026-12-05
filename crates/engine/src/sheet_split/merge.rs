@@ -685,8 +685,10 @@ fn merge(project: &Project, plan: &MergePreview, cursor: &mut u64) -> Result<Pro
         }
         wires.sort_by_key(|wire| wire.ordinal);
     }
-    if next.sheets.get(new_parent_index).is_some_and(|sheet| sheet.wires.len() > crate::schematic::wiring::MAX_WIRES) {
-        return Err(CommandError::CapExceeded(format!("parent sheet would exceed {} wires", crate::schematic::wiring::MAX_WIRES)));
+    // The wire limit is project-wide (the loader and per-sheet edits count every sheet), so the
+    // rejoin wires are checked against the whole project, not only the merged parent sheet.
+    if next.sheets.iter().map(|sheet| sheet.wires.len()).sum::<usize>() > crate::schematic::wiring::MAX_WIRES {
+        return Err(CommandError::CapExceeded(format!("the project would exceed {} wires", crate::schematic::wiring::MAX_WIRES)));
     }
 
     next.prune_junctions();

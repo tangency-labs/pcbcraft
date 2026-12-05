@@ -13,6 +13,8 @@ use crate::{PcbApp, ViewId, editor_layout::HostId, editor_windows::viewport};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod detached;
+#[cfg(not(target_arch = "wasm32"))]
+mod screenshot;
 #[cfg(test)]
 mod tests;
 mod window;
@@ -121,6 +123,9 @@ pub(super) struct Automation {
     /// a gesture before the same pass can recreate it from its pending button press.
     cancel_after_paint: Option<&'static str>,
     resizes: BTreeMap<HostId, window::Resize>,
+    /// `ui.screenshot` requests waiting for, or holding, their window's frame.
+    #[cfg(not(target_arch = "wasm32"))]
+    shots: screenshot::Shots,
 }
 
 #[derive(Deserialize)]
@@ -321,9 +326,14 @@ impl PcbApp {
 
     /// The camera that paints `view`: its own for schematic and PCB panes, or its definition
     /// presentation's. Library browsing panes and unavailable-document placeholders, which keep
-    /// their last camera, have no model canvas.
+    /// their last camera, have no model canvas. Neither do 3D render and manufacturing panes:
+    /// they draw with cameras of their own and never paint the 2D one, so a screenshot or model
+    /// point addressed to them is refused at once instead of waiting for a paint (#815).
     fn automation_camera(&self, view: ViewId) -> Option<&crate::canvas_camera::Camera> {
-        let pane = self.views.view(view).filter(|pane| pane.library.is_none() && !pane.unavailable())?;
+        let pane = self
+            .views
+            .view(view)
+            .filter(|pane| pane.library.is_none() && pane.render.is_none() && pane.manufacturing.is_none() && !pane.unavailable())?;
         match pane.definition {
             Some(definition) => self.library_editors.view_camera(definition, view),
             None => Some(&pane.camera),
@@ -393,6 +403,10 @@ impl PcbApp {
         if pane.unavailable() {
             return Err("The addressed view's document is unavailable, so it has no model canvas".into());
         }
+        // These panes never paint a 2D canvas, so waiting for one would never succeed (#815).
+        if pane.render.is_some() || pane.manufacturing.is_some() {
+            return Err("The addressed view is a 3D render or Manufacturing pane, which has no model canvas".into());
+        }
         let (&host, _) =
             self.views.hosts.iter().find(|(_, host)| host.layout.visible_views().contains(&view)).ok_or("The addressed view is not visible")?;
         if self.home && host == self.views.main {
@@ -421,7 +435,8 @@ impl PcbApp {
 
     /// Snapshot each native host separately after its accepted UI pass, including definition views.
     /// Logical coordinates belong to this window; another window can publish identical names.
-    /// Retire injected button ownership only after its release frame has been accepted.
+    /// Retire injected button ownership only after its release frame has been accepted. Queued
+    /// screenshots of this window that have settled ask it for this pass's frame.
     pub(super) fn automation_painted(&mut self, ctx: &egui::Context) {
         if !self.automation.observing || ctx.will_discard() {
             return;
@@ -479,6 +494,8 @@ impl PcbApp {
                 window,
             },
         );
+        #[cfg(not(target_arch = "wasm32"))]
+        self.automation_issue_screenshots(ctx, host);
         if let Some(job) = &mut self.automation.job
             && job.host == host
             && job.issued
@@ -510,6 +527,8 @@ impl PcbApp {
 
     /// Dispatch live-only UI commands. Querying opts into target collection on subsequent paints.
     /// Input acknowledges queue acceptance; ui.inspect reports actual accepted-frame completion.
+    /// `ui.screenshot` answers `pending` with a `screenshot` token: the live host holds the
+    /// request and answers it with the picture, or why there is none, from `automation_screenshots`.
     pub(super) fn automation_command(&mut self, ctx: &egui::Context, id: &str, params: &Value) -> Result<Value, String> {
         self.automation.observing = true;
         if matches!(id, "ui.inspect" | "ui.cancel") {
@@ -529,6 +548,12 @@ impl PcbApp {
         }
         if matches!(id, "ui.window" | "ui.resize") {
             return self.automation_window(ctx, id, params);
+        }
+        if id == "ui.screenshot" {
+            #[cfg(not(target_arch = "wasm32"))]
+            return self.automation_screenshot(ctx, params);
+            #[cfg(target_arch = "wasm32")]
+            return Err("ui.screenshot needs the desktop editor".into());
         }
         if matches!(id, "ui.handles" | "ui.at") {
             let allowed: &[&str] = if id == "ui.at" { &["window", "handle"] } else { &["window", "prefix"] };
@@ -921,6 +946,11 @@ pub(super) fn check_command(id: &str, params: &Value) -> Result<(), pcbcraft_mcp
     Ok(())
 }
 
+/// The smallest and largest `max_side` a `ui.screenshot` request may give, in pixels.
+const SCREENSHOT_SIDES: (u32, u32) = (64, 4096);
+/// The longest side of a `ui.screenshot` picture when the request gives none, in pixels.
+const SCREENSHOT_DEFAULT_SIDE: u32 = 2048;
+
 /// Discover the live automation contract beside the existing project/window command catalog.
 pub(super) fn catalog() -> Vec<Value> {
     let point = json!({"oneOf":[{"type":"object","properties":{"handle":{"type":"string"}},"required":["handle"],"additionalProperties":false},
@@ -936,6 +966,8 @@ pub(super) fn catalog() -> Vec<Value> {
         ("at","Locate one unique enabled control",json!({"window":{"type":"integer"},"handle":{"type":"string"}}),vec!["window","handle"]),
         ("window","Measure one native window",json!({"window":{"type":"integer"}}),vec!["window"]),
         ("resize","Request a native window's client size",json!({"window":{"type":"integer"},"width":{"type":"number"},"height":{"type":"number"}}),vec!["window","width","height"]),
+        ("screenshot","Capture the main window or one of its views as a PNG",json!({"window":{"type":"integer"},"view":{"type":"integer"},
+            "max_side":{"type":"integer","minimum":SCREENSHOT_SIDES.0,"maximum":SCREENSHOT_SIDES.1,"default":SCREENSHOT_DEFAULT_SIDE}}),vec!["window"]),
         ("project","Project a model point in a view to window coordinates",json!({"view":{"type":"integer"},"at":{"type":"object","properties":{"x_nm":coordinate,"y_nm":coordinate},"required":["x_nm","y_nm"],"additionalProperties":false}}),vec!["view","at"]),
         ("move","Move the pointer through ordinary UI input",json!({"target":point}),vec!["target"]),
         ("click","Click through ordinary UI input",json!({"target":point,"button":button,"modifiers":keys}),vec!["target"]),
@@ -945,7 +977,12 @@ pub(super) fn catalog() -> Vec<Value> {
         ("scroll","Scroll at a named target or logical point",json!({"target":point,"delta_x":{"type":"number"},"delta_y":{"type":"number"},"modifiers":keys}),vec!["target","delta_x","delta_y"]),
     ].into_iter().map(|(name,title,mut properties,mut required)| {
         if matches!(name,"move"|"click"|"drag"|"key"|"text"|"scroll") { properties["window"]=json!({"type":"integer"});properties["layout"]=json!({"type":"integer"});required.push("window"); }
-        json!({"id":format!("ui.{name}"),"title":title,"summary":format!("{title}. Native live editor only. Input returns a ticket; poll ui.inspect until completed before sending more input. Coordinates are window-local logical points."),
+        let summary = if name == "screenshot" {
+            format!("{title}. Native live editor only; read-only. Window 0 only: detached editor windows are refused. Answers once the window has painted, with the PNG (longest side at most max_side pixels) and what it shows: the window rectangle in logical points, the display scale and, for a view, where model (0, 0) lies in the picture and its nm per pixel. MCP execute returns it as image content.")
+        } else {
+            format!("{title}. Native live editor only. Input returns a ticket; poll ui.inspect until completed before sending more input. Coordinates are window-local logical points.")
+        };
+        json!({"id":format!("ui.{name}"),"title":title,"summary":summary,
             "scope":"window","params":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})
     }).collect()
 }
