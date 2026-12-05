@@ -2024,8 +2024,7 @@ mod tests {
         setup["layers"].as_array_mut().unwrap().push(json!({
             "id": user_id,
             "name": "Assembly Notes",
-            "purpose": "user",
-            "visible": true
+            "purpose": "user"
         }));
         session.apply(crate::SET_BOARD_SETUP, &json!({"setup":setup,"expected_revision":session.revision()})).unwrap();
 

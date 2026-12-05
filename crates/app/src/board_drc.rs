@@ -659,7 +659,7 @@ mod tests {
             for _ in 0..2 {
                 let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(area), ..Default::default() }, |ui| {
                     pcbcraft_chrome::automation::begin(ui.ctx(), true);
-                    drc.show(ui, 7, area, revision, units::Unit::Millimeters);
+                    drc.show(ui, 7, area, revision, units::Unit::default());
                 });
                 output.textures_delta.clear();
                 y = pcbcraft_chrome::automation::targets(&ctx)
@@ -671,11 +671,11 @@ mod tests {
         };
         let baseline = row_y(&mut drc);
         assert!(drc.frame_obscured(true));
-        assert!(drc.status().unwrap_or_default().contains("No clear canvas"));
+        assert!(drc.status(Some(target), revision).contains("No clear canvas"));
         let obscured = row_y(&mut drc);
         assert!((obscured - baseline).abs() < 0.01, "finding row shifted from {baseline} to {obscured}");
         assert!(drc.frame_obscured(false));
-        assert!(drc.status().is_none());
+        assert!(!drc.status(Some(target), revision).contains("No clear canvas"));
         let cleared = row_y(&mut drc);
         assert!((cleared - baseline).abs() < 0.01, "finding row shifted after clear from {baseline} to {cleared}");
     }
@@ -685,9 +685,8 @@ mod tests {
     #[test]
     fn pad_only_finding_resolves_pad_stack_opposite_copper_and_omitted_layers() {
         use pcbcraft_engine::{
-            Project,
             board::{
-                definition::{CopperBinding, PadShape, RectPad},
+                definition::{CopperBinding, FootprintDefinition, PadShape, RectPad},
                 padstack::{CopperOverride, CopperSelector, LandGeometry, LayerFeature, OffsetLand, PadStack},
                 user_artwork::{Artwork, CopperOwner, LayerRef, LocalSide},
             },
@@ -696,127 +695,135 @@ mod tests {
 
         let mut session = Session::default();
         session.apply("project.new", &json!({"create_board":true})).unwrap();
-        session
-            .apply(pcbcraft_engine::PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":session.revision()}))
-            .unwrap();
-        let symbol = session.project().unwrap().symbols().last().unwrap().id();
-        let revision = session.revision();
-        session
-            .apply(
-                pcbcraft_engine::PLACE_FOOTPRINT,
-                &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0,"expected_revision":revision}),
-            )
-            .unwrap();
+        for (x_nm, definition) in [(0_i64, "resistor-0402"), (20_000_000_i64, "header-1x02-254")] {
+            session
+                .apply(pcbcraft_engine::PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":x_nm,"y_nm":0,"expected_revision":session.revision()}))
+                .unwrap();
+            let symbol = session.project().unwrap().symbols().last().unwrap().id();
+            let revision = session.revision();
+            session
+                .apply(
+                    pcbcraft_engine::PLACE_FOOTPRINT,
+                    &json!({"symbol":symbol,"definition":definition,"mapping":{"1":"1","2":"2"},"x_nm":x_nm,"y_nm":0,"expected_revision":revision}),
+                )
+                .unwrap();
+        }
         session
             .apply(
                 pcbcraft_engine::INITIALIZE_BOARD_SETUP,
                 &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}),
             )
             .unwrap();
-        let mut project = Project::clone(&session.snapshot().unwrap());
-        let fp_key = project.board.footprints()[0].key().unwrap();
-        let mut def = (**project.board.definitions.get(&fp_key).unwrap()).clone();
-        def.pads = vec![
-            RectPad {
-                number: "1".into(),
-                center: Point { x_nm: 0, y_nm: 0 },
-                width_nm: 200_000,
-                height_nm: 200_000,
-                rotation: 0,
-                shape: PadShape::Rectangle,
-                copper: CopperBinding::ComponentSide,
-                corner_radius_nm: 0,
-                drill_nm: None,
-                plated_slot: None,
-                machining: Vec::new(),
-                opposite_copper: None,
-                pad_stack: Some(PadStack {
-                    copper: vec![CopperOverride {
-                        layer: CopperSelector::Mounting,
-                        feature: LayerFeature::Shape {
-                            land: OffsetLand {
-                                geometry: LandGeometry {
-                                    width_nm: 2_000_000,
-                                    height_nm: 1_000_000,
-                                    rotation: 0,
-                                    shape: PadShape::Rectangle,
-                                    corner_radius_nm: 0,
+        let mut docs = pcbcraft_engine::persistence::encode_documents(session.snapshot().unwrap()).unwrap();
+        for (path, bytes) in &mut docs {
+            if !path.starts_with("library/footprints/") {
+                continue;
+            }
+            let mut def: FootprintDefinition = serde_json::from_slice(bytes).unwrap();
+            if def.id == "resistor-0402" {
+                def.format = "pcbcraft-footprint/14".into();
+                def.pads = vec![
+                    RectPad {
+                        number: "1".into(),
+                        center: Point { x_nm: 0, y_nm: 0 },
+                        width_nm: 200_000,
+                        height_nm: 200_000,
+                        rotation: 0,
+                        shape: PadShape::Rectangle,
+                        copper: CopperBinding::ComponentSide,
+                        corner_radius_nm: 0,
+                        drill_nm: None,
+                        plated_slot: None,
+                        machining: Vec::new(),
+                        opposite_copper: None,
+                        pad_stack: Some(Box::new(PadStack {
+                            copper: vec![CopperOverride {
+                                layer: CopperSelector::Mounting,
+                                feature: LayerFeature::Shape {
+                                    land: OffsetLand {
+                                        geometry: LandGeometry {
+                                            width_nm: 2_000_000,
+                                            height_nm: 1_000_000,
+                                            rotation: 0,
+                                            shape: PadShape::Rectangle,
+                                            corner_radius_nm: 0,
+                                        },
+                                        offset: Point { x_nm: 3_000_000, y_nm: 0 },
+                                    },
                                 },
-                                offset: Point { x_nm: 3_000_000, y_nm: 0 },
-                            },
+                            }],
+                            ..PadStack::default()
+                        })),
+                        process: None,
+                    },
+                    RectPad {
+                        number: "2".into(),
+                        center: Point { x_nm: 10_000_000, y_nm: 0 },
+                        width_nm: 500_000,
+                        height_nm: 500_000,
+                        rotation: 0,
+                        shape: PadShape::Rectangle,
+                        copper: CopperBinding::AllCopper,
+                        corner_radius_nm: 0,
+                        drill_nm: Some(250_000),
+                        plated_slot: None,
+                        machining: Vec::new(),
+                        opposite_copper: Some(LandGeometry {
+                            width_nm: 3_000_000,
+                            height_nm: 2_000_000,
+                            rotation: 0,
+                            shape: PadShape::Rectangle,
+                            corner_radius_nm: 0,
+                        }),
+                        pad_stack: None,
+                        process: None,
+                    },
+                ];
+                def.layer_artwork.push(Artwork::Shape {
+                    layer: LayerRef::Copper { side: LocalSide::Mounting, owner: CopperOwner::Pad { number: "1".into() } },
+                    shape: Graphic {
+                        stroke_nm: 0,
+                        fill: Fill::Solid,
+                        geometry: Geometry::Rectangle {
+                            min: Point { x_nm: 4_000_000, y_nm: -500_000 },
+                            max: Point { x_nm: 7_000_000, y_nm: 500_000 },
                         },
-                    }],
-                    ..PadStack::default()
-                }),
-                process: None,
-            },
-            RectPad {
-                number: "2".into(),
-                center: Point { x_nm: 10_000_000, y_nm: 0 },
-                width_nm: 500_000,
-                height_nm: 500_000,
-                rotation: 0,
-                shape: PadShape::Rectangle,
-                copper: CopperBinding::AllCopper,
-                corner_radius_nm: 0,
-                drill_nm: Some(250_000),
-                plated_slot: None,
-                machining: Vec::new(),
-                opposite_copper: Some(LandGeometry {
-                    width_nm: 3_000_000,
-                    height_nm: 2_000_000,
-                    rotation: 0,
-                    shape: PadShape::Rectangle,
-                    corner_radius_nm: 0,
-                }),
-                pad_stack: None,
-                process: None,
-            },
-            RectPad {
-                number: "3".into(),
-                center: Point { x_nm: 20_000_000, y_nm: 0 },
-                width_nm: 500_000,
-                height_nm: 500_000,
-                rotation: 0,
-                shape: PadShape::Rectangle,
-                copper: CopperBinding::AllCopper,
-                corner_radius_nm: 0,
-                drill_nm: Some(250_000),
-                plated_slot: None,
-                machining: Vec::new(),
-                opposite_copper: None,
-                pad_stack: Some(PadStack {
+                    },
+                });
+                *bytes = serde_json::to_vec(&def).unwrap();
+            } else if def.id == "header-1x02-254" {
+                def.format = "pcbcraft-footprint/9".into();
+                def.pads[0].width_nm = 500_000;
+                def.pads[0].height_nm = 500_000;
+                def.pads[0].center = Point { x_nm: 0, y_nm: 0 };
+                def.pads[0].shape = PadShape::Rectangle;
+                def.pads[0].drill_nm = Some(250_000);
+                def.pads[0].pad_stack = Some(Box::new(PadStack {
                     copper: vec![CopperOverride { layer: CopperSelector::Opposite, feature: LayerFeature::Omitted }],
                     ..PadStack::default()
-                }),
-                process: None,
-            },
-        ];
-        def.layer_artwork.push(Artwork::Shape {
-            layer: LayerRef::Copper { side: LocalSide::Mounting, owner: CopperOwner::Pad { number: "1".into() } },
-            shape: Graphic {
-                stroke_nm: 0,
-                fill: Fill::Solid,
-                geometry: Geometry::Rectangle { min: Point { x_nm: 4_000_000, y_nm: -500_000 }, max: Point { x_nm: 7_000_000, y_nm: 500_000 } },
-            },
-        });
-        Arc::make_mut(&mut project.board).definitions.insert(fp_key, Arc::new(def));
-        session.open_snapshot(Arc::new(project));
+                }));
+                *bytes = serde_json::to_vec(&def).unwrap();
+            }
+        }
+        let project = pcbcraft_engine::persistence::decode_documents(&docs).unwrap();
+        session.open_snapshot(project);
         let target = session.project().unwrap().board_target().unwrap();
-        let fp_id = session.project().unwrap().board_view(target).unwrap().footprint_ids().next().unwrap();
+        let fps: Vec<_> = session.project().unwrap().board_view(target).unwrap().footprints().collect();
+        let fp1 = fps.iter().find(|f| f.definition == "resistor-0402").unwrap().id.clone();
+        let fp2 = fps.iter().find(|f| f.definition == "header-1x02-254").unwrap().id.clone();
         let source = session.design_check_job(&json!({"board": target.board})).unwrap().source().clone();
-        let finding = |pad: &str| pcbcraft_engine::board::drc::Violation {
+        let finding = |item: String| pcbcraft_engine::board::drc::Violation {
             kind: Kind::Clearance,
-            message: format!("Pad {pad}"),
+            message: item.clone(),
             at: Point { x_nm: 0, y_nm: 0 },
-            items: vec![format!("{fp_id}:{pad}")],
+            items: vec![item],
             nets: Vec::new(),
         };
         let mut drc = Drc::default();
-        drc.install_test_findings(source, vec![finding("1"), finding("2"), finding("3")]);
+        drc.install_test_findings(source, vec![finding(format!("{fp1}:1")), finding(format!("{fp1}:2")), finding(format!("{fp2}:1"))]);
 
-        // Pad 1: mounting pad_stack replacement at x=[2mm..4mm] + pad-owned copper artwork [4mm..7mm];
-        // the unrendered nominal [-0.1mm..0.1mm] rectangle must not be emitted.
+        // Pad 1 on resistor-0402: mounting pad_stack replacement at x=[2mm..4mm] + pad-owned
+        // copper artwork [4mm..7mm]; unrendered nominal [-0.1mm..0.1mm] must not be emitted.
         assert!(drc.focus_finding(&session, target, 0));
         let f1 = poll_inspection_to_completion(&mut drc, &session, target);
         let [min1, max1] = f1.bounds.expect("pad 1 bounds");
@@ -824,7 +831,7 @@ mod tests {
         assert_eq!(max1, Point { x_nm: 7_000_000, y_nm: 500_000 });
         assert_eq!(drc.selection.cues().count(), 2);
 
-        // Pad 2: TH pad gets both default mounting land and larger opposite_copper land (3mm x 2mm).
+        // Pad 2 on resistor-0402: TH pad gets default mounting land + larger opposite_copper land.
         assert!(drc.focus_finding(&session, target, 1));
         let f2 = poll_inspection_to_completion(&mut drc, &session, target);
         let [min2, max2] = f2.bounds.expect("pad 2 bounds");
@@ -832,7 +839,7 @@ mod tests {
         assert_eq!(max2, Point { x_nm: 11_500_000, y_nm: 1_000_000 });
         assert_eq!(drc.selection.cues().count(), 2);
 
-        // Pad 3: omitted opposite layer leaves only the inherited mounting land.
+        // Pad 1 on header-1x02-254 at x=20mm: omitted opposite layer leaves only mounting land.
         assert!(drc.focus_finding(&session, target, 2));
         let f3 = poll_inspection_to_completion(&mut drc, &session, target);
         let [min3, max3] = f3.bounds.expect("pad 3 bounds");

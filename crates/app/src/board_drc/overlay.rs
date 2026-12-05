@@ -899,7 +899,7 @@ mod tests {
         for i in 0..300_i64 {
             let a = Point { x_nm: i * 100_000, y_nm: 0 };
             let b = Point { x_nm: i * 100_000 + 50_000, y_nm: 100_000 };
-            selection.add(Cue::Track { from: a, to: b, width_nm: 100_000 }, [a, b], 50_000);
+            selection.add(Cue::Track([a, b]), [a, b], 50_000);
         }
         assert_eq!(selection.total_cues(), 300);
         selection.include([Point { x_nm: -50_000_000, y_nm: -50_000_000 }, Point { x_nm: 50_000_000, y_nm: 50_000_000 }], 0);
