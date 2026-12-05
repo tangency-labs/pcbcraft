@@ -160,10 +160,12 @@ wire end, plus `marked` and `expected_revision`. Both forms use the same edits
 as Q and the Capture tool. To mark or clear many at once, send `targets`, a
 list of 1 to 4096 such objects, instead of `target`; every listed target gets
 the same `marked` state. The list is checked as a whole before anything
-changes and is one revision and one Undo step. An unknown or malformed target,
-a wire end that is not dangling, or a target past the marker limit refuses the
-whole call with an error that starts `targets[N]` and the target's value, and
-the revision stays the same. A target
+changes and is one revision and one Undo step. An unknown or malformed target
+refuses the whole call with an error that starts `targets[N]` and the target's
+value, and the revision stays the same. With `marked: true`, so does a wire end
+that is not dangling or a target past the marker limit. Removing marks
+(`marked: false`) has no dangling-end requirement, so a list can clear retained
+marks whose wire end has since been connected. A target
 already in the requested state, or listed twice, is left unchanged, and a list
 that changes nothing is a no-op. `schematic.check_no_connects` returns a read-only,
 revision-qualified report even with `inspect:false`; its `markers`/`findings`

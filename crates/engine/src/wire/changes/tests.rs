@@ -79,3 +79,64 @@ fn inspected_reply_adds_wire_changes_and_refusals_change_nothing() {
     assert!(refused.is_err());
     assert_eq!(session.revision(), revision);
 }
+
+/// A grid point as a model point.
+fn grid(x: i64, y: i64) -> Point {
+    Point { x_nm: x * GRID_NM, y_nm: y * GRID_NM }
+}
+
+/// A route that leaves a line and comes back does not cover the gap, even when every corner
+/// and leg midpoint of a straight piece lies on it.
+#[test]
+fn a_piece_must_lie_wholly_on_the_old_route() {
+    let route = [grid(0, 0), grid(2, 0), grid(2, 1), grid(4, 1), grid(4, 0), grid(10, 0)];
+    assert!(!lies_on(&[grid(1, 0), grid(9, 0)], &route));
+    assert!(lies_on(&[grid(4, 0), grid(9, 0)], &route));
+    assert!(lies_on(&[grid(1, 0), grid(2, 0), grid(2, 1), grid(3, 1)], &route));
+    assert!(!lies_on(&[grid(1, 0)], &route));
+    assert!(!lies_on(&[grid(1, 0), grid(9, 0)], &[]));
+}
+
+/// Every wire that is new or differs from before appears in the reply with its current route.
+fn assert_reply_covers_every_change(before: &Project, after: &Project, changes: &Value) {
+    let reported: Vec<&Value> = changes["created"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(changes["changed"].as_array().unwrap())
+        .chain(changes["split"].as_array().unwrap().iter().flat_map(|split| split["into"].as_array().unwrap()))
+        .collect();
+    for wire in after.wires().iter() {
+        let route = json!(after.wire_path(wire));
+        let unchanged = before
+            .wires()
+            .iter()
+            .find(|old| old.ordinal() == wire.ordinal())
+            .is_some_and(|old| old.endpoints() == wire.endpoints() && json!(before.wire_path(old)) == route);
+        if !unchanged {
+            assert!(reported.iter().any(|piece| piece["wire"] == wire.id() && piece["route"] == route), "{} missing from {changes}", wire.id());
+        }
+    }
+}
+
+/// A branch drawn on a wire that healing then extends reports the kept wire with its current
+/// route, not only the new piece.
+#[test]
+fn a_kept_wire_extended_by_healing_is_reported_with_its_route() {
+    let mut session = empty();
+    draw(&mut session, point(0, 0), point(20, 0));
+    let start = session.snapshot().unwrap().wires()[0].endpoints()[0].inspect();
+    session
+        .execute_without_inspection(
+            DRAW_WIRE,
+            &json!({"from":point(-10, 0),"to":start,"bends":[],"auto_heal":false,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let before = session.snapshot().unwrap();
+    let bus = before.wires().iter().find(|wire| before.wire_path(wire).contains(&grid(20, 0))).unwrap().id();
+    let changes = draw(&mut session, json!({"wire":bus,"at":point(10, 0)}), point(10, 6));
+    let after = session.snapshot().unwrap();
+    let kept = after.wires().iter().find(|wire| wire.id() == bus).unwrap();
+    assert!(after.wire_path(kept).contains(&grid(-10, 0)), "healing extended the kept wire past its old route");
+    assert_reply_covers_every_change(&before, &after, &changes);
+}

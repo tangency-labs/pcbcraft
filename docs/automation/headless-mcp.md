@@ -313,7 +313,8 @@ pieces that replaced it in `into`, and `changed` and `removed` cover any other
 existing wire that healing altered or dropped. Created, split and changed wires
 come with their `route` points, so the next join can target the piece that
 covers its point without reading the project back. The first piece of a split
-wire keeps its ID.
+wire usually keeps its ID, but healing can merge it into a neighbouring wire
+and drop that ID, so use the IDs the reply returns.
 `schematic.place_symbol` also accepts an optional `rotation` of 0, 90, 180 or 270
 counterclockwise degrees, defaulting to 0.
 

@@ -39,25 +39,57 @@ pub struct WireChanges {
 }
 
 /// Whether `p` lies on the axis-aligned leg from `a` to `b`, ends included.
+#[cfg(test)]
 fn on_leg(p: Point, a: Point, b: Point) -> bool {
     (a.x_nm == b.x_nm && p.x_nm == a.x_nm && (a.y_nm.min(b.y_nm)..=a.y_nm.max(b.y_nm)).contains(&p.y_nm))
         || (a.y_nm == b.y_nm && p.y_nm == a.y_nm && (a.x_nm.min(b.x_nm)..=a.x_nm.max(b.x_nm)).contains(&p.x_nm))
 }
 
-/// Whether every corner of `piece` and the middle of each of its legs lie on `route`. Both are
+/// Whether the whole leg from `a` to `b` is covered by the collinear legs of `route`. The
+/// covering intervals are merged in order, so a route that leaves the line and comes back
+/// leaves a gap and the leg is not covered. A leg that is neither horizontal nor vertical is
+/// never covered, because routes are orthogonal.
+fn leg_covered(a: Point, b: Point, route: &[Point]) -> bool {
+    let horizontal = a.y_nm == b.y_nm;
+    if !horizontal && a.x_nm != b.x_nm {
+        return false;
+    }
+    // A point as (the line it is on, its position along that line).
+    let split = |p: Point| if horizontal { (p.y_nm, p.x_nm) } else { (p.x_nm, p.y_nm) };
+    let ((line, from), (_, to)) = (split(a), split(b));
+    let (lo, hi) = (from.min(to), from.max(to));
+    let mut spans: Vec<(i64, i64)> = route
+        .windows(2)
+        .filter_map(|leg| {
+            let ((l0, s0), (l1, s1)) = (split(leg[0]), split(leg[1]));
+            (l0 == line && l1 == line).then_some((s0.min(s1), s0.max(s1)))
+        })
+        .collect();
+    spans.sort_unstable();
+    let mut reached = None;
+    for (start, end) in spans {
+        match reached {
+            None if start <= lo && end >= lo => reached = Some(end),
+            Some(far) if start <= far => reached = Some(far.max(end)),
+            _ => {}
+        }
+    }
+    reached.is_some_and(|far| far >= hi)
+}
+
+/// Whether every leg of `piece` is wholly covered by `route` (see [`leg_covered`]). Both are
 /// orthogonal polylines, so this holds for each piece cut from the route. An empty route, from
-/// an endpoint that no longer resolves, contains nothing.
+/// an endpoint that no longer resolves, contains nothing, and neither does a one-point piece.
 fn lies_on(piece: &[Point], route: &[Point]) -> bool {
-    let on_route = |p: Point| route.windows(2).any(|leg| on_leg(p, leg[0], leg[1]));
-    !piece.is_empty()
-        && piece.iter().all(|&p| on_route(p))
-        && piece.windows(2).all(|leg| on_route(Point { x_nm: (leg[0].x_nm + leg[1].x_nm) / 2, y_nm: (leg[0].y_nm + leg[1].y_nm) / 2 }))
+    piece.len() >= 2 && piece.windows(2).all(|leg| leg_covered(leg[0], leg[1], route))
 }
 
 /// Compare the same sheet before and after one edit. `before` and `after` must be views of one
 /// sheet (see `Project::for_sheet`). An older wire whose endpoints and route are unchanged is not
-/// reported. A new wire lying on the old route of a changed wire counts as one of its pieces,
-/// not as created, so a T-join reports the split wire's old ID and the IDs that replaced it.
+/// reported. A new wire lying wholly on the old route of a changed wire counts as one of its
+/// pieces, not as created, so a T-join reports the split wire's old ID and the IDs that
+/// replaced it. Every new wire and every changed wire that still exists is reported with its
+/// current route; a changed wire keeping its ID is listed first in its own `into`.
 pub fn wire_changes(before: &Project, after: &Project) -> WireChanges {
     let routes = |project: &Project| -> BTreeMap<u64, _> {
         project.wires.iter().map(|wire| (wire.ordinal(), (wire.endpoints(), project.wire_path(wire)))).collect()
@@ -72,18 +104,20 @@ pub fn wire_changes(before: &Project, after: &Project) -> WireChanges {
         if kept.is_some_and(|(ends, path)| ends == endpoints && path == route) {
             continue;
         }
-        let pieces: Vec<u64> = new
+        // New wires on the old route are its pieces. A wire keeping this ID is always among them,
+        // with its current route, even when healing extended it past the old route.
+        let added: Vec<u64> = new
             .iter()
-            .filter(|(candidate, (_, path))| (**candidate == ordinal || !old.contains_key(candidate)) && lies_on(path, route))
+            .filter(|(candidate, (_, path))| !old.contains_key(candidate) && lies_on(path, route))
             .map(|(&candidate, _)| candidate)
             .collect();
-        match (kept.is_some(), pieces.as_slice()) {
-            (true, [only]) if *only == ordinal => changes.changed.push(piece(ordinal)),
-            (true, []) => changes.changed.push(piece(ordinal)),
-            (false, []) => changes.removed.push(id(ordinal)),
-            _ => {
-                pieces_of_older.extend(pieces.iter().copied());
-                changes.split.push(WireSplit { wire: id(ordinal), into: pieces.into_iter().map(piece).collect() });
+        match (kept.is_some(), added.is_empty()) {
+            (true, true) => changes.changed.push(piece(ordinal)),
+            (false, true) => changes.removed.push(id(ordinal)),
+            (kept, false) => {
+                pieces_of_older.extend(added.iter().copied());
+                let into = kept.then_some(ordinal).into_iter().chain(added).map(piece).collect();
+                changes.split.push(WireSplit { wire: id(ordinal), into });
             }
         }
     }
