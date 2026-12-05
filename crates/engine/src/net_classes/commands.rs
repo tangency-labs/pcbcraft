@@ -169,8 +169,8 @@ impl Session {
         if command != REMOVE {
             // Net classes live in project.json, which the board-size preflight does not cover.
             // Check the native writer's exact limits before publishing so a saved project always
-            // reopens.
-            crate::persistence::encode_documents(candidate.clone()).map_err(CommandError::InvalidParams)?;
+            // reopens, reusing the exact net-records proof refreshed above.
+            crate::persistence::check_documents_size(candidate.clone()).map_err(CommandError::InvalidParams)?;
         }
         self.publish_change(candidate, highest);
         Ok(())

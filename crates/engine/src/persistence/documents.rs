@@ -2124,6 +2124,19 @@ pub fn encode_documents(project: Arc<Project>) -> Result<Documents, String> {
     }
 }
 
+/// Preflight the native folder writer's exact limits on an already validated edit candidate.
+/// Reuses an exact retained net-records proof instead of revalidating unchanged net records,
+/// while falling back to full registry validation when no proof is present.
+pub(crate) fn check_documents_size(project: Arc<Project>) -> Result<(), String> {
+    let mut encoder = DocumentsEncoder::new(project);
+    encoder.registry_check = RegistryCheck::ReuseProof;
+    loop {
+        if encoder.step(256)?.is_some() {
+            return Ok(());
+        }
+    }
+}
+
 /// Native capacity available to pair rows in one already encodable folder representation.
 /// Changing whether there are pairs changes the native headers and requires a fresh probe.
 #[derive(Clone, Copy, Debug)]
@@ -2153,7 +2166,7 @@ impl PairDocumentProbe {
         let home = project.instances_document_path().unwrap_or_else(|| ENTRY_POINT.into());
         let has_pairs = project.net_registry.has_pairs();
         let mut encoder = DocumentsEncoder::new(project);
-        encoder.pair_capacity_only = true;
+        encoder.registry_check = RegistryCheck::RequireProof;
         Self { home, has_pairs, row_bytes, encoder, finished: None }
     }
 
@@ -2242,6 +2255,25 @@ struct ProjectHeaderFacts {
     marker_count: usize,
 }
 
+/// How `DocumentsEncoder` validates the net registry before writing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RegistryCheck {
+    /// Ordinary Save always runs full metered net-registry validation.
+    Full,
+    /// Pair capacity probes require an exact retained records proof and refuse unproven inputs.
+    RequireProof,
+    /// Preflight size checks for already-validated edits reuse an exact retained records proof
+    /// and fall back to full validation when no proof is present.
+    ReuseProof,
+}
+
+impl RegistryCheck {
+    /// Whether this preflight may reuse an exact retained net-records proof instead of revalidating.
+    fn reuses_proof(self, project: &Project) -> bool {
+        self == Self::ReuseProof && !project.net_registry.records.is_empty() && project.net_registry.require_records_proof(project).is_ok()
+    }
+}
+
 /// Incremental split-document writer. Each step bounds work by editable records so browser
 /// downloads can yield between frames, without constructing a legacy monolithic document.
 pub struct DocumentsEncoder {
@@ -2264,7 +2296,7 @@ pub struct DocumentsEncoder {
     membership_index: usize,
     use_compact_memberships: bool,
     size_limit_exceeded: bool,
-    pair_capacity_only: bool,
+    registry_check: RegistryCheck,
     header: ProjectHeaderFacts,
     sheet_has_parent_pin: bool,
     sheet_wire_index: BTreeMap<u64, usize>,
@@ -2317,7 +2349,7 @@ impl DocumentsEncoder {
             membership_index: 0,
             use_compact_memberships,
             size_limit_exceeded: false,
-            pair_capacity_only: false,
+            registry_check: RegistryCheck::Full,
             header: ProjectHeaderFacts::default(),
             sheet_has_parent_pin: false,
             sheet_wire_index: BTreeMap::new(),
@@ -2343,11 +2375,11 @@ impl DocumentsEncoder {
         match self.step_records(records, MAX_DOCUMENT_BYTES) {
             Err(_) if self.size_limit_exceeded && !self.use_compact_memberships && !self.project.part_group_memberships.is_empty() => {
                 let project = self.project.clone();
-                let pair_capacity_only = self.pair_capacity_only;
+                let registry_check = self.registry_check;
                 let work_done = self.work_done;
                 *self = Self::new(project);
                 self.work_done = work_done;
-                self.pair_capacity_only = pair_capacity_only;
+                self.registry_check = registry_check;
                 self.use_compact_memberships = true;
                 Ok(None)
             }
@@ -2457,7 +2489,11 @@ impl DocumentsEncoder {
                 36 => {
                     let p = &self.project;
                     if self.profile_validation.step(&p.assembly_profiles, &p.board.assembly_profiles)? {
-                        if !self.pair_capacity_only && p.has_sheet_occurrences() && !p.net_registry.records.is_empty() {
+                        if self.registry_check != RegistryCheck::RequireProof
+                            && !self.registry_check.reuses_proof(p)
+                            && p.has_sheet_occurrences()
+                            && !p.net_registry.records.is_empty()
+                        {
                             let records = p.occurrence_instances();
                             Project::clone(p).install_sheet_instances(records.clone())?;
                             self.instance_records = Some(records);
@@ -2486,11 +2522,11 @@ impl DocumentsEncoder {
                         let records = p.occurrence_instances();
                         Project::clone(p).install_sheet_instances(records.clone())?;
                         self.instance_records = Some(records);
-                        if self.pair_capacity_only {
+                        if self.registry_check == RegistryCheck::RequireProof {
                             // The pair job already checked its relationship rows and registry size in batches.
                             // The immutable records proof replaces a second topology/intent validation.
                             p.net_registry.require_records_proof(p)?;
-                        } else if !p.net_registry.records.is_empty() || p.net_registry.has_pairs() {
+                        } else if !self.registry_check.reuses_proof(p) && (!p.net_registry.records.is_empty() || p.net_registry.has_pairs()) {
                             // Validate a registry adopted by this save in metered steps; phase 39 returns here.
                             self.phase = 39;
                             continue;
