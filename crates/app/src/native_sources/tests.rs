@@ -299,6 +299,7 @@ fn desktop_native_part_relocation_and_offline_handoff() {
         load_desktop_source(&mut h, &original);
         h.key_press(egui::Key::A);
         h.run();
+        click(&mut h, "Generic parts");
         click(&mut h, "Native Parts Demo");
         click(&mut h, "Generic resistor");
         if package_before_placement {

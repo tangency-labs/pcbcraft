@@ -251,8 +251,12 @@ opaque. For the semantic command path, see [DC voltage drop](../pcb/voltage-drop
 
 The Parts Catalog uses `catalog:search` in both presentations. A result
 uses `catalog:item:KIND:[LIBRARY,ID,REVISION]`, where the address after
-`KIND:` is a JSON array and `KIND` is `part` or `symbol`. For example,
-`catalog:item:part:["parts-demo","resistor",1]` selects that exact revision.
+`KIND:` is a JSON array and `KIND` is `part`, `symbol` or `manufacturer`. For
+example, `catalog:item:part:["parts-demo","resistor",1]` selects that exact
+revision, and `catalog:item:manufacturer:["parts-demo","test-resistor-100m",1]`
+selects that manufacturer part row. When a manufacturer part is listed,
+`catalog:rows:manufacturer` and `catalog:rows:generic` switch between MPN rows
+and generic part rows.
 Rows outside the visible results are absent.
 
 Open `catalog:package` or `catalog:manufacturer` before discovering their
@@ -266,7 +270,11 @@ schematic point for the final click. The expanded catalog also exposes
 
 Choose the library filter with `catalog:library:all` or
 `catalog:library:library:LIBRARY_ID`. If the library list is shown as a dropdown,
-open `catalog:library` first. The docked panel exposes `catalog:collapse`,
+open `catalog:library` first. Choose a category with `catalog:category:all`,
+`catalog:category:named:NAME` or `catalog:category:uncategorized`; open
+`catalog:category` first when categories are shown as a dropdown. A category
+with no rows in the current presentation has no handle unless it is the current
+choice. The docked panel exposes `catalog:collapse`,
 `catalog:expand`, `catalog:close`, and `catalog:position`. After opening
 Position, choose `catalog:position:float`, `left`, or `right` under that
 prefix. When density choices are visible, use `catalog:density:small`,
