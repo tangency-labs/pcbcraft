@@ -655,10 +655,13 @@ replaces the board's complete list of exact circular records in the open project
 Save the project separately to write those changes to disk. Boards containing
 arcs support viewing and navigation in PCB Layout when they have no saved
 teardrop intents; a board containing both displays an unsupported-geometry
-notice. The shared clearance query and DRC check arcs on their copper layers,
-and board clipboard commands, `pcb.transform_arc_tracks`, and `pcb.move_items`
-without selected footprints support arcs. Canvas editing, default fabrication
-exports and recipes that select copper layers remain unavailable on arc boards.
+notice. The shared clearance query and DRC check arcs on their copper layers.
+Board clipboard commands and `pcb.transform_arc_tracks` support arcs; a
+clipboard selection may include footprints, but a fragment cannot combine arcs
+with pinned non-plated holes, plated slots or device supply ranges.
+`pcb.move_items` supports arcs only when no footprint is selected. Canvas
+editing, default fabrication exports and recipes that select copper layers
+remain unavailable on arc boards.
 See [circular copper records](pcb/circular-copper-records.md) for these
 commands and their limits. Undo or remove the records to resume ordinary PCB
 editing.
