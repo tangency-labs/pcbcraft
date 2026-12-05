@@ -1,0 +1,183 @@
+//! Assembly variants from Analyze > Reports: create, rename and delete a board's named builds,
+//! and choose per part whether a build fits it, through the engine's variant commands. Every
+//! edit is one undo step and leaves the Base DNP flags alone.
+use crate::{Dialog, PcbApp};
+use pcbcraft_chrome::{
+    controls,
+    library_workspace::{self as tables, ColumnSort, TableEntry},
+    properties, shell,
+    workspace::{RibbonTool, ToolIcon},
+};
+use pcbcraft_engine::{CREATE_VARIANT, DELETE_VARIANT, RENAME_VARIANT, SET_VARIANT_POPULATION, schematic::fields::new_id};
+use serde_json::{Map, Value, json};
+use std::collections::BTreeSet;
+
+/// The tool's description, which is also its accessible name.
+pub(super) const VARIANTS_DESCRIPTION: &str = "Create assembly variants and choose the parts each one fits";
+
+/// Dialog state. The variant choice, name box, sort and selection never touch the project.
+#[derive(Debug, Default)]
+pub(super) struct Table {
+    variant: String,
+    name: String,
+    sort: ColumnSort,
+    selected: BTreeSet<String>,
+    anchor: Option<String>,
+    error: Option<String>,
+}
+
+/// A fitted choice as the table shows it.
+fn fitted(value: bool) -> &'static str {
+    if value { "Fitted" } else { "Not fitted" }
+}
+
+impl PcbApp {
+    /// Whether the Variants table can open: a board exists and variants can be edited now.
+    pub(super) fn variants_enabled(&self) -> bool {
+        self.bom_board().is_some() && self.session.available(CREATE_VARIANT)
+    }
+
+    /// The Variants tool of the PCB Analyze tab, matching the schematic ribbon's.
+    pub(super) fn variants_tool(&self) -> RibbonTool<'static> {
+        RibbonTool {
+            icon: ToolIcon::Bom,
+            label: "Variants",
+            description: VARIANTS_DESCRIPTION,
+            shortcut: "",
+            enabled: self.variants_enabled(),
+            active: false,
+            menu_check: None,
+        }
+    }
+
+    /// Open the table on the board a BOM describes.
+    pub(super) fn open_variants(&mut self) {
+        if self.bom_board().is_some() {
+            self.dialog = Dialog::Variants(Box::default());
+        }
+    }
+
+    /// Run one variant edit at the current revision; a refusal stays in the dialog.
+    fn edit_variant(&mut self, error: &mut Option<String>, command: &str, mut params: Value) -> bool {
+        params["expected_revision"] = json!(self.session.revision());
+        self.run(command, &params);
+        *error = self.message.take();
+        error.is_none()
+    }
+
+    /// Draw the table: one row per part with its Base and variant population, and the edits.
+    pub(super) fn variants_dialog(&mut self, ctx: &egui::Context, mut table: Box<Table>) {
+        let (Some(project), Some(board)) = (self.session.snapshot(), self.bom_board()) else { return };
+        let variants: Vec<_> = project.assembly_variants().iter().filter(|variant| variant.board == board.board).collect();
+        if !variants.iter().any(|variant| variant.id.to_string() == table.variant) {
+            table.variant = variants.first().map(|variant| variant.id.to_string()).unwrap_or_default();
+        }
+        let variant = variants.iter().find(|variant| variant.id.to_string() == table.variant).copied();
+        let rows = project.component_rows();
+        let mut shown: Vec<_> = rows
+            .iter()
+            .filter_map(|row| {
+                let part = project.components().find(|part| part.id() == row.component)?;
+                let base = fitted(!part.metadata.attributes.do_not_populate);
+                let choice = variant.map_or("", |variant| variant.choice(part).map_or("Base", fitted));
+                Some((row, [row.reference.clone(), row.value.clone(), base.to_owned(), choice.to_owned()]))
+            })
+            .collect();
+        table.sort.apply(&mut shown, |(_, cells), column| cells.get(column).map_or("", String::as_str));
+        table.selected.retain(|key| shown.iter().any(|(row, _)| &row.component == key));
+        let entries: Vec<TableEntry> = shown
+            .iter()
+            .map(|(row, cells)| TableEntry {
+                key: row.component.clone(),
+                cells: cells.to_vec(),
+                selected: table.selected.contains(&row.component),
+                branch: None,
+                nested: false,
+            })
+            .collect();
+        let stale = variant.map(|variant| variant.stale(&project)).unwrap_or_default();
+        let options: Vec<(String, String)> = variants.iter().map(|variant| (variant.id.to_string(), variant.name.clone())).collect();
+        let options: Vec<(&str, String)> = options.iter().map(|(id, name)| (id.as_str(), name.clone())).collect();
+        let named = !table.name.trim().is_empty();
+        let (mut create, mut rename, mut delete, mut clear, mut close) = (false, false, false, false, false);
+        let (mut population, mut clicked) = (None, None);
+        let closing = shell::dialog_width(ctx, "variants", "Assembly variants", 720., |ui| {
+            if options.is_empty() {
+                ui.label("This board has no variants yet. Every export uses Base.");
+            } else {
+                properties::choice(ui, "Variant", "variants_choice", &mut table.variant, &options);
+            }
+            ui.horizontal(|ui| {
+                let label = ui.label("Variant name");
+                controls::text(ui, &mut table.name).labelled_by(label.id);
+            });
+            ui.horizontal(|ui| {
+                create = controls::enabled_button(ui, named, "Create variant").clicked();
+                rename = controls::enabled_button(ui, named && variant.is_some(), "Rename variant").clicked();
+                delete = controls::enabled_button(ui, variant.is_some(), "Delete variant").clicked();
+            });
+            if let Some(index) = tables::sortable_table(
+                ui,
+                "variants_table",
+                &["Reference", "Value", "Base", "This variant"],
+                &mut table.sort,
+                &entries,
+                "No components",
+                320.,
+            ) {
+                clicked = Some((index, ui.input(|i| i.modifiers)));
+            }
+            ui.horizontal(|ui| {
+                let enabled = variant.is_some() && !table.selected.is_empty();
+                for (label, value) in [("Mark fitted", json!(true)), ("Mark not fitted", json!(false)), ("Follow Base", Value::Null)] {
+                    if controls::enabled_button(ui, enabled, label).clicked() {
+                        population = Some(value);
+                    }
+                }
+            });
+            if !stale.is_empty() {
+                ui.label(shell::error(format!(
+                    "Choices for removed parts: {}. The variant cannot be exported until they are cleared.",
+                    stale.join(", ")
+                )));
+                clear = controls::button(ui, "Clear removed parts").clicked();
+            }
+            if let Some(error) = &table.error {
+                ui.label(shell::error(error));
+            }
+            close = controls::named_button(ui, true, "Close", crate::dialog_target!("variants", "close")).clicked();
+        });
+        if let Some((index, modifiers)) = clicked {
+            let keys: Vec<&str> = shown.iter().map(|(row, _)| row.component.as_str()).collect();
+            crate::component_table::click(&mut table.selected, &mut table.anchor, &keys, index, modifiers);
+        }
+        let name = table.name.trim().to_owned();
+        if create {
+            match new_id() {
+                Ok(id) if self.edit_variant(&mut table.error, CREATE_VARIANT, json!({"board": board.board, "variant": id, "name": name})) => {
+                    table.variant = id;
+                    table.name.clear();
+                }
+                Ok(_) => {}
+                Err(error) => table.error = Some(error),
+            }
+        }
+        if rename && self.edit_variant(&mut table.error, RENAME_VARIANT, json!({"variant": table.variant, "name": name})) {
+            table.name.clear();
+        }
+        if delete && self.edit_variant(&mut table.error, DELETE_VARIANT, json!({"variant": table.variant})) {
+            table.variant.clear();
+        }
+        if let Some(value) = population {
+            let changes: Map<String, Value> = table.selected.iter().map(|component| (component.clone(), value.clone())).collect();
+            self.edit_variant(&mut table.error, SET_VARIANT_POPULATION, json!({"variant": table.variant, "population": changes}));
+        }
+        if clear {
+            let changes: Map<String, Value> = stale.into_iter().map(|component| (component, Value::Null)).collect();
+            self.edit_variant(&mut table.error, SET_VARIANT_POPULATION, json!({"variant": table.variant, "population": changes}));
+        }
+        if !close && !closing {
+            self.dialog = Dialog::Variants(table);
+        }
+    }
+}

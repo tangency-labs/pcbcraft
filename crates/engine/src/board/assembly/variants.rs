@@ -42,9 +42,14 @@ pub struct Variant {
 }
 
 impl Variant {
+    /// This build's own choice for `part`, or None when it follows Base.
+    pub fn choice(&self, part: &PartInstance) -> Option<bool> {
+        self.population.get(&part.ordinal).copied()
+    }
+
     /// Whether this build fits `part`: its own choice, else the part's Base attribute.
     pub fn fitted(&self, part: &PartInstance) -> bool {
-        self.population.get(&part.ordinal).copied().unwrap_or(!part.metadata.attributes.do_not_populate)
+        self.choice(part).unwrap_or(!part.metadata.attributes.do_not_populate)
     }
 
     /// Component IDs of choices whose part no longer exists in `project`, in ordinal order.
