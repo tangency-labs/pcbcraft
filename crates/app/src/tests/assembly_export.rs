@@ -323,6 +323,8 @@ fn bom_table_works_from_the_schematic_alone() {
     let lite = variants(&h)[0].id.to_string();
 
     live_click(&mut h, "toolbar:Reports:BOM");
+    live_click(&mut h, "dialog:bom:rows");
+    live_click(&mut h, "dialog:bom:rows:parts");
     live_click(&mut h, "dialog:bom:build");
     live_click(&mut h, &format!("dialog:bom:build:{lite}"));
     assert_eq!(h.query_all_by_label("DNP").count(), 2, "the DNP header and R2's cell");
@@ -339,4 +341,68 @@ fn bom_table_works_from_the_schematic_alone() {
     h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(name.clone().into()))).unwrap();
     h.run();
     assert!(h.query_by_label("Saved BOM file").is_some());
+}
+
+/// Every BOM column, DNP last, fits inside the dialog with the acceptance part's fields
+/// (manufacturer, MPN, datasheet, description and three custom fields): no heading runs past
+/// the dialog's content edge, where the table frame clips it.
+#[test]
+fn bom_table_columns_fit_the_dialog() {
+    let mut h = schematic_harness();
+    let symbol = h.state().session.project().unwrap().symbols()[0].id();
+    let field = |name: &str, value: &str| json!({"name": name, "value": value});
+    let fields = json!({
+        "manufacturer": field("Manufacturer", "Acme Resistors"),
+        "manufacturer_part_number": field("Manufacturer part number", "ACME-RC0603-10K"),
+        "datasheet": field("Datasheet", "https://example.com/acme-rc0603.pdf"),
+        "description": field("Description", "Resistor 10k 1% 0603 thick film"),
+        "0b6f6a0e-1c1d-4d55-9a51-5f7c2a000001": field("LCSC", "C99999"),
+        "0b6f6a0e-1c1d-4d55-9a51-5f7c2a000002": field("PPN", "PPN-000123"),
+        "0b6f6a0e-1c1d-4d55-9a51-5f7c2a000003": field("Technology", "thick-film"),
+    });
+    let attributes = json!({"do_not_populate":false,"exclude_from_bom":false,"exclude_from_board":false,"exclude_from_simulation":false,"exclude_from_position_files":false});
+    edit(&mut h, pcbcraft_engine::SET_SYMBOL_FIELDS, json!({"symbol":symbol,"metadata":{"fields":fields,"attributes":attributes}}));
+    click_tab(&mut h, "Analyze");
+    live_click(&mut h, "toolbar:Reports:BOM");
+    let content = h.get_by_label("Rows").rect();
+    for heading in ["Manufacturer", "MPN", "LCSC", "PPN", "Technology", "DNP"] {
+        let rect = h.get_by_role_and_label(egui::accesskit::Role::Button, heading).rect();
+        assert!(rect.right() <= content.right(), "the {heading} heading ends at {} past the content edge {}", rect.right(), content.right());
+    }
+}
+
+/// Closing and reopening the BOM table keeps its Rows, Format and Build choices for the
+/// session; a Build whose variant was deleted falls back to Base.
+#[test]
+fn bom_table_remembers_its_choices_when_reopened() {
+    let mut h = schematic_harness();
+    click_tab(&mut h, "Analyze");
+    live_click(&mut h, "toolbar:Reports:Variants");
+    variant_name(&mut h, "Lite");
+    click(&mut h, "Create variant");
+    live_click(&mut h, "dialog:variants:close");
+    let lite = variants(&h)[0].id.to_string();
+
+    live_click(&mut h, "toolbar:Reports:BOM");
+    live_click(&mut h, "dialog:bom:build");
+    live_click(&mut h, &format!("dialog:bom:build:{lite}"));
+    live_click(&mut h, "dialog:bom:rows");
+    live_click(&mut h, "dialog:bom:rows:grouped");
+    live_click(&mut h, "dialog:bom:format");
+    live_click(&mut h, "dialog:bom:format:xlsx");
+    live_click(&mut h, "dialog:bom:close");
+    assert!(matches!(h.state().dialog, Dialog::None), "{:?}", h.state().dialog);
+
+    let choice = |h: &Harness<'_, PcbApp>, label: &str| h.get_by_role_and_label(egui::accesskit::Role::ComboBox, label).value();
+    live_click(&mut h, "toolbar:Reports:BOM");
+    assert_eq!(choice(&h, "Rows").as_deref(), Some("Grouped"));
+    assert!(h.query_by_label("R1,R2").is_some(), "the rows stay grouped");
+    assert_eq!(choice(&h, "Format").as_deref(), Some("Excel (XLSX)"));
+    assert_eq!(choice(&h, "Build").as_deref(), Some("Lite"));
+    live_click(&mut h, "dialog:bom:close");
+
+    edit(&mut h, pcbcraft_engine::DELETE_VARIANT, json!({"variant":lite}));
+    live_click(&mut h, "toolbar:Reports:BOM");
+    assert_eq!(choice(&h, "Build").as_deref(), Some("Base"), "a deleted variant falls back to Base");
+    assert_eq!((choice(&h, "Rows").as_deref(), choice(&h, "Format").as_deref()), (Some("Grouped"), Some("Excel (XLSX)")));
 }
