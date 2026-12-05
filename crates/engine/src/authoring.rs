@@ -1646,6 +1646,10 @@ impl Item {
         if self.reference_font.is_some() {
             self.reference_offset = Some(transform.point(self.reference_offset.unwrap_or(crate::board::DEFAULT_REFERENCE_OFFSET))?);
         }
+        // An explicit label position moves with the body; an omitted one keeps following the body centre.
+        if let Some(position) = self.assembly_label.as_mut().and_then(|label| label.position.as_mut()) {
+            *position = transform.point(*position)?;
+        }
         for at in self.outline_cutouts.iter_mut().chain(&mut self.outline_segments).flatten() {
             *at = transform.point(*at)?;
         }
@@ -1842,6 +1846,33 @@ mod tests {
         assert_eq!(restored.outline_segments, before.outline_segments);
         assert_eq!(restored.mechanical_slots, before.mechanical_slots);
         assert_eq!(restored.layer_artwork, before.layer_artwork);
+    }
+
+    /// An explicit assembly label position moves with the body when the origin is rebased, an
+    /// omitted one stays omitted, and a move past the offset limit is refused before commit.
+    #[test]
+    fn set_origin_moves_an_explicit_assembly_label_position() {
+        let point = |x_nm, y_nm| Point { x_nm, y_nm };
+        let mut item = Item::new(Kind::Footprint).unwrap();
+        item.assembly_label = Some(footprint::AssemblyLabel { position: Some(point(3_000_000, -1_000_000)), rotation: Some(90), size: None });
+        item.format = item.footprint_format().into();
+        let mut session = Session::new(item.clone(), true).unwrap();
+        session.execute(0, Action::SetOrigin { at: point(2_000_000, 4_000_000) }).unwrap();
+        let label = session.snapshot().assembly_label.unwrap();
+        assert_eq!(label.position, Some(point(1_000_000, -5_000_000)), "the explicit position moves with the body");
+        assert_eq!(label.rotation, Some(90), "other settings are kept");
+
+        item.assembly_label = Some(footprint::AssemblyLabel { position: None, rotation: Some(90), size: None });
+        let mut session = Session::new(item.clone(), true).unwrap();
+        session.execute(0, Action::SetOrigin { at: point(2_000_000, 4_000_000) }).unwrap();
+        assert_eq!(session.snapshot().assembly_label.unwrap().position, None, "an omitted position keeps following the body centre");
+
+        item.assembly_label = Some(footprint::AssemblyLabel { position: Some(point(90_000_000, 0)), rotation: None, size: None });
+        let mut session = Session::new(item, true).unwrap();
+        let before = session.snapshot();
+        assert!(session.execute(0, Action::SetOrigin { at: point(-20_000_000, 0) }).is_err(), "the moved label would pass the offset limit");
+        assert_eq!(session.snapshot().assembly_label, before.assembly_label, "a refused move commits nothing");
+        assert_eq!(session.revision(), 0);
     }
 
     #[test]

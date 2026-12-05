@@ -877,7 +877,9 @@ impl FootprintDefinition {
     /// The centre of the footprint body: the bounding box of its fabrication graphics and artwork,
     /// including shapes on either fabrication layer, or of its pads, holes and non-plated slots
     /// when it has none, or the origin of an empty draft. Pads are bounded
-    /// by their copper contour, so rounded ends and corners of rotated pads are taken into account.
+    /// by the copper contour they have on the mounting face (a mounting-face override when they
+    /// have one, the base land otherwise, nothing when that copper is omitted), so rounded ends
+    /// and corners of rotated pads are taken into account.
     /// The result is clamped to the definition offset limit so defaults stay valid explicit values.
     pub fn body_centre(&self) -> Point {
         let corners = |center: Point, width: i64, height: i64, rotation: u16| {
@@ -914,9 +916,9 @@ impl FootprintDefinition {
         let body = if body.is_empty() {
             self.pads
                 .iter()
-                .flat_map(|pad| {
-                    let contour = pad.land().place(pad.center, &|point| point).contour();
-                    let [left, top, right, bottom] = contour.bounds().map(|bound| bound.round() as i64);
+                .filter_map(|pad| pad.mounting_land()?.place(pad.center, &|point| point))
+                .flat_map(|land| {
+                    let [left, top, right, bottom] = land.contour().bounds().map(|bound| bound.round() as i64);
                     [Point { x_nm: left, y_nm: top }, Point { x_nm: right, y_nm: bottom }]
                 })
                 .chain(self.non_plated_holes.iter().flat_map(|hole| corners(hole.center, hole.diameter_nm, hole.diameter_nm, 0)))

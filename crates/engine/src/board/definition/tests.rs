@@ -360,6 +360,39 @@ fn circular_pad_rotation_does_not_move_the_body_centre() {
     assert!(definition.body_centre().x_nm > 5_000_000, "a turned rectangle reaches further");
 }
 
+/// Without a fabrication body, a pad bounds the body by the copper it has on the mounting face:
+/// an offset override moves the bounds, a pad without one keeps its base land, and an omitted
+/// mounting-face land adds no bounds at all.
+#[test]
+fn mounting_face_copper_override_bounds_the_body() {
+    use crate::board::padstack::{CopperOverride, CopperSelector, LayerFeature, OffsetLand, PadStack};
+    let mut definition = (*basic_components("resistor-0402").unwrap()).clone();
+    definition.graphics.clear();
+    definition.artwork.clear();
+    let circle = RectPad {
+        center: Point { x_nm: 0, y_nm: 0 },
+        width_nm: 2_000_000,
+        height_nm: 2_000_000,
+        rotation: 0,
+        shape: PadShape::Circle,
+        corner_radius_nm: 0,
+        pad_stack: None,
+        ..definition.pads[0].clone()
+    };
+    definition.pads = vec![circle.clone(), RectPad { number: "2".into(), center: Point { x_nm: 10_000_000, y_nm: 0 }, ..circle }];
+    assert_eq!(definition.body_centre(), Point { x_nm: 5_000_000, y_nm: 0 }, "pads without an override keep their base-land bounds");
+    let mounting = |feature| Some(Box::new(PadStack { copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature }], ..PadStack::default() }));
+    // The override moves pad 2's copper 2 mm right: the body now spans -1 mm to 13 mm.
+    let moved = OffsetLand { geometry: definition.pads[1].land(), offset: Point { x_nm: 2_000_000, y_nm: 0 } };
+    definition.pads[1].pad_stack = mounting(LayerFeature::Shape { land: moved });
+    let centre = definition.body_centre();
+    assert!((centre.x_nm - 6_000_000).abs() <= 2 && centre.y_nm.abs() <= 2, "the overriding mounting-face copper bounds the body: {centre:?}");
+    // Omitting pad 2's mounting-face copper leaves only pad 1, centred on the origin.
+    definition.pads[1].pad_stack = mounting(LayerFeature::Omitted);
+    let centre = definition.body_centre();
+    assert!(centre.x_nm.abs() <= 2 && centre.y_nm.abs() <= 2, "an omitted land does not count its base land as copper: {centre:?}");
+}
+
 /// A rotated oval or rounded rectangle bounds the body by its rounded copper outline, not by the
 /// corners of its unrounded rectangle, so the default label sits on the copper's true centre.
 #[test]
