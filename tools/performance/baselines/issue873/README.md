@@ -37,7 +37,7 @@ One instrumented `K = 33` run (not retained) showed that the analytic
 crossing tracks: the analytic union also declined in 9 ms, and the balanced
 fallback's last pairwise union (241 + 241 loops in, 1,025 out) went to the general
 kernel and took 48–56 s, about 95% of the fill. Both analytic declines came from
-one check: `stitch` refused any result with 1,024 or more loops. The arrangement
+one check: `stitch` accepted at most 1,024 loops and refused the 1,025th. The arrangement
 already caps result pieces at 8,192 segments, and every loop has at least one
 piece, so that check limited nothing the piece limit and the work budget do not
 already bound.
