@@ -11926,6 +11926,11 @@
             ],
             "type": "object"
           },
+          "from_nm": {
+            "maximum": 987300000,
+            "minimum": 0,
+            "type": "integer"
+          },
           "layout": {
             "enum": [
               "spread",
@@ -12088,6 +12093,11 @@
               "pad"
             ],
             "type": "object"
+          },
+          "to_nm": {
+            "maximum": 987300000,
+            "minimum": 0,
+            "type": "integer"
           },
           "track": {
             "format": "uuid",

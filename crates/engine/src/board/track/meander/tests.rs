@@ -11,6 +11,8 @@ fn spec(add_nm: i64) -> Spec {
         chamfer_nm: None,
         amplitude_min_nm: None,
         amplitude_max_nm: 1_500_000,
+        from_nm: None,
+        to_nm: None,
         side: Side::Left,
         layout: Layout::Spread,
         add_nm,
@@ -111,6 +113,72 @@ fn bumps_rise_on_the_requested_side() {
     both.side = Side::Both;
     let points = plan(&both).unwrap().points;
     assert!(points.iter().any(|p| p.y_nm < 0) && points.iter().any(|p| p.y_nm > 0));
+}
+
+/// The side is taken looking from the segment's start point to its end point as drawn on screen,
+/// with y growing down: the documented example (0, 0) to (10 mm, 0) has left above the line
+/// (negative y). The same holds for the other three axis directions, and reversing a segment
+/// swaps the sides.
+#[test]
+fn side_is_relative_to_the_direction_from_start_to_end_on_screen() {
+    let far = 20_000_000;
+    // End point, then the screen direction (dx, dy) in which left bumps must rise.
+    let cases = [
+        (Point { x_nm: far, y_nm: 0 }, (0, -1)),  // rightward: left is up the screen
+        (Point { x_nm: -far, y_nm: 0 }, (0, 1)),  // leftward: left is down the screen
+        (Point { x_nm: 0, y_nm: far }, (1, 0)),   // downward: left is toward +x
+        (Point { x_nm: 0, y_nm: -far }, (-1, 0)), // upward: left is toward -x
+    ];
+    for (end, (lx, ly)) in cases {
+        for (side, sign) in [(Side::Left, 1), (Side::Right, -1)] {
+            let mut spec = spec(2_000_000);
+            (spec.end, spec.side) = (end, side);
+            let points = plan(&spec).unwrap().points;
+            let offsets: Vec<i64> = points.iter().map(|p| sign * (p.x_nm * lx + p.y_nm * ly)).collect();
+            assert!(offsets.iter().all(|&o| o >= 0) && offsets.iter().any(|&o| o > 0), "{side:?} toward {end:?}: {points:?}");
+        }
+    }
+}
+
+/// `from_nm` and `to_nm` keep every bump inside the range along the segment; the one-pitch
+/// lead-in still applies at the segment's ends, and the length is still reached.
+#[test]
+fn bumps_stay_within_the_requested_range() {
+    for layout in [Layout::Spread, Layout::Packed] {
+        let mut ranged = spec(2_000_000);
+        (ranged.from_nm, ranged.to_nm, ranged.layout) = (Some(2_000_000), Some(9_000_000), layout);
+        let meander = plan(&ranged).unwrap();
+        assert!((meander.added_nm - 2_000_000.).abs() <= 1., "{layout:?}");
+        let off_line: Vec<i64> = meander.points.iter().filter(|p| p.y_nm != 0).map(|p| p.x_nm).collect();
+        assert!(off_line.iter().all(|x| (2_000_000..=9_000_000).contains(x)), "{layout:?}: {off_line:?}");
+        let bases: Vec<i64> = meander.points[1..meander.points.len() - 1].iter().map(|p| p.x_nm).collect();
+        assert!(bases.iter().all(|x| (2_000_000..=9_000_000).contains(x)), "{layout:?}: the bump bases stay in range too");
+    }
+    // A range reaching the segment's ends keeps the lead-in of one pitch (400000 nm).
+    let mut whole = spec(2_000_000);
+    (whole.from_nm, whole.to_nm) = (Some(0), Some(20_000_000));
+    let points = plan(&whole).unwrap().points;
+    assert!(points[1..points.len() - 1].iter().all(|p| (400_000..=19_600_000).contains(&p.x_nm)));
+    assert_eq!(points, plan(&spec(2_000_000)).unwrap().points, "the full range is the default");
+}
+
+/// A negative, empty, inverted or overlong range is refused, and one too short for a bump or
+/// too short for the length names the range.
+#[test]
+fn refuses_a_bad_or_too_small_range() {
+    for (from, to) in [(Some(-1), None), (Some(5_000_000), Some(5_000_000)), (Some(6_000_000), Some(5_000_000)), (None, Some(20_000_001))] {
+        let mut bad = spec(1_000_000);
+        (bad.from_nm, bad.to_nm) = (from, to);
+        assert!(plan(&bad).unwrap_err().contains("0 <= from_nm < to_nm"), "{from:?} {to:?}");
+    }
+    let mut tight = spec(1_000_000);
+    (tight.from_nm, tight.to_nm) = (Some(5_000_000), Some(6_000_000));
+    let error = plan(&tight).unwrap_err();
+    assert!(error.contains("leaves 1000000 nm for bumps"), "{error}");
+    let mut full = spec(20_000_000);
+    (full.from_nm, full.to_nm) = (Some(5_000_000), Some(10_000_000));
+    let error = plan(&full).unwrap_err();
+    assert!(error.contains("the range holds at most"), "{error}");
 }
 
 /// A segment too short for one bump, an addition beyond the segment's capacity, one smaller

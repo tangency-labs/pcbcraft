@@ -15,8 +15,12 @@
 use crate::schematic::Point;
 use serde::{Deserialize, Serialize};
 
-/// Which side of the segment the bumps rise on, looking from the segment's start to its end
-/// on the board seen from the top, with board `y` growing down the screen.
+/// Which side of the segment the bumps rise on, looking along the segment from its start point
+/// to its end point as drawn on screen, board seen from the top, with `y` growing down.
+///
+/// A segment from (0, 0) to (10 mm, 0) runs left to right across the screen, so `Left` bumps
+/// rise toward negative `y` (up the screen) and `Right` bumps toward positive `y`. Swapping the
+/// segment's start and end swaps the two sides.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Side {
@@ -69,6 +73,11 @@ pub struct Spec {
     pub amplitude_min_nm: Option<i64>,
     /// Largest bump height.
     pub amplitude_max_nm: i64,
+    /// Distance along the segment from its start before which no bump may begin; `None` is 0.
+    pub from_nm: Option<i64>,
+    /// Distance along the segment from its start after which no bump may end; `None` is the
+    /// segment's end.
+    pub to_nm: Option<i64>,
     pub side: Side,
     pub layout: Layout,
     /// Centerline length to add.
@@ -111,6 +120,12 @@ fn corner_loss(chamfer: f64) -> f64 {
 /// Plan equal bumps that add `add_nm` within the amplitude limits, keeping at least one pitch
 /// of straight track at each end of the segment.
 ///
+/// With `from_nm` or `to_nm`, every bump lies between those distances along the segment,
+/// measured from its start; the one-pitch lead-in still applies at the segment's own ends, so
+/// the usable stretch is from the larger of `from_nm` and one pitch to the smaller of `to_nm`
+/// and the length less one pitch. A range that is negative, empty, inverted or past the
+/// segment's end is refused.
+///
 /// [`Layout::Spread`] takes the most bumps the segment holds whose amplitude still reaches the
 /// minimum, which is the lowest amplitude that reaches the length, and spaces them evenly with
 /// equal gaps (half gaps beyond the lead-in at the ends). [`Layout::Packed`] takes the fewest
@@ -150,27 +165,47 @@ pub fn plan(spec: &Spec) -> Result<Meander, String> {
     }
     let (dx, dy) = ((spec.end.x_nm - spec.start.x_nm) as f64, (spec.end.y_nm - spec.start.y_nm) as f64);
     let length = dx.hypot(dy);
-    // One pitch of straight track at each end, then (2n - 1) leg pitches and two corner cuts.
-    let window = length - 2. * pitch as f64;
+    let (from, to) = (spec.from_nm.unwrap_or(0), spec.to_nm.map_or(length, |to| to as f64));
+    if from < 0 || to <= from as f64 || to > length.ceil() {
+        return Err(format!(
+            "from_nm and to_nm must satisfy 0 <= from_nm < to_nm <= the segment length, {length:.0} nm; they are {from} and {to:.0} nm"
+        ));
+    }
+    let ranged = spec.from_nm.is_some() || spec.to_nm.is_some();
+    // Bumps lie within [low, high]: the range, less one pitch of straight track at each end of
+    // the segment. Within it, n bumps need (2n - 1) leg pitches and two corner cuts.
+    let low = from.max(pitch);
+    let high = to.min(length - pitch as f64);
+    let window = high - low as f64;
     let by_length = ((window - 2. * chamfer as f64) / leg_pitch as f64 + 1.) / 2.;
     let by_points = spec.max_points.saturating_sub(2) / 8;
     let fit = if by_length >= 1. { (by_length.floor() as usize).min(by_points) } else { 0 };
     let span = |n: usize| (2 * n as i64 - 1) * leg_pitch + 2 * chamfer;
     if fit == 0 {
-        return Err(format!(
-            "the segment is {:.0} nm long; one bump needs at least {} nm with one pitch of straight track at each end",
-            length,
-            span(1) + 2 * pitch
-        ));
+        return Err(if ranged {
+            format!(
+                "from_nm {from} to {to:.0} nm leaves {:.0} nm for bumps on the {length:.0} nm segment, after one pitch of straight track at each segment end; one bump needs at least {} nm",
+                window.max(0.),
+                span(1)
+            )
+        } else {
+            format!(
+                "the segment is {:.0} nm long; one bump needs at least {} nm with one pitch of straight track at each end",
+                length,
+                span(1) + 2 * pitch
+            )
+        });
     }
     let (add, loss) = (spec.add_nm as f64, corner_loss(chamfer as f64));
     let most = bump_gain(spec.amplitude_max_nm as f64, chamfer as f64);
     let too_much = || {
         format!(
-            "the segment holds at most {fit} bumps, which add at most {:.0} nm at amplitude_max_nm {} nm; {} nm is needed. Raise amplitude_max_nm or tune a longer segment",
+            "the {} holds at most {fit} bumps, which add at most {:.0} nm at amplitude_max_nm {} nm; {} nm is needed. Raise amplitude_max_nm or tune a longer {}",
+            if ranged { "range" } else { "segment" },
             fit as f64 * most,
             spec.amplitude_max_nm,
-            spec.add_nm
+            spec.add_nm,
+            if ranged { "range" } else { "segment" }
         )
     };
     // The summed bump heights that add exactly `add` with `n` bumps.
@@ -220,11 +255,11 @@ pub fn plan(spec: &Spec) -> Result<Meander, String> {
     // Where each bump's base starts along the segment: packed in the middle, or spread with
     // equal whole-nanometre gaps, never tighter than the packed gap of one pitch.
     let base_width = leg_pitch + 2 * chamfer;
-    let packed = |bump: usize| ((length - span(bumps) as f64) / 2.).floor() as i64 + 2 * leg_pitch * bump as i64;
-    let gap = (length.floor() as i64 - 2 * pitch - bumps as i64 * base_width) / bumps as i64;
+    let packed = |bump: usize| low + ((window - span(bumps) as f64) / 2.).floor() as i64 + 2 * leg_pitch * bump as i64;
+    let gap = (high.floor() as i64 - low - bumps as i64 * base_width) / bumps as i64;
     let starts: Vec<i64> = (0..bumps)
         .map(|bump| match spec.layout {
-            Layout::Spread if gap >= pitch => pitch + gap / 2 + (base_width + gap) * bump as i64,
+            Layout::Spread if gap >= pitch => low + gap / 2 + (base_width + gap) * bump as i64,
             _ => packed(bump),
         })
         .collect();

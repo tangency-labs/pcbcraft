@@ -7,7 +7,10 @@
 //! within clearance of other copper or the board edge, and reports the result.
 use super::meander::{self, Layout, Side, Spec};
 use super::*;
-use crate::{board::route_length, nets::ClassTarget};
+use crate::{
+    board::{clearance, route_length},
+    nets::ClassTarget,
+};
 
 /// Replace one straight segment with a meander that adds a length or reaches a target
 /// routed length, in one undo step.
@@ -35,6 +38,36 @@ fn on_line(start: Point, end: Point, pair: &[Point]) -> bool {
 /// it (`clearance_rule` or `three_widths`); a tie reports the clearance rule.
 fn default_spacing(clearance_nm: i64, width_nm: i64) -> (i64, &'static str) {
     if 3 * width_nm > clearance_nm { (3 * width_nm, "three_widths") } else { (clearance_nm, "clearance_rule") }
+}
+
+/// Name a clearance-query object for a refusal by kind and net: `track <uuid>`, `via <uuid>`,
+/// `pad 3 of U2` (the footprint's reference, or its ID when the reference is empty or the
+/// footprint is not found), or the query's own name for other copper such as a net-tie bridge
+/// or a non-plated opening. Copper with a resolved net adds `(net GND)`; other copper adds
+/// `(no net)`, and mechanical openings add nothing.
+fn describe(view: BoardView<'_>, object: &clearance::Object) -> String {
+    let what = match object.kind {
+        clearance::ObjectKind::Track => format!("track {}", object.name),
+        clearance::ObjectKind::Via => format!("via {}", object.name),
+        clearance::ObjectKind::Pad => {
+            let (footprint, pad) = object.name.split_once(':').unwrap_or((&object.name, ""));
+            let reference = view.footprints().find(|f| f.id == footprint).map(|f| f.reference.to_string()).filter(|r| !r.is_empty());
+            format!("pad {pad} of {}", reference.as_deref().unwrap_or(footprint))
+        }
+        clearance::ObjectKind::Other if object.mechanical => return format!("opening {}", object.name),
+        clearance::ObjectKind::Other => format!("copper {}", object.name),
+    };
+    match &object.net {
+        Some(net) => format!("{what} (net {net})"),
+        None => format!("{what} (no net)"),
+    }
+}
+
+/// Phrase how close a bump comes to `what`: `overlap <what>` when the copper meets or
+/// crosses it (gap at or below zero), otherwise `come <gap> nm from <what>` with the real
+/// edge-to-edge gap rounded to whole nanometres.
+fn approach(gap_nm: f64, what: &str) -> String {
+    if gap_nm <= 0. { format!("overlap {what}") } else { format!("come {gap_nm:.0} nm from {what}") }
 }
 
 impl Session {
@@ -150,6 +183,8 @@ impl Session {
             chamfer_nm: params.get("chamfer_nm").map(|_| param(params, "chamfer_nm")).transpose()?,
             amplitude_min_nm: params.get("amplitude_min_nm").map(|_| param(params, "amplitude_min_nm")).transpose()?,
             amplitude_max_nm: param(params, "amplitude_max_nm")?,
+            from_nm: params.get("from_nm").map(|_| param(params, "from_nm")).transpose()?,
+            to_nm: params.get("to_nm").map(|_| param(params, "to_nm")).transpose()?,
             side,
             layout,
             add_nm: add,
@@ -166,19 +201,19 @@ impl Session {
         for pair in plan.points.windows(2).filter(|pair| !on_line(track.start, track.end, pair)) {
             let contour = PadContour::capsule(pair[0], pair[1], track.width_nm as f64 / 2.);
             for decision in query.probe(&contour, &[track.layer], Some(index))?.decisions {
-                let other = &query.objects()[decision.second].name;
+                let object = &query.objects()[decision.second];
                 if decision.conflicting_nets || decision.clearance_violation {
                     return Err(CommandError::InvalidParams(format!(
-                        "the meander would come {:.0} nm from {other}, inside the {} nm clearance; lower amplitude_max_nm, change side or tune another segment",
-                        decision.gap_nm.max(0.),
+                        "the meander would {}, inside the {} nm clearance; lower amplitude_max_nm, change side, set from_nm and to_nm or tune another segment",
+                        approach(decision.gap_nm, &describe(view, object)),
                         decision.clearance_nm
                     )));
                 }
-                let same_net = query.objects()[decision.second].intended_nets == nets;
+                let same_net = object.intended_nets == nets;
                 if same_net && !touching.contains(&decision.second) && decision.gap_nm < spacing as f64 {
                     return Err(CommandError::InvalidParams(format!(
-                        "the meander would come {:.0} nm from same-net {other}, inside the {spacing} nm spacing",
-                        decision.gap_nm.max(0.)
+                        "the meander would {}, inside the {spacing} nm spacing",
+                        approach(decision.gap_nm, &format!("same-net {}", describe(view, object)))
                     )));
                 }
             }
@@ -217,7 +252,10 @@ impl Session {
                 "chamfer_nm": plan.chamfer_nm,
                 "spacing_nm": spacing,
                 "spacing_from": spacing_from,
+                "segment": {"start": track.start, "end": track.end},
                 "segment_length_nm": track.length_nm(),
+                "from_nm": params.get("from_nm").cloned().unwrap_or(json!(0)),
+                "to_nm": params.get("to_nm").cloned().unwrap_or(json!(track.length_nm())),
                 "requested_added_nm": add,
                 "added_nm": added.round() as i64,
                 "error_nm": (added - add as f64).round() as i64,

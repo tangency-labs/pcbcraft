@@ -107,7 +107,7 @@ fn blocked_or_short_segments_are_refused() {
     let before = encode_documents(s.snapshot().unwrap()).unwrap();
     let revision = s.revision();
     let error = tune(&mut s, json!({"track":middle,"add_length_nm":3_000_000,"amplitude_max_nm":3_000_000,"side":away})).unwrap_err();
-    assert!(error.contains("clearance") && error.contains(&obstacle.to_string()), "{error}");
+    assert!(error.contains(&format!("overlap track {obstacle} (no net), inside the 200000 nm clearance")), "{error}");
     assert_eq!((s.revision(), encode_documents(s.snapshot().unwrap()).unwrap()), (revision, before));
 
     let short = view(&s).tracks().iter().find(|t| t.id != middle && (t.end == segment.start || t.start == segment.start)).unwrap().id;
@@ -133,4 +133,71 @@ fn the_default_spacing_is_the_larger_of_clearance_and_three_widths() {
         (report["spacing_nm"].clone(), report["spacing_from"].clone(), report["layout"].clone()),
         (json!(300_000), json!("spacing_nm"), json!("packed"))
     );
+}
+
+/// A bump that comes near another net's track without touching it is refused with the object's
+/// kind, net, the real edge-to-edge gap and the required clearance, not "0 nm".
+#[test]
+fn a_near_miss_reports_the_real_gap_and_the_clearance() {
+    let (mut s, _, _, _, middle, away) = tunable();
+    let request = json!({"track":middle,"add_length_nm":1_900_000,"amplitude_max_nm":1_600_000,"layout":"packed","side":away,"dry_run":true});
+    let amplitude = tune(&mut s, request.clone()).unwrap()["tune_track_length"]["amplitude_nm"]["max"].as_i64().unwrap();
+    let segment = view(&s).tracks().iter().find(|t| t.id == middle).cloned().unwrap();
+    // Bump top centerline at `amplitude`, so the copper gap is the offset less two half widths.
+    let offset = amplitude + DEFAULT_WIDTH_NM + 120_000;
+    let offset = if away == "right" { offset } else { -offset };
+    let beside = [segment.start, segment.end].map(|p| Point { x_nm: p.x_nm, y_nm: p.y_nm + offset });
+    route(&mut s, segment.layer, &beside).unwrap();
+    let obstacle = view(&s).tracks().iter().find(|t| t.start == beside[0]).unwrap().id;
+    let error = tune(&mut s, request).unwrap_err();
+    assert!(error.contains(&format!("come 120000 nm from track {obstacle} (no net), inside the 200000 nm clearance")), "{error}");
+}
+
+/// Left and right are seen looking from the segment's start point to its end point on screen,
+/// y down: on the fixture's horizontal segment, the side named `away` puts every new vertex
+/// below the line (larger y), away from the pads above it.
+#[test]
+fn the_named_side_holds_on_the_board() {
+    let (mut s, _, _, _, middle, away) = tunable();
+    let segment = view(&s).tracks().iter().find(|t| t.id == middle).cloned().unwrap();
+    assert_eq!(away, if segment.start.x_nm < segment.end.x_nm { "right" } else { "left" });
+    let reply = tune(&mut s, json!({"track":middle,"add_length_nm":2_000_000,"amplitude_max_nm":3_000_000,"side":away})).unwrap();
+    assert_eq!(reply["tune_track_length"]["segment"], json!({"start": segment.start, "end": segment.end}));
+    let added: Vec<Uuid> = serde_json::from_value(reply["tune_track_length"]["replace_track_path"]["added"].clone()).unwrap();
+    let tracks: Vec<_> = view(&s).tracks().iter().filter(|t| added.contains(&t.id)).cloned().collect();
+    assert!(tracks.iter().all(|t| t.start.y_nm >= segment.start.y_nm && t.end.y_nm >= segment.start.y_nm));
+    assert!(tracks.iter().any(|t| t.start.y_nm > segment.start.y_nm));
+}
+
+/// `from_nm` and `to_nm` steer the meander off a crowded stretch: copper beside the last 3/8
+/// of the segment blocks a full-length tuning, while a range over the first 9/16 succeeds and
+/// keeps every bump inside it. A range past the segment's end is refused.
+#[test]
+fn a_range_avoids_a_crowded_stretch() {
+    let (mut s, _, _, _, middle, away) = tunable();
+    let segment = view(&s).tracks().iter().find(|t| t.id == middle).cloned().unwrap();
+    let length = segment.length_nm();
+    let (sx, ex) = (segment.start.x_nm, segment.end.x_nm);
+    let at = |along: i64| sx + (ex - sx).signum() * along;
+    let offset = if away == "right" { 1_000_000 } else { -1_000_000 };
+    let y_nm = segment.start.y_nm + offset;
+    route(&mut s, segment.layer, &[Point { x_nm: at(length * 5 / 8), y_nm }, Point { x_nm: ex, y_nm }]).unwrap();
+    let request = json!({"track":middle,"add_length_nm":2_000_000,"amplitude_max_nm":3_000_000,"side":away});
+    let error = tune(&mut s, request.clone()).unwrap_err();
+    assert!(error.contains("overlap track"), "{error}");
+
+    let mut ranged = request.clone();
+    (ranged["from_nm"], ranged["to_nm"]) = (json!(0), json!(length * 9 / 16));
+    let reply = tune(&mut s, ranged).unwrap();
+    let report = &reply["tune_track_length"];
+    assert_eq!((report["from_nm"].clone(), report["to_nm"].clone()), (json!(0), json!(length * 9 / 16)));
+    assert!(report["error_nm"].as_i64().unwrap().abs() <= 1);
+    let added: Vec<Uuid> = serde_json::from_value(report["replace_track_path"]["added"].clone()).unwrap();
+    let bent: Vec<Point> =
+        view(&s).tracks().iter().filter(|t| added.contains(&t.id)).flat_map(|t| [t.start, t.end]).filter(|p| p.y_nm != segment.start.y_nm).collect();
+    assert!(!bent.is_empty() && bent.iter().all(|p| (p.x_nm - sx).abs() <= length * 9 / 16), "{bent:?}");
+
+    let (mut s, _, _, _, middle, _) = tunable();
+    let error = tune(&mut s, json!({"track":middle,"add_length_nm":2_000_000,"amplitude_max_nm":3_000_000,"to_nm":length + 10})).unwrap_err();
+    assert!(error.contains("0 <= from_nm < to_nm"), "{error}");
 }

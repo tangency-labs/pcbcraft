@@ -2866,6 +2866,18 @@ const CATALOG: &[Command] = &[
                 kind: ParamKind::RuleLength,
             },
             Param {
+                name: "from_nm",
+                required: false,
+                summary: "Distance along the segment from its start point before which no bump begins; omitted is 0",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "to_nm",
+                required: false,
+                summary: "Distance along the segment from its start point after which no bump ends, above from_nm; omitted is the segment's end",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
                 name: "spacing_nm",
                 required: false,
                 summary: "Edge-to-edge gap between parallel parts of the meander; omitted uses the larger of the clearance rule between the track's net and itself and three track widths",
@@ -2880,7 +2892,7 @@ const CATALOG: &[Command] = &[
             Param {
                 name: "side",
                 required: false,
-                summary: "Side bumps rise on, looking from the segment's start to its end from the top: left (default), right or both alternating",
+                summary: "Side bumps rise on, looking along the segment from its start point to its end point on screen (y down): left (default), right or both alternating, starting left. A segment drawn left to right has left above it",
                 kind: ParamKind::MeanderSide,
             },
             Param {
