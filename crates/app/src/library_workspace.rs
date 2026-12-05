@@ -395,7 +395,7 @@ impl PcbApp {
                                 ("Symbol", ToolIcon::Symbol, "New symbol", true),
                                 ("Footprint", ToolIcon::Footprint, "New footprint", true),
                                 ("Generic part", ToolIcon::Bom, "New generic part", true),
-                                ("3D model", ToolIcon::Shared("library"), "Import 3D model…", can_import_model),
+                                ("3D model", ToolIcon::Shared("box"), "Import 3D model…", can_import_model),
                             ],
                         ),
                         (
@@ -1042,6 +1042,7 @@ impl PcbApp {
                                         1 => ToolIcon::Symbol,
                                         2 => ToolIcon::Footprint,
                                         3 => ToolIcon::Bom,
+                                        5 => ToolIcon::Shared("box"),
                                         _ => ToolIcon::Shared("library"),
                                     },
                                     accessible: &format!("{label} in {name}"),
