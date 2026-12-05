@@ -499,7 +499,8 @@ fn subtree_paste_enforces_net_label_limit_per_sheet() {
     assert_eq!(target.project().unwrap().for_sheet(dest_main).unwrap().net_labels().len(), MAX_LABELS - 1);
 
     // Subtree adds 1 root label (reaching 256 on Main) and 1 child label on duplicated Power.
-    apply(&mut target, PASTE, paste(&target, &subtree, dest_main));
+    let subtree_params = paste(&target, &subtree, dest_main);
+    apply(&mut target, PASTE, subtree_params);
     let after = target.snapshot().unwrap();
     assert_eq!(after.for_sheet(dest_main).unwrap().net_labels().len(), MAX_LABELS);
     assert_eq!(after.for_sheet(filler).unwrap().net_labels().len(), MAX_LABELS);
