@@ -14077,6 +14077,16 @@
             ],
             "type": "integer"
           },
+          "shape": {
+            "enum": [
+              "input",
+              "output",
+              "bidirectional",
+              "tri_state",
+              "passive",
+              null
+            ]
+          },
           "sheet": {
             "format": "uuid",
             "type": "string"
@@ -15084,6 +15094,16 @@
               270
             ],
             "type": "integer"
+          },
+          "shape": {
+            "enum": [
+              "input",
+              "output",
+              "bidirectional",
+              "tri_state",
+              "passive",
+              null
+            ]
           },
           "sheet": {
             "format": "uuid",
