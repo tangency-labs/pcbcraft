@@ -212,11 +212,32 @@ fn named_fields_get_columns_and_cells_are_escaped() {
     let bom = file(&report, "-BOM.csv");
     let rows = lines(&bom);
     assert_eq!(rows[0], "Reference,Value,Footprint,Manufacturer,MPN,Datasheet,Description,Assembly note,supplier,DNP,Component ID,Quantity");
-    assert!(rows[1].starts_with(&format!("R1,10k,{R0402},,,https://example.com/r.pdf,\"Thick film, 1% \"\"precision\"\"\",=1+1,LCSC,,")), "{bom}");
+    assert!(rows[1].starts_with(&format!("R1,10k,{R0402},,,https://example.com/r.pdf,\"Thick film, 1% \"\"precision\"\"\",'=1+1,LCSC,,")), "{bom}");
     assert!(rows[2].starts_with(&format!("R2,10k,{R0402},,,,,,Digikey,,")), "{bom}");
     let grouped = file(&report, "-BOM_Grouped.csv");
     assert_eq!(lines(&grouped)[0], "References,Value,Footprint,Manufacturer,MPN,Datasheet,Description,Assembly note,supplier,Quantity");
     assert_eq!(lines(&grouped).len(), 5, "R1, R2 and R3 differ in their fields: {grouped}");
+}
+
+/// A cell a spreadsheet would read as a formula (CWE-1236) starts with a single quote; plain
+/// numbers, such as negative placement coordinates, are left as numbers.
+#[test]
+fn formula_like_cells_are_neutralized() {
+    for (text, written) in [
+        ("=1+1", "'=1+1"),
+        ("+SUM(A1)", "'+SUM(A1)"),
+        ("-1+2", "'-1+2"),
+        ("@cmd", "'@cmd"),
+        ("\tx", "'\tx"),
+        ("\rx", "\"'\rx\""),
+        ("=A1,B1", "\"'=A1,B1\""),
+        ("-5.0000", "-5.0000"),
+        ("+3", "+3"),
+        ("10k", "10k"),
+        ("", ""),
+    ] {
+        assert_eq!(super::cell(text), written, "{text:?}");
+    }
 }
 
 /// A custom field named like a fixed column gets its own header, as in the component table.

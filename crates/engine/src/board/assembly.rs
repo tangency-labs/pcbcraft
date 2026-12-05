@@ -9,8 +9,8 @@
 //! `viewed_from_top` frame of [`super::origin::Frame::place`]. Assembly profiles are not applied.
 //!
 //! Every file is UTF-8 CSV with CRLF line ends, RFC 4180 quoting (only cells holding a comma,
-//! a double quote or a line break are quoted) and rows in natural reference order. Cells are
-//! written as authored: a value that starts with `=` is not prefixed or altered.
+//! a double quote or a line break are quoted) and rows in natural reference order. A cell a
+//! spreadsheet would read as a formula gets a leading single quote (see [`cell`]).
 use super::{
     Footprint,
     assignment::Assignment,
@@ -293,8 +293,20 @@ fn csv(lines: impl Iterator<Item = String>) -> String {
 }
 
 /// RFC 4180: quote a cell that holds a comma, a double quote or a line break, doubling quotes.
+/// A cell a spreadsheet would read as a formula (it starts with `=`, `+`, `-`, `@`, a tab or a
+/// carriage return, CWE-1236) gets a leading single quote first. A plain decimal number, such
+/// as a negative coordinate, is not a formula and keeps its sign.
 fn cell(text: &str) -> Cow<'_, str> {
-    if text.contains([',', '"', '\r', '\n']) { format!("\"{}\"", text.replace('"', "\"\"")).into() } else { text.into() }
+    let text: Cow<'_, str> =
+        if text.starts_with(['=', '+', '-', '@', '\t', '\r']) && !is_number(text) { format!("'{text}").into() } else { text.into() };
+    if text.contains([',', '"', '\r', '\n']) { format!("\"{}\"", text.replace('"', "\"\"")).into() } else { text }
+}
+
+/// An optionally signed decimal number: digits with at most one interior decimal point.
+fn is_number(text: &str) -> bool {
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, "0"));
+    !whole.is_empty() && !fraction.is_empty() && (whole.bytes().chain(fraction.bytes())).all(|byte| byte.is_ascii_digit())
 }
 
 /// Order references by their letter prefix, then by the number they end with, so R2 precedes R10.

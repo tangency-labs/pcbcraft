@@ -58,9 +58,11 @@ counterclockwise. Assembly profiles are not applied.
 
 Files are UTF-8 without a byte-order mark, with CRLF line ends. A cell that holds a
 comma, a double quote or a line break is quoted, and its quotes are doubled (RFC 4180).
-Rows are in natural reference order, so `R2` comes before `R10`. Cells are written as
-authored: a value that starts with `=`, `+`, `-` or `@` is not altered, so a
-spreadsheet may read it as a formula.
+Rows are in natural reference order, so `R2` comes before `R10`. A cell that starts
+with `=`, `+`, `-`, `@`, a tab or a carriage return gets a leading single quote, so a
+spreadsheet shows it as text instead of running it as a formula (CWE-1236): an
+authored value `=1+1` is written `'=1+1`. A plain decimal number, such as the
+coordinate `-5.0000`, keeps its sign and is not prefixed.
 
 ## When the export is refused
 
