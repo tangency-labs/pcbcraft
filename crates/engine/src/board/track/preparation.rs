@@ -21,6 +21,7 @@ pub fn is_copper_edit(command: &str) -> bool {
             | ADD_VIA
             | MOVE_TRACKS
             | RESHAPE_TRACKS
+            | REPLACE_TRACK_PATH
             | SET_TRACK_WIDTH
             | SET_VIA_SIZE
             | DELETE_TRACKS
@@ -478,12 +479,14 @@ impl CopperEditJob {
     }
     /// Finish the existing path immediately after its own checks. Compound routes reach this
     /// only after replacement validation, avoiding an extra browser batch for ordinary edits.
-    /// For `MERGE_TRACKS`, run shared candidate validation and document-size checking here on
+    /// For `MERGE_TRACKS` and `REPLACE_TRACK_PATH`, run shared candidate validation and document-size checking here on
     /// the worker so committing on the editor thread only publishes the prepared snapshot.
+    /// `REPLACE_TRACK_PATH` is prepared the same way; its dry run keeps the report and drops
+    /// the candidate only after those checks pass.
     fn finish_prepared(&mut self) -> Result<(), CommandError> {
         let mut candidate = self.candidate.take();
         let mut prepared_highest = None;
-        if self.command == MERGE_TRACKS
+        if matches!(self.command, MERGE_TRACKS | REPLACE_TRACK_PATH)
             && let Some(project) = candidate.take()
         {
             let (prepared, highest) = Session::prepare_change_from_snapshot(
@@ -494,6 +497,11 @@ impl CopperEditJob {
             )?;
             candidate = Some(Arc::new(prepared));
             prepared_highest = Some(highest);
+        }
+        // A dry run passes the same transaction checks as an applied replacement, then
+        // publishes nothing: no revision, history or observer change.
+        if self.command == REPLACE_TRACK_PATH && self.params["dry_run"].as_bool() == Some(true) {
+            (candidate, prepared_highest) = (None, None);
         }
         let clearance_collisions =
             self.replacement_validation.as_mut().map_or_else(BTreeSet::new, replacements::Validation::take_clearance_collisions);
@@ -592,12 +600,13 @@ impl CopperEditJob {
                 if self.command == ADD_TRACKS {
                     self.displacements = replacements::Changes::from_params(&self.params)?;
                 }
-                let CandidateEdit { candidate, added, replacements } =
+                let CandidateEdit { candidate, added, replacements, report } =
                     edit_candidate(&self.context.source.snapshot, self.command, &self.params, self.displacements.as_ref())?;
                 self.added = added;
+                self.report = report;
                 self.replacement_origins = replacements;
                 self.candidate = candidate.map(Arc::new);
-                if matches!(self.command, ADD_TRACKS | ADD_VIA)
+                if matches!(self.command, ADD_TRACKS | ADD_VIA | REPLACE_TRACK_PATH)
                     && let Some(candidate) = &self.candidate
                 {
                     let view =
@@ -625,7 +634,7 @@ impl CopperEditJob {
                         command: self.command,
                         params: self.params.clone(),
                         class_rules: None,
-                        report: None,
+                        report: self.report.take(),
                     }));
                     return Ok(true);
                 }

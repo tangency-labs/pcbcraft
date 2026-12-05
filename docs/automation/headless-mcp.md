@@ -177,6 +177,37 @@ unchanged; otherwise the merge is one undo step. A report that would encode to m
 than 15 MiB is refused with `cap_exceeded` before anything changes, dry run or not, so
 the reply always fits the live editor's limit; merge fewer tracks at a time.
 
+`pcb.replace_track_path` replaces one connected run of track segments with a new
+path between the same two ends in one undo step, so a straight run can become a
+meander, or a run can be rerouted, without leaving the net open between a delete and
+an add. It takes optional `board`, the required `expected_revision`, `tracks` (unique UUIDs of
+one run, in any order), 2–256 ordered `points`, and optional `layer`, `width_nm` and
+`dry_run`. The run must lie on one copper layer, consecutive segments must share an
+exact end point, and it must not branch or close into a loop. The first and last
+`points` must be the run's two free ends exactly, in either order; there is no
+tolerance, since `pcb.add_tracks` joins its own segments at shared vertices. `layer`
+and `width_nm` default to the run's own; a run of mixed widths needs `width_nm`. The
+candidate removes the run first and then checks the new path as `pcb.add_tracks`
+does: copper that would join two different nets, or enter a footprint rule area that
+forbids tracks on that layer, is refused, and so is a locked segment in the run. Each
+refusal names the problem and leaves the board, revision and history unchanged. A
+board with arc tracks is refused with `unavailable`, as for other copper edits. The
+new path must also keep every contact the run had: each pad, other track or via
+that the run's copper touches must still touch the new path, on its layer and at
+its width, by the same contact test the connectivity uses. A narrower `width_nm` or
+another `layer` that would drop such a contact, leaving an airwire, is refused and the
+contact is named. A touched plated pad counts on whichever of its layers the new path
+uses, so a path moved to the back may keep the contact through the pad's back land. A
+board-authored net assignment (such as on imported routing) shared by every segment of
+the run is carried to the new segments; a run whose segments carry different
+assignments, or only some of which carry one, is refused. Zone fills are not checked here; refill and run the design check. The result is `revision` plus `replace_track_path`:
+`removed` (the run in chain order), `added` (the new track UUIDs in path order),
+`segments`, `layer`, `width_nm` and `dry_run`. With `dry_run` true the same checks
+run, including the transaction checks an applied edit passes, `added` is empty and
+nothing changes. The reply is the same with
+`inspect: false`, and an open editor prepares it off the editor thread like the other
+track edits.
+
 `pcb.add_via` places one standalone through via from `at`, with optional `via_diameter_nm` and
 `via_drill_nm`, in one undo step, refusing a second via at the same position, a pad
 that would join two nets, or a via inside a footprint rule area that forbids vias. `pcb.move_tracks` moves `tracks` and/or `vias` by `dx_nm` and
