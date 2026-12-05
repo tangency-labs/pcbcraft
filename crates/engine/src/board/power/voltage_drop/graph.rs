@@ -267,6 +267,12 @@ impl Topology {
         &self.builder.reasons
     }
 
+    /// Geometry names (`footprint:pad`) of the net's pads, in name order. A pad name
+    /// shared by several lands of one footprint is listed once.
+    pub(crate) fn pad_names(&self) -> Vec<String> {
+        self.raw_pads().into_keys().collect()
+    }
+
     /// Pad nodes by geometry name before compaction.
     fn raw_pads(&self) -> BTreeMap<String, usize> {
         self.builder.nodes.iter().filter_map(|(key, node)| if let NodeKey::Pad(name) = key { Some((name.clone(), *node)) } else { None }).collect()

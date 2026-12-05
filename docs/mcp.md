@@ -450,6 +450,15 @@ Parallel routes and pads joined through a pour are `ambiguous`, unrouted pads
 `not_connected`. The read-only report is identical headless and live and kept
 with `inspect: false`; see [Route length](pcb/route-length.md).
 
+`pcb.matching_group_report` evaluates a board's
+[length-matching groups](formats/matching-groups.md#evaluating-groups), or one
+`group`, against routed lengths: each member net's routed length between its
+two pads, the target (the longest member, or the reference), each member's
+deviation and whether it is within tolerance, and the group's `pass`, `fail` or
+`incomplete` status. Members that cannot be measured keep a status and reasons.
+The read-only report is identical headless and live and kept with
+`inspect: false`.
+
 ## MCP reference
 
 - <a name="command-api-version"></a>[Command API version](automation/command-api.md#command-api-version),

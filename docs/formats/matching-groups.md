@@ -2,11 +2,11 @@
 
 A matching group records that a set of nets on one board should have matched
 routed lengths: for example the six RGMII receive lines and their clock, with
-the clock as the reference and ±1 mm allowed. This is the first slice of
+the clock as the reference and ±1 mm allowed. This covers the first two slices of
 [#306](https://github.com/tangency-labs/pcbcraft/issues/306): authoring,
-storage and inspection. Nothing measures routed copper against a group yet, so
-a group is never reported as matched or mismatched, and DRC, the router and
-tuning do not read it. There is no editor panel; groups are authored through
+storage and inspection, and a read-only
+[evaluation against routed lengths](#evaluating-groups). DRC, the router and
+tuning do not read groups. There is no editor panel; groups are authored through
 the shared commands below, from headless or live MCP.
 
 ## The record
@@ -104,6 +104,74 @@ A malformed parameter shape is `invalid_params` without a reason. An unknown
 `group` or `board` is `not_found`, a 257th group on a board is `cap_exceeded`,
 and a stale `expected_revision` is `stale_revision`.
 
+## Evaluating groups
+
+`pcb.matching_group_report` compares each group with the routed copper. It is
+read-only: it changes no revision, history or saved bytes, works headless and
+in the live editor, is allowed in read-only sessions, and keeps its report with
+`inspect: false`.
+
+```json
+{"command": "pcb.matching_group_report", "params": {"board": "<board uuid>", "group": "<group uuid>"}}
+```
+
+Both parameters are optional. Without `group` every group on the board is
+evaluated; an unknown `group` is `not_found`. A board without groups reports an
+empty list.
+
+The reply carries `revision` and `matching_group_report` with `version` 1,
+`board`, `groups` and `conventions`. Each entry of `groups` has:
+
+| Field | Meaning |
+| --- | --- |
+| `group`, `name`, `tolerance`, `reference` | The stored group. |
+| `status` | `pass`, `fail` or `incomplete`; see below. |
+| `target` | `basis` (`longest_member` or `reference`) and `length_nm`, `null` when no member it depends on is measured. |
+| `spread_nm` | Longest minus shortest measured member, `null` when none is measured. |
+| `unmeasured` | Members without a length. |
+| `members` | One row per member, in stored order. |
+
+Each member row has `member`, `reference` (whether it is the reference),
+`net_name`, `status`, `reasons`, `pads`, `length_nm`, `with_vias_nm`, `stubs`,
+`deviation_nm` and `within_tolerance`.
+
+**Member length.** A net member is measured between the net's only two pads,
+exactly as [`pcb.measure_routes`](../pcb/route-length.md#report) measures
+`path`, with the same conventions for pad entry, arcs, junctions and stubs. The
+compared length is the routed track and arc `length_nm`; `with_vias_nm` adds
+the via barrels crossed and is reported but not compared. A member's `status`
+is `measured`, or one of:
+
+- `not_connected`: no routed copper joins the two pads, including a partly
+  routed net;
+- `ambiguous`: parallel copper or a zone pour makes the length not unique;
+- `unsupported`: the net has other than two pads, or the copper model refuses a
+  contact;
+- `unavailable`: the net is retired or ambiguous in the registry, has no board
+  counterpart, or a board update is pending.
+
+An unmeasured member has `reasons` and `null` lengths, deviation and verdict.
+
+**Target and deviation.** `deviation_nm` is the member's length minus the
+target.
+
+- `absolute`: the target is the longest measured member, so deviations are zero
+  or negative. A member further below the target than the tolerance is out
+  (`within_tolerance: false`), whether or not every member is measured. It is
+  within (`true`) only when every member is measured; otherwise its verdict is
+  `null`.
+- `relative_to_reference`: the target is the reference's length and deviations
+  are signed. Each measured member is within or out on its own. When the
+  reference is unmeasured, no member is judged.
+
+**Group status.** `fail` when any member is out of tolerance, `incomplete` when
+any member is unmeasured or cannot be judged and none is out, and `pass`
+otherwise. A group can fail while some members are unmeasured, because the
+measured members already exceed the tolerance.
+
+Each member net is measured once per request, even when several groups share
+it.
+
 ## Storage
 
 Groups are stored as the optional `matching_groups` array in the board's
@@ -119,9 +187,7 @@ dropping it. The reader applies the same rules as the commands, apart from
 
 ## Next steps
 
-Evaluation against routed lengths is the next slice. It needs the route-length
-measurement of [#948](https://github.com/tangency-labs/pcbcraft/issues/948) and
-will report each member's length, its deviation from the reference or the group
-spread, and pass or fail, read-only. Stored signal-path members (#909), DRC
-findings, tuning ([#85](https://github.com/tangency-labs/pcbcraft/issues/85)),
-pair classes and an editor panel are separate work.
+Stored signal-path members through series parts (#909), members measured
+between chosen pads of a branched net, DRC findings, tuning
+([#85](https://github.com/tangency-labs/pcbcraft/issues/85)), pair classes and
+an editor panel are separate work.

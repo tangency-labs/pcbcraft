@@ -3,14 +3,16 @@
 //!
 //! This is authored intent only. Members are persistent net UUIDs from the board's net
 //! registry, the identity differential pairs use; names and list positions are never
-//! identities. Nothing here measures routed copper or reports a group as matched; the
-//! routed-length evaluation is a later slice.
+//! identities. Authoring never measures routed copper; [`report`] evaluates the groups
+//! against routed lengths, read-only.
 
 use crate::{CommandError, Project, Session, nets::Registry, nets::State};
 use serde::{Deserialize, Serialize, de};
 use serde_json::{Value, json};
 use std::{fmt, marker::PhantomData, sync::Arc};
 use uuid::Uuid;
+
+pub mod report;
 
 /// Create one matching group on a board.
 pub const CREATE: &str = "matching_groups.create";

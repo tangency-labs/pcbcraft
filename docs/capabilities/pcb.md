@@ -272,8 +272,10 @@ is storage and inspection only, not pair authoring or routing.
 [Length-matching groups](../formats/matching-groups.md) record board-scoped sets of
 persistent nets with an optional reference member and an absolute or reference-relative
 tolerance, authored through shared headless/live MCP commands with Undo, dry runs and
-named refusals. They are saved in `board.json` without a format change and are not yet
-evaluated against routed lengths, checked by DRC or used by the router.
+named refusals. They are saved in `board.json` without a format change.
+`pcb.matching_group_report` evaluates them read-only against routed lengths: each
+member's length, the target, the deviation and pass/fail, with unmeasurable members
+named. DRC and the router do not use them yet.
 [Net-class assignments](../formats/net-class-assignments.md)
 can be authored through shared commands, with retained origins, split inheritance,
 merge conflicts and protected class removal. [Class-aware routing, clearance
