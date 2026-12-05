@@ -2,8 +2,10 @@
 //! Enumerate the profile's edges once and union only closed boundaries that actually meet.
 //! The profile is the one authoring checks: on a board whose footprints own outline paths, the
 //! authored drawings are resolved with those cutouts and segments before the edges are walked.
+//! Every part of that resolution is stepped, so a move never resolves the profile in one call.
 use super::{BoardView, CommandError, Contour, Outline, OutlineEdge, Uuid, courtyard};
 use crate::board::{
+    cutouts::ProfileSteps,
     drawing::Drawing,
     setup::LayerPurpose,
     teardrop::spatial::{Hit, Index, Search},
@@ -23,6 +25,7 @@ pub(in crate::board) struct MoveOutline {
     footprint: usize,
     path: usize,
     owned: Vec<Drawing>,
+    resolving: Option<Box<ProfileSteps>>,
     collected: bool,
     // The resolved profile replaces the board's drawings only when a footprint owns a path.
     profile: Option<Vec<Drawing>>,
@@ -50,19 +53,23 @@ impl MoveOutline {
     }
 
     /// Project one footprint-owned path, or pass one footprint that has none left. After the last
-    /// footprint, a board with such paths resolves the same profile as authoring in one decision:
-    /// the join and the cutout placement check are single calls into the geometry crate. A
-    /// profile that authoring cannot resolve refuses the move.
+    /// footprint, a board with such paths resolves the same profile as authoring, one bounded
+    /// [`ProfileSteps`] decision per call: copying the authored drawings, the join and the cutout
+    /// placement check are all stepped. A profile that authoring cannot resolve refuses the move.
     fn collect(&mut self, view: BoardView<'_>) -> Result<(), CommandError> {
         let board = &view.project().board;
         let Some(footprint) = board.footprints().get(self.footprint) else {
-            if !self.owned.is_empty() {
-                let mut profile = view.authored_outline();
-                view.resolve_profile(&mut profile, &self.owned).map_err(CommandError::InvalidParams)?;
-                self.owned = Vec::new();
-                self.profile = Some(profile);
+            match &mut self.resolving {
+                Some(steps) => {
+                    if let Some(profile) = steps.step(view, &self.layers).map_err(CommandError::InvalidParams)? {
+                        self.resolving = None;
+                        self.profile = Some(profile);
+                        self.collected = true;
+                    }
+                }
+                None if self.owned.is_empty() => self.collected = true,
+                None => self.resolving = Some(Box::new(ProfileSteps::new(std::mem::take(&mut self.owned)))),
             }
-            self.collected = true;
             return Ok(());
         };
         let path = self
@@ -82,7 +89,7 @@ impl MoveOutline {
         Ok(())
     }
 
-    /// At most sixteen footprint-path, edge, search-node, drawing or component decisions per unit.
+    /// At most sixteen footprint-path, profile, edge, search-node, drawing or component decisions per unit.
     pub(in crate::board) fn step(&mut self, view: BoardView<'_>) -> Result<Option<Outline>, CommandError> {
         for _ in 0..16 {
             #[cfg(test)]

@@ -2133,4 +2133,96 @@ mod regeneration {
         assert_eq!(view(&session).vias()[0].at, point(via.x_nm + dx, via.y_nm + dy));
         assert_eq!(view(&session).teardrops(), &[Record::from(intent)]);
     }
+
+    /// Resolving a profile with footprint-owned paths is stepped like the rest of a move. With a
+    /// 256-vertex opening on each footprint, every decision stays within its operation budget
+    /// and gives authoring's profile; a move yields many times inside the resolution, a cancel
+    /// there leaves the session unchanged, and the completed move resolves the profile once.
+    #[test]
+    fn move_steps_footprint_profile_resolution_and_cancels() {
+        use crate::board::{
+            cutouts::{PROFILE_OPS_PER_DECISION, PROFILE_WORK, ProfileSteps},
+            definition::USER_ARTWORK_FORMAT,
+            drc::MOVE_OUTLINE_STEPS,
+            setup::LayerPurpose,
+        };
+        use std::{f64::consts::TAU, sync::Arc};
+
+        let (mut session, intent) = checked_site();
+        let mut project = session.project().unwrap().clone();
+        let board = Arc::make_mut(&mut project.board);
+        let key = board.footprints()[0].key().unwrap();
+        let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+        definition.format = USER_ARTWORK_FORMAT.to_owned();
+        // A round opening inside the 4 mm square that the refusal test cuts, clear of every pad.
+        definition.outline_cutouts = vec![
+            (0..256)
+                .map(|i| {
+                    let angle = TAU * f64::from(i) / 256.;
+                    point(6_000_000 + (1_900_000. * angle.cos()).round() as i64, 18_000_000 + (1_900_000. * angle.sin()).round() as i64)
+                })
+                .collect(),
+        ];
+        session.open_snapshot(Arc::new(project));
+
+        let board = view(&session);
+        let owned: Vec<_> = board.footprint_outline().collect();
+        assert!(!owned.is_empty() && owned.iter().all(|path| path.closed && path.points.len() == 256));
+        let expected = board.profile_drawings().unwrap();
+        let layers: std::collections::BTreeSet<_> =
+            board.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Outline).map(|layer| layer.id).collect();
+        let mut steps = ProfileSteps::new(owned);
+        PROFILE_WORK.set(0);
+        let (mut decisions, mut total) = (0, 0);
+        let resolved = loop {
+            let profile = steps.step(board, &layers).unwrap();
+            let work = PROFILE_WORK.replace(0);
+            assert!(work <= PROFILE_OPS_PER_DECISION as u64);
+            decisions += 1;
+            total += work;
+            if let Some(profile) = profile {
+                break profile;
+            }
+        };
+        assert_eq!(resolved, expected);
+        assert!(decisions > 1024, "{decisions} decisions");
+
+        let before = session.snapshot().unwrap();
+        let revision = session.revision();
+        let history = (session.undo.len(), session.redo.len());
+        let params = json!({"tracks":[intent.track],"vias":[intent.via],"dx_nm":400_000,"dy_nm":200_000,"expected_revision":revision});
+        for cancel in [true, false] {
+            let mut job = session.prepare_copper_edit(MOVE_TRACKS, &params).unwrap();
+            MOVE_OUTLINE_STEPS.set(0);
+            PROFILE_WORK.set(0);
+            let (mut work, mut yields) = (0, 0);
+            for _ in 0..500_000 {
+                let regenerating = job.progress().stage == "Regenerating teardrops";
+                let done = job.step(if regenerating { 1 } else { 256 });
+                let (outline, profile) = (MOVE_OUTLINE_STEPS.replace(0), PROFILE_WORK.replace(0));
+                if regenerating {
+                    assert!(outline <= 16 && profile <= 16 * PROFILE_OPS_PER_DECISION as u64, "{outline} decisions, {profile} operations");
+                }
+                work += profile;
+                yields += usize::from(profile > 0 && !done);
+                if done || (cancel && work >= total / 2) {
+                    break;
+                }
+            }
+            if cancel {
+                assert!(work >= total / 2 && work < total);
+                assert!(job.take_result().unwrap().is_none());
+                drop(job);
+                assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+                assert_eq!(session.revision(), revision);
+                assert_eq!((session.undo.len(), session.redo.len()), history);
+            } else {
+                assert_eq!(work, total, "the move resolves the profile once");
+                assert!(yields > 64, "{yields} yields");
+                session.commit_copper_edit(job.take_result().unwrap().unwrap()).unwrap();
+            }
+        }
+        assert_eq!(session.revision(), revision + 1);
+        assert_eq!(view(&session).teardrops(), &[Record::from(intent)]);
+    }
 }
