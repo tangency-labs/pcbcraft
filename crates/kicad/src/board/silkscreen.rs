@@ -11,6 +11,96 @@ pub struct SilkPolygon {
     pub points: Vec<Point>,
 }
 
+/// Editable standalone text written with KiCad's regular stroke style.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SilkText {
+    pub content: String,
+    pub bottom: bool,
+    pub at: Point,
+    pub rotation_mdeg: u32,
+    pub height_nm: i64,
+    pub width_nm: i64,
+    pub thickness_nm: i64,
+    pub horizontal: i8,
+    pub vertical: i8,
+    pub mirrored: bool,
+}
+
+/// Preserve supported effects and give names to styling that would change the text.
+pub(super) fn text(node: &Node<'_>, bottom: bool) -> Result<SilkText, &'static str> {
+    text_with_content(node, bottom, usize::from(node.head() == Some("fp_text")), false)
+}
+
+/// A footprint property carries its value in the second position and may be hidden.
+pub(super) fn property_text(node: &Node<'_>) -> Result<SilkText, &'static str> {
+    text_with_content(node, false, 1, true)
+}
+
+/// Decode text layout, including the stored layout of a hidden footprint property.
+fn text_with_content(node: &Node<'_>, bottom: bool, content_index: usize, allow_hidden: bool) -> Result<SilkText, &'static str> {
+    let content = node.text(content_index).ok_or("missing text")?;
+    if content.trim().is_empty() || content.chars().count() > 128 || content.chars().any(char::is_control) {
+        return Err("empty, multiline, or over-limit text");
+    }
+    let footprint_field = node.head() == Some("fp_text") && matches!(content, "${REFERENCE}" | "${VALUE}");
+    if content.contains("${") && !footprint_field {
+        return Err("text variable expansion is unsupported");
+    }
+    if ["~{", "^{", "_{"].iter().any(|marker| content.contains(marker)) {
+        return Err("overbar, superscript, and subscript markup is unsupported");
+    }
+    let layer = unique(node, "layer")?.ok_or("missing text layer")?;
+    if layer.args().len() != 1 {
+        return Err("knockout text is unsupported");
+    }
+    let position = unique(node, "at")?.ok_or("missing text anchor")?;
+    let at = point(position).ok_or("invalid text anchor")?;
+    let rotation_mdeg = match position.args().len() {
+        2 => 0,
+        3 => {
+            let angle = position.number(2).ok_or("invalid text angle")?;
+            ((angle.rem_euclid(360.) * 1000.).round() as u32) % 360_000
+        }
+        _ => return Err("invalid text anchor"),
+    };
+    let effects = unique(node, "effects")?.ok_or("missing text effects")?;
+    let hidden = node.child("hide").is_some_and(|hide| hide.text(0) != Some("no"))
+        || node.args().iter().skip(content_index + 1).any(|part| part.word() == Some("hide"));
+    if (!allow_hidden && hidden)
+        || effects.args().iter().any(|entry| !matches!(entry.head(), Some("font" | "justify")) && !(allow_hidden && entry.word() == Some("hide")))
+    {
+        return Err("hidden text or unsupported text effects");
+    }
+    let font = unique(effects, "font")?.ok_or("missing font")?;
+    if font.args().iter().any(|entry| !matches!(entry.head(), Some("face" | "size" | "thickness")))
+        || optional_word(font, "face")?.is_some_and(|name| name != "KiCad Font")
+    {
+        return Err("custom fonts, bold, italic, and line spacing are unsupported");
+    }
+    let size = unique(font, "size")?.ok_or("missing text size")?;
+    if size.args().len() != 2 {
+        return Err("invalid text size");
+    }
+    let height_nm = size.number(0).and_then(nm).ok_or("invalid text height")?;
+    let width_nm = size.number(1).and_then(nm).ok_or("invalid text width")?;
+    let thickness_nm =
+        optional_word(font, "thickness")?.map(|v| v.parse().ok().and_then(nm)).unwrap_or(Some(height_nm / 6)).ok_or("invalid text thickness")?;
+    let (mut horizontal, mut vertical, mut mirrored) = (0, 0, false);
+    if let Some(justify) = unique(effects, "justify")? {
+        for word in justify.args() {
+            match word.word() {
+                Some("left") if horizontal == 0 => horizontal = -1,
+                Some("right") if horizontal == 0 => horizontal = 1,
+                Some("top") if vertical == 0 => vertical = -1,
+                Some("bottom") if vertical == 0 => vertical = 1,
+                Some("mirror") if !mirrored => mirrored = true,
+                _ => return Err("unknown or conflicting text justification"),
+            }
+        }
+    }
+    Ok(SilkText { content: content.to_owned(), bottom, at, rotation_mdeg, height_nm, width_nm, thickness_nm, horizontal, vertical, mirrored })
+}
+
 /// Board silk records are distinct from local footprint artwork.
 pub(super) fn face(node: &Node<'_>) -> Option<bool> {
     match node.child("layer")?.text(0)? {
@@ -31,6 +121,25 @@ pub(super) fn polygon(node: &Node<'_>, bottom: bool) -> Option<SilkPolygon> {
         None | Some("no" | "none") => false,
         _ => return None,
     };
+    let width = stroke_width(node, filled)?;
+    let stroke_nm = (width != 0).then_some(width);
+    let vertices = unique(node, "pts").ok()??;
+    if !(3..=2049).contains(&vertices.args().len()) {
+        return None;
+    }
+    let mut points = vertices
+        .args()
+        .iter()
+        .map(|item| if item.head() == Some("xy") && item.args().len() == 2 { point(item) } else { None })
+        .collect::<Option<Vec<_>>>()?;
+    if points.first() == points.last() {
+        points.pop();
+    }
+    (3..=2048).contains(&points.len()).then_some(SilkPolygon { bottom, filled, stroke_nm, points })
+}
+
+/// Read a supported solid outline, including a fill with no outline stroke.
+pub(super) fn stroke_width(node: &Node<'_>, filled: bool) -> Option<i64> {
     let stroke = unique(node, "stroke").ok()?;
     let legacy_width = unique(node, "width").ok()?;
     if stroke.is_some() && legacy_width.is_some() {
@@ -45,29 +154,16 @@ pub(super) fn polygon(node: &Node<'_>, bottom: bool) -> Option<SilkPolygon> {
         }
         None => legacy_width,
     };
-    let stroke_nm = match width {
+    match width {
         Some(width) if width.args().len() == 1 => {
             let value = nm(width.number(0)?)?;
             match value {
-                0 if filled => None,
+                0 if filled => Some(0),
                 1.. => Some(value),
-                _ => return None,
+                _ => None,
             }
         }
-        None if filled => None,
-        _ => return None,
-    };
-    let vertices = unique(node, "pts").ok()??;
-    if !(3..=2049).contains(&vertices.args().len()) {
-        return None;
+        None if filled => Some(0),
+        _ => None,
     }
-    let mut points = vertices
-        .args()
-        .iter()
-        .map(|item| if item.head() == Some("xy") && item.args().len() == 2 { point(item) } else { None })
-        .collect::<Option<Vec<_>>>()?;
-    if points.first() == points.last() {
-        points.pop();
-    }
-    (3..=2048).contains(&points.len()).then_some(SilkPolygon { bottom, filled, stroke_nm, points })
 }
