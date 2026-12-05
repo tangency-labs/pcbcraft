@@ -44,8 +44,8 @@ A variant export names its files `<project>-<variant>-BOM.csv` and so on.
 ## Which parts are listed
 
 A multi-unit part is one part. A part assigned a package but not yet placed on the
-board is in the BOM, and with no board every part of the schematic is. The component
-attributes decide the rest:
+board is in the BOM, and with no board so is every schematic part not excluded from
+the board. The component attributes decide the rest:
 
 | Attribute | Per-part BOM | Grouped BOM | Placement file |
 | --- | --- | --- | --- |
@@ -86,15 +86,22 @@ counterclockwise. Assembly profiles are not applied.
 
 ## File format
 
-Files are UTF-8 without a byte-order mark, with CRLF line ends. A cell that holds a
-comma, a double quote or a line break is quoted, and its quotes are doubled (RFC 4180).
 Rows are in natural reference order: every number in a reference compares as a
 number, so `R2` comes before `R10`, `R1A` sits between `R1` and `R2`, and `R1A2`
-comes before `R1A10`. A cell that starts
-with `=`, `+`, `-`, `@`, a tab or a carriage return gets a leading single quote, so a
-spreadsheet shows it as text instead of running it as a formula (CWE-1236): an
-authored value `=1+1` is written `'=1+1`. A plain decimal number, such as the
-coordinate `-5.0000` or `-.5`, keeps its sign and is not prefixed.
+comes before `R1A10`. Each format writes its cells this way:
+
+| Format | Encoding and line ends | Quoting | Formula guard |
+| --- | --- | --- | --- |
+| CSV (the ZIP's files and **Export file**) | UTF-8 without a byte-order mark, CRLF | A cell with a comma, a double quote or a line break is quoted and its quotes doubled (RFC 4180) | Yes |
+| TSV | UTF-8 without a byte-order mark, CRLF; no cell holds a tab or a line break | A cell with a double quote is quoted and its quotes doubled, as Excel writes TSV | Yes |
+| HTML | UTF-8, LF | `&`, `<`, `>` and `"` are escaped | No: a browser runs no formulas |
+| XLSX | Binary workbook | Cells are text, quantities are numbers | No: a text cell is never a formula |
+
+The formula guard gives a cell that starts with `=`, `+`, `-`, `@`, a tab or a
+carriage return a leading single quote, so a spreadsheet shows it as text instead of
+running it as a formula (CWE-1236): an authored value `=1+1` is written `'=1+1`. A
+plain decimal number, such as the coordinate `-5.0000` or `-.5`, keeps its sign and is not
+prefixed.
 
 ## Assembly variants
 
@@ -114,8 +121,8 @@ variant** or **Rename variant**, or **Delete variant**. Select rows (Shift and
 Ctrl/Command select several) and choose **Mark fitted**, **Mark not fitted** or
 **Follow Base**. Each of these that changes the project is one undo step.
 
-In the BOM table, choose the variant as the **Build**; Base is chosen when the table
-opens. In a variant's table and files, a part the variant does not fit is handled as a
+In the BOM table, choose the variant as the **Build**. Base is chosen the first time the
+table opens; reopened in the same session, the table keeps the build chosen last. In a variant's table and files, a part the variant does not fit is handled as a
 do-not-populate part in the table above: marked in the per-part BOM, left out of
 the grouped BOM and the placement file. A part it fits is exported as fitted, even
 when Base marks it do not populate.

@@ -99,12 +99,14 @@ impl Session {
 
 impl Grid {
     /// Tab-separated lines with CRLF ends. Fields refuse control characters, so no cell holds a
-    /// tab or a line break and nothing is quoted; formula-like cells are guarded as in CSV.
+    /// tab or a line break; formula-like cells are guarded as in CSV, and a cell with a double
+    /// quote is quoted with its quotes doubled, as Excel writes TSV, so importers keep the quotes.
     fn tsv(&self) -> String {
-        std::iter::once(&self.header)
-            .chain(&self.rows)
-            .map(|row| row.iter().map(|text| guard(text)).collect::<Vec<_>>().join("\t") + "\r\n")
-            .collect()
+        let cell = |text: &str| {
+            let text = guard(text);
+            if text.contains('"') { format!("\"{}\"", text.replace('"', "\"\"")) } else { text.into_owned() }
+        };
+        std::iter::once(&self.header).chain(&self.rows).map(|row| row.iter().map(|text| cell(text)).collect::<Vec<_>>().join("\t") + "\r\n").collect()
     }
 
     /// A standalone HTML page holding the table, every cell escaped.
