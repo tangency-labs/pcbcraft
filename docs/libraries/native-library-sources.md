@@ -658,7 +658,7 @@ engine to read a path.
 | --- | --- |
 | `library.load_source` | `source` is a personal portable ID; `documents` maps supported relative paths to file text. Returns source inspection. |
 | `library.list_sources` | No parameters. Returns source identities, trusted `builtin` status, licenses, counts and file/conflict diagnostics. |
-| `library.search` | Optional `query` and `kind` (`symbol`, `footprint`, `category` or `part`). Returns current unambiguous items, their exact keys, formats, provenance and content digests. |
+| `library.search` | Optional `query` and `kind` (`symbol`, `footprint`, `category`, `part`, `manufacturer_part` or `model`). Returns current unambiguous items, their exact keys, formats, provenance and content digests. |
 | `library.remove_source` | `source`. Removes an external catalog source without changing pinned definitions; bundled sources are read-only. Use `app.library_source` in the live editor to also forget a personal registration. |
 | `library.read_symbol` | Either `library`, `definition` and `definition_revision`, or a placed `symbol` ID. Returns one symbol definition's pins, drawings and default fields; see [reading a symbol definition](#reading-a-symbol-definition). |
 | `library.prepare_model_import` | Destination `documents`, model `metadata` and `step_base64`. Returns a validated model record and its asset identity without writing; headless only. See [importing a 3D model](#importing-a-3d-model). |
@@ -667,10 +667,11 @@ Part search also matches authored description and keyword text, but not link
 labels or URLs; see [descriptive metadata](part-schema.md#descriptive-metadata-and-search)
 for the normalization and bounds.
 
-Use `execute` with normal inspection enabled to receive these results;
-`inspect: false` intentionally returns only the unchanged project revision for
-these source commands. The focused headless `library.preview_pin_remap` query is
-an exception: it preserves its candidate/current-evidence report with `inspect:false`.
+With `inspect: false`, `library.load_source` and `library.remove_source` return
+only the unchanged project revision; the read commands (`library.list_sources`,
+`library.search`, `library.read_symbol`, `library.prepare_model_import` and the
+focused headless `library.preview_pin_remap` query with its candidate/current-evidence
+report) keep their results.
 The live `app.library_pin_remap` window command instead follows normal editor
 inspection suppression; use inspection to obtain its captured token/report.
 See [reviewed pin renumbering](properties-and-library-editors.md#review-pin-renumbering).
@@ -755,8 +756,9 @@ It takes the destination `documents` (including `library.json`, as for
 | `up_axis` | Optional `z` (default) or `y` |
 | `origin_offset` | Optional `{x_nm, y_nm, z_nm}`, each within ±100,000,000 |
 
-- **File.** 1 byte to 8 MiB inline, so the base64 request fits the 16 MiB MCP
-  frame; a model record allows 64 MiB, which the desktop imports from a path.
+- **File.** 1 byte to 8 MiB inline (about 10.7 MiB as base64). The whole
+  request, `documents` and the JSON envelope included, must fit the 16 MiB MCP
+  frame, so a large library can still get `request too large`; a model record allows 64 MiB, which the desktop imports from a path.
   The STEP reader must accept every solid: a file it rejects, one with no
   solid, or one with any refused solid is refused. Any refused solid is
   reported first: the error counts them and names the first refused entity
