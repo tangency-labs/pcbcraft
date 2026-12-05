@@ -804,12 +804,10 @@ impl PcbApp {
             .unwrap_or(source)
             .to_owned();
         let registration = crate::native_sources::Registration { source: source.into(), path: path.into(), name, writable: true };
-        if !self.library_sources.fits(&registration) {
+        if !self.library_sources.remember(registration) {
             let _ = self.session.execute(sources::REMOVE, &serde_json::json!({"source":source}));
             return Err(crate::native_sources::LIST_FULL_MESSAGE.into());
         }
-        self.library_sources.registered.retain(|registration| registration.source != source);
-        self.library_sources.registered.push(registration);
         self.library_sources.statuses.insert(source.into(), "Available".into());
         Ok(())
     }

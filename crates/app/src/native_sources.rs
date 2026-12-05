@@ -123,6 +123,20 @@ impl Sources {
         serde_json::to_string(&list).is_ok_and(|text| text.len() <= MAX_STORAGE_BYTES)
     }
 
+    /// Save `registration` when the list stays within `MAX_STORAGE_BYTES`. A refused refresh of a
+    /// registered source keeps its saved registration, so the loaded source and its history stay.
+    ///
+    /// :return: false only for a refused source that was not registered before; the caller must
+    ///     unload it.
+    pub(crate) fn remember(&mut self, registration: Registration) -> bool {
+        if self.fits(&registration) {
+            self.registered.retain(|r| r.source != registration.source);
+            self.registered.push(registration);
+            return true;
+        }
+        self.registered.iter().any(|r| r.source == registration.source)
+    }
+
     /// Allocate a session source ID that cannot collide with restored or MCP-loaded registrations.
     pub(super) fn next_source(&mut self, session: &pcbcraft_engine::Session) -> String {
         loop {
@@ -371,10 +385,7 @@ impl Sources {
                                         .to_owned();
                                     if let Some(path) = path {
                                         let registration = Registration { source: job.source.clone(), path, name: name.clone(), writable };
-                                        if self.fits(&registration) {
-                                            self.registered.retain(|r| r.source != job.source);
-                                            self.registered.push(registration);
-                                        } else {
+                                        if !self.remember(registration) {
                                             // Refuse it rather than save a list `restore` would drop as a whole.
                                             let _ = session.execute(sources::REMOVE, &json!({"source":job.source}));
                                             self.statuses.insert(job.source.clone(), LIST_FULL_MESSAGE.into());

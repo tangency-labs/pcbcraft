@@ -553,3 +553,32 @@ fn registrations_stop_at_the_saved_list_byte_bound() {
     let restored = Sources::restore(Some(manager.storage_text()));
     assert_eq!(restored.registered.len(), index);
 }
+
+/// A refresh of a registered source whose new registration would not fit the saved list keeps
+/// the loaded source, its history and its saved registration.
+#[test]
+fn a_refresh_that_would_overflow_the_saved_list_keeps_the_source() {
+    let mut session = Session::default();
+    session.install_library_source("folder", Arc::new(NativeSource::load(&documents()).unwrap())).unwrap();
+    let mut manager = Sources::default();
+    manager.registered.push(Registration { source: "folder".into(), path: "/libraries/folder".into(), name: "Workshop".into(), writable: true });
+    let filler = format!("/libraries/{}", "x".repeat(240));
+    for index in 0.. {
+        let registration = Registration { source: format!("filler-{index}"), path: filler.clone(), name: format!("Library {index}"), writable: true };
+        if !manager.fits(&registration) {
+            break;
+        }
+        manager.registered.push(registration);
+    }
+    let generation = session.libraries().generation();
+    let (send, receive) = mpsc::channel();
+    let previous_status = manager.statuses.insert("folder".into(), "Loading…".into());
+    manager.job = Some(Job { installing: false, picked: None, source: "folder".into(), previous_status, generation, receive });
+    let refresh = Arc::new(NativeSource::load(&documents()).unwrap());
+    send.send(Ok(Some((refresh, Some(format!("/libraries/{}", "y".repeat(1000))), true)))).unwrap();
+    manager.poll(&mut session, &egui::Context::default());
+
+    assert_eq!(session.libraries().search("Workshop resistor", Some(Kind::Symbol)).len(), 1);
+    assert_eq!(manager.registered.iter().find(|r| r.source == "folder").unwrap().path, "/libraries/folder");
+    assert_eq!(Sources::restore(Some(manager.storage_text())).registered.len(), manager.registered.len());
+}
