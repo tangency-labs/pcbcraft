@@ -149,10 +149,11 @@ impl<'a> Tables<'a> {
                 }
             }
         }
-        // Mark a custom header as in the component table until no fixed or earlier header has it.
+        // Mark a custom header as in the component table until no fixed or earlier header is
+        // written the same, comparing the cells as written (after the formula guard).
         let mut headers: BTreeSet<_> = FIXED.iter().map(|fixed| fixed.to_lowercase()).collect();
         for header in custom.values_mut() {
-            while !headers.insert(header.to_lowercase()) {
+            while !headers.insert(cell(header).to_lowercase()) {
                 header.push_str(" (custom field)");
             }
         }
@@ -305,18 +306,20 @@ fn cell(text: &str) -> Cow<'_, str> {
 /// An optionally signed decimal number: digits with at most one interior decimal point.
 fn is_number(text: &str) -> bool {
     let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
-    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, "0"));
-    !whole.is_empty() && !fraction.is_empty() && (whole.bytes().chain(fraction.bytes())).all(|byte| byte.is_ascii_digit())
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    whole.len() + fraction.len() > 0 && whole.bytes().chain(fraction.bytes()).all(|byte| byte.is_ascii_digit())
 }
 
-/// Order references by their letter prefix, then by the number they end with, so R2 precedes R10.
+/// Order references by their letter prefix, then by their first number, then by any suffix, so
+/// R2 precedes R10 and R1A falls between R1 and R2.
 fn reference_order(a: &str, b: &str) -> Ordering {
-    fn split(text: &str) -> (&str, &str) {
-        let prefix = text.trim_end_matches(|c: char| c.is_ascii_digit());
-        (prefix, text[prefix.len()..].trim_start_matches('0'))
+    fn split(text: &str) -> (&str, &str, &str) {
+        let (prefix, rest) = text.split_at(text.find(|c: char| c.is_ascii_digit()).unwrap_or(text.len()));
+        let (number, suffix) = rest.split_at(rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len()));
+        (prefix, number.trim_start_matches('0'), suffix)
     }
-    let ((prefix_a, number_a), (prefix_b, number_b)) = (split(a), split(b));
-    prefix_a.cmp(prefix_b).then(number_a.len().cmp(&number_b.len())).then(number_a.cmp(number_b)).then(a.cmp(b))
+    let ((prefix_a, number_a, suffix_a), (prefix_b, number_b, suffix_b)) = (split(a), split(b));
+    prefix_a.cmp(prefix_b).then(number_a.len().cmp(&number_b.len())).then(number_a.cmp(number_b)).then(suffix_a.cmp(suffix_b)).then(a.cmp(b))
 }
 
 #[cfg(test)]

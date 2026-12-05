@@ -232,6 +232,10 @@ fn formula_like_cells_are_neutralized() {
         ("\rx", "\"'\rx\""),
         ("=A1,B1", "\"'=A1,B1\""),
         ("-5.0000", "-5.0000"),
+        ("-.5", "-.5"),
+        ("+5.", "+5."),
+        ("-.", "'-."),
+        ("-1.2.3", "'-1.2.3"),
         ("+3", "+3"),
         ("10k", "10k"),
         ("", ""),
@@ -250,13 +254,15 @@ fn custom_fields_named_like_fixed_columns_keep_distinct_headers() {
         &r1,
         json!({"8d1e3a2c-0000-4000-8000-000000000004":{"name":"mpn","value":"custom"},
             "8d1e3a2c-0000-4000-8000-000000000005":{"name":"Quantity","value":"2"},
-            "8d1e3a2c-0000-4000-8000-000000000006":{"name":"Quantity (custom field)","value":"3"}}),
+            "8d1e3a2c-0000-4000-8000-000000000006":{"name":"Quantity (custom field)","value":"3"},
+            "8d1e3a2c-0000-4000-8000-000000000007":{"name":"=1+1","value":"4"},
+            "8d1e3a2c-0000-4000-8000-000000000008":{"name":"'=1+1","value":"5"}}),
         &[],
     );
     let report = export(&mut f.s).unwrap();
     assert_eq!(
         lines(&file(&report, "-BOM.csv"))[0],
-        "Reference,Value,Footprint,Manufacturer,MPN,Datasheet,Description,mpn (custom field),Quantity (custom field),\
+        "Reference,Value,Footprint,Manufacturer,MPN,Datasheet,Description,'=1+1,'=1+1 (custom field),mpn (custom field),Quantity (custom field),\
          Quantity (custom field) (custom field),DNP,Component ID,Quantity"
     );
 }
@@ -312,12 +318,16 @@ fn placement_rows_use_the_documented_frame_on_both_sides() {
 fn references_sort_naturally() {
     let mut f = valued();
     let r3 = f.symbols[4].clone();
+    let references = |s: &mut Session| -> Vec<String> {
+        let bom = file(&export(s).unwrap(), "-BOM.csv");
+        lines(&bom)[1..].iter().map(|row| row.split(',').next().unwrap().to_owned()).collect()
+    };
     apply(&mut f.s, SET_SYMBOL_FIELDS, json!({"symbol":r3,"reference":"R10"}));
-    let report = export(&mut f.s).unwrap();
-    let bom = file(&report, "-BOM.csv");
-    let references: Vec<_> = lines(&bom)[1..].iter().map(|row| row.split(',').next().unwrap().to_owned()).collect();
-    assert_eq!(references, ["R1", "R2", "R10", "U1"]);
-    assert!(lines(&file(&report, "-BOM_Grouped.csv"))[1].starts_with("\"R1,R2,R10\","));
+    assert_eq!(references(&mut f.s), ["R1", "R2", "R10", "U1"]);
+    assert!(lines(&file(&export(&mut f.s).unwrap(), "-BOM_Grouped.csv"))[1].starts_with("\"R1,R2,R10\","));
+    // A suffix after the number sorts after the bare number and before the next one.
+    apply(&mut f.s, SET_SYMBOL_FIELDS, json!({"symbol":r3,"reference":"R1A"}));
+    assert_eq!(references(&mut f.s), ["R1", "R1A", "R2", "U1"]);
 }
 
 /// A placed part whose source was removed, or kept off the board, must be removed by Update PCB
