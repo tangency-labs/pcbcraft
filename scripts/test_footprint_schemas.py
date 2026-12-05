@@ -378,6 +378,61 @@ class Footprint14CandidateTests(unittest.TestCase):
         slot["mounting_mask"] = "open"
         self.assertNotEqual(self.check(document, enable=False).returncode, 0)
 
+    def test_native_footprint_windowed_paste_openings(self):
+        """Accept 2 to 64 simple paste openings per face in format 15 only, never beside a single opening."""
+        document = json.loads((ROOT / "libraries/basic-components/footprints/resistor-0402.json").read_text())
+        window = {"geometry": {"width_nm": 200000, "height_nm": 200000, "rotation": 0, "shape": "rectangle"},
+                  "offset": {"x_nm": -130000, "y_nm": 0}}
+        document["format"] = "pcbcraft-footprint/15"
+        stack = document["pads"][0]["pad_stack"] = {
+            "mounting_paste_openings": [window, dict(window, offset={"x_nm": 130000, "y_nm": 0})],
+        }
+        result = self.check(document, enable=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # The closed format 14 vocabulary rejects the list as an unknown field.
+        self.assertNotEqual(self.check(dict(document, format="pcbcraft-footprint/14"), enable=False).returncode, 0)
+        for invalid in (
+            {"mounting_paste_openings": [window]},
+            {"mounting_paste_openings": [window] * 65},
+            dict(stack, mounting_paste={"kind": "omitted"}),
+            {"opposite_paste_openings": [dict(window, geometry=dict(window["geometry"], shape={"trapezoid": {"kind": "x", "delta_nm": 1000}})), window]},
+            # Format 15 needs at least one pad with a paste opening list.
+            {"mounting_paste": {"kind": "omitted"}},
+        ):
+            document["pads"][0]["pad_stack"] = invalid
+            self.assertNotEqual(self.check(document, enable=False).returncode, 0, invalid)
+
+    def test_native_footprint_windowed_paste_needs_same_face_copper(self):
+        """Mirror the engine: windows need copper on their own face, so no omitted same-face override and no opposite list on a component-side pad."""
+        document = json.loads((ROOT / "libraries/basic-components/footprints/resistor-0402.json").read_text())
+        window = {"geometry": {"width_nm": 200000, "height_nm": 200000, "rotation": 0, "shape": "rectangle"},
+                  "offset": {"x_nm": -130000, "y_nm": 0}}
+        windows = [window, dict(window, offset={"x_nm": 130000, "y_nm": 0})]
+        land = {"geometry": {"width_nm": 600000, "height_nm": 600000, "rotation": 0, "shape": "rectangle"},
+                "offset": {"x_nm": 0, "y_nm": 0}}
+        omitted, shape = {"kind": "omitted"}, {"kind": "shape", "land": land}
+        document["format"] = "pcbcraft-footprint/15"
+        pad = document["pads"][0]
+        through = dict(pad, copper="all_copper", drill_nm=200000)
+        through.pop("corner_radius_nm", None)
+        through["shape"] = "rectangle"
+        valid = [
+            (pad, {"mounting_paste_openings": windows, "copper": [{"layer": {"side": "mounting"}, "feature": shape}]}),
+            (through, {"opposite_paste_openings": windows}),
+            (through, {"opposite_paste_openings": windows, "copper": [{"layer": {"side": "mounting"}, "feature": omitted}]}),
+            (through, {"mounting_paste_openings": windows, "copper": [{"layer": {"side": "opposite"}, "feature": omitted}]}),
+        ]
+        invalid = [
+            (pad, {"opposite_paste_openings": windows}),
+            (pad, {"mounting_paste_openings": windows, "copper": [{"layer": {"side": "mounting"}, "feature": omitted}]}),
+            (through, {"opposite_paste_openings": windows, "copper": [{"layer": {"side": "opposite"}, "feature": omitted}]}),
+        ]
+        for expected, cases in ((0, valid), (1, invalid)):
+            for base, stack in cases:
+                document["pads"][0] = dict(base, pad_stack=stack)
+                result = self.check(document, enable=False)
+                self.assertEqual(result.returncode != 0, bool(expected), (stack, result.stderr))
+
     def test_candidate_supports_extended_land_shapes_in_the_pad_stack(self):
         """Use extended lands on an inner layer and an independently derived mask opening."""
         document = self.example()

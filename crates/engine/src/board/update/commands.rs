@@ -1,6 +1,6 @@
 //! Session-owned authority for bounded, nonpersistent board-update previews.
 
-use super::{Baseline, ComponentChange, PartInstanceState, Preview, SourceCapture, apply_candidate, preview};
+use super::{Baseline, ComponentChange, PartInstanceState, Preview, SourceCapture, apply_candidate, preview_for_board};
 use crate::{
     CommandError, Session,
     board::relations::{self, Base, Disclosure, Prepared, RelationInput, ReviewSlot},
@@ -56,7 +56,8 @@ pub struct BoardUpdatePreview<'a> {
     pub source: &'a SourceCapture,
     /// Complete validated changes; a view may group these without creating another plan.
     pub changes: &'a Preview,
-    /// True when blockers are empty, including a no-op. Views use `changes.is_noop()`
+    /// True when no package choice or placed-pad override blocks the update,
+    /// including a no-op. Views use `changes.is_noop()`
     /// separately when displaying whether there is anything to accept.
     pub can_apply: bool,
     #[serde(rename = "component_details")]
@@ -232,7 +233,7 @@ impl Session {
             ));
         };
         let proposed = Baseline::proposed(&snapshot, &Baseline::current_choices(&snapshot), source).map_err(CommandError::InvalidParams)?;
-        let changes = preview(&accepted, &proposed).map_err(CommandError::InvalidParams)?;
+        let changes = preview_for_board(&snapshot.board, &accepted, &proposed).map_err(CommandError::InvalidParams)?;
         #[cfg(test)]
         relations::probes::hit(relations::probes::Op::EcoDiff);
         let base = Base::new(self, snapshot.clone(), target)?;
@@ -284,7 +285,13 @@ impl Session {
             return Err(CommandError::Unavailable("board update preview is stale; preview again".into()));
         }
         match &plan.payload {
-            Payload::Blocked => return Err(CommandError::Unavailable("resolve the preview's package blockers and preview again".into())),
+            Payload::Blocked => {
+                let refusal = plan.changes.blockers.first().map_or_else(
+                    || "resolve the preview's package blockers and preview again".to_owned(),
+                    |blocker| blocker.refusal("resolve the preview's package blockers and preview again"),
+                );
+                return Err(CommandError::Unavailable(refusal));
+            }
             Payload::Checked { prepared, .. } => {
                 prepared.disclosure.consent(params, true)?;
                 let Some(ReviewSlot::Eco(CachedPlan { payload: Payload::Checked { prepared, .. }, .. })) = self.update_plan.take() else {

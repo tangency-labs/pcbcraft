@@ -22,17 +22,19 @@ fn take(h: &mut Harness<'_, PcbApp>, token: u64) {
     panic!("screenshot {token} was not taken");
 }
 
-/// Collect and paint until `token` is answered, as the live host does each frame.
+/// Start the delivered frame's encoder and await its result through the test seam. Encoding
+/// runs on a worker, so simulated paint counts and short polling delays cannot bound its work
+/// on a loaded CI host. The seam still fails if no encoder finishes within its bounded wait.
 fn answer(h: &mut Harness<'_, PcbApp>, token: u64) -> Result<Value, String> {
     let ctx = h.ctx.clone();
-    for _ in 0..400 {
-        if let Some((_, result)) = h.state_mut().automation_screenshots(&ctx).into_iter().find(|(answered, _)| *answered == token) {
-            return result;
-        }
-        h.step();
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    panic!("screenshot {token} was not answered");
+    h.state_mut().automation.shots.begin_encoding(&ctx);
+    h.state_mut().automation.shots.wait_for_encoders();
+    h.state_mut()
+        .automation_screenshots(&ctx)
+        .into_iter()
+        .find(|(answered, _)| *answered == token)
+        .unwrap_or_else(|| panic!("screenshot {token} was not answered"))
+        .1
 }
 
 /// The token of an accepted request.
@@ -261,4 +263,29 @@ fn the_live_host_holds_a_screenshot_until_its_picture_or_its_caller_is_gone() {
     h.state_mut().native_project_tick(&ctx, Duration::ZERO);
     assert_eq!(response.try_recv().unwrap()["code"], "cancelled");
     assert!(h.state_mut().automation_screenshots(&ctx).is_empty(), "nothing left to answer");
+}
+
+/// A 3D render or manufacturing pane draws with a camera of its own and never paints the 2D
+/// one, so a screenshot addressed to it is refused at once with a reason, not left waiting for
+/// a paint that never comes (#815). A whole-window screenshot is still accepted.
+#[test]
+fn render_and_manufacturing_panes_refuse_a_view_screenshot_at_once() {
+    let mut h = ready();
+    for workspace in ["render", "manufacturing"] {
+        let views = crate::window_commands::inspect_editor(h.state())["views"].clone();
+        let source = views.as_array().unwrap().iter().find(|entry| matches!(entry["workspace"].as_str(), Some("schematic" | "board"))).unwrap();
+        let view = source["id"].as_u64().unwrap();
+        command(&mut h, "app.set_workspace", json!({"view": view, "workspace": workspace, "placement": "beside"})).unwrap();
+        h.run();
+        let views = crate::window_commands::inspect_editor(h.state())["views"].clone();
+        let pane =
+            views.as_array().unwrap().iter().find(|entry| entry["workspace"] == workspace).unwrap_or_else(|| panic!("no {workspace} pane: {views}"));
+        let error = command(&mut h, "ui.screenshot", json!({"window": 0, "view": pane["id"]})).unwrap_err();
+        assert!(error.contains("no model canvas; capture the whole window instead"), "{workspace}: {error}");
+        assert!(h.state().automation.shots.taken().is_empty(), "{workspace}");
+        // Projecting a model point into the pane is refused for the same reason, not deferred.
+        let projected = command(&mut h, "ui.project", json!({"view": pane["id"], "at": {"x_nm": 0, "y_nm": 0}})).unwrap_err();
+        assert!(projected.contains("no model canvas"), "{workspace}: {projected}");
+    }
+    request(&mut h, json!({"window": 0}));
 }

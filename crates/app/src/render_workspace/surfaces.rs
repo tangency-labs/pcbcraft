@@ -20,8 +20,8 @@ use pcbcraft_geometry::{
 use solidcore_record::Vec3;
 
 use super::{
-    copper::{self, CHORD_NM, MM_PER_NM},
-    scene::{self, Material, Selection},
+    copper::{self, MM_PER_NM},
+    scene::{self, Detail, Material, Selection},
 };
 
 /// Build the selected exterior surfaces over the same outline as the substrate. Each side
@@ -30,9 +30,11 @@ pub(super) fn visit(
     board: BoardView<'_>,
     thickness_nm: i64,
     copper_offset_mm: f64,
+    detail: Detail,
     selection: Selection<'_>,
     mut emit: impl FnMut(Material, uuid::Uuid, [Vec3; 3]),
 ) -> Result<()> {
+    let Detail { chord_nm, footprint_references, board_silkscreen } = detail;
     let layers = scene::layers(board);
     let selected: Vec<_> = layers
         .iter()
@@ -84,37 +86,36 @@ pub(super) fn visit(
             }) {
                 openings.extend(strokes(&drawing.points, drawing.closed, drawing.stroke_nm.unwrap_or(100_000))?);
             }
-            visit_region(&cut(&stock, &openings)?, mask_z, side, Material::Mask, mask.id, &mut emit)?;
+            visit_region(&cut(&stock, &openings)?, mask_z, side, Material::Mask, mask.id, chord_nm, &mut emit)?;
             let visible_copper =
                 layers.iter().enumerate().any(|(index, layer)| Some(layer.id) == copper_layer && selection.layers & scene::layer_bit(index) != 0);
             if let Some(layer) = copper_layer.filter(|_| visible_copper) {
                 // Separate the two appearances just enough for the depth buffer and primary rays.
                 let z = mask_z + sign * copper_offset_mm * 0.25;
                 visit_mask_over_copper(board, &footprints, selection, layer, &stock, &openings, |material| {
-                    visit_region(material, z, side, Material::MaskOverCopper, mask.id, &mut emit)
+                    visit_region(material, z, side, Material::MaskOverCopper, mask.id, chord_nm, &mut emit)
                 })?;
             }
         }
         if let Some(silk) = silk {
-            for artwork in footprints
-                .iter()
-                .flat_map(|footprint| footprint.graphics.iter())
-                .filter(|graphic| graphic.purpose == GraphicPurpose::Silkscreen && graphic.side == side)
-            {
+            for artwork in footprints.iter().flat_map(|footprint| footprint.graphics.iter()).filter(|graphic| {
+                graphic.purpose == GraphicPurpose::Silkscreen && graphic.side == side && (footprint_references || !graphic.reference)
+            }) {
                 for stroke in strokes(&artwork.points, artwork.closed, artwork.stroke_nm.unwrap_or(120_000))? {
                     let ink = clip_ink(stroke, &stock, &drills, max_drill).map_err(|error| explain(error, "clip footprint silkscreen"))?;
-                    visit_region(&ink, silk_z, side, Material::Silkscreen, silk.id, &mut emit)
+                    visit_region(&ink, silk_z, side, Material::Silkscreen, silk.id, chord_nm, &mut emit)
                         .map_err(|error| explain(error, "mesh footprint silkscreen"))?;
                 }
             }
             for drawing in drawings.iter().filter(|drawing| {
-                selected.iter().any(|layer| layer.id == drawing.layer && layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(side))
+                board_silkscreen
+                    && selected.iter().any(|layer| layer.id == drawing.layer && layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(side))
             }) {
                 if let Some(width) = drawing.stroke_nm.filter(|_| drawing.text.is_some()) {
                     for path in drawing.text_paths() {
                         for stroke in strokes(&path, false, width)? {
                             let ink = clip_ink(stroke, &stock, &drills, max_drill).map_err(|error| explain(error, "clip board text"))?;
-                            visit_region(&ink, silk_z, side, Material::Silkscreen, drawing.layer, &mut emit)
+                            visit_region(&ink, silk_z, side, Material::Silkscreen, drawing.layer, chord_nm, &mut emit)
                                 .map_err(|error| explain(error, "mesh board text"))?;
                         }
                     }
@@ -128,7 +129,7 @@ pub(super) fn visit(
                         let path = OutlinePath { points, closed: true };
                         let ink = clip_ink(planar_outline(&[path])?, &stock, &drills, max_drill)
                             .map_err(|error| explain(error, "clip filled board silkscreen"))?;
-                        visit_region(&ink, silk_z, side, Material::Silkscreen, drawing.layer, &mut emit)
+                        visit_region(&ink, silk_z, side, Material::Silkscreen, drawing.layer, chord_nm, &mut emit)
                             .map_err(|error| explain(error, "mesh filled board silkscreen"))?;
                     }
                     if drawing.stroke_nm.is_none() {
@@ -137,7 +138,7 @@ pub(super) fn visit(
                 }
                 for stroke in strokes(&drawing.points, drawing.closed, drawing.stroke_nm.unwrap_or(100_000))? {
                     let ink = clip_ink(stroke, &stock, &drills, max_drill).map_err(|error| explain(error, "clip board silkscreen stroke"))?;
-                    visit_region(&ink, silk_z, side, Material::Silkscreen, drawing.layer, &mut emit)
+                    visit_region(&ink, silk_z, side, Material::Silkscreen, drawing.layer, chord_nm, &mut emit)
                         .map_err(|error| explain(error, "mesh board silkscreen stroke"))?;
                 }
             }
@@ -283,12 +284,13 @@ fn visit_region(
     side: Side,
     material: Material,
     layer: uuid::Uuid,
+    chord_nm: i64,
     emit: &mut impl FnMut(Material, uuid::Uuid, [Vec3; 3]),
 ) -> Result<()> {
     if regions.is_empty() {
         return Ok(());
     }
-    visit_mesh(regions.display_mesh(CHORD_NM)?, z, side, material, layer, emit);
+    visit_mesh(regions.display_mesh(chord_nm)?, z, side, material, layer, emit);
     Ok(())
 }
 
@@ -360,7 +362,7 @@ mod tests {
         };
         let mut left = f64::INFINITY;
         let mut right = f64::NEG_INFINITY;
-        visit(view, 1_600_000, copper::RASTER_OFFSET_MM, selection, |material, layer, triangle| {
+        visit(view, 1_600_000, copper::RASTER_OFFSET_MM, Detail::STANDARD, selection, |material, layer, triangle| {
             assert!(material == Material::Silkscreen && layer == layers[front].id);
             assert!(triangle.iter().all(|p| p.z > 0. && (p.x - 10.75).abs() < 0.6 && (p.y + 10.).abs() < 0.4));
             for point in triangle {
