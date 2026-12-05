@@ -4803,7 +4803,7 @@ impl Session {
         }
         self.authorize_command(id)?;
         self.refuse_stale(id, params)?;
-        let (dragged, placement) = self.move_footprints(id, params, |_, _| Ok::<(), CommandError>(()))?;
+        let (dragged, placement) = self.move_footprints(id, params, |_, _, _| Ok::<(), CommandError>(()))?;
         let mut reply = json!({"revision":self.revision,"dragged_tracks":dragged.report()});
         if let Some(placement) = placement {
             reply["placement"] = placement;
@@ -4832,7 +4832,7 @@ impl Session {
 
     /// Build the inspection reply of a footprint move against the prospective project and let
     /// `check_reply` accept it before publication. A no-op move checks the unchanged inspection.
-    /// `pcb.place_near_pad` adds its chosen `placement` to the accepted reply.
+    /// `pcb.place_near_pad` adds its chosen `placement` to the reply before it is checked.
     fn move_footprints_with_inspection<E: From<CommandError>>(
         &mut self,
         id: &str,
@@ -4840,23 +4840,22 @@ impl Session {
         check_reply: impl FnOnce(&Value) -> Result<(), E>,
     ) -> Result<Value, E> {
         let mut reply = None;
-        let (_, placement) = self.move_footprints(id, params, |session: &Self, dragged: &board::track::DraggedTracks| -> Result<(), E> {
+        self.move_footprints(id, params, |session: &Self, dragged: &board::track::DraggedTracks, placement: Option<&Value>| -> Result<(), E> {
             let mut inspection = session.inspect();
             inspection["dragged_tracks"] = dragged.report();
+            if let Some(placement) = placement {
+                inspection["placement"] = placement.clone();
+            }
             check_reply(&inspection)?;
             reply = Some(inspection);
             Ok(())
         })?;
-        let mut reply: Value = reply.ok_or_else(|| CommandError::Unavailable("the footprint move produced no reply".into()))?;
-        if let Some(placement) = placement {
-            // A few hundred bytes beside the checked inspection; the reply limit keeps headroom.
-            reply["placement"] = placement;
-        }
-        Ok(reply)
+        reply.ok_or_else(|| CommandError::Unavailable("the footprint move produced no reply".into()).into())
     }
 
     /// Validate and plan a footprint move, show `check` the session as it would be after the
-    /// move, then publish it and tell the edit observer. Callers check scope and revision first.
+    /// move (with the `pcb.place_near_pad` placement report, if any), then publish it and tell
+    /// the edit observer. Callers check scope and revision first.
     /// A refusal from `check` restores the session exactly (see [`Self::publish_change_checked`]).
     /// A no-op move publishes nothing, is not reported to the observer and reports no tracks.
     /// Returns the dragged tracks and, for `pcb.place_near_pad`, the chosen placement report.
@@ -4864,7 +4863,7 @@ impl Session {
         &mut self,
         id: &str,
         params: &Value,
-        check: impl FnOnce(&Self, &board::track::DraggedTracks) -> Result<(), E>,
+        check: impl FnOnce(&Self, &board::track::DraggedTracks, Option<&Value>) -> Result<(), E>,
     ) -> Result<(board::track::DraggedTracks, Option<Value>), E> {
         self.validate_project_command(id, params)?;
         let (next, dragged, placement) = match id {
@@ -4882,12 +4881,12 @@ impl Session {
             }
         };
         let Some(next) = next else {
-            check(self, &dragged)?;
+            check(self, &dragged, placement.as_ref())?;
             return Ok((dragged, placement));
         };
         let (next, highest) = self.prepare_change(next)?;
         let next = self.retain_allocation_watermark(Arc::new(next));
-        self.publish_change_checked(next, highest, |session| check(session, &dragged))?;
+        self.publish_change_checked(next, highest, |session| check(session, &dragged, placement.as_ref()))?;
         self.report_committed(id, params);
         Ok((dragged, placement))
     }
@@ -5447,7 +5446,10 @@ impl Session {
                 self.set_footprint_transform(params)?;
             }
             PLACE_NEAR_PAD => {
-                self.move_footprints(id, params, |_, _| Ok::<(), CommandError>(()))?;
+                // Published here so that `apply` alone reports the edit to the observer.
+                if let (Some(next), _, _) = self.placed_near_pad(params)? {
+                    self.change(next)?;
+                }
             }
             SET_FOOTPRINT_REFERENCE_OFFSET => self.set_footprint_reference_offset(params)?,
             SET_FOOTPRINT_REFERENCE_TEXT => self.set_footprint_reference_text(params)?,

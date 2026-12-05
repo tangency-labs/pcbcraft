@@ -230,7 +230,7 @@ unchanged transform that makes no edit, reports `count: 0` and an empty list.
 
 With the default `inspect: true`, `dragged_tracks` is added beside the project
 inspection. With `inspect: false` the result is only `revision` and
-`dragged_tracks`. Undo restores the tracks with the footprints in one step.
+`dragged_tracks`, plus `placement` for `pcb.place_near_pad`. Undo restores the tracks with the footprints in one step.
 In an open editor, a move whose complete reply (the inspection with
 `dragged_tracks`) would exceed the 16 MiB live reply limit is refused with
 `cap_exceeded` before anything changes; retry it with `inspect: false`.
@@ -261,7 +261,11 @@ serves without working out coordinates:
 
 A spot is free when the moved courtyard overlaps no other same-side courtyard
 (touching is allowed, as in DRC), enters no footprint rule area that forbids
-footprints, and stays inside a closed board outline when one exists. When no
+footprints, does not bring the part's own such rule areas over another
+courtyard, and stays inside a closed board outline when one exists. A rule
+area that cannot be resolved refuses every spot. A part without a courtyard is
+only checked against the board outline, by its pad copper; DRC does not check
+its courtyard either. When no
 tried spot is free, the command is refused as `unavailable` and nothing
 changes. The message names each direction and its reason, for example
 `No free spot next to U1 (footprint-3) pad 8. right: courtyard overlaps R4 (footprint-9).`

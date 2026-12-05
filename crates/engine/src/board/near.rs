@@ -4,7 +4,11 @@
 //! spot is refused when it overlaps another courtyard, enters a footprint rule area or leaves
 //! the board. The accepted move goes through the ordinary footprint transform, so locks,
 //! dragged track ends, net-joining refusals and the single Undo step are shared with it.
-use super::{drc::placement::courtyard_bounds, track::DraggedTracks, view::FootprintView};
+use super::{
+    drc::placement::{copper_bounds, courtyard_bounds},
+    track::DraggedTracks,
+    view::FootprintView,
+};
 use crate::{CommandError, Project, Session, schematic::Point};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -55,12 +59,7 @@ fn requested(params: &Value) -> Result<Vec<Direction>, CommandError> {
 /// `[min_x, min_y, max_x, max_y]` of a placement's courtyard, or of its pad copper (pad centers
 /// for center-only markers) when it has no courtyard; `None` for a footprint with neither.
 fn extents(footprint: &FootprintView<'_>) -> Option<[i64; 4]> {
-    courtyard_bounds(footprint).or_else(|| {
-        let points = footprint.pads.iter().flat_map(|pad| pad.copper.map_or_else(|| vec![pad.center], |corners| corners.to_vec()));
-        points.fold(None, |found: Option<[i64; 4]>, p| {
-            Some(found.map_or([p.x_nm, p.y_nm, p.x_nm, p.y_nm], |[a, b, c, d]| [a.min(p.x_nm), b.min(p.y_nm), c.max(p.x_nm), d.max(p.y_nm)]))
-        })
-    })
+    courtyard_bounds(footprint).or_else(|| copper_bounds(footprint))
 }
 
 /// The anchor, read from the board as it stands: the pad center and the anchor

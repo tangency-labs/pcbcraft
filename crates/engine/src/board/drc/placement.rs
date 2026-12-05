@@ -1,8 +1,11 @@
 //! Placement checks for one footprint where it stands: courtyard overlaps with other
 //! placements on its side, footprint rule areas and the board outline. They use the same
 //! courtyard decisions as DRC, so a spot that passes here adds no courtyard finding there.
-use super::{BoardView, CopperKeepouts, Findings, courtyard::Courtyard, edge_gap};
-use crate::board::view::FootprintView;
+use super::{BoardView, CopperKeepouts, Findings, Restriction, courtyard::Courtyard, edge_gap};
+use crate::{
+    board::{geometry::Contour, view::FootprintView},
+    schematic::Point,
+};
 
 /// Bounds `[min_x, min_y, max_x, max_y]` of the placement's courtyard graphics on its side, in
 /// board nanometers, or `None` when the footprint has no courtyard.
@@ -17,32 +20,70 @@ fn label(footprint: &FootprintView<'_>) -> String {
 
 impl BoardView<'_> {
     /// Why the placement `footprint` conflicts with the board as it stands, in a stable order:
-    /// same-side courtyard overlaps with other placements (in board order), footprint rule areas
-    /// its courtyard enters, then a courtyard that leaves the closed board outline. Touching
-    /// courtyards pass, as in DRC. Empty when nothing conflicts, when the footprint has no
-    /// courtyard, or for an unknown ID. The outline is checked only when a closed outline
-    /// resolves without a cut-out error; rule areas only when they resolve.
+    /// same-side courtyard overlaps with other placements (in board order); footprint rule areas
+    /// forbidding footprints that its courtyard enters; other courtyards (in board order) that
+    /// its own rule areas now cover; footprint rule areas that cannot be resolved; then a spot
+    /// that leaves the closed board outline. Touching courtyards pass, as in DRC. A footprint
+    /// without a courtyard takes part in no courtyard or rule-area check, and its pad copper
+    /// bounds stand in for the outline check. The outline is checked only when a closed outline
+    /// resolves without a cut-out error. Empty when nothing conflicts or for an unknown ID.
     pub(crate) fn placement_conflicts(self, footprint: &str) -> Vec<String> {
         let Some(target) = self.footprint(footprint) else { return Vec::new() };
-        let Some(courtyard) = Courtyard::capture(&target) else { return Vec::new() };
-        let mut reasons: Vec<String> = self
-            .footprints()
-            .filter(|other| other.id != target.id)
-            .filter(|other| Courtyard::capture(other).is_some_and(|theirs| courtyard.overlap(&theirs).is_some()))
-            .map(|other| format!("courtyard overlaps {}", label(&other)))
-            .collect();
-        if let Ok(keepouts) = CopperKeepouts::new(self) {
-            let mut found = Findings::default();
-            courtyard.check_rule_areas(self, &keepouts, &mut found);
-            reasons.extend(found.listed.into_values().map(|violation| violation.message.trim_end_matches('.').to_owned()));
+        let courtyard = Courtyard::capture(&target);
+        let others: Vec<_> =
+            self.footprints().filter(|other| other.id != target.id).filter_map(|other| Some((Courtyard::capture(&other)?, label(&other)))).collect();
+        let mut reasons: Vec<String> = match &courtyard {
+            Some(courtyard) => others
+                .iter()
+                .filter(|(theirs, _)| courtyard.overlap(theirs).is_some())
+                .map(|(_, other)| format!("courtyard overlaps {other}"))
+                .collect(),
+            None => Vec::new(),
+        };
+        match CopperKeepouts::forbidding(self, &[Restriction::Footprints]) {
+            Ok(keepouts) => {
+                if let Some(courtyard) = &courtyard {
+                    let mut found = Findings::default();
+                    courtyard.check_rule_areas(self, &keepouts, &mut found);
+                    reasons.extend(found.listed.into_values().map(|violation| violation.message.trim_end_matches('.').to_owned()));
+                }
+                // The move carries the footprint's own rule areas; only their new hits count.
+                for (theirs, other) in &others {
+                    let mut found = Findings::default();
+                    theirs.check_rule_areas(self, &keepouts, &mut found);
+                    reasons.extend(
+                        found
+                            .listed
+                            .into_values()
+                            .filter(|violation| violation.items.first() == Some(&target.id))
+                            .map(|violation| format!("{other} would be inside this part's rule area: {}", violation.message.trim_end_matches('.'))),
+                    );
+                }
+            }
+            Err(message) => reasons.push(format!("footprint rule areas cannot be checked: {message}")),
         }
         let outline = self.outline_edges();
-        if !outline.polygons.is_empty()
-            && outline.cutout_error.is_none()
-            && courtyard.contours().iter().any(|contour| !outline.contains(contour) || edge_gap(&outline.edges, contour).1)
-        {
-            reasons.push("courtyard leaves the board".to_owned());
+        if !outline.polygons.is_empty() && outline.cutout_error.is_none() {
+            let contours = match &courtyard {
+                Some(courtyard) => courtyard.contours(),
+                None => copper_bounds(&target)
+                    .map(|[x, y, x2, y2]| Contour::quadrilateral([(x, y), (x2, y), (x2, y2), (x, y2)].map(|(x_nm, y_nm)| Point { x_nm, y_nm })))
+                    .into_iter()
+                    .collect(),
+            };
+            if contours.iter().any(|contour| !outline.contains(contour) || edge_gap(&outline.edges, contour).1) {
+                reasons.push(if courtyard.is_some() { "courtyard leaves the board" } else { "pad copper leaves the board" }.to_owned());
+            }
         }
         reasons
     }
+}
+
+/// Bounds `[min_x, min_y, max_x, max_y]` of the placement's pad copper (pad centers for
+/// center-only markers), or `None` for a footprint without pads.
+pub(crate) fn copper_bounds(footprint: &FootprintView<'_>) -> Option<[i64; 4]> {
+    let points = footprint.pads.iter().flat_map(|pad| pad.copper.map_or_else(|| vec![pad.center], |corners| corners.to_vec()));
+    points.fold(None, |found: Option<[i64; 4]>, p| {
+        Some(found.map_or([p.x_nm, p.y_nm, p.x_nm, p.y_nm], |[a, b, c, d]| [a.min(p.x_nm), b.min(p.y_nm), c.max(p.x_nm), d.max(p.y_nm)]))
+    })
 }

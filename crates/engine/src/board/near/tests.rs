@@ -4,24 +4,38 @@ use crate::{
     CONNECT_PINS, PLACE_RESISTOR, SET_FOOTPRINT_TRANSFORM,
     board::{
         assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT},
-        definition::basic_components,
+        definition::{FootprintDefinition, GraphicPurpose, Source, USER_ARTWORK_FORMAT, basic_components},
+        drc::tests::outline_square,
+        footprint_rule_area::{Restriction, RuleArea},
+        padstack::CopperSelector,
         track::tests::view,
     },
+    edits::{CommittedEdit, EditObserver},
 };
+use std::sync::Mutex;
 
-/// A board with a 1206 part standing in for an IC (`anchor`), a 0402 capacitor (`cap`) whose
-/// pin 2 shares the anchor's pin 2 net, and a spare 0402 part (`other`), placed far apart.
-fn fixture() -> (Session, String, String, String) {
+/// A bundled definition as the fixture places it.
+fn bundled(id: &str) -> FootprintDefinition {
+    (*basic_components(id).unwrap()).clone()
+}
+
+/// A board with a 1206 part standing in for an IC (`anchor`), a capacitor (`cap`) whose pin 2
+/// shares the anchor's pin 2 net, and a spare part (`other`), placed far apart. `cap` and
+/// `other` use the given definitions, seeded into the board before their assignment.
+fn fixture_with(cap: FootprintDefinition, other: FootprintDefinition) -> (Session, String, String, String) {
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":true})).unwrap();
+    session.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
     for index in 0..3 {
         session.apply(PLACE_RESISTOR, &json!({"x_nm":index * 10_000_000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
     }
     let symbols: Vec<_> = session.project().unwrap().symbols.iter().map(|symbol| (symbol.id(), symbol.component)).collect();
     let mut footprints = Vec::new();
-    for ((_, component), (definition, x)) in symbols.iter().zip([("resistor-1206", 0), ("capacitor-0402", 30_000_000), ("resistor-0402", 60_000_000)])
-    {
-        let definition = basic_components(definition).unwrap();
+    for ((_, component), (definition, x)) in symbols.iter().zip([(bundled("resistor-1206"), 0), (cap, 30_000_000), (other, 60_000_000)]) {
+        // Assignment retains only used definitions, so each is seeded just before its own assignment.
+        let mut project = session.project().unwrap().clone();
+        Arc::make_mut(&mut project.board).definitions.insert(definition.key(), Arc::new(definition.clone()));
+        session.open_snapshot(Arc::new(project));
         let component = format!("component-{component}");
         session
             .apply(
@@ -41,6 +55,52 @@ fn fixture() -> (Session, String, String, String) {
         .unwrap();
     let [anchor, cap, other] = footprints.try_into().unwrap();
     (session, anchor, cap, other)
+}
+
+/// The fixture with a bundled 0402 capacitor and a bundled 0402 resistor as the spare part.
+fn fixture() -> (Session, String, String, String) {
+    fixture_with(bundled("capacitor-0402"), bundled("resistor-0402"))
+}
+
+/// An original variant of a bundled definition under a test library and the given ID.
+fn variant(from: &str, id: &str, change: impl FnOnce(&mut FootprintDefinition)) -> FootprintDefinition {
+    let mut definition = bundled(from);
+    definition.library = "near-pad-tests".into();
+    definition.id = id.into();
+    definition.source =
+        Source { kind: "original".into(), reference: "Original near-pad test geometry".into(), locator: "Command-built test fixture".into() };
+    change(&mut definition);
+    definition.validate().unwrap();
+    definition
+}
+
+/// A 0402 capacitor without courtyard graphics.
+fn bare_capacitor() -> FootprintDefinition {
+    variant("capacitor-0402", "bare-capacitor", |definition| {
+        definition.graphics.retain(|graphic| graphic.purpose != GraphicPurpose::Courtyard);
+        definition.artwork.retain(|artwork| artwork.purpose != GraphicPurpose::Courtyard);
+    })
+}
+
+/// A 0402 resistor that owns a 6 mm square "Fence" rule area forbidding footprints.
+fn fenced_resistor() -> FootprintDefinition {
+    variant("resistor-0402", "fenced-resistor", |definition| {
+        let corner = |x_nm, y_nm| Point { x_nm, y_nm };
+        definition.format = USER_ARTWORK_FORMAT.into();
+        definition.rule_areas = vec![RuleArea {
+            id: "fence".into(),
+            name: Some("Fence".into()),
+            boundary: vec![
+                corner(-3_000_000, -3_000_000),
+                corner(3_000_000, -3_000_000),
+                corner(3_000_000, 3_000_000),
+                corner(-3_000_000, 3_000_000),
+            ],
+            holes: Vec::new(),
+            layers: vec![CopperSelector::Mounting],
+            disallow: vec![Restriction::Footprints],
+        }];
+    })
 }
 
 /// The pad of `footprint` with the largest X: the anchor pad on its right-hand end.
@@ -129,4 +189,83 @@ fn bad_anchors_are_refused() {
     let own = place(&mut session, json!({"footprint":cap,"anchor_footprint":cap,"anchor_pad":"1"})).unwrap_err();
     assert!(matches!(own, CommandError::InvalidParams(_)));
     assert_eq!(session.revision(), before);
+}
+
+/// The right-hand spot of the fixture's capacitor, found by placing it and undoing.
+fn right_spot(session: &mut Session, anchor: &str, cap: &str) -> (i64, i64) {
+    let (pad, _) = right_pad(session, anchor);
+    let reply = place(session, json!({"footprint":cap,"anchor_footprint":anchor,"anchor_pad":pad,"direction":"right"})).unwrap();
+    session.apply("edit.undo", &json!({})).unwrap();
+    (reply["placement"]["x_nm"].as_i64().unwrap(), reply["placement"]["y_nm"].as_i64().unwrap())
+}
+
+/// Assert that placing `footprint` right of the anchor's right pad is refused with `reason`
+/// and changes nothing.
+fn refused_right(session: &mut Session, anchor: &str, footprint: &str, reason: &str) {
+    let (pad, _) = right_pad(session, anchor);
+    let before = session.revision();
+    let error = place(session, json!({"footprint":footprint,"anchor_footprint":anchor,"anchor_pad":pad,"direction":"right"})).unwrap_err();
+    assert!(matches!(&error, CommandError::Unavailable(message) if message.contains(&format!("right: {reason}"))), "{error:?}");
+    assert_eq!(session.revision(), before);
+}
+
+/// A spot past a closed board outline is refused, measured by the courtyard or, for a part
+/// without one, by the pad copper that positioned it.
+#[test]
+fn a_spot_off_the_board_is_refused_with_or_without_a_courtyard() {
+    let (mut session, anchor, cap, _) = fixture();
+    outline_square(&mut session, -6, -6, 8);
+    refused_right(&mut session, &anchor, &cap, "courtyard leaves the board");
+    let (mut session, anchor, cap, _) = fixture_with(bare_capacitor(), bundled("resistor-0402"));
+    outline_square(&mut session, -6, -6, 8);
+    refused_right(&mut session, &anchor, &cap, "pad copper leaves the board");
+}
+
+/// A spot inside another part's rule area that forbids footprints is refused, and so is a spot
+/// where the moved part's own rule area would cover another courtyard.
+#[test]
+fn footprint_rule_areas_refuse_spots_both_ways() {
+    let (mut session, anchor, cap, fenced) = fixture_with(bundled("capacitor-0402"), fenced_resistor());
+    let (x, y) = right_spot(&mut session, &anchor, &cap);
+    // Clear of the capacitor's courtyard, but its fence covers the spot.
+    session
+        .apply(
+            SET_FOOTPRINT_TRANSFORM,
+            &json!({"footprint":fenced,"x_nm":x + 2_500_000,"y_nm":y,"rotation":0,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    refused_right(&mut session, &anchor, &cap, "Footprint courtyard overlaps");
+    let (pad, _) = right_pad(&session, &anchor);
+    let error = place(&mut session, json!({"footprint":cap,"anchor_footprint":anchor,"anchor_pad":pad,"direction":"right"})).unwrap_err();
+    assert!(error.to_string().contains("Fence"), "{error}");
+
+    let (mut session, anchor, _, fenced) = fixture_with(bundled("capacitor-0402"), fenced_resistor());
+    refused_right(&mut session, &anchor, &fenced, &format!("R1 ({anchor}) would be inside this part's rule area: Footprint courtyard overlaps"));
+}
+
+#[derive(Debug, Default)]
+struct Log(Mutex<Vec<(String, u64)>>);
+
+impl EditObserver for Log {
+    fn opened(&self, _: Arc<Project>) {}
+
+    fn committed(&self, edit: CommittedEdit) {
+        self.0.lock().unwrap().push((edit.command, edit.revision));
+    }
+}
+
+/// Each accepted placement reaches the edit observer once, through `apply` and `execute` alike.
+#[test]
+fn the_edit_observer_hears_each_placement_once() {
+    let (mut session, anchor, cap, _) = fixture();
+    let (pad, _) = right_pad(&session, &anchor);
+    let log = Arc::new(Log::default());
+    session.observe_edits(Some(log.clone()));
+    let request = |session: &Session, direction: &str| json!({"footprint":cap,"anchor_footprint":anchor,"anchor_pad":pad,"direction":direction,"expected_revision":session.revision()});
+    session.apply(PLACE_NEAR_PAD, &request(&session, "right")).unwrap();
+    let applied = session.revision();
+    session.execute(PLACE_NEAR_PAD, &request(&session, "left")).unwrap();
+    let executed = session.revision();
+    let events = log.0.lock().unwrap().clone();
+    assert_eq!(events, vec![(PLACE_NEAR_PAD.to_owned(), applied), (PLACE_NEAR_PAD.to_owned(), executed)]);
 }
