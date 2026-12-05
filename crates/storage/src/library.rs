@@ -983,6 +983,40 @@ mod installation_tests {
         }
     }
 
+    /// When the opened folder's identity cannot be read, creation stops before any document
+    /// is written and removes the folder it made (#826 review).
+    #[test]
+    fn an_unidentifiable_new_folder_gets_no_documents() {
+        struct Allow;
+        impl Drop for Allow {
+            fn drop(&mut self) {
+                crate::bound::DENY_IDENTITY.with(|deny| deny.set(false));
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let destination = root.path().join("library");
+        let _allow = Allow;
+        let created = std::rc::Rc::new(std::cell::Cell::new(false));
+        {
+            let seen = std::rc::Rc::clone(&created);
+            let _hook = Hook::set(move |step, name| {
+                if (step, name) == ("open", "") {
+                    crate::bound::DENY_IDENTITY.with(|deny| deny.set(true));
+                }
+                if step == "create" {
+                    seen.set(true);
+                }
+                Ok(())
+            });
+            let error = install_bundle(&bundle(), &destination).unwrap_err();
+            assert!(error.contains("could not be identified") && !error.contains("remains"), "{error}");
+        }
+        assert!(!created.get(), "no document creation was attempted");
+        crate::bound::DENY_IDENTITY.with(|deny| deny.set(false));
+        assert!(entries(root.path()).is_empty(), "{:?}", entries(root.path()));
+        install_bundle(&bundle(), &destination).unwrap();
+    }
+
     /// A subfolder moved out of the library after documents were written into it fails the
     /// installation instead of reporting a library whose documents are elsewhere, and rollback
     /// removes what this call wrote (#826 review). Unix only: Windows refuses the rename while

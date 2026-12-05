@@ -20,6 +20,9 @@ thread_local! {
     /// Test seam: while set on this thread, [`Directory::open`] fails as it would with no
     /// descriptors left.
     pub(crate) static DENY_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test seam: while set on this thread, [`Directory::identity`] fails as an unreadable
+    /// identity would.
+    pub(crate) static DENY_IDENTITY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[derive(Clone, Debug)]
@@ -57,6 +60,10 @@ impl Directory {
     /// Bind a confirmation token to one captured filesystem directory, independently of its
     /// spelling or a different folder containing identical native documents.
     pub(super) fn identity(&self) -> io::Result<String> {
+        #[cfg(test)]
+        if DENY_IDENTITY.with(std::cell::Cell::get) {
+            return Err(io::Error::other("identity unavailable (test)"));
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
