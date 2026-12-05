@@ -1182,7 +1182,7 @@ impl Builder {
             let mut params =
                 json!({"name": label.name, "style": style, "x_nm": label.at.x_nm, "y_nm": label.at.y_nm, "rotation": rotation, "text": text});
             if global && let Some(shape) = label.shape.as_deref() {
-                match crate::net_labels::Shape::ALL.into_iter().find(|known| known.as_str() == shape) {
+                match crate::net_labels::parse_shape(shape) {
                     Some(known) => params["shape"] = json!(known),
                     None => report.note("global labels with an unknown shape placed with the plain outline"),
                 }

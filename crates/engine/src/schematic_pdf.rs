@@ -458,17 +458,21 @@ struct GlobalTag {
 
 /// Outline for a global label's shape, all within the same `width` so link areas and spacing
 /// do not depend on the shape. A point at the anchor reads as a signal coming in, a point at
-/// the far end as one going out, both ends as bidirectional and a square tag as passive. A
-/// tri-state tag is the bidirectional outline with a bar across its inner end. No shape
+/// the far end as one going out, both ends as bidirectional and a square tag as passive. An
+/// input tag also has a notched far end, like an arrow's tail, so it differs from the plain
+/// tag. A tri-state tag is the bidirectional outline with a bar across its inner end. No shape
 /// keeps the plain tag, which points at the anchor.
 fn global_tag(shape: Option<crate::net_labels::Shape>, width: i64, h: i64) -> GlobalTag {
     use crate::net_labels::Shape;
-    let pointed_in = [(0, 0), (h, -h), (width, -h), (width, h), (h, h)];
+    // Shapes shaped at both ends use half-length noses, so the name keeps the same margin.
+    let m = h / 2;
+    let both = vec![(0, 0), (m, -h), (width - m, -h), (width, 0), (width - m, h), (m, h)];
     let (outline, bar, middle) = match shape {
-        None | Some(Shape::Input) => (pointed_in.to_vec(), None, (h + width) / 2),
+        None => (vec![(0, 0), (h, -h), (width, -h), (width, h), (h, h)], None, (h + width) / 2),
+        Some(Shape::Input) => (vec![(0, 0), (m, -h), (width, -h), (width - m, 0), (width, h), (m, h)], None, width / 2),
         Some(Shape::Output) => (vec![(0, -h), (width - h, -h), (width, 0), (width - h, h), (0, h)], None, (width - h) / 2),
-        Some(Shape::Bidirectional) => (vec![(0, 0), (h, -h), (width - h, -h), (width, 0), (width - h, h), (h, h)], None, width / 2),
-        Some(Shape::TriState) => (vec![(0, 0), (h, -h), (width - h, -h), (width, 0), (width - h, h), (h, h)], Some([(h, -h), (h, h)]), width / 2),
+        Some(Shape::Bidirectional) => (both, None, width / 2),
+        Some(Shape::TriState) => (both, Some([(m, -h), (m, h)]), width / 2),
         Some(Shape::Passive) => (vec![(0, -h), (width, -h), (width, h), (0, h)], None, width / 2),
     };
     GlobalTag { outline, bar, middle }

@@ -51,6 +51,7 @@ fn a_shape_is_refused_off_global_labels_and_for_unknown_spellings() {
         json!({"name":"SIG","style":"local","shape":"input","x_nm":0,"y_nm":0}),
         json!({"name":"D[0..3]","style":"bus","shape":"output","x_nm":0,"y_nm":0}),
         json!({"name":"SIG","style":"global","shape":"diamond","x_nm":0,"y_nm":0}),
+        json!({"name":"SIG","style":"global","shape":{"input":null},"x_nm":0,"y_nm":0}),
     ] {
         let mut params = params;
         params["expected_revision"] = json!(s.revision());
@@ -83,7 +84,7 @@ fn a_shape_is_an_optional_stored_member_that_round_trips() {
     assert_eq!(reopened.net_labels()[0].shape, Some(Shape::Bidirectional));
     assert_eq!(persistence::encode_documents(reopened).unwrap(), shaped);
 
-    for (shape, style) in [(Value::Null, "global"), (json!("diamond"), "global"), (json!("input"), "local")] {
+    for (shape, style) in [(Value::Null, "global"), (json!("diamond"), "global"), (json!({"input":null}), "global"), (json!("input"), "local")] {
         let mut broken = sheet.clone();
         broken["net_labels"][0]["shape"] = shape.clone();
         broken["net_labels"][0]["style"] = json!(style);

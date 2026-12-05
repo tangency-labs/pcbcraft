@@ -59,9 +59,15 @@ pub struct Label {
 }
 /// Global-label shapes share the five hierarchical interface directions and spellings.
 pub type Shape = crate::hierarchy::Direction;
-/// Omission means no shape; an explicit null in a stored record is refused like `text`.
+/// Omission means no shape; an explicit null in a stored record is refused like `text`. Only
+/// one of the five strings is accepted, never serde's map form such as `{"input": null}`.
 fn shape<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Shape>, D::Error> {
-    Shape::deserialize(d).map(Some)
+    let spelling = String::deserialize(d)?;
+    parse_shape(&spelling).map(Some).ok_or_else(|| serde::de::Error::custom(format!("unknown global label shape {spelling:?}")))
+}
+/// The shape a stored or command spelling names, or `None` for any other text.
+pub(crate) fn parse_shape(spelling: &str) -> Option<Shape> {
+    Shape::ALL.into_iter().find(|shape| shape.as_str() == spelling)
 }
 /// Omission preserves legacy text; explicit null cannot erase an authored appearance.
 fn text_layout<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<schematic::fields::Layout>, D::Error> {
@@ -360,8 +366,10 @@ fn requested_shape(params: &Value, style: Style, existing: Option<Shape>) -> Res
         None => return Ok(existing.filter(|_| style.global())),
         Some(Value::Null) => None,
         Some(value) => Some(
-            serde_json::from_value(value.clone())
-                .map_err(|_| CommandError::InvalidParams("shape must be input, output, bidirectional, tri_state, passive or null".into()))?,
+            value
+                .as_str()
+                .and_then(parse_shape)
+                .ok_or_else(|| CommandError::InvalidParams("shape must be input, output, bidirectional, tri_state, passive or null".into()))?,
         ),
     };
     if shape.is_some() && !style.global() {

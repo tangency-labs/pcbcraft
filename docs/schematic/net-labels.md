@@ -47,8 +47,9 @@ electrical conflict or change which labels connect.
 
 A global label can show which way its signal goes. Its optional shape is
 `input`, `output`, `bidirectional`, `tri_state` or `passive`, the same five
-words as hierarchical label directions. The tag points at its anchor for an
-input, away from it for an output and both ways for bidirectional. A tri-state
+words as hierarchical label directions. An input tag points at its anchor and
+has a notched far end, like an arrow's tail. An output tag points away from the
+anchor and a bidirectional tag points both ways. A tri-state
 tag adds a bar across its inner end, and a passive tag is square. A global label
 without a shape keeps the plain tag that points at its anchor. Every shape takes
 the same space, so changing it moves nothing. The canvas and the schematic PDF
