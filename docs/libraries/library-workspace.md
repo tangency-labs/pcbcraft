@@ -33,8 +33,8 @@ type, colors, spacing and interaction states define the visual treatment.
 4. Click **Import**. The file is read and checked off the editor loop; the
    library notice says "Saved <name> to the library." or why it was refused.
    A refusal before the read starts stays in the form.
-5. Select the library in the Browser: the model is listed with the type
-   **3D model**.
+5. The model is listed in the library with the type **3D model**, under the
+   library's **3D models** branch in the Browser, and with **Type › 3D model**.
 
 A model cannot be attached to a part or footprint yet, and no 3D view shows it;
 binding is slice 4 of the [3D model records contract](../design/3d-model-records.md#delivery-order).

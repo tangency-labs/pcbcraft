@@ -965,3 +965,25 @@ fn live_mcp_lists_the_model_import_with_its_metadata_schema() {
     assert_eq!(import["params"]["properties"]["metadata"]["required"], json!(["name", "license", "redistribution", "source"]), "{import}");
     assert!(!commands.iter().any(|entry| entry["id"] == sources::PREPARE_MODEL_IMPORT));
 }
+
+/// Imported models are a browser kind of their own: the library's tree has a 3D models node
+/// that lists only models, and the Type filter offers 3D model.
+#[test]
+fn browser_lists_imported_models_under_their_own_node() {
+    use egui_kittest::{Harness, kittest::Queryable};
+    let (mut app, temp) = fixture();
+    let ctx = Context::default();
+    let step = temp.path().join("box.step");
+    std::fs::write(&step, BOX).unwrap();
+    live_command(&mut app, &ctx, "app.library_import_model", json!({"source":"workshop-source","path":step,"metadata":box_metadata()})).unwrap();
+    finish(&mut app, &ctx);
+    let view = app.views.active.id();
+    app.run_window_command(&ctx, "app.library_browse", &json!({"view":view.0,"source":"workshop-source","type":0})).unwrap();
+    let mut h = Harness::builder().with_size(egui::vec2(1500., 900.)).with_max_steps(64).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    crate::tests::click(&mut h, "Browser tree actions");
+    crate::tests::click(&mut h, "Expand all branches");
+    crate::tests::click(&mut h, "3D models in Workshop");
+    h.get_by_label("3D model workshop/box-body r1");
+    assert!(h.query_by_label("Symbol workshop/connector r4").is_none());
+}

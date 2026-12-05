@@ -1055,7 +1055,7 @@ impl PcbApp {
                         state.part_document = None;
                     }
                     if open {
-                        for (kind, label) in [(1, "Symbols"), (2, "Footprints"), (3, "Generic parts"), (4, "Orderable parts")] {
+                        for (kind, label) in [(1, "Symbols"), (2, "Footprints"), (3, "Generic parts"), (4, "Orderable parts"), (5, "3D models")] {
                             if counts[kind] == 0 {
                                 continue;
                             }
@@ -1545,7 +1545,8 @@ fn kind_slug(kind: usize) -> (&'static str, ToolIcon) {
         1 => ("symbol", ToolIcon::Symbol),
         2 => ("footprint", ToolIcon::Footprint),
         3 => ("part", ToolIcon::Bom),
-        _ => ("orderable", ToolIcon::Shared("library")),
+        4 => ("orderable", ToolIcon::Shared("library")),
+        _ => ("model", ToolIcon::Shared("library")),
     }
 }
 
@@ -1556,7 +1557,8 @@ fn kind_index(kind: Kind) -> usize {
         Kind::Footprint => 2,
         Kind::Part => 3,
         Kind::ManufacturerPart => 4,
-        Kind::Category | Kind::Model => 0,
+        Kind::Model => 5,
+        Kind::Category => 0,
     }
 }
 /// User-facing names follow #315 without renaming persisted records or commands.
@@ -1584,7 +1586,7 @@ struct TreeRow {
 #[derive(Clone, Debug, Default)]
 struct TreeCache {
     identity: Option<Arc<()>>,
-    counts: BTreeMap<String, [usize; 5]>,
+    counts: BTreeMap<String, [usize; 6]>,
     rows: BTreeMap<(String, usize), Arc<[TreeRow]>>,
 }
 impl TreeCache {
@@ -1596,7 +1598,7 @@ impl TreeCache {
         }
     }
     /// Identity counts per kind for `source`, as [`latest_counts`] computes them.
-    fn counts(&mut self, catalog: &pcbcraft_engine::library::sources::Catalog, source: &str) -> [usize; 5] {
+    fn counts(&mut self, catalog: &pcbcraft_engine::library::sources::Catalog, source: &str) -> [usize; 6] {
         self.sync(catalog);
         *self.counts.entry(source.to_owned()).or_insert_with(|| latest_counts(catalog.source_items(source)))
     }
@@ -1623,9 +1625,9 @@ impl TreeCache {
 const TREE_ITEM_LIMIT: usize = 500;
 
 /// How many identities of each kind `items` holds, counting each identity once whatever its
-/// revisions, indexed like [`kind_index`] (index 0 collects categories and models).
-fn latest_counts(items: &[Item]) -> [usize; 5] {
-    let mut counts = [0; 5];
+/// revisions, indexed like [`kind_index`] (index 0 collects categories).
+fn latest_counts(items: &[Item]) -> [usize; 6] {
+    let mut counts = [0; 6];
     for item in latest_items(items) {
         counts[kind_index(item.key.kind)] += 1;
     }
