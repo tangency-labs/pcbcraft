@@ -1,0 +1,579 @@
+//! Fan surface pads out to inner-layer planes: one short stub and one checked through via per pad.
+//!
+//! Planning reads one immutable board snapshot and its prepared clearance query. Every stub and
+//! via is checked against existing copper, earlier fan-outs from the same request, footprint
+//! rule areas and the Board Outline before it is accepted. The result is a candidate board plus a
+//! per-pad report; the copper-edit job then runs the shared contact and class-rule validation
+//! and publishes it as one undo step.
+use super::*;
+use crate::board::{
+    clearance::{ClearanceQuery, ObjectKind, ObstacleId, Overlay},
+    drc::Outline,
+    footprint_rule_area::Restriction,
+    geometry::Contour,
+    setup::LayerPurpose,
+    view::BoardTarget,
+};
+
+#[cfg(test)]
+mod tests;
+
+/// Add a stub and a through via from each addressed pad to its net's inner-layer plane.
+pub const FANOUT_PADS: &str = "pcb.fanout_pads";
+/// Most pads one request may address.
+pub const MAX_PADS: usize = 1024;
+/// Most net names one footprint filter may list.
+pub const MAX_NET_FILTER: usize = 64;
+/// Distance between successive candidate via positions along one direction.
+const STEP_NM: i64 = 50_000;
+/// Default farthest via edge from the pad edge, beyond the minimum clearance gap.
+pub const DEFAULT_REACH_NM: i64 = 1_000_000;
+/// Candidate via centers are rounded to this grid so reports and saved files stay tidy.
+const GRID_NM: i64 = 1_000;
+
+/// Which way a via may leave its pad.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Direction {
+    /// Away from the footprint origin first, then sideways, then the outward diagonals.
+    Auto,
+    /// Only away from the footprint origin, along the larger axis of the pad's offset.
+    Outward,
+    /// Only toward -X.
+    Left,
+    /// Only toward +X.
+    Right,
+    /// Only toward -Y.
+    Up,
+    /// Only toward +Y.
+    Down,
+}
+
+impl Direction {
+    /// Accepted spellings, in catalog order.
+    const NAMES: [&str; 6] = ["auto", "outward", "left", "right", "up", "down"];
+
+    /// Parse a catalog spelling; `None` for anything else.
+    fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "auto" => Self::Auto,
+            "outward" => Self::Outward,
+            "left" => Self::Left,
+            "right" => Self::Right,
+            "up" => Self::Up,
+            "down" => Self::Down,
+            _ => return None,
+        })
+    }
+}
+
+/// Describe the pad list for command clients.
+pub(crate) fn pads_schema() -> Value {
+    json!({"type":"array","minItems":1,"maxItems":MAX_PADS,"items":pad_address_schema()})
+}
+
+/// Describe the direction choice for command clients.
+pub(crate) fn direction_schema() -> Value {
+    json!({"type":"string","enum":Direction::NAMES})
+}
+
+/// Describe the footprint net filter for command clients.
+pub(crate) fn nets_schema() -> Value {
+    json!({"type":"array","minItems":1,"maxItems":MAX_NET_FILTER,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":256}})
+}
+
+/// Accept 1 to [`MAX_PADS`] strict pad addresses.
+pub(crate) fn validate_pads(value: &Value) -> Result<(), &'static str> {
+    match value.as_array() {
+        Some(pads) if (1..=MAX_PADS).contains(&pads.len()) && pads.iter().all(|pad| pad_address(pad).is_some()) => Ok(()),
+        _ => Err("must list 1 to 1024 pads, each a footprint ID and a pad number"),
+    }
+}
+
+/// Accept one of [`Direction::NAMES`].
+pub(crate) fn validate_direction(value: &Value) -> Result<(), &'static str> {
+    value.as_str().and_then(Direction::parse).map(drop).ok_or("must be auto, outward, left, right, up or down")
+}
+
+/// Accept 1 to [`MAX_NET_FILTER`] distinct non-empty net names.
+pub(crate) fn validate_nets(value: &Value) -> Result<(), &'static str> {
+    let names: Option<Vec<&str>> = value.as_array().and_then(|names| names.iter().map(Value::as_str).collect());
+    match names {
+        Some(names)
+            if (1..=MAX_NET_FILTER).contains(&names.len())
+                && names.iter().all(|name| (1..=256).contains(&name.len()))
+                && names.iter().collect::<BTreeSet<_>>().len() == names.len() =>
+        {
+            Ok(())
+        }
+        _ => Err("must list 1 to 64 distinct net names"),
+    }
+}
+
+/// The planned edit: a candidate board (absent for a preview, an all-or-nothing refusal or no
+/// accepted pad), the identities it adds, and the reply envelope.
+pub(super) struct Prepared {
+    pub(super) candidate: Option<Project>,
+    pub(super) added: BTreeSet<Uuid>,
+    pub(super) report: Value,
+}
+
+/// Parsed request after catalog validation.
+struct Request {
+    pads: Vec<(String, String)>,
+    direction: Direction,
+    reach_nm: i64,
+    width_nm: Option<i64>,
+    diameter_nm: Option<i64>,
+    drill_nm: Option<i64>,
+    all_or_nothing: bool,
+    dry_run: bool,
+}
+
+/// Resolve the addressed pads in request order. `pads` names them directly; `footprint` takes
+/// every pad of that footprint in its pad order, keeping only nets named by `nets` when given
+/// and, without `nets`, only pads on a net with an inner-layer zone. Exactly one of `pads` and
+/// `footprint` is required, and `nets` needs `footprint`.
+fn request(view: BoardView<'_>, params: &Value, plane_pad: impl Fn(&str, &str) -> bool) -> Result<Request, CommandError> {
+    let invalid = |message: &str| CommandError::InvalidParams(message.into());
+    let pads = match (params.get("pads"), params.get("footprint")) {
+        (Some(pads), None) => {
+            if params.get("nets").is_some() {
+                return Err(invalid("`nets` filters the pads of `footprint`; list the pads instead, or give `footprint`"));
+            }
+            let mut seen = BTreeSet::new();
+            let mut out = Vec::new();
+            for pad in pads.as_array().into_iter().flatten() {
+                let (footprint, number) = (pad["footprint"].as_str().unwrap_or_default(), pad["pad"].as_str().unwrap_or_default());
+                let placed = view.footprint(footprint).ok_or_else(|| CommandError::NotFound(format!("unknown footprint {footprint}")))?;
+                if !placed.pads.iter().any(|candidate| candidate.number == number) {
+                    return Err(CommandError::NotFound(format!("{footprint} has no pad {number}")));
+                }
+                if !seen.insert((footprint.to_owned(), number.to_owned())) {
+                    return Err(invalid("name each pad once"));
+                }
+                out.push((footprint.to_owned(), number.to_owned()));
+            }
+            out
+        }
+        (None, Some(footprint)) => {
+            let footprint = footprint.as_str().unwrap_or_default();
+            let placed = view.footprint(footprint).ok_or_else(|| CommandError::NotFound(format!("unknown footprint {footprint}")))?;
+            let nets: Option<BTreeSet<&str>> =
+                params.get("nets").and_then(Value::as_array).map(|names| names.iter().filter_map(Value::as_str).collect());
+            placed
+                .pads
+                .iter()
+                .filter(|pad| match &nets {
+                    Some(nets) => pad.net.as_deref().is_some_and(|net| nets.contains(net)),
+                    None => plane_pad(footprint, &pad.number),
+                })
+                .map(|pad| (footprint.to_owned(), pad.number.clone()))
+                .collect()
+        }
+        _ => return Err(invalid("give either `pads` or `footprint`")),
+    };
+    let optional = |name| params.get(name).map(|_| param::<i64>(params, name)).transpose();
+    Ok(Request {
+        pads,
+        direction: params
+            .get("direction")
+            .and_then(Value::as_str)
+            .map_or(Some(Direction::Auto), Direction::parse)
+            .ok_or_else(|| invalid("unknown direction"))?,
+        reach_nm: optional("max_reach_nm")?.unwrap_or(DEFAULT_REACH_NM),
+        width_nm: optional("width_nm")?,
+        diameter_nm: optional("via_diameter_nm")?,
+        drill_nm: optional("via_drill_nm")?,
+        all_or_nothing: params["all_or_nothing"].as_bool() == Some(true),
+        dry_run: params["dry_run"].as_bool() == Some(true),
+    })
+}
+
+/// One reason a candidate spot was rejected, measured where the check found it.
+#[derive(Clone, Debug)]
+struct Block {
+    rule: &'static str,
+    other: String,
+    required_nm: Option<i64>,
+    actual_nm: Option<f64>,
+    at: Point,
+}
+
+impl Block {
+    /// The report form; measurements are omitted where the rule has none.
+    fn report(&self) -> Value {
+        let mut out = json!({"rule":self.rule,"other_object":self.other,"at":self.at});
+        if let Some(required) = self.required_nm {
+            out["required_nm"] = json!(required);
+        }
+        if let Some(actual) = self.actual_nm {
+            out["actual_nm"] = json!(actual.round() as i64);
+        }
+        out
+    }
+}
+
+/// One accepted fan-out, kept until the candidate is built.
+struct Fanned {
+    pad: (String, String),
+    net: Option<String>,
+    net_id: Uuid,
+    direction: [i64; 2],
+    via: Via,
+    stub: Track,
+}
+
+/// Everything one planning pass reads from the snapshot, resolved once.
+struct Planner<'q> {
+    query: &'q ClearanceQuery,
+    overlay: Overlay<'q>,
+    outline: Outline,
+    copper: Vec<Uuid>,
+    /// Inner-layer zones as (net, zone index into the board's zones).
+    planes: Vec<(Uuid, usize)>,
+    memberships: BTreeMap<usize, Option<Uuid>>,
+    /// Pad clearance objects by `footprint-N:pad` name, in query order.
+    pads: BTreeMap<String, Vec<usize>>,
+    /// Islands that already hold a via or a pad spanning several copper layers.
+    reached: BTreeSet<usize>,
+    values: super::super::rules::Values,
+}
+
+impl<'q> Planner<'q> {
+    /// Capture the outline, layers, planes and pad objects of the query's own board snapshot.
+    fn new(query: &'q ClearanceQuery, view: BoardView<'_>) -> Result<Self, CommandError> {
+        let copper: Vec<_> = view.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Copper).map(|layer| layer.id).collect();
+        let inner: BTreeSet<_> =
+            view.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Copper && layer.side.is_none()).map(|layer| layer.id).collect();
+        let planes = view.zones().iter().enumerate().filter(|(_, zone)| inner.contains(&zone.layer)).map(|(index, zone)| (zone.net, index)).collect();
+        let memberships = super::super::fill::persistent_memberships(view).map_err(CommandError::Unavailable)?;
+        let mut pads: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        let mut reached = BTreeSet::new();
+        for (index, object) in query.objects().iter().enumerate() {
+            match object.kind {
+                ObjectKind::Pad => {
+                    pads.entry(object.name.clone()).or_default().push(index);
+                    if object.layers.len() > 1 {
+                        reached.insert(object.island);
+                    }
+                }
+                ObjectKind::Via => {
+                    reached.insert(object.island);
+                }
+                _ => {}
+            }
+        }
+        Ok(Self {
+            query,
+            overlay: query.overlay(),
+            outline: view.outline_edges(),
+            copper,
+            planes,
+            memberships,
+            pads,
+            reached,
+            values: view.effective_rules().values,
+        })
+    }
+
+    /// The persistent net of a pad object with exactly one intended net.
+    fn pad_net(&self, index: usize) -> Option<Uuid> {
+        match self.query.objects()[index].intended_nets.as_slice() {
+            [net] => self.memberships.get(net).copied().flatten(),
+            _ => None,
+        }
+    }
+
+    /// Whether the named pad sits on a net that has a zone on an inner copper layer.
+    fn is_plane_pad(&self, footprint: &str, pad: &str) -> bool {
+        self.pads
+            .get(&format!("{footprint}:{pad}"))
+            .and_then(|objects| objects.first())
+            .and_then(|&index| self.pad_net(index))
+            .is_some_and(|net| self.planes.iter().any(|(plane, _)| *plane == net))
+    }
+
+    /// Plan one pad: refuse it with a reason, or stage its stub and via for later pads to see.
+    fn plan(&mut self, view: BoardView<'_>, request: &Request, footprint: &str, number: &str) -> Result<Result<Fanned, Value>, CommandError> {
+        let refuse = |reason: &str, message: String| Ok(Err(json!({"reason":reason,"message":message})));
+        let name = format!("{footprint}:{number}");
+        let Some(objects) = self.pads.get(&name).cloned() else {
+            return refuse("no_copper", format!("{name} has no copper land"));
+        };
+        let index = objects[0];
+        let pad = &self.query.objects()[index];
+        if objects.len() > 1 || pad.layers.len() != 1 {
+            return refuse("through_hole", format!("{name} already spans several copper layers"));
+        }
+        let layer = pad.layers[0];
+        let Some(net) = self.pad_net(index) else {
+            return refuse("no_net", format!("{name} has no single persistent net"));
+        };
+        let planes: Vec<usize> = self.planes.iter().filter(|(plane, _)| *plane == net).map(|(_, zone)| *zone).collect();
+        if planes.is_empty() {
+            return refuse("no_plane", format!("{name} is on a net with no zone on an inner copper layer"));
+        }
+        if self.reached.contains(&pad.island) {
+            return refuse("already_connected", format!("{name} already reaches a via or a through-hole pad through copper"));
+        }
+        let (center, bounds, pad_contour, pad_layers) = (pad.at, pad.contour.bounds(), pad.contour.clone(), pad.layers.clone());
+        let pad_net_name = pad.net.clone();
+        let policy =
+            self.overlay.probe(&pad_contour, &pad_layers, Some(ObstacleId::Source(index)))?.probe_rules.filter(|rules| rules.has_dimensions());
+        let sizes = match &policy {
+            Some(policy) => {
+                policy.track_width(request.width_nm).and_then(|width| Ok((width, policy.via_sizes(request.diameter_nm, request.drill_nm)?)))
+            }
+            None => Ok((
+                request.width_nm.unwrap_or(self.values.preferred_track_width_nm),
+                (
+                    request.diameter_nm.unwrap_or(self.values.preferred_via_diameter_nm),
+                    request.drill_nm.unwrap_or(self.values.preferred_via_drill_nm),
+                ),
+            )),
+        };
+        let (width_nm, (diameter_nm, drill_nm)) = match sizes {
+            Ok(sizes) => sizes,
+            Err(error) => return refuse("net_class", error.to_string()),
+        };
+        if drill_nm >= diameter_nm {
+            return Err(CommandError::InvalidParams("the via drill must be smaller than its diameter".into()));
+        }
+        let hard = policy.as_ref().map_or(self.values, |rules| rules.hard_values(self.values));
+        let gap = hard.clearance_nm.max(self.values.clearance_nm);
+        let footprint_at = view.footprint(footprint).map_or(center, |placed| placed.position);
+        let mut first_block = None;
+        for direction in directions(request.direction, center, footprint_at) {
+            let unit = unit(direction);
+            let extent = [[bounds[0], bounds[1]], [bounds[2], bounds[1]], [bounds[2], bounds[3]], [bounds[0], bounds[3]]]
+                .iter()
+                .map(|corner| (corner[0] - center.x_nm as f64) * unit[0] + (corner[1] - center.y_nm as f64) * unit[1])
+                .fold(0., f64::max);
+            let start = extent + gap as f64 + diameter_nm as f64 / 2.;
+            let mut offset = 0;
+            while offset <= request.reach_nm {
+                let distance = start + offset as f64;
+                let at = Point { x_nm: grid(center.x_nm as f64 + unit[0] * distance), y_nm: grid(center.y_nm as f64 + unit[1] * distance) };
+                offset += STEP_NM;
+                let via_contour = Contour::capsule(at, at, diameter_nm as f64 / 2.);
+                let stub_contour = Contour::segment(center, at, width_nm)?;
+                let block = self.check(view, &planes, index, layer, at, &via_contour, &stub_contour, hard.edge_clearance_nm)?;
+                if let Some(block) = block {
+                    first_block.get_or_insert(block);
+                    continue;
+                }
+                let via =
+                    Via { id: crate::fresh_id()?, net_assignment: None, locked: false, at, diameter_nm, drill_nm, test_points: Default::default() };
+                let stub = Track { id: crate::fresh_id()?, locked: false, layer, width_nm, start: center, end: at };
+                self.overlay.add(via.id, via_contour, self.copper.clone(), Some(index))?;
+                self.overlay.add(stub.id, stub_contour, vec![layer], Some(index))?;
+                self.reached.insert(self.query.objects()[index].island);
+                return Ok(Ok(Fanned { pad: (footprint.to_owned(), number.to_owned()), net: pad_net_name, net_id: net, direction, via, stub }));
+            }
+        }
+        let mut refusal = json!({"reason":"no_free_spot","message":format!("no via spot within reach of {name} clears copper, rule areas, the board edge and stays on its plane")});
+        if let Some(block) = first_block {
+            refusal["blocked"] = block.report();
+        }
+        Ok(Err(refusal))
+    }
+
+    /// Check one candidate spot. Return the first rule it breaks, in a fixed order: board
+    /// outline and edge clearance, plane coverage, rule areas, then copper for the via and stub.
+    #[allow(clippy::too_many_arguments)]
+    fn check(
+        &self,
+        view: BoardView<'_>,
+        planes: &[usize],
+        pad: usize,
+        layer: Uuid,
+        at: Point,
+        via: &Contour,
+        stub: &Contour,
+        edge_clearance_nm: i64,
+    ) -> Result<Option<Block>, CommandError> {
+        let block = |rule, other: String, required_nm, actual_nm| Ok(Some(Block { rule, other, required_nm, actual_nm, at }));
+        let outside = !self.outline.contains(via);
+        if let Some((drawing, actual, crosses)) = self.outline.blocking_edge(via, outside)
+            && (outside || crosses || actual < edge_clearance_nm as f64)
+        {
+            let rule = if outside {
+                "outside_board_outline"
+            } else if crosses {
+                "board_edge_crossing"
+            } else {
+                "board_edge_clearance"
+            };
+            return block(rule, drawing.to_string(), Some(edge_clearance_nm), Some(actual));
+        }
+        if let Some(&zone) = planes.first()
+            && !planes.iter().any(|&zone| view.zones()[zone].contains(at))
+        {
+            return block("outside_plane", view.zones()[zone].id.to_string(), None, None);
+        }
+        let authority = self.query.authority();
+        if let Some(area) = authority.restricted_area(via, &self.copper, Restriction::Vias)? {
+            return block("rule_area", area, None, None);
+        }
+        if let Some(area) = authority.restricted_area(stub, &[layer], Restriction::Tracks)? {
+            return block("rule_area", area, None, None);
+        }
+        for (contour, layers) in [(via, &self.copper[..]), (stub, std::slice::from_ref(&layer))] {
+            let probe = self.overlay.probe(contour, layers, Some(ObstacleId::Source(pad)))?;
+            let mut spacing = None;
+            for decision in &probe.decisions {
+                let other = self.overlay.object(decision.obstacle).map_or_else(String::new, |object| object.name.clone());
+                if decision.touches && decision.conflicting_nets {
+                    return block("conflicting_contact", other, Some(decision.clearance_nm), Some(decision.gap_nm));
+                }
+                if decision.clearance_violation && spacing.is_none() {
+                    spacing = Some((other, decision.clearance_nm, decision.gap_nm));
+                }
+            }
+            if let Some((other, required, actual)) = spacing {
+                return block("copper_clearance", other, Some(required), Some(actual));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Candidate directions as integer unit vectors (diagonals are normalized later), in the fixed
+/// try order. `Auto` tries outward, its two sideways directions, then the two outward
+/// diagonals; a pad at its footprint origin has no outward side and tries all eight compass
+/// directions starting with +X. Explicit directions try only that one.
+fn directions(choice: Direction, pad: Point, origin: Point) -> Vec<[i64; 2]> {
+    let (dx, dy) = (pad.x_nm - origin.x_nm, pad.y_nm - origin.y_nm);
+    let outward = if dx == 0 && dy == 0 {
+        None
+    } else if dx.abs() >= dy.abs() {
+        Some([dx.signum(), 0])
+    } else {
+        Some([0, dy.signum()])
+    };
+    match choice {
+        Direction::Left => vec![[-1, 0]],
+        Direction::Right => vec![[1, 0]],
+        Direction::Up => vec![[0, -1]],
+        Direction::Down => vec![[0, 1]],
+        Direction::Outward => outward.into_iter().collect(),
+        Direction::Auto => match outward {
+            Some([ox, oy]) => {
+                let (side_a, side_b) = ([-oy, ox], [oy, -ox]);
+                vec![[ox, oy], side_a, side_b, [ox + side_a[0], oy + side_a[1]], [ox + side_b[0], oy + side_b[1]]]
+            }
+            None => vec![[1, 0], [0, 1], [-1, 0], [0, -1], [1, 1], [-1, 1], [-1, -1], [1, -1]],
+        },
+    }
+}
+
+/// Normalize an integer compass direction.
+fn unit(direction: [i64; 2]) -> [f64; 2] {
+    let length = (direction[0] as f64).hypot(direction[1] as f64);
+    [direction[0] as f64 / length, direction[1] as f64 / length]
+}
+
+/// Round a coordinate to the nearest [`GRID_NM`].
+fn grid(value: f64) -> i64 {
+    (value / GRID_NM as f64).round() as i64 * GRID_NM
+}
+
+/// Name a compass direction for the report.
+fn direction_name(direction: [i64; 2]) -> &'static str {
+    match direction {
+        [1, 0] => "right",
+        [-1, 0] => "left",
+        [0, -1] => "up",
+        [0, 1] => "down",
+        [1, 1] => "down_right",
+        [-1, 1] => "down_left",
+        [-1, -1] => "up_left",
+        _ => "up_right",
+    }
+}
+
+/// Plan every addressed pad against the prepared query, in request order, and build the
+/// candidate board. Earlier accepted stubs and vias are obstacles for later pads. A preview,
+/// an all-or-nothing request with a refused pad, or a request with no accepted pad returns no
+/// candidate. The report names each fanned pad's via and stub, and each refused pad's reason;
+/// created IDs are reported only when the edit is applied.
+pub(super) fn prepare(project: &Project, target: BoardTarget, query: &ClearanceQuery, params: &Value) -> Result<Prepared, CommandError> {
+    let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+    let mut planner = Planner::new(query, view)?;
+    if planner.outline.polygons.is_empty() {
+        return Err(CommandError::Unavailable("Fan-out needs a closed Board Outline.".into()));
+    }
+    if planner.copper.len() < 3 {
+        return Err(CommandError::Unavailable("Fan-out needs a board with an inner copper layer.".into()));
+    }
+    let request = request(view, params, |footprint, pad| planner.is_plane_pad(footprint, pad))?;
+    let mut fanned = Vec::new();
+    let mut refused = Vec::new();
+    for (footprint, number) in &request.pads {
+        match planner.plan(view, &request, footprint, number)? {
+            Ok(done) => fanned.push(done),
+            Err(mut refusal) => {
+                refusal["pad"] = json!({"footprint":footprint,"pad":number});
+                refused.push(refusal);
+            }
+        }
+    }
+    let apply = !request.dry_run && !fanned.is_empty() && !(request.all_or_nothing && !refused.is_empty());
+    let rows: Vec<_> = fanned
+        .iter()
+        .map(|done| {
+            let mut row = json!({
+                "pad":{"footprint":done.pad.0,"pad":done.pad.1},
+                "net":done.net,
+                "net_id":done.net_id,
+                "direction":direction_name(done.direction),
+                "via":{"at":done.via.at,"diameter_nm":done.via.diameter_nm,"drill_nm":done.via.drill_nm},
+                "stub":{"layer":done.stub.layer,"start":done.stub.start,"end":done.stub.end,"width_nm":done.stub.width_nm},
+            });
+            if apply {
+                row["via_id"] = json!(done.via.id);
+                row["track_ids"] = json!([done.stub.id]);
+            }
+            row
+        })
+        .collect();
+    let report = json!({
+        "board":target.board,
+        "dry_run":request.dry_run,
+        "all_or_nothing":request.all_or_nothing,
+        "applied":apply,
+        "fanned":rows,
+        "refused":refused,
+    });
+    let mut envelope = serde_json::Map::with_capacity(2);
+    envelope.insert("revision".into(), json!(query.authority().revision()));
+    envelope.insert("fanout".into(), report);
+    let report = Value::Object(envelope);
+    if !apply {
+        return Ok(Prepared { candidate: None, added: BTreeSet::new(), report });
+    }
+    let (mut tracks, mut vias) = (project.board.tracks.clone(), project.board.vias.clone());
+    let mut added = BTreeSet::new();
+    for done in fanned {
+        added.extend([done.via.id, done.stub.id]);
+        vias.push(done.via);
+        tracks.push(done.stub);
+    }
+    validate(project, &mut tracks, &mut vias).map_err(CommandError::InvalidParams)?;
+    let mut next = project.clone();
+    let board = std::sync::Arc::make_mut(&mut next.board);
+    board.tracks = tracks;
+    board.vias = vias;
+    Ok(Prepared { candidate: Some(next), added, report })
+}
+
+impl Session {
+    /// Plan, validate and publish a fan-out through the shared copper-edit job, as the live
+    /// editor does. Returns the per-pad report with the new revision.
+    pub(crate) fn fanout_pads(&mut self, params: &Value) -> Result<Value, CommandError> {
+        let mut job = self.prepare_copper_edit(FANOUT_PADS, params)?;
+        while !job.step(1024) {}
+        let prepared = job.take_result()?.ok_or_else(|| CommandError::Unavailable("Fan-out preparation returned no result.".into()))?;
+        self.commit_copper_edit_with_report(prepared)?.1.ok_or_else(|| CommandError::Unavailable("Fan-out preparation returned no report.".into()))
+    }
+}
