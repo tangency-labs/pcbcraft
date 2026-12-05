@@ -572,6 +572,13 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     // Project/69 is the current vocabulary plus a required, nonempty variant registry.
     let variant_ids = match (project.format == VARIANT_PROJECT_FORMAT, project.assembly_variants.take()) {
         (true, Some(ids)) if !ids.is_empty() => {
+            // Bound the registry before any variant document is decoded for it.
+            if ids.len() > crate::board::assembly::variants::MAX_VARIANTS || ids.windows(2).any(|pair| pair[0] >= pair[1]) {
+                return Err(format!(
+                    "{ENTRY_POINT}: assembly_variants lists at most {} distinct IDs in ascending order.",
+                    crate::board::assembly::variants::MAX_VARIANTS
+                ));
+            }
             project.format = CURRENT_PROJECT_FORMAT.into();
             ids
         }

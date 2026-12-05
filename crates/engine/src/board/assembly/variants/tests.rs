@@ -183,7 +183,9 @@ fn deleted_part_leaves_a_stale_choice_that_refuses_the_export() {
     assert_eq!(listed[0]["population"], json!([{"component":r3,"reference":null,"fitted":false}]));
     let error = export(&mut f.s, json!(LITE)).unwrap_err().to_string();
     assert!(error.contains("Lite") && error.contains(&r3) && error.contains("no longer exist"), "{error}");
-    assert!(export(&mut f.s, Value::Null).is_ok(), "Base is not affected by a variant's stale choice");
+    // Base is refused only for the removal Update PCB still has to apply, not for the stale choice.
+    let base = export(&mut f.s, Value::Null).unwrap_err().to_string();
+    assert!(base.contains("R3 removed") && !base.contains("no longer exist"), "{base}");
 
     let error = try_apply(&mut f.s, SET_VARIANT_POPULATION, json!({"variant":LITE,"population":{r3.clone(): true}})).unwrap_err();
     assert!(error.to_string().contains(&r3), "{error}");
@@ -193,6 +195,8 @@ fn deleted_part_leaves_a_stale_choice_that_refuses_the_export() {
     f.s.apply("edit.redo", &json!({})).unwrap();
     populate(&mut f.s, LITE, json!({r3.clone(): null}));
     assert_eq!(inspect(&mut f.s)[0]["population"], json!([]));
+    let preview = f.s.execute(crate::PREVIEW_UPDATE, &json!({"expected_revision":f.s.revision()})).unwrap()["board_update_preview"].clone();
+    f.s.apply(crate::APPLY_UPDATE, &json!({"plan_token":preview["plan_token"],"expected_revision":f.s.revision()})).unwrap();
     assert!(export(&mut f.s, json!(LITE)).is_ok());
 }
 
@@ -280,6 +284,14 @@ fn inconsistent_variant_storage_is_refused() {
     let entry = String::from_utf8(before["project.json"].clone()).unwrap();
     empty.insert("project.json".into(), entry.replace("pcbcraft-project/68", "pcbcraft-project/69").into_bytes());
     assert!(decode_documents(&empty).unwrap_err().contains("assembly_variants"));
+
+    // A registry that repeats an ID is refused before any variant document is decoded for it.
+    let mut repeated = saved.clone();
+    let id = format!("\"{LITE}\"");
+    let registry = String::from_utf8(saved["project.json"].clone()).unwrap();
+    repeated.insert("project.json".into(), registry.replace(&id, &format!("{id}, {id}")).into_bytes());
+    assert_ne!(repeated["project.json"], saved["project.json"]);
+    assert!(decode_documents(&repeated).unwrap_err().contains("ascending order"));
 
     // A choice above the numeric ID watermark would attach to the next part allocated.
     let mut ahead = saved.clone();
