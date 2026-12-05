@@ -1,6 +1,6 @@
 # Release notes
 
-## 0.1.1 (unreleased)
+## 0.2.0 (unreleased)
 
 Native libraries can ship revision-specific lifecycle assertions under
 `lifecycle-assertions/`, and projects can pin exact assertion revisions and
@@ -13,6 +13,8 @@ assessment removes the document, and an older project header that carries it is
 refused.
 
 - Agents can replace a run of tracks with a new path in one undo step (Fixes #926). `pcb.replace_track_path` takes the track IDs of one connected run on one layer and new `points` that start and end exactly at the run's two free ends, removes the run and adds the path in one transaction, and returns the `removed` and `added` track IDs. A straight run becoming a meander used to take `pcb.delete_tracks` and then `pcb.add_tracks`: two undo steps, with the net open in between. The new path gets the same short and footprint rule-area checks as `pcb.add_tracks`; a run that is not one unbranched chain, a locked segment, a path that misses an end, a short, or a path that would no longer touch a pad, track or via the run touched (for example at a narrower `width_nm`) is refused with the board unchanged, naming the problem. `layer` and `width_nm` default to the run's own, and `dry_run` validates without editing. See [headless MCP](docs/automation/headless-mcp.md).
+- On Windows, a project opened from a mapped network drive keeps its drive letter in Recent projects, the file paths `inspect_editor` reports and open errors (#929). These used to show `\\?\UNC\server\share\…`. Open, Save and the save lock still use the resolved share path, so a drive letter remapped to another share while the project is open does not redirect Save. Older `\\?\UNC\…` entries in Recent projects stay as they are and still open.
+- MCP clients that read a tool result's `structuredContent` now get the whole result (#860). `list_commands` adds the listed commands as `commands` beside the API version, catalog revision, capabilities and scope; a headless `describe_command` returns `{"command": <descriptor>, "scope": ...}` instead of only the scope; and an `execute` that warns returns `{"result": ..., "warnings": [...]}` instead of only the warnings. The text parts are unchanged. See [the command API](docs/automation/command-api.md#command-api-version).
 - Home has an **Example projects** section with the bundled sensor node and dual LED flasher demos, each with a schematic preview and a one-line description (part of #600). They are built into the app, so they open offline on desktop and in the browser. Clicking a card opens a fresh, unsaved copy with no location, after the usual unsaved-changes question: the first Save asks where to keep it, the bundled example is never changed, and opening it again starts from the original. Agents use `file.open_example` with the stable ID `sensor-node` or `dual-led`, or click the live targets `home:example:sensor-node` and `home:example:dual-led`. See the [editor guide](docs/editor-guide.md#home-and-recent-projects).
 - DRC `unconnected` findings now name their net (#927). Each unrouted connection from `pcb.check_design` and **Inspect › DRC** reads "Unrouted connection on net GND" instead of "Unrouted connection", and carries a `nets` entry in the shape short findings already use: the snapshot-local net index, its display name and the two endpoint terminals. An assigned via island with no pad connection reports the via's net the same way ("Assigned via island on net GND has no physical pad connection."). Finding kinds, positions and `items` are unchanged. See [PCB layout workflow](docs/pcb-layout-workflow.md).
 - **Pour copper** and `pcb.refill_zones` no longer report a refused fill as "planar result: Budget" (#856). The message names the zone and says what the geometry kernel refused: a result with more boundary segments than one profile may hold, an empty boundary loop, or a loop that does not close, with the gap's size and position. A combined clearance cut whose result does not close is retried one cut at a time before the zone is reported unavailable. See [copper zones](docs/pcb/copper-zone-outlines.md#filling-and-checking).
@@ -319,7 +321,7 @@ preserves multi-pad/explicitly unconnected-pad mappings, and accepted baseline
 format 2 retains those maps. Older builds reject these new formats. Existing
 single-unit/native records keep their low-level encoding when unchanged; the
 ordinary first-save board-folder migration remains in effect. These additions
-are included in the unreleased 0.1.1 version. High-pin-count devices, KiCad import,
+are included in the unreleased 0.2.0 version. High-pin-count devices, KiCad import,
 vendor APIs and general pad stacks remain separate work.
 
 Each sheet now has a stable occurrence UUID, with one shared circuit use for the
