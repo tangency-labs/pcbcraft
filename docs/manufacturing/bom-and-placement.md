@@ -39,7 +39,7 @@ older project, shows its placed footprint's name instead. Custom field columns a
 without regard to case and use the first spelling met in reference order; a
 custom field named like a fixed column, such as `Manufacturer`, is headed
 `Manufacturer (custom field)`. An empty cell means the part has no such value. A BOM that would need more than
-4,194,304 custom field cells (parts times distinct custom field names) is refused.
+4,194,304 custom field cells (BOM parts times distinct custom field names) is refused.
 
 The grouped BOM has `References`, the same columns from `Value` through the custom
 fields, and `Quantity`. Parts share a row only when all those cells are equal, so
@@ -69,7 +69,7 @@ coordinate `-5.0000` or `-.5`, keeps its sign and is not prefixed.
 
 ## When the export is refused
 
-The BOM and the board must describe the same parts. While Update PCB still has a
+The board must be up to date with the schematic. While Update PCB still has a
 part to remove because it was removed from the schematic or excluded from the board,
 placed or not, a placed
 part whose package or pad map was changed in the schematic, or an unplaced part

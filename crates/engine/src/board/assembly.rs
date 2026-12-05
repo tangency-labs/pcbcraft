@@ -167,7 +167,7 @@ impl<'a> Tables<'a> {
                 }
             }
         }
-        custom_cell_budget(parts.len(), custom.len())?;
+        custom_cell_budget(parts.iter().filter(|part| !part.metadata.attributes.exclude_from_bom).count(), custom.len())?;
         // Mark a custom header as in the component table until no fixed or earlier header is
         // written the same, comparing the cells as written (after the formula guard).
         let mut headers: BTreeSet<_> = FIXED.iter().map(|fixed| fixed.to_lowercase()).collect();
