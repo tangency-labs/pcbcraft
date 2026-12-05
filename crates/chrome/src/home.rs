@@ -230,20 +230,38 @@ pub struct RecentCard<'a> {
     pub preview: PreviewState,
 }
 
-/// A bounded card with an app-rendered picture above its title/path and a separate removal
-/// button. The full path stays in accessible labels and hover text, including at compact widths.
-/// `paint` runs only for visible images, with a clipped painter and the computed image rectangle.
-/// The requested width is capped by `file_recent_card_max_width` and the available space.
-/// Preview height follows the inset width's aspect ratio within the theme's height bounds.
-pub fn recent_card(ui: &mut Ui, id: &str, width: f32, card: RecentCard<'_>, paint: impl FnOnce(&egui::Painter, Rect)) -> RecentAction {
+/// Application-owned labels and availability for a bundled example project card.
+pub struct ExampleCard<'a> {
+    pub title: &'a str,
+    /// One line saying what the example demonstrates; elided when the card is narrow.
+    pub description: &'a str,
+    pub enabled: bool,
+    pub preview: PreviewState,
+}
+
+/// What a project card's shared frame needs: its accessible names and availability.
+struct CardFrame<'a> {
+    /// The open target's accessible name.
+    label: &'a str,
+    /// The preview image's accessible name.
+    image_label: &'a str,
+    enabled: bool,
+    preview: PreviewState,
+}
+
+/// Draw the parts recent and example cards share: the open target, its surface and the preview
+/// image (or a placeholder naming the preview state). `paint` runs only for a ready, visible
+/// image. Returns the open target's response and the area left below the image for text.
+/// The requested width is capped by `file_recent_card_max_width` and the available space;
+/// preview height follows the inset width's aspect ratio within the theme's height bounds.
+fn project_card(ui: &mut Ui, id: &str, width: f32, frame: CardFrame<'_>, paint: impl FnOnce(&egui::Painter, Rect)) -> (Response, Rect) {
     let t = Tokens::get();
     let width = width.min(t.file_recent_card_max_width).min(ui.available_width()).max(0.0);
     let image_width = (width - t.file_card_inset * 2.0).max(0.0);
     let image_height = (image_width / t.file_preview_aspect_ratio).clamp(t.file_preview_min_height, t.file_preview_max_height);
     let height = image_height + t.file_card_inset * 2.0 + t.space_8 * 2.0 + t.font_button + t.font_small;
-    let label = format!("Open {} ({})", card.title, card.path);
-    let (rect, response) = recent_target(ui, id, width, height, &label, card.enabled);
-    let hot = card.enabled && (response.hovered() || response.has_focus());
+    let (rect, response) = recent_target(ui, id, width, height, frame.label, frame.enabled);
+    let hot = frame.enabled && (response.hovered() || response.has_focus());
     ui.painter().rect(
         rect,
         t.radius_lg,
@@ -254,13 +272,12 @@ pub fn recent_card(ui: &mut Ui, id: &str, width: f32, card: RecentCard<'_>, pain
     let inner = rect.shrink(t.file_card_inset);
     let image = Rect::from_min_size(inner.min, vec2(inner.width(), image_height));
     ui.painter().rect(image, t.radius_md, t.canvas, Stroke::new(1.0, t.file_border), StrokeKind::Inside);
-    let image_label = format!("Schematic preview: {} ({})", card.title, card.path);
     let image_response = ui.interact(image, ui.make_persistent_id(("recent:preview", id)), Sense::hover());
-    image_response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, &image_label));
-    if card.preview == PreviewState::Ready && ui.clip_rect().intersects(image) {
+    image_response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, frame.image_label));
+    if frame.preview == PreviewState::Ready && ui.clip_rect().intersects(image) {
         paint(&ui.painter().with_clip_rect(ui.clip_rect().intersect(image.shrink(t.space_2))), image);
-    } else if card.preview != PreviewState::Ready {
-        let label = match card.preview {
+    } else if frame.preview != PreviewState::Ready {
+        let label = match frame.preview {
             PreviewState::Loading => "Loading preview…",
             PreviewState::Empty => "Empty schematic",
             PreviewState::Unavailable => "Preview unavailable",
@@ -269,18 +286,33 @@ pub fn recent_card(ui: &mut Ui, id: &str, width: f32, card: RecentCard<'_>, pain
         MenuIcon::Open.paint_sized(ui.painter(), image.center() - vec2(0.0, t.space_8), t.space_24, t, false);
         ui.painter().text(image.center() + vec2(0.0, t.space_16), egui::Align2::CENTER_CENTER, label, FontId::proportional(t.font_small), t.file_dim);
     }
-    let top = image.bottom() + t.space_8;
+    let below = Rect::from_min_max(pos2(inner.left(), image.bottom() + t.space_8), inner.max);
+    (response, below)
+}
+
+/// A bounded card with an app-rendered picture above its title/path and a separate removal
+/// button. The full path stays in accessible labels and hover text, including at compact widths.
+/// `paint` runs only for visible images, with a clipped painter and the computed image rectangle.
+/// The requested width is capped by `file_recent_card_max_width` and the available space.
+/// Preview height follows the inset width's aspect ratio within the theme's height bounds.
+pub fn recent_card(ui: &mut Ui, id: &str, width: f32, card: RecentCard<'_>, paint: impl FnOnce(&egui::Painter, Rect)) -> RecentAction {
+    let t = Tokens::get();
+    let label = format!("Open {} ({})", card.title, card.path);
+    let image_label = format!("Schematic preview: {} ({})", card.title, card.path);
+    let frame = CardFrame { label: &label, image_label: &image_label, enabled: card.enabled, preview: card.preview };
+    let (response, below) = project_card(ui, id, width, frame, paint);
+    let top = below.top();
     let remove_size = t.space_24 + t.space_4;
-    let remove_rect = Rect::from_center_size(pos2(inner.right() - remove_size / 2.0, (top + inner.bottom()) / 2.0), vec2(remove_size, remove_size));
-    let right = (remove_rect.left() - t.space_4).max(inner.left());
+    let remove_rect = Rect::from_center_size(pos2(below.right() - remove_size / 2.0, (top + below.bottom()) / 2.0), vec2(remove_size, remove_size));
+    let right = (remove_rect.left() - t.space_4).max(below.left());
     text(
         ui,
-        Rect::from_min_max(pos2(inner.left(), top), pos2(right, top + t.font_button + t.space_2)),
+        Rect::from_min_max(pos2(below.left(), top), pos2(right, top + t.font_button + t.space_2)),
         card.title,
         fonts::semibold(t.font_button),
         t.text,
     );
-    let path_rect = Rect::from_min_max(pos2(inner.left(), top + t.font_button + t.space_4), pos2(right, inner.bottom()));
+    let path_rect = Rect::from_min_max(pos2(below.left(), top + t.font_button + t.space_4), pos2(right, below.bottom()));
     let path_font = FontId::monospace(t.font_small);
     let path = elide_path(ui, card.path, path_font.clone(), path_rect.width());
     text(ui, path_rect, &path, path_font, t.file_dim);
@@ -299,6 +331,31 @@ pub fn recent_card(ui: &mut Ui, id: &str, width: f32, card: RecentCard<'_>, pain
     response.on_hover_text(card.path);
     remove.on_hover_text("Remove from recent projects");
     picked
+}
+
+/// A card for a bundled example: the same frame and preview as a recent project, with the
+/// example's title and a one-line description instead of a path, and no removal button.
+/// The card publishes `id` as a live automation target, enabled exactly when it can be clicked,
+/// and returns its open response; the full description stays in the hover text.
+pub fn example_card(ui: &mut Ui, id: &str, width: f32, card: ExampleCard<'_>, paint: impl FnOnce(&egui::Painter, Rect)) -> Response {
+    let t = Tokens::get();
+    let label = format!("Open example {}", card.title);
+    let image_label = format!("Schematic preview: {}", card.title);
+    let enabled = card.enabled && ui.is_enabled();
+    let frame = CardFrame { label: &label, image_label: &image_label, enabled, preview: card.preview };
+    let (response, below) = project_card(ui, id, width, frame, paint);
+    let top = below.top();
+    text(
+        ui,
+        Rect::from_min_max(pos2(below.left(), top), pos2(below.right(), top + t.font_button + t.space_2)),
+        card.title,
+        fonts::semibold(t.font_button),
+        t.text,
+    );
+    let description = Rect::from_min_max(pos2(below.left(), top + t.font_button + t.space_4), below.max);
+    text(ui, description, card.description, FontId::proportional(t.font_small), t.file_dim);
+    crate::automation::publish_enabled(ui, &response, id, enabled);
+    response.on_hover_text(card.description)
 }
 
 /// Show the empty history without adding an inactive project row.

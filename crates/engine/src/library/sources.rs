@@ -509,6 +509,9 @@ pub struct NativeSource {
     items: Vec<Item>,
     assertions: Vec<(String, Arc<lifecycle::Assertion>)>,
     problems: Vec<String>,
+    /// Identities declared by item files that failed validation, with their file diagnostic,
+    /// so exact resolution can say why a revision is unavailable instead of only that it is.
+    rejected: Vec<(Key, String)>,
     /// The original text, kept so the whole library can be exported unchanged.
     documents: Documents,
     reference_images: BTreeMap<String, Arc<[u8]>>,
@@ -547,6 +550,7 @@ impl NativeSource {
             items: Vec::new(),
             assertions: Vec::new(),
             problems: Vec::new(),
+            rejected: Vec::new(),
             documents: documents.clone(),
             reference_images: BTreeMap::new(),
         };
@@ -561,10 +565,44 @@ impl NativeSource {
             }
             match source.parse_item(path, text) {
                 Ok(item) => source.items.push(item),
-                Err(error) => source.problems.push(format!("{path}: {error}")),
+                Err(error) => {
+                    let problem = format!("{path}: {error}");
+                    if let Some(key) = source.declared_key(path, text) {
+                        source.rejected.push((key, problem.clone()));
+                    }
+                    source.problems.push(problem);
+                }
             }
         }
         Ok(source)
+    }
+
+    /// Read the identity a refused item file declares, without validating anything else.
+    /// Returns `None` when the directory is not an item kind or the JSON lacks a string `id`
+    /// and a 32-bit `revision`. The manifest library is used, as for accepted items; a file
+    /// naming another library is never keyed under it.
+    fn declared_key(&self, path: &str, text: &str) -> Option<Key> {
+        let kind = match path.split_once('/')?.0 {
+            "symbols" => Kind::Symbol,
+            "footprints" => Kind::Footprint,
+            "categories" => Kind::Category,
+            "parts" => Kind::Part,
+            "manufacturer-parts" => Kind::ManufacturerPart,
+            "models" => Kind::Model,
+            _ => return None,
+        };
+        let value: Value = serde_json::from_str(text).ok()?;
+        if value.get("library").is_some_and(|library| library.as_str() != Some(self.library.as_str())) {
+            return None;
+        }
+        let id = value.get("id")?.as_str()?.to_owned();
+        let revision = u32::try_from(value.get("revision")?.as_u64()?).ok()?;
+        Some(Key { library: self.library.clone(), kind, id, revision })
+    }
+
+    /// The file diagnostic of a refused item file that declared exactly `key`, if any.
+    pub fn rejection(&self, key: &Key) -> Option<&str> {
+        self.rejected.iter().find(|(rejected, _)| rejected == key).map(|(_, problem)| problem.as_str())
     }
 
     /// Read a browser-uploadable bundle using the same bounded document loader as desktop folders.
@@ -817,7 +855,24 @@ impl Catalog {
         self.index
             .get(&key)
             .and_then(|(source, index)| self.sources.get(source).and_then(|source| source.items.get(*index)))
-            .ok_or_else(|| format!("Unavailable {kind:?} {}/{} r{}.", reference.library, reference.id, reference.revision))
+            .ok_or_else(|| self.unavailable_reason(&key))
+    }
+
+    /// Explain why an exact revision is not in the index. When an enabled, available source
+    /// holds a file that declared this identity but failed validation, the message carries that
+    /// file's diagnostic (for example a non-canonical quantity); otherwise it only names the
+    /// missing revision.
+    fn unavailable_reason(&self, key: &Key) -> String {
+        let missing = format!("Unavailable {:?} {}/{} r{}", key.kind, key.library, key.id, key.revision);
+        let reason = self
+            .sources
+            .iter()
+            .filter(|(id, _)| !self.unavailable.contains(*id) && !self.disabled_builtin.contains(*id))
+            .find_map(|(_, source)| source.rejection(key));
+        match reason {
+            Some(reason) => format!("{missing}: {reason}"),
+            None => format!("{missing}."),
+        }
     }
 
     /// Resolve a category and reject conflicting meanings for shared namespaced field identities.
@@ -848,10 +903,7 @@ impl Catalog {
     pub fn resolve_part(&self, reference: &Reference) -> Result<&ResolvedPart, String> {
         reference.validate()?;
         let key = Key { library: reference.library.clone(), kind: Kind::Part, id: reference.id.clone(), revision: reference.revision };
-        let cache = self
-            .resolved_parts
-            .get(&key)
-            .ok_or_else(|| format!("Unavailable Part {}/{} r{}.", reference.library, reference.id, reference.revision))?;
+        let cache = self.resolved_parts.get(&key).ok_or_else(|| self.unavailable_reason(&key))?;
         cache.get_or_init(|| self.resolve_part_uncached(reference)).as_ref().map_err(Clone::clone)
     }
 
@@ -895,6 +947,7 @@ impl Catalog {
                 items: Vec::new(),
                 assertions: Vec::new(),
                 problems: vec![error],
+                rejected: Vec::new(),
                 documents: Documents::new(),
                 reference_images: BTreeMap::new(),
             });

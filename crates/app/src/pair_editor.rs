@@ -182,7 +182,8 @@ impl PcbApp {
         let current_pair = edit.current().cloned();
         let index = edit.index.clone();
         let scope = format!("differential_pairs:{}", edit.source.view().0);
-        let action = catalog::settings_form(ctx, "Differential pairs", "Save pair", current && !preparing && dirty && edit.complete(), |ui| {
+        let can_save = current && !preparing && dirty && edit.complete();
+        let action = catalog::settings_form(ctx, crate::dialog_target!("differential_pairs"), "Differential pairs", "Save pair", can_save, |ui| {
             egui::ScrollArea::vertical().id_salt("differential_pair_form").auto_shrink([false, false]).show(ui, |ui| {
                 pcbcraft_chrome::workspace::describe_scroll_viewport(ui);
                 if !current {

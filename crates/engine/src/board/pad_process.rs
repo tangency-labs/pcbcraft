@@ -89,9 +89,9 @@ impl Process {
         self.mask_margin_nm.unwrap_or(0) != 0 || self.paste_margin_nm.unwrap_or(0) != 0 || self.paste_ratio_ppm.unwrap_or(0) != 0
     }
 
-    /// Resolve an affected inherited face in footprint coordinates. Explicit apertures
-    /// outrank the process defaults. The nested option distinguishes inherited behavior
-    /// from an opening that an offset closes.
+    /// Resolve an affected inherited face in footprint coordinates. Explicit apertures and
+    /// separate paste openings outrank the process defaults. The nested option distinguishes
+    /// inherited behavior from an opening that an offset closes.
     pub(super) fn derived_aperture(self, pad: &RectPad, mounting: bool, paste: bool) -> Result<Option<Option<OffsetLand>>, &'static str> {
         let (margin, ratio) = if paste {
             (self.paste_margin_nm.unwrap_or(0), f64::from(self.paste_ratio_ppm.unwrap_or(0)) / 1_000_000.)
@@ -114,7 +114,8 @@ impl Process {
                 (true, true) => &stack.mounting_paste,
                 (false, true) => &stack.opposite_paste,
             };
-            if aperture.is_some() {
+            // Separate paste openings are explicit, so process paste offsets leave them unchanged.
+            if aperture.is_some() || paste && !stack.paste_openings(mounting).is_empty() {
                 return Ok(None);
             }
             if let Some(entry) = stack.copper.iter().find(|entry| entry.layer == side) {

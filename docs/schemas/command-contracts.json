@@ -3943,6 +3943,12 @@
           },
           "current": {
             "additionalProperties": false,
+            "examples": [
+              {
+                "unit": "A",
+                "value": "0.3"
+              }
+            ],
             "properties": {
               "unit": {
                 "const": "A"
@@ -4080,6 +4086,12 @@
           },
           "temperature_rise": {
             "additionalProperties": false,
+            "examples": [
+              {
+                "unit": "K",
+                "value": "10"
+              }
+            ],
             "properties": {
               "unit": {
                 "const": "K"
@@ -4118,6 +4130,12 @@
               "properties": {
                 "current": {
                   "additionalProperties": false,
+                  "examples": [
+                    {
+                      "unit": "A",
+                      "value": "0.3"
+                    }
+                  ],
                   "properties": {
                     "unit": {
                       "const": "A"
@@ -4164,6 +4182,12 @@
           },
           "max_drop": {
             "additionalProperties": false,
+            "examples": [
+              {
+                "unit": "V",
+                "value": "0.02"
+              }
+            ],
             "properties": {
               "unit": {
                 "const": "V"
@@ -4319,6 +4343,12 @@
           },
           "temperature_rise": {
             "additionalProperties": false,
+            "examples": [
+              {
+                "unit": "K",
+                "value": "10"
+              }
+            ],
             "properties": {
               "unit": {
                 "const": "K"
@@ -7166,6 +7196,56 @@
           "board": {
             "format": "uuid",
             "type": "string"
+          },
+          "geometry": {
+            "type": "boolean"
+          },
+          "max_points": {
+            "maximum": 65536,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "region": {
+            "additionalProperties": false,
+            "properties": {
+              "max_x_nm": {
+                "maximum": 987300000,
+                "minimum": -987300000,
+                "type": "integer"
+              },
+              "max_y_nm": {
+                "maximum": 987300000,
+                "minimum": -987300000,
+                "type": "integer"
+              },
+              "min_x_nm": {
+                "maximum": 987300000,
+                "minimum": -987300000,
+                "type": "integer"
+              },
+              "min_y_nm": {
+                "maximum": 987300000,
+                "minimum": -987300000,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "min_x_nm",
+              "min_y_nm",
+              "max_x_nm",
+              "max_y_nm"
+            ],
+            "type": "object"
+          },
+          "zones": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "maxItems": 256,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
           }
         },
         "required": [],
@@ -8887,12 +8967,64 @@
     "pcb.reshape_tracks": {
       "params": {
         "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "allow_copper_collisions": {
+                  "const": true
+                }
+              },
+              "required": [
+                "allow_copper_collisions"
+              ]
+            },
+            "then": {
+              "properties": {
+                "mode": {
+                  "const": "highlight"
+                }
+              },
+              "required": [
+                "mode"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "allow_clearance_violations": {
+                  "const": true
+                }
+              },
+              "required": [
+                "allow_clearance_violations"
+              ]
+            },
+            "then": {
+              "properties": {
+                "mode": {
+                  "const": "highlight"
+                }
+              },
+              "required": [
+                "mode"
+              ]
+            }
+          }
+        ],
         "if": {
           "required": [
             "mode"
           ]
         },
         "properties": {
+          "allow_clearance_violations": {
+            "type": "boolean"
+          },
+          "allow_copper_collisions": {
+            "type": "boolean"
+          },
           "board": {
             "format": "uuid",
             "type": "string"
@@ -8914,6 +9046,30 @@
             "items": {
               "additionalProperties": false,
               "properties": {
+                "bends": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "x_nm": {
+                        "maximum": 987300000,
+                        "minimum": -987300000,
+                        "type": "integer"
+                      },
+                      "y_nm": {
+                        "maximum": 987300000,
+                        "minimum": -987300000,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "x_nm",
+                      "y_nm"
+                    ],
+                    "type": "object"
+                  },
+                  "maxItems": 254,
+                  "type": "array"
+                },
                 "end": {
                   "additionalProperties": false,
                   "properties": {
@@ -11707,6 +11863,29 @@
         "type": "object"
       }
     },
+    "pcb.voltage_drop_context": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "track": {
+            "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
+            "type": "string"
+          }
+        },
+        "required": [
+          "board",
+          "track"
+        ],
+        "type": "object"
+      }
+    },
     "project.adopt_lifecycle": {
       "params": {
         "additionalProperties": false,
@@ -12131,6 +12310,14 @@
       }
     },
     "schematic.check_no_connects": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
+    "schematic.check_overlaps": {
       "params": {
         "additionalProperties": false,
         "properties": {},
@@ -15399,8 +15586,6 @@
         },
         "required": [
           "symbol",
-          "reference",
-          "value",
           "expected_revision"
         ],
         "type": "object"
@@ -16006,6 +16191,34 @@
       "scope": "window"
     },
     "app.library_delete_part": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "phase": {
+            "enum": [
+              "prepare",
+              "confirm",
+              "cancel"
+            ],
+            "type": "string"
+          },
+          "token": {
+            "maxLength": 512,
+            "type": "string"
+          },
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "view"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "app.library_delete_symbol": {
       "params": {
         "additionalProperties": false,
         "properties": {
@@ -17298,6 +17511,25 @@
       },
       "scope": "window"
     },
+    "file.open_example": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "example": {
+            "enum": [
+              "sensor-node",
+              "dual-led"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "example"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
     "file.save": {
       "params": {
         "additionalProperties": false,
@@ -18004,6 +18236,46 @@
         },
         "required": [
           "view"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "view.locate_track": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision": {
+            "maximum": 9223372036854775807,
+            "minimum": 0,
+            "multipleOf": 1,
+            "type": "integer"
+          },
+          "history_root_revision": {
+            "maximum": 9223372036854775807,
+            "minimum": 0,
+            "multipleOf": 1,
+            "type": "integer"
+          },
+          "track": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "view",
+          "board",
+          "track",
+          "expected_revision",
+          "history_root_revision"
         ],
         "type": "object"
       },

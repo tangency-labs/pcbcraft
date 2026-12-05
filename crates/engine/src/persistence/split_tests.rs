@@ -327,6 +327,69 @@ fn container_three_inventory_and_breaking_layout_boundary() {
     }
 }
 
+/// A ZIP that holds no PCBCraft project, such as a fabrication output, is refused with a sentence
+/// that says so and names what is missing, not with the internal container format tag.
+#[test]
+fn zips_that_hold_no_project_say_so() {
+    let gerber = b"%FSLAX46Y46*%\nM02*\n".to_vec();
+    let fabrication = json!({"generator_version": "0.1.0", "files": [{"name": "board-F_Cu.gbr", "size_bytes": gerber.len(), "sha256": "0"}]});
+    let foreign = json!({"format": "other-archive/1"});
+    let cases = [
+        (vec![("manifest.json", serde_json::to_vec(&fabrication).unwrap()), ("board-F_Cu.gbr", gerber)], "manifest.json"),
+        (vec![("manifest.json", serde_json::to_vec(&foreign).unwrap())], "other-archive/1"),
+        (vec![("notes.txt", b"hello".to_vec()), ("photos/readme.txt", b"hello".to_vec())], "project.json"),
+    ];
+    for (files, detail) in cases {
+        let files: Documents = files.into_iter().map(|(path, bytes)| (path.to_owned(), bytes)).collect();
+        let error = decode_packed(&zip_files(&files, "", false)).err().unwrap();
+        assert!(error.starts_with("This ZIP is not a PCBCraft project") && error.contains(detail), "{error}");
+        assert!(!error.contains("pcbcraft-container"), "{error}");
+    }
+    let broken: Documents = [("manifest.json".to_owned(), b"not json".to_vec())].into();
+    let error = decode_packed(&zip_files(&broken, "", false)).err().unwrap();
+    assert!(error.starts_with("This ZIP is not a readable PCBCraft project") && error.contains("manifest.json is not valid JSON"), "{error}");
+    // A newer PCBCraft container keeps its own wording.
+    let mut newer = documents(&session());
+    newer.insert("manifest.json".to_owned(), serde_json::to_vec(&json!({"format": "pcbcraft-container/9", "parts": [], "assets": []})).unwrap());
+    let error = decode_packed(&zip_files(&newer, "", false)).err().unwrap();
+    assert!(error.contains("saved by a newer PCBCraft"), "{error}");
+}
+
+/// An unrelated ZIP and a PCBCraft project that lost its `project.json` get different refusals,
+/// at the top level and under one wrapper folder: only a manifest that identifies the project
+/// turns a missing entry point into "incomplete", and that refusal names the missing file.
+#[test]
+fn incomplete_projects_are_not_called_unrelated_zips() {
+    let packed = encode_packed_documents(documents(&session())).unwrap();
+    let mut archive = zip::ZipArchive::new(Cursor::new(packed)).unwrap();
+    let mut project = Documents::new();
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index).unwrap();
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes).unwrap();
+        project.insert(entry.name().unwrap().into_owned(), bytes);
+    }
+    assert!(project.contains_key("manifest.json") && project.remove("project.json").is_some());
+    let fabrication = json!({"generator_version": "0.1.0", "files": [{"name": "board-F_Cu.gbr", "size_bytes": 1, "sha256": "0"}]});
+    let unrelated: Documents =
+        [("manifest.json".to_owned(), serde_json::to_vec(&fabrication).unwrap()), ("board-F_Cu.gbr".to_owned(), b"M02*\n".to_vec())].into();
+    for prefix in ["", "my-board/"] {
+        let error = decode_packed(&zip_files(&project, prefix, false)).err().unwrap();
+        assert_eq!(error, format!("This PCBCraft project is incomplete: {prefix}project.json is missing."));
+        let error = decode_packed(&zip_files(&unrelated, prefix, false)).err().unwrap();
+        assert!(error.starts_with("This ZIP is not a PCBCraft project") && error.contains("manifest.json"), "{prefix}: {error}");
+    }
+}
+
+/// A foreign format tag is quoted with JSON escaping, so a raw line break cannot split the
+/// one-line diagnostic.
+#[test]
+fn foreign_format_tags_stay_on_one_line() {
+    let foreign: Documents = [("manifest.json".to_owned(), serde_json::to_vec(&json!({"format": "other/1\nline two"})).unwrap())].into();
+    let error = decode_packed(&zip_files(&foreign, "", false)).err().unwrap();
+    assert_eq!(error, r#"This ZIP is not a PCBCraft project: its manifest.json names the format "other/1\nline two"."#);
+}
+
 /// Every `.pc` entry records Unix as its creator with a regular 0644 mode, whichever platform
 /// built PCBCraft, so archives match byte for byte across desktops and the browser and readers
 /// apply the stored mode instead of deriving one from MS-DOS attributes.
@@ -587,7 +650,7 @@ fn newer_document_formats_are_refused_as_newer() {
     let newest = |path: &str| match path {
         ENTRY_POINT => CURRENT_PROJECT_FORMAT,
         path if path.ends_with("/instances.json") => CURRENT_INSTANCES_FORMAT,
-        path if path.ends_with("/board.json") => super::documents::LOCAL_NETS_BOARD_FORMAT,
+        path if path.ends_with("/board.json") => super::documents::WINDOWED_PASTE_BOARD_FORMAT,
         path if path.starts_with("sheets/") => super::documents::SHEET_PIN_FORMAT,
         path if path.starts_with("library/symbols/") => crate::library::SYMBOL_FORMAT_V8,
         path if path.starts_with("library/footprints/") => *crate::board::definition::FORMATS.last().unwrap(),
@@ -622,7 +685,7 @@ fn newer_document_formats_are_refused_as_newer() {
         value["format"] = json!("pcbcraft-board/99");
         value["field_from_the_future"] = json!(true);
     });
-    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/99", super::documents::LOCAL_NETS_BOARD_FORMAT));
+    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/99", super::documents::WINDOWED_PASTE_BOARD_FORMAT));
 
     // Retired or skipped older numbers keep their own refusal.
     let mut skipped = saved.clone();
