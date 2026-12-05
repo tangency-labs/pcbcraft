@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 
 #[cfg(test)]
 thread_local! { pub(in crate::board) static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
-/// Working-state entries freed by [`MoveOutline::release`].
+// Working-state entries freed by `MoveOutline::release`.
 #[cfg(test)]
 thread_local! { pub(in crate::board) static RELEASED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
