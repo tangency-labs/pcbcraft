@@ -20,12 +20,26 @@ type, colors, spacing and interaction states define the visual treatment.
 | Browser lifecycle | One-time folder or bundle reads under native limits; remember names without disk handles or contents; reload shows Needs reopening and supplies no items until reopened. Remove forgets the entry; Delete is unavailable. |
 | Shared state | Per-pane browsing state and existing view placement/lifecycle. Live MCP can choose and inspect Library. Browsing and source changes preserve project bytes, revision, dirty state and undo history. |
 
-3D model import (#86) is a host command with no form yet:
-`app.library_import_model` imports a `.step`/`.stp` file by path into a
-registered writable folder library. The read, the STEP check and the write run on
-the same publication worker as Publish, so the editor loop never reads the file,
-and its result appears in the library notice and `library_editors.publication`.
-See [importing a 3D model](native-library-sources.md#importing-a-3d-model).
+### How to import a 3D model
+
+1. Open **Parts Library** and make sure a writable folder library is listed
+   (**New › Library** creates one). Without one, the tool is disabled.
+2. Click **New › 3D model** ("Import 3D model…") and pick a `.step` or `.stp`
+   file of at most 64 MiB.
+3. In **Import 3D model**, choose the **Library**, check the **Name** (it starts
+   as the file name), enter the **License**, choose **Redistribution**
+   (Allowed, Not allowed or Unknown; there is no default) and say where the file
+   came from in **Source**. Only the file name is recorded, never its folder.
+4. Click **Import**. The file is read and checked off the editor loop; the
+   library notice says "Saved <name> to the library." or why it was refused.
+   A refusal before the read starts stays in the form.
+5. Select the library in the Browser: the model is listed with the type
+   **3D model**.
+
+A model cannot be attached to a part or footprint yet, and no 3D view shows it;
+binding is slice 4 of the [3D model records contract](../design/3d-model-records.md#delivery-order).
+The form runs the same `app.library_import_model` command an agent uses; see
+[importing a 3D model](native-library-sources.md#importing-a-3d-model).
 
 The mockups also illustrate later work. New library, New symbol, New footprint,
 New generic part, Edit, Edit copy and the part form belong to #308/#309. Category/Package/Manufacturer/Value filtering and Compare to
