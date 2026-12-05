@@ -11,6 +11,11 @@ use std::sync::{
 };
 
 pub(super) const STORAGE_KEY: &str = "pcbcraft.native-library-sources.v1";
+/// Largest saved registration list `Sources::restore` accepts, in UTF-8 bytes. With no cap on the
+/// number of sources, this bound is what keeps the saved list loadable.
+const MAX_STORAGE_BYTES: usize = 64 * 1024;
+/// Status of a library that loaded but would push the saved list past `MAX_STORAGE_BYTES`.
+pub(crate) const LIST_FULL_MESSAGE: &str = "Too many library folders to remember; remove one before adding another";
 
 /// Personal locators never enter project documents. Browser registrations retain names only.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -85,7 +90,7 @@ impl Sources {
     /// Restore only a bounded, valid personal source list; disk reads start later on workers.
     pub(super) fn restore(text: Option<String>) -> Self {
         let registered = text
-            .filter(|text| text.len() <= 64 * 1024)
+            .filter(|text| text.len() <= MAX_STORAGE_BYTES)
             .and_then(|text| serde_json::from_str::<Vec<Registration>>(&text).ok())
             .filter(|entries| {
                 entries.iter().all(|r| {
@@ -108,6 +113,14 @@ impl Sources {
     /// Persist personal folder registrations on desktop and names/IDs on the browser; never cache definitions.
     pub(super) fn storage_text(&self) -> String {
         serde_json::to_string(&self.registered).unwrap_or_else(|_| "[]".into())
+    }
+
+    /// Whether the saved list stays within `MAX_STORAGE_BYTES` with `registration` added, or
+    /// replacing the registration of the same source.
+    pub(crate) fn fits(&self, registration: &Registration) -> bool {
+        let mut list: Vec<&Registration> = self.registered.iter().filter(|r| r.source != registration.source).collect();
+        list.push(registration);
+        serde_json::to_string(&list).is_ok_and(|text| text.len() <= MAX_STORAGE_BYTES)
     }
 
     /// Allocate a session source ID that cannot collide with restored or MCP-loaded registrations.
@@ -357,8 +370,15 @@ impl Sources {
                                         .unwrap_or(&job.source)
                                         .to_owned();
                                     if let Some(path) = path {
-                                        self.registered.retain(|r| r.source != job.source);
-                                        self.registered.push(Registration { source: job.source.clone(), path, name: name.clone(), writable });
+                                        let registration = Registration { source: job.source.clone(), path, name: name.clone(), writable };
+                                        if self.fits(&registration) {
+                                            self.registered.retain(|r| r.source != job.source);
+                                            self.registered.push(registration);
+                                        } else {
+                                            // Refuse it rather than save a list `restore` would drop as a whole.
+                                            let _ = session.execute(sources::REMOVE, &json!({"source":job.source}));
+                                            self.statuses.insert(job.source.clone(), LIST_FULL_MESSAGE.into());
+                                        }
                                     }
                                     #[cfg(target_arch = "wasm32")]
                                     {
