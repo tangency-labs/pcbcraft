@@ -449,7 +449,7 @@ fn multi_wire_disjoint_selection_drag_avoids_quadratic_box_checks() {
 /// the leg-comparison budget, and heals multi-wire selection drags consistently with undo.
 #[test]
 fn indexed_next_overlap_preserves_stable_pair_order_and_budget() {
-    let mut s = session();
+    let s = session();
     let mut project = s.project().unwrap().clone();
     let mut high = project.allocation_high_water();
     let mut wires = Vec::new();
