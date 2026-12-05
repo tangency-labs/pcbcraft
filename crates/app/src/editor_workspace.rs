@@ -1393,8 +1393,10 @@ impl PcbApp {
         shapes
     }
 
-    /// Route explicit selection through the coordinator with the current follow policy.
+    /// Route explicit selection through the coordinator with the current follow policy. A new
+    /// selection replaces the excluded-objects hint of an earlier click.
     pub(super) fn select(&mut self, selection: Selection) {
+        self.views.active.schematic.filter_hint = None;
         self.views.active.schematic.selected_leg = None;
         self.views.active.schematic.whole_wire_drag = false;
         self.views.select(selection, &self.session, self.preferences.selection_follow);
@@ -1671,6 +1673,11 @@ impl PcbApp {
                 crate::board_drc::Action::None => {}
             }
             covered.push(self.views.active.board.drc.rect);
+            if self.views.active.board.voltage_drop.open {
+                // Keep the trial next to the board without covering Width, Layers or DRC.
+                let trial_area = workspace::catalog::uncovered(area, &covered);
+                covered.push(self.voltage_drop_card(ui, trial_area, self.views.active.id()));
+            }
         }
         let mut previous_render_cards = None;
         if let Some(host) = self.views.hosts.get_mut(&self.views.host) {

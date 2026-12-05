@@ -151,7 +151,7 @@ alignment and rotation rather than becoming anonymous line segments.
 
 Footprint **Definition** properties can enable a generated silkscreen reference
 and set its default X/Y offset. The editor shows the whole `REF` at that position
-and warns below the offset fields while the default pad clearance would clip it.
+and warns below the offset fields when that template may violate the default pad clearance.
 The native definition retains the offset when exported or forked.
 
 Footprints support SMD/plated through-hole rectangular, rounded, circular and oval
@@ -210,8 +210,10 @@ Undo can therefore leave allocation bookkeeping unsaved even when geometry retur
 to its saved state. Runtime document IDs and edit revisions are not saved. Save Library Copy publishes a new `.pcitem.json` file atomically on
 desktop and refuses existing destinations, including source files. An exact
 captured snapshot becomes saved only after publication and sync succeed; newer
-edits remain unsaved. Open validates an editor file into a new document and
-refuses replacing an already open identity. A cancelled picker or failed write
+edits remain unsaved. Open validates an editor file into a new document. If that
+identity (kind, library and id) is already open, Open and Parts Library Edit switch to
+the open document instead, with a status-bar notice; the file is not loaded, its
+edits, history and view are kept, and the document limit does not apply. A cancelled picker or failed write
 leaves documents intact. Browser downloads and native-definition exports do not
 confirm a durable editor save, so they retain the unsaved state.
 

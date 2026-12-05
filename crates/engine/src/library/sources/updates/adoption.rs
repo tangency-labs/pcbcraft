@@ -81,6 +81,7 @@ impl Session {
             snapshot.board_view(target).ok_or_else(|| CommandError::Unavailable("The resolved board is unavailable.".into()))?.effective_rules();
         let source = Source {
             fill_authority: snapshot.fill_authority(),
+            fill_slot_stamp: None,
             snapshot,
             session: self.clearance_identity.clone(),
             opening: self.history_root_revision(),
@@ -213,6 +214,7 @@ impl FootprintRevisionJob {
         let assignment = Assignment { component: update.instance.ordinal, library, definition, definition_revision, mapping, unconnected_pads };
         let selection = native_selection(&update, &assignment)?;
         let mut candidate = project.clone();
+        self.catalog.pin_reference_images(&mut candidate, &update.candidate).map_err(CommandError::InvalidParams)?;
         if let Some(selection) = selection {
             Arc::make_mut(&mut candidate.components)
                 .get_mut(&assignment.component)

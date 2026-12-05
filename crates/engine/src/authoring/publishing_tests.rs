@@ -1,6 +1,47 @@
 use super::*;
 use publishing::{new_library, prepare};
 
+/// Publication carries the definition as text. A packaged reference needs project binary custody.
+#[test]
+fn native_library_publication_refuses_packaged_footprint_assets() {
+    use crate::board::footprint_assets::{Asset, MediaType, ReferenceImage, Storage};
+
+    let digest = "a".repeat(64);
+    let mut asset =
+        Asset { id: "drawing".into(), path: format!("assets/{digest}"), sha256: digest, media_type: MediaType::Png, storage: Storage::Packaged };
+    let image = ReferenceImage {
+        asset: "drawing".into(),
+        source_layer: None,
+        center: Point { x_nm: 0, y_nm: 0 },
+        width_nm: 1_000_000,
+        height_nm: 2_000_000,
+        rotation_mdeg: None,
+        opacity_ppm: None,
+        visible: None,
+    };
+    let mut editor = Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
+    let set_asset =
+        |asset| Action::SetFootprintAssets { assets: vec![asset], imported_body_models: Vec::new(), reference_images: vec![image.clone()] };
+    editor.execute(0, set_asset(asset.clone())).unwrap();
+    let captured = editor.snapshot();
+    let manifest = new_library("workshop", "Workshop", &captured.license).unwrap();
+    let draft = captured.encode().unwrap();
+    let expected = "Standalone library definitions cannot carry packaged footprint assets. Keep them in the project archive.";
+    assert_eq!(prepare(captured.clone(), &manifest, 0, None, false).unwrap_err(), expected);
+    assert_eq!(publishing::prepare_copy(captured.clone(), &manifest).unwrap_err(), expected);
+    assert_eq!(captured.export_native().unwrap_err(), expected);
+    assert_eq!(captured.encode().unwrap(), draft);
+    assert_eq!(captured.footprint().unwrap().assets[0].storage, Storage::Packaged);
+
+    asset.storage = Storage::LibraryRelative;
+    asset.path = "assets/drawing.png".into();
+    editor.execute(editor.revision(), set_asset(asset)).unwrap();
+    let item = editor.snapshot();
+    assert_eq!(item.export_native().unwrap()["assets"][0]["path"], "assets/drawing.png");
+    let prepared = prepare(item, &manifest, 0, None, false).unwrap();
+    assert_eq!(prepared.item().footprint().unwrap().assets[0].storage, Storage::LibraryRelative);
+}
+
 /// Native source limits remain editable without validating a temporary fork label first.
 #[test]
 fn footprint_reconstruction_preserves_maximum_native_source_text() {
