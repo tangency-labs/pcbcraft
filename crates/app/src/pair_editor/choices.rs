@@ -111,9 +111,8 @@ impl Job {
     /// chooser, however many alternatives sort before it.
     pub(super) fn filter(index: Arc<Index>, query: &str, selected: Option<Uuid>, retained: [Option<Uuid>; 2]) -> Self {
         let query = query.trim().to_lowercase();
-        let reserved = retained.map(|id| {
-            id.and_then(|id| index.members.get(&id)).is_some_and(|(_, label)| label.to_lowercase().contains(query.as_str()))
-        });
+        let reserved =
+            retained.map(|id| id.and_then(|id| index.members.get(&id)).is_some_and(|(_, label)| label.to_lowercase().contains(query.as_str())));
         let phase = Phase::Filter {
             index,
             query,

@@ -700,10 +700,8 @@ fn pair_editor_needs_review_mark_reviewed_and_chooser_filtering() {
     assert!(h.state().message.is_none(), "{:?}", h.state().message);
     let extra = h.state().session.project().unwrap().symbols().last().unwrap().id();
     let rev = h.state().session.revision();
-    h.state_mut().run(
-        pcbcraft_engine::CONNECT_PINS,
-        &json!({"sheet":sheet,"from":positive_pin,"to":{"symbol":extra,"terminal":"1"},"expected_revision":rev}),
-    );
+    h.state_mut()
+        .run(pcbcraft_engine::CONNECT_PINS, &json!({"sheet":sheet,"from":positive_pin,"to":{"symbol":extra,"terminal":"1"},"expected_revision":rev}));
     assert!(h.state().message.is_none(), "{:?}", h.state().message);
     let live_reason = match &h.state().session.project().unwrap().differential_pairs()[0].state {
         nets::PairState::NeedsReview { reason } => reason.clone(),
