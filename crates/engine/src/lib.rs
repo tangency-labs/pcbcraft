@@ -264,6 +264,9 @@ enum ParamKind {
     ClassRules,
     ClassSet,
     ClassId,
+    PairId,
+    PairName,
+    PairRevision,
     ClassTarget,
     IntentVersion,
     IntentTarget,
@@ -490,6 +493,10 @@ impl ParamKind {
             Self::NetPropertyTargets => nets::property_targets_schema(),
             Self::NetPropertyChanges => nets::property_changes_schema(),
             Self::ClassId => json!({"type":"string","format":"uuid"}),
+            Self::PairId => json!({"type":"string", "format":"uuid", "not":{"const":uuid::Uuid::nil()}, "minLength":36,"maxLength":36,
+                "pattern":"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"}),
+            Self::PairName => nets::pair_name_schema(),
+            Self::PairRevision => json!({"type":"integer", "minimum":0, "maximum":u64::MAX}),
             Self::RuleLength => json!({"type":"integer","minimum":0,"maximum":MAX_CENTER_NM}),
             Self::ViaDiameter => json!({"type":"integer","minimum":board::track::MIN_VIA_DRILL_NM + 1,"maximum":board::track::MAX_VIA_DIAMETER_NM}),
             Self::ViaDrill => json!({"type":"integer","minimum":board::track::MIN_VIA_DRILL_NM,"maximum":board::track::MAX_VIA_DIAMETER_NM - 1}),
@@ -896,6 +903,18 @@ impl ParamKind {
             Self::ClassTarget => nets::ClassTarget::parse(value)
                 .map(|_| ())
                 .map_err(|_| "must contain a scoped persistent net address or current typed derived anchor"),
+            Self::PairId => value
+                .as_str()
+                .filter(|text| text.len() == 36)
+                .and_then(|text| uuid::Uuid::parse_str(text).ok())
+                .filter(|id| !id.is_nil())
+                .map(|_| ())
+                .ok_or("must identify a record by a non-nil hyphenated UUID"),
+            // PairValidation checks authored text in the shared preparation job.
+            Self::PairName if value.is_string() => Ok(()),
+            Self::PairName => Err("must be a pair name string"),
+            Self::PairRevision if value.as_u64().is_some() => Ok(()),
+            Self::PairRevision => Err("must be an unsigned 64-bit JSON integer token without a fraction or exponent"),
             Self::NetAppearance => nets::validate_appearance_patch(value),
             Self::NetPropertyTargets => nets::validate_property_targets(value),
             Self::NetPropertyChanges => nets::validate_property_changes(value),
@@ -1286,6 +1305,27 @@ const BOARD: Param = Param {
 };
 const EXPECTED_REVISION: Param =
     Param { required: true, name: "expected_revision", summary: "Revision returned by inspect_project", kind: ParamKind::Revision };
+const PAIR_REVISION: Param = Param {
+    name: "expected_revision",
+    kind: ParamKind::PairRevision,
+    required: true,
+    summary: "Revision from inspect_project; encode as an unsigned 64-bit JSON integer token without a fraction or exponent",
+};
+const PAIR_ID: Param = Param { name: "pair", kind: ParamKind::PairId, required: true, summary: "Pair UUID; use a fresh UUID for creation" };
+const PAIR_NAME: Param =
+    Param { name: "name", kind: ParamKind::PairName, required: true, summary: "Trimmed nonempty display name, up to 200 characters" };
+const PAIR_POSITIVE: Param =
+    Param { name: "positive", kind: ParamKind::PairId, required: true, summary: "Persistent positive net UUID in this registry" };
+const PAIR_NEGATIVE: Param =
+    Param { name: "negative", kind: ParamKind::PairId, required: true, summary: "Persistent negative net UUID in this registry" };
+const PAIR_DRY_RUN: Param = Param {
+    name: "dry_run",
+    kind: ParamKind::Flag,
+    required: false,
+    summary: "Validate and describe the change without publishing or adding an Undo step",
+};
+const PAIR_REVIEWED: Param =
+    Param { name: "reviewed", kind: ParamKind::Flag, required: false, summary: "Clear NeedsReview when both resulting member nets are active" };
 const UPDATE_PLAN_TOKEN: Param = Param {
     required: true,
     name: "plan_token",
@@ -3353,6 +3393,24 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: nets::CREATE_PAIR,
+        title: "Create Differential Pair",
+        summary: "Record two distinct persistent nets as an explicitly ordered pair in one undo step.",
+        params: &[PAIR_REVISION, PAIR_ID, PAIR_NAME, PAIR_POSITIVE, PAIR_NEGATIVE, PAIR_DRY_RUN],
+    },
+    Command {
+        id: nets::UPDATE_PAIR,
+        title: "Edit Differential Pair",
+        summary: "Replace a pair's display name and members, preserving its UUID and clearing review state on live endpoint repair or explicit review.",
+        params: &[PAIR_REVISION, PAIR_ID, PAIR_NAME, PAIR_POSITIVE, PAIR_NEGATIVE, PAIR_DRY_RUN, PAIR_REVIEWED],
+    },
+    Command {
+        id: nets::REMOVE_PAIR,
+        title: "Remove Differential Pair",
+        summary: "Remove one relationship without changing either of its member nets.",
+        params: &[PAIR_REVISION, PAIR_ID, PAIR_DRY_RUN],
+    },
+    Command {
         id: nets::intent::SET,
         title: "Set Authored Electrical Intent",
         summary: "Replace the working-voltage requirement on one existing net or class in one undo step, or validate without changing it.",
@@ -3687,6 +3745,8 @@ pub struct Project {
     circuit_use: Option<uuid::Uuid>,
     /// Sparse identity authority; current connectivity remains derived from the schematic.
     net_registry: Arc<nets::Registry>,
+    /// Validation evidence for the exact immutable non-pair registry and graph inputs.
+    net_records_proof: nets::RecordsProofCache,
     /// Authored dimensional class definitions, independent of net assignments and boards.
     net_classes: Arc<net_classes::Catalog>,
     /// The project's own parameter values, `@project.Name`; stored only from project/22.
@@ -4021,6 +4081,8 @@ pub struct Session {
     clearance_identity: Arc<()>,
     /// One disposable captured-board query cache; history snapshots never retain this cache.
     clearance_cache: std::sync::Mutex<Option<board::clearance::Cached>>,
+    /// Reuse one exact native headroom measurement across pair-only edits, not across other edits.
+    pair_document_budget: std::sync::Mutex<Option<(std::sync::Weak<Project>, persistence::PairDocumentBudget)>>,
     libraries: Arc<library::sources::Catalog>,
     project: Option<Arc<Project>>,
     undo: Vec<HistoryEntry>,
@@ -4051,6 +4113,7 @@ impl Default for Session {
             scope: SessionScope::Edit,
             clearance_identity: Arc::new(()),
             clearance_cache: std::sync::Mutex::new(None),
+            pair_document_budget: std::sync::Mutex::new(None),
             libraries: Arc::new(library::sources::Catalog::bundled()),
             project: None,
             undo: Vec::new(),
@@ -4295,6 +4358,9 @@ impl Session {
             | net_classes::REMOVE
             | net_classes::INSPECT
             | net_classes::RESOLVE
+            | nets::CREATE_PAIR
+            | nets::UPDATE_PAIR
+            | nets::REMOVE_PAIR
             | nets::SET_CLASSES
             | nets::INSPECT_CLASSES
             | nets::intent::SET
@@ -4641,6 +4707,10 @@ impl Session {
         if id == nets::INSPECT_CLASSES {
             self.validate_project_command(id, params)?;
             return self.inspect_net_class_target(params);
+        }
+        if matches!(id, nets::CREATE_PAIR | nets::UPDATE_PAIR | nets::REMOVE_PAIR) && params["dry_run"].as_bool() == Some(true) {
+            self.validate_project_command(id, params)?;
+            return self.preview_pair_edit(id, params);
         }
         if id == net_labels::bus::INSPECT {
             self.validate_project_command(id, params)?;
@@ -5078,6 +5148,9 @@ impl Session {
                 | net_classes::REMOVE
                 | net_classes::INSPECT
                 | net_classes::RESOLVE
+                | nets::CREATE_PAIR
+                | nets::UPDATE_PAIR
+                | nets::REMOVE_PAIR
                 | nets::SET_CLASSES
                 | nets::INSPECT_CLASSES
                 | nets::intent::SET
@@ -5190,6 +5263,7 @@ impl Session {
                     layout: Some(persistence::layout::Layout::default()),
                     circuit_use: Some(fresh_id()?),
                     net_registry: Arc::default(),
+                    net_records_proof: Default::default(),
                     net_classes: Arc::default(),
                     parameters: Arc::default(),
                     assembly_profiles: Arc::default(),
@@ -5221,6 +5295,7 @@ impl Session {
             net_classes::INSPECT | net_classes::RESOLVE => {
                 self.net_class_query(id, params)?;
             }
+            nets::CREATE_PAIR | nets::UPDATE_PAIR | nets::REMOVE_PAIR => self.edit_pair(id, params)?,
             nets::intent::SET => self.set_electrical_intent(params)?,
             nets::intent::INSPECT => {
                 self.inspect_electrical_intent(params)?;
@@ -6151,6 +6226,11 @@ impl Session {
     /// New edits clear redo and advance the revision past the highest ID allocated in the edit.
     fn adopt_change(&mut self, project: Arc<Project>, highest: u64) {
         let project = self.retain_allocation_watermark(project);
+        self.publish_change(project, highest);
+    }
+
+    /// Adopt a validated snapshot whose allocation watermark has already been retained.
+    fn publish_validated_snapshot(&mut self, project: Arc<Project>, highest: u64) {
         self.publish_change(project, highest);
     }
 

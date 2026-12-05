@@ -1923,16 +1923,17 @@ mod regeneration {
             State::Retired { snapshot: crate::board::update::capture_source(&project).unwrap(), reason: Retirement::Removed, successors: Vec::new() };
         let registry = Arc::make_mut(&mut project.net_registry);
         let template = registry.record(address.net).unwrap().clone();
+        let records = Arc::make_mut(&mut registry.records);
         for i in 0..999u32 {
-            registry.records.push(crate::nets::Record {
+            records.push(crate::nets::Record {
                 id: Uuid::from_u128(10_000 + u128::from(i)),
                 generated_number: Some(10_000 + i),
                 state: retired.clone(),
                 ..template.clone()
             });
         }
-        registry.records.sort_by_key(|record| record.id);
-        assert!(registry.records.binary_search_by_key(&address.net, |r| r.id).unwrap() >= 999);
+        records.sort_by_key(|record| record.id);
+        assert!(records.binary_search_by_key(&address.net, |r| r.id).unwrap() >= 999);
         let board = Arc::make_mut(&mut project.board);
         let items = &mut board.drawings.as_mut().unwrap().items;
         let outer = items[0].clone();

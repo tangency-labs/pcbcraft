@@ -20,6 +20,7 @@ use pcbcraft_engine::{
     },
     error_codes::ErrorCode,
     library::sources::{FootprintRevisionJob, PreparedFootprintRevision},
+    nets,
 };
 use pcbcraft_mcp::{
     Failure,
@@ -27,7 +28,7 @@ use pcbcraft_mcp::{
 };
 use serde_json::{Value, json};
 
-use crate::{Dialog, PcbApp, window_commands};
+use crate::{Dialog, PcbApp, board_drc::jobs, ui_automation::Owner, window_commands};
 
 mod connection_file;
 #[cfg(test)]
@@ -302,11 +303,28 @@ fn is_package_completion(body: &Value) -> bool {
     body["method"] == "engine.execute" && body["params"]["command"] == pcbcraft_engine::COMPLETE_PACKAGES
 }
 
+/// Differential-pair edits, including dry-run previews, prepare on a background worker.
+fn is_pair_job(body: &Value) -> bool {
+    body["method"] == "engine.execute" && body["params"]["command"].as_str().is_some_and(nets::is_pair_edit)
+}
+
+/// Refuse a pair edit's complete reply, the project inspection unless `inspect` is false, when it
+/// exceeds the live reply limit. The engine runs this check before publication, so a refusal
+/// leaves no edit, no Undo step and no observer notification.
+fn check_pair_reply_size(reply: &Value) -> Result<(), Failure> {
+    pcbcraft_mcp::live::check_reply_size(reply).map_err(|_| {
+        Failure::new(
+            ErrorCode::CapExceeded,
+            "The pair edit's reply, the project inspection, exceeds the 16 MiB live reply limit; no edit was applied. Retry with `inspect: false`.",
+        )
+    })
+}
+
 /// Whether the editor runs this request on a background worker instead of answering it in the
 /// frame that receives it. Such a job publishes only through its commit grant or is read-only, so
 /// an expired one has changed nothing.
 fn is_deferred_job(body: &Value) -> bool {
-    is_design_check(body) || is_copper_job(body) || is_package_completion(body)
+    is_design_check(body) || is_copper_job(body) || is_package_completion(body) || is_pair_job(body)
 }
 
 impl std::fmt::Debug for LiveControl {
@@ -462,6 +480,13 @@ pub(super) struct RemoteCopper {
     request: Option<(Request, bool, u16)>,
 }
 
+/// One pair preparation retains the original endpoint identity and request lease until commit.
+#[derive(Debug, Default)]
+pub(super) struct RemotePair {
+    queue: jobs::Queue<nets::PairEditJob>,
+    request: Option<(Request, Owner)>,
+}
+
 enum RemoteEditJob {
     Copper(Box<CopperEditJob>),
     Footprint(Box<FootprintRevisionJob>),
@@ -474,6 +499,7 @@ enum PreparedRemoteEdit {
 
 impl crate::board_drc::jobs::Work for RemoteEditJob {
     type Output = Result<PreparedRemoteEdit, CommandError>;
+    type Source = Source;
 
     fn source(&self) -> &Source {
         match self {
@@ -850,6 +876,116 @@ impl PcbApp {
         }
     }
 
+    /// Pair commands, including read-only previews, must not drain the Save encoder inline.
+    pub(super) fn defer_pair(&self, body: &Value) -> bool {
+        is_pair_job(body)
+    }
+
+    /// Capture the same stop flag used for ordinary queued UI input, not just the port number.
+    fn pair_owner(&self, chat: bool, generation: u64) -> Option<Owner> {
+        if chat {
+            if !self.assistant.turn_open() || self.assistant.generation() != Some(generation) {
+                return None;
+            }
+            self.assistant.automation_owner(generation)
+        } else {
+            let live = self.live_control.as_ref()?;
+            (live.current() == generation).then(|| live.automation_owner(false, generation))
+        }
+    }
+
+    /// Reject endpoint replacement, turn rollover and peer expiration even after a job completed.
+    fn pair_lease_current(&self, request: &Request, owner: &Owner) -> bool {
+        self.pair_owner(owner.chat, request.generation()).is_some_and(|current| Arc::ptr_eq(&current.stopped, &owner.stopped))
+            && !owner.stopped.load(Ordering::Acquire)
+            && !request.expired()
+    }
+
+    /// Run policy and version checks before retaining a snapshot; never execute the edit here.
+    pub(super) fn start_remote_pair(&mut self, ctx: &egui::Context, request: Request, chat: bool) {
+        let Some(owner) = self.pair_owner(chat, request.generation()).filter(|owner| self.pair_lease_current(&request, owner)) else {
+            request.answer(Err(Failure::new(ErrorCode::Cancelled, "Pair request expired or lost its endpoint")));
+            return;
+        };
+        let command = request.body()["params"]["command"].as_str().unwrap_or_default();
+        let result = if let Some(failure) = (LiveEditor { app: self, ctx }).refusal_failure(command) {
+            Err(failure)
+        } else if let Err(failure) = check_deferred_version(command, &request.body()["params"]) {
+            Err(failure)
+        } else if self.remote_pair.queue.busy() {
+            Err(Failure::new(ErrorCode::Busy, "A pair edit is already preparing; retry after it completes"))
+        } else {
+            self.session.prepare_pair_edit(command, &request.body()["params"]["params"]).map_err(Failure::from)
+        };
+        match result {
+            Ok(job) => {
+                self.remote_pair.queue.submit(jobs::Request { id: 0, job });
+                self.remote_pair.request = Some((request, owner));
+                ctx.request_repaint();
+            }
+            Err(failure) => request.answer(Err(failure)),
+        }
+    }
+
+    /// Retire obsolete work before polling and arbitrate any publication against the live peer.
+    pub(super) fn poll_remote_pair(&mut self, ctx: &egui::Context) {
+        self.poll_remote_pair_with_boundary(ctx, |_| {});
+    }
+
+    /// The boundary hook lets tests deterministically schedule transport cancellation after the
+    /// final lease read. The grant itself still decides which side wins.
+    fn poll_remote_pair_with_boundary(&mut self, ctx: &egui::Context, before_commit: impl FnOnce(&RequestAuthority)) {
+        const OBSOLETE: &str = "Pair preparation canceled, disconnected or project changed";
+        let valid = self.remote_pair.request.as_ref().is_some_and(|(request, owner)| self.pair_lease_current(request, owner));
+        if !valid || !self.remote_pair.queue.source().is_some_and(|source| source.is_current(&self.session)) {
+            self.remote_pair.queue.cancel();
+            if let Some((request, _)) = self.remote_pair.request.take() {
+                request.answer(Err(obsolete(valid, OBSOLETE, self.session.revision())));
+            }
+        }
+        if let Some(completion) = self.remote_pair.queue.poll()
+            && let Some((request, owner)) = self.remote_pair.request.take()
+        {
+            let revision = self.session.revision();
+            let command = request.body()["params"]["command"].as_str().unwrap_or_default();
+            let result = if let Some(failure) = (LiveEditor { app: self, ctx }).refusal_failure(command) {
+                Err(failure)
+            } else if !completion.source.is_current(&self.session) {
+                Err(obsolete(self.pair_lease_current(&request, &owner), OBSOLETE, revision))
+            } else {
+                completion.report.map_err(|message| snapshot_worker_failure(completion.schedule_failure, message)).and_then(|edit| {
+                    let edit = edit.ok_or_else(|| Failure::new(ErrorCode::Cancelled, OBSOLETE))??;
+                    let inspect = request.body()["params"]["inspect"].as_bool() != Some(false);
+                    if !self.pair_lease_current(&request, &owner) {
+                        return Err(Failure::new(ErrorCode::Cancelled, OBSOLETE));
+                    }
+                    if edit.is_effectful() {
+                        before_commit(&request.authority);
+                        if !request.authority.grant_commit(request.deadline) {
+                            return Err(Failure::new(ErrorCode::Cancelled, OBSOLETE));
+                        }
+                    }
+                    // Refuse a reply the transport cannot carry before the edit is published.
+                    self.session.complete_pair_edit_with_reply_check(edit, inspect, check_pair_reply_size)
+                })
+            };
+            if revision != self.session.revision() {
+                self.views.sync(&self.session);
+                let title = pcbcraft_engine::command(command).map_or("Edit", |c| c.title);
+                self.message = None;
+                self.file_notice = Some(format!("{title} {}", if owner.chat { "by the Assistant" } else { "through MCP" }));
+                if owner.chat {
+                    self.assistant.note(format!("Edited: {title}. Undo reverts it."));
+                }
+                self.repaint_editors(ctx);
+            }
+            request.answer(result);
+        }
+        if self.remote_pair.queue.busy() {
+            ctx.request_repaint_after(Duration::from_millis(8));
+        }
+    }
+
     /// Recognize package completion so planning and net reconciliation run off the editor thread.
     pub(super) fn defer_package_completion(&self, body: &Value) -> bool {
         is_package_completion(body)
@@ -1043,6 +1179,10 @@ impl PcbApp {
         }
         if self.defer_copper(request.body()) {
             self.start_remote_copper(ctx, request, true);
+            return;
+        }
+        if self.defer_pair(request.body()) {
+            self.start_remote_pair(ctx, request, true);
             return;
         }
         if self.defer_package_completion(request.body()) {
@@ -1491,6 +1631,23 @@ mod tests {
         Ok(())
     }
 
+    /// Pair edits and their dry-run previews prepare on a background worker, so the socket holds
+    /// them for the deferred wait, not the short command wait.
+    #[test]
+    fn pair_edits_are_deferred_jobs() {
+        let waits = Waits { command: Duration::from_millis(100), deferred: Duration::from_secs(30) };
+        for command in [nets::CREATE_PAIR, nets::UPDATE_PAIR, nets::REMOVE_PAIR] {
+            for dry_run in [true, false] {
+                let body = json!({"method":"engine.execute","params":{"command":command,"params":{"dry_run":dry_run}}});
+                assert!(is_deferred_job(&body), "{command} dry_run={dry_run}");
+                assert_eq!(waits.for_request(&body), waits.deferred, "{command} dry_run={dry_run}");
+            }
+        }
+        let other = json!({"method":"engine.execute","params":{"command":"project.rename","params":{"name":"x"}}});
+        assert!(!is_deferred_job(&other));
+        assert_eq!(waits.for_request(&other), waits.command);
+    }
+
     /// An expired deferred job gets a typed `cancelled` reply; an expired ordinary request, which
     /// may already have run, is closed without one so the client reports `no_reply` (#794).
     #[test]
@@ -1564,6 +1721,21 @@ mod tests {
         h.run_steps(4);
         assert!(!h.state().automation.busy());
         assert!(h.state().views.active.schematic.tool.is_none());
+    }
+}
+
+#[cfg(test)]
+impl PcbApp {
+    /// Deliver a synthetic, still-connected peer through the production native dispatcher.
+    /// The returned closure disconnects that peer the way the socket worker does.
+    pub(super) fn begin_test_live_request(&mut self, ctx: &egui::Context, body: Value) -> (Receiver<Value>, impl Fn() + use<>) {
+        let live = self.live_control.get_or_insert_with(|| LiveControl::start(ctx).unwrap());
+        let (reply, replies) = mpsc::sync_channel(1);
+        let authority = Arc::new(RequestAuthority::default());
+        let request =
+            Request { body, deadline: Instant::now() + Duration::from_secs(10), reply, generation: live.current(), authority: authority.clone() };
+        self.run_live_request(ctx, request);
+        (replies, move || authority.cancel())
     }
 }
 
@@ -2425,6 +2597,153 @@ mod copper_tests {
         assert!(Arc::ptr_eq(&cur_snapshot, &app.session.snapshot().unwrap()));
         assert_eq!(app.session.project().unwrap().board_view(target).unwrap().tracks().len(), 65_536);
         assert!(!app.remote_copper.queue.busy());
+    }
+
+    /// Exercise real live pair dispatch on both sides of the commit boundary. A transport
+    /// cancellation after the lease read leaves the current snapshot and history untouched.
+    #[test]
+    fn remote_pair_publication_arbitrates_cancellation_at_commit_boundary() {
+        let (mut app, ctx, _) = fixture();
+        let pins: Vec<_> = (0..4)
+            .map(|i| {
+                app.session
+                    .apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":i * 25_400_000,"y_nm":0,"expected_revision":app.session.revision()}))
+                    .unwrap();
+                json!({"symbol":app.session.project().unwrap().symbols().last().unwrap().id(),"terminal":"1"})
+            })
+            .collect();
+        for [a, b] in pins.as_chunks::<2>().0 {
+            app.session.apply(pcbcraft_engine::CONNECT_PINS, &json!({"from":a,"to":b,"expected_revision":app.session.revision()})).unwrap();
+            app.session.apply(nets::PROMOTE, &json!({"anchor":a,"expected_revision":app.session.revision()})).unwrap();
+        }
+        let registry = app.session.project().unwrap().inspect_net_registry().unwrap();
+        let ids: Vec<_> = registry["nets"].as_array().unwrap().iter().map(|net| net["id"].clone()).collect();
+        let [positive, negative] = ids.as_slice() else { panic!("two independently promoted nets") };
+        let id = nets::new_pair_id().unwrap();
+        let name = "Link";
+        let make_body = |command, revision, dry_run| {
+            json!({"method":"engine.execute","params":{"command":command,"inspect":false,"params":{
+                "pair":id,"positive":positive,"negative":negative,"name":name,"dry_run":dry_run,"expected_revision":revision}}})
+        };
+        app.session.apply("project.rename", &json!({"name":"Redo witness"})).unwrap();
+        let redo = app.session.snapshot().unwrap();
+        app.session.apply("edit.undo", &Value::Null).unwrap();
+        let before = app.session.snapshot().unwrap();
+        let revision = app.session.revision();
+        let (preview, reply, authority) = request(&app, make_body(nets::CREATE_PAIR, revision, true));
+        app.start_remote_pair(&ctx, preview, false);
+        let result = (0..512)
+            .find_map(|_| {
+                app.poll_remote_pair_with_boundary(&ctx, |_| panic!("preview does not arbitrate a commit"));
+                reply.try_recv().ok()
+            })
+            .unwrap();
+        assert_eq!(result["result"]["pair_change"]["changed"], true);
+        assert_eq!(*authority.decision.lock().unwrap(), RequestDecision::Pending);
+
+        let (cancelled, reply, authority) = request(&app, make_body(nets::CREATE_PAIR, revision, false));
+        app.start_remote_pair(&ctx, cancelled, false);
+        let result = (0..512)
+            .find_map(|_| {
+                app.poll_remote_pair_with_boundary(&ctx, |authority| authority.cancel());
+                reply.try_recv().ok()
+            })
+            .unwrap();
+        assert_eq!(result["code"], "cancelled");
+        assert_eq!(*authority.decision.lock().unwrap(), RequestDecision::Cancelled);
+        assert_eq!(app.session.revision(), revision);
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+        app.session.apply("edit.redo", &Value::Null).unwrap();
+        assert!(Arc::ptr_eq(&redo, &app.session.snapshot().unwrap()));
+        app.session.apply("edit.undo", &Value::Null).unwrap();
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+
+        let revision = app.session.revision();
+        let (live, reply, authority) = request(&app, make_body(nets::CREATE_PAIR, revision, false));
+        app.start_remote_pair(&ctx, live, false);
+        let result = (0..512)
+            .find_map(|_| {
+                app.poll_remote_pair(&ctx);
+                reply.try_recv().ok()
+            })
+            .unwrap();
+        assert_eq!(result["result"]["revision"], revision + 1);
+        authority.cancel();
+        assert_eq!(*authority.decision.lock().unwrap(), RequestDecision::Committing);
+        let after = app.session.snapshot().unwrap();
+        assert_eq!(after.differential_pairs()[0].id, id);
+
+        let (noop, reply, authority) = request(&app, make_body(nets::UPDATE_PAIR, revision + 1, false));
+        app.start_remote_pair(&ctx, noop, false);
+        let result = (0..512)
+            .find_map(|_| {
+                app.poll_remote_pair_with_boundary(&ctx, |_| panic!("no-op does not arbitrate a commit"));
+                reply.try_recv().ok()
+            })
+            .unwrap();
+        assert_eq!(result["result"]["revision"], revision + 1);
+        assert_eq!(*authority.decision.lock().unwrap(), RequestDecision::Pending);
+        assert!(Arc::ptr_eq(&after, &app.session.snapshot().unwrap()));
+        app.session.apply("edit.undo", &Value::Null).unwrap();
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+        app.session.apply("edit.redo", &Value::Null).unwrap();
+        assert!(Arc::ptr_eq(&after, &app.session.snapshot().unwrap()));
+    }
+
+    /// A dialog that holds the editor refuses a pair edit with the same structured blocker as
+    /// direct dispatch, both when the request is admitted and when its prepared job completes,
+    /// and nothing is published.
+    #[test]
+    fn remote_pair_refusal_names_the_blocking_dialog() {
+        let (mut app, ctx, _) = fixture();
+        let pins: Vec<_> = (0..4)
+            .map(|i| {
+                app.session
+                    .apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":i * 25_400_000,"y_nm":0,"expected_revision":app.session.revision()}))
+                    .unwrap();
+                json!({"symbol":app.session.project().unwrap().symbols().last().unwrap().id(),"terminal":"1"})
+            })
+            .collect();
+        for [a, b] in pins.as_chunks::<2>().0 {
+            app.session.apply(pcbcraft_engine::CONNECT_PINS, &json!({"from":a,"to":b,"expected_revision":app.session.revision()})).unwrap();
+            app.session.apply(nets::PROMOTE, &json!({"anchor":a,"expected_revision":app.session.revision()})).unwrap();
+        }
+        let registry = app.session.project().unwrap().inspect_net_registry().unwrap();
+        let ids: Vec<_> = registry["nets"].as_array().unwrap().iter().map(|net| net["id"].clone()).collect();
+        let [positive, negative] = ids.as_slice() else { panic!("two independently promoted nets") };
+        let before = app.session.snapshot().unwrap();
+        let revision = app.session.revision();
+        let body = json!({"method":"engine.execute","params":{"command":nets::CREATE_PAIR,"inspect":false,"params":{
+            "pair":nets::new_pair_id().unwrap(),"positive":positive,"negative":negative,"name":"Link","expected_revision":revision}}});
+        let assert_blocked = |result: &Value| {
+            assert_eq!(result["code"], "unavailable", "{result}");
+            assert_eq!(result["details"]["blocker"], "dialog", "{result}");
+            assert_eq!(result["details"]["dialog"]["kind"], "about", "{result}");
+        };
+
+        // Admission: the dialog is already open.
+        app.dialog = Dialog::About;
+        let (admitted, reply, _) = request(&app, body.clone());
+        app.start_remote_pair(&ctx, admitted, false);
+        assert_blocked(&reply.try_recv().unwrap());
+        assert!(!app.remote_pair.queue.busy());
+
+        // Completion: the dialog opens while the job prepares.
+        app.dialog = Dialog::None;
+        let (prepared, reply, authority) = request(&app, body);
+        app.start_remote_pair(&ctx, prepared, false);
+        app.dialog = Dialog::About;
+        let result = (0..512)
+            .find_map(|_| {
+                app.poll_remote_pair_with_boundary(&ctx, |_| panic!("a refused edit does not arbitrate a commit"));
+                reply.try_recv().ok()
+            })
+            .unwrap();
+        assert_blocked(&result);
+        assert_eq!(*authority.decision.lock().unwrap(), RequestDecision::Pending);
+        assert_eq!(app.session.revision(), revision);
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+        assert!(app.session.project().unwrap().differential_pairs().is_empty());
     }
 
     /// An effectful deferred `pcb.merge_tracks` apply must acquire `RequestAuthority::grant_commit`
