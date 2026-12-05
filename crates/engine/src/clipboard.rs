@@ -695,7 +695,9 @@ pub(crate) fn validate_candidate(mut project: Project) -> Result<Project, Comman
     crate::board::zones::validate(&project).map_err(invalid)?;
     let mut geometry = project.clone();
     geometry.net_registry = Arc::default();
-    Arc::make_mut(&mut geometry.board).zones.clear();
+    let board = Arc::make_mut(&mut geometry.board);
+    board.zones.clear();
+    board.pour_keepouts.clear();
     let documents = crate::persistence::encode_documents(Arc::new(geometry)).map_err(invalid)?;
     crate::persistence::decode_documents(&documents).map_err(invalid)?;
     Ok(project)

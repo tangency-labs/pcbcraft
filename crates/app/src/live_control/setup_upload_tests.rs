@@ -1,0 +1,80 @@
+//! Matching transport and editor authority through the native request router.
+use super::*;
+use pcbcraft_engine::{INITIALIZE_BOARD_SETUP, PREVIEW_BOARD_SETUP, SET_BOARD_SETUP, command_api::COMMAND_API_VERSION};
+use pcbcraft_mcp::{Backend, live::Remote};
+
+/// A valid stock configuration with many intentionally overlapping named copper groups.
+fn fixture() -> (PcbApp, Value, Value, Value) {
+    let mut app = PcbApp::default();
+    let s = &mut app.session;
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    let board = s.project().unwrap().board_target().unwrap().board;
+    s.apply(INITIALIZE_BOARD_SETUP, &json!({"board":board,"copper_layers":64,"expected_revision":s.revision()})).unwrap();
+    let original = s.inspect()["project"]["board"]["setup"].clone();
+    let layers: Vec<_> = s.project().unwrap().board_setup().unwrap().copper_stack().map(|copper| copper.layer).collect();
+    let mut candidate = original.clone();
+    candidate["stackup"]["layer_groups"] =
+        json!((0..64).map(|n| { json!({"id":uuid::Uuid::from_u128(n+1),"name":format!("Group {n}"),"layers":layers}) }).collect::<Vec<_>>());
+    assert!(serde_json::to_vec(&candidate).unwrap().len() > craft_control::loopback::AUTH_LIMIT);
+    (app, json!(board), original, candidate)
+}
+
+/// Exercise the real CLI backend and authenticated socket, and let real editor dispatch run.
+fn execute(app: &mut PcbApp, ctx: &egui::Context, command: &'static str, params: Value) -> Result<Value, Failure> {
+    let endpoint = app.live_control.as_ref().unwrap();
+    let mut bridge = Remote::new(endpoint.port(), endpoint.secret()).unwrap();
+    thread::scope(|scope| {
+        let worker = scope.spawn(move || {
+            bridge.execute(json!({"command":command,"params":params,"inspect":false,"version":COMMAND_API_VERSION})).map(|(value, _)| value)
+        });
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !worker.is_finished() {
+            assert!(Instant::now() < deadline, "live Setup did not answer");
+            app.poll_live_control(ctx);
+            thread::yield_now();
+        }
+        worker.join().unwrap()
+    })
+}
+
+/// Without letting the editor consume its queue, wait for the socket to retire an expired upload.
+/// The remaining tiny queue entry must not own either the body or the process-wide permit.
+fn expired_upload_releases_queued_body(ctx: &egui::Context, params: &Value) {
+    let endpoint = LiveControl::start_with_wait(ctx, Duration::from_millis(100)).unwrap();
+    let mut bridge = Remote::new(endpoint.port(), endpoint.secret()).unwrap();
+    let failure = bridge.execute(json!({"command":PREVIEW_BOARD_SETUP,"params":params,"inspect":false})).unwrap_err();
+    assert_eq!(failure.code(), "no_reply");
+    let queued = endpoint.requests.try_recv().unwrap();
+    assert!(queued.expired());
+    assert!(queued.body.is_null());
+    assert!(!queued.authority.has_setup_upload());
+    let permit = SetupUploadPermit::acquire().unwrap();
+    drop((queued, permit));
+}
+
+/// Preview is read-only. A matching large Apply changes the board once; a stale one does not.
+#[test]
+fn large_setup_uses_existing_revision_preview_and_undo() {
+    let (mut app, board, original, candidate) = fixture();
+    let ctx = egui::Context::default();
+    app.live_control = Some(LiveControl::start(&ctx).unwrap());
+    let before = app.session.snapshot().unwrap();
+    let revision = app.session.revision();
+    let params = json!({"board":board,"expected_revision":revision,"setup":candidate});
+    expired_upload_releases_queued_body(&ctx, &params);
+    let preview = execute(&mut app, &ctx, PREVIEW_BOARD_SETUP, params.clone()).unwrap();
+    assert_eq!(preview["board_setup_preview"]["can_apply"], true, "{preview}");
+    assert_eq!(app.session.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+    let mut apply = params;
+    apply["plan_token"] = preview["board_setup_preview"]["plan_token"].clone();
+    let reply = execute(&mut app, &ctx, SET_BOARD_SETUP, apply.clone()).unwrap();
+    assert_eq!(reply, json!({"revision":revision+1}));
+    let changed = app.session.inspect()["project"]["board"]["setup"].clone();
+    assert_eq!(changed["stackup"]["layer_groups"].as_array().unwrap().len(), 64);
+    assert_eq!(execute(&mut app, &ctx, SET_BOARD_SETUP, apply).unwrap_err().code(), "stale_revision");
+    assert_eq!(app.session.inspect()["project"]["board"]["setup"], changed);
+    app.session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(app.session.inspect()["project"]["board"]["setup"], original);
+    assert_eq!(app.session.revision(), revision + 2);
+}
