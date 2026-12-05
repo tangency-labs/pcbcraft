@@ -57,6 +57,10 @@ pub(super) struct Sources {
     item_delete_pending: bool,
     #[cfg(not(target_arch = "wasm32"))]
     item_delete_canceled: bool,
+    /// The live command that owns the pending or shown item deletion, so the other deletion
+    /// command can't cancel or confirm it before or after its review dialog opens.
+    #[cfg(not(target_arch = "wasm32"))]
+    item_delete_command: &'static str,
 }
 
 impl Sources {
