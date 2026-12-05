@@ -114,21 +114,26 @@ impl Project {
             }
         }
         // A zero-length contact between touching pins goes with the pin that leaves it. When
-        // other wires also met there, it stays as their link to the pin that remains.
+        // other wires also met there, it stays as their link to the pin that remains. Every
+        // replacement endpoint is installed before deciding, so two contacts left at one
+        // point keep the pins that stay joined to each other.
+        let wires = Arc::make_mut(&mut edit.project.sheet_mut().wires);
         for (ordinal, endpoints) in &contacts {
-            let shared = endpoints
-                .iter()
-                .filter(|end| cuts.values().any(|(_, cut)| cut == *end))
-                .any(|end| edit.project.wires.iter().any(|other| other.ordinal != *ordinal && other.endpoints.contains(end)));
-            let wires = Arc::make_mut(&mut edit.project.sheet_mut().wires);
-            if shared {
-                if let Some(wire) = wires.iter_mut().find(|wire| wire.ordinal == *ordinal) {
-                    wire.endpoints = *endpoints;
-                }
-            } else {
-                wires.retain(|wire| wire.ordinal != *ordinal);
+            if let Some(wire) = wires.iter_mut().find(|wire| wire.ordinal == *ordinal) {
+                wire.endpoints = *endpoints;
             }
         }
+        let stubs: BTreeSet<u64> = contacts
+            .iter()
+            .filter(|(ordinal, endpoints)| {
+                !endpoints
+                    .iter()
+                    .filter(|end| cuts.values().any(|(_, cut)| cut == *end))
+                    .any(|end| wires.iter().any(|other| other.ordinal != *ordinal && other.endpoints.contains(end)))
+            })
+            .map(|(ordinal, _)| *ordinal)
+            .collect();
+        wires.retain(|wire| !stubs.contains(&wire.ordinal));
         if !contacts.is_empty() {
             edit.project.prune_junctions();
         }

@@ -206,3 +206,26 @@ fn draw_wire_joins_a_pin_to_the_wire_end_on_it() {
     sheet.apply(pcbcraft_engine::DRAW_WIRE, target);
     assert!(sheet.net(&r1, "2").is_some(), "draw_wire joins a pin to the wire end on it");
 }
+
+/// Three pin ends at one point, the middle one joined to the other two. Rotating that part
+/// away with `disconnect` keeps the two pins that stay joined to each other.
+#[test]
+fn disconnecting_one_of_three_touching_pins_keeps_the_other_two_joined() {
+    let mut sheet = Sheet::new();
+    let a = sheet.resistor(point(0, 0), 0);
+    let b = sheet.resistor(point(1016, 0), 0);
+    let c = sheet.resistor(point(508, 508), 90);
+    let at = sheet.pin(&a, "2");
+    assert_eq!(sheet.pin(&b, "1"), at);
+    let c_pin = ["1", "2"].into_iter().find(|number| sheet.pin(&c, number) == at).expect("C touches the point");
+    for (other, terminal) in [(&b, "1"), (&c, c_pin)] {
+        sheet.apply(pcbcraft_engine::DRAW_WIRE, json!({"from":{"symbol":a,"terminal":"2"},"to":{"symbol":other,"terminal":terminal},"bends":[]}));
+    }
+    assert!(sheet.net(&b, "1").is_some());
+    assert_eq!(sheet.net(&c, c_pin), sheet.net(&b, "1"));
+
+    sheet.apply(pcbcraft_engine::MOVE_SYMBOL, json!({"symbol":a,"x_nm":0,"y_nm":0,"rotation":90,"disconnect":true}));
+    assert_eq!(sheet.net(&a, "2"), None, "the part that left is no longer on the contact");
+    assert!(sheet.net(&b, "1").is_some(), "the pins that stayed are still joined");
+    assert_eq!(sheet.net(&c, c_pin), sheet.net(&b, "1"));
+}
