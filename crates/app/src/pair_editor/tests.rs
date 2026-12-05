@@ -648,7 +648,9 @@ fn pair_form_respects_modal_ownership_and_expires_on_revision_change() {
     let ctx = egui::Context::default();
     let refused = pcbcraft_mcp::live::call_editor(&mut crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx }, &request).unwrap_err();
     assert_eq!(refused.code(), "unavailable");
-    assert!(refused.message().contains("current dialog"));
+    assert!(refused.message().contains("Differential pairs dialog is open"), "{refused}");
+    assert!(refused.message().contains("`dialog:differential_pairs:cancel`"), "{refused}");
+    assert_eq!(refused.details()["dialog"]["kind"], "differential_pairs", "{refused:?}");
     assert_eq!(h.state().session.revision(), before);
     h.state_mut().session.apply("project.rename", &json!({"name":"Newer project name"})).unwrap();
     h.run();
