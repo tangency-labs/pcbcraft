@@ -72,16 +72,32 @@ pub(crate) struct NetPad {
     pub(crate) footprint: String,
     pub(crate) pad: String,
     pub(crate) center: Point,
-    lands: Vec<(Uuid, Contour)>,
-    /// The farthest land corner from the centre, a cheap bound before the contour test.
-    radius_nm: f64,
+    /// Per layer: the land contour and its `[min_x, min_y, max_x, max_y]` bounds,
+    /// taken from the contour itself so polygon strokes and analytic offsets count.
+    lands: Vec<(Uuid, Contour, [f64; 4])>,
 }
 
 impl NetPad {
-    /// Whether this pad's land on `layer` covers `at`.
+    /// A pad with its copper contour per layer; each contour's own bounds become
+    /// the cheap test before the exact one.
+    pub(crate) fn new(footprint: String, pad: String, center: Point, lands: Vec<(Uuid, Contour)>) -> Self {
+        let lands = lands
+            .into_iter()
+            .map(|(layer, contour)| {
+                let bounds = contour.bounds();
+                (layer, contour, bounds)
+            })
+            .collect();
+        NetPad { footprint, pad, center, lands }
+    }
+
+    /// Whether this pad's land on `layer` covers `at`: inside the land's bounds,
+    /// then inside its contour.
     fn covers(&self, layer: Uuid, at: Point) -> bool {
-        distance(self.center, at) <= self.radius_nm
-            && self.lands.iter().any(|(land_layer, contour)| *land_layer == layer && contour.overlaps_segment(at, at, 0.))
+        let (x, y) = (at.x_nm as f64, at.y_nm as f64);
+        self.lands.iter().any(|(land_layer, contour, [min_x, min_y, max_x, max_y])| {
+            *land_layer == layer && (*min_x..=*max_x).contains(&x) && (*min_y..=*max_y).contains(&y) && contour.overlaps_segment(at, at, 0.)
+        })
     }
 }
 
@@ -632,10 +648,9 @@ impl<'a> BoardView<'a> {
                     }
                     _ => Vec::new(),
                 };
-                let radius_nm = resolved.iter().flat_map(|(_, land)| land.corners).map(|corner| distance(pad.center, corner)).fold(0., f64::max) + 1.;
                 let lands = resolved.into_iter().map(|(layer, land)| (layer, land.contour())).collect();
                 if let Some(net) = nets.get_mut(&member) {
-                    net.pads.push(NetPad { footprint: footprint.id.clone(), pad: pad.number.clone(), center: pad.center, lands, radius_nm });
+                    net.pads.push(NetPad::new(footprint.id.clone(), pad.number.clone(), pad.center, lands));
                 }
             }
         }

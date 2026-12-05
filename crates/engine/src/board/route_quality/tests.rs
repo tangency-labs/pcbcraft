@@ -369,6 +369,60 @@ mod graph {
         assert_eq!((single(false), single(true)), (1, 0));
     }
 
+    /// A track ending on a polygon pad's stroke, outside the polygon's points,
+    /// joins the pad: the cheap bound comes from the contour, stroke included.
+    #[test]
+    fn a_track_on_polygon_pad_stroke_joins_the_pad() {
+        let front = id(1_000_000);
+        let square: std::sync::Arc<[Point]> =
+            [(0, 0), (1_000_000, 0), (1_000_000, 1_000_000), (0, 1_000_000)].into_iter().map(|(x_nm, y_nm)| Point { x_nm, y_nm }).collect();
+        // A 0.4 mm stroke widens the copper 0.2 mm past the points; the end sits 0.15 mm out.
+        let contour = crate::board::geometry::Contour::polygon(square, 400_000);
+        let pad = super::super::NetPad::new("footprint-1".into(), "1".into(), Point { x_nm: 500_000, y_nm: 500_000 }, vec![(front, contour)]);
+        let tracks = [track(0, front, (1_150_000, 500_000), (5_000_000, 500_000))];
+        let net = NetCopper { tracks: tracks.iter().collect(), arcs: Vec::new(), vias: Vec::new(), pads: vec![pad] };
+        let analysis = analyze(&net, false, false);
+        let ends: Vec<_> = analysis.findings.iter().filter(|finding| finding.kind == "dangling_end").map(|finding| finding.at).collect();
+        assert_eq!(ends, [Point { x_nm: 5_000_000, y_nm: 500_000 }], "only the far end dangles");
+    }
+
+    /// An arc end whose copper touches a via pad joins the via, and a via whose
+    /// pad touches a track's side splits the track there.
+    #[test]
+    fn arc_ends_and_track_sides_reach_via_pads() {
+        use crate::board::arc::{ArcTrack, Direction};
+        let (front, back) = (id(1_000_000), id(1_000_001));
+        // The arc ends 0.29 mm from the via centre: outside its 0.25 mm radius,
+        // inside it plus the arc's 0.05 mm half-width.
+        let vias = [via(100, (0, 0))];
+        let arc = ArcTrack {
+            id: id(10),
+            layer: front,
+            width_nm: 100_000,
+            center: Point { x_nm: -1_290_000, y_nm: 0 },
+            start: Point { x_nm: -2_290_000, y_nm: 0 },
+            end: Point { x_nm: -290_000, y_nm: 0 },
+            direction: Direction::Clockwise,
+        };
+        let tracks = [track(0, back, (0, 0), (5_000_000, 0))];
+        let net = NetCopper { tracks: tracks.iter().collect(), arcs: vec![&arc], vias: vias.iter().collect(), pads: Vec::new() };
+        let analysis = analyze(&net, false, false);
+        let mut ends: Vec<_> = analysis.findings.iter().map(|finding| (finding.kind, finding.at)).collect();
+        ends.sort_by_key(|(_, at)| at.x_nm);
+        assert_eq!(
+            ends,
+            [("dangling_end", Point { x_nm: -2_290_000, y_nm: 0 }), ("dangling_end", Point { x_nm: 5_000_000, y_nm: 0 })],
+            "the arc joins the via, so only the far ends dangle"
+        );
+
+        // A via 0.29 mm beside a front track's centreline, with a back track leaving it.
+        let vias = [via(100, (2_000_000, 290_000))];
+        let tracks = [track(0, front, (0, 0), (5_000_000, 0)), track(1, back, (2_000_000, 290_000), (2_000_000, 5_000_000))];
+        let analysis = run(&tracks, &vias, false);
+        assert!(analysis.findings.iter().all(|finding| finding.kind == "dangling_end"), "{:?}", analysis.findings);
+        assert_eq!(analysis.findings.len(), 3, "the via joins both layers; only the three far ends dangle");
+    }
+
     /// A track whose copper touches a via pad joins the via, and a branch that
     /// ends off a trunk's centreline splits the trunk on its centreline, so the
     /// trunk's 90° end corner is not misread.
