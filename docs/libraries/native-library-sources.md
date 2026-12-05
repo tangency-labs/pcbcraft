@@ -558,9 +558,10 @@ registers it after its manifest is durably written. Choose its name, portable
 library ID and license, then **Choose folder…**. Pick an existing empty folder to
 make it the library itself, or make a new folder in the picker. A folder that
 already contains anything is refused and nothing is written. If creation fails
-partway, the files and folders it made are removed, a folder it made goes too and a
-chosen folder is left empty, so you can try again; a folder another program made
-meanwhile is kept. The `user` placeholder,
+partway, cleanup removes the files and folders it made, including a folder it
+created, so a chosen folder is usually left empty for another try. Cleanup is best
+effort: anything another program made or replaced meanwhile is kept, and the error
+then says what remains, so that folder must be emptied before trying again. The `user` placeholder,
 `project-` IDs and bundled identities cannot be publishing destinations. External
 source manifests claiming `project-` IDs are refused; existing project-pinned
 records keep their addresses.

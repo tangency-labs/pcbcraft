@@ -462,10 +462,18 @@ pub(crate) fn install(bytes: &[u8], destination: &Path, allowed: Destination) ->
             };
             let created = match &held {
                 None => false,
-                Some(_) => match fs::create_dir(&destination) {
-                    Ok(()) => true,
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && allowed == Destination::NewOrEmptyFolder => false,
-                    Err(error) => return Err(format!("Choose an unused destination; no existing folder is overwritten: {error}")),
+                // Made through the held parent, so a parent renamed and replaced meanwhile
+                // cannot receive a folder that rollback would then look for elsewhere.
+                Some(held) => match held.make_dir(name) {
+                    Ok(true) => true,
+                    Ok(false) if allowed == Destination::NewOrEmptyFolder => false,
+                    Ok(false) => {
+                        return Err(format!(
+                            "Choose an unused destination; no existing folder is overwritten: {} already exists",
+                            destination.display()
+                        ));
+                    }
+                    Err(error) => return Err(format!("Could not create the library folder: {error}")),
                 },
             };
             (destination, held.filter(|_| created))
@@ -475,10 +483,10 @@ pub(crate) fn install(bytes: &[u8], destination: &Path, allowed: Destination) ->
         None => return Err("Choose a new folder name".into()),
     };
     // `parent` is held only for a folder this call made. From here every failure, including
-    // failing to open that folder, rolls back. Its identity is read before it is opened, so
-    // rollback can tell it from a replacement; without an identity it is never removed.
-    let created = parent.is_some();
-    let root_identity = if created { super::bound::path_identity(&destination).ok() } else { None };
+    // failing to open that folder, rolls back. Its identity is read through the parent before
+    // it is opened, so neither the write nor rollback can mistake a replacement for it; without
+    // an identity nothing is written to it and it is never removed.
+    let root_identity = parent.as_ref().and_then(|parent| super::bound::entry_identity(parent, &destination.file_name()?.to_string_lossy()).ok());
     let mut rollback = Rollback { entries: Vec::new(), root_identity };
     match populate(&documents, &destination, parent.as_ref(), &mut rollback) {
         Ok(()) => Ok(source),
@@ -598,7 +606,9 @@ fn checkpoint(step: &str, name: &str) -> Result<(), String> {
 }
 
 /// Capture the destination, check that a chosen folder is empty, then write every document
-/// through that handle and its subfolders' handles. Each entry this call creates is recorded
+/// through that handle and its subfolders' handles. A folder this call made is opened through
+/// `parent` and refused unless it still has the identity recorded when it was made. Success
+/// also requires the destination and every subfolder written to still sit at their paths. Each entry this call creates is recorded
 /// in `rollback` before the next fallible step, so the caller can remove it on failure. All
 /// handles opened here are closed on return, before the caller removes anything. `parent` is
 /// the held handle of the folder containing the destination when this call made it, and is
@@ -608,8 +618,22 @@ fn populate(documents: &Documents, destination: &Path, parent: Option<&super::bo
     use std::io::Write;
     let not_a_folder = || "Choose a folder for the library; this path is a file or a link. Nothing was written.".to_owned();
     checkpoint("open", "")?;
-    let root = super::bound::Directory::open(destination)
-        .map_err(|error| if created { format!("Could not open the new library folder: {error}") } else { not_a_folder() })?;
+    let root = match parent {
+        // A folder this call made is opened through the parent that made it, without following
+        // a link, and must still be the folder that was made, not one swapped in since.
+        Some(parent) => {
+            let name = destination.file_name().map(|name| name.to_string_lossy()).ok_or("The new library folder has no name")?;
+            let root = parent
+                .child(&name, false)
+                .map_err(|error| format!("Could not open the new library folder: {error}"))?
+                .ok_or("The new library folder disappeared before it was opened")?;
+            if root.identity().ok() != rollback.root_identity {
+                return Err(format!("{} was replaced before the library was written; nothing was written to it", destination.display()));
+            }
+            root
+        }
+        None => super::bound::Directory::open(destination).map_err(|_| not_a_folder())?,
+    };
     if !created {
         // List the path, then confirm the listing came from the captured folder itself.
         let empty = fs::read_dir(destination).map_err(|e| e.to_string())?.next().is_none();
@@ -657,6 +681,13 @@ fn populate(documents: &Documents, destination: &Path, parent: Option<&super::bo
     root.sync().map_err(|e| e.to_string())?;
     if !root.matches_path(destination).map_err(|e| e.to_string())? {
         return Err(format!("{} moved or was replaced while the library was being created", destination.display()));
+    }
+    // Every subfolder written through a handle must still sit at its path, or a later load
+    // would not find the documents written into it.
+    for (relative, folder) in &folders {
+        if !folder.matches_path(&destination.join(relative)).unwrap_or(false) {
+            return Err(format!("{relative} in {} moved or was replaced while the library was being created", destination.display()));
+        }
     }
     // Only a folder this call made is a new entry in the parent. A chosen empty folder's
     // parent is unchanged and may be writable without being readable.
@@ -906,6 +937,60 @@ mod installation_tests {
         crate::bound::DENY_OPEN.with(|deny| deny.set(false));
         assert!(entries(root.path()).is_empty(), "{:?}", entries(root.path()));
         install_bundle(&bundle(), &destination).unwrap();
+    }
+
+    /// A destination folder replaced after this call made it but before it was opened is not
+    /// written into: the identity recorded at creation no longer matches, so the replacement
+    /// stays empty and is kept (#826 review).
+    #[test]
+    fn a_destination_replaced_before_it_was_opened_is_not_written() {
+        let root = tempfile::tempdir().unwrap();
+        let destination = root.path().join("library");
+        let moved = root.path().join("moved");
+        {
+            let (from, to) = (destination.clone(), moved.clone());
+            let _hook = Hook::set(move |step, name| {
+                if (step, name) == ("open", "") {
+                    fs::rename(&from, &to)?;
+                    fs::create_dir(&from)?;
+                }
+                Ok(())
+            });
+            let error = install_bundle(&bundle(), &destination).unwrap_err();
+            assert!(error.contains("was replaced"), "{error}");
+        }
+        assert!(entries(&destination).is_empty());
+        assert!(entries(&moved).is_empty());
+    }
+
+    /// A subfolder moved out of the library after documents were written into it fails the
+    /// installation instead of reporting a library whose documents are elsewhere, and rollback
+    /// removes what this call wrote (#826 review). Unix only: Windows refuses the rename while
+    /// the subfolder's handle is open.
+    #[cfg(unix)]
+    #[test]
+    fn a_subfolder_moved_away_during_creation_fails_and_rolls_back() {
+        for chosen in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let destination = root.path().join("library");
+            if chosen {
+                fs::create_dir(&destination).unwrap();
+            }
+            let away = root.path().join("away");
+            {
+                let (from, to) = (destination.join("symbols"), away.clone());
+                let _hook = Hook::set(move |step, _| if step == "verify" { fs::rename(&from, &to) } else { Ok(()) });
+                let allowed = if chosen { Destination::NewOrEmptyFolder } else { Destination::NewFolder };
+                let error = install(&bundle(), &destination, allowed).unwrap_err();
+                assert!(error.contains("symbols") && error.contains("moved"), "{error}");
+                assert!(!error.contains("remains"), "{error}");
+            }
+            assert!(entries(&away).is_empty(), "rollback removes the document written into the moved folder");
+            assert_eq!(entries(root.path()), if chosen { vec!["away", "library"] } else { vec!["away"] });
+            if chosen {
+                assert!(entries(&destination).is_empty());
+            }
+        }
     }
 
     /// A destination name that is not UTF-8 is refused before anything is made, since rollback
