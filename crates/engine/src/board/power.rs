@@ -212,7 +212,7 @@ pub(crate) struct CapacityRows {
 /// its intent membership names the same island authority, while a pending update stays
 /// a refusal rather than being quietly overridden by an assignment. Derived targets
 /// have no registered identity and cannot resolve through an assignment.
-fn resolve_net_membership(project: &Project, view: BoardView<'_>, target: &ClassTarget) -> Result<(usize, Option<Uuid>), CommandError> {
+pub(crate) fn resolve_net_membership(project: &Project, view: BoardView<'_>, target: &ClassTarget) -> Result<(usize, Option<Uuid>), CommandError> {
     let (anchor, persistent) = match target {
         ClassTarget::Persistent { project: owner, scope, net } => {
             if *owner != project.id || *scope != project.net_scope() {

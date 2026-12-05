@@ -226,6 +226,8 @@ enum ParamKind {
     FillRegion,
     /// The most fill boundary vertices one zone fill inspection returns.
     FillPointLimit,
+    /// The most findings and net rows one route-quality report lists.
+    RouteQualityLimit,
     DrawingPoints,
     BoardDrawingText,
     DrawingId,
@@ -427,6 +429,7 @@ impl ParamKind {
                 json!({"type":"object","properties":{"min_x_nm":coordinate,"min_y_nm":coordinate,"max_x_nm":coordinate,"max_y_nm":coordinate},"required":["min_x_nm","min_y_nm","max_x_nm","max_y_nm"],"additionalProperties":false})
             }
             Self::FillPointLimit => json!({"type":"integer","minimum":1,"maximum":board::fill::inspect::MAX_POINTS}),
+            Self::RouteQualityLimit => json!({"type":"integer","minimum":1,"maximum":board::route_quality::MAX_LIMIT}),
             Self::DrawingPoints => {
                 let mut schema = board::drawing::geometry_schema(board::drawing::MAX_FILLED_POINTS);
                 schema["minItems"] = json!(1);
@@ -867,6 +870,8 @@ impl ParamKind {
             Self::FillRegion => board::fill::inspect::parse_region(value).map(|_| ()),
             Self::FillPointLimit if value.as_u64().is_some_and(|n| (1..=board::fill::inspect::MAX_POINTS as u64).contains(&n)) => Ok(()),
             Self::FillPointLimit => Err("must be a whole number of boundary vertices from 1 to 65536"),
+            Self::RouteQualityLimit if value.as_u64().is_some_and(|n| (1..=board::route_quality::MAX_LIMIT as u64).contains(&n)) => Ok(()),
+            Self::RouteQualityLimit => Err("must be a whole number from 1 to 500"),
             Self::ArcTracks => {
                 if !value.as_array().is_some_and(|arcs| arcs.len() <= board::arc::MAX_ARCS) {
                     return Err("must contain at most 4096 exact circular arc records");
@@ -3017,6 +3022,32 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: board::route_quality::ROUTE_QUALITY,
+        title: "Route Quality Report",
+        summary: "Report how reasonable routed copper is, per net, without editing: routed length against the pads' minimum spanning distance (detour ratio), closed loops, acute and non-45° corners, dangling ends, vias whose tracks stay on one layer and via pairs that hop to another layer and back. Findings name the track, arc or via IDs and a location. Filter by net or region; findings and net rows are bounded by limit.",
+        params: &[
+            BOARD,
+            Param {
+                name: "target",
+                required: false,
+                summary: "Report only this scoped net target of the board, persistent or derived; omitted reports every routed net",
+                kind: ParamKind::ClassTarget,
+            },
+            Param {
+                name: "region",
+                required: false,
+                summary: "Keep only findings whose location lies in this box; net rows are not filtered",
+                kind: ParamKind::FillRegion,
+            },
+            Param {
+                name: "limit",
+                required: false,
+                summary: "The most findings and net rows to list, 1–500 (default 100); totals and omitted counts are always reported",
+                kind: ParamKind::RouteQualityLimit,
+            },
+        ],
+    },
+    Command {
         id: board::route::PLAN_ROUTE,
         title: "Plan Route",
         summary: "Plan one route on a copper layer with effective width, clearance and board-edge rules, without editing. To commit a fresh reached plan, submit the full route including any fixed prefix and layer changes, replacements, via_moves, merge_same_net and expected_revision to pcb.add_tracks.",
@@ -4372,6 +4403,7 @@ impl Session {
             | board::power::VOLTAGE_DROP
             | board::power::VOLTAGE_DROP_CONTEXT
             | board::route::PLAN_ROUTE
+            | board::route_quality::ROUTE_QUALITY
             | EXPORT_FABRICATION
             | netlist::EXPORT_BOARD_NETLIST
             | ADD_TRACKS
@@ -4674,6 +4706,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.route_plan_query(params);
         }
+        if id == board::route_quality::ROUTE_QUALITY {
+            self.validate_project_command(id, params)?;
+            return self.route_quality_query(params);
+        }
         if id == CHECK_ASSEMBLY {
             self.validate_project_command(id, params)?;
             return self.assembly_check(params);
@@ -4962,6 +4998,7 @@ impl Session {
                     | board::fill::INSPECT_FILL
                     | board::power::TRACK_CAPACITY
                     | board::power::VOLTAGE_DROP
+                    | board::route_quality::ROUTE_QUALITY
             )
             && let Some(project) = self.project().filter(|p| !p.board.arcs.is_empty())
         {
@@ -5019,6 +5056,7 @@ impl Session {
                 | board::power::VOLTAGE_DROP
                 | board::power::VOLTAGE_DROP_CONTEXT
                 | board::route::PLAN_ROUTE
+                | board::route_quality::ROUTE_QUALITY
                 | EXPORT_FABRICATION
                 | netlist::EXPORT_BOARD_NETLIST
                 | ADD_TRACKS
@@ -5417,6 +5455,9 @@ impl Session {
             }
             board::route::PLAN_ROUTE => {
                 self.route_plan_query(params)?;
+            }
+            board::route_quality::ROUTE_QUALITY => {
+                self.route_quality_query(params)?;
             }
             CHECK_ASSEMBLY => {
                 self.assembly_check(params)?;

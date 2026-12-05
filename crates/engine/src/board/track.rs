@@ -451,11 +451,24 @@ impl<'a> BoardView<'a> {
     /// including circular arcs. When IDs are omitted, no additional registry reconciliation is
     /// performed. Teardrops return an error before any partial geometry is resolved.
     pub fn copper_presentation(self, include_ids: bool) -> Result<CopperPresentation, String> {
+        self.presentation(include_ids, true)
+    }
+
+    /// Resolve islands and nets from routed copper and pads alone, ignoring any
+    /// filled zone, so the result does not depend on fill state. Display names
+    /// only; teardrops return an error.
+    pub(crate) fn routed_copper_presentation(self) -> Result<CopperPresentation, String> {
+        self.presentation(false, false)
+    }
+
+    /// Shared presentation pass; `use_fill` takes islands from a ready zone fill
+    /// when one exists, otherwise from routed copper and pads.
+    fn presentation(self, include_ids: bool, use_fill: bool) -> Result<CopperPresentation, String> {
         self.require_no_teardrops()?;
         let lands = lands(self);
         let (tracks, vias, arcs) = (self.tracks(), self.vias(), self.arc_tracks());
         let items = CopperItems { lands: &lands, tracks, vias, arcs };
-        let (copper, members) = match self.filled_zones() {
+        let (copper, members) = match self.filled_zones().filter(|_| use_fill) {
             Some(Ok(fill)) => (fill.copper.clone(), fill.members.clone()),
             _ => islands_with_arcs(items)?,
         };
