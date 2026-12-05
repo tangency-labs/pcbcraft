@@ -49,7 +49,7 @@ impl PcbApp {
     fn start_bom_export(&mut self, ctx: &egui::Context) -> Result<(), String> {
         let board = self.bom_board().ok_or("Create a board before exporting the BOM.")?;
         let archive = self.session.export_assembly_archive(&json!({"board": board.board})).map_err(|error| error.to_string())?;
-        let name = archive_name(&self.session.project().map(|project| project.name.clone()).unwrap_or_default());
+        let name = archive_name(&self.session.project().map(|project| project.name.clone()).unwrap_or_default(), None);
         let source = board_outputs::Source { board, opening: self.session.history_root_revision(), kind: board_outputs::Kind::Assembly };
         let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
         self.file_notice = None;
