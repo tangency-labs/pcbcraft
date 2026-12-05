@@ -28,7 +28,8 @@ impl Project {
         if address.project != self.id || address.scope != self.net_scope() {
             return "foreign";
         }
-        match self.net_registry.record(address.net).map(|r| &r.state) {
+        let records = &self.net_registry.records;
+        match records.binary_search_by_key(&address.net, |record| record.id).ok().map(|i| &records[i].state) {
             Some(State::Active {}) => "active",
             Some(State::Ambiguous { .. }) => "ambiguous",
             Some(State::Retired { .. }) => "retired",
@@ -109,7 +110,10 @@ impl BoardView<'_> {
 /// already touches decides first: when it has a net, the via stays automatic. One distinct active
 /// zone net becomes a retained assignment. Different nets, or a zone whose net is not active,
 /// refuse the placement, naming each net with its UUID and showing the `target` form that
-/// chooses one explicitly. Returns the assigned address, or `None` when the via stays automatic.
+/// chooses one explicitly. On a board with straight via teardrops the touched copper's net
+/// cannot be resolved yet, so a via that touches copper inside a zone is refused the same way
+/// rather than saved without a net; a via that touches no copper still takes the zone's net.
+/// Returns the assigned address, or `None` when the via stays automatic.
 pub(super) fn inherit_zone_net(next: &mut Project, via: Uuid) -> Result<Option<NetAddress>, CommandError> {
     let Some(placed) = next.board.vias.iter().find(|v| v.id == via).cloned() else {
         return Ok(None);
@@ -127,6 +131,13 @@ pub(super) fn inherit_zone_net(next: &mut Project, via: Uuid) -> Result<Option<N
         return Ok(None);
     };
     if touches {
+        // Island membership refuses boards with teardrops; do not turn that into no net.
+        if !view.teardrops().is_empty() {
+            return Err(CommandError::InvalidParams(format!(
+                "This via touches copper inside a zone on a board with straight via teardrops, where the copper's net cannot be resolved yet; choose the via net explicitly: {}",
+                target_hint(next, "<an active net ID>")
+            )));
+        }
         let Ok((_, contacted)) = view.copper_with_nets() else {
             return Ok(None);
         };

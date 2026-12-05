@@ -128,7 +128,7 @@ impl Search {
             Ok(true) => true,
             Err(error) => {
                 job.result = Some(Err(error));
-                job.phase = 5;
+                job.phase = PHASE_DONE;
                 true
             }
         }
