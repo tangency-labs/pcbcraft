@@ -758,9 +758,10 @@ It takes the destination `documents` (including `library.json`, as for
 - **File.** 1 byte to 8 MiB inline, so the base64 request fits the 16 MiB MCP
   frame; a model record allows 64 MiB, which the desktop imports from a path.
   The STEP reader must accept every solid: a file it rejects, one with no
-  solid, or one with any refused solid is refused. A file with no readable
-  solid reports that it contains no solid; a refused solid's error names the
-  geometry code and the first refused entity.
+  solid, or one with any refused solid is refused. Any refused solid is
+  reported first: the error counts them and names the first refused entity
+  and its geometry code. Only a file with no solid and no refused solid
+  reports that it contains no solid.
 - **Revisions.** A new ID is `r1`. A known ID gets the next revision and, as
   for other publications, needs a `base_revision` no older than the latest
   revision, or `allow_older`. Identical content is refused as already published.
