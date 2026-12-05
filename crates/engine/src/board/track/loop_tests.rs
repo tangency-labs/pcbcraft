@@ -1180,7 +1180,7 @@ fn large_multi_chord_fan_block_scales_linearly_and_respects_protection() {
     let rung0_y = -9 * MM;
     let leaf_y = -10 * MM;
     let rungs = 20i64;
-    let pitch = 1 * MM;
+    let pitch = MM;
     let mut spine_pts = vec![ac, at(ac.x_nm, spine_y)];
     for i in 1..=rungs {
         spine_pts.push(at(ac.x_nm - i * pitch, spine_y));
@@ -1458,7 +1458,7 @@ fn build_periodic_bay_comb(m_bays: usize, widen_boundary: bool) -> (Session, Uui
     let w = 20_000i64;
     let pitch = 100_000i64;
     let spine_y = -6 * MM;
-    let rail_y = spine_y - 1 * MM;
+    let rail_y = spine_y - MM;
     let total_rungs = 4 * m_bays;
 
     let mut project = s.project().unwrap().clone();
@@ -1631,9 +1631,9 @@ fn protected_via_comb_peels_without_restarts_and_reports_kept_locked() {
     let pads = accepted_pads(&s);
     let (ac, bc) = (pads[0], pads[1]);
     let w = 100_000i64;
-    let pitch = 1 * MM;
+    let pitch = MM;
     let spine_y = -6 * MM;
-    let rail_y = spine_y - 1 * MM;
+    let rail_y = spine_y - MM;
     let m_bays = 60usize;
     let total_rungs = 4 * m_bays;
 
@@ -1784,8 +1784,9 @@ fn reference_greedy_remove(tracks: &[Track], vias: &[Via], added: &BTreeSet<Uuid
             adj[vi].iter().all(|&(ei, _)| !added.contains(&cur[ei].id))
         };
 
+        type ChainCandidate = (u128, Reverse<Uuid>, Vec<Uuid>, Vec<Uuid>);
         let mut visited_e = vec![false; cur.len()];
-        let mut best: Option<(u128, Reverse<Uuid>, Vec<Uuid>, Vec<Uuid>)> = None;
+        let mut best: Option<ChainCandidate> = None;
         kept_locked.clear();
         kept_narrower.clear();
 
@@ -1962,7 +1963,7 @@ fn find_bridges_in_tracks(tracks: &[&Track]) -> BTreeSet<Uuid> {
 #[test]
 fn general_peeling_matches_reference_greedy_removal_order() {
     let w = 100_000i64;
-    let pitch = 1 * MM;
+    let pitch = MM;
 
     // 10 deterministic pseudo-random tree-plus-rail graphs with varying lengths, equal-length ties,
     // occasional locked tracks, wider tracks, and locked/unlocked vias on internal spine vertices.
@@ -1972,7 +1973,7 @@ fn general_peeling_matches_reference_greedy_removal_order() {
         let pads = accepted_pads(&s);
         let (ac, bc) = (pads[0], pads[1]);
         let spine_y = -6 * MM;
-        let rail_y = spine_y - 1 * MM;
+        let rail_y = spine_y - MM;
         let rungs = 12usize;
 
         let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
