@@ -176,7 +176,7 @@ impl PcbApp {
         self.home_examples(ui, action);
     }
 
-    /// Example project cards with their schematic previews. Each card is the live target
+    /// Example project cards with their preferred project previews. Each card is the live target
     /// `home:example:<id>`, disabled like Open Project while a file job runs.
     fn home_examples(&self, ui: &mut Ui, action: &mut Option<Action>) {
         let examples = &crate::example_projects::EXAMPLES;
