@@ -7552,6 +7552,35 @@
         "type": "object"
       }
     },
+    "pcb.placement_report": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "footprints": {
+            "items": {
+              "pattern": "^footprint-[1-9][0-9]*$",
+              "type": "string"
+            },
+            "maxItems": 4096,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "limit": {
+            "default": 20,
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
     "pcb.plan_route": {
       "params": {
         "additionalProperties": false,
