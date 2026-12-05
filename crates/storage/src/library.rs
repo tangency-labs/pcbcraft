@@ -437,7 +437,8 @@ pub(crate) enum Destination {
 /// are removed, and a folder this call created goes too, so a retry starts clean. A folder
 /// counts as created only when this call's own create succeeded; one that already existed or
 /// that another process made meanwhile is never removed. A chosen folder's parent is not
-/// opened on success: it gains no entry.
+/// opened on success: it gains no entry. A destination name that is not UTF-8 is refused
+/// before anything is made.
 pub(crate) fn install(bytes: &[u8], destination: &Path, allowed: Destination) -> Result<NativeSource, String> {
     let documents = NativeSource::bundle_documents(bytes)?;
     let source = NativeSource::load(&documents)?;
@@ -446,6 +447,9 @@ pub(crate) fn install(bytes: &[u8], destination: &Path, allowed: Destination) ->
     let named = destination.parent().zip(destination.file_name().filter(|name| *name != "." && *name != ".."));
     let (destination, parent) = match named {
         Some((parent, name)) => {
+            // Rollback removes a new folder by name through the held parent handle, which
+            // takes UTF-8 names only, so a name it could not remove exactly is refused first.
+            let name = name.to_str().ok_or("Choose a folder whose name is valid UTF-8. Nothing was written.")?;
             let parent = fs::canonicalize(parent).map_err(|e| e.to_string())?;
             let destination = parent.join(name);
             // The parent is opened before anything is made and held until the end, so syncing
@@ -556,6 +560,7 @@ impl Rollback {
             first = first.and(entry.remove());
         }
         if let (Some(parent), Some(name)) = (created_in, destination.file_name()) {
+            // `install` refuses a name that is not UTF-8 before making the folder.
             let name = name.to_string_lossy();
             let removed = super::bound::entry_identity(&parent, &name).and_then(|current| {
                 if root_identity.as_deref() != Some(current.as_str()) {
@@ -901,6 +906,22 @@ mod installation_tests {
         crate::bound::DENY_OPEN.with(|deny| deny.set(false));
         assert!(entries(root.path()).is_empty(), "{:?}", entries(root.path()));
         install_bundle(&bundle(), &destination).unwrap();
+    }
+
+    /// A destination name that is not UTF-8 is refused before anything is made, since rollback
+    /// could not remove that folder by its exact name (#826 review). Unix only: other platforms
+    /// have no such names.
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_destination_name_is_refused_before_anything_is_made() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = tempfile::tempdir().unwrap();
+        let destination = root.path().join(std::ffi::OsStr::from_bytes(b"lib\xff"));
+        for allowed in [Destination::NewFolder, Destination::NewOrEmptyFolder] {
+            let error = install(&bundle(), &destination, allowed).unwrap_err();
+            assert!(error.contains("UTF-8"), "{error}");
+            assert!(entries(root.path()).is_empty());
+        }
     }
 
     /// A destination folder replaced after capture, by another folder or by a symlink to one,

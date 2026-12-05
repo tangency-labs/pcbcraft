@@ -422,7 +422,8 @@ impl PcbApp {
         }
     }
 
-    /// A native library form is metadata, followed by a host-owned unused-folder selection.
+    /// A native library form is metadata, followed by a host-owned folder selection: an empty
+    /// folder becomes the library and an occupied one is refused.
     pub(crate) fn new_library_dialog(&mut self, ctx: &Context, mut draft: NewLibrary) {
         let mut valid = engine::new_library(&draft.id, &draft.name, &draft.license);
         if valid.is_ok() && self.session.libraries().inspect().as_array().into_iter().flatten().any(|source| source["library"] == draft.id) {
