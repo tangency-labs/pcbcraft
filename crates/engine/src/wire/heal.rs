@@ -247,7 +247,8 @@ impl Edit {
     /// a wire does. A pin inside a leg splits the route there; a free end of the route on a
     /// pin merges into it. Ends already on a pin or other fixed contact are left alone, and
     /// pins under a power terminal or contact label keep joining through that name. A
-    /// no-connect marker on a pin under the route refuses the edit.
+    /// no-connect marker on a pin under the route refuses the edit. A pin where the route
+    /// crosses itself is left unattached rather than refusing the draw.
     ///
     /// Each drawn route gathers the pins on it in one pass over the sheet, skipping pins
     /// outside its bounds without spending the comparison budget, and then only searches its
@@ -322,6 +323,8 @@ impl Edit {
                         self.merge(end, pin)?;
                     }
                     Some(_) => {}
+                    // A route crossing itself on the pin is ambiguous there; leave the pin alone.
+                    None if locate(&path, at).is_err() => {}
                     None => {
                         let before = self.project.wires.len();
                         let node = self.split(piece, at)?;

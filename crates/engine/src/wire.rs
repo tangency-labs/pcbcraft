@@ -458,7 +458,8 @@ impl Session {
         let at = edit.project.endpoint_position(ends[0]).ok_or_else(|| CommandError::NotFound("wire endpoint does not exist".to_owned()))?;
         match ends {
             [WireEndpoint::Terminal(_), WireEndpoint::Terminal(_)] => edit.link_pins(ends[0], ends[1], at)?,
-            [WireEndpoint::Junction(_), _] | [_, WireEndpoint::Junction(_)] => {
+            [WireEndpoint::Junction(_), WireEndpoint::Junction(_) | WireEndpoint::Terminal(_)]
+            | [WireEndpoint::Terminal(_), WireEndpoint::Junction(_)] => {
                 edit.merge(ends[0], ends[1])?;
             }
             _ => return Err(CommandError::InvalidParams("a wire needs distinct endpoint positions".to_owned())),
@@ -1075,5 +1076,34 @@ mod tests {
         let nets = &session.project().unwrap().connectivity().nets;
         let joined = nets.iter().find(|net| net.contains(&row[0].0)).unwrap();
         assert!(row.iter().all(|(pin, _)| joined.contains(pin)), "{} of 40 pins joined", joined.len());
+    }
+
+    /// A wire end joins a pin under it with a zero-length draw, but a net label at the same
+    /// point still needs a wire with distinct endpoint positions, as before (#967).
+    #[test]
+    fn a_coincident_wire_end_and_net_label_are_not_joined() {
+        let mut session = empty();
+        let label = json!({"name":"SIG","style":"local","x_nm":8 * GRID_NM,"y_nm":0,"expected_revision":session.revision()});
+        session.apply(crate::net_labels::ADD, &label).unwrap();
+        draw(&mut session, point(0, 0), point(8, 0), json!([]));
+        let project = session.snapshot().unwrap();
+        let end = project.wires().last().unwrap().endpoints()[1];
+        let label = WireEndpoint::NetLabel(project.net_labels()[0].id);
+        let before = session.inspect();
+        let joined = session.apply(DRAW_WIRE, &json!({"from":end.inspect(),"to":label.inspect(),"bends":[],"expected_revision":session.revision()}));
+        assert!(matches!(joined, Err(CommandError::InvalidParams(ref message)) if message.contains("distinct endpoint positions")), "{joined:?}");
+        assert_eq!(session.inspect(), before);
+    }
+
+    /// A route that crosses itself on a stationary pin is still drawn: the pin is not
+    /// attached at the ambiguous crossing, and the draw is not refused (#967).
+    #[test]
+    fn a_route_crossing_itself_on_a_pin_is_still_drawn() {
+        let mut session = empty();
+        session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+        let pin = session.snapshot().unwrap().symbols[0].pins()[0];
+        let at = |x: i64, y: i64| json!({"x_nm":pin.x_nm + x * GRID_NM,"y_nm":pin.y_nm + y * GRID_NM});
+        let route = json!({"from":at(-2, 0),"to":at(0, -4),"bends":[at(2, 0),at(2, 4),at(0, 4)],"expected_revision":session.revision()});
+        session.apply(DRAW_WIRE, &route).unwrap();
     }
 }
