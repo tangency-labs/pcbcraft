@@ -27,6 +27,10 @@
   BOM and a placement CSV in one ZIP with a manifest, honoring do-not-populate and the BOM,
   pick-and-place and board exclusions. The export is refused until Update PCB has applied
   pending removals and package or pad-map changes.
+- **Assembly variants** from **Analyze → Reports → Variants** and the `pcb.*_variant` commands:
+  up to 128 named builds per board, each choosing fitted or not fitted per part over Base,
+  exported from the same BOM tool. See
+  [assembly variants](../manufacturing/bom-and-placement.md#assembly-variants).
 - A named placement origin can be board zero, the outline's lower-left corner or a fixed point.
 - Immutable [assembly profiles](../automation/board-commands.md#assembly-output-profiles) pin
   bottom-side conventions and per-definition rotation and centroid corrections. The commands
@@ -41,8 +45,9 @@
 ## Remaining scope
 
 - The manifest does not identify a board revision. Third-party archives, slot plotting and release
-  comparison are outside this slice. Assembly variants, assembly profiles in the placement file,
-  assembly drawings and a profile management UI remain open.
+  comparison are outside this slice. Assembly profiles in the placement file, assembly drawings,
+  a profile management UI, and variant choices other than fitted or not fitted (such as a
+  substituted value or part) remain open.
 
 ## Implementation notes
 
