@@ -19,12 +19,14 @@ use serde_json::json;
 pub(super) enum Kind {
     Sheet,
     Label,
+    /// A parent sheet pin, by its child label's ID.
+    SheetPin,
 }
 
 impl Kind {
     pub(super) fn allowed(self, filters: crate::selection_filters::Filters) -> bool {
         match self {
-            Self::Sheet => filters.sheets,
+            Self::Sheet | Self::SheetPin => filters.sheets,
             Self::Label => filters.labels,
         }
     }
@@ -32,7 +34,16 @@ impl Kind {
     pub(super) fn object_id(self, id: u64) -> String {
         match self {
             Self::Sheet => format!("sheet-symbol-{id}"),
-            Self::Label => format!("label-{id}"),
+            Self::Label | Self::SheetPin => format!("label-{id}"),
+        }
+    }
+
+    /// The `selected_hierarchy` kind name in editor inspection.
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Sheet => "sheet",
+            Self::Label => "label",
+            Self::SheetPin => "sheet_pin",
         }
     }
 
@@ -40,6 +51,7 @@ impl Kind {
         match self {
             Self::Sheet => project.sheet_symbols().iter().any(|sheet| sheet.id == id),
             Self::Label => project.hierarchical_labels().iter().any(|label| label.id == id),
+            Self::SheetPin => sheet_pin(project, id).is_some(),
         }
     }
 }
@@ -77,6 +89,9 @@ pub(super) struct Drag {
     pub corner: Option<Corner>,
     /// The label ID of the sheet pin being moved, if this gesture moves a pin.
     pub pin: Option<u64>,
+    /// Picked up by a key or Move rather than a drag: a click on the canvas places it, so the
+    /// release of the click that picked it up does not.
+    pub pickup: bool,
 }
 
 impl Drag {
@@ -194,33 +209,13 @@ pub(super) fn paint(
         paint_title(painter, bounds, project.child_name(block), step, color);
         for pin in project.sheet_pins(block) {
             let point = Point { x_nm: pin.at.x_nm + at.x_nm - block.at.x_nm, y_nm: pin.at.y_nm + at.y_nm - block.at.y_nm };
-            let pos = camera.screen(point, rect);
-            let (inward, align, width) = match pin.edge {
-                PinEdge::Left => (Vec2::X, Align2::LEFT_CENTER, bounds.width() / 2. - step),
-                PinEdge::Right => (-Vec2::X, Align2::RIGHT_CENTER, bounds.width() / 2. - step),
-                PinEdge::Top | PinEdge::Bottom => {
-                    let (inward, left, right) = if pin.edge == PinEdge::Top {
-                        (Vec2::Y, Align2::LEFT_TOP, Align2::RIGHT_TOP)
-                    } else {
-                        (-Vec2::Y, Align2::LEFT_BOTTOM, Align2::RIGHT_BOTTOM)
-                    };
-                    let to_left = pos.x - bounds.left();
-                    let to_right = bounds.right() - pos.x;
-                    let (align, width) = if to_left > to_right { (right, to_left) } else { (left, to_right) };
-                    (inward, align, width)
-                }
-            };
-            painter.line_segment([pos, pos + inward * (step * PIN_LENGTH)], stroke);
-            if show_text(step) {
-                paint_bounded_text(
-                    painter,
-                    pos + inward * (step * (PIN_LENGTH + PIN_TEXT_GAP)),
-                    &pin.label.name,
-                    FontId::proportional(step * 0.8),
-                    tokens.text,
-                    width,
-                    align,
-                );
+            let chosen = selected == Some((Kind::SheetPin, pin.label.id));
+            let (stroke, text_color) =
+                if chosen { (Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE, tokens.accent), tokens.accent) } else { (stroke, tokens.text) };
+            let ink = pin_ink(painter, bounds, camera.screen(point, rect), pin.edge, &pin.label.name, step, text_color);
+            painter.line_segment(ink.stub, stroke);
+            if let Some((text, galley)) = ink.text {
+                painter.galley(text.min, galley, text_color);
             }
         }
         if (selected == Some((Kind::Sheet, block.id)) || pointer.is_some_and(|p| bounds.expand(theme::SCHEMATIC_HANDLE_HIT_RADIUS).contains(p)))
@@ -271,14 +266,6 @@ pub(super) fn paint_title(painter: &Painter, bounds: Rect, name: &str, step: f32
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_bounded_text(painter: &Painter, at: Pos2, text: &str, font: FontId, color: egui::Color32, width: f32, align: Align2) {
-    if width > 0. {
-        let galley = canvas_text::layout_bounded(painter, text.to_owned(), font, color, width);
-        painter.galley(align.anchor_size(at, galley.size()).min, galley, color);
-    }
-}
-
 /// The extent of a selected sheet symbol or hierarchical label with its text: the symbol's box
 /// and title, or the label's marker and name. Text is hidden below a zoom threshold, so it is
 /// measured where it is drawn and scaled back; the extent therefore grows with the zoom and a
@@ -301,6 +288,10 @@ pub(super) fn bounds(painter: &Painter, project: &Project, camera: &Camera, rect
             let drawn = ink.text.map_or(Rect::NOTHING, |text| text.visual_bounding_rect()).union(Rect::from_points(&ink.outline));
             scaled(drawn, pos, step / shown)
         }),
+        Kind::SheetPin => sheet_pin(project, id).map(|(block, pin)| {
+            let ink = pin_ink(painter, block_rect(project, block, camera, rect), camera.screen(pin.at, rect), pin.edge, &pin.label.name, step, color);
+            ink.text.map_or(Rect::NOTHING, |(text, _)| text).union(Rect::from_two_pos(ink.stub[0], ink.stub[1]))
+        }),
     }
     .unwrap_or(Rect::NOTHING)
 }
@@ -320,21 +311,100 @@ fn hits_sheet(painter: &Painter, bounds: Rect, name: &str, step: f32, pointer: P
             && title_layout(painter, bounds, name, step, color).0.contains(pointer))
 }
 
-/// The sheet symbol and pin label ID whose pin anchor is under `pointer`, topmost symbol first.
-fn pin_at<'a>(project: &'a Project, camera: &Camera, rect: Rect, pointer: Pos2) -> Option<(&'a engine::SheetSymbol, u64)> {
+/// The screen direction from a pin's anchor into its sheet symbol's box.
+fn inward(edge: PinEdge) -> Vec2 {
+    match edge {
+        PinEdge::Left => Vec2::X,
+        PinEdge::Right => -Vec2::X,
+        PinEdge::Top => Vec2::Y,
+        PinEdge::Bottom => -Vec2::Y,
+    }
+}
+
+/// A sheet pin as drawn: its stub from the anchor into the box, and its name's box and text
+/// when the zoom shows text. Painting and hit testing share it.
+struct PinInk {
+    stub: [Pos2; 2],
+    text: Option<(Rect, std::sync::Arc<egui::Galley>)>,
+}
+
+fn pin_ink(painter: &Painter, bounds: Rect, pos: Pos2, edge: PinEdge, name: &str, step: f32, color: egui::Color32) -> PinInk {
+    let into = inward(edge);
+    let (align, width) = match edge {
+        PinEdge::Left => (Align2::LEFT_CENTER, bounds.width() / 2. - step),
+        PinEdge::Right => (Align2::RIGHT_CENTER, bounds.width() / 2. - step),
+        PinEdge::Top | PinEdge::Bottom => {
+            let (left, right) =
+                if edge == PinEdge::Top { (Align2::LEFT_TOP, Align2::RIGHT_TOP) } else { (Align2::LEFT_BOTTOM, Align2::RIGHT_BOTTOM) };
+            let to_left = pos.x - bounds.left();
+            let to_right = bounds.right() - pos.x;
+            if to_left > to_right { (right, to_left) } else { (left, to_right) }
+        }
+    };
+    let text = (show_text(step) && width > 0.).then(|| {
+        let galley = canvas_text::layout_bounded(painter, name.to_owned(), FontId::proportional(step * 0.8), color, width);
+        (align.anchor_size(pos + into * (step * (PIN_LENGTH + PIN_TEXT_GAP)), galley.size()), galley)
+    });
+    PinInk { stub: [pos, pos + into * (step * PIN_LENGTH)], text }
+}
+
+/// The sheet symbol and pin under `pointer`, topmost symbol first: within the pin hit radius of
+/// its stub (anchor included), or on its name.
+fn pin_at<'a>(
+    painter: &Painter,
+    project: &'a Project,
+    camera: &Camera,
+    rect: Rect,
+    pointer: Pos2,
+) -> Option<(&'a engine::SheetSymbol, engine::SheetPin<'a>)> {
+    let step = camera.unit_step();
     project.sheet_symbols().iter().rev().find_map(|block| {
+        let bounds = block_rect(project, block, camera, rect);
         project
             .sheet_pins(block)
-            .find(|pin| camera.screen(pin.at, rect).distance_sq(pointer) <= theme::SCHEMATIC_PIN_HIT_RADIUS.powi(2))
-            .map(|pin| (block, pin.label.id))
+            .find(|pin| {
+                let ink = pin_ink(painter, bounds, camera.screen(pin.at, rect), pin.edge, &pin.label.name, step, egui::Color32::PLACEHOLDER);
+                let [a, b] = ink.stub;
+                let t = ((pointer - a).dot(b - a) / (b - a).length_sq().max(0.001)).clamp(0., 1.);
+                (a + (b - a) * t).distance(pointer) <= theme::SCHEMATIC_PIN_HIT_RADIUS || ink.text.is_some_and(|(text, _)| text.contains(pointer))
+            })
+            .map(|pin| (block, pin))
     })
 }
 
-/// A pin gesture grabbed at `pointer`, by a drag or the Move/Grab key.
-fn pin_drag(project: &Project, camera: &Camera, rect: Rect, pointer: Pos2) -> Option<Click> {
-    let (block, pin) = pin_at(project, camera, rect, pointer)?;
-    let drag = Drag { block: block.clone(), start: camera.snap(pointer, rect), size: project.sheet_symbol_size(block), corner: None, pin: Some(pin) };
-    Some(Click::GrabSheetGesture(Box::new(drag)))
+/// The sheet symbol and pin with label ID `id` on this sheet.
+fn sheet_pin(project: &Project, id: u64) -> Option<(&engine::SheetSymbol, engine::SheetPin<'_>)> {
+    project.sheet_symbols().iter().find_map(|block| project.sheet_pins(block).find(|pin| pin.label.id == id).map(|pin| (block, pin)))
+}
+
+/// A plain click here starts a wire from the pin, as at a symbol pin's end: on the anchor, or
+/// outside the box. Anywhere else on the pin a click selects it.
+fn wires_from(camera: &Camera, rect: Rect, pin: &engine::SheetPin<'_>, pointer: Pos2) -> bool {
+    let pos = camera.screen(pin.at, rect);
+    pos.distance(pointer) <= theme::SCHEMATIC_PIN_RADIUS.min(camera.unit_step() / 2.) || (pointer - pos).dot(inward(pin.edge)) < 0.
+}
+
+/// Whether a plain click at `pointer` selects a sheet pin rather than starting a wire from it.
+pub(super) fn selects_pin(
+    project: &Project,
+    camera: &Camera,
+    ctx: &egui::Context,
+    rect: Rect,
+    pointer: Pos2,
+    filters: crate::selection_filters::Filters,
+) -> bool {
+    filters.sheets && pin_at(&ctx.debug_painter(), project, camera, rect, pointer).is_some_and(|(_, pin)| !wires_from(camera, rect, &pin, pointer))
+}
+
+/// A gesture that moves the pin with label ID `pin` of `block`, by a drag, a key or Move.
+fn pin_gesture(project: &Project, block: &engine::SheetSymbol, pin: &engine::SheetPin<'_>, pickup: bool) -> Drag {
+    Drag { block: block.clone(), start: pin.at, size: project.sheet_symbol_size(block), corner: None, pin: Some(pin.label.id), pickup }
+}
+
+/// A pin gesture grabbed at `pointer`, by a drag or (`pickup`) the Move/Grab key.
+fn pin_drag(painter: &Painter, project: &Project, camera: &Camera, rect: Rect, pointer: Pos2, pickup: bool) -> Option<Click> {
+    let (block, pin) = pin_at(painter, project, camera, rect, pointer)?;
+    Some(Click::GrabSheetGesture(Box::new(pin_gesture(project, block, &pin, pickup))))
 }
 
 /// All four corners use the same geometry for drawing and pointer hit testing.
@@ -409,10 +479,12 @@ pub(super) fn clipboard_hover(project: &Project, camera: &Camera, ctx: &egui::Co
     if !rect.contains(pointer) {
         return None;
     }
-    hit(project, camera, ctx, rect, pointer, filters).map(|(kind, id, _)| kind.object_id(id))
+    // A sheet pin is its child sheet's label: copying or cutting one would take that label.
+    hit(project, camera, ctx, rect, pointer, filters).filter(|(kind, ..)| *kind != Kind::SheetPin).map(|(kind, id, _)| kind.object_id(id))
 }
 
-/// Hit label text before block interiors; pin anchors retain wire-target priority on plain clicks.
+/// Hit label text, then sheet pins, before block interiors. A plain click on a pin's end still
+/// starts a wire ([`wires_from`]).
 pub(super) fn hit(
     project: &Project,
     camera: &Camera,
@@ -432,6 +504,11 @@ pub(super) fn hit(
             return Some((Kind::Label, label.id, label.at));
         }
     }
+    if filters.sheets
+        && let Some((_, pin)) = pin_at(&painter, project, camera, rect, pointer)
+    {
+        return Some((Kind::SheetPin, pin.label.id, pin.at));
+    }
     for block in project.sheet_symbols().iter().rev().filter(|_| filters.sheets) {
         if hits_sheet(&painter, block_rect(project, block, camera, rect), project.child_name(block), step, pointer, tokens.text) {
             return Some((Kind::Sheet, block.id, block.at));
@@ -443,10 +520,7 @@ pub(super) fn hit(
 /// Let a hovered hierarchy object handle its edit/delete shortcuts before an older component
 /// selection. The canvas repeats the hit test against current layout before issuing an action.
 pub(super) fn hovered(project: &Project, camera: &Camera, ctx: &egui::Context, pointer: Pos2, filters: crate::selection_filters::Filters) -> bool {
-    camera.schematic_rect().is_some_and(|rect| {
-        rect.contains(pointer)
-            && (hit(project, camera, ctx, rect, pointer, filters).is_some() || (filters.sheets && pin_at(project, camera, rect, pointer).is_some()))
-    })
+    camera.schematic_rect().is_some_and(|rect| rect.contains(pointer) && hit(project, camera, ctx, rect, pointer, filters).is_some())
 }
 
 /// Consume hierarchy placement, body/corner drags, shortcuts and menus before component selection.
@@ -469,7 +543,11 @@ pub(super) fn input(
         if lost || response.secondary_clicked() {
             return Some(Some(Click::FinishSheetGesture(None)));
         }
-        if ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary)) {
+        if if drag.pickup {
+            response.clicked_by(egui::PointerButton::Primary)
+        } else {
+            ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary))
+        } {
             let geometry = ui
                 .input(|i| i.pointer.hover_pos())
                 .filter(|p| enabled && rect.contains(*p))
@@ -509,12 +587,20 @@ pub(super) fn input(
                 .into_iter()
                 .find(|(pos, _)| pos.distance_sq(origin) <= theme::SCHEMATIC_HANDLE_HIT_RADIUS.powi(2))
                 .map(|(_, corner)| corner);
-            let pin = project.sheet_pins(block).any(|pin| camera.screen(pin.at, rect).distance_sq(origin) <= theme::SCHEMATIC_PIN_HIT_RADIUS.powi(2));
-            if corner.is_none() && pin {
-                return Some(pin_drag(project, camera, rect, origin));
+            if corner.is_none()
+                && let Some(drag) = pin_drag(ui.painter(), project, camera, rect, origin, false)
+            {
+                return Some(Some(drag));
             }
             if corner.is_some() || hits_sheet(ui.painter(), bounds, project.child_name(block), camera.unit_step(), origin, Tokens::get().text) {
-                let drag = Drag { block: block.clone(), start: camera.snap(origin, rect), size: project.sheet_symbol_size(block), corner, pin: None };
+                let drag = Drag {
+                    block: block.clone(),
+                    start: camera.snap(origin, rect),
+                    size: project.sheet_symbol_size(block),
+                    corner,
+                    pin: None,
+                    pickup: false,
+                };
                 return Some(Some(Click::GrabSheetGesture(Box::new(drag))));
             }
         }
@@ -543,21 +629,26 @@ pub(super) fn input(
         && kind.allowed(filters)
         && let Some(menu) =
             pcbcraft_chrome::menu::named_context(response, format!("canvas_menu:{}:schematic:hierarchy:{}", view.0, kind.object_id(id)), |ui| {
-                let rows = if kind == Kind::Sheet {
-                    vec![
+                let rows = match kind {
+                    Kind::Sheet => vec![
                         ("Enter Sheet", "", Action::Enter),
                         ("Rename Sheet…", "E", Action::Edit),
                         ("Move", "M", Action::Move),
                         ("Remove Sheet Symbol", "Del", Action::Delete),
-                    ]
-                } else {
-                    vec![("Properties…", "E", Action::Edit), ("Move", "M", Action::Move), ("Delete Hierarchical Label", "Del", Action::Delete)]
+                    ],
+                    Kind::Label => {
+                        vec![("Properties…", "E", Action::Edit), ("Move", "M", Action::Move), ("Delete Hierarchical Label", "Del", Action::Delete)]
+                    }
+                    Kind::SheetPin => vec![("Move", "M", Action::Move)],
                 };
                 if let Some(action) = rows
                     .into_iter()
                     .find_map(|(name, key, action)| MenuItem::new(name).shortcut(key).show(ui).then_some(Click::HierarchyAction(kind, id, action)))
                 {
                     return Some(action);
+                }
+                if kind == Kind::SheetPin {
+                    return None;
                 }
                 pcbcraft_chrome::menu::separator(ui);
                 [
@@ -591,10 +682,10 @@ pub(super) fn input(
     // follow a sheet pin, so both keys act alike.
     if filters.sheets
         && let Some(pointer) = response.hover_pos()
-        && pin_at(project, camera, rect, pointer).is_some()
+        && pin_at(ui.painter(), project, camera, rect, pointer).is_some()
         && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::M) || i.consume_key(egui::Modifiers::NONE, Key::G))
     {
-        return Some(pin_drag(project, camera, rect, pointer));
+        return Some(pin_drag(ui.painter(), project, camera, rect, pointer, true));
     }
     let hovered = response.hover_pos().and_then(|p| hit(project, camera, ui.ctx(), rect, p, filters));
     let (kind, id) =
@@ -620,11 +711,8 @@ pub(super) fn input(
         let hits_anchor = |at| camera.screen(at, rect).distance_sq(pointer) <= theme::SCHEMATIC_PIN_HIT_RADIUS.powi(2);
         let wiring_target = match kind {
             Kind::Label => project.endpoint_position(pcbcraft_engine::schematic::WireEndpoint::Label(id)).is_some_and(hits_anchor),
-            Kind::Sheet => project
-                .sheet_symbols()
-                .iter()
-                .find(|block| block.id == id)
-                .is_some_and(|block| project.sheet_pins(block).any(|pin| hits_anchor(pin.at))),
+            Kind::SheetPin => sheet_pin(project, id).is_some_and(|(_, pin)| wires_from(camera, rect, &pin, pointer)),
+            Kind::Sheet => false,
         };
         if !wiring_target {
             return Some(Some(Click::SelectHierarchy(kind, id)));
@@ -660,6 +748,14 @@ impl PcbApp {
         let at = match kind {
             Kind::Sheet => project.sheet_symbols().iter().find(|s| s.id == id).map(|s| s.at),
             Kind::Label => project.hierarchical_labels().iter().find(|l| l.id == id).map(|l| l.at),
+            Kind::SheetPin => {
+                // A pin only moves here; its name and its removal belong to the child sheet's label.
+                if let (Action::Move, Some((block, pin))) = (action, sheet_pin(&project, id)) {
+                    let drag = Box::new(pin_gesture(&project, block, &pin, true));
+                    self.views.active.schematic.tool = Some(Tool::SheetGesture { drag, revision: source.revision });
+                }
+                return;
+            }
         };
         let Some(at) = at else {
             return;
@@ -876,16 +972,9 @@ mod tests {
                 let color = egui::Color32::WHITE;
                 paint_title(ui.painter(), bounds, "Fan Control", step, color);
                 paint_label(ui.painter(), origin + Vec2::Y * (20. * step), "Fan Power Select", Direction::Input, PinOrientation::Left, step, color);
-                if show_text(step) {
-                    paint_bounded_text(
-                        ui.painter(),
-                        bounds.left_center(),
-                        "Fan Power Select",
-                        FontId::proportional(step * 0.8),
-                        color,
-                        bounds.width() / 2. - step,
-                        Align2::LEFT_CENTER,
-                    );
+                if let Some((text, galley)) = pin_ink(ui.painter(), bounds, bounds.left_center(), PinEdge::Left, "Fan Power Select", step, color).text
+                {
+                    ui.painter().galley(text.min, galley, color);
                 }
                 assert_eq!(hits_sheet(ui.painter(), bounds, "Fan Control", step, origin - Vec2::Y * step, color), show_text(step));
             });

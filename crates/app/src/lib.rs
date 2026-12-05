@@ -2341,7 +2341,8 @@ impl PcbApp {
             }
             (None, Click::GrabSheetGesture(drag)) => {
                 self.select(Selection::default());
-                self.views.active.schematic.selected_hierarchy = Some((hierarchy::Kind::Sheet, drag.block.id));
+                self.views.active.schematic.selected_hierarchy =
+                    Some(drag.pin.map_or((hierarchy::Kind::Sheet, drag.block.id), |pin| (hierarchy::Kind::SheetPin, pin)));
                 self.views.active.schematic.tool = Some(Tool::SheetGesture { drag, revision: source.revision });
             }
             (Some(Tool::SheetGesture { drag, revision }), Click::FinishSheetGesture(geometry)) => {

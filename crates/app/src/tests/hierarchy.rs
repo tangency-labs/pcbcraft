@@ -591,3 +591,146 @@ fn a_sheet_pin_drag_cancels_with_escape_and_m_picks_it_up() {
     h.run();
     assert_eq!(h.state().session.project().unwrap().endpoint_position(end), Some(Point { x_nm: 6 * grid, y_nm: 0 }));
 }
+
+/// A point on the visible name of the `OUT` pin from [`wired_sheet_pin`], inside the box.
+fn sheet_pin_name(h: &Harness<'_, PcbApp>) -> egui::Pos2 {
+    let grid = pcbcraft_engine::schematic::GRID_NM;
+    screen(h, Point { x_nm: 16 * grid - 3 * grid / 2, y_nm: 4 * grid })
+}
+
+/// A click on a sheet pin's name selects that pin, as a click on a part selects the part: no
+/// wire starts, the document is unchanged, and the editor inspection reports the pin.
+#[test]
+fn clicking_a_sheet_pin_name_selects_the_pin() {
+    let mut h = movable_sheet(1400.);
+    let pin = wired_sheet_pin(&mut h);
+    let before = h.state().session.snapshot().unwrap();
+    let name = sheet_pin_name(&h);
+    point_click(&mut h, name);
+    h.run();
+    assert!(h.state().views.active.schematic.tool.is_none(), "{:?}", h.state().views.active.schematic.tool.as_ref().map(std::mem::discriminant));
+    assert_eq!(h.state().views.active.schematic.selected_hierarchy, Some((crate::hierarchy::Kind::SheetPin, pin)));
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    let view = &crate::window_commands::inspect_editor(h.state())["views"][0];
+    assert_eq!(view["selected_hierarchy"], json!({"kind":"sheet_pin","id":format!("label-{pin}")}));
+}
+
+/// A drag that starts on a sheet pin's name moves the pin along the outline; the sheet stays.
+#[test]
+fn dragging_a_sheet_pin_by_its_name_moves_the_pin_not_the_sheet() {
+    let grid = pcbcraft_engine::schematic::GRID_NM;
+    let mut h = movable_sheet(1400.);
+    let pin = wired_sheet_pin(&mut h);
+    let end = pcbcraft_engine::schematic::WireEndpoint::SheetPin(pin);
+    let at = h.state().session.project().unwrap().sheet_symbols()[0].at;
+    let to = screen(&h, Point { x_nm: 6 * grid, y_nm: -2 * grid });
+    let name = sheet_pin_name(&h);
+    h.drag_at(name);
+    h.run();
+    h.hover_at(to);
+    h.run();
+    h.drop_at(to);
+    h.run();
+    let project = h.state().session.project().unwrap();
+    assert_eq!(project.sheet_symbols()[0].at, at);
+    assert_eq!(project.endpoint_position(end), Some(Point { x_nm: 6 * grid, y_nm: 0 }));
+    assert_eq!(h.state().views.active.schematic.selected_hierarchy, Some((crate::hierarchy::Kind::SheetPin, pin)));
+}
+
+/// Wiring from an unwired sheet pin works as from a symbol pin end: a click on the pin's end, or
+/// just outside the box beside it, starts a wire there.
+#[test]
+fn a_click_on_a_sheet_pin_end_still_starts_a_wire() {
+    let grid = pcbcraft_engine::schematic::GRID_NM;
+    let mut h = movable_sheet(1400.);
+    wired_sheet_pin(&mut h);
+    h.state_mut().run("edit.undo", &Value::Null);
+    h.run();
+    assert!(h.state().session.project().unwrap().wires().is_empty());
+    let end = screen(&h, Point { x_nm: 16 * grid, y_nm: 4 * grid });
+    for at in [end, end + egui::vec2(6., 0.)] {
+        point_click(&mut h, at);
+        h.run();
+        assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::Wire { start: Some(_), .. })), "click at {at:?}");
+        assert!(h.state().views.active.schematic.selected_hierarchy.is_none());
+        h.key_press(Key::Escape);
+        h.run();
+        h.key_press(Key::Escape);
+        h.run();
+    }
+}
+
+/// A selected sheet pin moves with M (or the ribbon's Move) from anywhere; Delete and Cut leave
+/// it, and its child sheet's label, in place.
+#[test]
+fn a_selected_sheet_pin_moves_with_m_and_ignores_delete_and_cut() {
+    let grid = pcbcraft_engine::schematic::GRID_NM;
+    let mut h = movable_sheet(1400.);
+    let pin = wired_sheet_pin(&mut h);
+    let end = pcbcraft_engine::schematic::WireEndpoint::SheetPin(pin);
+    let name = sheet_pin_name(&h);
+    point_click(&mut h, name);
+    h.run();
+    let before = h.state().session.snapshot().unwrap();
+    let away = screen(&h, Point { x_nm: 30 * grid, y_nm: 20 * grid });
+    h.hover_at(away);
+    h.run();
+    h.key_press(Key::Delete);
+    h.run();
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()), "Delete");
+    h.key_press_modifiers(Modifiers::COMMAND, Key::X);
+    h.run();
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()), "Cut");
+    assert_eq!(h.state().views.active.schematic.selected_hierarchy, Some((crate::hierarchy::Kind::SheetPin, pin)));
+    click(&mut h, "Move selected object (M)");
+    assert!(matches!(&h.state().views.active.schematic.tool, Some(Tool::SheetGesture { drag, .. }) if drag.pin == Some(pin)));
+    let to = screen(&h, Point { x_nm: 16 * grid, y_nm: 8 * grid });
+    point_click(&mut h, to);
+    h.run();
+    assert_eq!(h.state().session.project().unwrap().endpoint_position(end), Some(Point { x_nm: 16 * grid, y_nm: 8 * grid }));
+}
+
+/// The wire cursor shows only where a click starts a wire: on an unwired sheet pin's end, not
+/// on its stub inside the box, where a click selects the pin.
+#[test]
+fn the_wire_cursor_shows_only_at_a_sheet_pin_end() {
+    let grid = pcbcraft_engine::schematic::GRID_NM;
+    let mut h = movable_sheet(1400.);
+    wired_sheet_pin(&mut h);
+    h.state_mut().run("edit.undo", &Value::Null);
+    h.run();
+    let end = screen(&h, Point { x_nm: 16 * grid, y_nm: 4 * grid });
+    let step = screen(&h, Point { x_nm: 17 * grid, y_nm: 4 * grid }).x - end.x;
+    let stub = end - egui::vec2(0.4 * step, 0.);
+    assert!(
+        0.4 * step > pcbcraft_chrome::theme::SCHEMATIC_PIN_RADIUS && 0.4 * step < pcbcraft_chrome::theme::SCHEMATIC_PIN_HIT_RADIUS,
+        "step {step}"
+    );
+    let mut cursor = |at| {
+        h.hover_at(at);
+        h.run();
+        h.output().platform_output.cursor_icon
+    };
+    assert_eq!(cursor(end), egui::CursorIcon::None, "wire cursor at the pin end");
+    assert_ne!(cursor(stub), egui::CursorIcon::None, "no wire cursor on the stub");
+}
+
+/// A sheet pin's context menu offers Move, which picks the pin up for a click, and no
+/// clipboard rows: copying a pin would copy its child sheet's label.
+#[test]
+fn a_sheet_pin_context_menu_moves_the_pin() {
+    let grid = pcbcraft_engine::schematic::GRID_NM;
+    let mut h = movable_sheet(1400.);
+    let pin = wired_sheet_pin(&mut h);
+    let end = pcbcraft_engine::schematic::WireEndpoint::SheetPin(pin);
+    let name = sheet_pin_name(&h);
+    crate::tests::tool_modes::right_click(&mut h, name);
+    assert!(h.query_by_label("Copy").is_none_or(|copy| !copy.rect().intersects(egui::Rect::from_center_size(name, egui::vec2(400., 400.)))));
+    h.get_by_label("Move").click();
+    h.run();
+    assert!(matches!(&h.state().views.active.schematic.tool, Some(Tool::SheetGesture { drag, .. }) if drag.pin == Some(pin)));
+    let to = screen(&h, Point { x_nm: 16 * grid, y_nm: 8 * grid });
+    point_click(&mut h, to);
+    h.run();
+    assert_eq!(h.state().session.project().unwrap().endpoint_position(end), Some(Point { x_nm: 16 * grid, y_nm: 8 * grid }));
+}
