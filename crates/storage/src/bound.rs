@@ -15,6 +15,13 @@ use std::{
     sync::Arc,
 };
 
+#[cfg(test)]
+thread_local! {
+    /// Test seam: while set on this thread, [`Directory::open`] fails as it would with no
+    /// descriptors left.
+    pub(crate) static DENY_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Directory {
     file: Arc<File>,
@@ -28,6 +35,10 @@ pub(super) struct Directory {
 impl Directory {
     /// Capture a non-symlink project root. Its caller supplies the trusted host-selected prefix.
     pub(super) fn open(path: &Path) -> io::Result<Self> {
+        #[cfg(test)]
+        if DENY_OPEN.with(std::cell::Cell::get) {
+            return Err(io::Error::other("Too many open files (test)"));
+        }
         #[cfg(unix)]
         let file = File::from(rustix::fs::open(path, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?);
         #[cfg(windows)]
@@ -110,14 +121,8 @@ impl Directory {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound && !create => return Ok(None),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                #[cfg(unix)]
-                let created = rustix::fs::mkdirat(self.file.as_ref(), name, Mode::from_raw_mode(0o777)).map_err(io::Error::from);
-                #[cfg(not(unix))]
-                let created = fs::create_dir(self.path.join(name));
-                match created {
-                    Ok(()) => self.sync()?,
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                    Err(error) => return Err(error),
+                if self.make_dir(name)? {
+                    self.sync()?;
                 }
                 open()?
             }
@@ -130,6 +135,23 @@ impl Directory {
             #[cfg(windows)]
             ancestors: self.ancestors.iter().cloned().chain(std::iter::once(self.file.clone())).collect(),
         }))
+    }
+
+    /// Create one directory entry through this parent. Returns `true` only when this call made
+    /// it, and `false` when the name already existed, whether a folder made by another process,
+    /// a file or a link; callers that remove what they created must record only `true`. Nothing
+    /// is opened or synced here, so the caller can record ownership before any later step fails.
+    pub(super) fn make_dir(&self, name: &str) -> io::Result<bool> {
+        component(name)?;
+        #[cfg(unix)]
+        let created = rustix::fs::mkdirat(self.file.as_ref(), name, Mode::from_raw_mode(0o777)).map_err(io::Error::from);
+        #[cfg(not(unix))]
+        let created = fs::create_dir(self.path.join(name));
+        match created {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// Open a regular leaf through this parent and reject symlinks, reparse points and special files.
@@ -321,6 +343,63 @@ impl Directory {
         #[cfg(unix)]
         self.file.sync_all()?;
         Ok(())
+    }
+}
+
+/// Identify the entry `name` inside `parent` without following it or opening it on Unix,
+/// in the same format as [`file_identity`] and [`path_identity`]. A missing entry is
+/// `NotFound`. Windows opens the entry briefly, allowing delete sharing, and closes it before
+/// returning, so a later removal is not blocked by this handle.
+pub(super) fn entry_identity(parent: &Directory, name: &str) -> io::Result<String> {
+    component(name)?;
+    #[cfg(unix)]
+    {
+        let stat = rustix::fs::statat(parent.file.as_ref(), name, AtFlags::SYMLINK_NOFOLLOW)?;
+        Ok(format!("{}:{}", stat.st_dev, stat.st_ino))
+    }
+    #[cfg(not(unix))]
+    return path_identity(&parent.path.join(name));
+}
+
+/// Identify an entry by path without following a final link. Used for a folder this call has
+/// just made but not opened, so its rollback can later tell it apart from a replacement.
+pub(super) fn path_identity(path: &Path) -> io::Result<String> {
+    #[cfg(unix)]
+    {
+        let stat = rustix::fs::lstat(path)?;
+        Ok(format!("{}:{}", stat.st_dev, stat.st_ino))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_READ_ATTRIBUTES; share read, write and delete; backup semantics; open reparse point.
+        let file = fs::OpenOptions::new().access_mode(0x80).share_mode(0x1 | 0x2 | 0x4).custom_flags(0x02000000 | 0x00200000).open(path)?;
+        let (volume, index) = windows_identity(&file)?;
+        Ok(format!("{volume:x}:{index:x}"))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Err(io::Error::new(io::ErrorKind::Unsupported, "Stable file identity is unavailable on this platform"))
+    }
+}
+
+/// Identify an open file in the same format as [`entry_identity`].
+pub(super) fn file_identity(file: &File) -> io::Result<String> {
+    #[cfg(unix)]
+    {
+        let stat = rustix::fs::fstat(file)?;
+        Ok(format!("{}:{}", stat.st_dev, stat.st_ino))
+    }
+    #[cfg(windows)]
+    {
+        let (volume, index) = windows_identity(file)?;
+        Ok(format!("{volume:x}:{index:x}"))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Err(io::Error::new(io::ErrorKind::Unsupported, "Stable file identity is unavailable on this platform"))
     }
 }
 
