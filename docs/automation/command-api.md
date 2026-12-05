@@ -122,7 +122,8 @@ every change to `command-contracts.json`.
 A field added to a command's result is compatible: clients ignore result
 fields they do not know, and existing fields keep their meaning. For example,
 `pcb.add_tracks` returns `track_ids` (in path order) and `via_ids` (layer-change
-vias, in vertex order), and `pcb.add_via` returns `via_id`, beside the
+vias, in vertex order), `pcb.add_via` returns `via_id`, `pcb.add_zone` returns
+`zone_id` and `pcb.add_drawing` returns `drawing_id`, beside the
 `revision` it already returned; see [headless MCP](headless-mcp.md). This needs
 no change to the snapshot or to `COMMAND_API_VERSION`.
 

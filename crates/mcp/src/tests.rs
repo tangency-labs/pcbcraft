@@ -746,6 +746,7 @@ fn board_edge_tools_share_layer_geometry_and_undo() {
         json!({"command":ADD_DRAWING,"params":{"layer":layer,"points":points,"closed":false,"expected_revision":opened["revision"]}}),
     ));
     let drawing = updated["project"]["boards"][0]["drawings"][0]["id"].clone();
+    assert_eq!(updated["drawing_id"], drawing);
     assert_eq!(updated["project"]["boards"][0]["drawings"][0]["layer"], layer);
     let stale = call(&mut s, "execute", json!({"command":DELETE_DRAWING,"params":{"drawing":drawing,"expected_revision":opened["revision"]}}));
     assert_eq!(stale["isError"], true);
@@ -754,7 +755,9 @@ fn board_edge_tools_share_layer_geometry_and_undo() {
         "execute",
         json!({"command":SET_DRAWING,"params":{"drawing":drawing,"points":points,"closed":false,"expected_revision":updated["revision"]}}),
     ));
-    assert_eq!(same, updated);
+    let mut created = updated.clone();
+    created.as_object_mut().unwrap().remove("drawing_id");
+    assert_eq!(same, created);
     let deleted =
         body(&call(&mut s, "execute", json!({"command":DELETE_DRAWING,"params":{"drawing":drawing,"expected_revision":updated["revision"]}})));
     assert_eq!(deleted["project"]["boards"][0]["drawings"], json!([]));
@@ -1916,6 +1919,94 @@ fn copper_creation_returns_ids_that_delete_and_undo_accept() {
     let undone = headless.call("project.inspect", json!({})).unwrap();
     assert_eq!(undone["project"]["boards"][0]["tracks"], json!([]));
     assert_eq!(undone["project"]["boards"][0]["vias"], json!([]));
+}
+
+/// `pcb.add_zone` and `pcb.add_drawing` return `zone_id` and `drawing_id` through both the live
+/// editor and headless MCP, with or without inspection. Deleting by those IDs removes exactly
+/// those objects; Undo brings them back with the same IDs and then removes the additions.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn zone_and_drawing_creation_return_ids_live_and_headless() {
+    use crate::{
+        Backend, Failure,
+        live::{Editor, call_editor},
+    };
+    use pcbcraft_engine::{ADD_DRAWING, CONNECT_PINS, DELETE_DRAWING, INITIALIZE_BOARD_SETUP, board::setup::LayerPurpose, board::zones};
+
+    struct OpenEditor(Session);
+    impl Editor for OpenEditor {
+        fn session(&mut self) -> &mut Session {
+            &mut self.0
+        }
+        fn refusal(&self, _command: &str) -> Option<String> {
+            None
+        }
+        fn window_commands(&self) -> Vec<Value> {
+            Vec::new()
+        }
+        fn inspect(&self) -> Value {
+            Value::Null
+        }
+        fn run_window_command(&mut self, _id: &str, _params: &Value) -> Result<(), Failure> {
+            Err("not a window command".into())
+        }
+    }
+
+    let mut setup = Session::default();
+    let apply = |session: &mut Session, command: &str, mut params: Value| {
+        params["expected_revision"] = json!(session.revision());
+        session.apply(command, &params).unwrap();
+    };
+    setup.apply("project.new", &json!({"create_board":true})).unwrap();
+    for x in [0, 25_400_000] {
+        apply(&mut setup, PLACE_RESISTOR, json!({"x_nm":x,"y_nm":0}));
+    }
+    apply(&mut setup, CONNECT_PINS, json!({"from":{"symbol":"symbol-2","terminal":"1"},"to":{"symbol":"symbol-3","terminal":"1"}}));
+    apply(&mut setup, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    let snapshot = setup.snapshot().unwrap();
+    let anchor = snapshot.inspect_net_registry().unwrap()["nets"][0]["anchor"].clone();
+    let layers = snapshot.boards().next().unwrap().setup().unwrap().layers().to_vec();
+    let copper = layers.iter().find(|layer| layer.purpose == LayerPurpose::Copper).unwrap().id;
+    let outline = layers.iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let points = json!([{"x_nm":-10_000_000,"y_nm":-10_000_000},{"x_nm":40_000_000,"y_nm":-10_000_000},{"x_nm":40_000_000,"y_nm":10_000_000},{"x_nm":-10_000_000,"y_nm":10_000_000}]);
+
+    let mut headless = Headless::with_project(snapshot.clone());
+    let mut live = OpenEditor(Session::default());
+    live.0.open_snapshot(snapshot);
+    /// One MCP backend: a method and its params in, the successful result out.
+    type Call<'a> = &'a mut dyn FnMut(&str, Value) -> Value;
+    let backends: [Call; 2] = [&mut |method, params| headless.call(method, params).unwrap(), &mut |method, params| {
+        call_editor(&mut live, &json!({"method":method,"params":params})).unwrap()
+    }];
+    for call in backends {
+        let mut execute = |command: &str, mut params: Value, inspect: bool| {
+            params["expected_revision"] = call("project.inspect", json!({}))["revision"].clone();
+            call("engine.execute", json!({"command":command,"params":params,"inspect":inspect}))
+        };
+        let ids = |inspection: &Value, key: &str| -> Vec<Value> {
+            inspection["project"]["boards"][0][key].as_array().unwrap().iter().map(|item| item["id"].clone()).collect()
+        };
+        let drawing = execute(ADD_DRAWING, json!({"layer":outline,"points":points,"closed":true}), false);
+        assert_eq!(drawing.as_object().unwrap().len(), 2, "{drawing}");
+        let zone = execute(zones::ADD_ZONE, json!({"layer":copper,"target":{"kind":"derived","anchor":anchor},"points":points}), true);
+        assert_eq!(ids(&zone, "zones"), [zone["zone_id"].clone()], "{zone}");
+        assert_eq!(ids(&zone, "drawings"), [drawing["drawing_id"].clone()], "{zone}");
+
+        execute(zones::DELETE_ZONES, json!({"zones":[zone["zone_id"]]}), false);
+        let deleted = execute(DELETE_DRAWING, json!({"drawing":drawing["drawing_id"]}), true);
+        assert!(ids(&deleted, "zones").is_empty() && ids(&deleted, "drawings").is_empty(), "{deleted}");
+        for _ in 0..2 {
+            call("engine.execute", json!({"command":"edit.undo","params":{}}));
+        }
+        let restored = call("project.inspect", json!({}));
+        assert_eq!(ids(&restored, "zones"), [zone["zone_id"].clone()]);
+        assert_eq!(ids(&restored, "drawings"), [drawing["drawing_id"].clone()]);
+        for _ in 0..2 {
+            call("engine.execute", json!({"command":"edit.undo","params":{}}));
+        }
+        let undone = call("project.inspect", json!({}));
+        assert!(ids(&undone, "zones").is_empty() && ids(&undone, "drawings").is_empty(), "{undone}");
+    }
 }
 
 /// Catalog, template and parameter queries answer with their own data when inspection is

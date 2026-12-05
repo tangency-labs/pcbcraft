@@ -635,8 +635,14 @@ fn zone_commands_share_live_and_headless_authority() {
     assert!(call_editor(&mut editor, &json!({"method":"engine.execute","params":add})).is_err());
     assert!(Arc::ptr_eq(&snapshot, &editor.session.snapshot().unwrap()));
     editor.blocked = false;
-    let result = call_editor(&mut editor, &json!({"method":"engine.execute","params":add})).unwrap();
-    assert_eq!(result, headless.call("engine.execute", add.clone()).unwrap());
+    // Each session draws its own zone ID; the replies otherwise match.
+    let mut result = call_editor(&mut editor, &json!({"method":"engine.execute","params":add})).unwrap();
+    let mut headless_result = headless.call("engine.execute", add.clone()).unwrap();
+    for reply in [&mut result, &mut headless_result] {
+        assert!(reply["zone_id"].is_string(), "{reply}");
+        reply["zone_id"] = Value::Null;
+    }
+    assert_eq!(result, headless_result);
     assert!(headless.call("engine.execute", add.clone()).is_err());
     assert!(call_editor(&mut editor, &json!({"method":"engine.execute","params":add})).is_err());
     let live_id = editor.session.project().unwrap().boards().next().unwrap().zones()[0].id;
