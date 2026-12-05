@@ -347,7 +347,7 @@ impl Directory {
 }
 
 /// Identify the entry `name` inside `parent` without following it or opening it on Unix,
-/// in the same format as [`file_identity`] and [`path_identity`]. A missing entry is
+/// in the same format as [`file_identity`] and [`Directory::identity`]. A missing entry is
 /// `NotFound`. Windows opens the entry briefly, allowing delete sharing, and closes it before
 /// returning, so a later removal is not blocked by this handle.
 pub(super) fn entry_identity(parent: &Directory, name: &str) -> io::Result<String> {
@@ -361,14 +361,10 @@ pub(super) fn entry_identity(parent: &Directory, name: &str) -> io::Result<Strin
     return path_identity(&parent.path.join(name));
 }
 
-/// Identify an entry by path without following a final link. Used for a folder this call has
-/// just made but not opened, so its rollback can later tell it apart from a replacement.
-pub(super) fn path_identity(path: &Path) -> io::Result<String> {
-    #[cfg(unix)]
-    {
-        let stat = rustix::fs::lstat(path)?;
-        Ok(format!("{}:{}", stat.st_dev, stat.st_ino))
-    }
+/// Identify an entry by path without following a final link, for platforms without a
+/// handle-relative stat. Windows opens the entry briefly with delete sharing.
+#[cfg(not(unix))]
+fn path_identity(path: &Path) -> io::Result<String> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
@@ -377,7 +373,7 @@ pub(super) fn path_identity(path: &Path) -> io::Result<String> {
         let (volume, index) = windows_identity(&file)?;
         Ok(format!("{volume:x}:{index:x}"))
     }
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(not(windows))]
     {
         let _ = path;
         Err(io::Error::new(io::ErrorKind::Unsupported, "Stable file identity is unavailable on this platform"))
