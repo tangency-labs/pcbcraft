@@ -21,7 +21,7 @@ impl Registry {
     /// an older historical reference. Uses lineage only, never names or graph membership.
     pub(crate) fn retired_successors(&self, before: &Registry) -> BTreeMap<Uuid, Uuid> {
         let mut map = BTreeMap::new();
-        for record in &self.records {
+        for record in self.records.iter() {
             let State::Retired { successors, .. } = &record.state else { continue };
             if before.sorted_record(record.id).is_none_or(|old| matches!(old.state, State::Retired { .. })) {
                 continue;
