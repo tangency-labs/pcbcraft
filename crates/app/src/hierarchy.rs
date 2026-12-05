@@ -593,6 +593,7 @@ pub(super) fn input(
         && response.drag_started_by(egui::PointerButton::Primary)
         && let Some(origin) = ui.input(|i| i.pointer.press_origin())
         && let Some((Kind::Label, id, at)) = hit(project, camera, ui.ctx(), rect, origin, filters)
+        && camera.screen(at, rect).distance_sq(origin) > theme::SCHEMATIC_PIN_HIT_RADIUS.powi(2)
     {
         return Some(Some(Click::HierarchyLabelDrag(id, camera.screen(at, rect) - origin)));
     }

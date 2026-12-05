@@ -821,4 +821,13 @@ fn dragging_a_hierarchical_label_moves_it_without_m() {
     let moved = &h.state().session.project().unwrap().hierarchical_labels()[0];
     assert_eq!((moved.id, moved.at), (label, Point { x_nm: 4 * grid, y_nm: 4 * grid }));
     assert_eq!(h.state().views.active.schematic.selected_hierarchy, Some((crate::hierarchy::Kind::Label, label)));
+    // A drag from the label's anchor belongs to its wire end: the label stays.
+    let (anchor, away) = (screen(&h, Point { x_nm: 4 * grid, y_nm: 4 * grid }), screen(&h, Point { x_nm: 9 * grid, y_nm: 8 * grid }));
+    h.drag_at(anchor);
+    h.run();
+    h.hover_at(away);
+    h.run();
+    h.drop_at(away);
+    h.run();
+    assert_eq!(h.state().session.project().unwrap().hierarchical_labels()[0].at, Point { x_nm: 4 * grid, y_nm: 4 * grid });
 }
