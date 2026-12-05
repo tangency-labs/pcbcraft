@@ -236,11 +236,12 @@ impl Project {
         // The grid point nearest `value` between the first one after `start` and the last one before `end`.
         let along = |value: i64, start: i64, end: i64| {
             let (first, last) = (start.div_euclid(G) * G + G, (end - 1).div_euclid(G) * G);
-            (first <= last).then(|| (value.saturating_add(G / 2).div_euclid(G) * G).clamp(first, last))
+            (first <= last).then(|| (value.clamp(first, last) + G / 2).div_euclid(G) * G)
         };
         let distance = |candidate: &Point| {
             let (dx, dy) = (i128::from(candidate.x_nm) - i128::from(point.x_nm), i128::from(candidate.y_nm) - i128::from(point.y_nm));
-            dx * dx + dy * dy
+            // Saturates only for points far off any outline, which are refused anyway.
+            dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy))
         };
         [
             along(point.y_nm, top, bottom).map(|y_nm| Point { x_nm: left, y_nm }),
@@ -258,7 +259,8 @@ impl Project {
     /// a grid step of it. The pin becomes an explicit `parent_pin` of its child label; attached
     /// wires keep the pin's endpoint identity and so follow it. If the moved pin was what grew
     /// a box without a large enough authored size, that size is kept so no other pin moves.
-    /// A target at the pin's current position returns this project with its `sheets` shared.
+    /// A target at the pin's current position, other than a corner, returns this project with its
+    /// `sheets` shared.
     ///
     /// # Errors
     /// `InvalidParams` for malformed IDs, a point off the outline or at a corner, a point held by
@@ -275,15 +277,16 @@ impl Project {
             .find(|candidate| candidate.label.id == label)
             .ok_or_else(|| CommandError::NotFound("unknown pin on this sheet symbol".into()))?
             .at;
-        // Checked on the raw point: on a sheet off the grid, the pin's own point and a corner each
-        // snap to some other outline grid point within half a step.
-        if at == current {
-            return Ok(self.clone());
-        }
+        // Checked on the raw point: on a sheet off the grid, a corner and the pin's own point each
+        // snap to some other outline grid point within half a step. A corner is refused even when
+        // an imported pin sits there.
         let size = self.sheet_symbol_size(block);
         let (right, bottom) = (block.at.x_nm.saturating_add(size.x_nm), block.at.y_nm.saturating_add(size.y_nm));
         if [block.at.x_nm, right].contains(&at.x_nm) && [block.at.y_nm, bottom].contains(&at.y_nm) {
             return Err(CommandError::InvalidParams("a sheet pin must sit on the sheet symbol outline, away from its corners".into()));
+        }
+        if at == current {
+            return Ok(self.clone());
         }
         let half = (schematic::GRID_NM / 2).unsigned_abs();
         let target = self

@@ -547,21 +547,25 @@ fn imported_sheet_pins_and_the_move_command_agree() {
 
 /// On an imported sheet off the grid, a request at a pin's own off-grid point is a no-op and a
 /// request at a corner is refused, although each lies within half a grid step of an outline
-/// grid point.
+/// grid point. The corner refusal wins for a pin imported at a corner, even at its own point.
 #[test]
 fn off_grid_imported_pins_keep_their_point_and_refuse_corners() {
-    let child = r#"(kicad_sch (hierarchical_label "OUT" (shape output) (at 40 45 180)))"#;
+    let child = r#"(kicad_sch (hierarchical_label "OUT" (shape output) (at 40 45 180))
+        (hierarchical_label "EDGE" (shape input) (at 40 50 180)))"#;
     let root = project(&format!(
         r#"(sheet (uuid "{A}") (at 10 20) (size 25 25)
           (property "Sheetname" "Child") (property "Sheetfile" "child.kicad_sch")
-          (pin "OUT" output (at 35 27 0)))"#
+          (pin "OUT" output (at 35 27 0)) (pin "EDGE" input (at 35 45 0)))"#
     ));
     let occurrences = load("root.kicad_sch", |file, _| Ok(if file == "root.kicad_sch" { root.clone() } else { child.to_owned() })).unwrap();
     let mut session = crate::Session::default();
     session.open_snapshot(Arc::new(build_sheet_structure(&occurrences, "Interfaces").unwrap()));
     let project = session.project().unwrap();
     let block = format!("sheet-symbol-{}", project.sheet_symbols()[0].id);
-    let pin = project.sheet_pins(&project.sheet_symbols()[0]).next().unwrap();
+    let pins = project.sheet_pins(&project.sheet_symbols()[0]).map(|p| (p.label.name.clone(), p.label.id, p.at)).collect::<Vec<_>>();
+    let pin = project.sheet_pins(&project.sheet_symbols()[0]).find(|p| p.label.name == "OUT").unwrap();
+    let corner = pins.iter().find(|p| p.0 == "EDGE").map(|p| (format!("label-{}", p.1), p.2)).unwrap();
+    assert_eq!(corner.1, Point { x_nm: 35_000_000, y_nm: 45_000_000 }, "{pins:?}");
     let (label, at, sheet) = (format!("label-{}", pin.label.id), pin.at, project.sheet_target().id());
     assert_eq!(at, Point { x_nm: 35_000_000, y_nm: 27_000_000 });
     let revision = session.revision();
@@ -574,4 +578,8 @@ fn off_grid_imported_pins_keep_their_point_and_refuse_corners() {
         assert!(error.to_string().contains("corners"), "({x}, {y}): {error}");
         assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     }
+    let own_corner =
+        serde_json::json!({"sheet":sheet,"id":block,"pin":corner.0,"x_nm":corner.1.x_nm,"y_nm":corner.1.y_nm,"expected_revision":revision});
+    let error = session.apply(crate::hierarchy::MOVE_SHEET_PIN, &own_corner).unwrap_err();
+    assert!(error.to_string().contains("corners"), "{error}");
 }

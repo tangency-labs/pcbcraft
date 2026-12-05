@@ -91,7 +91,9 @@ fn a_sheet_pin_moves_along_and_between_edges_on_the_grid() {
 fn sheet_pin_moves_refuse_invalid_targets_atomically() {
     let mut f = fixture();
     let before = f.s.snapshot().unwrap();
-    for (x, y) in [(5 * G, 5 * G), (0, 0), (16 * G, 10 * G), (-3 * G, 4 * G), (0, 30 * G), (16 * G, 4 * G)] {
+    for (x, y) in
+        [(5 * G, 5 * G), (0, 0), (16 * G, 10 * G), (-3 * G, 4 * G), (0, 30 * G), (16 * G, 4 * G), (i64::MIN, i64::MIN), (i64::MAX, i64::MIN)]
+    {
         assert!(f.move_pin(f.input, x, y).is_err(), "({x}, {y})");
         assert!(Arc::ptr_eq(&before, &f.s.snapshot().unwrap()));
     }
@@ -226,6 +228,8 @@ fn sheet_pin_target_snaps_any_point_to_the_nearest_edge() {
         (at(8 * G, 9 * G), at(8 * G, 10 * G)),
         (at(15 * G, 5 * G), at(16 * G, 5 * G)),
         (at(-4 * G, -4 * G), at(0, G)),
+        // Far enough off that the squared distances saturate: a tie, which goes to the left edge.
+        (at(i64::MIN, i64::MIN), at(0, G)),
     ] {
         assert_eq!(p.sheet_pin_target(block, pointer), Some(expected), "{pointer:?}");
     }
