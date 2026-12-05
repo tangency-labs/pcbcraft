@@ -14,11 +14,38 @@ use uuid::Uuid;
 
 const MAX_CUTOUTS: usize = 16;
 
-/// Geometry operations (one vertex, edge pair or containment edge) in one profile decision.
+/// Operations (one vertex copied or converted, or one geometry operation such as an edge pair
+/// or containment edge) in one profile decision.
 pub(super) const PROFILE_OPS_PER_DECISION: usize = 256;
 
 #[cfg(test)]
 thread_local! { pub(in crate::board) static PROFILE_WORK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+
+/// Count `ops` profile operations for the work-bound tests.
+#[cfg(test)]
+fn count_work(ops: usize) {
+    PROFILE_WORK.set(PROFILE_WORK.get() + ops as u64);
+}
+
+#[cfg(not(test))]
+fn count_work(_ops: usize) {}
+
+/// Convert the next slice of at most [`PROFILE_OPS_PER_DECISION`] vertices of `points` into the
+/// last path of `into`, starting a new path at the first vertex. `true` once the path is
+/// complete; the finished path equals `path(points, closed)`.
+fn convert_slice(points: &[Point], closed: bool, vertex: &mut usize, into: &mut Vec<OutlinePath>) -> bool {
+    if *vertex == 0 {
+        into.push(OutlinePath { points: Vec::with_capacity(points.len()), closed });
+    }
+    let end = points.len().min(*vertex + PROFILE_OPS_PER_DECISION);
+    if let Some(path) = into.last_mut() {
+        path.points.extend(points[*vertex..end].iter().map(|p| BoardPoint([p.x_nm, p.y_nm])));
+    }
+    count_work(end - *vertex);
+    let done = end == points.len();
+    *vertex = if done { 0 } else { end };
+    done
+}
 
 pub(super) fn validate(rings: &[Vec<Point>], segments: &[Vec<Point>]) -> Result<(), String> {
     if segments.len() > 256
@@ -174,10 +201,11 @@ enum Stage {
 }
 
 /// [`BoardView::resolve_profile`] of the authored Board Outline and the footprint-owned paths,
-/// one bounded decision per [`Self::step`]: one drawing copied, sorted, converted or released,
-/// a slice of at most [`PROFILE_OPS_PER_DECISION`] vertices of a joined contour, or at most
-/// [`PROFILE_OPS_PER_DECISION`] operations of the join or the cutout placement check. The result
-/// and the first error are the ones `resolve_profile` gives. Dropping it cancels.
+/// one bounded decision per [`Self::step`]: one drawing of at most `MAX_POINTS` vertices copied,
+/// sorted or released, a slice of at most [`PROFILE_OPS_PER_DECISION`] vertices of a drawing or
+/// joined contour converted or copied, or at most [`PROFILE_OPS_PER_DECISION`] operations of the
+/// join or the cutout placement check. The result and the first error are the ones
+/// `resolve_profile` gives. Dropping it cancels.
 pub(super) struct ProfileSteps {
     stage: Stage,
     owned: std::vec::IntoIter<Drawing>,
@@ -228,13 +256,18 @@ impl ProfileSteps {
     pub(super) fn step(&mut self, view: BoardView<'_>, layers: &BTreeSet<Uuid>) -> Result<Option<Vec<Drawing>>, String> {
         match self.stage {
             Stage::Copy => {
+                // Only Board Outline drawings are copied: other layers may hold filled artwork
+                // of more than `MAX_POINTS` vertices.
                 let drawing = match &view.project().board.drawings {
-                    Some(data) => data.items.get(self.drawing).cloned(),
-                    None => view.legacy_outline_drawing().filter(|_| self.drawing == 0),
+                    Some(data) => data.items.get(self.drawing).map(|drawing| layers.contains(&drawing.layer).then(|| drawing.clone())),
+                    None => {
+                        view.legacy_outline_drawing().filter(|_| self.drawing == 0).map(|drawing| layers.contains(&drawing.layer).then_some(drawing))
+                    }
                 };
                 match drawing {
-                    Some(drawing) => {
-                        if layers.contains(&drawing.layer) {
+                    Some(outline) => {
+                        if let Some(drawing) = outline {
+                            count_work(drawing.points.len());
                             self.open |= !drawing.closed;
                             self.closed |= drawing.closed;
                             self.outline.push(drawing);
@@ -251,13 +284,15 @@ impl ProfileSteps {
                     let first = self.segments.first().or_else(|| self.cutouts.first().filter(|_| self.open));
                     self.layer = first.map(|drawing| drawing.layer);
                     self.index = 0;
+                    self.vertex = 0;
                     self.stage = if self.layer.is_some() { Stage::JoinPaths } else { Stage::CheckPaths };
                 }
             },
             Stage::JoinPaths => match self.outline.get(self.index).or_else(|| self.segments.get(self.index - self.outline.len())) {
                 Some(drawing) => {
-                    self.paths.push(path(&drawing.points, drawing.closed));
-                    self.index += 1;
+                    if convert_slice(&drawing.points, drawing.closed, &mut self.vertex, &mut self.paths) {
+                        self.index += 1;
+                    }
                 }
                 None => {
                     self.join = Some(OutlineSteps::contours(std::mem::take(&mut self.paths)));
@@ -284,6 +319,7 @@ impl ProfileSteps {
                     Err(_) if self.segments.is_empty() && self.closed => {
                         self.join = None;
                         self.index = 0;
+                        self.vertex = 0;
                         self.stage = Stage::CheckPaths;
                     }
                     Err(error) => return Err(format!("Footprint outline paths do not form a valid Board Outline: {error}")),
@@ -301,6 +337,7 @@ impl ProfileSteps {
                 if let Some(drawing) = self.joined.last_mut() {
                     drawing.points.extend(contour[self.vertex..end].iter().map(|&BoardPoint([x_nm, y_nm])| Point { x_nm, y_nm }));
                 }
+                count_work(end - self.vertex);
                 if end == contour.len() {
                     // Free each contour once it is copied, so nothing large is dropped at once.
                     *contour = Vec::new();
@@ -316,6 +353,7 @@ impl ProfileSteps {
                     self.outline = std::mem::take(&mut self.joined);
                     self.contours = Vec::new();
                     self.index = 0;
+                    self.vertex = 0;
                     self.stage = Stage::CheckPaths;
                 }
             }
@@ -326,16 +364,17 @@ impl ProfileSteps {
                     return Ok(None);
                 }
                 // The stock is the outline's closed drawings, then each cutout becomes a hole.
+                // A joined contour can have thousands of vertices, so each is converted in slices.
                 match self.outline.get(self.index).or_else(|| self.cutouts.get(self.index - self.outline.len())) {
                     Some(drawing) if self.index < self.outline.len() => {
-                        if drawing.closed {
-                            self.paths.push(path(&drawing.points, true));
+                        if !drawing.closed || convert_slice(&drawing.points, true, &mut self.vertex, &mut self.paths) {
+                            self.index += 1;
                         }
-                        self.index += 1;
                     }
                     Some(drawing) => {
-                        self.holes.push(path(&drawing.points, true));
-                        self.index += 1;
+                        if convert_slice(&drawing.points, true, &mut self.vertex, &mut self.holes) {
+                            self.index += 1;
+                        }
                     }
                     None => {
                         self.check = Some(CutoutSteps::new(std::mem::take(&mut self.paths), std::mem::take(&mut self.holes)));

@@ -2140,17 +2140,52 @@ mod regeneration {
     /// there leaves the session unchanged, and the completed move resolves the profile once.
     #[test]
     fn move_steps_footprint_profile_resolution_and_cancels() {
-        use crate::board::{
-            cutouts::{PROFILE_OPS_PER_DECISION, PROFILE_WORK, ProfileSteps},
-            definition::USER_ARTWORK_FORMAT,
-            drc::MOVE_OUTLINE_STEPS,
-            setup::LayerPurpose,
-        };
+        let (session, intent) = round_opening_site(false);
+        assert_profile_resolution_is_stepped(session, intent);
+    }
+
+    /// The same with an authored stock outline drawn as four open paths that join into one
+    /// contour of 800 vertices. Copying the joined contour and converting it for the cutout
+    /// placement check run in slices within the same per-decision budget.
+    #[test]
+    fn move_steps_joined_outline_over_256_vertices_with_footprint_cutout() {
+        let (session, intent) = round_opening_site(true);
+        let board = view(&session);
+        assert!(board.authored_outline().iter().all(|drawing| !drawing.closed && drawing.points.len() <= 256));
+        let profile = board.profile_drawings().unwrap();
+        assert!(profile.iter().any(|drawing| drawing.closed && drawing.points.len() == 800), "the stock joins into one 800-vertex contour");
+        assert!(profile.iter().any(|drawing| drawing.closed && drawing.points.len() == 256), "the footprint cutout is in the profile");
+        assert_profile_resolution_is_stepped(session, intent);
+    }
+
+    /// A checked site with a 256-vertex round opening on footprint 0. With `joined_stock`, the
+    /// authored stock rectangle is replaced by four open paths of 201 vertices, one per side.
+    fn round_opening_site(joined_stock: bool) -> (Session, ViaTeardrop) {
+        use crate::board::{definition::USER_ARTWORK_FORMAT, setup::LayerPurpose};
         use std::{f64::consts::TAU, sync::Arc};
 
         let (mut session, intent) = checked_site();
+        let outline_layer = view(&session).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
         let mut project = session.project().unwrap().clone();
         let board = Arc::make_mut(&mut project.board);
+        if joined_stock {
+            let items = &mut board.drawings.as_mut().unwrap().items;
+            let stock = items.iter().position(|drawing| drawing.closed && drawing.layer == outline_layer).unwrap();
+            let template = items.remove(stock);
+            assert!(items.iter().all(|drawing| drawing.layer != outline_layer));
+            let corners = template.points.clone();
+            assert_eq!(corners.len(), 4);
+            for (side, (&from, &to)) in corners.iter().zip(corners.iter().cycle().skip(1)).enumerate() {
+                items.push(crate::board::drawing::Drawing {
+                    id: Uuid::from_u128(70 + side as u128),
+                    points: (0..=200)
+                        .map(|i| point(from.x_nm + (to.x_nm - from.x_nm) * i / 200, from.y_nm + (to.y_nm - from.y_nm) * i / 200))
+                        .collect(),
+                    closed: false,
+                    ..template.clone()
+                });
+            }
+        }
         let key = board.footprints()[0].key().unwrap();
         let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
         definition.format = USER_ARTWORK_FORMAT.to_owned();
@@ -2164,6 +2199,19 @@ mod regeneration {
                 .collect(),
         ];
         session.open_snapshot(Arc::new(project));
+        (session, intent)
+    }
+
+    /// Run the profile resolution directly and inside a move: every decision within its
+    /// operation budget, authoring's profile as the result, many yields, a cancel that leaves the
+    /// session unchanged, and one resolution in the completed move.
+    fn assert_profile_resolution_is_stepped(mut session: Session, intent: ViaTeardrop) {
+        use crate::board::{
+            cutouts::{PROFILE_OPS_PER_DECISION, PROFILE_WORK, ProfileSteps},
+            drc::MOVE_OUTLINE_STEPS,
+            setup::LayerPurpose,
+        };
+        use std::sync::Arc;
 
         let board = view(&session);
         let owned: Vec<_> = board.footprint_outline().collect();
