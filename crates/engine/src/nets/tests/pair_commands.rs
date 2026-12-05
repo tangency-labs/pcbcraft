@@ -349,6 +349,7 @@ fn pair_reply_check_runs_before_publication() {
         assert_eq!(reply["project"]["net_registry"]["pairs"][0]["id"], json!(pair));
         assert_eq!(session.revision(), revision + 1);
         assert_eq!(session.undo.len(), undo + 1);
+        assert_eq!(log.0.lock().unwrap().len(), committed + 1, "an accepted reply reports exactly one commit");
         assert_eq!(log.0.lock().unwrap().last().unwrap(), &(CREATE_PAIR.to_owned(), revision + 1));
         apply(&mut session, "edit.undo", json!({}));
         assert_eq!(bytes(&session), initial);

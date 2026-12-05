@@ -549,6 +549,23 @@ fn prepared_pair_edits_use_the_same_scope() {
         assert_eq!(reader.complete_pair_edit(prepared, inspect).unwrap_err().code(), ErrorCode::OutOfScope);
     }
 
+    editor.apply(nets::CREATE_PAIR, &params(editor.revision(), false)).unwrap();
+    for (dry_run, inspect) in [(false, false), (false, true), (true, false)] {
+        let update =
+            json!({"pair":pair,"name":"DP_RENAMED","positive":positive,"negative":negative,"expected_revision":editor.revision(),"dry_run":dry_run});
+        let remove = json!({"pair":pair,"expected_revision":editor.revision(),"dry_run":dry_run});
+        for (command, edit) in [(nets::UPDATE_PAIR, update), (nets::REMOVE_PAIR, remove)] {
+            let mut job = editor.prepare_pair_edit(command, &edit).unwrap();
+            assert!((0..256).any(|_| job.step(128)), "small pair fixture must finish");
+            let prepared = job.take_result().unwrap().unwrap();
+            assert_eq!(reader.complete_pair_edit(prepared, inspect).unwrap_err().code(), ErrorCode::OutOfScope);
+            assert_eq!(reader.revision(), before_revision);
+            assert_eq!(reader.inspect(), before_inspect);
+            assert_eq!((reader.undo.len(), reader.redo.len()), (before_undo, before_redo));
+            assert!(Arc::ptr_eq(&project, &reader.snapshot().unwrap()));
+        }
+    }
+
     assert_eq!(reader.revision(), before_revision);
     assert_eq!(reader.inspect(), before_inspect);
     assert_eq!((reader.undo.len(), reader.redo.len()), (before_undo, before_redo));
