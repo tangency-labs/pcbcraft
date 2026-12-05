@@ -938,6 +938,57 @@ fn gui_import_3d_model_shows_refusals_in_the_form() {
     assert!(!temp.path().join("workshop/models").exists());
 }
 
+/// A STEP file picked while another dialog is open waits for it to close instead of replacing it.
+#[test]
+fn a_picked_model_does_not_replace_another_dialog() {
+    let (mut app, temp) = fixture();
+    let ctx = Context::default();
+    app.dialog = Dialog::LibraryClose(None);
+    complete_with(&mut app, &ctx, Completion::ModelPicked(temp.path().join("box.step")));
+    assert!(matches!(app.dialog, Dialog::LibraryClose(None)));
+    app.dialog = Dialog::None;
+    app.poll_library_publication(&ctx);
+    assert!(matches!(&app.dialog, Dialog::ModelImport(draft) if draft.name == "box"));
+}
+
+/// A picked path that is not valid UTF-8 is refused in the form instead of panicking on Import.
+#[cfg(unix)]
+#[test]
+fn gui_import_3d_model_refuses_a_non_utf8_path() {
+    use egui_kittest::{Harness, kittest::Queryable};
+    use std::os::unix::ffi::OsStrExt;
+    let (mut app, temp) = fixture();
+    let ctx = Context::default();
+    let step = temp.path().join(std::ffi::OsStr::from_bytes(b"box\xff.step"));
+    complete_with(&mut app, &ctx, Completion::ModelPicked(step));
+    let mut h = Harness::builder().with_size(egui::vec2(1500., 900.)).with_max_steps(64).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    h.get_by_role_and_label(egui::Role::TextInput, "License").click();
+    h.run();
+    h.get_by_role_and_label(egui::Role::TextInput, "License").type_text("CC0-1.0");
+    h.run();
+    crate::tests::click(&mut h, "Redistribution");
+    crate::tests::click(&mut h, "Unknown");
+    crate::tests::click(&mut h, "Import");
+    h.get_by_label("Rename the file so its path is valid UTF-8, then pick it again.");
+    assert!(matches!(h.state().dialog, Dialog::ModelImport(_)));
+}
+
+/// Opening a FIFO named like a STEP file returns at once instead of waiting for a writer, so a
+/// picked special file cannot hold the publication worker.
+#[cfg(target_os = "linux")]
+#[test]
+fn model_import_fifo_open_returns_without_a_writer() {
+    use rustix::fs::{CWD, Mode, mkfifoat};
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("model.step");
+    mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
+    let (send, receive) = mpsc::channel();
+    std::thread::spawn(move || send.send(open_model_file(&path)).unwrap());
+    let error = receive.recv_timeout(Duration::from_secs(5)).expect("opening a FIFO must not wait for a writer").unwrap_err();
+    assert!(error.contains("not a regular file"), "{error}");
+}
+
 /// With no writable library registered there is nowhere to import to, so the tool is disabled.
 #[test]
 fn import_3d_model_needs_a_writable_library() {

@@ -183,6 +183,9 @@ pub(crate) struct Publisher {
     pub(crate) recovery: Option<Request>,
     #[cfg(not(target_arch = "wasm32"))]
     resume: Option<Box<Draft>>,
+    /// A model form whose file was picked while another dialog was open.
+    #[cfg(not(target_arch = "wasm32"))]
+    resume_model: Option<Box<ModelImport>>,
 }
 impl Publisher {
     /// Live inspection exposes retry ownership and portable addresses, never host filesystem paths.
@@ -684,8 +687,10 @@ impl PcbApp {
         let result = self.library_editors.publisher.start(ctx, move |send| {
             // Read one byte past the limit so an oversized file is refused without reading it all.
             let mut bytes = Vec::new();
-            std::fs::File::open(&file)
-                .and_then(|opened| opened.take(pcbcraft_engine::library::parts::MAX_MODEL_BYTES + 1).read_to_end(&mut bytes))
+            open_model_file(&file)
+                .and_then(|opened| {
+                    opened.take(pcbcraft_engine::library::parts::MAX_MODEL_BYTES + 1).read_to_end(&mut bytes).map_err(|error| error.to_string())
+                })
                 .map_err(|error| format!("Could not read {}: {error}", file.display()))?;
             let root = std::path::Path::new(&path);
             let manifest = pcbcraft_storage::library::publishing::read_manifest(root)?;
@@ -756,7 +761,10 @@ impl PcbApp {
                 ui.colored_label(pcbcraft_chrome::Tokens::get().error, error);
             }
         });
-        if action.primary {
+        if action.primary && draft.path.to_str().is_none() {
+            draft.error = Some("Rename the file so its path is valid UTF-8, then pick it again.".into());
+            self.dialog = Dialog::ModelImport(draft);
+        } else if action.primary {
             let params = json!({"source":draft.source,"path":draft.path,"metadata":{
                 "name":draft.name.trim(),"license":draft.license.trim(),"redistribution":draft.redistribution,
                 "source":{"kind":"file","reference":file,"locator":draft.origin.trim()}}});
@@ -838,6 +846,11 @@ impl PcbApp {
             {
                 self.resume_library_publish(draft);
             }
+            if matches!(self.dialog, Dialog::None)
+                && let Some(draft) = self.library_editors.publisher.resume_model.take()
+            {
+                self.dialog = Dialog::ModelImport(draft);
+            }
             let Some(receive) = self.library_editors.publisher.pending.as_ref() else { return };
             let result = match receive.try_recv() {
                 Ok(Event::Prepared(request)) => {
@@ -869,7 +882,7 @@ impl PcbApp {
                     let file = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
                     let name = path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
                     let source = self.preferred_library_source().or_else(|| self.writable_libraries().into_iter().next().map(|(id, _)| id));
-                    self.dialog = Dialog::ModelImport(Box::new(ModelImport {
+                    let draft = Box::new(ModelImport {
                         path,
                         source: source.unwrap_or_default(),
                         name,
@@ -877,7 +890,12 @@ impl PcbApp {
                         redistribution: String::new(),
                         origin: file,
                         error: None,
-                    }));
+                    });
+                    if matches!(self.dialog, Dialog::None) {
+                        self.dialog = Dialog::ModelImport(draft);
+                    } else {
+                        self.library_editors.publisher.resume_model = Some(draft);
+                    }
                     ctx.request_repaint();
                     return;
                 }
@@ -1165,4 +1183,22 @@ pub(crate) fn verify_publication(request: Request) -> Result<Completion, String>
         Err(pcbcraft_storage::library::publishing::Failure::Published(error)) => Ok(Completion::Unconfirmed(request, error)),
         Err(pcbcraft_storage::library::publishing::Failure::BeforeWrite(error)) => Ok(Completion::Unconfirmed(request, error)),
     }
+}
+
+/// Check the opened descriptor before reading. On Unix, a picked path that is (or was replaced
+/// with) a FIFO cannot block the publication worker while it opens the descriptor.
+#[cfg(not(target_arch = "wasm32"))]
+fn open_model_file(path: &std::path::Path) -> Result<std::fs::File, String> {
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{Mode, OFlags, open};
+        open(path, OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()).map(std::fs::File::from)
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(path);
+    let file = file.map_err(|error| error.to_string())?;
+    if !file.metadata().map_err(|error| error.to_string())?.is_file() {
+        return Err("not a regular file".into());
+    }
+    Ok(file)
 }
