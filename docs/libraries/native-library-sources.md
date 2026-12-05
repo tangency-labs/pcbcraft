@@ -776,7 +776,8 @@ It takes the destination `documents` (including `library.json`, as for
   reports that it contains no solid.
 - **Revisions.** A new ID is `r1`. A known ID gets the next revision and, as
   for other publications, needs a `base_revision` no older than the latest
-  revision, or `allow_older`. Identical content is refused as already published.
+  revision, or `allow_older`. Content identical to the latest revision is refused
+  as already published; older revisions are not compared.
 - **Result.** `address`, the record in `documents` under its generated path
   (`models/<stem>-r<N>.json`; a later revision keeps the existing record's
   stem, and a taken name gets a `-N` suffix, so use the returned key rather
