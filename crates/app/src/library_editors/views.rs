@@ -391,6 +391,7 @@ impl PcbApp {
         let properties_modal = matches!(self.dialog, Dialog::LibraryProperties(document, source) if document == id && source == view);
         let (name, blocked) = (self.canvas_name(view, "Library canvas"), self.navigation_blocked());
         let Some(doc) = self.library_editors.documents.get_mut(&id) else { return };
+        doc.reference_images.sync(ui.ctx(), &doc.session.snapshot(), self.session.project(), self.session.libraries());
         doc.host_cards = covered.to_vec();
         let active = self.views.active.id() == view;
         let Some(panel) = self.views.view_mut(view).map(|view| &mut view.panels[crate::workspace_panels::PROPERTIES]) else { return };

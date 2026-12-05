@@ -2,7 +2,7 @@
 use crate::{
     board_appearance::{Appearance, CopperFocus, RouteContact},
     board_drawing::Command,
-    canvas_camera::{Camera, pointer_release},
+    canvas_camera::{Camera, pointer_release_with_modifiers},
     editor_view::ViewInput,
 };
 use egui::{PointerButton, Pos2, Rect, Response, Ui};
@@ -28,6 +28,25 @@ use serde_json::json;
 use std::{collections::BTreeSet, sync::Arc};
 use uuid::Uuid;
 
+mod drag;
+
+/// Dragging existing copper has two additional placement choices beyond route planning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DragPolicy {
+    Route(Mode),
+    Stop,
+    Free,
+}
+impl DragPolicy {
+    fn router(self) -> Mode {
+        match self {
+            Self::Route(mode) => mode,
+            Self::Stop | Self::Free => Mode::Highlight,
+        }
+    }
+}
+
+use drag::{ClearanceStop, DragBoundary, DragDrop};
 mod planning;
 mod preparation;
 
@@ -100,18 +119,88 @@ struct MoveDraft {
     drag: bool,
 }
 
+/// One completed solve supplies all the copper drawn together while the next request runs.
+#[derive(Clone, Debug, Default)]
+struct DragPreview {
+    generation: Option<u64>,
+    paths: Vec<Replacement>,
+    tracks: Vec<Replacement>,
+    vias: Vec<ViaMove>,
+    blockers: BTreeSet<String>,
+}
+
 /// A keyboard or held-pointer segment drag owns the captured policy and proposed ends.
 #[derive(Clone, Debug)]
 struct SegmentDrag {
     source: ViewInput,
     layer: Option<String>,
-    track: Uuid,
+    geometry: Arc<pcbcraft_engine::board::movement::TrackDrag>,
     mode: Mode,
+    free: bool,
+    slide: bool,
     held: bool,
-    previewed: bool,
+    placing: bool,
+    last_clear: (i64, i64),
+    boundary: Option<DragBoundary>,
+    drop: Option<DragDrop>,
+    stop: Option<ClearanceStop>,
+    preview: DragPreview,
+    pickup: Point,
+    path_error: Option<String>,
     anchor: Point,
     offset: (i64, i64),
-    ends: Vec<(Uuid, Point, Point)>,
+    paths: Vec<Replacement>,
+}
+
+impl SegmentDrag {
+    fn paths_at(&self, offset: (i64, i64)) -> Result<Vec<Replacement>, CommandError> {
+        self.geometry.paths_at(offset, self.slide, self.pickup)
+    }
+
+    fn shoving(&self) -> bool {
+        matches!(self.mode, Mode::Shove | Mode::ShoveVias)
+    }
+
+    fn show_prepared_shove(&mut self, preparation: &preparation::Preparation) {
+        let Some(generation) = preparation.ready_generation() else { return };
+        if self.paths.is_empty() || self.preview.generation == Some(generation) {
+            return;
+        }
+        let (tracks, vias) = preparation.drag_displacements();
+        let landing = preparation.shove_landing();
+        self.last_clear = landing.map_or(self.offset, |landing| landing.offset);
+        let paths = landing.map_or(self.paths.as_slice(), |landing| &landing.paths);
+        // The solver may have bent the grabbed span itself as well as its neighbors.
+        let solved: std::collections::BTreeMap<_, _> = tracks.iter().map(|path| (path.track, path)).collect();
+        self.preview = DragPreview {
+            generation: Some(generation),
+            paths: paths.iter().map(|path| solved.get(&path.track).copied().unwrap_or(path).clone()).collect(),
+            tracks: tracks.to_vec(),
+            vias: vias.to_vec(),
+            blockers: preparation.collisions.clone(),
+        };
+    }
+
+    fn drop_offset(&mut self, wanted: (i64, i64), ready: bool, refused: bool) -> (i64, i64) {
+        if self.offset == (0, 0) || ready && !self.paths.is_empty() {
+            self.last_clear = self.offset;
+        }
+        if !self.placing || wanted != self.offset || !(ready || refused) {
+            return wanted;
+        }
+        if refused && self.boundary.is_none() {
+            self.boundary = Some(DragBoundary { blocked: self.offset, remaining: 8 });
+        }
+        let Some(boundary) = &mut self.boundary else { return wanted };
+        if refused {
+            boundary.blocked = self.offset;
+        }
+        if let Some(next) = boundary.probe(self.last_clear) {
+            return next;
+        }
+        self.boundary = None;
+        self.last_clear
+    }
 }
 
 /// Independent route tool, sizes and track/via selection for one board view, never saved in files.
@@ -121,6 +210,7 @@ pub(super) struct State {
     planning: planning::Planning,
     mode: Mode,
     merge_same_net: bool,
+    pub(super) drag_policy: DragPolicy,
     preview_target: Option<(Point, bool)>,
     snap: Option<(String, Point, RouteContact)>,
     snap_source: Option<ViewInput>,
@@ -155,8 +245,8 @@ pub(super) struct State {
     /// D over a segment: drag it with its attached neighbors stretching.
     pub(super) drag_segment_requested: bool,
     segment: Option<SegmentDrag>,
-    /// New ends just submitted by a segment drag, painted until the engine applies them.
-    committed_ends: Vec<(Uuid, Point, Point)>,
+    /// Paths submitted by a segment drag, painted until the engine applies them.
+    committed_paths: Vec<Replacement>,
     /// The displacement just submitted for the selection, painted until the engine applies it.
     committed_move: Option<(i64, i64)>,
     /// Leave each vertex on a 45° diagonal first, then run straight. Toggled with `/`.
@@ -172,6 +262,7 @@ impl Default for State {
             planning: Default::default(),
             mode: Mode::default(),
             merge_same_net: false,
+            drag_policy: DragPolicy::Route(Mode::Highlight),
             preview_target: None,
             snap: None,
             snap_source: None,
@@ -200,7 +291,7 @@ impl Default for State {
             moving: None,
             drag_segment_requested: false,
             segment: None,
-            committed_ends: Vec::new(),
+            committed_paths: Vec::new(),
             committed_move: None,
             diagonal_first: false,
             draft: None,
@@ -284,13 +375,20 @@ impl State {
         (self.mode, self.merge_same_net)
     }
 
-    /// Existing board objects blocking the active Highlight route or segment drag.
+    /// Existing board objects blocking the active Highlight route or a validated segment drag.
     pub(super) fn routing_collisions(&self) -> Option<&BTreeSet<String>> {
         if self.draft.as_ref().is_some_and(|draft| draft.mode == Mode::Highlight) {
             self.planning
                 .collisions()
                 .or_else(|| (self.planning.validation_current() && !self.preparation.collisions.is_empty()).then_some(&self.preparation.collisions))
-        } else if self.segment.as_ref().is_some_and(|drag| drag.mode == Mode::Highlight) && !self.preparation.collisions.is_empty() {
+        } else if let Some(stop) = self.segment.as_ref().and_then(|drag| drag.stop.as_ref()) {
+            (!stop.blockers.is_empty()).then_some(&stop.blockers)
+        } else if let Some(drag) = &self.segment
+            && drag.shoving()
+            && self.preparation.refusal().is_none()
+        {
+            (!drag.preview.blockers.is_empty()).then_some(&drag.preview.blockers)
+        } else if self.segment.is_some() && !self.preparation.collisions.is_empty() {
             Some(&self.preparation.collisions)
         } else {
             None
@@ -307,11 +405,36 @@ impl State {
     /// The visible gesture owns both its replacement tracks and moved via centers. A final
     /// route keeps its captured displacements until its single copper edit is published.
     pub(super) fn displacements(&self) -> (&[Replacement], &[ViaMove]) {
-        if self.segment.is_some() || !self.committed_ends.is_empty() {
+        if let Some(stop) = self.segment.as_ref().and_then(|drag| drag.stop.as_ref()) {
+            return (&stop.paths, &[]);
+        }
+        if let Some(drag) = &self.segment
+            && (drag.shoving() || (!self.preparation.ready() || drag.drop.is_some()) && !drag.paths.is_empty())
+        {
+            return (&drag.preview.tracks, &drag.preview.vias);
+        }
+        if self.segment.is_some() || !self.committed_paths.is_empty() {
             return self.preparation.drag_displacements();
         }
         let publishing = self.retry_route.as_ref().filter(|_| self.preparation.committing());
         self.draft.as_ref().or(publishing).map_or((&[], &[]), |draft| self.planning.displacements(draft, self.width_nm))
+    }
+    /// Dim the board context while a segment gesture owns the preview.
+    pub(super) fn drag_active(&self) -> bool {
+        self.segment.is_some()
+    }
+
+    /// Candidate positions used to search for a clear drop stay private until placement.
+    pub(super) fn displayed_drag_paths(&self) -> &[Replacement] {
+        match &self.segment {
+            Some(drag) => match (&drag.stop, &drag.drop) {
+                (Some(stop), _) => &stop.paths,
+                (_, Some(drop)) => &drop.preview,
+                _ if drag.shoving() => &drag.preview.paths,
+                _ => &drag.paths,
+            },
+            None => &self.committed_paths,
+        }
     }
     /// Expose the displayed track paths for editor geometry assertions.
     #[cfg(test)]
@@ -327,7 +450,16 @@ impl State {
     /// A held drag is ready to release once a frame has displayed the validated candidate.
     #[cfg(feature = "performance-harness")]
     pub(super) fn held_drag_previewed(&self) -> bool {
-        self.segment.as_ref().is_some_and(|drag| drag.held && drag.previewed)
+        self.preparation.ready_generation().is_some_and(|generation| {
+            self.segment.as_ref().is_some_and(|drag| {
+                drag.held
+                    && if let Some(stop) = &drag.stop {
+                        stop.generation == Some(generation)
+                    } else {
+                        !drag.shoving() || drag.preview.generation == Some(generation)
+                    }
+            })
+        })
     }
     /// Retain an explicit ribbon width across pickups until board/default-rule replacement.
     pub(super) fn select_width(&mut self, width: i64) {
@@ -428,7 +560,7 @@ impl State {
         self.preparation.cancel();
         self.retry_route = None;
         self.committed = None;
-        self.committed_ends.clear();
+        self.committed_paths.clear();
         self.committed_move = None;
         self.tool = false;
         self.via_tool = false;
@@ -448,7 +580,7 @@ impl State {
             self.preparation.cancel();
             self.retry_route = None;
             self.committed = None;
-            self.committed_ends.clear();
+            self.committed_paths.clear();
             self.committed_move = None;
             return true;
         }
@@ -504,7 +636,9 @@ impl State {
     }
     /// Current preparation state for the focused route's status bar.
     pub(super) fn preparation_status(&self) -> Option<String> {
-        if self.planning.status().is_some() && !self.planning.current_ready() {
+        if self.segment.is_some() && self.preparation.shove_landing().is_some() {
+            Some("Shove reached the clearance limit".into())
+        } else if self.planning.status().is_some() && !self.planning.current_ready() {
             self.planning.status()
         } else {
             self.preparation.status().or_else(|| self.planning.status())
@@ -699,6 +833,12 @@ fn side_layer(view: BoardView<'_>, side: Side, hidden: &BTreeSet<String>) -> Opt
         .filter(|id| !hidden.contains(id))
 }
 
+/// The routing grid attracts a pointer only within the visible snap radius.
+fn grid_target(pointer: Pos2, camera: &Camera, rect: Rect, snap_to_grid: bool) -> Point {
+    let grid = camera.snap(pointer, rect);
+    if snap_to_grid && camera.screen(grid, rect).distance(pointer) <= GRID_SNAP_PX { grid } else { camera.unsnapped(pointer, rect) }
+}
+
 /// Resolve the click target for a route. Nearby pads and track ends on its layer and through
 /// vias keep their exact positions. A new route can also start along the body of a track.
 /// Free points use a nearby grid point unless Ctrl is held.
@@ -715,7 +855,7 @@ fn route_target(
     let free = camera.unsnapped(pointer, rect);
     let pads = view.footprints().flat_map(|footprint| footprint.pads).filter_map(|pad| {
         let land = pad.copper_land_on(layer?)?;
-        let corners = land.corners.map(|corner| camera.screen(corner, rect));
+        let corners = land.bounds_points().map(|corner| camera.screen(corner, rect));
         let over = egui::Rect::from_points(&corners).expand(1.).contains(pointer) && land.contains_point(free);
         let center = if pad.through_hole { pad.center } else { land.center };
         let distance = camera.screen(center, rect).distance(pointer);
@@ -741,8 +881,7 @@ fn route_target(
             Some(RouteContact::Copper(track.id)),
         );
     }
-    let grid = camera.snap(pointer, rect);
-    (if snap_to_grid && camera.screen(grid, rect).distance(pointer) <= GRID_SNAP_PX { grid } else { free }, None)
+    (grid_target(pointer, camera, rect, snap_to_grid), None)
 }
 
 /// The KiCad-style two-leg posture from `a` to `b`: one straight run along the major axis and one
@@ -955,7 +1094,7 @@ pub(super) fn interact(
         return out;
     }
     state.committed_move = None;
-    state.committed_ends.clear();
+    state.committed_paths.clear();
     if state.segment.as_ref().is_some_and(|segment| {
         !enabled || Some(segment.source) != source || segment.layer.as_deref() != active || active.is_some_and(|layer| hidden.contains(layer))
     }) {
@@ -1258,77 +1397,236 @@ pub(super) fn interact(
             .filter(|_| !over_pad)
             .and_then(|pointer| copper_at(pointer, camera, rect, view, hidden, Kinds { vias: false, ..kinds }, active).map(|id| (pointer, id)))
     } else {
-        held_pick
-            .filter(|(_, id)| (state.selected.len() < 2 || !state.selected.contains(id)) && tracks.binary_search_by_key(id, |track| track.id).is_ok())
+        held_pick.filter(|(_, id)| tracks.binary_search_by_key(id, |track| track.id).is_ok())
     };
     if let Some((origin, track)) = track_pick {
-        state.selected = BTreeSet::from([track]);
-        state.segment = Some(SegmentDrag {
-            source,
-            layer: active.map(str::to_owned),
-            track,
-            mode: state.mode,
-            held: !drag_segment,
-            previewed: false,
-            anchor: camera.snap(origin, rect),
-            offset: (0, 0),
-            ends: Vec::new(),
-        });
+        let grouped = state.selected.len() > 1 && state.selected.contains(&track);
+        let selected_tracks = grouped && state.selected.iter().all(|id| tracks.binary_search_by_key(id, |t| t.id).is_ok());
+        let connected_group = selected_tracks
+            && connected(view, &BTreeSet::from([track])).is_ok_and(|island| state.selected.is_subset(&island))
+            && tracks.iter().filter(|t| state.selected.contains(&t.id)).map(|t| t.layer).collect::<BTreeSet<_>>().len() == 1;
+        if connected_group || !grouped || drag_segment {
+            if !connected_group {
+                state.selected = BTreeSet::from([track]);
+            }
+            let geometry = match pcbcraft_engine::board::movement::TrackDrag::capture(view, &state.selected, track) {
+                Ok(geometry) => geometry,
+                Err(error) => {
+                    out.error = Some(error.to_string());
+                    out.consumed = true;
+                    return out;
+                }
+            };
+            let slide = state.drag_policy == DragPolicy::Stop
+                || matches!(state.drag_policy, DragPolicy::Route(Mode::Shove | Mode::ShoveVias)) && geometry.has_sliding_corners();
+            state.segment = Some(SegmentDrag {
+                source,
+                layer: active.map(str::to_owned),
+                geometry: Arc::new(geometry),
+                mode: state.drag_policy.router(),
+                free: state.drag_policy == DragPolicy::Free,
+                slide,
+                held: !drag_segment,
+                placing: false,
+                last_clear: (0, 0),
+                boundary: None,
+                drop: None,
+                stop: (state.drag_policy == DragPolicy::Stop).then(ClearanceStop::default),
+                preview: DragPreview::default(),
+                pickup: camera.unsnapped(origin, rect),
+                path_error: None,
+                anchor: grid_target(origin, camera, rect, !slide && state.drag_policy != DragPolicy::Free),
+                offset: (0, 0),
+                paths: Vec::new(),
+            });
+        }
     }
     if let Some(segment) = &mut state.segment {
         out.consumed = true;
-        let release = if segment.held { pointer_release(response, PointerButton::Primary) } else { None };
-        let offset = release.or(pointer).map_or(segment.offset, |pointer| {
-            let at = camera.snap(pointer, rect);
-            (at.x_nm - segment.anchor.x_nm, at.y_nm - segment.anchor.y_nm)
-        });
-        let changed = segment.offset != offset;
-        if changed {
-            segment.offset = offset;
-            segment.ends = view
-                .tracks()
-                .iter()
-                .find(|track| track.id == segment.track)
-                .map_or_else(Vec::new, |track| pcbcraft_engine::board::movement::dragged_ends(track, view.tracks().iter(), offset));
-            segment.previewed = false;
-        }
+        // A D placement can cross the toolkit's drag threshold between press and
+        // release. It still belongs to this canvas and uses the released coordinate.
+        let primary = PointerButton::Primary;
+        let placed_by_mouse = response.clicked_by(primary) || response.drag_stopped_by(primary);
+        let release = if segment.held || placed_by_mouse { pointer_release_with_modifiers(response, primary) } else { None };
+        let target = release.or_else(|| pointer.map(|position| (position, ui.input(|i| i.modifiers))));
+        let offset = target.filter(|_| !segment.placing).map_or_else(
+            || segment.stop.as_ref().map_or(segment.offset, |stop| stop.target),
+            |(pointer, modifiers)| {
+                let snap = !segment.free && !segment.slide && !modifiers.ctrl;
+                let at = grid_target(pointer, camera, rect, snap);
+                let anchor = if snap { segment.anchor } else { segment.pickup };
+                (at.x_nm - anchor.x_nm, at.y_nm - anchor.y_nm)
+            },
+        );
         let released = release.is_some();
         let lost_pointer = segment.held && !released && !ui.input(|input| input.pointer.primary_down());
-        let release_over_canvas = release.is_some_and(|position| {
+        let release_over_canvas = release.is_some_and(|(position, _)| {
             let ctx = &response.ctx;
             let global = ctx.layer_transform_to_global(response.layer_id).map_or(position, |transform| transform * position);
             response.interact_rect.contains(position) && ctx.layer_id_at(global) == Some(response.layer_id)
         });
-        if lost_pointer || released && (!release_over_canvas || !segment.previewed || !state.preparation.ready()) {
-            if release_over_canvas && !segment.ends.is_empty() {
-                out.error = Some(state.preparation.refusal().unwrap_or("Hold the drag until its preview is validated.").into());
-            }
+        if lost_pointer || released && !release_over_canvas {
             state.segment = None;
             state.preparation.cancel();
             return out;
         }
-        let commit = if segment.held { released } else { response.clicked() };
-        if commit || changed {
-            if segment.ends.is_empty() {
+        let drop_requested = !segment.placing && (released || !segment.held && response.clicked_by(primary));
+        let sizes = (state.width_nm, state.via_diameter_nm, state.via_drill_nm);
+        if segment.stop.is_some() {
+            match segment.update_stop(&mut state.preparation, view.target, sizes, offset, drop_requested) {
+                Ok(false) => {}
+                Ok(true) if state.preparation.committing() => {
+                    state.committed_paths = segment.stop.take().map_or_else(Vec::new, |stop| stop.paths);
+                    state.segment = None;
+                }
+                result => {
+                    out.error = result.err();
+                    state.segment = None;
+                    state.preparation.cancel();
+                }
+            }
+            return out;
+        }
+        let shove = segment.shoving();
+        // A latched drop keeps its offset even when a ribbon size change invalidates
+        // the request. Reprepare that offset just as we would a new pointer target.
+        let needs_preview = !segment.paths.is_empty() && !state.preparation.requested_with_sizes(sizes);
+        if shove {
+            if !needs_preview {
+                segment.show_prepared_shove(&state.preparation);
+            }
+        } else if !needs_preview && (offset != segment.offset || drop_requested) && state.preparation.ready() && !segment.placing {
+            let (paths, vias) = state.preparation.drag_displacements();
+            segment.preview.tracks = paths.iter().filter(|r| !segment.paths.iter().any(|path| path.track == r.track)).cloned().collect();
+            segment.preview.vias = vias.to_vec();
+        }
+        if drop_requested {
+            if !segment.free && !shove {
+                let preview =
+                    if offset == segment.offset { segment.paths.clone() } else { segment.paths_at(offset).unwrap_or_else(|_| segment.paths.clone()) };
+                segment.drop = Some(DragDrop::new(offset, preview));
+            }
+            segment.held = false;
+            segment.placing = true;
+        }
+        // Let one solve finish during motion. The next frame samples the current
+        // pointer, while release always validates its own captured position.
+        if shove
+            && !segment.placing
+            && !needs_preview
+            && !segment.paths.is_empty()
+            && offset != segment.offset
+            && offset != (0, 0)
+            && !state.preparation.ready()
+            && state.preparation.refusal().is_none()
+        {
+            return out;
+        }
+        let no_change = segment.paths.is_empty() && segment.path_error.is_none();
+        let ready = !needs_preview && state.preparation.ready() || no_change;
+        let refusal = segment.path_error.as_deref().or_else(|| (!needs_preview).then(|| state.preparation.refusal()).flatten());
+        let offset = if segment.placing
+            && offset == segment.offset
+            && (shove || segment.free || state.preparation.collisions.is_empty())
+            && let Some(reason) = refusal
+        {
+            // A refusal without obstacle geometry has no boundary to search. Finish at
+            // the verified preview if possible. Free requires the exact requested point.
+            let clear = segment.last_clear;
+            if segment.free || clear == (0, 0) || clear == segment.offset {
+                out.error = Some(reason.to_owned());
+                state.segment = None;
                 state.preparation.cancel();
+                return out;
+            }
+            segment.boundary = None;
+            clear
+        } else if segment.free || shove {
+            offset
+        } else {
+            segment.drop_offset(offset, ready, refusal.is_some())
+        };
+        let changed = segment.offset != offset;
+        if !segment.placing {
+            segment.drop = None;
+        }
+        if changed {
+            segment.offset = offset;
+            segment.path_error = None;
+            segment.paths = if offset == (0, 0) {
+                Vec::new()
             } else {
-                let tracks: Vec<_> = segment.ends.iter().map(|(id, start, end)| json!({"track":id,"start":start,"end":end})).collect();
-                let params = json!({"board":view.target.board,"tracks":tracks,"mode":segment.mode,"expected_revision":segment.source.revision});
+                segment.paths_at(offset).unwrap_or_else(|error| {
+                    segment.path_error = Some(error.to_string());
+                    out.error.clone_from(&segment.path_error);
+                    Vec::new()
+                })
+            };
+        }
+        let mut commit =
+            segment.placing && segment.boundary.is_none() && (segment.paths.is_empty() && segment.path_error.is_none() || !changed && ready);
+        if commit && let Some(drop) = &mut segment.drop {
+            commit = drop.settle(ui, offset, &segment.geometry, segment.slide, segment.pickup);
+        }
+        if segment.placing
+            && let Some(reason) = &segment.path_error
+        {
+            out.error = Some(reason.clone());
+            state.segment = None;
+            state.preparation.cancel();
+            return out;
+        }
+        if commit || changed || needs_preview {
+            if segment.paths.is_empty() {
+                state.preparation.cancel();
+                if shove && segment.path_error.is_none() {
+                    segment.preview = DragPreview::default();
+                    segment.last_clear = (0, 0);
+                }
+            } else {
+                let tracks: Vec<_> = segment
+                    .paths
+                    .iter()
+                    .map(|path| {
+                        let last = path.points.len() - 1;
+                        let mut row = json!({"track":path.track,"start":path.points[0],"end":path.points[last]});
+                        if last > 1 {
+                            row["bends"] = json!(&path.points[1..last]);
+                        }
+                        row
+                    })
+                    .collect();
+                let mut params = json!({"board":view.target.board,"tracks":tracks,"mode":segment.mode,"expected_revision":segment.source.revision});
+                if segment.free {
+                    params["allow_copper_collisions"] = json!(true);
+                } else if segment.mode == Mode::Highlight {
+                    params["allow_clearance_violations"] = json!(true);
+                }
                 let edit = Command::new(segment.source, pcbcraft_engine::RESHAPE_TRACKS, params);
                 if commit {
-                    state.committed_ends = std::mem::take(&mut segment.ends);
+                    state.committed_paths = if shove { std::mem::take(&mut segment.preview.paths) } else { std::mem::take(&mut segment.paths) };
                     out.command = Some(edit);
                 } else {
-                    let sizes = (state.width_nm, state.via_diameter_nm, state.via_drill_nm);
-                    let _ = state.preparation.request(edit, active.map(str::to_owned), sizes, false);
+                    if shove {
+                        let center = rect.center();
+                        let pixel_nm = camera.unsnapped(center + egui::vec2(1., 0.), rect).x_nm.abs_diff(camera.unsnapped(center, rect).x_nm);
+                        let cursor = pcbcraft_engine::board::track::preparation::ShoveCursor {
+                            geometry: segment.geometry.clone(),
+                            pickup: segment.pickup,
+                            slide: segment.slide,
+                            target: offset,
+                            previous_clear: segment.last_clear,
+                            pixel_nm,
+                        };
+                        state.preparation.request_shove(edit, active.map(str::to_owned), sizes, cursor);
+                    } else {
+                        let _ = state.preparation.request(edit, active.map(str::to_owned), sizes, false);
+                    }
                 }
             }
             if commit {
                 state.segment = None;
             }
-        } else if state.preparation.ready() {
-            // Copper painting follows interaction in this frame.
-            segment.previewed = true;
         }
         return out;
     }
@@ -1521,12 +1819,14 @@ pub(super) fn paint(
     hidden: &BTreeSet<String>,
     appearance: &Appearance,
     focus: Option<CopperFocus<'_>>,
+    drag_ends: Option<&std::collections::BTreeMap<Uuid, Vec<Point>>>,
     carried: &[Track],
     names: Option<&std::collections::BTreeMap<Uuid, String>>,
     net_colors: Option<crate::board_appearance::NetColors<'_>>,
 ) -> pcbcraft_chrome::board::TrackLabels {
     let painter = ui.painter().with_clip_rect(rect);
     let mut labels = pcbcraft_chrome::board::TrackLabels::new(painter.clone());
+    let drag_active = drag_ends.is_some();
     let active_layer = active.and_then(|id| Uuid::try_parse(id).ok());
     let mut strokes: Vec<_> = view
         .tracks()
@@ -1535,7 +1835,6 @@ pub(super) fn paint(
         .chain(view.arc_tracks().iter().map(|arc| (arc.layer, false, Err(arc))))
         .filter(|(layer, _, _)| !hidden.contains(&layer.to_string()))
         .collect();
-    strokes.sort_by_key(|(layer, selected, _)| (*selected, Some(*layer) == active_layer));
     let segment = |color, a: Point, b: Point, width_nm: i64, selected: bool, emphasized| {
         pcbcraft_chrome::board::track(
             &painter,
@@ -1551,18 +1850,30 @@ pub(super) fn paint(
         Some((dx, dy)) => Point { x_nm: point.x_nm.saturating_add(dx), y_nm: point.y_nm.saturating_add(dy) },
         None => point,
     };
-    // A segment drag in progress, or one just submitted, draws its tracks at their new ends.
-    let ends = state.segment.as_ref().map_or(state.committed_ends.as_slice(), |drag| drag.ends.as_slice());
-    let reshaped = ends.iter().copied().chain(carried.iter().map(|track| (track.id, track.start, track.end)));
+    // Paint the proposed path through publication, including any bends between fixed ends.
+    let dragged: std::collections::BTreeMap<_, _> = state.displayed_drag_paths().iter().map(|r| (r.track, r)).collect();
     let (replacements, visible_moves) = state.displacements();
     let replacements: std::collections::BTreeMap<_, _> = replacements.iter().map(|r| (r.track, r)).collect();
+    let working = |id: &Uuid, selected| dragged.contains_key(id) || dragged.is_empty() && selected || replacements.contains_key(id);
+    if drag_active {
+        // Draw the working tracks after stationary copper so overlapping context cannot dull them.
+        strokes.sort_by_cached_key(|(layer, selected, stroke)| {
+            let working = stroke.is_ok_and(|track| working(&track.id, *selected));
+            (working, *selected, Some(*layer) == active_layer)
+        });
+    } else {
+        strokes.sort_by_key(|(layer, selected, _)| (*selected, Some(*layer) == active_layer));
+    }
+    let drag_via_contacts: BTreeSet<_> = drag_ends.into_iter().flat_map(|ends| ends.values().flatten()).map(|at| (at.x_nm, at.y_nm)).collect();
     for (layer, selected, stroke) in strokes {
         let id = match stroke {
             Ok(track) => &track.id,
             Err(arc) => &arc.id,
         };
         let color = net_colors.and_then(|palette| palette.track(id)).unwrap_or_else(|| layer_color(view, appearance, &layer.to_string()));
-        let emphasized = focus.map(|focus| focus.contains_copper(id));
+        let attached = dragged.get(id);
+        let dimmed = drag_active && !working(id, selected);
+        let emphasized = if drag_active { dimmed.then_some(false) } else { focus.map(|focus| focus.contains_copper(id)) };
         let track = match stroke {
             Ok(track) => track,
             Err(arc) => {
@@ -1579,14 +1890,17 @@ pub(super) fn paint(
             }
             continue;
         }
-        let reshaped_track = reshaped.clone().find(|(id, _, _)| *id == track.id);
-        let (start, end) = reshaped_track.map_or((moved(track.start, selected), moved(track.end, selected)), |(_, start, end)| (start, end));
-        let ends = [camera.screen(start, rect), camera.screen(end, rect)];
+        let original = carried.iter().find(|t| t.id == track.id).unwrap_or(track);
+        let fallback = [moved(original.start, selected), moved(original.end, selected)];
+        let points = attached.map_or(fallback.as_slice(), |path| &path.points);
         let width = width_px(camera, rect, track.width_nm);
-        labels.cover_track(ends, width);
-        segment(color, start, end, track.width_nm, selected, emphasized);
-        if let Some(name) = names.and_then(|names| names.get(&track.id)) {
-            labels.track(ends, width, name, color);
+        for leg in points.windows(2) {
+            let ends = [camera.screen(leg[0], rect), camera.screen(leg[1], rect)];
+            labels.cover_track(ends, width);
+            segment(color, leg[0], leg[1], track.width_nm, selected, emphasized);
+            if let Some(name) = names.and_then(|names| names.get(&track.id)) {
+                labels.track(ends, width, name, color, dimmed);
+            }
         }
     }
     if let Some(committed) = &state.committed {
@@ -1621,22 +1935,16 @@ pub(super) fn paint(
         let selected = state.selected.contains(&item.id);
         let displaced = centers.get(&item.id);
         let center = displaced.copied().unwrap_or_else(|| moved(item.at, selected));
+        let dimmed = drag_active && displaced.is_none() && !drag_via_contacts.contains(&(center.x_nm, center.y_nm));
+        let emphasized = if drag_active { dimmed.then_some(false) } else { focus.map(|focus| focus.contains_copper(&item.id)) };
         let screen = camera.screen(center, rect);
         let radius = width_px(camera, rect, item.diameter_nm) / 2.;
         let drill = width_px(camera, rect, item.drill_nm) / 2.;
         labels.cover_disc(screen, radius);
-        pcbcraft_chrome::board::via(
-            &painter,
-            screen,
-            radius,
-            drill,
-            selected,
-            displaced.is_some(),
-            focus.map(|focus| focus.contains_copper(&item.id)),
-        );
+        pcbcraft_chrome::board::via(&painter, screen, radius, drill, selected, displaced.is_some(), emphasized);
         let visible = view.layers().iter().any(|layer| layer.purpose == LayerPurpose::Copper && !hidden.contains(&layer.id.to_string()));
         if visible && let Some(name) = names.and_then(|names| names.get(&item.id)) {
-            labels.via(camera.screen(center, rect), width_px(camera, rect, item.diameter_nm), name);
+            labels.via(screen, width_px(camera, rect, item.diameter_nm), name, dimmed);
         }
     }
     labels
@@ -1645,20 +1953,37 @@ pub(super) fn paint(
 /// Paint fixed blockers over the proposal so even a coincident route cannot cover the highlight.
 pub(super) fn paint_collisions(painter: &egui::Painter, rect: Rect, camera: &Camera, view: BoardView<'_>, state: &State, hidden: &BTreeSet<String>) {
     let Some(collisions) = state.routing_collisions() else { return };
+    let dragged = state.displayed_drag_paths();
+    let (paths, moved_vias) = state.displacements();
     let (tracks, vias) = (view.tracks(), view.vias());
     let color = pcbcraft_chrome::Tokens::get().route_collision;
     for id in collisions.iter().filter_map(|address| Uuid::try_parse(address).ok()) {
         if let Ok(index) = tracks.binary_search_by_key(&id, |track| track.id) {
             let track = &tracks[index];
             if !hidden.contains(&track.layer.to_string()) {
-                let ends = [camera.screen(track.start, rect), camera.screen(track.end, rect)];
-                pcbcraft_chrome::board::track(painter, ends, width_px(camera, rect, track.width_nm), color, false, false);
+                let stroke = |start, end| {
+                    pcbcraft_chrome::board::track(
+                        painter,
+                        [camera.screen(start, rect), camera.screen(end, rect)],
+                        width_px(camera, rect, track.width_nm),
+                        color,
+                        false,
+                        false,
+                    )
+                };
+                if let Some(path) = paths.iter().chain(dragged).find(|r| r.track == id) {
+                    for leg in path.points.windows(2) {
+                        stroke(leg[0], leg[1]);
+                    }
+                } else {
+                    stroke(track.start, track.end);
+                }
             }
         } else if let Ok(index) = vias.binary_search_by_key(&id, |via| via.id) {
             let via = &vias[index];
             pcbcraft_chrome::board::collision_via(
                 painter,
-                camera.screen(via.at, rect),
+                camera.screen(moved_vias.iter().find(|v| v.via == id).map_or(via.at, |v| v.at), rect),
                 width_px(camera, rect, via.diameter_nm) / 2.,
                 width_px(camera, rect, via.drill_nm) / 2.,
             );

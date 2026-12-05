@@ -74,7 +74,7 @@ my-board/
   boards/<board-slug-and-id>/instances.json
   library/symbols/<library>/<symbol>.r<revision>.json
   library/footprints/<library>/<footprint>.r<revision>.json
-  assets/                       # reserved for future asset references
+  assets/                       # project-owned binary payloads, named by SHA-256
 ```
 
 Opening `project.json` opens the entire project. Copy the folder or export its
@@ -95,19 +95,23 @@ Opening or inspecting a supported older project leaves its files untouched.
 Folder saves and packed exports write `pcbcraft-project/68` for `project.json`,
 and `pcbcraft-sheet/10` for each schematic sheet (sheet/11 for the
 sheets described under [current sheet records](#current-sheet-records)). A registered board uses
-`pcbcraft-board/59` for `board.json` and `pcbcraft-instances/12` for `instances.json`.
+`pcbcraft-board/59` for `board.json` unless its authored records require one of the
+[other current board write formats](#current-board-records). The instance document uses `pcbcraft-instances/12`.
 Project version 68 adds optional authored electrical intent to version 63, and
 instances version 12 adds optional board-owned net intent to version 10. Version
 63 added optional net wire appearance to version 62. Version 62 added optional
 output recipes to version 61, which made designator locks optional. Earlier
 formats remain readable. The first save adopts the existing folder and occurrence
-migrations if needed. Subsequent unchanged saves are
-byte-stable, and clearing an optional record or undoing the edit that added it
-keeps the current format.
+migrations if needed. If a document already uses the format the current writer would
+select for its authored records, Save preserves its exact bytes when that document is
+unchanged, even after an edit elsewhere in the project. An unchanged download uses the
+same preservation rule. Older formats that the writer no longer selects still migrate
+on Save.
 
-Use one current write format per native document type. Add a version when the
-storage contract changes, and represent optional features as optional records
-within that version. Preserve stable identities and deterministic ordering.
+Prefer one current write format per native document type. Where existing authored
+records select a different current format, use that same rule to decide whether
+its bytes can be reused. Add a version when the storage contract changes, and
+preserve stable identities and deterministic ordering.
 Pinned library items retain their published format and revision. Changes to
 authored library items go through publication of a new revision.
 
@@ -360,6 +364,24 @@ inferred or reconstructed from free text. Folder and archive saves carry the
 same historical records.
 
 ### Current board records
+
+Boards with a board-local pad override that lists
+[windowed paste openings](../libraries/footprint-schema-v14.md#windowed-paste-openings)
+use `pcbcraft-board/67`. The override's `pad_stack` carries
+`mounting_paste_openings` or `opposite_paste_openings` with the same rules as
+a `pcbcraft-footprint/15` definition. Format 67 also accepts every format 66
+record. A board whose overrides list no openings keeps its earlier format, an
+older board header that carries a list is refused, and format 67 without one
+is refused. Pinned footprints keep their own format, so a library footprint
+with windows is stored as `pcbcraft-footprint/15` without changing the board
+format.
+
+Boards with board-owned copper net assignments use `pcbcraft-board/66`. The
+`local_nets` array declares a positive numeric net ID and its display name, then
+assigns nets to existing board-owned pads by placement and pad number or to
+tracks, arcs and vias by object UUID. These assignments persist independently of
+physical copper contacts and need no schematic terminal. Boards without a local
+net table retain their existing storage format.
 
 Boards with standalone silkscreen text use `pcbcraft-board/65`. A text
 drawing uses one point as its anchor, a physical `stroke_nm`, and an open,
@@ -658,7 +680,9 @@ components immediately if they are outside the accepted baseline. Accepted
 footprints stay pending a [reviewed update](../pcb/single-board-update.md#initializing-accepted-state).
 The project must retain at least one sheet. Schematic editing commands and
 footprint placement take an explicit `sheet` UUID when more than one sheet exists;
-unknown or ambiguous targets never fall back to another sheet. A view’s active
+unknown or ambiguous targets never fall back to another sheet. The one exception,
+`schematic.connect_pins`, may omit it: it then targets the sheet holding both
+symbols, and refuses terminals on different sheets. A view’s active
 sheet belongs to user-local presentation state and is never saved in `project.json`.
 
 Version 5 remains readable with exactly one sheet. Its original default name
@@ -1474,15 +1498,23 @@ A `.pc` contains the same relative document paths and a root `manifest.json`:
 }
 ```
 
-The example is abbreviated: `parts` lists every document except the manifest,
-sorted by path, with its exact size and SHA-256 digest. Assets are reserved;
-nonempty assets and asset files are refused until the engine supports their
-references. The working folder carries no manifest or cross-file hashes, which
-would otherwise change alongside every edit.
+The abbreviated example has no binary assets. `parts` lists the project documents, and
+`assets` lists the binary payloads under `assets/<lowercase SHA-256>`. Each list is
+sorted by path and records the exact size and SHA-256 digest. A packaged footprint
+asset must name a payload whose path and digest agree. Working folders carry no
+manifest, and their asset filenames still authenticate the payload bytes.
 
 A present manifest is authoritative. Missing parts, unlisted files, duplicate
 claims, malformed manifests, unknown versions and size/digest mismatches fail
 the open. A broken manifest never falls back to manifest-less loading.
+A ZIP whose manifest names no PCBCraft container format, such as a fabrication
+output ZIP, or that has no `project.json` at its top level or in one top-level
+folder, is refused with a message that starts "This ZIP is not a PCBCraft
+project" and names what is missing. When a manifest at the top level, or alone
+in one top-level folder, names the PCBCraft container format but `project.json`
+is missing, the project is damaged instead: the message says "This PCBCraft
+project is incomplete" and names the missing file, such as
+`my-board/project.json`.
 
 A hand-zipped project **without a manifest** is accepted when it contains exactly
 a valid project layout. An optional single top-level folder, such as
@@ -1508,8 +1540,9 @@ comments. A first save of a manifest-less archive intentionally adds the manifes
 |---|---|
 | Legacy single JSON document | 4 MiB |
 | Each split JSON document | 16 MiB |
-| All split documents combined | 48 MiB |
-| Project documents | 4,096 |
+| Each binary asset payload | 8 MiB |
+| All split documents and assets combined | 48 MiB |
+| Project documents and assets | 4,096 |
 | Container v3 manifest | 1 MiB |
 | Packed file | 64 MiB |
 
