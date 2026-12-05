@@ -227,7 +227,8 @@ impl Project {
     /// The grid point strictly inside one edge of `block`'s outline that lies nearest to `point`,
     /// for a sheet pin moved there. Grid points are absolute, corners are never chosen, and a
     /// tie goes to the left, right, top and bottom edge in that order. `None` only when no edge
-    /// is long enough to hold a grid point between its corners.
+    /// is long enough to hold a grid point between its corners. A point more than `i64::MAX` nm
+    /// from every candidate can saturate their squared distances, and then gets the first edge's.
     pub fn sheet_pin_target(&self, block: &SheetSymbol, point: Point) -> Option<Point> {
         const G: i64 = schematic::GRID_NM;
         let size = self.sheet_symbol_size(block);

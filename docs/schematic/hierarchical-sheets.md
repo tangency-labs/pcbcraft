@@ -48,7 +48,7 @@ would cut through it is refused. Pins that were never moved keep the automatic
 layout above and skip a slot a moved pin holds. Agents use
 `schematic.move_sheet_pin` with the sheet symbol `id`, the pin's `label-N` and a
 point on the outline within half a grid step of a grid point away from its corners
-(a point closer to a corner is refused); `inspect_editor` reports a selected pin as the view's
+(corners and points beyond that tolerance are refused); `inspect_editor` reports a selected pin as the view's
 `selected_hierarchy` `{"kind":"sheet_pin","id":"label-N"}`.
 
 The sheet name sits above its outline. Drag either the body or name to move the
