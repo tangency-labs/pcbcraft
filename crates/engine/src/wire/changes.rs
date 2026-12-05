@@ -16,8 +16,9 @@ pub struct WirePiece {
 }
 
 /// One wire of the sheet before the edit that no longer exists as it was and whose route is now
-/// drawn by other wires: `into` lists every wire that lies on the old route. A wire keeping its
-/// ID while losing part of its route appears both as `wire` and in `into`.
+/// drawn by other wires: `into` lists every new wire that lies wholly on the old route. A wire
+/// that keeps its ID appears both as `wire` and first in `into`, with its current route, which
+/// may be shorter than the old route or extend beyond it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct WireSplit {
     pub wire: String,
