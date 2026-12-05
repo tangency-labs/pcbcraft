@@ -2657,7 +2657,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: ADD_TRACKS,
         title: "Route Track",
-        summary: "Add a path of straight copper segments, with a through via wherever it changes layer, in one undo step. Refused if its copper would join two different nets or enter a footprint rule area that forbids tracks or vias on that layer.",
+        summary: "Add a path of straight copper segments, with a through via wherever it changes layer, in one undo step. Refused if its copper would join two different nets or enter a footprint rule area that forbids tracks or vias on that layer. Returns the new track IDs in path order as `track_ids` and the layer-change via IDs as `via_ids`.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -2715,7 +2715,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: ADD_VIA,
         title: "Place Via",
-        summary: "Place one standalone through via, in one undo step. Refused if its pad would join two different nets or enter a footprint rule area that forbids vias.",
+        summary: "Place one standalone through via, in one undo step. Refused if its pad would join two different nets or enter a footprint rule area that forbids vias. Returns the new via ID as `via_id`.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -4509,7 +4509,8 @@ impl Session {
     }
 
     /// Run a shared command. Document edits normally answer [`Self::inspect`]; footprint moves
-    /// that drag attached track ends add a bounded `dragged_tracks` report to it. Circular
+    /// that drag attached track ends add a bounded `dragged_tracks` report to it, and
+    /// `pcb.add_tracks` and `pcb.add_via` add the IDs they created. Circular
     /// record replacement and track merging return their full authored diff. Library
     /// queries return catalog data and board-update preview returns its bounded
     /// review report. Queries never change authored project state or history.
@@ -4722,6 +4723,14 @@ impl Session {
         if reports_dragged_tracks(id, params) {
             return self.move_footprints_with_inspection(id, params, |_| Ok::<(), CommandError>(()));
         }
+        if matches!(id, ADD_TRACKS | ADD_VIA) {
+            let created = self.add_copper(id, params)?;
+            let mut result = self.inspect();
+            if let Some(fields) = result.as_object_mut() {
+                fields.extend(created);
+            }
+            return Ok(result);
+        }
         self.apply(id, params)?;
         if id == board::identity::CREATE_BOARD {
             let mut result = self.inspect();
@@ -4748,8 +4757,14 @@ impl Session {
     /// Run a command as [`Self::execute`] would, but answer without the project inspection, for
     /// clients that asked for none. Footprint moves (see [`reports_dragged_tracks`]) answer
     /// `{"revision","dragged_tracks"}`; every other command answers `{"revision"}` from
-    /// [`Self::apply`]. Scope and stale-revision refusals come first, as in `execute`.
+    /// [`Self::apply`]. `pcb.add_tracks` and `pcb.add_via` add the identities they created
+    /// (see [`Self::add_copper`]). Scope and stale-revision refusals come first, as in `execute`.
     pub fn execute_without_inspection(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
+        if matches!(id, ADD_TRACKS | ADD_VIA) {
+            let mut result = self.add_copper(id, params)?;
+            result.insert("revision".into(), json!(self.revision));
+            return Ok(Value::Object(result));
+        }
         if !reports_dragged_tracks(id, params) {
             return self.apply(id, params).map(|revision| json!({"revision":revision}));
         }
@@ -4870,6 +4885,17 @@ impl Session {
             self.report_committed(id, params);
         }
         Ok(revision)
+    }
+
+    /// Run `pcb.add_tracks` or `pcb.add_via` with the same scope, revision and parameter checks
+    /// as [`Self::apply`], and return reply fields naming what it created: `track_ids` (in path
+    /// order) and `via_ids` (in vertex order) for a route, or `via_id` for a standalone via.
+    /// A refused edit changes nothing and returns its error.
+    fn add_copper(&mut self, id: &str, params: &Value) -> Result<serde_json::Map<String, Value>, CommandError> {
+        self.authorize_command(id)?;
+        self.refuse_stale(id, params)?;
+        self.validate_project_command(id, params)?;
+        Ok(self.edit_tracks(id, params)?.map(|created| created.report()).unwrap_or_default())
     }
 
     /// Replace the open project with one imported from the KiCad schematic text in `params`, as
@@ -5389,7 +5415,9 @@ impl Session {
             SET_SILKSCREEN => self.set_silkscreen(params)?,
             board::zones::ADD_ZONE | board::zones::SET_ZONE | board::zones::DELETE_ZONES => self.edit_zone(id, params)?,
             ADD_DRAWING | SET_DRAWING | DELETE_DRAWING => self.edit_board_drawing(id, params)?,
-            ALIGN_FOOTPRINTS if board::track::preparation::can_prepare_copper_edit(id, params) => self.edit_tracks(id, params)?,
+            ALIGN_FOOTPRINTS if board::track::preparation::can_prepare_copper_edit(id, params) => {
+                self.edit_tracks(id, params)?;
+            }
             ALIGN_FOOTPRINTS => {
                 self.align_footprints(params)?;
             }
@@ -5440,7 +5468,7 @@ impl Session {
                 self.unroute_connection(params)?;
             }
             ADD_TRACKS | ADD_VIA | MOVE_TRACKS | RESHAPE_TRACKS | SET_TRACK_WIDTH | SET_VIA_NET | SET_VIA_SIZE | DELETE_TRACKS => {
-                self.edit_tracks(id, params)?
+                self.edit_tracks(id, params)?;
             }
             "edit.undo" => self.step(false),
             "edit.redo" => self.step(true),

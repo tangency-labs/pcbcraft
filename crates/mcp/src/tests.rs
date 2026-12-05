@@ -1867,6 +1867,57 @@ fn execute_can_return_only_the_new_revision() {
     assert_eq!(body(&call(&mut server, "inspect_project", json!({})))["project"]["name"], "Lean");
 }
 
+/// Headless `pcb.add_tracks` and `pcb.add_via` name what they created, with or without the
+/// inspection: track IDs in path order, layer-change vias in vertex order, and a standalone
+/// via. Deleting by those IDs removes exactly them, and Undo removes the route again.
+#[test]
+fn copper_creation_returns_ids_that_delete_and_undo_accept() {
+    use crate::backend::Backend;
+    use pcbcraft_engine::board::setup::{LayerPurpose, Side};
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({"create_board":true})).unwrap();
+    setup.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":setup.revision()})).unwrap();
+    let board = setup.project().unwrap().board_target().unwrap().board;
+    let layers = setup.project().unwrap().boards().next().unwrap().layers();
+    let copper = |side| layers.iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(side)).unwrap().id;
+    let (front, back) = (copper(Side::Front), copper(Side::Back));
+    let mut headless = Headless::with_project(setup.snapshot().unwrap());
+    let mut execute = |command: &str, params: Value, inspect: bool| {
+        let mut params = params;
+        params["expected_revision"] = headless.call("project.inspect", json!({})).unwrap()["revision"].clone();
+        headless.call("engine.execute", json!({"command":command,"params":params,"inspect":inspect})).unwrap()
+    };
+    let route = execute(
+        pcbcraft_engine::ADD_TRACKS,
+        json!({"board":board,"layer":front,"width_nm":250_000,"layer_changes":[{"at":1,"layer":back}],
+            "points":[{"x_nm":0,"y_nm":0},{"x_nm":1_000_000,"y_nm":0},{"x_nm":1_000_000,"y_nm":1_000_000}]}),
+        false,
+    );
+    let via = execute(pcbcraft_engine::ADD_VIA, json!({"board":board,"at":{"x_nm":5_000_000,"y_nm":5_000_000}}), true);
+    assert_eq!(route.as_object().unwrap().len(), 3, "{route}");
+    let inspected = &via["project"]["boards"][0];
+    let tracks = inspected["tracks"].as_array().unwrap();
+    let track = |id: &Value| tracks.iter().find(|t| t["id"] == *id).unwrap_or_else(|| panic!("{id} is not on the board"));
+    assert_eq!(track(&route["track_ids"][0])["start"], json!({"x_nm":0,"y_nm":0}));
+    assert_eq!(track(&route["track_ids"][1])["start"], json!({"x_nm":1_000_000,"y_nm":0}));
+    assert_eq!(route["track_ids"].as_array().unwrap().len(), 2);
+    let vias = inspected["vias"].as_array().unwrap();
+    let via_at = |id: &Value| vias.iter().find(|v| v["id"] == *id).unwrap()["at"].clone();
+    assert_eq!(via_at(&route["via_ids"][0]), json!({"x_nm":1_000_000,"y_nm":0}));
+    assert_eq!(via_at(&via["via_id"]), json!({"x_nm":5_000_000,"y_nm":5_000_000}));
+
+    let deleted = execute(pcbcraft_engine::DELETE_TRACKS, json!({"board":board,"tracks":[route["track_ids"][1]],"vias":[via["via_id"]]}), true);
+    let left = &deleted["project"]["boards"][0];
+    assert_eq!(left["tracks"].as_array().unwrap().iter().map(|t| t["id"].clone()).collect::<Vec<_>>(), [route["track_ids"][0].clone()]);
+    assert_eq!(left["vias"].as_array().unwrap().iter().map(|v| v["id"].clone()).collect::<Vec<_>>(), [route["via_ids"][0].clone()]);
+    for _ in 0..3 {
+        headless.call("engine.execute", json!({"command":"edit.undo","params":{}})).unwrap();
+    }
+    let undone = headless.call("project.inspect", json!({})).unwrap();
+    assert_eq!(undone["project"]["boards"][0]["tracks"], json!([]));
+    assert_eq!(undone["project"]["boards"][0]["vias"], json!([]));
+}
+
 /// Catalog, template and parameter queries answer with their own data when inspection is
 /// suppressed, exactly as they do with the default inspection. Cancelling a board-update
 /// preview is also a read command, but it still answers with only the revision.

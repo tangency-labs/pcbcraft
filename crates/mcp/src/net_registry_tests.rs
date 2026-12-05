@@ -578,10 +578,14 @@ fn class_routing_queries_and_commits_have_live_headless_parity() {
     assert!(call_editor(&mut live, &json!({"method":"engine.execute","params":edit})).is_err());
     assert!(Arc::ptr_eq(&project, &live.session.snapshot().unwrap()));
     live.blocked = false;
-    assert_eq!(
-        call_editor(&mut live, &json!({"method":"engine.execute","params":edit})).unwrap(),
-        headless.call("engine.execute", edit.clone()).unwrap()
-    );
+    // Each session draws its own track ID; the replies otherwise match.
+    let mut live_reply = call_editor(&mut live, &json!({"method":"engine.execute","params":edit})).unwrap();
+    let mut headless_reply = headless.call("engine.execute", edit.clone()).unwrap();
+    for reply in [&mut live_reply, &mut headless_reply] {
+        assert_eq!(reply["track_ids"].as_array().map(Vec::len), Some(1), "{reply}");
+        reply["track_ids"] = Value::Null;
+    }
+    assert_eq!(live_reply, headless_reply);
     assert!(call_editor(&mut live, &json!({"method":"engine.execute","params":edit})).is_err());
     assert!(headless.call("engine.execute", edit).is_err());
     assert!(live.session.project().unwrap().board_view(board).unwrap().tracks().iter().all(|track| track.width_nm == 500000));

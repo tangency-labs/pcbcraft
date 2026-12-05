@@ -62,6 +62,10 @@ starts on `layer`, so no change may sit at vertex 0; a refusal names the change,
 its vertex and the vertices it could use. Omitted
 width, via diameter and drill use the board routing preferences, including layer
 changes; explicit drills must be smaller than their pads.
+The result adds `track_ids`, the new segments' UUIDs in path order, and
+`via_ids`, the layer-change vias' UUIDs in vertex order (empty without layer
+changes), to the inspection or, with `inspect: false`, to `revision`. They are the
+IDs `project.boards[].tracks` and `.vias` list and `pcb.delete_tracks` accepts.
 
 `pcb.unroute_connection` takes `board`, `expected_revision`, and `from` and `to`
 addresses such as `{"footprint":"footprint-7","pad":"2"}`. Pick `from` on the
@@ -179,7 +183,7 @@ the reply always fits the live editor's limit; merge fewer tracks at a time.
 
 `pcb.add_via` places one standalone through via from `at`, with optional `via_diameter_nm` and
 `via_drill_nm`, in one undo step, refusing a second via at the same position, a pad
-that would join two nets, or a via inside a footprint rule area that forbids vias. `pcb.move_tracks` moves `tracks` and/or `vias` by `dx_nm` and
+that would join two nets, or a via inside a footprint rule area that forbids vias. Its result adds the new via's UUID as `via_id`. `pcb.move_tracks` moves `tracks` and/or `vias` by `dx_nm` and
 `dy_nm`, keeping sizes and layers. `pcb.reshape_tracks` sets new `start` and `end` points for each listed `track` at once,
 keeping layers and widths; a collapsed segment is refused. `pcb.set_track_width` gives
 `tracks` one `width_nm`,
