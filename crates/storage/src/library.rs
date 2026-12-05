@@ -605,6 +605,13 @@ fn checkpoint(step: &str, name: &str) -> Result<(), String> {
     }
 }
 
+/// Whether a folder opened for writing is the one this call made: its identity recorded when
+/// made must be known and equal to the opened folder's. An unknown identity on either side is
+/// not a match, so a folder that cannot be identified is never written into.
+fn is_the_folder_made(recorded: Option<&str>, opened: Option<&str>) -> bool {
+    recorded.is_some() && recorded == opened
+}
+
 /// Capture the destination, check that a chosen folder is empty, then write every document
 /// through that handle and its subfolders' handles. A folder this call made is opened through
 /// `parent` and refused unless it still has the identity recorded when it was made. Success
@@ -627,8 +634,11 @@ fn populate(documents: &Documents, destination: &Path, parent: Option<&super::bo
                 .child(&name, false)
                 .map_err(|error| format!("Could not open the new library folder: {error}"))?
                 .ok_or("The new library folder disappeared before it was opened")?;
-            if root.identity().ok() != rollback.root_identity {
-                return Err(format!("{} was replaced before the library was written; nothing was written to it", destination.display()));
+            if !is_the_folder_made(rollback.root_identity.as_deref(), root.identity().ok().as_deref()) {
+                return Err(format!(
+                    "{} was replaced, or could not be identified, before the library was written; nothing was written to it",
+                    destination.display()
+                ));
             }
             root
         }
@@ -961,6 +971,16 @@ mod installation_tests {
         }
         assert!(entries(&destination).is_empty());
         assert!(entries(&moved).is_empty());
+    }
+
+    /// A made folder is written into only when both identities are known and equal; two failed
+    /// identity reads are not a match (#826 review).
+    #[test]
+    fn a_made_folder_needs_a_known_matching_identity() {
+        assert!(is_the_folder_made(Some("1:2"), Some("1:2")));
+        for (recorded, opened) in [(None, None), (Some("1:2"), None), (None, Some("1:2")), (Some("1:2"), Some("1:3"))] {
+            assert!(!is_the_folder_made(recorded, opened), "{recorded:?} {opened:?}");
+        }
     }
 
     /// A subfolder moved out of the library after documents were written into it fails the
