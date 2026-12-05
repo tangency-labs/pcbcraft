@@ -10,11 +10,16 @@ Address the pads in one of two ways:
 - `pads`: a list of `{"footprint":"footprint-7","pad":"2"}` addresses, handled
   in order.
 - `footprint`: every pad of that footprint whose net has a zone on an inner
-  copper layer, in the footprint's pad order. Add `nets` (a list of net names)
-  to take only the pads on those nets instead.
+  copper layer, in the footprint's pad order. Its other pads (no copper land,
+  no single net, or no inner-layer zone on their net) are skipped and not
+  listed in the reply. Add `nets` (a list of net names) to take only the pads
+  on those nets instead; those pads are then reported, refused or fanned, like
+  listed pads.
 
 A pad qualifies when it has a single persistent net and that net has a zone
-outline on an inner copper layer. The via uses the net class's via size, or the
+outline on an inner copper layer. A pad already joined to its plane only through
+a pour (zone fill) is not treated as connected: it still gets its own stub and
+via, because `already_connected` looks only at tracks, vias and pads. The via uses the net class's via size, or the
 board's routing preference, unless `via_diameter_nm` and `via_drill_nm` are
 given; the stub width works the same way with `width_nm`.
 
@@ -22,7 +27,7 @@ given; the stub width works the same way with `width_nm`.
 
 The first candidate sits just clear of the pad: the via edge is one clearance
 from the pad edge. Further candidates step out by 0.05 mm, up to `max_reach_nm`
-past the first one (1 mm by default). Centres are rounded to 1 µm.
+past the first one (1 mm by default, at most 5 mm). Centres are rounded to 1 µm.
 
 `direction` chooses the directions to try:
 
@@ -40,10 +45,13 @@ order is fixed, so the same board and request always give the same result.
 
 Each candidate is checked in this order, and the first spot that passes is used:
 
-1. The via is inside the Board Outline and at least the edge clearance from it.
-2. The via centre is inside a zone outline of the pad's net on an inner layer.
-3. The via and stub stay out of footprint rule areas that forbid vias or tracks.
-4. The via (on every copper layer) and the stub (on the pad's layer) keep the
+1. The stub touches the pad's own copper, so a pad whose land does not cover
+   its centre is not left with a disconnected stub.
+2. The via, then the stub, is inside the Board Outline and at least the edge
+   clearance from it; a stub may not cross a cut-out.
+3. The via centre is inside a zone outline of the pad's net on an inner layer.
+4. The via and stub stay out of footprint rule areas that forbid vias or tracks.
+5. The via (on every copper layer) and the stub (on the pad's layer) keep the
    clearance from other nets' pads, tracks, vias and holes, including stubs and
    vias planned earlier in the same request.
 
@@ -62,13 +70,20 @@ disabled:
   `via` (`at`, `diameter_nm`, `drill_nm`) and `stub` (`layer`, `start`, `end`,
   `width_nm`). When the edit is applied, each row also has `via_id` and
   `track_ids`.
-- `refused`: one row per pad that was not fanned out, with `pad`, `reason` and
-  `message`. Reasons are `no_copper`, `through_hole`, `no_net`, `no_plane`,
-  `already_connected` (the pad already reaches a via or a through-hole pad
-  through copper), `net_class` (its net-class sizes conflict) and
-  `no_free_spot`. A `no_free_spot` row has `blocked`: the `rule`, the
-  `other_object`, the candidate `at` and, for spacing rules, `required_nm` and
-  `actual_nm`, all for the first candidate tried.
+- `refused`: one row per pad that was not fanned out, with `pad`, `net` and
+  `net_id` (null when the pad has none), `reason` and `message`. Reasons are
+  `no_copper`, `through_hole`, `no_net`, `no_plane` (the net has no zone on an
+  inner copper layer), `already_connected` (before the request, the pad already reaches a via or a
+  through-hole pad through tracks, vias or pads; stubs and vias planned by the
+  same request do not count), `net_class` (its net-class
+  sizes conflict), `plane_out_of_reach` (the net has an inner-layer zone, but no
+  candidate within `max_reach_nm` lies inside it) and `no_free_spot`. When at
+  least one candidate was tested, a `no_free_spot` row has `blocked` (it is
+  absent when no direction applies, such as `outward` for a pad at the
+  footprint origin): the `rule`, the `other_object`, the
+  candidate `at` and, for spacing rules, `required_nm` and `actual_nm`. It
+  describes only the first candidate tried, the nearest spot in the first
+  direction; later candidates may have been blocked by other objects or rules.
 - `applied`, `dry_run` and `all_or_nothing`.
 
 Refused pads do not stop the others. With `all_or_nothing: true`, any refused

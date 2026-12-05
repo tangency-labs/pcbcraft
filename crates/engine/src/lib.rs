@@ -208,6 +208,8 @@ enum ParamKind {
     FanoutDirection,
     /// Net names that select a footprint's pads for fan-out.
     FanoutNets,
+    /// How far past the minimum gap a fan-out via may move from its pad.
+    FanoutReach,
     Coordinate,
     Displacement,
     Revision,
@@ -569,6 +571,7 @@ impl ParamKind {
             Self::FanoutPads => board::track::fanout::pads_schema(),
             Self::FanoutDirection => board::track::fanout::direction_schema(),
             Self::FanoutNets => board::track::fanout::nets_schema(),
+            Self::FanoutReach => board::track::fanout::reach_schema(),
             Self::SymbolDefinition => json!({"type":"string","minLength":1,"maxLength":64}),
             Self::Displacement => json!({"type": "integer", "minimum": -2 * MAX_CENTER_NM, "maximum": 2 * MAX_CENTER_NM}),
             Self::Coordinate => json!({"type": "integer", "minimum": -MAX_CENTER_NM, "maximum": MAX_CENTER_NM}),
@@ -1060,6 +1063,7 @@ impl ParamKind {
             Self::FanoutPads => board::track::fanout::validate_pads(value),
             Self::FanoutDirection => board::track::fanout::validate_direction(value),
             Self::FanoutNets => board::track::fanout::validate_nets(value),
+            Self::FanoutReach => board::track::fanout::validate_reach(value),
             Self::NetLabelStyle if serde_json::from_value::<net_labels::Style>(value.clone()).is_ok() => Ok(()),
             Self::PasteLabelStyle if matches!(value.as_str(), Some("local" | "global")) => Ok(()),
             Self::NetLabelId if value.as_str().and_then(|id| schematic::wiring::parse_id(id, "net-label-")).is_some() => Ok(()),
@@ -3288,8 +3292,8 @@ const CATALOG: &[Command] = &[
             Param {
                 name: "max_reach_nm",
                 required: false,
-                summary: "Farthest extra distance past the minimum gap to try, default 1000000",
-                kind: ParamKind::RuleLength,
+                summary: "Farthest extra distance past the minimum gap to try, 0 to 5000000, default 1000000",
+                kind: ParamKind::FanoutReach,
             },
             Param { name: "width_nm", required: false, summary: "Stub width; default from the net class or the board", kind: ParamKind::TrackWidth },
             Param {

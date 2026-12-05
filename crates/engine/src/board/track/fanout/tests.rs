@@ -212,3 +212,75 @@ fn candidate_directions_are_deterministic() {
     assert_eq!(directions(Direction::Auto, origin, origin).len(), 8);
     assert!(directions(Direction::Outward, origin, origin).is_empty());
 }
+
+/// A net whose only plane lies far from its pads is refused as `plane_out_of_reach` in both
+/// pad-list and footprint mode, and every refused row names the pad's net and net ID.
+#[test]
+fn a_distant_plane_is_out_of_reach_in_both_modes() {
+    let (mut s, footprints) = decoupling_board();
+    let b = board(&s);
+    let inner = copper(&s)[1];
+    let gnd = view(&s).zones().iter().find(|zone| zone.layer == inner).unwrap().id;
+    run(&mut s, crate::board::zones::DELETE_ZONES, json!({"zones":[gnd]}));
+    let corner = json!([{"x_nm":7_000_000,"y_nm":7_000_000},{"x_nm":9_000_000,"y_nm":7_000_000},{"x_nm":9_000_000,"y_nm":9_000_000},{"x_nm":7_000_000,"y_nm":9_000_000}]);
+    let target = net_target(&s, "GND");
+    run(&mut s, ADD_ZONE, json!({"layer":inner,"target":target,"points":corner}));
+    let gnd_id =
+        s.project().unwrap().inspect_net_registry().unwrap()["nets"].as_array().unwrap().iter().find(|row| row["name"] == "GND").unwrap()["id"]
+            .clone();
+
+    let listed = run(&mut s, FANOUT_PADS, json!({"board":b,"pads":[{"footprint":footprints[0],"pad":"2"}],"dry_run":true}));
+    let row = &listed["fanout"]["refused"][0];
+    assert_eq!((row["reason"].as_str(), row["net"].as_str()), (Some("plane_out_of_reach"), Some("GND")), "{listed}");
+    assert_eq!(row["net_id"], gnd_id);
+    assert!(row.get("blocked").is_none());
+
+    let whole = run(&mut s, FANOUT_PADS, json!({"board":b,"footprint":footprints[0],"dry_run":true}));
+    let report = &whole["fanout"];
+    assert_eq!(report["refused"].as_array().unwrap().len(), 1, "{whole}");
+    assert_eq!(report["refused"][0]["reason"], "plane_out_of_reach");
+    assert_eq!(report["refused"][0]["pad"], json!({"footprint":footprints[0],"pad":"2"}));
+    assert_eq!(report["fanned"][0]["net"], "3V3");
+}
+
+/// Two GND pads already joined by a track, with no via on that island, are both fanned out in
+/// one all_or_nothing request: a connection planned by the request does not refuse a later pad.
+#[test]
+fn pads_sharing_an_island_both_fan_out_with_all_or_nothing() {
+    let (mut s, footprints) = decoupling_board();
+    let b = board(&s);
+    let (a, c) = (pad_center(&s, &footprints[0], "2"), pad_center(&s, &footprints[1], "2"));
+    let up = |p: Point| json!({"x_nm":p.x_nm,"y_nm":p.y_nm - 1_500_000});
+    let top = copper(&s)[0];
+    run(&mut s, crate::ADD_TRACKS, json!({"layer":top,"width_nm":250_000,"points":[a, up(a), up(c), c]}));
+    let pads = json!([{"footprint":footprints[0],"pad":"2"},{"footprint":footprints[1],"pad":"2"}]);
+    let reply = run(&mut s, FANOUT_PADS, json!({"board":b,"pads":pads,"direction":"right","all_or_nothing":true}));
+    let report = &reply["fanout"];
+    assert_eq!((report["applied"].clone(), report["refused"].clone()), (json!(true), json!([])), "{reply}");
+    assert_eq!(report["fanned"].as_array().unwrap().len(), 2);
+}
+
+/// A board cut-out between the pad and every via spot that clears it blocks the stub, not just
+/// the via: the pad is refused instead of getting a stub across the slot.
+#[test]
+fn a_stub_may_not_cross_a_board_cut_out() {
+    let (mut s, footprints) = decoupling_board();
+    let b = board(&s);
+    let pad = pad_center(&s, &footprints[0], "2");
+    let outline = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let (x0, x1) = (pad.x_nm + 500_000, pad.x_nm + 600_000);
+    let slot = json!([{"x_nm":x0,"y_nm":-1_000_000},{"x_nm":x1,"y_nm":-1_000_000},{"x_nm":x1,"y_nm":1_000_000},{"x_nm":x0,"y_nm":1_000_000}]);
+    run(&mut s, ADD_DRAWING, json!({"layer":outline,"points":slot,"closed":true}));
+    let reply = run(&mut s, FANOUT_PADS, json!({"board":b,"pads":[{"footprint":footprints[0],"pad":"2"}],"direction":"right","dry_run":true}));
+    let report = &reply["fanout"];
+    assert_eq!(report["fanned"], json!([]), "{reply}");
+    assert_eq!(report["refused"][0]["reason"], "no_free_spot");
+}
+
+/// The net filter counts characters, as its schema does: 256 three-byte characters pass and
+/// 257 are refused.
+#[test]
+fn net_filter_length_counts_characters() {
+    assert!(validate_nets(&json!(["界".repeat(256)])).is_ok());
+    assert!(validate_nets(&json!(["界".repeat(257)])).is_err());
+}

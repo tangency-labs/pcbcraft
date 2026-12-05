@@ -28,6 +28,9 @@ pub const MAX_NET_FILTER: usize = 64;
 const STEP_NM: i64 = 50_000;
 /// Default farthest via edge from the pad edge, beyond the minimum clearance gap.
 pub const DEFAULT_REACH_NM: i64 = 1_000_000;
+/// Largest accepted reach, 5 mm: at most 101 candidates per direction, so one request's
+/// planning work stays bounded by the pad count.
+pub const MAX_REACH_NM: i64 = 5_000_000;
 /// Candidate via centers are rounded to this grid so reports and saved files stay tidy.
 const GRID_NM: i64 = 1_000;
 
@@ -81,6 +84,16 @@ pub(crate) fn nets_schema() -> Value {
     json!({"type":"array","minItems":1,"maxItems":MAX_NET_FILTER,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":256}})
 }
 
+/// Describe the reach limit for command clients.
+pub(crate) fn reach_schema() -> Value {
+    json!({"type":"integer","minimum":0,"maximum":MAX_REACH_NM,"default":DEFAULT_REACH_NM})
+}
+
+/// Accept a whole number of nanometres from 0 to [`MAX_REACH_NM`].
+pub(crate) fn validate_reach(value: &Value) -> Result<(), &'static str> {
+    if value.as_i64().is_some_and(|reach| (0..=MAX_REACH_NM).contains(&reach)) { Ok(()) } else { Err("must be a length from 0 to 5000000 nm") }
+}
+
 /// Accept 1 to [`MAX_PADS`] strict pad addresses.
 pub(crate) fn validate_pads(value: &Value) -> Result<(), &'static str> {
     match value.as_array() {
@@ -94,13 +107,14 @@ pub(crate) fn validate_direction(value: &Value) -> Result<(), &'static str> {
     value.as_str().and_then(Direction::parse).map(drop).ok_or("must be auto, outward, left, right, up or down")
 }
 
-/// Accept 1 to [`MAX_NET_FILTER`] distinct non-empty net names.
+/// Accept 1 to [`MAX_NET_FILTER`] distinct net names of 1 to 256 characters (not bytes), as the
+/// published schema counts them.
 pub(crate) fn validate_nets(value: &Value) -> Result<(), &'static str> {
     let names: Option<Vec<&str>> = value.as_array().and_then(|names| names.iter().map(Value::as_str).collect());
     match names {
         Some(names)
             if (1..=MAX_NET_FILTER).contains(&names.len())
-                && names.iter().all(|name| (1..=256).contains(&name.len()))
+                && names.iter().all(|name| (1..=256).contains(&name.chars().count()))
                 && names.iter().collect::<BTreeSet<_>>().len() == names.len() =>
         {
             Ok(())
@@ -234,7 +248,9 @@ struct Planner<'q> {
     memberships: BTreeMap<usize, Option<Uuid>>,
     /// Pad clearance objects by `footprint-N:pad` name, in query order.
     pads: BTreeMap<String, Vec<usize>>,
-    /// Islands that already hold a via or a pad spanning several copper layers.
+    /// Islands that already held a via or a pad spanning several copper layers before this
+    /// request. Fan-outs planned by the request are not added, so a pad sharing an island with an
+    /// earlier pad of the same request is still fanned out rather than refused.
     reached: BTreeSet<usize>,
     values: super::super::rules::Values,
 }
@@ -293,7 +309,19 @@ impl<'q> Planner<'q> {
             .is_some_and(|net| self.planes.iter().any(|(plane, _)| *plane == net))
     }
 
+    /// The pad's net display name and persistent net ID for a report row, each `None` when the
+    /// pad has no copper land in the query or no single persistent net.
+    fn net_identity(&self, footprint: &str, pad: &str) -> (Option<String>, Option<Uuid>) {
+        match self.pads.get(&format!("{footprint}:{pad}")).and_then(|objects| objects.first()) {
+            Some(&index) => (self.query.objects()[index].net.clone(), self.pad_net(index)),
+            None => (None, None),
+        }
+    }
+
     /// Plan one pad: refuse it with a reason, or stage its stub and via for later pads to see.
+    /// When candidates were tried but no candidate centre lies inside any inner-layer zone of the
+    /// pad's net, the refusal is `plane_out_of_reach`; otherwise a fully blocked pad is
+    /// `no_free_spot` with the first candidate's blocker.
     fn plan(&mut self, view: BoardView<'_>, request: &Request, footprint: &str, number: &str) -> Result<Result<Fanned, Value>, CommandError> {
         let refuse = |reason: &str, message: String| Ok(Err(json!({"reason":reason,"message":message})));
         let name = format!("{footprint}:{number}");
@@ -343,6 +371,9 @@ impl<'q> Planner<'q> {
         let gap = hard.clearance_nm.max(self.values.clearance_nm);
         let footprint_at = view.footprint(footprint).map_or(center, |placed| placed.position);
         let mut first_block = None;
+        // Whether any candidate was tried, and whether any centre lay inside a plane of the
+        // net, whatever else blocked it.
+        let (mut tried, mut plane_in_reach) = (false, false);
         for direction in directions(request.direction, center, footprint_at) {
             let unit = unit(direction);
             let extent = [[bounds[0], bounds[1]], [bounds[2], bounds[1]], [bounds[2], bounds[3]], [bounds[0], bounds[3]]]
@@ -355,6 +386,8 @@ impl<'q> Planner<'q> {
                 let distance = start + offset as f64;
                 let at = Point { x_nm: grid(center.x_nm as f64 + unit[0] * distance), y_nm: grid(center.y_nm as f64 + unit[1] * distance) };
                 offset += STEP_NM;
+                tried = true;
+                plane_in_reach |= planes.iter().any(|&zone| view.zones()[zone].contains(at));
                 let via_contour = Contour::capsule(at, at, diameter_nm as f64 / 2.);
                 let stub_contour = Contour::segment(center, at, width_nm)?;
                 let block = self.check(view, &planes, index, layer, at, &via_contour, &stub_contour, hard.edge_clearance_nm)?;
@@ -367,9 +400,14 @@ impl<'q> Planner<'q> {
                 let stub = Track { id: crate::fresh_id()?, locked: false, layer, width_nm, start: center, end: at };
                 self.overlay.add(via.id, via_contour, self.copper.clone(), Some(index))?;
                 self.overlay.add(stub.id, stub_contour, vec![layer], Some(index))?;
-                self.reached.insert(self.query.objects()[index].island);
                 return Ok(Ok(Fanned { pad: (footprint.to_owned(), number.to_owned()), net: pad_net_name, net_id: net, direction, via, stub }));
             }
+        }
+        if tried && !plane_in_reach {
+            return refuse(
+                "plane_out_of_reach",
+                format!("{name} is on a net whose inner-layer zones do not cover any via spot within reach of the pad"),
+            );
         }
         let mut refusal = json!({"reason":"no_free_spot","message":format!("no via spot within reach of {name} clears copper, rule areas, the board edge and stays on its plane")});
         if let Some(block) = first_block {
@@ -378,8 +416,10 @@ impl<'q> Planner<'q> {
         Ok(Err(refusal))
     }
 
-    /// Check one candidate spot. Return the first rule it breaks, in a fixed order: board
-    /// outline and edge clearance, plane coverage, rule areas, then copper for the via and stub.
+    /// Check one candidate spot. Return the first rule it breaks, in a fixed order: the stub
+    /// must touch the pad's own copper, the via and then the stub must stay inside the Board
+    /// Outline with edge clearance, the via centre must be on a plane of the net, then rule
+    /// areas, then copper for the via and stub.
     #[allow(clippy::too_many_arguments)]
     fn check(
         &self,
@@ -393,18 +433,24 @@ impl<'q> Planner<'q> {
         edge_clearance_nm: i64,
     ) -> Result<Option<Block>, CommandError> {
         let block = |rule, other: String, required_nm, actual_nm| Ok(Some(Block { rule, other, required_nm, actual_nm, at }));
-        let outside = !self.outline.contains(via);
-        if let Some((drawing, actual, crosses)) = self.outline.blocking_edge(via, outside)
-            && (outside || crosses || actual < edge_clearance_nm as f64)
-        {
-            let rule = if outside {
-                "outside_board_outline"
-            } else if crosses {
-                "board_edge_crossing"
-            } else {
-                "board_edge_clearance"
-            };
-            return block(rule, drawing.to_string(), Some(edge_clearance_nm), Some(actual));
+        let source = &self.query.objects()[pad];
+        if !stub.touches(&source.contour) {
+            return block("stub_misses_pad", source.name.clone(), None, None);
+        }
+        for copper in [via, stub] {
+            let outside = !self.outline.contains(copper);
+            if let Some((drawing, actual, crosses)) = self.outline.blocking_edge(copper, outside)
+                && (outside || crosses || actual < edge_clearance_nm as f64)
+            {
+                let rule = if outside {
+                    "outside_board_outline"
+                } else if crosses {
+                    "board_edge_crossing"
+                } else {
+                    "board_edge_clearance"
+                };
+                return block(rule, drawing.to_string(), Some(edge_clearance_nm), Some(actual));
+            }
         }
         if let Some(&zone) = planes.first()
             && !planes.iter().any(|&zone| view.zones()[zone].contains(at))
@@ -513,7 +559,10 @@ pub(super) fn prepare(project: &Project, target: BoardTarget, query: &ClearanceQ
         match planner.plan(view, &request, footprint, number)? {
             Ok(done) => fanned.push(done),
             Err(mut refusal) => {
+                let (net, net_id) = planner.net_identity(footprint, number);
                 refusal["pad"] = json!({"footprint":footprint,"pad":number});
+                refusal["net"] = json!(net);
+                refusal["net_id"] = json!(net_id);
                 refused.push(refusal);
             }
         }

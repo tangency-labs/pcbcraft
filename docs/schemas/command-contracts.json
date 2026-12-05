@@ -6108,7 +6108,8 @@
             "type": "string"
           },
           "max_reach_nm": {
-            "maximum": 987300000,
+            "default": 1000000,
+            "maximum": 5000000,
             "minimum": 0,
             "type": "integer"
           },
