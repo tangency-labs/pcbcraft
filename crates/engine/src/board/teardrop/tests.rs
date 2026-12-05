@@ -504,6 +504,14 @@ mod regeneration {
     fn zone_via_touching_copper_on_a_teardrop_board_needs_an_explicit_target() {
         let (mut session, intent) = checked_site();
         let layer = intent.derive(view(&session)).unwrap().layer;
+        // Zone edits refuse active teardrops, so author the zone and its copper first and then
+        // reopen the saved board with the same teardrop, as a loaded document would hold it.
+        session
+            .apply(
+                EDIT_TEARDROPS,
+                &json!({"board":intent.board.board,"expected_revision":session.revision(),"edits":{"add":[],"remove":[intent.id]}}),
+            )
+            .unwrap();
         let anchor = session.project().unwrap().inspect_net_registry().unwrap()["nets"][0]["anchor"].clone();
         let target = json!({"kind":"derived","anchor":anchor});
         let corners = [point(7_000_000, 27_000_000), point(13_000_000, 27_000_000), point(13_000_000, 33_000_000), point(7_000_000, 33_000_000)];
@@ -518,6 +526,12 @@ mod regeneration {
                     "expected_revision":session.revision()}),
             )
             .unwrap();
+        let mut project = session.project().unwrap().clone();
+        std::sync::Arc::make_mut(&mut project.board).teardrops = vec![Record::from(intent)];
+        let saved = encode_documents(std::sync::Arc::new(project)).unwrap();
+        session.open_snapshot(crate::persistence::decode_documents(&saved).unwrap());
+        assert_eq!(view(&session).teardrops(), &[Record::from(intent)]);
+        assert_eq!(view(&session).zones().len(), 1);
         let via_at = |session: &Session, at: Point| view(session).vias().iter().find(|via| via.at == at).cloned();
         let sized = |at: Point, revision: u64| json!({"at":at,"via_diameter_nm":500_000,"via_drill_nm":300_000,"expected_revision":revision});
 
