@@ -406,6 +406,11 @@ pub(crate) struct ZoneValidationSteps {
     area: i128,
     rows: ZoneValidation,
 }
+#[cfg(test)]
+thread_local! {
+    /// Walks of every zone by [`ZoneValidationSteps::total`] on this test thread.
+    pub(crate) static ZONE_TOTAL_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 impl ZoneValidationSteps {
     /// Start before checking board-wide limits and the first zone.
     pub(crate) fn new() -> Self {
@@ -413,6 +418,8 @@ impl ZoneValidationSteps {
     }
     /// Work units required to validate every zone on the board (zero when no zones exist).
     pub(crate) fn total(project: &Project) -> usize {
+        #[cfg(test)]
+        ZONE_TOTAL_WALKS.set(ZONE_TOTAL_WALKS.get() + 1);
         project.board.zones.iter().fold(0usize, |acc, zone| acc.saturating_add(zone_validation_units(zone)))
     }
     /// Advance at most `budget` zone-validation units, decrementing it by the units completed.

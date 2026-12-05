@@ -255,6 +255,27 @@ impl Index {
             self.spanning.insert(aabb, position);
         }
     }
+
+    /// Free at most `budget` arena nodes or emptied layer trees, returning the unused budget.
+    /// Each node owns one entry list, so a freed node is one deallocation. A live cursor is
+    /// invalidated, since a released tree is no longer searchable.
+    pub(in crate::board) fn release(&mut self, mut budget: usize) -> usize {
+        self.version = self.version.wrapping_add(1);
+        self.spanning.root = None;
+        while budget > 0 {
+            if self.spanning.nodes.pop().is_some() {
+                budget -= 1;
+                continue;
+            }
+            let Some(mut tree) = self.single.first_entry() else { break };
+            tree.get_mut().root = None;
+            if tree.get_mut().nodes.pop().is_none() {
+                tree.remove();
+            }
+            budget -= 1;
+        }
+        budget
+    }
 }
 
 pub(in crate::board) enum Hit {

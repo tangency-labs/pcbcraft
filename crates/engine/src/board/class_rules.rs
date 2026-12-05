@@ -328,6 +328,15 @@ impl NetRules {
         self.clearances.values().copied().fold(self.baseline.values.clearance_nm, net_classes::pair_clearance)
     }
 
+    /// Free at most `budget` captured memberships, returning the unused budget. A long-running
+    /// job calls this after its last query, so finishing it releases no whole table at once.
+    pub(super) fn release(&mut self, mut budget: usize) -> usize {
+        while budget > 0 && (self.by_membership.pop_first().is_some() || self.clearances.pop_first().is_some()) {
+            budget -= 1;
+        }
+        budget
+    }
+
     /// Class sources follow stable terminal membership, including unions on conflicting copper
     /// islands. Unknown copper has no invented class or persistent net identity.
     fn ids(&self, members: &[usize]) -> Vec<Uuid> {

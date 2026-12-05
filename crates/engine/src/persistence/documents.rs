@@ -3227,6 +3227,9 @@ pub(crate) struct BoardSizeCheck {
     last_assignment: Option<u64>,
     first: bool,
     completed: usize,
+    /// Zone-validation units of the checked board, counted at the first poll. The check is stepped
+    /// and polled against one project, so later polls reuse it instead of walking every zone.
+    zone_units: std::sync::OnceLock<usize>,
 }
 
 impl BoardSizeCheck {
@@ -3250,6 +3253,7 @@ impl BoardSizeCheck {
             last_assignment: None,
             first: true,
             completed: 0,
+            zone_units: std::sync::OnceLock::new(),
         }
     }
 
@@ -3263,7 +3267,8 @@ impl BoardSizeCheck {
     /// the [`BoardChecks`] identity-set and pad-stack definition releases, the accepted baseline
     /// and the test-point scan in [`BoardRows`]: these start from lower bounds and grow while they
     /// are stepped, so `total` never decreases and equals `completed` once the check is done. No
-    /// poll scans a baseline.
+    /// poll scans a baseline, and only the first poll walks the zones (at most
+    /// [`crate::board::zones::MAX_ZONES`] zones and their hole rings); every other term is a list length.
     pub(crate) fn progress(&self, project: &Project) -> (usize, usize) {
         if self.phase == SIZE_DONE {
             return (self.completed, self.completed);
@@ -3280,7 +3285,8 @@ impl BoardSizeCheck {
             Some(baseline) => baseline_steps_lower_bound(baseline).max(self.baseline_steps.saturating_add(1)),
         };
         let rows = if self.phase > SIZE_ROWS { self.rows_steps } else { BoardRows::steps_lower_bound(board).max(self.rows_steps.saturating_add(1)) };
-        let total = crate::board::zones::ZoneValidationSteps::total(project)
+        let zones = *self.zone_units.get_or_init(|| crate::board::zones::ZoneValidationSteps::total(project));
+        let total = zones
             .saturating_add(checks)
             .saturating_add(BoardHeaderSteps::steps(project))
             .saturating_add(baseline)

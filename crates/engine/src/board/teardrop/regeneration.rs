@@ -30,8 +30,13 @@ pub(super) struct Work {
     pub visited: usize,
     pub checked: usize,
     pub kept: usize,
+    pub released: usize,
     pub swapped: bool,
 }
+
+/// Working-state entries (index nodes, attachment sites, outline paths, net rules and contact
+/// geometry) freed by one release unit, the same bound as a probe unit's node visits.
+const RELEASE_PER_UNIT: usize = 16;
 
 #[cfg(test)]
 thread_local! { static WORK: std::cell::RefCell<Work> = Default::default(); }
@@ -61,6 +66,8 @@ pub(in crate::board) struct Regeneration {
     project: Project,
     source: Source,
     geometry: Arc<BoardGeometry>,
+    /// The contact geometry's item count, fixed before its tables are released.
+    items: usize,
     records: usize,
     derive_next: usize,
     sites: BTreeSet<(Uuid, Uuid)>,
@@ -77,6 +84,8 @@ pub(in crate::board) struct Regeneration {
     check_next: usize,
     probe: Option<Probe>,
     edge: Option<MoveEdge>,
+    /// Release units that freed working state after the last check.
+    released: usize,
 }
 
 impl Regeneration {
@@ -88,6 +97,7 @@ impl Regeneration {
         Self {
             project,
             source,
+            items: geometry.items.len(),
             geometry,
             records,
             derive_next: 0,
@@ -104,19 +114,22 @@ impl Regeneration {
             check_next: 0,
             probe: None,
             edge: None,
+            released: 0,
         }
     }
 
     /// Count completed records and keep progress monotone while a local probe is in flight.
+    /// Release units are counted as they run, with one more unit outstanding until the swap.
     pub(in crate::board) fn progress(&self) -> (usize, usize) {
-        let total = self.records.saturating_mul(2).saturating_add(self.geometry.items.len()).saturating_add(2);
+        let total = self.records.saturating_mul(2).saturating_add(self.items).saturating_add(2).saturating_add(self.released);
         let pruned = self.derive_next.saturating_sub(self.retained.len());
         let completed = self
             .derive_next
             .saturating_add(self.indexed)
             .saturating_add(usize::from(self.outline.is_some()))
             .saturating_add(self.check_next)
-            .saturating_add(pruned);
+            .saturating_add(pruned)
+            .saturating_add(self.released);
         (completed.min(total), total)
     }
 
@@ -140,7 +153,33 @@ impl Regeneration {
         Ok(false)
     }
 
-    /// A unit derives or indexes one item, or visits at most 16 probe nodes/decisions.
+    /// Free at most [`RELEASE_PER_UNIT`] working-state entries. Returns true once nothing is
+    /// left to free, so the final unit's drop is one deallocation per emptied container plus
+    /// the contact geometry's query index (one group per copper layer and one spanning group).
+    fn release_unit(&mut self) -> bool {
+        let mut left = self.index.release(RELEASE_PER_UNIT);
+        while left > 0 && self.sites.pop_first().is_some() {
+            left -= 1;
+        }
+        if let Some(outline) = &mut self.outline {
+            while left > 0 && outline.polygons.pop().is_some() {
+                left -= 1;
+            }
+        }
+        if let Some(rules) = &mut self.rules {
+            left = rules.release(left);
+        }
+        // A shared geometry is only a reference count here; its owner releases its tables.
+        if let Some(geometry) = Arc::get_mut(&mut self.geometry) {
+            left = geometry.release(left);
+        }
+        #[cfg(test)]
+        WORK.with_borrow_mut(|work| work.released += RELEASE_PER_UNIT - left);
+        left > 0
+    }
+
+    /// A unit derives or indexes one item, visits at most 16 probe nodes/decisions, or frees at
+    /// most [`RELEASE_PER_UNIT`] working-state entries after the last check.
     fn unit(&mut self) -> Result<bool, CommandError> {
         let board = self.project.board_view(self.source.target).ok_or_else(|| CommandError::NotFound("board is unavailable".into()))?;
         if self.derive_next < self.records {
@@ -165,6 +204,12 @@ impl Regeneration {
             return Ok(false);
         }
         if self.retained.is_empty() || self.check_next == self.retained.len() {
+            // Free the index, attachment sites and contact tables in bounded units first, so the
+            // completing unit and `finish` release no whole structure at once.
+            if !self.release_unit() {
+                self.released += 1;
+                return Ok(false);
+            }
             if self.kept.len() != self.records {
                 // The candidate board is already an owned copper edit; no clearance query holds a clone.
                 Arc::make_mut(&mut self.project.board).teardrops = std::mem::take(&mut self.kept);
@@ -351,7 +396,8 @@ impl Regeneration {
         Ok(())
     }
 
-    /// Consume the validated candidate project only after the final unit completes.
+    /// Consume the validated candidate project only after the final unit completes. The working
+    /// state was already released in bounded units, so this drops emptied containers only.
     pub(in crate::board) fn finish(self) -> Project {
         self.project
     }

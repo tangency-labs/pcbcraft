@@ -496,6 +496,51 @@ mod regeneration {
         session.apply(ADD_VIA, &json!({"at":point(5_000_000,20_000_000),"expected_revision":session.revision()})).unwrap();
     }
 
+    /// On a board with an unrelated teardrop, a via dropped inside a zone onto copper whose net
+    /// cannot be resolved is refused with the `target` hint and nothing changes; it is never saved
+    /// without the zone's net. A via inside the zone that touches no copper still takes the zone's
+    /// net, and an explicit target places the refused via.
+    #[test]
+    fn zone_via_touching_copper_on_a_teardrop_board_needs_an_explicit_target() {
+        let (mut session, intent) = checked_site();
+        let layer = intent.derive(view(&session)).unwrap().layer;
+        let anchor = session.project().unwrap().inspect_net_registry().unwrap()["nets"][0]["anchor"].clone();
+        let target = json!({"kind":"derived","anchor":anchor});
+        let corners = [point(7_000_000, 27_000_000), point(13_000_000, 27_000_000), point(13_000_000, 33_000_000), point(7_000_000, 33_000_000)];
+        session
+            .apply(crate::board::zones::ADD_ZONE, &json!({"layer":layer,"target":target,"points":corners,"expected_revision":session.revision()}))
+            .unwrap();
+        let net = view(&session).zones().last().unwrap().net;
+        session
+            .apply(
+                ADD_TRACKS,
+                &json!({"layer":layer,"width_nm":100_000,"points":[point(9_000_000,30_000_000),point(11_000_000,30_000_000)],
+                    "expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let via_at = |session: &Session, at: Point| view(session).vias().iter().find(|via| via.at == at).cloned();
+        let sized = |at: Point, revision: u64| json!({"at":at,"via_diameter_nm":500_000,"via_drill_nm":300_000,"expected_revision":revision});
+
+        let on_track = point(10_000_000, 30_000_000);
+        let before = session.snapshot().unwrap();
+        let error = session.apply(ADD_VIA, &sized(on_track, session.revision())).unwrap_err().to_string();
+        assert!(error.contains("straight via teardrops"), "{error}");
+        assert!(error.contains("pass `target` to `pcb.add_via`"), "{error}");
+        assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        assert!(via_at(&session, on_track).is_none());
+
+        let clear = point(12_000_000, 32_000_000);
+        session.apply(ADD_VIA, &sized(clear, session.revision())).unwrap();
+        assert_eq!(via_at(&session, clear).unwrap().net_assignment.map(|address| address.net), Some(net));
+        assert_eq!(view(&session).teardrops(), &[Record::from(intent)]);
+
+        let mut explicit = sized(on_track, session.revision());
+        explicit["target"] = target;
+        session.apply(ADD_VIA, &explicit).unwrap();
+        assert_eq!(via_at(&session, on_track).unwrap().net_assignment.map(|address| address.net), Some(net));
+        assert_eq!(view(&session).teardrops(), &[Record::from(intent)]);
+    }
+
     /// Regenerating many saved teardrops honors small step budgets across both derivation and
     /// clearance checks; dropping the job mid-pass leaves project, revision and Undo unchanged.
     #[test]
@@ -643,8 +688,9 @@ mod regeneration {
     }
 
     /// At the 8,192-teardrop cap, neither the final regeneration transition nor the final
-    /// completion step re-derives teardrops or performs an unbudgeted whole-board encode count;
-    /// mid-pass cancellation leaves project, revision and Undo unchanged.
+    /// completion step re-derives teardrops or performs an unbudgeted whole-board encode count.
+    /// The spatial index, attachment sites and contact tables are freed at most 16 entries per
+    /// unit before the swap; mid-pass cancellation leaves project, revision and Undo unchanged.
     #[test]
     fn regeneration_final_step_is_bounded_at_max_intents_and_cancel_leaves_session_unchanged() {
         use crate::board::teardrop::regeneration::take_work;
@@ -772,6 +818,7 @@ mod regeneration {
         let mut visited = 0usize;
         let mut checked = 0usize;
         let mut kept = 0usize;
+        let mut released = 0usize;
         let _ = take_work();
         for _ in 0..1_000_000 {
             let progress = job.progress();
@@ -794,8 +841,9 @@ mod regeneration {
             visited += work.visited;
             checked += work.checked;
             kept += work.kept;
+            released += work.released;
             assert!(derives + work.indexed <= budget);
-            assert!(work.visited + work.checked <= budget * 16);
+            assert!(work.visited + work.checked + work.released <= budget * 16);
             assert!(work.kept <= derives && !work.swapped);
             assert!(!done);
             assert_eq!(records, 0);
@@ -818,7 +866,9 @@ mod regeneration {
         assert!(indexed >= COUNT * 2);
         assert_eq!(kept, COUNT);
         assert!((COUNT..COUNT * 256).contains(&visited), "sparse index traversal visited {visited} nodes");
-        eprintln!("regeneration_index indexed={indexed} visited={visited} checked={checked} kept={kept}");
+        // The attachment sites alone are COUNT entries; the index nodes and contact tables add more.
+        assert!(released > COUNT, "released {released} working-state entries");
+        eprintln!("regeneration_index indexed={indexed} visited={visited} checked={checked} kept={kept} released={released}");
 
         // First header unit (validated opening, zero teardrop re-derivation).
         let _ = (take_derive_calls(), take_board_record_writes());
@@ -1121,6 +1171,7 @@ mod regeneration {
         let mut steps = 0usize;
         let mut previous_total = 0usize;
         let _ = take_board_record_writes();
+        crate::board::zones::ZONE_TOTAL_WALKS.set(0);
         while !single.step(&committed, 1).unwrap() {
             assert!(take_board_record_writes() <= 1);
             steps += 1;
@@ -1132,6 +1183,8 @@ mod regeneration {
         }
         assert!(take_board_record_writes() <= 1);
         assert!(steps >= header_units);
+        // Polling after every unit walks the zones once, at the first poll, not once per poll.
+        assert_eq!(crate::board::zones::ZONE_TOTAL_WALKS.get(), 1);
         assert_eq!(single.progress(&committed), (total, total));
         assert_eq!(single.byte_count(), saved_board);
 
