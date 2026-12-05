@@ -1,7 +1,11 @@
-//! Base BOM and placement export from Analyze > Reports in both design workspaces. The ZIP is
-//! captured from one engine snapshot and saved through the board output export slot.
-use crate::{PcbApp, board_outputs, editor_view::Workspace};
-use pcbcraft_chrome::workspace::{RibbonTool, ToolIcon};
+//! BOM and placement export from Analyze > Reports in both design workspaces. A board with
+//! assembly variants first asks which build to export, Base by default. The ZIP is captured from
+//! one engine snapshot and saved through the board output export slot.
+use crate::{Dialog, PcbApp, board_outputs, editor_view::Workspace};
+use pcbcraft_chrome::{
+    controls, properties, shell,
+    workspace::{RibbonTool, ToolIcon},
+};
 use pcbcraft_engine::{
     EXPORT_ASSEMBLY,
     board::{assembly::archive_name, view::BoardTarget},
@@ -9,11 +13,11 @@ use pcbcraft_engine::{
 use serde_json::json;
 
 /// The tool's description, which is also its accessible name.
-pub(super) const BOM_DESCRIPTION: &str = "Export the Base BOM and placement files";
+pub(super) const BOM_DESCRIPTION: &str = "Export the BOM and placement files";
 
 impl PcbApp {
     /// The board a BOM describes: the active PCB view's board, otherwise the project's board.
-    fn bom_board(&self) -> Option<BoardTarget> {
+    pub(super) fn bom_board(&self) -> Option<BoardTarget> {
         let active = &self.views.active;
         let shown = (active.workspace == Workspace::Board && active.definition.is_none()).then_some(active.board.target).flatten();
         shown.or_else(|| self.session.project()?.board_target())
@@ -41,15 +45,50 @@ impl PcbApp {
         }
     }
 
-    /// Capture the files and start the save, or show why the board cannot be exported.
-    pub(super) fn export_bom(&mut self, ctx: &egui::Context) {
-        self.message = self.start_bom_export(ctx).err();
+    /// The board's variants as (ID, name), in stored order.
+    fn bom_variants(&self) -> Vec<(String, String)> {
+        let (Some(project), Some(board)) = (self.session.project(), self.bom_board()) else { return Vec::new() };
+        let variants = project.assembly_variants().iter().filter(|variant| variant.board == board.board);
+        variants.map(|variant| (variant.id.to_string(), variant.name.clone())).collect()
     }
 
-    fn start_bom_export(&mut self, ctx: &egui::Context) -> Result<(), String> {
+    /// Ask for the build when the board has variants; otherwise capture Base and start the save,
+    /// or show why the board cannot be exported.
+    pub(super) fn export_bom(&mut self, ctx: &egui::Context) {
+        if self.bom_variants().is_empty() {
+            self.message = self.start_bom_export(ctx, "").err();
+        } else {
+            self.dialog = Dialog::BomExport(String::new());
+        }
+    }
+
+    /// Choose Base (the empty key) or a variant, then export it.
+    pub(super) fn bom_export_dialog(&mut self, ctx: &egui::Context, mut build: String) {
+        let variants = self.bom_variants();
+        let mut options = vec![("", "Base".to_owned())];
+        options.extend(variants.iter().map(|(id, name)| (id.as_str(), name.clone())));
+        let (mut export, mut cancel) = (false, false);
+        let closing = shell::dialog_width(ctx, "bom_export", "Export BOM", 360., |ui| {
+            properties::choice(ui, "Build", "bom_export_build", &mut build, &options);
+            ui.horizontal(|ui| {
+                export = controls::named_button(ui, true, "Export", crate::dialog_target!("bom_export", "export")).clicked();
+                cancel = controls::named_button(ui, true, "Cancel", crate::dialog_target!("bom_export", "cancel")).clicked();
+            });
+        });
+        if export {
+            self.message = self.start_bom_export(ctx, &build).err();
+        } else if !cancel && !closing {
+            self.dialog = Dialog::BomExport(build);
+        }
+    }
+
+    fn start_bom_export(&mut self, ctx: &egui::Context, build: &str) -> Result<(), String> {
         let board = self.bom_board().ok_or("Create a board before exporting the BOM.")?;
-        let archive = self.session.export_assembly_archive(&json!({"board": board.board})).map_err(|error| error.to_string())?;
-        let name = archive_name(&self.session.project().map(|project| project.name.clone()).unwrap_or_default(), None);
+        let variant = self.bom_variants().into_iter().find(|(id, _)| id == build);
+        let params = json!({"board": board.board, "variant": variant.as_ref().map(|(id, _)| id)});
+        let archive = self.session.export_assembly_archive(&params).map_err(|error| error.to_string())?;
+        let project = self.session.project().map(|project| project.name.clone()).unwrap_or_default();
+        let name = archive_name(&project, variant.as_ref().map(|(_, name)| name.as_str()));
         let source = board_outputs::Source { board, opening: self.session.history_root_revision(), kind: board_outputs::Kind::Assembly };
         let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
         self.file_notice = None;

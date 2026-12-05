@@ -45,7 +45,12 @@ fn captured(h: &Harness<'_, PcbApp>) -> (String, Archive) {
 
 /// The live MCP export's files, packed the way the engine packs every output ZIP.
 fn mcp_archive(h: &mut Harness<'_, PcbApp>) -> Archive {
-    let result = command(h, EXPORT_ASSEMBLY, json!({})).unwrap();
+    variant_archive(h, Value::Null)
+}
+
+/// The live MCP export of one variant (null is Base), packed as the BOM tool packs it.
+fn variant_archive(h: &mut Harness<'_, PcbApp>, variant: Value) -> Archive {
+    let result = command(h, EXPORT_ASSEMBLY, json!({"variant": variant})).unwrap();
     let files: Vec<Output> = result["assembly"]["files"]
         .as_array()
         .unwrap()
@@ -126,4 +131,141 @@ fn bom_refusal_is_shown_without_a_save() {
     click(&mut h, crate::assembly_export::BOM_DESCRIPTION);
     assert!(h.state().fabrication_exports.captured.is_none());
     assert!(h.state().message.as_deref().is_some_and(|message| message.contains("Update PCB")), "{:?}", h.state().message);
+}
+
+/// The project's variants, as the engine holds them.
+fn variants(h: &Harness<'_, PcbApp>) -> Vec<pcbcraft_engine::board::assembly::variants::Variant> {
+    h.state().session.project().unwrap().assembly_variants().to_vec()
+}
+
+/// Replace the text of the Variants table's name box.
+fn variant_name(h: &mut Harness<'_, PcbApp>, text: &str) {
+    h.get_by_label("Variant name").click();
+    h.run();
+    h.key_press_modifiers(Modifiers::COMMAND, egui::Key::A);
+    h.get_by_label("Variant name").type_text(text);
+    h.run();
+}
+
+/// The first component's ID and reference.
+fn first_component(h: &Harness<'_, PcbApp>) -> (String, String) {
+    let project = h.state().session.project().unwrap();
+    let part = project.components().next().unwrap();
+    (part.id(), part.reference().to_owned())
+}
+
+/// Analyze > Reports > Variants opens a table that creates, renames and deletes a variant and
+/// sets a part fitted, not fitted or back to Base, each as one undo step, never editing Base.
+#[test]
+fn variants_table_creates_renames_populates_and_deletes() {
+    let mut h = live_harness();
+    let (component, reference) = first_component(&h);
+    click_tab(&mut h, "Analyze");
+    live_click(&mut h, "toolbar:Reports:Variants");
+    assert!(matches!(h.state().dialog, Dialog::Variants(_)), "{:?}", h.state().dialog);
+
+    variant_name(&mut h, "Lite");
+    click(&mut h, "Create variant");
+    assert_eq!(h.state().message, None);
+    let created = variants(&h);
+    assert_eq!(created.len(), 1);
+    assert_eq!(created[0].name, "Lite");
+    assert!(created[0].population.is_empty());
+
+    click(&mut h, &reference);
+    click(&mut h, "Mark not fitted");
+    assert_eq!(variants(&h)[0].population.values().copied().collect::<Vec<_>>(), vec![false]);
+    let base = h.state().session.project().unwrap().components().next().unwrap().metadata.attributes.do_not_populate;
+    assert!(!base, "a variant never edits Base DNP");
+    let inspected = h.state_mut().session.execute(pcbcraft_engine::INSPECT_VARIANTS, &json!({})).unwrap();
+    assert_eq!(inspected["variants"][0]["population"][0]["component"], json!(component));
+
+    click(&mut h, "Mark fitted");
+    assert_eq!(variants(&h)[0].population.values().copied().collect::<Vec<_>>(), vec![true]);
+    click(&mut h, "Follow Base");
+    assert!(variants(&h)[0].population.is_empty());
+
+    variant_name(&mut h, "Lite build");
+    click(&mut h, "Rename variant");
+    assert_eq!(variants(&h)[0].name, "Lite build");
+    h.state_mut().run("edit.undo", &Value::Null);
+    h.run();
+    assert_eq!(variants(&h)[0].name, "Lite", "a rename is one undo step");
+
+    click(&mut h, "Delete variant");
+    assert!(variants(&h).is_empty());
+    live_click(&mut h, "dialog:variants:close");
+    assert!(matches!(h.state().dialog, Dialog::None));
+}
+
+/// With a variant on the board, BOM asks which build to export: Base by default, else the
+/// chosen variant, whose ZIP holds the same files live MCP returns for it.
+#[test]
+fn bom_export_picks_base_or_a_variant() {
+    let mut h = live_harness();
+    let (component, _) = first_component(&h);
+    let base = mcp_archive(&mut h);
+    let id = "00000000-0000-0000-0000-000000000084";
+    for (id_, params) in [
+        (pcbcraft_engine::CREATE_VARIANT, json!({"variant":id,"name":"Lite"})),
+        (pcbcraft_engine::SET_VARIANT_POPULATION, json!({"variant":id,"population":{component.as_str():false}})),
+    ] {
+        let mut params = params;
+        params["expected_revision"] = json!(h.state().session.revision());
+        command(&mut h, id_, params).unwrap();
+    }
+    let lite = variant_archive(&mut h, json!(id));
+    assert_ne!(lite, base);
+
+    click_tab(&mut h, "Analyze");
+    live_click(&mut h, "toolbar:Reports:BOM");
+    assert!(h.state().fabrication_exports.captured.is_none(), "BOM waits for a build choice");
+    live_click(&mut h, "dialog:bom_export:export");
+    let (name, archive) = captured(&h);
+    assert!(name.ends_with("-assembly.zip") && !name.contains("Lite"), "{name}");
+    assert_eq!(archive, base);
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Cancelled)).unwrap();
+    h.run();
+
+    live_click(&mut h, "toolbar:Reports:BOM");
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Build").click();
+    h.run();
+    h.query_all_by_label("Lite").last().unwrap().click();
+    h.run();
+    live_click(&mut h, "dialog:bom_export:export");
+    let (name, archive) = captured(&h);
+    assert!(name.ends_with("-Lite-assembly.zip"), "{name}");
+    assert_eq!(archive, lite);
+}
+
+/// A choice for a deleted part blocks that variant's BOM with the engine's refusal; the table
+/// names it and clears it in one step, after which the variant exports again.
+#[test]
+fn a_removed_part_is_reported_and_cleared_in_the_variants_table() {
+    let mut h = live_harness();
+    let (component, _) = first_component(&h);
+    let id = "00000000-0000-0000-0000-000000000084";
+    edit(&mut h, pcbcraft_engine::CREATE_VARIANT, json!({"variant":id,"name":"Lite"}));
+    edit(&mut h, pcbcraft_engine::SET_VARIANT_POPULATION, json!({"variant":id,"population":{component.as_str():false}}));
+    let symbols: Vec<String> = h.state().session.project().unwrap().symbols().iter().map(|symbol| symbol.id().to_string()).collect();
+    for symbol in symbols {
+        edit(&mut h, pcbcraft_engine::DELETE_SYMBOL, json!({"symbol":symbol}));
+    }
+
+    click_tab(&mut h, "Analyze");
+    live_click(&mut h, "toolbar:Reports:BOM");
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Build").click();
+    h.run();
+    h.query_all_by_label("Lite").last().unwrap().click();
+    h.run();
+    live_click(&mut h, "dialog:bom_export:export");
+    assert!(h.state().fabrication_exports.captured.is_none());
+    assert!(h.state().message.as_deref().is_some_and(|message| message.contains(&component)), "{:?}", h.state().message);
+    h.state_mut().message = None;
+
+    live_click(&mut h, "toolbar:Reports:Variants");
+    assert!(h.query_by_label_contains(&format!("Choices for removed parts: {component}")).is_some());
+    click(&mut h, "Clear removed parts");
+    assert!(variants(&h)[0].population.is_empty());
+    assert!(h.state_mut().session.execute(EXPORT_ASSEMBLY, &json!({"variant":id})).is_ok());
 }
