@@ -89,6 +89,7 @@ impl Job {
 
 impl Work for Job {
     type Output = Resolved;
+    type Source = CheckSource;
 
     fn source(&self) -> &CheckSource {
         &self.source

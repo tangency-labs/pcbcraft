@@ -264,6 +264,9 @@ enum ParamKind {
     ClassRules,
     ClassSet,
     ClassId,
+    PairId,
+    PairName,
+    PairRevision,
     ClassTarget,
     IntentVersion,
     IntentTarget,
@@ -490,6 +493,10 @@ impl ParamKind {
             Self::NetPropertyTargets => nets::property_targets_schema(),
             Self::NetPropertyChanges => nets::property_changes_schema(),
             Self::ClassId => json!({"type":"string","format":"uuid"}),
+            Self::PairId => json!({"type":"string", "format":"uuid", "not":{"const":uuid::Uuid::nil()}, "minLength":36,"maxLength":36,
+                "pattern":"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"}),
+            Self::PairName => nets::pair_name_schema(),
+            Self::PairRevision => json!({"type":"integer", "minimum":0, "maximum":u64::MAX}),
             Self::RuleLength => json!({"type":"integer","minimum":0,"maximum":MAX_CENTER_NM}),
             Self::ViaDiameter => json!({"type":"integer","minimum":board::track::MIN_VIA_DRILL_NM + 1,"maximum":board::track::MAX_VIA_DIAMETER_NM}),
             Self::ViaDrill => json!({"type":"integer","minimum":board::track::MIN_VIA_DRILL_NM,"maximum":board::track::MAX_VIA_DIAMETER_NM - 1}),
@@ -896,6 +903,18 @@ impl ParamKind {
             Self::ClassTarget => nets::ClassTarget::parse(value)
                 .map(|_| ())
                 .map_err(|_| "must contain a scoped persistent net address or current typed derived anchor"),
+            Self::PairId => value
+                .as_str()
+                .filter(|text| text.len() == 36)
+                .and_then(|text| uuid::Uuid::parse_str(text).ok())
+                .filter(|id| !id.is_nil())
+                .map(|_| ())
+                .ok_or("must identify a record by a non-nil hyphenated UUID"),
+            // PairValidation checks authored text in the shared preparation job.
+            Self::PairName if value.is_string() => Ok(()),
+            Self::PairName => Err("must be a pair name string"),
+            Self::PairRevision if value.as_u64().is_some() => Ok(()),
+            Self::PairRevision => Err("must be an unsigned 64-bit JSON integer token without a fraction or exponent"),
             Self::NetAppearance => nets::validate_appearance_patch(value),
             Self::NetPropertyTargets => nets::validate_property_targets(value),
             Self::NetPropertyChanges => nets::validate_property_changes(value),
@@ -1286,6 +1305,27 @@ const BOARD: Param = Param {
 };
 const EXPECTED_REVISION: Param =
     Param { required: true, name: "expected_revision", summary: "Revision returned by inspect_project", kind: ParamKind::Revision };
+const PAIR_REVISION: Param = Param {
+    name: "expected_revision",
+    kind: ParamKind::PairRevision,
+    required: true,
+    summary: "Revision from inspect_project; encode as an unsigned 64-bit JSON integer token without a fraction or exponent",
+};
+const PAIR_ID: Param = Param { name: "pair", kind: ParamKind::PairId, required: true, summary: "Pair UUID; use a fresh UUID for creation" };
+const PAIR_NAME: Param =
+    Param { name: "name", kind: ParamKind::PairName, required: true, summary: "Trimmed nonempty display name, up to 200 characters" };
+const PAIR_POSITIVE: Param =
+    Param { name: "positive", kind: ParamKind::PairId, required: true, summary: "Persistent positive net UUID in this registry" };
+const PAIR_NEGATIVE: Param =
+    Param { name: "negative", kind: ParamKind::PairId, required: true, summary: "Persistent negative net UUID in this registry" };
+const PAIR_DRY_RUN: Param = Param {
+    name: "dry_run",
+    kind: ParamKind::Flag,
+    required: false,
+    summary: "Validate and describe the change without publishing or adding an Undo step",
+};
+const PAIR_REVIEWED: Param =
+    Param { name: "reviewed", kind: ParamKind::Flag, required: false, summary: "Clear NeedsReview when both resulting member nets are active" };
 const UPDATE_PLAN_TOKEN: Param = Param {
     required: true,
     name: "plan_token",
@@ -3353,6 +3393,24 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: nets::CREATE_PAIR,
+        title: "Create Differential Pair",
+        summary: "Record two distinct persistent nets as an explicitly ordered pair in one undo step.",
+        params: &[PAIR_REVISION, PAIR_ID, PAIR_NAME, PAIR_POSITIVE, PAIR_NEGATIVE, PAIR_DRY_RUN],
+    },
+    Command {
+        id: nets::UPDATE_PAIR,
+        title: "Edit Differential Pair",
+        summary: "Replace a pair's display name and members, preserving its UUID and clearing review state on live endpoint repair or explicit review.",
+        params: &[PAIR_REVISION, PAIR_ID, PAIR_NAME, PAIR_POSITIVE, PAIR_NEGATIVE, PAIR_DRY_RUN, PAIR_REVIEWED],
+    },
+    Command {
+        id: nets::REMOVE_PAIR,
+        title: "Remove Differential Pair",
+        summary: "Remove one relationship without changing either of its member nets.",
+        params: &[PAIR_REVISION, PAIR_ID, PAIR_DRY_RUN],
+    },
+    Command {
         id: nets::intent::SET,
         title: "Set Authored Electrical Intent",
         summary: "Replace the working-voltage requirement on one existing net or class in one undo step, or validate without changing it.",
@@ -3687,6 +3745,8 @@ pub struct Project {
     circuit_use: Option<uuid::Uuid>,
     /// Sparse identity authority; current connectivity remains derived from the schematic.
     net_registry: Arc<nets::Registry>,
+    /// Validation evidence for the exact immutable non-pair registry and graph inputs.
+    net_records_proof: nets::RecordsProofCache,
     /// Authored dimensional class definitions, independent of net assignments and boards.
     net_classes: Arc<net_classes::Catalog>,
     /// The project's own parameter values, `@project.Name`; stored only from project/22.
@@ -4021,6 +4081,8 @@ pub struct Session {
     clearance_identity: Arc<()>,
     /// One disposable captured-board query cache; history snapshots never retain this cache.
     clearance_cache: std::sync::Mutex<Option<board::clearance::Cached>>,
+    /// Reuse one exact native headroom measurement across pair-only edits, not across other edits.
+    pair_document_budget: std::sync::Mutex<Option<(std::sync::Weak<Project>, persistence::PairDocumentBudget)>>,
     libraries: Arc<library::sources::Catalog>,
     project: Option<Arc<Project>>,
     undo: Vec<HistoryEntry>,
@@ -4051,6 +4113,7 @@ impl Default for Session {
             scope: SessionScope::Edit,
             clearance_identity: Arc::new(()),
             clearance_cache: std::sync::Mutex::new(None),
+            pair_document_budget: std::sync::Mutex::new(None),
             libraries: Arc::new(library::sources::Catalog::bundled()),
             project: None,
             undo: Vec::new(),
@@ -4295,6 +4358,9 @@ impl Session {
             | net_classes::REMOVE
             | net_classes::INSPECT
             | net_classes::RESOLVE
+            | nets::CREATE_PAIR
+            | nets::UPDATE_PAIR
+            | nets::REMOVE_PAIR
             | nets::SET_CLASSES
             | nets::INSPECT_CLASSES
             | nets::intent::SET
@@ -4642,6 +4708,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.inspect_net_class_target(params);
         }
+        if matches!(id, nets::CREATE_PAIR | nets::UPDATE_PAIR | nets::REMOVE_PAIR) && params["dry_run"].as_bool() == Some(true) {
+            self.validate_project_command(id, params)?;
+            return self.preview_pair_edit(id, params);
+        }
         if id == net_labels::bus::INSPECT {
             self.validate_project_command(id, params)?;
             return self.inspect_bus_members(params);
@@ -4942,11 +5012,13 @@ impl Session {
     /// or changing the session. Layer-group inspection and output-recipe edits read or store only
     /// metadata, and the assembly check does not interpret stored copper arcs or teardrops (it
     /// reads package definitions with their orientation statements, the board's silkscreen
-    /// settings, and placements with their references and positions). Track capacity reads the
-    /// arc-aware copper presentation, which accounts for circular arcs, so it also runs on arc
-    /// boards; design checking, zone refill, removal and status support circular tracks the
-    /// same way. All still refuse active teardrops. Fabrication checks its copper support in
-    /// the writer because a configured run can leave copper out.
+    /// settings, and placements with their references and positions), so they can run regardless
+    /// of copper geometry. Track capacity reads the arc-aware copper presentation, which accounts
+    /// for circular arcs, so it also runs on arc boards; design checking, zone refill, removal
+    /// and status support circular tracks the same way. All still refuse active teardrops.
+    /// Track merge and unroute refuse active teardrops at admission for both preview and apply.
+    /// Fabrication checks its copper support in the writer because a configured run can leave
+    /// copper out. State-specific setup diagnostics remain with handlers.
     fn validate_project_command(&self, id: &str, params: &Value) -> Result<(), CommandError> {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
         check_params(command, params)?;
@@ -4970,6 +5042,9 @@ impl Session {
         }
         if check_copper_geometry
             && id != board::teardrop::EDIT_TEARDROPS
+            // Unroute cannot regenerate teardrops, and merge can absorb a track referenced by
+            // an intent without reporting its loss in preview. Refuse both before planning.
+            && (matches!(id, MERGE_TRACKS | UNROUTE_CONNECTION) || !board::track::preparation::is_copper_edit(id))
             && let Some(project) = self.project().filter(|p| !p.board.teardrops.is_empty())
         {
             project.resolve_board(params.get("board").and_then(Value::as_str))?;
@@ -5073,6 +5148,9 @@ impl Session {
                 | net_classes::REMOVE
                 | net_classes::INSPECT
                 | net_classes::RESOLVE
+                | nets::CREATE_PAIR
+                | nets::UPDATE_PAIR
+                | nets::REMOVE_PAIR
                 | nets::SET_CLASSES
                 | nets::INSPECT_CLASSES
                 | nets::intent::SET
@@ -5185,6 +5263,7 @@ impl Session {
                     layout: Some(persistence::layout::Layout::default()),
                     circuit_use: Some(fresh_id()?),
                     net_registry: Arc::default(),
+                    net_records_proof: Default::default(),
                     net_classes: Arc::default(),
                     parameters: Arc::default(),
                     assembly_profiles: Arc::default(),
@@ -5216,6 +5295,7 @@ impl Session {
             net_classes::INSPECT | net_classes::RESOLVE => {
                 self.net_class_query(id, params)?;
             }
+            nets::CREATE_PAIR | nets::UPDATE_PAIR | nets::REMOVE_PAIR => self.edit_pair(id, params)?,
             nets::intent::SET => self.set_electrical_intent(params)?,
             nets::intent::INSPECT => {
                 self.inspect_electrical_intent(params)?;
@@ -5938,8 +6018,7 @@ impl Session {
         }
     }
 
-    /// Prepare an edit without publishing it. Locked copper, unsupported circular geometry,
-    /// metadata, nets and zone ownership are checked here so previews share Apply's preparation.
+    /// Prepare an ordinary edit without allowing it to regenerate teardrops.
     /// Adopt required no-connect metadata; lock-introducing edits prepare their own metadata.
     /// Drop memberships of removed part instances; skip that scan when the part map is unchanged.
     fn prepare_change(&self, project: Project) -> Result<(Project, u64), CommandError> {
@@ -5966,20 +6045,48 @@ impl Session {
     }
 
     /// Validate and reconcile a detached candidate against a captured immutable snapshot, so
-    /// preparation can run off the editor thread without mutating session state.
+    /// preparation can run off the editor thread without mutating session state. The candidate
+    /// may not regenerate teardrops; it is finalized with the ordinary size and invariant checks.
     pub(crate) fn prepare_change_from_snapshot(
         previous: Option<&Arc<Project>>,
         defer_net_reconciliation: bool,
-        mut project: Project,
+        project: Project,
         reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
     ) -> Result<(Project, u64), CommandError> {
         #[cfg(test)]
         annotation::tests::count_work(|work| work.preparations += 1);
         #[cfg(test)]
         pin_functions::FULL_PREPARATIONS.set(pin_functions::FULL_PREPARATIONS.get() + 1);
-        if !previous.is_some_and(|old| Arc::ptr_eq(&old.sheets, &project.sheets)) {
+        let source = previous.map(Arc::as_ref);
+        let (project, highest) = Self::prepare_change_with_reconcile(source, defer_net_reconciliation, project, false, reconcile)?;
+        Self::finalize_prepared_change(source, project, highest)
+    }
+
+    /// Validate a private candidate against its source up through net reconciliation, without
+    /// the final size and invariant checks. The copper worker that regenerates teardrops does not
+    /// call [`Self::finalize_prepared_change`]: after its bounded regeneration pass it selects the
+    /// resumable board size check or the batched zone validation itself
+    /// (`board::track::preparation`), using [`Self::needs_board_size_check`].
+    pub(crate) fn prepare_change_before_regeneration(
+        source: Option<&Project>,
+        defer_net_reconciliation: bool,
+        project: Project,
+        allow_regeneration: bool,
+    ) -> Result<(Project, u64), CommandError> {
+        Self::prepare_change_with_reconcile(source, defer_net_reconciliation, project, allow_regeneration, Project::reconcile_nets)
+    }
+
+    /// Shared preparation up through the command's net reconciliation rule.
+    fn prepare_change_with_reconcile(
+        source: Option<&Project>,
+        defer_net_reconciliation: bool,
+        mut project: Project,
+        allow_regeneration: bool,
+        reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
+    ) -> Result<(Project, u64), CommandError> {
+        if !source.is_some_and(|old| Arc::ptr_eq(&old.sheets, &project.sheets)) {
             for (index, sheet) in project.sheets.iter().enumerate() {
-                if previous.and_then(|old| old.sheets.get(index)).is_some_and(|old| Arc::ptr_eq(&old.symbols, &sheet.symbols)) {
+                if source.and_then(|old| old.sheets.get(index)).is_some_and(|old| Arc::ptr_eq(&old.symbols, &sheet.symbols)) {
                     continue;
                 }
                 if let Some(symbol) = sheet.symbols.iter().find(|symbol| !symbol.pins_fit_sheet()) {
@@ -5988,10 +6095,10 @@ impl Session {
             }
         }
         project.prepare_no_connect_metadata().map_err(CommandError::InvalidParams)?;
-        if !previous.is_some_and(|previous| previous.shares_part_instances(&project)) {
+        if !source.is_some_and(|previous| previous.shares_part_instances(&project)) {
             project.prune_part_group_memberships();
         }
-        if let Some(previous) = previous.filter(|previous| previous.id == project.id) {
+        if let Some(previous) = source.filter(|previous| previous.id == project.id) {
             if !Arc::ptr_eq(&previous.board, &project.board)
                 && let Some(nets) = project.board.local_nets.without_deleted_objects(&project.board)
             {
@@ -6001,13 +6108,18 @@ impl Session {
             if !previous.board.arcs.is_empty() && previous.board.arcs == project.board.arcs && previous.board != project.board {
                 return Err(CommandError::Unavailable(board::arc::UNSUPPORTED.into()));
             }
-            if !previous.board.teardrops.is_empty() && previous.board.teardrops == project.board.teardrops && previous.board != project.board {
+            if !allow_regeneration
+                && !previous.board.teardrops.is_empty()
+                && !Arc::ptr_eq(&previous.board, &project.board)
+                && previous.board.teardrops == project.board.teardrops
+                && previous.board != project.board
+            {
                 return Err(CommandError::Unavailable(board::teardrop::UNSUPPORTED.into()));
             }
         }
         // Materialize the legacy board address on the first physical edit, preserving
         // untouched files and keeping the prior representation available to Undo.
-        let physical_changed = previous
+        let physical_changed = source
             .is_some_and(|previous| previous.id == project.id && !Arc::ptr_eq(&previous.board, &project.board) && previous.board != project.board);
         if physical_changed
             && matches!(project.board.ownership, board::identity::Ownership::Legacy)
@@ -6024,7 +6136,7 @@ impl Session {
         project.refresh_board_folder();
         // Whole-project presentation is snapshot-owned. Sheet caches may retain unchanged
         // topology/metadata, but component names and occurrence paths invalidate their labels.
-        let topology_changed = previous.is_none_or(|old| {
+        let topology_changed = source.is_none_or(|old| {
             old.net_scope() != project.net_scope()
                 || old.sheets.len() != project.sheets.len()
                 || old
@@ -6033,7 +6145,7 @@ impl Session {
                     .zip(project.sheets.iter())
                     .any(|(before, after)| before.sheet_id != after.sheet_id || !Arc::ptr_eq(&before.connectivity, &after.connectivity))
         });
-        let presentation_changed = previous.is_none_or(|old| {
+        let presentation_changed = source.is_none_or(|old| {
             old.net_scope() != project.net_scope()
                 || (!Arc::ptr_eq(&old.components, &project.components)
                     && (old.components.len() != project.components.len()
@@ -6051,7 +6163,7 @@ impl Session {
             project.named_graph = Arc::default();
         }
         // Named anchors can attach to moving geometry and join other sheets.
-        if presentation_changed || project.requires_project_graph() || previous.is_some_and(|p| p.requires_project_graph()) {
+        if presentation_changed || project.requires_project_graph() || source.is_some_and(Project::requires_project_graph) {
             project.named_graph = Arc::default();
             for sheet in Arc::make_mut(&mut project.sheets) {
                 #[cfg(test)]
@@ -6060,7 +6172,7 @@ impl Session {
             }
         }
         let highest = project.highest_id();
-        let previous_highest = previous.filter(|old| old.same_document(&project)).map_or(0, |old| old.highest_id());
+        let previous_highest = source.filter(|old| old.same_document(&project)).map_or(0, Project::highest_id);
         if project.numeric_id_high_water.is_some()
             || highest != previous_highest
             || project.components.values().any(|component| !component.metadata.is_empty())
@@ -6068,17 +6180,27 @@ impl Session {
             project.numeric_id_high_water = Some(project.numeric_id_high_water.unwrap_or(0).max(highest).max(previous_highest));
         }
         if !defer_net_reconciliation {
-            reconcile(&mut project, previous.map(Arc::as_ref))?;
+            reconcile(&mut project, source)?;
         }
-        // Copper, package maps and test-point marks can exhaust the native board document even
-        // before the record-count limits. Check the changed board before publishing snapshot or history.
-        if previous.is_none_or(|previous| !Arc::ptr_eq(&previous.board, &project.board))
+        Ok((project, highest))
+    }
+
+    /// Whether the final candidate board requires a native board document size check.
+    /// Copper, package maps and test-point marks can exhaust the native document byte limit.
+    pub(crate) fn needs_board_size_check(source: Option<&Project>, project: &Project) -> bool {
+        source.is_none_or(|previous| !Arc::ptr_eq(&previous.board, &project.board))
             && (!project.board.tracks.is_empty()
                 || !project.board.vias.is_empty()
                 || !project.board.assignments.is_empty()
                 || project.board.footprints().iter().any(|footprint| footprint.mapping.is_some())
                 || project.board.has_test_points())
-        {
+    }
+
+    /// Check a prepared candidate's document size and invariants before changing history or
+    /// notifying observers. Only [`Self::prepare_change_from_snapshot`] calls this; the copper
+    /// worker that regenerates teardrops runs the equivalent resumable checks itself.
+    pub(crate) fn finalize_prepared_change(source: Option<&Project>, project: Project, highest: u64) -> Result<(Project, u64), CommandError> {
+        if Self::needs_board_size_check(source, &project) {
             persistence::check_board_document_size(&project).map_err(CommandError::InvalidParams)?;
         } else {
             board::zones::validate(&project).map_err(CommandError::InvalidParams)?;
@@ -6087,8 +6209,7 @@ impl Session {
         Ok((project, highest))
     }
 
-    /// Prepare and publish an edit, retaining the allocation watermark and bounded undo history.
-    /// New edits clear redo and advance the revision past the highest ID allocated in the edit.
+    /// Prepare and publish an ordinary edit, returning without publication on error.
     fn change(&mut self, project: Project) -> Result<(), CommandError> {
         let (project, highest) = self.prepare_change(project)?;
         self.publish_prepared_change(project, highest);
@@ -6098,7 +6219,18 @@ impl Session {
     /// Publish an already validated candidate. Metadata-only handlers use the same history
     /// boundary after verifying their own payload; only topology edits prepare connectivity.
     fn publish_prepared_change(&mut self, project: Project, highest: u64) {
-        let project = self.retain_allocation_watermark(Arc::new(project));
+        self.adopt_change(Arc::new(project), highest);
+    }
+
+    /// Publish an already validated candidate. The caller must still hold its exact source.
+    /// New edits clear redo and advance the revision past the highest ID allocated in the edit.
+    fn adopt_change(&mut self, project: Arc<Project>, highest: u64) {
+        let project = self.retain_allocation_watermark(project);
+        self.publish_change(project, highest);
+    }
+
+    /// Adopt a validated snapshot whose allocation watermark has already been retained.
+    fn publish_validated_snapshot(&mut self, project: Arc<Project>, highest: u64) {
         self.publish_change(project, highest);
     }
 
