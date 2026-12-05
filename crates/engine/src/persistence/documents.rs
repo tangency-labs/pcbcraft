@@ -205,15 +205,6 @@ fn variant_path(board_path: &str, id: Uuid) -> Option<String> {
     board_path.strip_suffix("board.json").filter(|prefix| !prefix.is_empty()).map(|prefix| format!("{prefix}variants/{id}.json"))
 }
 
-/// Resolve the registered assembly variant documents of a stored project before bounded
-/// filesystem reads. Full decoding still validates their identities and contents.
-pub fn project_variant_paths(entry: &[u8]) -> Result<Vec<String>, String> {
-    let project: ProjectDocument = read_versioned(ENTRY_POINT, entry)?;
-    let Some(ids) = project.assembly_variants.as_ref() else { return Ok(Vec::new()) };
-    let board = project_board_path(entry)?.ok_or("Assembly variants require a registered board.")?;
-    ids.iter().map(|id| variant_path(&board, *id).ok_or_else(|| "Assembly variants require a board folder.".to_owned())).collect()
-}
-
 /// Select the sheet writer generation from the presence of an authored parent-pin position.
 fn sheet_write_format(has_parent_pin: bool) -> &'static str {
     if has_parent_pin { SHEET_PIN_FORMAT } else { CURRENT_SHEET_FORMAT }

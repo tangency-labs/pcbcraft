@@ -281,8 +281,19 @@ fn inconsistent_variant_storage_is_refused() {
     empty.insert("project.json".into(), entry.replace("pcbcraft-project/68", "pcbcraft-project/69").into_bytes());
     assert!(decode_documents(&empty).unwrap_err().contains("assembly_variants"));
 
-    let mut renamed = saved.clone();
+    // A choice above the numeric ID watermark would attach to the next part allocated.
+    let mut ahead = saved.clone();
     let document = String::from_utf8(saved[&path].clone()).unwrap();
+    let watermark = serde_json::from_slice::<Value>(&saved["project.json"]).unwrap()["numeric_id_high_water"].as_u64().unwrap();
+    let stale = format!("component-{}", watermark + 1);
+    ahead.insert(
+        path.clone(),
+        document.replace("\"population\": []", &format!("\"population\": [{{\"component\": \"{stale}\", \"fitted\": false}}]")).into_bytes(),
+    );
+    assert_ne!(ahead[&path], saved[&path]);
+    assert!(decode_documents(&ahead).unwrap_err().contains("watermark"));
+
+    let mut renamed = saved.clone();
     renamed.insert(path.clone(), document.replace(&LITE.to_string(), &FULL.to_string()).into_bytes());
     assert!(decode_documents(&renamed).unwrap_err().contains(&path));
 
