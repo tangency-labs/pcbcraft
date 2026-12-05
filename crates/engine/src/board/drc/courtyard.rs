@@ -73,6 +73,12 @@ impl Courtyard {
     /// A placement restriction uses the courtyard on the component's mounting face.
     /// Its owner may occupy the area itself.
     pub(super) fn check_rule_areas(&self, view: BoardView<'_>, keepouts: &CopperKeepouts, found: &mut Findings) {
+        self.check_rule_areas_of(view, keepouts, None, found);
+    }
+
+    /// [`Self::check_rule_areas`], limited to areas owned by `only_owner` when given, so that
+    /// hits from other owners never take a place in the bounded findings.
+    pub(super) fn check_rule_areas_of(&self, view: BoardView<'_>, keepouts: &CopperKeepouts, only_owner: Option<&str>, found: &mut Findings) {
         if !keepouts.has(Restriction::Footprints) {
             return;
         }
@@ -92,6 +98,7 @@ impl Courtyard {
         for (contour, conservative) in exact.chain(conservative) {
             for hit in keepouts.matches(&contour, &layers, Restriction::Footprints, Some(&self.id)) {
                 match hit {
+                    Ok((owner, _)) if only_owner.is_some_and(|only| only != owner) => {}
                     Ok((owner, name)) if seen.insert((owner, name)) => found.push(Violation {
                         kind: Kind::RuleArea,
                         message: if conservative {

@@ -24,8 +24,9 @@ impl BoardView<'_> {
     /// forbidding footprints that its courtyard enters; other courtyards (in board order) that
     /// its own rule areas now cover; footprint rule areas that cannot be resolved; then a spot
     /// that leaves the closed board outline. Touching courtyards pass, as in DRC. A footprint
-    /// without a courtyard takes part in no courtyard or rule-area check, and its pad copper
-    /// bounds stand in for the outline check. The outline is checked only when a closed outline
+    /// without a courtyard is not checked for courtyard overlaps or entered rule areas; its own
+    /// rule areas and unresolved areas still count, and its pad copper bounds stand in for the
+    /// outline check. The outline is checked only when a closed outline
     /// resolves without a cut-out error. Empty when nothing conflicts or for an unknown ID.
     pub(crate) fn placement_conflicts(self, footprint: &str) -> Vec<String> {
         let Some(target) = self.footprint(footprint) else { return Vec::new() };
@@ -50,7 +51,7 @@ impl BoardView<'_> {
                 // The move carries the footprint's own rule areas; only their new hits count.
                 for (theirs, other) in &others {
                     let mut found = Findings::default();
-                    theirs.check_rule_areas(self, &keepouts, &mut found);
+                    theirs.check_rule_areas_of(self, &keepouts, Some(&target.id), &mut found);
                     reasons.extend(
                         found
                             .listed

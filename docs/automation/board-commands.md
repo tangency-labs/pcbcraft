@@ -264,8 +264,10 @@ A spot is free when the moved courtyard overlaps no other same-side courtyard
 footprints, does not bring the part's own such rule areas over another
 courtyard, and stays inside a closed board outline when one exists. A rule
 area that cannot be resolved refuses every spot. A part without a courtyard is
-only checked against the board outline, by its pad copper; DRC does not check
-its courtyard either. When no
+not checked for courtyard overlaps or for entering rule areas, since DRC does
+not check those either. It is still checked against the board outline, by its
+pad copper, and still refused when its own rule areas would cover another
+courtyard or when a rule area cannot be resolved. When no
 tried spot is free, the command is refused as `unavailable` and nothing
 changes. The message names each direction and its reason, for example
 `No free spot next to U1 (footprint-3) pad 8. right: courtyard overlaps R4 (footprint-9).`
