@@ -54,7 +54,8 @@ class SelectionTests(unittest.TestCase):
 class ReleaseDraftTests(unittest.TestCase):
     """Run the draft stage with GitHub reads and writes recorded locally."""
 
-    def stage(self, *, version="0.1.0", branch_sha="built-sha", tagged_sha="", release=None):
+    def stage(self, *, version="0.1.0", branch_sha="built-sha", tagged_sha="", release=None,
+              selected_sha="built-sha", workflow_sha="built-sha"):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "release").mkdir()
@@ -81,8 +82,8 @@ class ReleaseDraftTests(unittest.TestCase):
             )
             gh.chmod(0o755)
             env = {**os.environ, "PATH": f"{directory}{os.pathsep}{os.environ['PATH']}",
-                   "GITHUB_REPOSITORY": "tangency-labs/pcbcraft", "GITHUB_SHA": "built-sha",
-                   "RELEASE_VERSION": version, "FIXTURE_BRANCH_SHA": branch_sha, "FIXTURE_TAG_SHA": tagged_sha,
+                   "GITHUB_REPOSITORY": "tangency-labs/pcbcraft", "GITHUB_SHA": workflow_sha,
+                   "RELEASE_SHA": selected_sha, "RELEASE_VERSION": version, "FIXTURE_BRANCH_SHA": branch_sha, "FIXTURE_TAG_SHA": tagged_sha,
                    "FIXTURE_RELEASES": json.dumps([] if release is None else [release])}
             return subprocess.run(["bash", str(ROOT / "scripts/ci/stage-release.sh")], cwd=root,
                                   env=env, capture_output=True, text=True)
@@ -97,6 +98,12 @@ class ReleaseDraftTests(unittest.TestCase):
                 self.assertEqual(args[args.index("--target") + 1], "built-sha")
                 self.assertIn("--draft", args)
                 self.assertEqual("--prerelease" in args, "-rc." in version)
+
+    def test_release_commit_can_differ_from_dispatch_workflow_commit(self):
+        result = self.stage(workflow_sha="newer-main-sha")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = json.loads(result.stdout)
+        self.assertEqual(args[args.index("--target") + 1], "built-sha")
 
     def test_retries_replace_only_matching_draft_assets(self):
         release = {"tag_name": "v0.1.0", "draft": True, "target_commitish": "built-sha"}
