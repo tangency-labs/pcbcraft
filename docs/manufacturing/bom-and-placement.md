@@ -22,7 +22,7 @@ board is in the BOM. The component attributes decide the rest:
 | Attribute | Per-part BOM | Grouped BOM | Placement file |
 | --- | --- | --- | --- |
 | Do not populate | Listed, `DNP` column set | Left out | Left out |
-| Exclude from BOM | Left out | Left out | Listed |
+| Exclude from bill of materials | Left out | Left out | Listed |
 | Exclude from pick-and-place files | Listed | Listed | Left out |
 | Exclude from board | Left out | Left out | Left out |
 
@@ -34,7 +34,8 @@ The per-part BOM has `Reference`, `Value`, `Footprint`, `Manufacturer`, `MPN`,
 `Datasheet`, `Description`, one column per custom field name, then `DNP`,
 `Component ID` and `Quantity` (always 1). `Manufacturer` and `MPN` are the
 component's **Manufacturer** and **Manufacturer part number** fields. `Footprint`
-is the assigned package's name. Custom field columns are matched and sorted
+is the assigned package's name; a placed part with no package assignment, as in an
+older project, shows its placed footprint's name instead. Custom field columns are matched and sorted
 without regard to case and use the first spelling met in reference order; a
 custom field named like a fixed column, such as `Manufacturer`, is headed
 `Manufacturer (custom field)`. An empty cell means the part has no such value.
@@ -64,8 +65,9 @@ spreadsheet may read it as a formula.
 ## When the export is refused
 
 The BOM and the board must describe the same parts. While the board still has a
-part that was removed from the schematic or excluded from the board, or a placed
-part whose package or pad map was changed in the schematic, the export is refused
+part that was removed from the schematic or excluded from the board, a placed
+part whose package or pad map was changed in the schematic, or an unplaced part
+assigned a package other than the one Update PCB last accepted, the export is refused
 with the references and nothing is saved. Apply **Update PCB**, then export again.
 
 ## MCP

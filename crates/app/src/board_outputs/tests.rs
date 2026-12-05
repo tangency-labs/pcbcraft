@@ -115,6 +115,18 @@ fn assembly_exports_share_the_slot_without_becoming_the_latest_fabrication() {
     exports.start(&ctx, source, "board-assembly.zip".into(), capture("").unwrap(), None).unwrap();
     drop(exports.completion.take());
     assert_eq!(exports.poll().unwrap().1.unwrap_err(), "The BOM and placement export stopped before reporting its result.");
+
+    // A BOM ZIP saved elsewhere keeps the fabrication destination; saved over it, it clears it.
+    let fabrication = Source { kind: Kind::Fabrication, ..source };
+    exports.start(&ctx, fabrication, "board.zip".into(), capture("").unwrap(), None).unwrap();
+    exports.complete_captured(Ok(Outcome::Saved("board.zip".into()))).unwrap();
+    assert!(exports.poll().unwrap().1.is_ok());
+    for (path, latest) in [("board-assembly.zip", Some(Path::new("board.zip"))), ("board.zip", None)] {
+        exports.start(&ctx, source, path.into(), capture("").unwrap(), None).unwrap();
+        exports.complete_captured(Ok(Outcome::Saved(path.into()))).unwrap();
+        assert!(exports.poll().unwrap().1.is_ok());
+        assert_eq!(exports.latest(&session), latest, "{path}");
+    }
 }
 
 /// A directory-sync failure occurs after a complete replacement, is reported to the owner, and

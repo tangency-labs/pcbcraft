@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use std::{
     borrow::Cow,
     cmp::Ordering,
-    collections::{BTreeMap, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
 };
 
 /// Generate the Base BOM and placement files of a board without editing it.
@@ -88,6 +88,12 @@ fn unsynchronized(project: &Project) -> Result<(), CommandError> {
             _ => package.push(reference),
         }
     }
+    // An assigned but unplaced part has no footprint to compare; its baseline says what is pending.
+    for assignment in assignments.values() {
+        if !project.board.by_component.contains_key(&assignment.component) && assignment.pending_update(project) {
+            package.push(project.components.get(&assignment.component).map_or("?", PartInstance::reference));
+        }
+    }
     let mut reasons = Vec::new();
     for (references, reason) in [
         (removed, "removed from the schematic or kept off the board"),
@@ -139,8 +145,15 @@ impl<'a> Tables<'a> {
         for part in parts.iter().filter(|part| !part.metadata.attributes.exclude_from_bom) {
             for (id, field) in &part.metadata.fields {
                 if is_custom(id) {
-                    custom.entry(field.name.to_lowercase()).or_insert_with(|| custom_header(&field.name));
+                    custom.entry(field.name.to_lowercase()).or_insert_with(|| field.name.clone());
                 }
+            }
+        }
+        // Mark a custom header as in the component table until no fixed or earlier header has it.
+        let mut headers: BTreeSet<_> = FIXED.iter().map(|fixed| fixed.to_lowercase()).collect();
+        for header in custom.values_mut() {
+            while !headers.insert(header.to_lowercase()) {
+                header.push_str(" (custom field)");
             }
         }
         let placed: BTreeMap<_, _> =
@@ -274,11 +287,6 @@ fn is_custom(id: &str) -> bool {
 /// Every fixed column header of the three files.
 const FIXED: [&str; 11] =
     ["Reference", "References", "Value", "Footprint", "Manufacturer", "MPN", "Datasheet", "Description", "DNP", "Component ID", "Quantity"];
-
-/// A custom field's column header, marked as in the component table when a fixed column has its name.
-fn custom_header(name: &str) -> String {
-    if FIXED.iter().any(|fixed| fixed.eq_ignore_ascii_case(name)) { format!("{name} (custom field)") } else { name.to_owned() }
-}
 
 fn csv(lines: impl Iterator<Item = String>) -> String {
     lines.map(|line| line + "\r\n").collect()

@@ -228,13 +228,15 @@ fn custom_fields_named_like_fixed_columns_keep_distinct_headers() {
         &mut f.s,
         &r1,
         json!({"8d1e3a2c-0000-4000-8000-000000000004":{"name":"mpn","value":"custom"},
-            "8d1e3a2c-0000-4000-8000-000000000005":{"name":"Quantity","value":"2"}}),
+            "8d1e3a2c-0000-4000-8000-000000000005":{"name":"Quantity","value":"2"},
+            "8d1e3a2c-0000-4000-8000-000000000006":{"name":"Quantity (custom field)","value":"3"}}),
         &[],
     );
     let report = export(&mut f.s).unwrap();
     assert_eq!(
         lines(&file(&report, "-BOM.csv"))[0],
-        "Reference,Value,Footprint,Manufacturer,MPN,Datasheet,Description,mpn (custom field),Quantity (custom field),DNP,Component ID,Quantity"
+        "Reference,Value,Footprint,Manufacturer,MPN,Datasheet,Description,mpn (custom field),Quantity (custom field),\
+         Quantity (custom field) (custom field),DNP,Component ID,Quantity"
     );
 }
 
@@ -335,6 +337,19 @@ fn pending_package_or_mapping_change_refuses_the_export() {
     );
     let error = export(&mut f.s).unwrap_err().to_string();
     assert!(error.contains("R2") && error.contains("pad map") && error.contains("Update PCB"), "{error}");
+
+    // R3 is assigned but not placed: a new package for it is pending until Update PCB too.
+    let mut f = valued();
+    let r3 = component_of(&f.s, &f.symbols[4]);
+    apply(
+        &mut f.s,
+        ASSIGN_FOOTPRINT,
+        json!({"component":r3,"library":wider.library,"definition":wider.id,"definition_revision":wider.revision,"mapping":{"1":"1","2":"2"}}),
+    );
+    let error = export(&mut f.s).unwrap_err().to_string();
+    assert!(error.contains("R3 assigned a different package") && error.contains("Update PCB"), "{error}");
+    update(&mut f.s);
+    assert!(file(&export(&mut f.s).unwrap(), "-BOM.csv").contains("Resistor 0603"));
 }
 
 /// Export through execute or apply leaves the saved bytes, the revision and undo untouched.

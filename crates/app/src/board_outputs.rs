@@ -91,10 +91,13 @@ impl Exports {
             Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Disconnected) => Err(format!("The {} stopped before reporting its result.", kind.export())),
         };
-        if let Ok(Outcome::Saved(path)) = &result
-            && kind == Kind::Fabrication
-        {
-            self.latest = Some((pending.source, path.clone()));
+        if let Ok(Outcome::Saved(path)) = &result {
+            match kind {
+                Kind::Fabrication => self.latest = Some((pending.source, path.clone())),
+                // A BOM ZIP saved over the recorded fabrication ZIP replaced it.
+                Kind::Assembly if self.latest.as_ref().is_some_and(|(_, latest)| latest == path) => self.latest = None,
+                Kind::Assembly => {}
+            }
         }
         self.pending = None;
         Some((kind, result))

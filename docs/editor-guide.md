@@ -557,8 +557,9 @@ The attributes beside placement record population and output/simulation exclusio
 Board
 exclusion prevents new placement. With reviewed board updates enabled, excluding
 an existing placement stages its removal for Apply; otherwise remove its footprint before excluding
-its component. **Exclude from BOM** and **Exclude from pick-and-place files** leave the part
-out of the [BOM or the placement file](manufacturing/bom-and-placement.md) only; the
+its component. **Exclude from bill of materials** leaves the part out of both
+[BOM files](manufacturing/bom-and-placement.md) and **Exclude from pick-and-place files** out of
+the placement file only; the
 simulation flag is retained intent for a future consumer.
 
 **Reset changes** discards the compact draft, and **Cancel** discards the
