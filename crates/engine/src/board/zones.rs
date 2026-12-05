@@ -95,6 +95,68 @@ pub struct Zone {
     pub options: Options,
 }
 
+impl Zone {
+    /// Whether `at` lies in the authored zone, including the outer edge and excluding cutouts
+    /// and their edges. The test uses exact integer arithmetic.
+    pub fn contains(&self, at: Point) -> bool {
+        outline_contains(&self.points, at) && !self.holes.iter().any(|hole| outline_contains(hole, at))
+    }
+}
+
+/// Count crossings of a ray toward +x, including points on the outline itself.
+fn outline_contains(points: &[Point], at: Point) -> bool {
+    let mut inside = false;
+    for (&a, &b) in points.iter().zip(points.iter().cycle().skip(1)) {
+        let side = orient(a, b, at);
+        if side == 0 && (a.x_nm.min(b.x_nm)..=a.x_nm.max(b.x_nm)).contains(&at.x_nm) && (a.y_nm.min(b.y_nm)..=a.y_nm.max(b.y_nm)).contains(&at.y_nm) {
+            return true;
+        }
+        if (a.y_nm > at.y_nm) != (b.y_nm > at.y_nm) && ((b.y_nm > a.y_nm && side > 0) || (b.y_nm < a.y_nm && side < 0)) {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+/// A board-local rule area that excludes derived zone copper.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PourKeepout {
+    pub name: String,
+    pub layers: Vec<Uuid>,
+    pub points: Vec<Point>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holes: Vec<Vec<Point>>,
+}
+
+pub(crate) const MAX_POUR_KEEPOUTS: usize = 64;
+
+/// Validate persisted rule areas before refill or writing a board document.
+pub(crate) fn validate_pour_keepouts(project: &Project) -> Result<(), String> {
+    let keepouts = &project.board.pour_keepouts;
+    let points = |area: &PourKeepout| area.points.len() + area.holes.iter().map(Vec::len).sum::<usize>();
+    if keepouts.is_empty() {
+        return Ok(());
+    }
+    if keepouts.len() > MAX_POUR_KEEPOUTS || keepouts.iter().map(points).sum::<usize>() > MAX_TOTAL_POINTS {
+        return Err("Copper pour keepout resource limit exceeded.".into());
+    }
+    let setup = project.board.setup.as_ref().ok_or("Copper pour keepouts require a board setup.")?;
+    let copper: BTreeSet<_> = setup.copper_stack().map(|layer| layer.layer).collect();
+    for area in keepouts {
+        if area.name.trim().is_empty()
+            || area.name.len() > 512
+            || area.layers.is_empty()
+            || area.layers.iter().copied().collect::<BTreeSet<_>>().len() != area.layers.len()
+            || area.layers.iter().any(|layer| !copper.contains(layer))
+        {
+            return Err("A copper pour keepout needs a bounded name and distinct copper layers.".into());
+        }
+        material(&area.points, &area.holes)?;
+    }
+    Ok(())
+}
+
 /// Integer orientation avoids floating-point tolerance and overflow at coordinate limits.
 fn orient(a: Point, b: Point, c: Point) -> i128 {
     (b.x_nm as i128 - a.x_nm as i128) * (c.y_nm as i128 - a.y_nm as i128) - (b.y_nm as i128 - a.y_nm as i128) * (c.x_nm as i128 - a.x_nm as i128)
@@ -218,7 +280,9 @@ impl ZoneValidation {
     }
 }
 impl Project {
-    /// Report historical net state instead of silently redirecting a zone after a merge or split.
+    /// Report a zone net's registry state. The edit that retires a net moves its zones to a
+    /// unique recorded successor (see `Project::reconcile_nets`); ambiguous, removed and older
+    /// historical identities stay on the zone and are reported here rather than guessed.
     pub fn zone_net_state(&self, net: Uuid) -> &'static str {
         match self.net_registry.record(net).map(|r| &r.state) {
             Some(State::Active {}) => "active",
@@ -246,6 +310,10 @@ impl<'a> super::view::BoardView<'a> {
     /// Borrow stored outlines; no fill, copper membership or derived netlist is added.
     pub fn zones(self) -> &'a [Zone] {
         &self.project().board.zones
+    }
+    /// Borrow the board's authored exclusions for derived copper pours.
+    pub fn pour_keepouts(self) -> &'a [PourKeepout] {
+        &self.project().board.pour_keepouts
     }
     /// Inspect the board-owned current net choices without allocating identities.
     pub fn inspect_zone_nets(self) -> Result<Value, String> {
