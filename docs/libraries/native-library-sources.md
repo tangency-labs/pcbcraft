@@ -766,7 +766,8 @@ It takes the destination `documents` (including `library.json`, as for
   revision, or `allow_older`. Identical content is refused as already published.
 - **Result.** `address`, the record in `documents` under its generated path
   (`models/<stem>-r<N>.json`; a later revision keeps the existing record's
-  stem, so use the returned key rather than building it from `name`),
+  stem, and a taken name gets a `-N` suffix, so use the returned key rather
+  than building it from `name`),
   `asset` with its `path` (`models/assets/<sha256>.step`), `sha256` and
   `size_bytes`, and `saved: false`. The bytes are not echoed; the result is
   kept with `inspect: false`.
