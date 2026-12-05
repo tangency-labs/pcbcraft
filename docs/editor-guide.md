@@ -27,7 +27,9 @@ so recent projects are desktop-only. Home does not automatically reopen a projec
 
 **Example projects** shows the bundled demos, the sensor node and the dual LED
 flasher described in [`examples/`](../examples/README.md), with a schematic
-preview and a one-line description. They are built into the app, so they open
+preview and a one-line description. Home previews prefer a 3D board view when
+available, then a populated PCB layout, then the schematic. Desktop 3D thumbnails
+are cached on disk for later launches and regenerate when the project changes. They are built into the app, so they open
 offline on desktop and in the browser. Clicking a card opens a fresh, unsaved
 copy, after the usual unsaved-changes question if the open project has edits.
 Opening it starts clean, so browsing or closing it requires no save. After an
@@ -181,6 +183,11 @@ files or Undo.
 
 In PCB layout, wheel and pinch zoom go up to 64× for close inspection of copper
 and clearances. **Fit board** returns to the whole board.
+
+In desktop builds, the left end of the status bar names the open project and, for a saved
+project, its folder or archive path; hovering the name shows the full path. Two copies of the
+same project in different folders are therefore distinguishable without leaving the editor.
+An untitled project shows only its name, and the browser build always shows only its name.
 
 The right end of the bottom status bar shows the grid point under the pointer (**X**, **Y**,
 with Y increasing down), the **Grid** button and the display unit. Click the unit, or press
