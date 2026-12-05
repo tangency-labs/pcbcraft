@@ -184,8 +184,10 @@ pads. When the chain cannot be chosen, `segments` and `series_parts` are empty.
 **Series span convention.** A series part adds the straight distance between
 its two pad centres, whatever its side or rotation. Copper inside its pads is
 not counted, and segment copper ending inside the pad is measured from its own
-end, as for `pcb.measure_routes`. Stored path definitions, matching groups,
-pin and package delays and tuning are not part of this command.
+end, as for `pcb.measure_routes`. Pin and package delays and tuning are not part of this command. A
+[matching group](../formats/matching-groups.md) can store a signal path as a
+`path` member; `pcb.matching_group_report` measures it with this command's
+automatic chain.
 
 ## How it is computed
 

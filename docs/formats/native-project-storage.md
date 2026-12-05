@@ -797,10 +797,12 @@ encoder refuses test-point marks rather than dropping them. See
 Boards with authored [length-matching groups](matching-groups.md) store them
 in an optional `matching_groups` array, one group per line in UUID order. Each
 group has an `id`, a `name`, canonical `members` of the form
-`{"kind":"net","net":"<persistent net UUID>"}`, an optional `reference` member
-and a `tolerance` of kind `absolute` or `relative_to_reference` with a positive
-`length_nm`. Members must be nets of the board's net registry; a retired or
-ambiguous member keeps its UUID. The array is never stored empty, and removing
+`{"kind":"net","net":"<persistent net UUID>"}` or
+`{"kind":"path","from":{"footprint":"footprint-N","pad":"<number>"},"to":{…}}`,
+an optional `reference` member and a `tolerance` of kind `absolute` or
+`relative_to_reference` with a positive `length_nm`. Net members must be nets
+of the board's net registry; a retired or ambiguous member keeps its UUID. Path
+members keep their pad addresses even when a footprint is later removed. The array is never stored empty, and removing
 the last group omits it, so a board without groups keeps its exact bytes.
 
 A board with groups uses `pcbcraft-board/71`, or `pcbcraft-board/72` when its

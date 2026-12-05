@@ -17,15 +17,15 @@ use crate::{
 use serde_json::{Value, json};
 
 /// A part to place: schematic symbol, built-in footprint and terminal-to-pad mapping.
-type PartSpec<'a> = (&'a str, &'a str, Value);
+pub(crate) type PartSpec<'a> = (&'a str, &'a str, Value);
 
 /// A schematic terminal: part index and terminal number.
-type Terminal<'a> = (usize, &'a str);
+pub(crate) type Terminal<'a> = (usize, &'a str);
 
 /// Place `parts` in a row, wire `connections` (part index and terminal at each
 /// end) in the schematic, then set up a two-layer board with known thicknesses
 /// and accept the connectivity. Returns the session and each part's footprint ID.
-fn chain_fixture(parts: &[PartSpec<'_>], connections: &[(Terminal<'_>, Terminal<'_>)]) -> (Session, Vec<String>) {
+pub(crate) fn chain_fixture(parts: &[PartSpec<'_>], connections: &[(Terminal<'_>, Terminal<'_>)]) -> (Session, Vec<String>) {
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":true})).unwrap();
     let mut symbols = Vec::new();
@@ -73,7 +73,7 @@ fn chain_fixture(parts: &[PartSpec<'_>], connections: &[(Terminal<'_>, Terminal<
 }
 
 /// A two-pad resistor with the identity mapping.
-fn resistor() -> PartSpec<'static> {
+pub(crate) fn resistor() -> PartSpec<'static> {
     ("resistor", "resistor-0402", json!({"1":"1","2":"2"}))
 }
 
@@ -90,20 +90,20 @@ fn pads(session: &Session, footprint: &str) -> Vec<(Value, Option<usize>, Point)
 }
 
 /// The only pad of `footprint` that is on a net.
-fn netted_pad(session: &Session, footprint: &str) -> (Value, usize, Point) {
+pub(crate) fn netted_pad(session: &Session, footprint: &str) -> (Value, usize, Point) {
     let netted: Vec<_> = pads(session, footprint).into_iter().filter_map(|(address, net, center)| net.map(|net| (address, net, center))).collect();
     assert_eq!(netted.len(), 1, "{footprint} has one connected pad");
     netted.into_iter().next().unwrap()
 }
 
 /// The pad of `footprint` on `net`.
-fn pad_on(session: &Session, footprint: &str, net: usize) -> (Value, Point) {
+pub(crate) fn pad_on(session: &Session, footprint: &str, net: usize) -> (Value, Point) {
     pads(session, footprint).into_iter().find(|(_, membership, _)| *membership == Some(net)).map(|(address, _, center)| (address, center)).unwrap()
 }
 
 /// Route a U between two pad centres that leaves both vertically by `depth`;
 /// returns its length.
-fn route_u(session: &mut Session, a: Point, b: Point, depth: i64) -> i64 {
+pub(crate) fn route_u(session: &mut Session, a: Point, b: Point, depth: i64) -> i64 {
     let layer = copper_layers(session)[0];
     let turn = a.y_nm + depth;
     let points = [a, Point { x_nm: a.x_nm, y_nm: turn }, Point { x_nm: b.x_nm, y_nm: turn }, b];
@@ -123,17 +123,17 @@ fn measure(session: &mut Session, from: &Value, to: &Value, through: Option<&[&s
 /// Three resistors in a row: R1 pad 2 drives net N1 to R2 pad 1, and R2 pad 2
 /// carries net N2 to R3 pad 1. Returns the session, footprints, the end pads
 /// with their centres, and R2's pads on N1 and N2 with their centres.
-struct Chain {
-    session: Session,
-    footprints: Vec<String>,
-    from: (Value, Point),
-    to: (Value, Point),
-    entry: (Value, Point),
-    exit: (Value, Point),
+pub(crate) struct Chain {
+    pub session: Session,
+    pub footprints: Vec<String>,
+    pub from: (Value, Point),
+    pub to: (Value, Point),
+    pub entry: (Value, Point),
+    pub exit: (Value, Point),
 }
 
 /// Build [`Chain`], with an optional fourth resistor in parallel with R2.
-fn chain(parallel: bool) -> Chain {
+pub(crate) fn chain(parallel: bool) -> Chain {
     let mut parts = vec![resistor(), resistor(), resistor()];
     let mut connections = vec![((0, "2"), (1, "1")), ((1, "2"), (2, "1"))];
     if parallel {

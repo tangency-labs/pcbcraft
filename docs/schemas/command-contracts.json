@@ -1402,21 +1402,75 @@
           },
           "members": {
             "items": {
-              "additionalProperties": false,
-              "properties": {
-                "kind": {
-                  "const": "net"
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "net"
+                    },
+                    "net": {
+                      "format": "uuid",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "net"
+                  ],
+                  "type": "object"
                 },
-                "net": {
-                  "format": "uuid",
-                  "type": "string"
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "from": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "footprint": {
+                          "pattern": "^footprint-[1-9][0-9]*$",
+                          "type": "string"
+                        },
+                        "pad": {
+                          "pattern": "^[A-Za-z0-9+_-]{1,8}$",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "footprint",
+                        "pad"
+                      ],
+                      "type": "object"
+                    },
+                    "kind": {
+                      "const": "path"
+                    },
+                    "to": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "footprint": {
+                          "pattern": "^footprint-[1-9][0-9]*$",
+                          "type": "string"
+                        },
+                        "pad": {
+                          "pattern": "^[A-Za-z0-9+_-]{1,8}$",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "footprint",
+                        "pad"
+                      ],
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "from",
+                    "to"
+                  ],
+                  "type": "object"
                 }
-              },
-              "required": [
-                "kind",
-                "net"
-              ],
-              "type": "object"
+              ]
             },
             "maxItems": 128,
             "minItems": 2,
@@ -1442,6 +1496,56 @@
                 "required": [
                   "kind",
                   "net"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "from": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "footprint": {
+                        "pattern": "^footprint-[1-9][0-9]*$",
+                        "type": "string"
+                      },
+                      "pad": {
+                        "pattern": "^[A-Za-z0-9+_-]{1,8}$",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "footprint",
+                      "pad"
+                    ],
+                    "type": "object"
+                  },
+                  "kind": {
+                    "const": "path"
+                  },
+                  "to": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "footprint": {
+                        "pattern": "^footprint-[1-9][0-9]*$",
+                        "type": "string"
+                      },
+                      "pad": {
+                        "pattern": "^[A-Za-z0-9+_-]{1,8}$",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "footprint",
+                      "pad"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "from",
+                  "to"
                 ],
                 "type": "object"
               },
@@ -1565,21 +1669,75 @@
           },
           "members": {
             "items": {
-              "additionalProperties": false,
-              "properties": {
-                "kind": {
-                  "const": "net"
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {
+                      "const": "net"
+                    },
+                    "net": {
+                      "format": "uuid",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "net"
+                  ],
+                  "type": "object"
                 },
-                "net": {
-                  "format": "uuid",
-                  "type": "string"
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "from": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "footprint": {
+                          "pattern": "^footprint-[1-9][0-9]*$",
+                          "type": "string"
+                        },
+                        "pad": {
+                          "pattern": "^[A-Za-z0-9+_-]{1,8}$",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "footprint",
+                        "pad"
+                      ],
+                      "type": "object"
+                    },
+                    "kind": {
+                      "const": "path"
+                    },
+                    "to": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "footprint": {
+                          "pattern": "^footprint-[1-9][0-9]*$",
+                          "type": "string"
+                        },
+                        "pad": {
+                          "pattern": "^[A-Za-z0-9+_-]{1,8}$",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "footprint",
+                        "pad"
+                      ],
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "from",
+                    "to"
+                  ],
+                  "type": "object"
                 }
-              },
-              "required": [
-                "kind",
-                "net"
-              ],
-              "type": "object"
+              ]
             },
             "maxItems": 128,
             "minItems": 2,
@@ -1605,6 +1763,56 @@
                 "required": [
                   "kind",
                   "net"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "from": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "footprint": {
+                        "pattern": "^footprint-[1-9][0-9]*$",
+                        "type": "string"
+                      },
+                      "pad": {
+                        "pattern": "^[A-Za-z0-9+_-]{1,8}$",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "footprint",
+                      "pad"
+                    ],
+                    "type": "object"
+                  },
+                  "kind": {
+                    "const": "path"
+                  },
+                  "to": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "footprint": {
+                        "pattern": "^footprint-[1-9][0-9]*$",
+                        "type": "string"
+                      },
+                      "pad": {
+                        "pattern": "^[A-Za-z0-9+_-]{1,8}$",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "footprint",
+                      "pad"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "from",
+                  "to"
                 ],
                 "type": "object"
               },

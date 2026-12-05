@@ -708,7 +708,7 @@ fn historical_members_use_canonical_lookup_on_a_large_registry() {
     let linear: Vec<Member> = members
         .iter()
         .copied()
-        .filter(|member| !registry.record(member.net()).is_some_and(|record| matches!(record.state, State::Active {})))
+        .filter(|member| member.net().is_some_and(|net| !registry.record(net).is_some_and(|record| matches!(record.state, State::Active {}))))
         .collect();
     assert!(linear.contains(&unknown) && linear.len() > 1 && linear.len() < members.len(), "the fixture mixes all three states");
     for index in 0..MAX_GROUPS {
