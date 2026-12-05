@@ -85,6 +85,7 @@ mod placement_filters;
 mod preferences;
 mod project_browser;
 mod project_files;
+mod project_thumbnail;
 mod properties;
 #[cfg(not(target_arch = "wasm32"))]
 mod recent_projects;
@@ -184,6 +185,27 @@ const COMMAND_SEARCH: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAN
 
 /// A browser keeps Ctrl+N and Ctrl+Q for itself, and has no window of ours to quit.
 const IN_BROWSER: bool = cfg!(target_arch = "wasm32");
+
+/// Escape a file path for the status bar's fixed UI font: each non-ASCII character becomes a
+/// distinct `\u{...}` escape and a literal backslash doubles, so two different paths cannot
+/// collapse to the same label and the text still rasterises. Kept local to display.
+#[cfg(not(target_arch = "wasm32"))]
+fn status_path(path: &str) -> String {
+    use std::fmt::Write as _;
+    let mut escaped = String::with_capacity(path.len());
+    for c in path.chars() {
+        match c {
+            // Double a literal backslash so an ASCII `\u{...}` in the path stays distinct from
+            // an encoded non-ASCII character.
+            '\\' => escaped.push_str("\\\\"),
+            c if c.is_ascii() => escaped.push(c),
+            c => {
+                let _ = write!(escaped, "\\u{{{:x}}}", c as u32);
+            }
+        }
+    }
+    escaped
+}
 
 /// The Help rows, in SolidCraft's order. Returns the row picked this frame.
 /// Connect AI assistants is desktop only: the browser can't host a local connection.
@@ -474,7 +496,7 @@ pub struct PcbApp {
     updater: desktop_update::Updater,
     /// Whether the Home page replaces the ribbon and canvas. The project stays open behind it.
     home: bool,
-    /// Schematic previews for Home's bundled example cards, prepared when Home is first drawn.
+    /// Project previews for Home's bundled example cards, prepared when Home is first drawn.
     example_previews: example_projects::ExamplePreviews,
     /// The project path the desktop command line asked to open, spent on the first drawn
     /// frame; `None` keeps startup at Home.
@@ -1780,6 +1802,15 @@ impl PcbApp {
     /// A mirrored board keeps its orientation label alongside action hints and errors.
     fn status(&mut self, ui: &mut Ui) {
         let name = self.session.project().map_or("No project open", |p| p.name.as_str()).to_owned();
+        // Show which local copy is open, so two folders/archives of the same project can be told
+        // apart without leaving the editor. Read-only: this never derives document identity.
+        // The status bar uses a fixed UI font without CJK glyphs, so non-ASCII characters become
+        // distinct `\u{...}` escapes: the label rasterises and two paths that differ only there
+        // stay distinguishable. `ProjectFiles::location` still keeps the real path for logic.
+        #[cfg(not(target_arch = "wasm32"))]
+        let location = self.files.location(&self.session).map(|path| status_path(&path));
+        #[cfg(target_arch = "wasm32")]
+        let location: Option<String> = None;
         let message = self.message.clone();
         let cancelable = if matches!(self.dialog, Dialog::None) && !self.home && self.views.active.workspace == Workspace::Board {
             self.cancelable_pour()
@@ -1858,7 +1889,11 @@ impl PcbApp {
         shell::status_bar(
             ui,
             |ui| {
-                ui.label(dim(name));
+                if let Some(location) = &location {
+                    ui.label(dim(name)).on_hover_text(format!("Location: {location}"));
+                } else {
+                    ui.label(dim(name));
+                }
                 if let Some(probe) = self.views.net_probe_for(self.views.active.id(), &self.session) {
                     ui.label(dim(probe.status()));
                 }
@@ -1955,6 +1990,11 @@ impl PcbApp {
                     ui.label(dim("File operation in progress"));
                 } else if let Some(notice) = &self.file_notice {
                     ui.label(dim(notice.as_str()));
+                }
+                // Last, so a long path truncates behind the errors, hints and notices instead of
+                // pushing them past the clip edge. Hovering the project name still shows it all.
+                if let Some(location) = &location {
+                    ui.label(dim(format!(" · {location}")));
                 }
             },
             |ui| {
