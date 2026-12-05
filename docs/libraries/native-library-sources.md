@@ -911,8 +911,11 @@ and the labels keep one column. The compact panel shows the same choice as
 
 A **Categories** list above **Libraries** shows **All categories**, every loaded
 category name that has rows, with its row count, and, when some rows have no
-category, **Uncategorized**. A category with no rows is hidden unless it is the
-current choice, and the header counts the categories shown. Categories with the
+category, **Uncategorized**. The list, and the **Category** dropdown of compact
+and narrow catalogs, appear only when at least one loaded library has a category
+record; libraries with none, such as the bundled starter symbols, show no
+category choice. A category with no rows, Uncategorized included, is hidden
+unless it is the current choice, and the header counts the categories shown. Categories with the
 same name in different libraries merge into one row. Each category and library
 row stays on one line: a long name ends in an ellipsis and the count stays
 beside it. The category and library choices combine. Compact and narrow

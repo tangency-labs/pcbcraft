@@ -1480,6 +1480,23 @@ fn empty_categories_are_hidden_unless_selected() {
     assert_eq!(names(&browser), ["All categories", "Capacitor", "Resistor", "Uncategorized"]);
 }
 
+/// A chosen Uncategorized stays listed, with a zero count, after its last row goes.
+#[test]
+fn selected_uncategorized_stays_listed_when_empty() {
+    let mut catalog = library::sources::Catalog::default();
+    for (source, mut documents) in mpn_documents() {
+        documents.remove("parts/plain.json");
+        catalog.install(source, Arc::new(library::sources::NativeSource::load(&documents).unwrap())).unwrap();
+    }
+    let mut browser = PartsBrowser::default();
+    let rows = browser.catalog_results(&catalog);
+    let uncategorized =
+        |browser: &PartsBrowser| browser.category_rows(&rows).into_iter().find(|(category, _, _)| *category == CategoryFilter::Uncategorized);
+    assert_eq!(uncategorized(&browser), None);
+    browser.category = CategoryFilter::Uncategorized;
+    assert_eq!(uncategorized(&browser), Some((CategoryFilter::Uncategorized, "Uncategorized".to_owned(), 0)));
+}
+
 /// The side list shows no row for an empty category and its header counts the visible ones.
 #[test]
 fn categories_list_hides_empty_rows_and_counts_visible_ones() {
@@ -1532,6 +1549,8 @@ fn manufacturer_search_matches_mpn_manufacturer_value_description_and_specificat
     ] {
         assert_eq!(labels(&browser.query_results(&rows, query)), expected, "query={query:?}");
     }
+    // A row without an MPN matches the package cell it shows.
+    assert!(labels(&browser.query_results(&rows, "0603")).contains(&"Plain resistor".to_owned()));
 }
 
 /// The Generic parts choice keeps the previous one-row-per-part list.

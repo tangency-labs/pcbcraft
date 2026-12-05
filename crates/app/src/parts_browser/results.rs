@@ -89,10 +89,11 @@ impl PartsBrowser {
             }
             text
         };
-        // An MPN row matches its own record and the generic part's names and description.
+        // An MPN row matches its own record and the generic part's names and description; a row
+        // without an MPN also matches the value and package cells it shows.
         let orderable_text = |e: &Entry| {
             let Some(m) = &e.3 else {
-                return generic_text(e);
+                return format!("{} {} {}", generic_text(e), e.default_value(), e.package());
             };
             let mut text = format!("{} {} {} {} {} {}", m.mpn, m.manufacturer, e.default_value(), e.package(), e.description(), e.name());
             for value in m.specifications.values() {
@@ -128,7 +129,8 @@ impl PartsBrowser {
     }
     /// All categories, then every loaded category name with rows sorted by name, then
     /// Uncategorized when it has rows. Counts cover the current presentation across all
-    /// libraries; an empty category stays listed only while it is the current choice.
+    /// libraries; an empty category, Uncategorized included, stays listed only while it is the
+    /// current choice.
     pub(super) fn category_rows(&self, rows: &Results) -> Vec<(CategoryFilter, String, usize)> {
         let list = rows.list(self.rows_mode(rows));
         let mut tree = vec![(CategoryFilter::All, "All categories".to_owned(), list.all.len())];
@@ -141,8 +143,9 @@ impl PartsBrowser {
                 tree.push((category, name.clone(), count));
             }
         }
-        if let Some(&count) = list.category_counts.get(&None) {
-            tree.push((CategoryFilter::Uncategorized, "Uncategorized".to_owned(), count));
+        let uncategorized = list.category_counts.get(&None).copied();
+        if uncategorized.is_some() || self.category == CategoryFilter::Uncategorized {
+            tree.push((CategoryFilter::Uncategorized, "Uncategorized".to_owned(), uncategorized.unwrap_or(0)));
         }
         tree
     }
