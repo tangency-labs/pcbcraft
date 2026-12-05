@@ -86,6 +86,11 @@
   zones as ideal nodes, and branch currents resolved. Parallel copper, zone
   crossings and unspecified thickness are explicit statuses with reasons, never
   guesses; see [DC voltage drop](../pcb/voltage-drop.md).
+- `pcb.route_quality_report` lists, per net, routed length against the pads' minimum spanning
+  distance, closed loops, acute and non-45° corners, dangling ends, vias whose tracks stay on one
+  layer and via pairs that hop to another layer and back, each with object IDs and a location.
+  It is read-only, bounded by `limit` and filtered by net or region; see
+  [Route quality report](../pcb/route-quality.md).
 - Closed outlines use even-odd nesting for cutouts. Meeting outlines form one union component and
   report `ambiguous_outline`, while disjoint cutouts stay cutouts.
 - Native background and browser incremental DRC support cancellation, stage progress, coalesced
