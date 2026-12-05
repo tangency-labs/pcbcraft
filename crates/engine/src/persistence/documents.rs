@@ -3817,8 +3817,8 @@ struct BoardRows {
 
 impl BoardRows {
     /// Lower bound on this pass's steps from list lengths alone: one per graphics layer and item,
-    /// zone, pour keepout, arc, teardrop, track, footprint and via plus the delimiters. Each test-point mark on a
-    /// footprint pad adds one more step, found only while stepping.
+    /// zone, pour keepout, arc, teardrop, track, footprint, via and local-net row plus the delimiters. Each
+    /// test-point mark on a footprint pad adds one more step, found only while stepping.
     fn steps_lower_bound(board: &crate::board::Board) -> usize {
         let list = |len: usize| if len == 0 { 1 } else { len.saturating_add(2) };
         let graphics = board.drawings.as_ref().map_or(0, |graphics| graphics.layers.len().saturating_add(graphics.items.len()).saturating_add(2));
@@ -3832,6 +3832,7 @@ impl BoardRows {
             .saturating_add(list(board.vias.len()))
             .saturating_add(board.footprints().len().saturating_add(1))
             .saturating_add(board.vias.len().saturating_add(1))
+            .saturating_add(list(board.local_nets.rows().len()))
             .saturating_add(1)
     }
 
@@ -4225,6 +4226,36 @@ mod tests {
             assert!(total > initial_total);
         }
         assert_eq!(check.byte_count(), saved.len());
+    }
+
+    /// The rows estimate counts the local-net list, so writing it does not grow the progress total:
+    /// a board without test-point marks takes exactly the estimated steps, with and without rows.
+    #[test]
+    fn board_rows_estimate_counts_local_net_rows() {
+        use super::BoardRows;
+        use crate::board::local_nets::{LocalNets, Row};
+
+        /// Write the rows into a scratch buffer and count every step, the last one included.
+        fn steps(board: &crate::board::Board) -> usize {
+            let mut rows = BoardRows::default();
+            let mut sink = Vec::<u8>::new();
+            let mut count = 1usize;
+            while !rows.step(&mut sink, board).unwrap() {
+                count += 1;
+            }
+            count
+        }
+
+        let plain = routed_fixture().snapshot().unwrap();
+        let mut named = (*plain).clone();
+        let rows = vec![Row::Net { id: 1, name: "LOCAL_A".into() }, Row::Net { id: 2, name: "LOCAL_B".into() }];
+        let nets = LocalNets::from_rows(rows, &named.board).unwrap();
+        Arc::make_mut(&mut named.board).local_nets = Arc::new(nets);
+        assert_eq!(named.board.local_nets.rows().len(), 2);
+        assert_eq!(steps(&plain.board), BoardRows::steps_lower_bound(&plain.board));
+        assert_eq!(steps(&named.board), BoardRows::steps_lower_bound(&named.board));
+        // An empty list is one step; two rows are an opening, two rows and a closing step.
+        assert_eq!(BoardRows::steps_lower_bound(&named.board), BoardRows::steps_lower_bound(&plain.board) + 3);
     }
 
     /// Build a strictly convex `count`-vertex polygon in nanometres for zone validation tests.
