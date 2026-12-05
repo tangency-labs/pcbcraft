@@ -5,6 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::{Body, ErrorCode, GeometryError, MAX_LENGTH_NM, Result, kernel};
 
 mod preview;
+mod steps;
+
+pub use steps::{CutoutSteps, OutlineSteps};
 
 /// A point in the PCB's XY plane, in authored board coordinates and whole nanometres.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

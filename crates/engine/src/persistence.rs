@@ -19,9 +19,9 @@ mod archive;
 pub(crate) mod assets;
 pub use archive::ArchiveEncoder;
 mod documents;
+pub(crate) use documents::{BoardSizeCheck, PairDocumentBudget, PairDocumentProbe, check_board_document_size, document_row_framing_bytes};
 #[cfg(test)]
-pub(crate) use documents::historical_documents;
-pub(crate) use documents::{PairDocumentBudget, PairDocumentProbe, check_board_document_size, document_row_framing_bytes};
+pub(crate) use documents::{historical_documents, take_board_record_writes};
 pub mod layout;
 mod part_group_storage;
 pub use documents::{
