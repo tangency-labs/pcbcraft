@@ -381,7 +381,8 @@ fn mounting_face_copper_override_bounds_the_body() {
     };
     definition.pads = vec![circle.clone(), RectPad { number: "2".into(), center: Point { x_nm: 10_000_000, y_nm: 0 }, ..circle }];
     assert_eq!(definition.body_centre(), Point { x_nm: 5_000_000, y_nm: 0 }, "pads without an override keep their base-land bounds");
-    let mounting = |feature| Some(Box::new(PadStack { copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature }], ..PadStack::default() }));
+    let mounting =
+        |feature| Some(Box::new(PadStack { copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature }], ..PadStack::default() }));
     // The override moves pad 2's copper 2 mm right: the body now spans -1 mm to 13 mm.
     let moved = OffsetLand { geometry: definition.pads[1].land(), offset: Point { x_nm: 2_000_000, y_nm: 0 } };
     definition.pads[1].pad_stack = mounting(LayerFeature::Shape { land: moved });
