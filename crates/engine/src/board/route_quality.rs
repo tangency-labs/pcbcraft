@@ -56,11 +56,13 @@ fn conventions() -> Value {
     json!({
         "detour": format!("routed track and arc length above {DETOUR_LIMIT} times the minimum spanning tree of the net's pad centres; assessed only when copper joins every pad and the net has no zone"),
         "loop": "one finding per independent cycle in the net's track graph; the items are the cycle's copper",
-        "corners": format!("checked where exactly two straight tracks meet away from pads and vias; acute below 90° interior angle, off-angle when the bend is more than {ANGLE_TOLERANCE_DEG}° from a multiple of 45°; arc ends are not checked"),
+        "corners": format!("checked where exactly two straight tracks meet away from pads and vias; acute below 90° interior angle less the tolerance, off-angle when the bend is more than {ANGLE_TOLERANCE_DEG}° from a multiple of 45°; arc ends are not checked"),
         "dangling_end": "a track or arc end that reaches no other copper, pad or via; stub_length_nm walks back to the first junction, pad or via",
         "single_layer_via": "a via whose tracks all lie on one layer, or that carries no track; not assessed on nets with zones",
         "via_pair": "two vias joined by a plain run on another layer, each with one track on a shared layer, so the run could stay on that layer; obstacles are not checked",
-        "junctions": "ends join inside vias, inside pad lands on their layer, at equal points on their layer, or on the interior of a straight track on their layer",
+        "junctions": "ends join a via whose pad their copper touches, a pad land on their layer that covers them, equal points on their layer, or the interior of a straight track on their layer; split pieces keep the trunk's centreline",
+        "grouping": "nets are grouped from routed copper and pads only, so a zone fill does not change the report",
+        "net_index": "snapshot-local board net membership, valid only for the reported revision",
         "not_modelled": ["zones and pours", "tracks crossing pads", "overlapping collinear copper", "differential pairs"]
     })
 }
@@ -71,12 +73,15 @@ pub(crate) struct NetPad {
     pub(crate) pad: String,
     pub(crate) center: Point,
     lands: Vec<(Uuid, Contour)>,
+    /// The farthest land corner from the centre, a cheap bound before the contour test.
+    radius_nm: f64,
 }
 
 impl NetPad {
     /// Whether this pad's land on `layer` covers `at`.
     fn covers(&self, layer: Uuid, at: Point) -> bool {
-        self.lands.iter().any(|(land_layer, contour)| *land_layer == layer && contour.overlaps_segment(at, at, 0.))
+        distance(self.center, at) <= self.radius_nm
+            && self.lands.iter().any(|(land_layer, contour)| *land_layer == layer && contour.overlaps_segment(at, at, 0.))
     }
 }
 
@@ -168,6 +173,70 @@ fn project(a: Point, b: Point, at: Point) -> Option<(f64, f64)> {
     Some((t, (at.x_nm as f64 - px).hypot(at.y_nm as f64 - py)))
 }
 
+// Counts projection tests in split search, so a test can show the search stays
+// local on a large net. The count applies only to the calling test thread.
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static PROJECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Smallest grid cell for split candidates, 1 mm.
+const MIN_CELL_NM: f64 = 1_000_000.;
+
+/// Free points and vias bucketed in square cells at least twice the widest
+/// split reach, so every node within reach of a track lies in the 3 × 3 cells
+/// around some sample taken every half cell along the track.
+struct SplitGrid {
+    cell_nm: f64,
+    cells: std::collections::HashMap<(i64, i64), Vec<usize>>,
+}
+
+impl SplitGrid {
+    /// Bucket the graph's free points and vias. The cell size follows the
+    /// widest track half-width plus via radius in the net.
+    fn new(graph: &Graph, net: &NetCopper<'_>) -> Self {
+        let half = net.tracks.iter().map(|track| track.width_nm).max().unwrap_or(0) as f64 / 2.;
+        let via = net.vias.iter().map(|via| via.diameter_nm).max().unwrap_or(0) as f64 / 2.;
+        let cell_nm = MIN_CELL_NM.max(2. * (half + via));
+        let mut cells: std::collections::HashMap<(i64, i64), Vec<usize>> = std::collections::HashMap::new();
+        for (node, kind) in graph.nodes.iter().enumerate() {
+            let at = match *kind {
+                Node::Point(_, at) => at,
+                Node::Via(index) => net.vias[index].at,
+                Node::Pad(_) => continue,
+            };
+            cells.entry(Self::cell(cell_nm, at.x_nm as f64, at.y_nm as f64)).or_default().push(node);
+        }
+        SplitGrid { cell_nm, cells }
+    }
+
+    /// The cell holding a point.
+    fn cell(cell_nm: f64, x: f64, y: f64) -> (i64, i64) {
+        ((x / cell_nm).floor() as i64, (y / cell_nm).floor() as i64)
+    }
+
+    /// Nodes in the cells around the segment `a`–`b`, in ascending node order,
+    /// so split order for equal projections matches a full scan.
+    fn near(&self, a: Point, b: Point) -> Vec<usize> {
+        let length = distance(a, b);
+        let steps = (length / (self.cell_nm / 2.)).ceil().max(1.) as i64;
+        let mut cells = BTreeSet::new();
+        for step in 0..=steps {
+            let t = step as f64 / steps as f64;
+            let (cx, cy) = Self::cell(self.cell_nm, a.x_nm as f64 + t * (b.x_nm - a.x_nm) as f64, a.y_nm as f64 + t * (b.y_nm - a.y_nm) as f64);
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    cells.insert((cx + dx, cy + dy));
+                }
+            }
+        }
+        let mut nodes: Vec<usize> = cells.iter().filter_map(|cell| self.cells.get(cell)).flatten().copied().collect();
+        nodes.sort_unstable();
+        nodes.dedup();
+        nodes
+    }
+}
+
 /// The track graph of one net, with node lookup during construction.
 struct Graph {
     nodes: Vec<Node>,
@@ -176,11 +245,12 @@ struct Graph {
 }
 
 impl Graph {
-    /// The node an end of copper on `layer` at `at` joins: the first via it lies
-    /// inside, else the first pad whose land on that layer covers it, else the
-    /// free point on that layer.
-    fn end_node(&mut self, net: &NetCopper<'_>, layer: Uuid, at: Point) -> usize {
-        if let Some(index) = net.vias.iter().position(|via| distance(via.at, at) <= via.diameter_nm as f64 / 2.) {
+    /// The node an end of copper on `layer` at `at` joins: the first via whose
+    /// pad its copper (`half_width_nm` around the end) touches, else the first
+    /// pad whose land on that layer covers the end, else the free point on that
+    /// layer.
+    fn end_node(&mut self, net: &NetCopper<'_>, layer: Uuid, at: Point, half_width_nm: f64) -> usize {
+        if let Some(index) = net.vias.iter().position(|via| distance(via.at, at) <= via.diameter_nm as f64 / 2. + half_width_nm) {
             return index + net.pads.len();
         }
         if let Some(index) = net.pads.iter().position(|pad| pad.covers(layer, at)) {
@@ -194,35 +264,55 @@ impl Graph {
     }
 
     /// Build the net's graph: pads, then vias, then free points; straight tracks
-    /// split where another end on their layer, or a via, lies on their interior.
+    /// split where another end on their layer lies within half their width of
+    /// the centreline, or where a via pad touches their copper. Split pieces keep
+    /// the trunk's centreline geometry; the branch end stays the shared node.
+    /// Split candidates come from a uniform grid, so each track tests only the
+    /// nodes near it.
     fn build(net: &NetCopper<'_>) -> Self {
         let mut graph = Graph { nodes: Vec::new(), points: BTreeMap::new(), edges: Vec::new() };
         graph.nodes.extend((0..net.pads.len()).map(Node::Pad));
         graph.nodes.extend((0..net.vias.len()).map(Node::Via));
-        let track_ends: Vec<(usize, usize)> =
-            net.tracks.iter().map(|track| (graph.end_node(net, track.layer, track.start), graph.end_node(net, track.layer, track.end))).collect();
+        let track_ends: Vec<(usize, usize)> = net
+            .tracks
+            .iter()
+            .map(|track| {
+                let half = track.width_nm as f64 / 2.;
+                (graph.end_node(net, track.layer, track.start, half), graph.end_node(net, track.layer, track.end, half))
+            })
+            .collect();
         let mut arcs: Vec<(usize, usize, f64)> = Vec::new();
         for arc in &net.arcs {
             let length = ArcGeometry::from_track(arc).map_or(distance(arc.start, arc.end), |geometry| geometry.radius() * geometry.sweep());
-            arcs.push((graph.end_node(net, arc.layer, arc.start), graph.end_node(net, arc.layer, arc.end), length));
+            let half = arc.width_nm as f64 / 2.;
+            arcs.push((graph.end_node(net, arc.layer, arc.start, half), graph.end_node(net, arc.layer, arc.end, half), length));
         }
+        let grid = SplitGrid::new(&graph, net);
         for (track, &(start, end)) in net.tracks.iter().zip(&track_ends) {
+            let half = track.width_nm as f64 / 2.;
             let mut splits: Vec<(f64, usize, Point)> = Vec::new();
-            for (node, kind) in graph.nodes.iter().enumerate() {
-                let (at, reach) = match *kind {
-                    Node::Point(layer, at) if layer == track.layer => (at, track.width_nm as f64 / 2.),
-                    Node::Via(index) => (net.vias[index].at, net.vias[index].diameter_nm as f64 / 2.),
+            for node in grid.near(track.start, track.end) {
+                let (at, reach) = match graph.nodes[node] {
+                    Node::Point(layer, at) if layer == track.layer => (at, half),
+                    Node::Via(index) => (net.vias[index].at, net.vias[index].diameter_nm as f64 / 2. + half),
                     _ => continue,
                 };
                 if node == start || node == end {
                     continue;
                 }
+                #[cfg(test)]
+                PROJECTIONS.with(|count| count.set(count.get() + 1));
                 if let Some((t, offset)) = project(track.start, track.end, at)
                     && t > 0.
                     && t < 1.
                     && offset <= reach
                 {
-                    splits.push((t, node, at));
+                    // The piece ends on the trunk's centreline, not at the branch end.
+                    let on_line = Point {
+                        x_nm: (track.start.x_nm as f64 + t * (track.end.x_nm - track.start.x_nm) as f64).round() as i64,
+                        y_nm: (track.start.y_nm as f64 + t * (track.end.y_nm - track.start.y_nm) as f64).round() as i64,
+                    };
+                    splits.push((t, node, on_line));
                 }
             }
             splits.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -310,17 +400,19 @@ fn loops(graph: &Graph, incident: &[Vec<usize>], net: &NetCopper<'_>, findings: 
         while a != b {
             if depth[a] >= depth[b] {
                 let Some((up, via)) = parent[a] else { break };
-                left.push(graph.edges[via].object);
+                left.push(via);
                 a = up;
             } else {
                 let Some((up, via)) = parent[b] else { break };
-                right.push(graph.edges[via].object);
+                right.push(via);
                 b = up;
             }
         }
         right.reverse();
-        let items = distinct(std::iter::once(edge.object).chain(left).chain(right));
-        let length_nm: f64 = graph.edges.iter().filter(|other| items.contains(&other.object)).map(|other| other.length_nm).sum();
+        // Sum the cycle's own edges; a track split into pieces counts only the pieces on the cycle.
+        let cycle: Vec<usize> = std::iter::once(index).chain(left).chain(right).collect();
+        let length_nm: f64 = cycle.iter().map(|edge| graph.edges[*edge].length_nm).sum();
+        let items = distinct(cycle.iter().map(|edge| graph.edges[*edge].object));
         let at = graph.position(net, edge.from);
         findings.push(Finding { kind: "loop", at, items, detail: json!({"length_nm": length_nm.round() as i64}) });
     }
@@ -379,19 +471,24 @@ fn dangling(graph: &Graph, incident: &[Vec<usize>], findings: &mut Vec<Finding>)
     }
 }
 
-/// Via findings: vias whose tracks all lie on one layer, and pairs of vias
-/// joined by a plain run on another layer whose remaining tracks share a layer.
-fn vias(graph: &Graph, incident: &[Vec<usize>], net: &NetCopper<'_>, findings: &mut Vec<Finding>) {
+/// Via findings: vias whose tracks all lie on one layer, unless `zoned` says a
+/// zone may join them, and pairs of vias joined by a plain run on another layer
+/// whose remaining tracks share a layer.
+fn vias(graph: &Graph, incident: &[Vec<usize>], net: &NetCopper<'_>, zoned: bool, findings: &mut Vec<Finding>) {
     let first_via = net.pads.len();
     for (index, via) in net.vias.iter().enumerate() {
         let node = first_via + index;
         let layers: BTreeSet<Uuid> = incident[node].iter().map(|edge| graph.edges[*edge].layer).collect();
         if layers.len() <= 1 {
+            if zoned {
+                continue;
+            }
             let items = distinct(std::iter::once(via.id).chain(incident[node].iter().map(|edge| graph.edges[*edge].object)));
             findings.push(Finding { kind: "single_layer_via", at: via.at, items, detail: json!({"tracks": incident[node].len(), "layers": layers}) });
             continue;
         }
         let [a, b] = incident[node][..] else { continue };
+        let mut reported = None;
         for (hop, stay) in [(a, b), (b, a)] {
             let (hop_layer, stay_layer) = (graph.edges[hop].layer, graph.edges[stay].layer);
             let (mut current, mut edge) = (node, hop);
@@ -416,6 +513,11 @@ fn vias(graph: &Graph, incident: &[Vec<usize>], net: &NetCopper<'_>, findings: &
             if graph.edges[exit].layer != stay_layer || graph.edges[edge].layer != hop_layer {
                 continue;
             }
+            // Two parallel runs to the same via are one pair.
+            if reported == Some(other) {
+                continue;
+            }
+            reported = Some(other);
             let items = distinct([via.id, net.vias[other].id].into_iter().chain(run));
             // Located at the via with the least x, then y, so the location does not follow ID order.
             let at = [via.at, net.vias[other].at].into_iter().min_by_key(|at| (at.x_nm, at.y_nm)).unwrap_or(via.at);
@@ -429,8 +531,8 @@ fn vias(graph: &Graph, incident: &[Vec<usize>], net: &NetCopper<'_>, findings: &
     }
 }
 
-/// Analyze one net. `complete` says copper joins every pad of the net, and
-/// `zoned` that the net has zone copper, which suppresses the detour and
+/// Analyze one net. `complete` says routed copper joins every pad of the net,
+/// and `zoned` that the net has a zone, which suppresses the detour and
 /// single-layer via assessments.
 pub(crate) fn analyze(net: &NetCopper<'_>, complete: bool, zoned: bool) -> NetAnalysis {
     let graph = Graph::build(net);
@@ -461,9 +563,7 @@ pub(crate) fn analyze(net: &NetCopper<'_>, complete: bool, zoned: bool) -> NetAn
             }),
         });
     }
-    if !zoned {
-        vias(&graph, &incident, net, &mut findings);
-    }
+    vias(&graph, &incident, net, zoned, &mut findings);
     corners(&graph, &incident, &mut findings);
     dangling(&graph, &incident, &mut findings);
     NetAnalysis { routed_length_nm, airwire_length_nm: airwire, detour_ratio, status, findings }
@@ -492,7 +592,8 @@ impl<'a> BoardView<'a> {
         self,
         only: Option<usize>,
     ) -> Result<(BTreeMap<usize, NetCopper<'a>>, BTreeMap<(String, String), usize>, usize), CommandError> {
-        let presentation = self.copper_presentation(false).map_err(CommandError::Unavailable)?;
+        // Routed copper only: a poured zone must not change which net a track joins.
+        let presentation = self.routed_copper_presentation().map_err(CommandError::Unavailable)?;
         let membership =
             |id: &Uuid| presentation.copper.island_for(id).and_then(|island| presentation.net_memberships.get(island).copied().flatten());
         let wanted = |member: usize| only.is_none_or(|only| only == member);
@@ -525,14 +626,16 @@ impl<'a> BoardView<'a> {
         for footprint in self.footprints() {
             for pad in footprint.pads {
                 let Some(member) = pad.net_membership.filter(|member| nets.contains_key(member)) else { continue };
-                let lands = match &pad.copper_layers {
+                let resolved: Vec<(Uuid, super::view::PadLand)> = match &pad.copper_layers {
                     Some(super::view::CopperLayers::Resolved { layers, .. }) => {
-                        layers.iter().filter_map(|layer| pad.copper_land_on(*layer).map(|land| (*layer, land.contour()))).collect()
+                        layers.iter().filter_map(|layer| pad.copper_land_on(*layer).map(|land| (*layer, land))).collect()
                     }
                     _ => Vec::new(),
                 };
+                let radius_nm = resolved.iter().flat_map(|(_, land)| land.corners).map(|corner| distance(pad.center, corner)).fold(0., f64::max) + 1.;
+                let lands = resolved.into_iter().map(|(layer, land)| (layer, land.contour())).collect();
                 if let Some(net) = nets.get_mut(&member) {
-                    net.pads.push(NetPad { footprint: footprint.id.clone(), pad: pad.number.clone(), center: pad.center, lands });
+                    net.pads.push(NetPad { footprint: footprint.id.clone(), pad: pad.number.clone(), center: pad.center, lands, radius_nm });
                 }
             }
         }
@@ -575,7 +678,7 @@ impl Session {
             view.zones().iter().filter_map(|zone| intent.ids.get(&zone.net).copied()).collect()
         };
         let mut rows = Vec::new();
-        let mut findings: Vec<(String, Finding)> = Vec::new();
+        let mut findings: Vec<((String, usize), Finding)> = Vec::new();
         for (member, net) in &nets {
             let pad_islands: BTreeSet<Option<usize>> =
                 net.pads.iter().map(|pad| islands.get(&(pad.footprint.clone(), pad.pad.clone())).copied()).collect();
@@ -584,6 +687,7 @@ impl Session {
             let name = view.net_membership_name(*member).unwrap_or_default();
             rows.push(json!({
                 "name": name,
+                "net_index": member,
                 "pads": net.pads.len(),
                 "tracks": net.tracks.len(),
                 "arcs": net.arcs.len(),
@@ -594,7 +698,7 @@ impl Session {
                 "status": analysis.status,
                 "findings": analysis.findings.len()
             }));
-            findings.extend(analysis.findings.into_iter().map(|finding| (name.clone(), finding)));
+            findings.extend(analysis.findings.into_iter().map(|finding| ((name.clone(), *member), finding)));
         }
         if let Some([min_x, min_y, max_x, max_y]) = region {
             findings.retain(|(_, finding)| (min_x..=max_x).contains(&finding.at.x_nm) && (min_y..=max_y).contains(&finding.at.y_nm));
@@ -602,7 +706,7 @@ impl Session {
         findings.sort_by(|(name_a, a), (name_b, b)| {
             (kind_rank(a.kind), name_a, a.at.x_nm, a.at.y_nm, &a.items).cmp(&(kind_rank(b.kind), name_b, b.at.x_nm, b.at.y_nm, &b.items))
         });
-        rows.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+        rows.sort_by(|a, b| (a["name"].as_str(), a["net_index"].as_u64()).cmp(&(b["name"].as_str(), b["net_index"].as_u64())));
         let mut counts: BTreeMap<&str, usize> = KINDS.iter().map(|kind| (*kind, 0)).collect();
         for (_, finding) in &findings {
             *counts.entry(finding.kind).or_default() += 1;
@@ -611,10 +715,11 @@ impl Session {
         let listed: Vec<Value> = findings
             .into_iter()
             .take(limit)
-            .map(|(net, finding)| {
+            .map(|((net, net_index), finding)| {
                 json!({
                     "kind": finding.kind,
                     "net": net,
+                    "net_index": net_index,
                     "at": finding.at,
                     "items": finding.items.iter().take(MAX_FINDING_ITEMS).collect::<Vec<_>>(),
                     "item_total": finding.items.len(),

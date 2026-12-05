@@ -258,3 +258,140 @@ fn an_incomplete_net_has_no_ratio() {
     assert_eq!(quality["findings"][0]["at"], json!(tip));
     assert_eq!(items(&quality["findings"][0]), sorted(stub));
 }
+
+/// Graph-level cases on hand-built copper, without a project.
+mod graph {
+    use super::super::{NetCopper, PROJECTIONS, analyze};
+    use crate::{
+        board::track::{Track, Via},
+        schematic::Point,
+    };
+    use uuid::Uuid;
+
+    /// A deterministic ID.
+    fn id(n: u128) -> Uuid {
+        Uuid::from_u128(n + 1)
+    }
+
+    /// A 0.1 mm track between two points.
+    fn track(n: u128, layer: Uuid, start: (i64, i64), end: (i64, i64)) -> Track {
+        Track {
+            id: id(n),
+            locked: false,
+            layer,
+            width_nm: 100_000,
+            start: Point { x_nm: start.0, y_nm: start.1 },
+            end: Point { x_nm: end.0, y_nm: end.1 },
+        }
+    }
+
+    /// A 0.5 mm via.
+    fn via(n: u128, at: (i64, i64)) -> Via {
+        Via {
+            id: id(n),
+            net_assignment: None,
+            locked: false,
+            at: Point { x_nm: at.0, y_nm: at.1 },
+            diameter_nm: 500_000,
+            drill_nm: 300_000,
+            test_points: Default::default(),
+        }
+    }
+
+    /// Analyze hand-built copper with no pads.
+    fn run(tracks: &[Track], vias: &[Via], zoned: bool) -> super::super::NetAnalysis {
+        let net = NetCopper { tracks: tracks.iter().collect(), arcs: Vec::new(), vias: vias.iter().collect(), pads: Vec::new() };
+        analyze(&net, false, zoned)
+    }
+
+    /// One net of 3,050 tracks: 50 joined 20 mm spine pieces and 3,000 branches
+    /// whose ends split the spine. Split search tests only nearby nodes, far
+    /// fewer than the 18.6 million pairs of a full scan, and every branch tip
+    /// is reported once.
+    #[test]
+    fn a_large_net_tests_only_nearby_split_candidates() {
+        let front = id(1_000_000);
+        let mut tracks = Vec::new();
+        for k in 0..50_i64 {
+            tracks.push(track(tracks.len() as u128, front, (k * 20_000_000, 0), ((k + 1) * 20_000_000, 0)));
+            for j in 1..=60_i64 {
+                let x = k * 20_000_000 + j * 300_000;
+                tracks.push(track(tracks.len() as u128, front, (x, 0), (x, 5_000_000)));
+            }
+        }
+        assert_eq!(tracks.len(), 3_050);
+        PROJECTIONS.with(|count| count.set(0));
+        let started = std::time::Instant::now();
+        let analysis = run(&tracks, &[], false);
+        let elapsed = started.elapsed();
+        let projections = PROJECTIONS.with(|count| count.get());
+        eprintln!("route quality: 3,050-track net analyzed in {elapsed:?} with {projections} projection tests");
+        assert!(projections < 200_000, "{projections} projection tests");
+        assert_eq!(analysis.routed_length_nm.round() as i64, 50 * 20_000_000 + 3_000 * 5_000_000);
+        let kinds = |kind: &str| analysis.findings.iter().filter(|finding| finding.kind == kind).count();
+        assert_eq!(kinds("dangling_end"), 3_000 + 2, "every branch tip and both spine ends");
+        assert_eq!(analysis.findings.len(), 3_002);
+    }
+
+    /// A 1 mm square whose lower side is the middle of a 3 mm track: the loop is
+    /// 4 mm, counting only the split piece on the cycle.
+    #[test]
+    fn a_loop_counts_only_its_own_pieces() {
+        let front = id(1_000_000);
+        let tracks = [
+            track(0, front, (0, 0), (3_000_000, 0)),
+            track(1, front, (1_000_000, 0), (1_000_000, 1_000_000)),
+            track(2, front, (1_000_000, 1_000_000), (2_000_000, 1_000_000)),
+            track(3, front, (2_000_000, 1_000_000), (2_000_000, 0)),
+        ];
+        let analysis = run(&tracks, &[], false);
+        let loops: Vec<_> = analysis.findings.iter().filter(|finding| finding.kind == "loop").collect();
+        assert_eq!(loops.len(), 1);
+        assert_eq!(loops[0].detail["length_nm"], 4_000_000);
+        assert_eq!(loops[0].items.len(), 4);
+    }
+
+    /// Two vias joined on both layers are one pair, and a via pair is still
+    /// reported on a net with a zone, where single-layer vias are not.
+    #[test]
+    fn parallel_runs_are_one_pair_and_pairs_survive_zones() {
+        let (front, back) = (id(1_000_000), id(1_000_001));
+        let vias = [via(100, (0, 0)), via(101, (3_000_000, 0))];
+        let tracks = [track(0, front, (0, 0), (3_000_000, 0)), track(1, back, (0, 0), (3_000_000, 0))];
+        for zoned in [false, true] {
+            let analysis = run(&tracks, &vias, zoned);
+            let pairs = analysis.findings.iter().filter(|finding| finding.kind == "via_pair").count();
+            assert_eq!(pairs, 1, "zoned: {zoned}");
+        }
+        let lonely = [via(102, (10_000_000, 0))];
+        let stub = [track(2, front, (10_000_000, 0), (12_000_000, 0))];
+        let single = |zoned| run(&stub, &lonely, zoned).findings.iter().filter(|finding| finding.kind == "single_layer_via").count();
+        assert_eq!((single(false), single(true)), (1, 0));
+    }
+
+    /// A track whose copper touches a via pad joins the via, and a branch that
+    /// ends off a trunk's centreline splits the trunk on its centreline, so the
+    /// trunk's 90° end corner is not misread.
+    #[test]
+    fn contacts_use_copper_width_and_splits_keep_the_centreline() {
+        let (front, back) = (id(1_000_000), id(1_000_001));
+        // The front end stops 0.29 mm from the via centre: outside its 0.25 mm radius,
+        // but its 0.05 mm half-width reaches the pad.
+        let vias = [via(100, (0, 0))];
+        let tracks = [track(0, front, (-5_000_000, 0), (-290_000, 0)), track(1, back, (0, 0), (5_000_000, 0))];
+        let analysis = run(&tracks, &vias, false);
+        assert!(analysis.findings.iter().all(|finding| finding.kind == "dangling_end"), "{:?}", analysis.findings);
+        assert_eq!(analysis.findings.len(), 2, "only the two far ends dangle");
+
+        // Trunk 0→(2,0) then a 90° turn up; a branch ends 0.04 mm off the trunk near its end.
+        let tracks = [
+            track(0, front, (0, 0), (2_000_000, 0)),
+            track(1, front, (2_000_000, 0), (2_000_000, 2_000_000)),
+            track(2, front, (1_900_000, -40_000), (1_900_000, -3_000_000)),
+        ];
+        let analysis = run(&tracks, &[], false);
+        let corners: Vec<_> = analysis.findings.iter().filter(|finding| finding.kind.ends_with("corner")).collect();
+        assert!(corners.is_empty(), "{corners:?}");
+        assert_eq!(analysis.routed_length_nm.round() as i64, 2_000_000 + 2_000_000 + 2_960_000);
+    }
+}
