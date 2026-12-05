@@ -139,8 +139,31 @@ pub(crate) enum Completion {
     NotWritten(String),
     Published(Request, Result<Arc<sources::NativeSource>, String>),
     Unconfirmed(Request, String),
-    Created { source: String, path: String, parsed: Arc<sources::NativeSource>, generation: u64, return_to: Option<Box<Draft>> },
+    Created {
+        source: String,
+        path: String,
+        parsed: Arc<sources::NativeSource>,
+        generation: u64,
+        return_to: Option<Box<Draft>>,
+    },
     Cancelled(Option<Box<Draft>>),
+    /// The person picked a STEP file to import; the form asks for its library and metadata.
+    ModelPicked(std::path::PathBuf),
+}
+
+/// The Import 3D model form: a picked STEP file, its destination and the record metadata that
+/// `app.library_import_model` needs. The record stores only the file name, never the path.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+pub(crate) struct ModelImport {
+    path: std::path::PathBuf,
+    source: String,
+    name: String,
+    license: String,
+    /// Empty until the person chooses: redistribution records a decision and has no default.
+    redistribution: String,
+    origin: String,
+    error: Option<String>,
 }
 
 /// Progress captures retry authority before any write; a final result releases the worker slot.
@@ -689,6 +712,63 @@ impl PcbApp {
         result
     }
 
+    /// Import 3D model…: pick a STEP file on the publication worker, then open the import form.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn pick_model_import(&mut self, ctx: &Context) -> Result<(), String> {
+        if self.library_editors.busy() || self.library_sources.busy() || self.library_mutation_busy() {
+            return Err("Finish the current library operation first.".into());
+        }
+        self.library_editors.publisher.start(ctx, |_| {
+            Ok(match rfd::FileDialog::new().set_title("Import 3D model").add_filter("STEP model", &["step", "stp", "STEP", "STP"]).pick_file() {
+                Some(path) => Completion::ModelPicked(path),
+                None => Completion::Cancelled(None),
+            })
+        })
+    }
+
+    /// The import form; Import runs `app.library_import_model` with the form's values, so the
+    /// GUI and MCP share one path. A refusal before the worker starts stays in the form.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn model_import_dialog(&mut self, ctx: &Context, mut draft: Box<ModelImport>) {
+        let destinations = self.writable_libraries();
+        let ready = destinations.iter().any(|(id, _)| *id == draft.source)
+            && [&draft.name, &draft.license, &draft.redistribution, &draft.origin].iter().all(|value| !value.trim().is_empty());
+        let file = draft.path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        let action = pcbcraft_chrome::catalog::property_form_enabled(ctx, "model_import", "Import 3D model", 452., "Import", ready, |ui| {
+            properties::field(ui, "File", |ui| {
+                ui.add(egui::Label::new(&file).truncate());
+            });
+            let choices: Vec<_> = destinations.iter().map(|(id, name)| (id.as_str(), name.clone())).collect();
+            properties::named_choice(ui, "Library", egui::Id::unique("model_import_library"), &mut draft.source, &choices, "model_import:library");
+            properties::named_text(ui, "Name", &mut draft.name, "model_import:name");
+            properties::named_text(ui, "License", &mut draft.license, "model_import:license");
+            properties::named_choice(
+                ui,
+                "Redistribution",
+                egui::Id::unique("model_import_redistribution"),
+                &mut draft.redistribution,
+                &[("allowed", "Allowed".into()), ("not_allowed", "Not allowed".into()), ("unknown", "Unknown".into())],
+                "model_import:redistribution",
+            );
+            properties::named_text(ui, "Source", &mut draft.origin, "model_import:source")
+                .on_hover_text("Where the file came from, such as a vendor page. It is recorded, never fetched.");
+            if let Some(error) = &draft.error {
+                ui.colored_label(pcbcraft_chrome::Tokens::get().error, error);
+            }
+        });
+        if action.primary {
+            let params = json!({"source":draft.source,"path":draft.path,"metadata":{
+                "name":draft.name.trim(),"license":draft.license.trim(),"redistribution":draft.redistribution,
+                "source":{"kind":"file","reference":file,"locator":draft.origin.trim()}}});
+            if let Err(error) = self.import_library_model(ctx, &params) {
+                draft.error = Some(error);
+                self.dialog = Dialog::ModelImport(draft);
+            }
+        } else if !action.close {
+            self.dialog = Dialog::ModelImport(draft);
+        }
+    }
+
     /// Start one create worker after validating capacity. Without a `folder` the worker asks for
     /// one; with a folder already chosen through Add library it writes there directly. An empty
     /// folder becomes the library, an occupied one is refused with nothing written, and
@@ -783,6 +863,24 @@ impl PcbApp {
             // (see `adopt_opened_library`); a cancelled publication writes no notice and keeps it.
             self.library_editors.notice_written = true;
             self.library_editors.notice = Some(match result {
+                Ok(Completion::ModelPicked(path)) => {
+                    self.library_editors.notice_written = false;
+                    self.library_editors.notice = None;
+                    let file = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+                    let name = path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
+                    let source = self.preferred_library_source().or_else(|| self.writable_libraries().into_iter().next().map(|(id, _)| id));
+                    self.dialog = Dialog::ModelImport(Box::new(ModelImport {
+                        path,
+                        source: source.unwrap_or_default(),
+                        name,
+                        license: String::new(),
+                        redistribution: String::new(),
+                        origin: file,
+                        error: None,
+                    }));
+                    ctx.request_repaint();
+                    return;
+                }
                 Ok(Completion::Cancelled(return_to)) => {
                     self.library_editors.notice_written = false;
                     self.library_editors.notice = None;
