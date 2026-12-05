@@ -758,12 +758,15 @@ It takes the destination `documents` (including `library.json`, as for
 - **File.** 1 byte to 8 MiB inline, so the base64 request fits the 16 MiB MCP
   frame; a model record allows 64 MiB, which the desktop imports from a path.
   The STEP reader must accept every solid: a file it rejects, one with no
-  solid, or one with any refused solid is refused, and the error names the
+  solid, or one with any refused solid is refused. A file with no readable
+  solid reports that it contains no solid; a refused solid's error names the
   geometry code and the first refused entity.
 - **Revisions.** A new ID is `r1`. A known ID gets the next revision and, as
   for other publications, needs a `base_revision` no older than the latest
   revision, or `allow_older`. Identical content is refused as already published.
-- **Result.** `address`, the record in `documents` (`models/<name>-r<N>.json`),
+- **Result.** `address`, the record in `documents` under its generated path
+  (`models/<stem>-r<N>.json`; a later revision keeps the existing record's
+  stem, so use the returned key rather than building it from `name`),
   `asset` with its `path` (`models/assets/<sha256>.step`), `sha256` and
   `size_bytes`, and `saved: false`. The bytes are not echoed; the result is
   kept with `inspect: false`.
