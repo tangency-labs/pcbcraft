@@ -327,8 +327,8 @@ mod tests {
         assert!(!root.join(variant_files[0]).parent().unwrap().exists());
     }
 
-    /// An older project whose layout root is named `variants` keeps unrelated files beside its
-    /// board: only the flat variant documents in `variants/` are scanned.
+    /// An older project whose layout root is named `variants` keeps unrelated files in it and
+    /// beside its board: only the variant documents directly in `variants/` are read.
     #[test]
     fn a_variants_layout_root_keeps_registry_only_reads() {
         use serde_json::json;
@@ -342,6 +342,7 @@ mod tests {
         assert!(board.starts_with("variants/boards/"), "{board}");
         save(&root, None, &documents, &mut |_| Ok(())).unwrap();
         fs::write(root.join(&board).with_file_name("README.md"), "notes").unwrap();
+        fs::write(root.join("variants/README.md"), "notes").unwrap();
         open(&root).unwrap();
         preview(&root).unwrap();
     }

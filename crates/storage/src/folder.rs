@@ -485,9 +485,9 @@ fn read_documents_at(root: &Path, recovering: bool, entry_point: &str) -> Result
     {
         documents.insert(path, bytes);
     }
-    // Every file directly in `variants` is read: decode reports a registered variant document
-    // that is missing and refuses one that is not registered. Its subfolders belong to an older
-    // project whose layout root is named `variants`, and the registry reads those.
+    // Every variant document directly in `variants` is read: decode reports a registered one
+    // that is missing and refuses one that is not registered. Other files and subfolders there
+    // belong to the user or to an older project whose layout root is named `variants`.
     for name in ["sheets", "library", "assets", "variants"] {
         let path = root.join(name);
         match fs::symlink_metadata(&path) {
@@ -532,6 +532,10 @@ fn scan(
         }
         let relative = path.strip_prefix(root).map_err(error)?.to_str().ok_or("Invalid document filename")?.replace(std::path::MAIN_SEPARATOR, "/");
         if metadata.is_file() && matches!(path.file_name().and_then(|name| name.to_str()), Some(".DS_Store" | "Thumbs.db" | "desktop.ini")) {
+            continue;
+        }
+        // A file directly in `variants` that is not a variant document belongs to the user.
+        if !descend && !is_document_path(&relative) {
             continue;
         }
         if !is_document_path(&relative) || !metadata.is_file() {
