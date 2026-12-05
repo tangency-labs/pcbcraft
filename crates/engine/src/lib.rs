@@ -5063,11 +5063,13 @@ impl Session {
     /// or changing the session. Layer-group inspection and output-recipe edits read or store only
     /// metadata, and the assembly check does not interpret stored copper arcs or teardrops (it
     /// reads package definitions with their orientation statements, the board's silkscreen
-    /// settings, and placements with their references and positions). Track capacity reads the
-    /// arc-aware copper presentation, which accounts for circular arcs, so it also runs on arc
-    /// boards; design checking, zone refill, removal and status support circular tracks the
-    /// same way. All still refuse active teardrops. Fabrication checks its copper support in
-    /// the writer because a configured run can leave copper out.
+    /// settings, and placements with their references and positions), so they can run regardless
+    /// of copper geometry. Track capacity reads the arc-aware copper presentation, which accounts
+    /// for circular arcs, so it also runs on arc boards; design checking, zone refill, removal
+    /// and status support circular tracks the same way. All still refuse active teardrops.
+    /// Track merge and unroute refuse active teardrops at admission for both preview and apply.
+    /// Fabrication checks its copper support in the writer because a configured run can leave
+    /// copper out. State-specific setup diagnostics remain with handlers.
     fn validate_project_command(&self, id: &str, params: &Value) -> Result<(), CommandError> {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
         check_params(command, params)?;
@@ -5095,6 +5097,9 @@ impl Session {
         }
         if check_copper_geometry
             && id != board::teardrop::EDIT_TEARDROPS
+            // Unroute cannot regenerate teardrops, and merge can absorb a track referenced by
+            // an intent without reporting its loss in preview. Refuse both before planning.
+            && (matches!(id, MERGE_TRACKS | UNROUTE_CONNECTION) || !board::track::preparation::is_copper_edit(id))
             && let Some(project) = self.project().filter(|p| !p.board.teardrops.is_empty())
         {
             project.resolve_board(params.get("board").and_then(Value::as_str))?;
@@ -6068,8 +6073,7 @@ impl Session {
         }
     }
 
-    /// Prepare an edit without publishing it. Locked copper, unsupported circular geometry,
-    /// metadata, nets and zone ownership are checked here so previews share Apply's preparation.
+    /// Prepare an ordinary edit without allowing it to regenerate teardrops.
     /// Adopt required no-connect metadata; lock-introducing edits prepare their own metadata.
     /// Drop memberships of removed part instances; skip that scan when the part map is unchanged.
     fn prepare_change(&self, project: Project) -> Result<board::relations::Prepared, CommandError> {
@@ -6120,24 +6124,34 @@ impl Session {
                 (revision + 1).max(highest),
                 &RelationInput::default(),
                 contacts,
+                false,
             )?)?;
         }
-        Self::check_snapshot_size(source, &project, outer)?;
+        Self::check_snapshot_size(source.map(Arc::as_ref), &project, outer)?;
         Ok((project, highest))
     }
 
-    /// Copper, package maps, test-point marks and (when finalized) relations can exhaust the
-    /// native board document even before the record-count limits. Check the changed board
-    /// before publishing snapshot or history.
-    fn check_snapshot_size(previous: Option<&Arc<Project>>, project: &Project, relations: bool) -> Result<(), CommandError> {
-        if previous.is_none_or(|previous| !Arc::ptr_eq(&previous.board, &project.board))
+    /// Whether the final candidate board requires a native board document size check.
+    /// Copper, package maps, test-point marks and board relations can exhaust the native document byte limit.
+    pub(crate) fn needs_board_size_check(source: Option<&Project>, project: &Project) -> bool {
+        Self::needs_board_size_check_for(source, project, true)
+    }
+
+    fn needs_board_size_check_for(source: Option<&Project>, project: &Project, relations: bool) -> bool {
+        source.is_none_or(|previous| !Arc::ptr_eq(&previous.board, &project.board))
             && (!project.board.tracks.is_empty()
                 || !project.board.vias.is_empty()
                 || !project.board.assignments.is_empty()
                 || project.board.footprints().iter().any(|footprint| footprint.mapping.is_some())
                 || project.board.has_test_points()
                 || relations && project.board.relations.is_some())
-        {
+    }
+
+    /// Copper, package maps, test-point marks and (when finalized) relations can exhaust the
+    /// native board document even before the record-count limits. Check the changed board
+    /// before publishing snapshot or history.
+    fn check_snapshot_size(source: Option<&Project>, project: &Project, relations: bool) -> Result<(), CommandError> {
+        if Self::needs_board_size_check_for(source, project, relations) {
             persistence::check_board_document_size(project).map_err(CommandError::InvalidParams)
         } else {
             board::zones::validate(project).map_err(CommandError::InvalidParams)?;
@@ -6154,18 +6168,19 @@ impl Session {
         revision: u64,
         input: &board::relations::RelationInput,
     ) -> Result<board::relations::Disclosure, CommandError> {
-        Self::finalize_relations_with_contacts(previous, project, revision, input, None)
+        Self::finalize_relations_with_contacts(previous, project, revision, input, None, false)
     }
 
     /// Finalize relation verification, locked-track checks, and arc/teardrop guards on a
     /// prepared snapshot, optionally reusing precomputed copper-contact islands from a
     /// budgeted edit job instead of rebuilding them on the commit thread.
-    fn finalize_relations_with_contacts(
+    pub(crate) fn finalize_relations_with_contacts(
         previous: Option<&Project>,
         project: &mut Project,
         revision: u64,
         input: &board::relations::RelationInput,
         contacts: Option<board::relations::islands::Contacts<'_>>,
+        allow_regeneration: bool,
     ) -> Result<board::relations::Disclosure, CommandError> {
         use board::relations;
         let had_relations = previous.is_some_and(|p| p.board.relations.is_some());
@@ -6181,7 +6196,11 @@ impl Session {
             if !previous.board.arcs.is_empty() && previous.board.arcs == project.board.arcs && previous.board != project.board {
                 return Err(relations::reason("arc_board", board::arc::UNSUPPORTED, Value::Null));
             }
-            if !previous.board.teardrops.is_empty() && previous.board.teardrops == project.board.teardrops && previous.board != project.board {
+            if !allow_regeneration
+                && !previous.board.teardrops.is_empty()
+                && previous.board.teardrops == project.board.teardrops
+                && previous.board != project.board
+            {
                 return Err(CommandError::Unavailable(board::teardrop::UNSUPPORTED.into()));
             }
         }
@@ -6189,21 +6208,48 @@ impl Session {
     }
 
     /// Shared pre-relation preparation and reconciliation against an immutable previous snapshot.
+    /// The candidate may not regenerate teardrops.
     fn prepare_core_from_snapshot(
         previous: Option<&Arc<Project>>,
         defer_net_reconciliation: bool,
         relation_stage: board::relations::RelationStage,
-        mut project: Project,
+        project: Project,
         reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
     ) -> Result<(Project, u64), CommandError> {
-        use board::relations::{self, RelationStage};
         #[cfg(test)]
         annotation::tests::count_work(|work| work.preparations += 1);
         #[cfg(test)]
         pin_functions::FULL_PREPARATIONS.set(pin_functions::FULL_PREPARATIONS.get() + 1);
-        if !previous.is_some_and(|old| Arc::ptr_eq(&old.sheets, &project.sheets)) {
+        Self::prepare_change_with_reconcile(previous.map(Arc::as_ref), defer_net_reconciliation, relation_stage, project, false, reconcile)
+    }
+
+    /// Validate a private candidate against its source up through net reconciliation, without
+    /// the final size and invariant checks. The copper worker that regenerates teardrops selects
+    /// the resumable board size check or the batched zone validation itself
+    /// (`board::track::preparation`), using [`Self::needs_board_size_check`].
+    pub(crate) fn prepare_change_before_regeneration(
+        source: Option<&Project>,
+        defer_net_reconciliation: bool,
+        relation_stage: board::relations::RelationStage,
+        project: Project,
+        allow_regeneration: bool,
+    ) -> Result<(Project, u64), CommandError> {
+        Self::prepare_change_with_reconcile(source, defer_net_reconciliation, relation_stage, project, allow_regeneration, Project::reconcile_nets)
+    }
+
+    /// Shared preparation up through the command's net reconciliation rule.
+    fn prepare_change_with_reconcile(
+        source: Option<&Project>,
+        defer_net_reconciliation: bool,
+        relation_stage: board::relations::RelationStage,
+        mut project: Project,
+        allow_regeneration: bool,
+        reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
+    ) -> Result<(Project, u64), CommandError> {
+        use board::relations::{self, RelationStage};
+        if !source.is_some_and(|old| Arc::ptr_eq(&old.sheets, &project.sheets)) {
             for (index, sheet) in project.sheets.iter().enumerate() {
-                if previous.and_then(|old| old.sheets.get(index)).is_some_and(|old| Arc::ptr_eq(&old.symbols, &sheet.symbols)) {
+                if source.and_then(|old| old.sheets.get(index)).is_some_and(|old| Arc::ptr_eq(&old.symbols, &sheet.symbols)) {
                     continue;
                 }
                 if let Some(symbol) = sheet.symbols.iter().find(|symbol| !symbol.pins_fit_sheet()) {
@@ -6212,10 +6258,10 @@ impl Session {
             }
         }
         project.prepare_no_connect_metadata().map_err(CommandError::InvalidParams)?;
-        if !previous.is_some_and(|previous| previous.shares_part_instances(&project)) {
+        if !source.is_some_and(|previous| previous.shares_part_instances(&project)) {
             project.prune_part_group_memberships();
         }
-        if let Some(previous) = previous.filter(|previous| previous.id == project.id) {
+        if let Some(previous) = source.filter(|previous| previous.id == project.id) {
             if !Arc::ptr_eq(&previous.board, &project.board)
                 && let Some(nets) = project.board.local_nets.without_deleted_objects(&project.board)
             {
@@ -6229,14 +6275,19 @@ impl Session {
                     CommandError::Unavailable(board::arc::UNSUPPORTED.into())
                 });
             }
-            if !previous.board.teardrops.is_empty() && previous.board.teardrops == project.board.teardrops && previous.board != project.board {
+            if !allow_regeneration
+                && !previous.board.teardrops.is_empty()
+                && !Arc::ptr_eq(&previous.board, &project.board)
+                && previous.board.teardrops == project.board.teardrops
+                && previous.board != project.board
+            {
                 return Err(CommandError::Unavailable(board::teardrop::UNSUPPORTED.into()));
             }
         }
         // Materialize the legacy board address on the first physical edit, preserving
         // untouched files and keeping the prior representation available to Undo.
         // Reference-only relations do not change physical board state.
-        let physical_changed = previous.is_some_and(|previous| {
+        let physical_changed = source.is_some_and(|previous| {
             previous.id == project.id && !Arc::ptr_eq(&previous.board, &project.board) && !previous.board.same_physical(&project.board)
         });
         if physical_changed
@@ -6254,7 +6305,7 @@ impl Session {
         project.refresh_board_folder();
         // Whole-project presentation is snapshot-owned. Sheet caches may retain unchanged
         // topology/metadata, but component names and occurrence paths invalidate their labels.
-        let topology_changed = previous.is_none_or(|old| {
+        let topology_changed = source.is_none_or(|old| {
             old.net_scope() != project.net_scope()
                 || old.sheets.len() != project.sheets.len()
                 || old
@@ -6263,7 +6314,7 @@ impl Session {
                     .zip(project.sheets.iter())
                     .any(|(before, after)| before.sheet_id != after.sheet_id || !Arc::ptr_eq(&before.connectivity, &after.connectivity))
         });
-        let presentation_changed = previous.is_none_or(|old| {
+        let presentation_changed = source.is_none_or(|old| {
             old.net_scope() != project.net_scope()
                 || (!Arc::ptr_eq(&old.components, &project.components)
                     && (old.components.len() != project.components.len()
@@ -6281,7 +6332,7 @@ impl Session {
             project.named_graph = Arc::default();
         }
         // Named anchors can attach to moving geometry and join other sheets.
-        if presentation_changed || project.requires_project_graph() || previous.is_some_and(|p| p.requires_project_graph()) {
+        if presentation_changed || project.requires_project_graph() || source.is_some_and(Project::requires_project_graph) {
             project.named_graph = Arc::default();
             for sheet in Arc::make_mut(&mut project.sheets) {
                 #[cfg(test)]
@@ -6290,7 +6341,7 @@ impl Session {
             }
         }
         let highest = project.highest_id();
-        let previous_highest = previous.filter(|old| old.same_document(&project)).map_or(0, |old| old.highest_id());
+        let previous_highest = source.filter(|old| old.same_document(&project)).map_or(0, Project::highest_id);
         if project.numeric_id_high_water.is_some()
             || highest != previous_highest
             || project.components.values().any(|component| !component.metadata.is_empty())
@@ -6298,7 +6349,7 @@ impl Session {
             project.numeric_id_high_water = Some(project.numeric_id_high_water.unwrap_or(0).max(highest).max(previous_highest));
         }
         if !defer_net_reconciliation {
-            reconcile(&mut project, previous.map(Arc::as_ref))?;
+            reconcile(&mut project, source)?;
         }
         Ok((project, highest))
     }
@@ -6325,35 +6376,17 @@ impl Session {
             relations::Disclosure::default()
         };
         let certify = input.review || disclosure.affected;
-        // Copper, package maps, test-point marks and relations can exhaust the native board
-        // document before the record-count limits. Check the board before publishing it.
-        let size_check = |project: &Project| {
-            let board_changed = self.project.as_ref().is_none_or(|p| !Arc::ptr_eq(&p.board, &project.board));
-            if board_changed
-                && (!project.board.tracks.is_empty()
-                    || !project.board.vias.is_empty()
-                    || !project.board.assignments.is_empty()
-                    || project.board.footprints().iter().any(|footprint| footprint.mapping.is_some())
-                    || project.board.has_test_points()
-                    || outer && project.board.relations.is_some())
-            {
-                persistence::check_board_document_size(project).map_err(CommandError::InvalidParams)
-            } else {
-                board::zones::validate(project).map_err(CommandError::InvalidParams)?;
-                board::teardrop::validate(project).map_err(CommandError::InvalidParams)
-            }
-        };
         let native = !outer || (!had_relations && project.board.relations.is_none());
         if native && !certify {
             // Preserve the native pre-watermark guard order for ordinary never-opted-in edits.
-            size_check(&project)?;
+            Self::check_snapshot_size(self.project.as_deref(), &project, outer)?;
         }
         let project = self.retain_allocation_watermark(Arc::new(project));
         let digest = if certify {
             Some(relations::certify(project.clone())?)
         } else {
             if !native {
-                size_check(&project)?;
+                Self::check_snapshot_size(self.project.as_deref(), &project, outer)?;
             }
             None
         };
@@ -6386,7 +6419,13 @@ impl Session {
     /// Publish an already validated candidate. Metadata-only handlers use the same history
     /// boundary after verifying their own payload; only topology edits prepare connectivity.
     fn publish_prepared_change(&mut self, project: Project, highest: u64) {
-        let project = self.retain_allocation_watermark(Arc::new(project));
+        self.adopt_change(Arc::new(project), highest);
+    }
+
+    /// Publish an already validated candidate. The caller must still hold its exact source.
+    /// New edits clear redo and advance the revision past the highest ID allocated in the edit.
+    fn adopt_change(&mut self, project: Arc<Project>, highest: u64) {
+        let project = self.retain_allocation_watermark(project);
         self.publish_change(project, highest);
     }
 
