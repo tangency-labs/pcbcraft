@@ -4,7 +4,7 @@ use super::*;
 use pcbcraft_engine::board::{materials::Source, setup::SolderMask};
 
 /// One side's draft text. Blank fields mean no entry; a source revision or locator set through
-/// the command survives while the source document text is kept.
+/// the command survives only while the source document text is unchanged.
 #[derive(Debug)]
 pub(super) struct Fields {
     original: Option<SolderMask>,
@@ -54,7 +54,8 @@ impl Fields {
         let (Some(thickness_nm), Some(dk_millionths)) = (thickness, dk) else {
             return Err(format!("{side} solder mask needs a thickness and a Dk; clear all its fields to leave it unspecified"));
         };
-        let kept = self.original.as_ref().and_then(|mask| mask.source.as_ref());
+        // A revision or locator belongs to its document, so drop both when the document text changes.
+        let kept = self.original.as_ref().and_then(|mask| mask.source.as_ref()).filter(|source| source.document == self.source);
         let source = (!self.source.is_empty()).then(|| Source {
             document: self.source.clone(),
             revision: kept.and_then(|source| source.revision.clone()),
@@ -108,5 +109,24 @@ mod tests {
         assert_eq!(millionths(4_000_000), "4");
         assert_eq!(parse_millionths("", "Dk"), Ok(None));
         assert!(parse_millionths("-0.1", "Df").is_err());
+    }
+
+    /// A stored source revision and locator stay with their document and are dropped when the
+    /// document text changes, so they never describe a different source.
+    #[test]
+    fn source_details_follow_their_document() {
+        let unit = units::Unit::Mm;
+        let stored = SolderMask {
+            thickness_nm: 20_000,
+            dk_millionths: 3_800_000,
+            df_millionths: None,
+            material: None,
+            source: Some(Source { document: "Note A".into(), revision: Some("B".into()), locator: Some("p. 3".into()) }),
+        };
+        let mut fields = Fields::new(Some(&stored), unit);
+        assert_eq!(fields.value("front", unit).unwrap().unwrap().source, stored.source);
+        fields.source = "Note C".into();
+        let source = fields.value("front", unit).unwrap().unwrap().source.unwrap();
+        assert_eq!((source.document.as_str(), source.revision, source.locator), ("Note C", None, None));
     }
 }
