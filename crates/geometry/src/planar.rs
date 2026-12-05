@@ -12,13 +12,22 @@ use std::sync::{Arc, OnceLock};
 
 use crate::{ErrorCode, GeometryError, Result, guard::guard};
 
+mod arrangement;
 mod bounds;
+mod bulge;
+mod clearance;
 mod kernel;
+mod land;
+mod material_offset;
+mod overlay;
+mod stroke;
 
 /// Kernel loop/offset tolerance in nanometres. This is not a clearance allowance: consumers
 /// must account for approximation and rounding at their own output/contact boundary.
 pub const TOLERANCE_NM: f64 = 0.1;
 const TOLERANCE_MM: f64 = TOLERANCE_NM / NM_PER_MM as f64;
+// Match the six SolidCore dependencies in the workspace Cargo.toml.
+const WORKER_KERNEL_PIN: &str = "f8c2d0d9db0c64e53e885526fed3247143da1c09";
 const BOX_RESERVE_MM: f64 = 0.000_050;
 /// Assembled faces retain many independently checked loops without sending that
 /// total edge count through an offset/Boolean operand's profile validator.
@@ -51,6 +60,24 @@ pub struct DisplayMesh {
     pub triangles: Vec<[u32; 3]>,
 }
 
+/// One piece of a region boundary in board nanometres. It ends where the next piece of its
+/// loop starts; the last piece ends at the loop's first point.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Edge {
+    /// A straight piece from `start_nm`.
+    Line { start_nm: [f64; 2] },
+    /// A circular piece from `start_nm` about `center_nm` with radius `radius_nm`, sweeping
+    /// `sweep_rad` radians (positive: counter-clockwise).
+    Arc { start_nm: [f64; 2], center_nm: [f64; 2], radius_nm: f64, sweep_rad: f64 },
+}
+
+/// The exact boundary of one region: its outer loop and the loops of its holes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Boundary {
+    pub outer: Vec<Edge>,
+    pub holes: Vec<Vec<Edge>>,
+}
+
 /// A set of planar regions with holes. No kernel type crosses this boundary.
 ///
 /// Cloning copies profile data and shares a lazily prepared operand. Operations copy that
@@ -79,10 +106,32 @@ impl PartialEq for Regions {
 }
 
 impl Regions {
+    pub(super) fn into_profiles(self) -> Vec<Region2> {
+        self.regions
+    }
+
+    /// Convert the substrate's validated, nested outline into planar material.
+    pub(super) fn from_outline(regions: Vec<crate::substrate::Region>) -> Result<Self> {
+        let contour = |points: Vec<crate::substrate::BoardPoint>, positive| {
+            let points = points.into_iter().map(|point| point_mm(point.0)).collect::<Result<Vec<_>>>()?;
+            oriented_loop(&Loop2::polygon(&points), positive)?.ok_or_else(|| invalid("board outline has zero area"))
+        };
+        let regions = regions
+            .into_iter()
+            .map(|region| {
+                Ok(Region2 {
+                    outer: contour(region.outer, true)?,
+                    holes: region.holes.into_iter().map(|points| contour(points, false)).collect::<Result<_>>()?,
+                })
+            })
+            .collect::<Result<_>>()?;
+        checked_assembled(regions)
+    }
+
     /// Encode ephemeral worker transport for this kernel pin. This opaque representation is
     /// private to identically built worker/host modules and must never enter native files.
     pub fn worker_bytes(&self) -> Result<Vec<u8>> {
-        serde_json::to_vec(&(1_u32, "73bdb6cdd39efc3899fb54e7217289a630a89efe", &self.regions)).map_err(|e| invalid(&e.to_string()))
+        serde_json::to_vec(&(1_u32, WORKER_KERNEL_PIN, &self.regions)).map_err(|e| invalid(&e.to_string()))
     }
 
     /// Validate ephemeral worker transport before admitting it to the geometry cache. The
@@ -92,7 +141,7 @@ impl Regions {
             return Err(invalid("planar worker payload is too large"));
         }
         let (version, pin, regions): (u32, String, Vec<Region2>) = serde_json::from_slice(bytes).map_err(|e| invalid(&e.to_string()))?;
-        if version != 1 || pin != "73bdb6cdd39efc3899fb54e7217289a630a89efe" {
+        if version != 1 || pin != WORKER_KERNEL_PIN {
             return Err(invalid("incompatible planar worker payload"));
         }
         guard("planar worker transport", || checked_assembled(regions))
@@ -111,6 +160,20 @@ impl Regions {
                 points.pop();
             }
             if points.len() >= 3 {
+                // Offset the same integer profile in a common local frame so kernel
+                // construction is independent of where a pad lies on the board.
+                let [x, y] = points[0];
+                if radius_nm != 0. && (x != 0 || y != 0) {
+                    for &point in &points {
+                        point_mm(point)?;
+                    }
+                    let local: Vec<_> = points.iter().map(|&[px, py]| [px - x, py - y]).collect();
+                    if let Ok(profile) = Self::polygon(&local).and_then(|profile| profile.offset_distance(radius_nm))
+                        && let Some(placed) = profile.place_profile([x, y])
+                    {
+                        return Ok(placed);
+                    }
+                }
                 return Self::polygon(&points)?.offset_distance(radius_nm);
             }
             if radius_nm == 0. {
@@ -118,19 +181,8 @@ impl Regions {
             }
             let a = point_mm(points[0])?;
             let radius = radius_nm / NM_PER_MM as f64;
-            if points.len() == 1 {
-                return checked(vec![Region2 { outer: Loop2::circle(a, radius), holes: Vec::new() }]);
-            }
-            let b = point_mm(points[1])?;
-            let angle = (b.y - a.y).atan2(b.x - a.x);
-            let normal = Vec2::new(-angle.sin() * radius, angle.cos() * radius);
-            let segments = vec![
-                solidcore_record::Seg2::Line { a: a - normal, b: b - normal },
-                solidcore_record::Seg2::Arc { center: b, radius, start: angle - std::f64::consts::FRAC_PI_2, sweep: std::f64::consts::PI },
-                solidcore_record::Seg2::Line { a: b + normal, b: a + normal },
-                solidcore_record::Seg2::Arc { center: a, radius, start: angle + std::f64::consts::FRAC_PI_2, sweep: std::f64::consts::PI },
-            ];
-            checked(vec![Region2 { outer: Loop2 { segs: segments }, holes: Vec::new() }])
+            let b = points.get(1).copied().map(point_mm).transpose()?.unwrap_or(a);
+            stroke::line_stroke(a, b, radius)
         })
     }
 
@@ -211,6 +263,33 @@ impl Regions {
         })
     }
 
+    /// Read every region's exact boundary in board nanometres, in the stored region, loop and
+    /// segment order, without rounding or approximating any curve. Each region's outer loop is
+    /// counter-clockwise and its holes clockwise, as the kernel stores them. Returns
+    /// `operation_failed` when a loop contains a free-form curve (a Bézier or conic piece),
+    /// which has no exact line/arc representation.
+    pub fn boundaries(&self) -> Result<Vec<Boundary>> {
+        let edges = |lp: &Loop2| -> Result<Vec<Edge>> {
+            lp.segs
+                .iter()
+                .map(|segment| match *segment {
+                    solidcore_record::Seg2::Line { a, .. } => Ok(Edge::Line { start_nm: nm(a) }),
+                    solidcore_record::Seg2::Arc { center, radius, start, sweep } => Ok(Edge::Arc {
+                        start_nm: nm(center + Vec2::new(start.cos() * radius, start.sin() * radius)),
+                        center_nm: nm(center),
+                        radius_nm: radius * NM_PER_MM as f64,
+                        sweep_rad: sweep,
+                    }),
+                    _ => Err(GeometryError::new(ErrorCode::OperationFailed, "planar boundary contains a free-form curve")),
+                })
+                .collect()
+        };
+        self.regions
+            .iter()
+            .map(|region| Ok(Boundary { outer: edges(&region.outer)?, holes: region.holes.iter().map(edges).collect::<Result<_>>()? }))
+            .collect()
+    }
+
     /// Place a local line/arc profile on the board without recomputing its curves.
     /// Bounds and closure are checked in the new frame. Unsupported curves or a
     /// translation outside the model range can use the caller's absolute construction.
@@ -232,6 +311,59 @@ impl Regions {
             }
         }
         checked(regions).ok()
+    }
+
+    /// Reflect about the X axis when moving between PCB and Y-up display coordinates.
+    /// Reversing the reflected loops retains the material and hole winding.
+    pub fn reflect_y(&self) -> Result<Self> {
+        self.transform_profile([0, 0], 0, true)
+    }
+
+    /// Optionally reflect local Y about the X axis, then rotate and translate the profile.
+    /// Positive angles rotate local +X toward +Y. Lines and curves stay analytic,
+    /// and the transformed outer and hole loops keep their original winding.
+    pub fn transform_profile(&self, origin_nm: [i64; 2], rotation_mdeg: i32, reflect_y: bool) -> Result<Self> {
+        use solidcore_record::Seg2;
+
+        let shift = point_mm(origin_nm)?;
+        let rotation_mdeg = rotation_mdeg.rem_euclid(360_000);
+        let angle = (f64::from(rotation_mdeg) / 1_000.0).to_radians();
+        let (sin, cos) = match rotation_mdeg {
+            0 => (0.0, 1.0),
+            90_000 => (1.0, 0.0),
+            180_000 => (0.0, -1.0),
+            270_000 => (-1.0, 0.0),
+            _ => angle.sin_cos(),
+        };
+        let orientation = if reflect_y { -1.0 } else { 1.0 };
+        let transform = |p: Vec2| {
+            let y = orientation * p.y;
+            Vec2::new(p.x * cos - y * sin, p.x * sin + y * cos) + shift
+        };
+        let map = |lp: &Loop2| {
+            let transformed = Loop2 {
+                segs: lp
+                    .segs
+                    .iter()
+                    .map(|&segment| match segment {
+                        Seg2::Line { a, b } => Seg2::Line { a: transform(a), b: transform(b) },
+                        Seg2::Arc { center, radius, start, sweep } => {
+                            Seg2::Arc { center: transform(center), radius, start: orientation * start + angle, sweep: orientation * sweep }
+                        }
+                        Seg2::Cubic { p0, p1, p2, p3 } => Seg2::Cubic { p0: transform(p0), p1: transform(p1), p2: transform(p2), p3: transform(p3) },
+                        Seg2::Conic { a, apex, b, w } => Seg2::Conic { a: transform(a), apex: transform(apex), b: transform(b), w },
+                        Seg2::Bezier { n, p } => Seg2::Bezier { n, p: p.map(transform) },
+                    })
+                    .collect(),
+            };
+            if reflect_y { solidcore_convert::record_loop2(&solidcore_convert::loop2(&transformed).reversed()) } else { transformed }
+        };
+        // Rigid transforms preserve continuity and nesting, so only coordinates need rechecking.
+        let regions =
+            self.regions.iter().map(|region| Region2 { outer: map(&region.outer), holes: region.holes.iter().map(map).collect() }).collect();
+        let mut transformed = checked_coordinates(regions)?;
+        transformed.assembled = self.assembled;
+        Ok(transformed)
     }
 
     /// Reuse immutable loop envelopes during repeated point queries and candidate pruning.
@@ -430,17 +562,38 @@ impl Regions {
     /// Clip two immutable operands, preserving curved boundaries. Kernel profile/resource
     /// refusals or failed operations return an error, never a partial set of material.
     pub fn boolean(&self, other: &Self, operation: Operation) -> Result<Self> {
-        guard("planar Boolean", || kernel::boolean(self, other, operation))
+        guard("planar Boolean", || {
+            kernel::check_operand_health(self)?;
+            kernel::check_operand_health(other)?;
+            overlay::boolean(self, other, operation)
+        })
+    }
+
+    /// Subtract the union of cutters using one analytic boundary arrangement when its
+    /// intersections and loop ownership can be certified. Uncertain cases return None.
+    pub fn difference_many(&self, cuts: &[Self]) -> Option<Self> {
+        kernel::check_operand_health(self).ok()?;
+        for cut in cuts {
+            kernel::check_operand_health(cut).ok()?;
+        }
+        overlay::assembled(arrangement::difference_many(self, cuts)?).ok()
     }
 
     /// Unite a batch in balanced kernel rounds, converting each source region once. Holes
     /// remain attached to their own material; empty inputs produce empty material.
     pub fn union_all(inputs: &[Self]) -> Result<Self> {
         guard("planar union batch", || {
+            for input in inputs {
+                kernel::check_operand_health(input)?;
+            }
             let regions = inputs.iter().flat_map(|input| input.regions.iter().cloned()).collect();
             let input = checked(regions)?;
-            let mut kernel = kernel::context();
-            kernel::union(&mut kernel, &input.regions)
+            if inputs.len() > 2
+                && let Some(value) = arrangement::union(inputs)
+            {
+                return overlay::assembled(value);
+            }
+            overlay::union(&input.regions).or_else(|_| kernel::union(&mut kernel::context(), &input.regions))
         })
     }
 
@@ -456,6 +609,23 @@ impl Regions {
             return Err(invalid("offset exceeds the supported range"));
         }
         self.offset_distance(distance_nm as f64)
+    }
+
+    /// Offset a profile made of lines and circular arcs. If the kernel cannot
+    /// reconstruct the boundary, use exact swept neighborhoods with the same radius.
+    pub fn offset_line_arc(&self, distance_nm: i64) -> Result<Self> {
+        self.offset(distance_nm)
+            .and_then(|result| {
+                result.boundaries()?;
+                Ok(result)
+            })
+            .or_else(|primary| {
+                if primary.code() != ErrorCode::OperationFailed {
+                    return Err(primary);
+                }
+                guard("planar line-arc offset", || material_offset::offset(self, distance_nm as f64))
+                    .map_err(|alternate| GeometryError::new(ErrorCode::OperationFailed, format!("{primary}; analytic boundary offset: {alternate}")))
+            })
     }
 
     /// Preserve fractional physical pad radii at the kernel boundary; authored dimensions
@@ -487,6 +657,9 @@ impl Regions {
                     false,
                 )
                 .map_err(kernel_error)?;
+                if self.region_count() == 1 {
+                    return kernel::finish(&kernel, body);
+                }
                 regions.extend(kernel::read(&kernel, &body).map_err(kernel_error)?);
             }
             let expanded = checked(regions)?;
@@ -572,8 +745,7 @@ fn envelope_nm(b: bounds::Bounds) -> [f64; 4] {
 /// finite-coordinate, closure, segment or work-budget checks.
 fn checked(regions: Vec<Region2>) -> Result<Regions> {
     let profiles: Vec<_> = regions.iter().map(solidcore_convert::region2).collect();
-    profile::check_regions(profiles.iter(), TOLERANCE_MM, TOLERANCE_MM)
-        .map_err(|e| GeometryError::new(ErrorCode::OperationFailed, format!("planar result: {e:?}")))?;
+    profile::check_regions(profiles.iter(), TOLERANCE_MM, TOLERANCE_MM).map_err(|refusal| refused(&profiles, refusal))?;
     checked_coordinates(regions)
 }
 
@@ -586,14 +758,62 @@ fn checked_assembled(regions: Vec<Region2>) -> Result<Regions> {
         return checked(regions);
     }
     if count > MAX_ASSEMBLED_SEGMENTS {
-        return Err(GeometryError::new(ErrorCode::OperationFailed, "assembled planar result exceeds its segment budget"));
+        return Err(GeometryError::new(
+            ErrorCode::OperationFailed,
+            format!("planar result has {count} boundary segments, more than the {MAX_ASSEMBLED_SEGMENTS} one assembled face may hold"),
+        ));
     }
     for lp in regions.iter().flat_map(Region2::loops) {
-        let profile = profile::Region2 { outer: solidcore_convert::loop2(lp), holes: Vec::new() };
-        profile::check_regions(std::iter::once(&profile), TOLERANCE_MM, TOLERANCE_MM)
-            .map_err(|e| GeometryError::new(ErrorCode::OperationFailed, format!("planar result: {e:?}")))?;
+        let profile = [profile::Region2 { outer: solidcore_convert::loop2(lp), holes: Vec::new() }];
+        profile::check_regions(profile.iter(), TOLERANCE_MM, TOLERANCE_MM).map_err(|refusal| refused(&profile, refusal))?;
     }
     checked_coordinates(regions)
+}
+
+/// Explain a refused result profile in plain words. The kernel reports several different
+/// defects as one `Budget` refusal: too many segments in all, a loop without segments, or a
+/// loop that does not close. Name the one that applies, with the size of the largest gap and
+/// where it is, so a failed fill or clearance calculation can be traced to its geometry.
+fn refused(profiles: &[profile::Region2], refusal: profile::ProfileRefusal) -> GeometryError {
+    let message = match refusal {
+        profile::ProfileRefusal::Budget => {
+            let loops: Vec<_> = profiles.iter().flat_map(profile::Region2::loops).collect();
+            let count = loops.iter().map(|lp| lp.segs.len()).sum::<usize>();
+            if count > profile::MAX_SEGMENTS {
+                format!("planar result has {count} boundary segments, more than the {} one profile may hold", profile::MAX_SEGMENTS)
+            } else if loops.iter().any(|lp| lp.segs.is_empty()) {
+                "planar result has a boundary loop without edges".to_owned()
+            } else {
+                match widest_gap(&loops) {
+                    Some((gap, [x, y])) => format!(
+                        "planar result has a boundary loop that does not close: its ends are {:.1} nm apart at ({x:.6}, {y:.6}) mm",
+                        gap * NM_PER_MM as f64
+                    ),
+                    None => "planar result has a boundary loop that does not close".to_owned(),
+                }
+            }
+        }
+        profile::ProfileRefusal::LineOrArc => "planar result has a line of no length or an arc the geometry kernel cannot build".to_owned(),
+        profile::ProfileRefusal::FreeForm => "planar result has a free-form curve of no length or with an invalid weight".to_owned(),
+    };
+    GeometryError::new(ErrorCode::OperationFailed, message)
+}
+
+/// The largest distance between one segment's end and the next segment's start, in
+/// millimetres, and the end in millimetres where it occurs. `None` when every loop is empty
+/// or gapless.
+fn widest_gap(loops: &[&profile::Loop2]) -> Option<(f64, [f64; 2])> {
+    let mut widest: Option<(f64, [f64; 2])> = None;
+    for lp in loops {
+        for (segment, next) in lp.segs.iter().zip(lp.segs.iter().cycle().skip(1)) {
+            let (end, start) = (segment.end(), next.start());
+            let gap = (start.x - end.x).hypot(start.y - end.y);
+            if gap > 0. && widest.is_none_or(|(largest, _)| gap > largest) {
+                widest = Some((gap, [end.x, end.y]));
+            }
+        }
+    }
+    widest
 }
 
 /// Point, arc and control-hull coordinates remain bounded for every result and transport.
@@ -627,6 +847,11 @@ fn point_mm(point: [i64; 2]) -> Result<Vec2> {
         return Err(invalid("coordinate exceeds the supported range"));
     }
     Ok(Vec2::new(point[0] as f64 / NM_PER_MM as f64, point[1] as f64 / NM_PER_MM as f64))
+}
+
+/// Convert a kernel millimetre point to board nanometres without rounding.
+fn nm(point: Vec2) -> [f64; 2] {
+    [point.x * NM_PER_MM as f64, point.y * NM_PER_MM as f64]
 }
 
 /// Invalid arguments have one stable command-facing error code.

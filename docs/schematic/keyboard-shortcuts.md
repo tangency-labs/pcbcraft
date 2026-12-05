@@ -50,6 +50,7 @@ here.
 | Ctrl+S | Save project | Desktop only, with a project open |
 | Ctrl+Shift+S | Save project as | Desktop only, with a project open; opens the encoding dialog |
 | Ctrl+, | Preferences | Opens the preferences window |
+| Ctrl+K | Search commands | Desktop only; finds a live command by name or ID and runs it (see the [editor guide](../editor-guide.md#preferences-and-grid)) |
 | Ctrl+Q | Quit | Desktop only; asks about unsaved changes |
 | Ctrl+Z | Undo | When the undo history has an entry |
 | Ctrl+Y | Redo | When the redo history has an entry |
@@ -78,6 +79,7 @@ focus — still apply.
 | A | Add symbol | Focuses the parts search (`parts.focus_search`); the catalog offers symbols to place |
 | P | Place power/ground | Focuses the power-symbol collection of the parts panel (`parts.focus_power`) — a different target from A |
 | W | Draw wire | `begin_wire` resets the draft and replaces any active tool; click to place vertices |
+| T | Place text | `begin_text` clears the selection and opens the Place text form; **Place** then follows the pointer and a click places the note. See [text notes](sheet-text.md) |
 | L | Place local label | `begin_net_label` clears the selection and tool, then opens the net-label form for a wire-local name |
 | Ctrl+L | Place global label | Same path producing a project-wide net name |
 | H | Place hierarchical label | `begin_hierarchy` replaces the tool with label placement; names a net exported to the parent sheet |
@@ -87,20 +89,20 @@ focus — still apply.
 
 These are the context-sensitive keys. When several rows share a key, the first
 matching condition wins: an active tool keeps its own meaning, then a hovered or
-selected net label or sheet symbol takes the key, then the generic symbol or
+selected net label, text note or sheet symbol takes the key, then the generic symbol or
 selection action.
 
 | Key | Action | Conditions |
 | --- | --- | --- |
-| M | Move, disconnecting | With several items or a single wire selected: picks the group up, leaving attached wiring in place — the pointer must be on the canvas to provide the move origin. With a symbol selected or hovered (selection of at most one): picks that symbol up, leaving its wiring; a selected symbol moves regardless of pointer position and takes priority over a different hovered symbol. No active tool. On a net label or sheet symbol: moves that item. Compare **G**. |
+| M | Move, disconnecting | With several items or a single wire selected: picks the group up, leaving attached wiring in place — the pointer must be on the canvas to provide the move origin. With a symbol selected or hovered (selection of at most one): picks that symbol up, leaving its wiring; a selected symbol moves regardless of pointer position and takes priority over a different hovered symbol. No active tool. On a net label, text note or sheet symbol: moves that item. Compare **G**. |
 | G | Grab, keeping connections | Picks up a multi-item selection, a hovered wire reshape handle, or a hovered symbol while retaining external wiring; click to place. Pointer must be over the canvas; no active tool (or a wire tool that has not started). |
-| R | Rotate | While a placement or move tool is active: rotates the preview 90°. While placing a net label: rotates the label. Hovering a symbol field: rotates the field about its anchor. Hovering a net label: rotates the label. Otherwise rotates the hovered or selected symbol 90° counterclockwise. |
-| X | Mirror horizontally | Mirrors the hovered or selected symbol across its center; wiring stays attached. A multi-item selection mirrors as one group about its grid-snapped center. Include the symbol in the selection if a label would move off a pin it directly touches or a selected wire would move away from a stationary power pin. No active tool. |
+| R | Rotate | While a placement or move tool is active: rotates the preview 90°. While placing a net label or text note: rotates the preview. Hovering a symbol field: rotates the field about its anchor. Hovering a net label or text note: rotates it. Otherwise rotates the hovered or selected symbol 90° counterclockwise. |
+| X | Mirror horizontally | Mirrors the hovered or selected symbol across its center; wiring stays attached. A multi-item selection mirrors as one group about its grid-snapped center. A hovered or selected text note mirrors about its anchor. Include the symbol in the selection if a label would move off a pin it directly touches or a selected wire would move away from a stationary power pin. No active tool. |
 | Y | Mirror vertically | Same as X, on the other axis. Note this is mirror, not the board's rotate-clockwise **Shift+R**. |
-| E | Edit | Hovering a visible symbol field: opens inline text editing. Hovering or selecting a symbol: opens its fields. On a net label: opens its properties. On a sheet symbol: edits the sheet. |
+| E | Edit | Hovering a visible symbol field: opens inline text editing. Hovering or selecting a symbol: opens its fields. On a net label or text note: opens its properties. On a sheet symbol: edits the sheet. |
 | D | Datasheet | Opens the component datasheet for the hovered or selected symbol. |
 | Q | No-connect | Pointer over a pin lead or open wire end: marks it no-connect. Elsewhere on the canvas: starts the no-connect tool, which then marks the next clicked target. No active tool; pointer on the canvas. |
-| Delete / Backspace | Delete | Removes the selection; on a hovered or selected net label or sheet symbol removes that item instead. With the wire tool active, Backspace removes the last placed vertex (see below). |
+| Delete / Backspace | Delete | Removes the selection; on a hovered or selected net label, text note or sheet symbol removes that item instead. With the wire tool active, Backspace removes the last placed vertex (see below). |
 | Esc | Cancel | Cancels the active tool first; with no tool, clears the selection. Panels and popups get it first (order above). |
 | Alt+Backspace | Leave sheet | Returns from a subsheet to its parent. |
 
@@ -112,7 +114,7 @@ selection action.
 | Backspace | Remove last vertex | While drawing a wire; with no vertices, abandons the start point |
 | Enter | Finish wire | Commits the wire at the pointer's target. The pointer must be inside the canvas resolving to a wire anchor — Enter alone, with no in-canvas pointer, does nothing |
 | Ctrl (hold) | Bypass grid | While the wire tool is active, holding the physical **Ctrl** key lets vertices land off-grid. On macOS this is still Ctrl, not ⌘ — this row is an exception to the modifier note above |
-| Esc / right-click | Cancel tool | Right-click cancellation applies to wire, no-connect, move and net-label tools |
+| Esc / right-click | Cancel tool | Right-click cancellation applies to wire, no-connect, move, net-label and text tools |
 | Double-click | Enter sheet | On a sheet symbol, descends into the subsheet; on a symbol or field, opens its edit form |
 
 ## Where each binding is handled
@@ -124,6 +126,7 @@ listed beside it.
 | Rows | Consumed by | Focused tests |
 | --- | --- | --- |
 | Project keys (Ctrl+N/O/S/Shift+S/,,/Q) | `PcbApp::shortcuts` → `new_project`, `open_project_file`, `save_project_file`, `open_preferences`, `request_project_close` | — |
+| Command search (Ctrl+K) | `PcbApp::shortcuts` → `open_command_search` in [command_search.rs](../../crates/app/src/command_search.rs) | [tests/command_search.rs](../../crates/app/src/tests/command_search.rs) |
 | Undo/Redo (Ctrl+Z/Y, Ctrl+Shift+Z) | `PcbApp::shortcuts` → `session.available` + `run` on `edit.undo`/`edit.redo` | `tests/redo_shortcut.rs` (`ctrl_shift_z_redoes_project_edits`) |
 | Clipboard (Ctrl+C/X/V/Shift+V, Ctrl+D) | `clipboard_shortcuts` → `copy_clipboard`, `request_clipboard`, `duplicate_clipboard` in [clipboard.rs](../../crates/app/src/clipboard.rs) | [clipboard/tests.rs](../../crates/app/src/clipboard/tests.rs): `copy_between_independent_instances_uses_system_clipboard_events` and `paste_options_and_duplicate_share_the_validated_path` cover OS events and handlers/options, rather than physical key chords |
 | Grid (N, Shift+N) | `PcbApp::shortcuts` → `cycle_grid` | `tests/grid_spacing.rs` (`grid_keys_step_through_the_presets`) |

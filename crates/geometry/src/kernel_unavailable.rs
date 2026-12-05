@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::substrate::{BoardMesh, Region, RoundDrill};
+use crate::substrate::{BoardMesh, Recess, Region, RoundDrill, SlotDrill};
 use crate::{ErrorCode, GeometryError, RefusedItem, Result};
 
 /// No body can be made without a kernel.
@@ -20,8 +20,12 @@ pub(crate) fn cuboid(_origin: [f64; 3], _size: [f64; 3]) -> Result<KernelBody> {
 }
 
 /// Valid geometry still cannot produce a substrate without a kernel.
-pub(crate) fn substrate(_regions: &[Region], _drills: BTreeSet<RoundDrill>, _thickness_nm: i64) -> Result<KernelBody> {
+pub(crate) fn substrate(_regions: &[Region], _drills: BTreeSet<RoundDrill>, _slots: &[SlotDrill], _thickness_nm: i64) -> Result<KernelBody> {
     Err(unavailable("build board substrate"))
+}
+
+pub(crate) fn cut_recesses(body: KernelBody, _recesses: &[Recess], _thickness_nm: i64) -> Result<KernelBody> {
+    match body {}
 }
 
 /// Never called, since no [`KernelBody`] exists.
@@ -41,6 +45,15 @@ pub(crate) fn transformed(body: &KernelBody, _matrix: &[[f64; 4]; 4]) -> Result<
 
 /// Never reached with a body, since none exists: always `kernel_unavailable`.
 pub(crate) fn write(_part_name: &str, _bodies: &[(&str, &KernelBody)]) -> Result<String> {
+    Err(unavailable("STEP write"))
+}
+
+/// Never reached with a body, since none exists: always `kernel_unavailable`.
+pub(crate) fn write_assembly(
+    _name: &str,
+    _parts: &[(&str, Vec<(&str, &KernelBody)>)],
+    _occurrences: &[(usize, [[f64; 4]; 4], &str)],
+) -> Result<String> {
     Err(unavailable("STEP write"))
 }
 

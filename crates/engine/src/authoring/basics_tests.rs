@@ -220,7 +220,7 @@ fn draft_footprint_resolves_a_draft_without_pads() {
 
 /// The Footprint Editor sets, changes and resets assembly label settings in one metadata edit
 /// each. Omission preserves them, an empty record means the defaults, and the settings are an
-/// optional record: neither the editor format nor the native format 13 changes.
+/// optional record: neither the editor format nor the native format 21 changes.
 #[test]
 fn metadata_sets_changes_and_resets_assembly_label_settings() {
     let mut editor = Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
@@ -234,7 +234,7 @@ fn metadata_sets_changes_and_resets_assembly_label_settings() {
         let action: Action = serde_json::from_value(action).map_err(|error| error.to_string())?;
         editor.execute(editor.revision(), action)
     };
-    assert_eq!(editor.snapshot().export_native().unwrap()["format"], "pcbcraft-footprint/13", "a new footprint uses format 13");
+    assert_eq!(editor.snapshot().export_native().unwrap()["format"], "pcbcraft-footprint/21", "a new footprint uses format 21");
     edit(&mut editor, Some(json!({"rotation":90}))).unwrap();
     let added = editor.snapshot();
     assert_eq!(added.format, FORMAT);
@@ -268,7 +268,7 @@ fn metadata_sets_changes_and_resets_assembly_label_settings() {
     edit(&mut editor, Some(Value::Null)).unwrap();
     assert_eq!(editor.snapshot().format, FORMAT);
     let native = editor.snapshot().export_native().unwrap();
-    assert_eq!(native["format"], "pcbcraft-footprint/13");
+    assert_eq!(native["format"], "pcbcraft-footprint/21");
     assert!(native.get("assembly_label").is_none());
     let saved = String::from_utf8(editor.snapshot().encode().unwrap()).unwrap();
     assert!(!saved.contains("assembly_label"), "a reset leaves no field behind");
@@ -281,6 +281,20 @@ fn metadata_sets_changes_and_resets_assembly_label_settings() {
     assert!(Item::decode(&serde_json::to_vec(&stored).unwrap()).is_err(), "the item has one spelling for no settings");
     let mut symbol = Session::new(Item::new(Kind::Symbol).unwrap(), false).unwrap();
     assert!(edit(&mut symbol, Some(json!({"rotation":90}))).is_err());
+}
+
+/// Assembly label settings belong to footprints only, in every symbol editor format: a wide
+/// symbol stays valid on its own and is refused once it carries label settings.
+#[test]
+fn wide_symbols_refuse_assembly_label_settings() {
+    let mut symbol = Item::new(Kind::Symbol).unwrap();
+    symbol.format = WIDE_SYMBOL_FORMAT.into();
+    symbol.validate().unwrap();
+    assert_eq!(Item::decode(&symbol.encode().unwrap()).unwrap().format, WIDE_SYMBOL_FORMAT);
+    symbol.assembly_label = Some(footprint::AssemblyLabel { rotation: Some(90), ..Default::default() });
+    assert!(symbol.validate().is_err(), "a wide symbol with assembly label settings is refused");
+    assert!(symbol.encode().is_err(), "saving refuses it");
+    assert!(Item::decode(&serde_json::to_vec(&symbol).unwrap()).is_err(), "reopening refuses it");
 }
 
 /// Done test: a 26 x 26 BGA (0.8 mm pitch, JEDEC skip set on per IPC-SM-782A Section 14.0 ¶4.5 / IPC-7351 §14.2.5)

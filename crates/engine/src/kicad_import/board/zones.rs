@@ -1,0 +1,299 @@
+//! Transfer supported authored zone settings using verified pad-net membership.
+
+use super::{SourceNet, local, source_net, terminal_anchor};
+use crate::{
+    CommandError, Project,
+    board::zones::{self, Connection, Options, Zone},
+    kicad_import::Report,
+    netlist::TerminalRef,
+};
+use pcbcraft_geometry::{
+    planar::Regions,
+    substrate::{BoardPoint, CACHED_FILL_SHORT_EDGE_NM, cached_polygon_region},
+};
+use pcbcraft_kicad::board::{CachedFill, Zone as SourceZone, ZoneConnection};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+use uuid::Uuid;
+
+/// Transfer eligible zones as native outlines. Promote their net identities in a single graph
+/// pass. An unsupported record leaves no partial layer expansion or persistent net.
+pub(super) fn import(
+    project: &mut Project,
+    source: &[SourceZone],
+    names: &BTreeMap<u32, String>,
+    copper: &[String],
+    source_nets: &BTreeMap<SourceNet<'_>, BTreeSet<TerminalRef>>,
+    source_count: usize,
+    report: &mut Report,
+) -> Result<(), CommandError> {
+    if source.is_empty() {
+        return Ok(());
+    }
+    let setup = project.board.setup.as_ref().ok_or_else(|| CommandError::InvalidParams("imported board has no setup".into()))?;
+    let layers: BTreeMap<_, _> = copper.iter().zip(setup.copper_stack()).map(|(name, layer)| (name.as_str(), layer.layer)).collect();
+    let mut ids = BTreeSet::new();
+    let mut seen_source_ids = BTreeSet::new();
+    let mut pending = Vec::new();
+    let mut count = 0;
+    let mut vertices = 0;
+    for record in source {
+        let Some(net) = source_net(record.net.as_ref(), names).ok().flatten() else {
+            omit(report, record, "missing or inconsistent copper net");
+            continue;
+        };
+        let Some(anchor) = source_nets.get(&net).and_then(|terminals| terminals.first()).and_then(|terminal| terminal_anchor(project, terminal))
+        else {
+            omit(report, record, "no matching schematic net through a verified pad");
+            continue;
+        };
+        let Some(mapped) = record.layers.iter().map(|name| layers.get(name.as_str()).copied()).collect::<Option<Vec<_>>>() else {
+            omit(report, record, "unknown or non-copper layer");
+            continue;
+        };
+        if mapped.iter().copied().collect::<BTreeSet<_>>().len() != mapped.len() {
+            omit(report, record, "duplicate copper layer");
+            continue;
+        }
+        let points = record.points.iter().map(|&point| local(point, false)).collect::<Vec<_>>();
+        let holes = record.holes.iter().map(|ring| ring.iter().map(|&point| local(point, false)).collect::<Vec<_>>()).collect::<Vec<_>>();
+        let defaults = Options::default();
+        let options = Options {
+            priority: record.priority,
+            clearance_nm: record.clearance_nm,
+            thermal_gap_nm: record.thermal_gap_nm.unwrap_or(defaults.thermal_gap_nm),
+            spoke_width_nm: record.spoke_width_nm.unwrap_or(defaults.spoke_width_nm),
+            connection: match record.connection {
+                ZoneConnection::None => Connection::None,
+                ZoneConnection::Solid => Connection::Solid,
+                ZoneConnection::Thermal => Connection::Thermal,
+            },
+            remove_unconnected_islands: record.remove_unconnected_islands,
+            ..defaults
+        };
+        let outline = if holes.is_empty() { zones::validate_outline(&points) } else { zones::material(&points, &holes).map(|_| ()) };
+        if let Err(why) = outline.and_then(|()| options.validate()) {
+            omit(report, record, &why);
+            continue;
+        }
+        let record_vertices = (points.len() + holes.iter().map(Vec::len).sum::<usize>()) * mapped.len();
+        if count + mapped.len() > zones::MAX_ZONES || vertices + record_vertices > zones::MAX_TOTAL_POINTS {
+            omit(report, record, "native board zone capacity reached");
+            continue;
+        }
+        let first_id = match record.uuid.as_deref() {
+            Some(raw) if seen_source_ids.insert(raw) => match Uuid::parse_str(raw) {
+                Ok(id) if !id.is_nil() => id,
+                Err(_) if raw.len() == 8 && raw.bytes().all(|digit| digit.is_ascii_hexdigit()) => crate::fresh_id()?,
+                _ => {
+                    omit(report, record, "invalid zone identifier");
+                    continue;
+                }
+            },
+            Some(_) => {
+                omit(report, record, "duplicate zone identifier");
+                continue;
+            }
+            None => crate::fresh_id()?,
+        };
+        if !ids.insert(first_id) {
+            omit(report, record, "duplicate zone identifier");
+            continue;
+        }
+        count += mapped.len();
+        vertices += record_vertices;
+        pending.push((record, anchor, first_id, mapped, points, holes, options));
+    }
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let promoted = project.promote_imported_net_anchors(pending.iter().map(|(_, anchor, ..)| anchor.clone()).collect::<BTreeSet<_>>())?;
+    let mut imported = Vec::with_capacity(count);
+    let layer_names: BTreeMap<_, _> = layers.iter().map(|(&name, &id)| (id, name)).collect();
+    let mut references = BTreeMap::new();
+    let mut imported_records = 0;
+    for (record, anchor, first, layers, points, holes, options) in pending {
+        let Some(&net) = promoted.get(&anchor) else {
+            omit(report, record, "the schematic net cannot be persisted");
+            continue;
+        };
+        imported_records += 1;
+        for (index, layer) in layers.into_iter().enumerate() {
+            let id = if index == 0 { first } else { crate::fresh_id()? };
+            references.insert(id, (record, layer_names[&layer]));
+            imported.push(Zone { id, layer, net, points: points.clone(), holes: holes.clone(), options: options.clone() });
+        }
+        for note in &record.omissions {
+            report.note(&format!("{}: {note}", record.label));
+        }
+        if !matches!(record.cached_fill, CachedFill::Missing) {
+            report.note(&format!("{}: cached KiCad fill left out of the saved native project", record.label));
+        }
+    }
+    imported.sort_by_key(|zone| zone.id);
+    Arc::make_mut(&mut project.board).zones = imported;
+    zones::validate(project).map_err(CommandError::InvalidParams)?;
+    if !references.is_empty() {
+        compare_fill(project, &references, imported_records == source_count, report);
+    }
+    Ok(())
+}
+
+/// Replace the board's pour keepouts with the supported areas from a nonempty source.
+/// Return the number of fully represented source records for the cached-fill comparison.
+/// An area stored with omitted restrictions contributes zero. A missing board setup or
+/// a failure validating the resulting collection returns an error.
+pub(super) fn import_pour_keepouts(
+    project: &mut Project,
+    source: &[pcbcraft_kicad::board::PourKeepout],
+    copper: &[String],
+    report: &mut Report,
+) -> Result<usize, CommandError> {
+    use crate::board::zones::{MAX_POUR_KEEPOUTS, PourKeepout};
+
+    if source.is_empty() {
+        return Ok(0);
+    }
+    let setup = project.board.setup.as_ref().ok_or_else(|| CommandError::InvalidParams("imported board has no setup".into()))?;
+    let layers: BTreeMap<_, _> = copper.iter().zip(setup.copper_stack()).map(|(name, layer)| (name.as_str(), layer.layer)).collect();
+    let mut imported = Vec::new();
+    let mut total = 0;
+    let mut complete = 0;
+    for area in source {
+        let reject = |report: &mut Report, reason: &str| report.note(&format!("{}: {reason}; copper pour keepout left out", area.label));
+        let mut mapped = Vec::new();
+        for layer in &area.layers {
+            if layer == "*.Cu" {
+                mapped.extend(layers.values().copied());
+            } else if let Some(&id) = layers.get(layer.as_str()) {
+                mapped.push(id);
+            } else {
+                mapped.clear();
+                break;
+            }
+        }
+        mapped.sort_unstable();
+        if mapped.is_empty() || mapped.windows(2).any(|pair| pair[0] == pair[1]) {
+            reject(report, "keepout has unknown, non-copper or duplicate layers");
+            continue;
+        }
+        let points = area.points.iter().map(|&point| local(point, false)).collect::<Vec<_>>();
+        let holes = area.holes.iter().map(|ring| ring.iter().map(|&point| local(point, false)).collect::<Vec<_>>()).collect::<Vec<_>>();
+        let count = points.len() + holes.iter().map(Vec::len).sum::<usize>();
+        if imported.len() >= MAX_POUR_KEEPOUTS || total + count > zones::MAX_TOTAL_POINTS || area.label.len() > 512 {
+            reject(report, "native keepout capacity reached");
+            continue;
+        }
+        if let Err(reason) = zones::material(&points, &holes) {
+            reject(report, &reason);
+            continue;
+        }
+        if area.unsupported_rules.is_empty() {
+            complete += 1;
+        } else {
+            report.note(&format!("{}: additional keepout restrictions left out ({})", area.label, area.unsupported_rules.join(", ")));
+        }
+        total += count;
+        imported.push(PourKeepout { name: area.label.clone(), layers: mapped, points, holes });
+    }
+    Arc::make_mut(&mut project.board).pour_keepouts = imported;
+    zones::validate_pour_keepouts(project).map_err(CommandError::InvalidParams)?;
+    Ok(complete)
+}
+
+/// Compare only when every source zone/layer is represented and has usable cached copper.
+/// A refusal or mismatch leaves the authored records available and reports the source address.
+fn compare_fill(project: &Project, references: &BTreeMap<Uuid, (&SourceZone, &str)>, complete: bool, report: &mut Report) {
+    let unverified = "imported zone outlines are editable intent; native refill equivalence to KiCad is unverified";
+    if references.values().all(|(zone, _)| matches!(zone.cached_fill, CachedFill::Missing)) {
+        report.note(unverified);
+        return;
+    }
+    if !complete {
+        report.note("native refill comparison unavailable because at least one source zone or keepout was omitted");
+        return;
+    }
+    let Some(view) = project.boards().next() else { return };
+    let mut material = BTreeMap::new();
+    let mut normalized = false;
+    for (&id, &(zone, layer)) in references {
+        match cached_region(zone, layer) {
+            Ok((region, collapsed)) => {
+                if collapsed {
+                    report.note(&format!(
+                        "{} on {layer}: compared cached fill after collapsing edges up to {CACHED_FILL_SHORT_EDGE_NM} nm long",
+                        zone.label
+                    ));
+                    normalized = true;
+                }
+                material.insert(id, region);
+            }
+            Err(reason) => report.note(&format!("{} on {layer}: native refill comparison unavailable ({reason})", zone.label)),
+        }
+    }
+    if material.len() != references.len() {
+        report.note("native refill comparison requires usable cached copper on every imported zone layer");
+        return;
+    }
+    match crate::board::fill::reference::compare(view, material) {
+        Ok(result) if result.changed_zones.is_empty() && result.copper_matches => {
+            let note = if normalized {
+                "native refill matches island contact sets and routed copper connectivity after source cache normalization"
+            } else {
+                "native refill matches cached KiCad island contact sets and routed copper connectivity"
+            };
+            report.note(note);
+        }
+        Ok(result) => {
+            for (&id, &(zone, layer)) in references {
+                if result.changed_zones.contains(&id) {
+                    report.note(&format!("{} on {layer}: native refill differs from cached KiCad island or copper contacts", zone.label));
+                }
+            }
+            if !result.copper_matches {
+                for (zone, layer) in references.values() {
+                    report.note(&format!("{} on {layer}: board copper connectivity differs after native refill", zone.label));
+                }
+            }
+        }
+        Err(reason) => {
+            for (zone, layer) in references.values() {
+                report.note(&format!("{} on {layer}: native refill comparison unavailable ({reason})", zone.label));
+            }
+        }
+    }
+}
+
+/// Require a real material cache on this declared layer; never assume missing means empty.
+fn cached_region(zone: &SourceZone, layer: &str) -> Result<(Regions, bool), String> {
+    let polygons = match &zone.cached_fill {
+        CachedFill::Missing => return Err("missing cached fill".into()),
+        CachedFill::Unsupported => return Err("unsupported or over-budget cached fill".into()),
+        CachedFill::Polygons(polygons) => polygons,
+    };
+    if polygons.iter().any(|polygon| !zone.layers.contains(&polygon.layer)) {
+        return Err("cached fill references an undeclared zone layer".into());
+    }
+    let (mut pieces, normalized): (Vec<_>, Vec<_>) = polygons
+        .iter()
+        .filter(|polygon| polygon.layer == layer)
+        .map(|polygon| {
+            let points = polygon.points.iter().map(|point| BoardPoint([point.x_nm, point.y_nm])).collect();
+            cached_polygon_region(points).map_err(|err| err.to_string())
+        })
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .unzip();
+    let material = match pieces.len() {
+        0 | 1 => pieces.pop().ok_or("layer has no cached material")?,
+        _ => Regions::union_all(&pieces).map_err(|err| err.to_string())?,
+    };
+    Ok((material, normalized.into_iter().any(|collapsed| collapsed)))
+}
+
+/// Note a skipped record with its original name or net.
+fn omit(report: &mut Report, record: &SourceZone, reason: &str) {
+    report.note(&format!("{}: {reason}; zone left out", record.label));
+}

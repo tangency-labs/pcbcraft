@@ -4,7 +4,7 @@ use pcbcraft_chrome::{properties, shell, workspace};
 use pcbcraft_engine::{
     Project,
     nets::{SheetOverview, SheetOverviewBasis, Via},
-    schematic::Terminal,
+    schematic::{Terminal, WireEndpoint},
 };
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -48,6 +48,7 @@ struct Net {
     name: String,
     aliases: Vec<String>,
     pins: Vec<String>,
+    endpoint: Option<WireEndpoint>,
 }
 #[derive(Debug)]
 struct Snapshot {
@@ -74,7 +75,12 @@ impl Snapshot {
                 .nets
                 .iter()
                 .enumerate()
-                .map(|(i, net)| Net { name: graph.net_name(i), aliases: graph.net_names(i).to_vec(), pins: pins(net) })
+                .map(|(i, net)| Net {
+                    name: graph.net_name(i),
+                    aliases: graph.net_names(i).to_vec(),
+                    pins: pins(net),
+                    endpoint: graph.endpoints(i).next(),
+                })
                 .collect(),
             unconnected: pins(&graph.unconnected),
         }
@@ -144,10 +150,10 @@ impl NetInspector {
 
     /// Float a stable Craft card inside its pane, sharing the Properties inspector
     /// footprint without resizing the canvas or changing document history.
-    pub(super) fn show(&mut self, ui: &Ui, project: Option<Arc<Project>>, area: Rect) {
+    pub(super) fn show(&mut self, ui: &Ui, project: Option<Arc<Project>>, area: Rect) -> Option<WireEndpoint> {
         if !self.open {
             self.rect = Rect::NOTHING;
-            return;
+            return None;
         }
         let active = project.as_ref().map(|project| project.sheet_target().id());
         if let Some(project) = project {
@@ -168,6 +174,7 @@ impl NetInspector {
             self.overview = None;
         }
         let width = if area.width() < 600. { area.width() } else { 260. };
+        let mut picked = None;
         let (rect, collapse) =
             workspace::floating_card_width(ui, ui.scope_id().with("net_inspector"), "Net Inspector", area, self.collapsed, true, width, |ui| {
                 properties::inspector_body(ui);
@@ -196,8 +203,25 @@ impl NetInspector {
                     } else {
                         format!("{} pins", net.pins.len())
                     };
-                    if row(ui, ("net", index), &net.name, 0, (!net.pins.is_empty()).then_some(expanded), &tip) && !self.folded.remove(&index) {
+                    let accessible = (!net.pins.is_empty()).then(|| format!("Net {}", net.name));
+                    let response = workspace::tree_row(
+                        ui,
+                        ui.scope_id().with(("net", index)),
+                        &workspace::TreeRow {
+                            depth: 0,
+                            fold: (!net.pins.is_empty()).then_some(expanded),
+                            icon: None,
+                            label: &net.name,
+                            accessibility_label: accessible.as_deref(),
+                            tip: &format!("Highlight net · {tip}"),
+                            selected: false,
+                        },
+                    );
+                    if response.fold && !self.folded.remove(&index) {
                         self.folded.insert(index);
+                    }
+                    if response.clicked {
+                        picked = net.endpoint;
                     }
                     if expanded {
                         for pin in &net.pins {
@@ -255,6 +279,7 @@ impl NetInspector {
         if collapse {
             self.collapsed = !self.collapsed;
         }
+        picked
     }
 }
 
@@ -267,7 +292,10 @@ mod tests {
     use pcbcraft_engine::{CONNECT_PINS, PLACE_RESISTOR};
     use serde_json::json;
 
-    use crate::{PcbApp, tests::click};
+    use crate::{
+        PcbApp,
+        tests::{click, toggle_net_inspector},
+    };
 
     /// A three-sheet project with a CAN_H global label on pages 1 and 3 only.
     fn three_sheets() -> PcbApp {
@@ -300,7 +328,7 @@ mod tests {
         let mut harness = Harness::builder().with_size(egui::vec2(1000.0, 700.0)).build_ui_state(|ui, app| app.frame(ui), three_sheets());
         harness.run();
         let revision = harness.state().session.revision();
-        click(&mut harness, "Toggle Net Inspector");
+        toggle_net_inspector(&mut harness);
         harness.get_by_label("Cross-sheet net CAN_H");
         let main = "1 · Main — global label";
         let radio = "3 · Radio — global label";
@@ -333,7 +361,7 @@ mod tests {
     fn net_inspector_across_sheets_empty_and_after_undo() {
         let mut harness = Harness::builder().with_size(egui::vec2(1000.0, 700.0)).build_ui_state(|ui, app| app.frame(ui), three_sheets());
         harness.run();
-        click(&mut harness, "Toggle Net Inspector");
+        toggle_net_inspector(&mut harness);
         harness.get_by_label("Cross-sheet net CAN_H");
         click(&mut harness, "Undo");
         harness.get_by_label("No nets cross sheets");
@@ -404,7 +432,7 @@ mod tests {
 
         let mut harness = Harness::builder().with_size(egui::vec2(1000.0, 900.0)).build_ui_state(|ui, app| app.frame(ui), app);
         harness.run();
-        click(&mut harness, "Toggle Net Inspector");
+        toggle_net_inspector(&mut harness);
         harness.ctx.global_style_mut(|style| {
             style.interaction.tooltip_delay = 0.0;
             style.interaction.show_tooltips_only_when_still = false;
@@ -431,7 +459,7 @@ mod tests {
     fn across_sheets_open() -> Harness<'static, PcbApp> {
         let mut harness = Harness::builder().with_size(egui::vec2(1000.0, 700.0)).build_ui_state(|ui, app| app.frame(ui), three_sheets());
         harness.run();
-        click(&mut harness, "Toggle Net Inspector");
+        toggle_net_inspector(&mut harness);
         harness
     }
 
@@ -452,7 +480,7 @@ mod tests {
         app.session.execute(PLACE_RESISTOR, &json!({"x_nm": 0, "y_nm": 0, "expected_revision": 1})).unwrap();
         let mut harness = Harness::builder().with_size(egui::vec2(1000.0, 700.0)).build_ui_state(|ui, app| app.frame(ui), app);
         harness.run();
-        click(&mut harness, "Toggle Net Inspector");
+        toggle_net_inspector(&mut harness);
         harness.get_by_label("No nets cross sheets");
         assert!(harness.query_by_label_contains("Cross-sheet net").is_none());
     }
@@ -510,7 +538,7 @@ mod tests {
         let mut harness = Harness::builder().with_size(egui::vec2(1000.0, 700.0)).build_ui_state(|ui, app| app.frame(ui), app);
         harness.run();
         let canvas = harness.get_by_label("Schematic canvas").rect();
-        click(&mut harness, "Toggle Net Inspector");
+        toggle_net_inspector(&mut harness);
         assert_eq!(harness.get_by_label("Schematic canvas").rect(), canvas);
         harness.get_by_label("No connected nets");
         for pin in ["R1.1", "R1.2", "R2.1", "R2.2"] {
@@ -554,7 +582,7 @@ mod tests {
         assert!(harness.query_by_label("R1.2").is_none());
         click(&mut harness, "Expand Net Inspector");
         harness.get_by_label("R1.2");
-        click(&mut harness, "Toggle Net Inspector");
+        toggle_net_inspector(&mut harness);
         assert!(harness.query_by_label("R1.2").is_none());
         assert_eq!(harness.state().session.revision(), 6);
     }

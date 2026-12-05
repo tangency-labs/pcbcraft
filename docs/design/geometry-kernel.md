@@ -16,29 +16,29 @@ of NVIDIA's USD BRep. PCBcraft uses these crates from it:
 
 | Crate | Job |
 | --- | --- |
-| `solidcore` | B-rep solids (already in `Cargo.lock` through the Craft UI crates) |
+| `solidcore` | B-rep solids |
 | `solidcore-ops` | Modelling calls on kernel bodies: primitives, copies and transforms, record conversion, bounding boxes, assembly placement matrices, the session's panic guard |
 | `solidcore-record` | The product structure of a STEP file: parts, assemblies, occurrences and their placements, in millimetres |
 | `solidcore-convert` | Private planar profile conversion |
 | `solidcore-tess` | Display triangulation for analytic zone fill and the derived substrate body |
 | `solidcore-step` | STEP read (AP203, AP214 and AP242 geometry and topology, units) and AP242 write with products, names and colours |
 
-They come from `https://github.com/tangency-labs/solidcraft.git` at
-`de3c68956eebed3aa0ac0ba26e91492fa6adaea8`, the revision the workspace already
-pins for the Craft UI crates. `solidcore` is developed in that repository's
-`solidcore/` folder; `tangency-labs/solidcore` is a read-only mirror of it.
-Taking the crates from the mirror would put a second copy of the kernel in the
-build with types that do not match, and would need another `allow-git` entry in
-`deny.toml`.
+PCBcraft's geometry adapter pins the six kernel crates to SolidCraft revision
+[`f8c2d0d`](https://github.com/tangency-labs/solidcraft/commit/f8c2d0d9db0c64e53e885526fed3247143da1c09).
+This revision creates the short-edge planar faces needed during copper clearance
+subtraction, a case that fails with the older pin and SolidCraft v0.53.0.
+The Craft UI crates still use their earlier pin, so Cargo resolves a separate
+kernel for UI dependencies. Kernel types stay inside their respective dependency
+closures. SolidCore is developed in SolidCraft's `solidcore/` folder and mirrored
+to `tangency-labs/solidcore`.
 
 STEP transform composition uses the upstream correction from
 [SolidCraft #17776](https://github.com/tangency-labs/solidcraft/pull/17776), which the
 pinned revision includes; the earlier local `solidcore-ops` backport has been removed.
 
-The pin moves only with the workspace's SolidCraft revision. A bump is its own
-change that re-runs the qualification below and lists the kernel changes since
-the previous pin. When the kernel crates are published on crates.io, they move
-to exact crates.io versions.
+Re-run the qualification below when the kernel pin changes. Before moving
+to a tagged revision, replay the short-edge face case and verify a full zone
+refill. Pin all six kernel crates together so their types agree.
 
 Alternatives considered:
 
@@ -98,8 +98,8 @@ coincident endpoints. Nested contours alternate material and void regardless of
 winding; crossings, touches and unfinished contours are refused. Round through
 pad and via drills are removed at their resolved board centres, using drill
 rather than copper-land diameters. Circular footprint non-plated holes are removed
-at their resolved board centres using their finished diameters. This does not
-infer slots, which the board document cannot yet represent.
+at their resolved board centres using their finished diameters. The substrate
+uses the placed profiles of both plated and non-plated through slots.
 
 The solid is in the shared board/1 frame: the origin at board zero, +X along
 board X, +Y along board −Y, and Z = 0 at the finished top surface. The body spans
@@ -109,6 +109,31 @@ declaration, the result carries the explicit nominal fallback of 1.6 mm. The sol
 no document, undo history, file format, viewport or STEP output changes. On a
 build without the optional browser kernel, valid substrate inputs return
 `kernel_unavailable`.
+
+### Board assembly
+
+`pcbcraft_board_solid::assembly::BoardAssembly::build` writes the board solid
+and component models as one AP242 STEP assembly, which SolidCraft's Insert STEP
+opens as a component per part. The caller supplies the models and binds each to
+a placed footprint with an alignment in the model frame. The board is one
+product at the identity, each used model one product written once, and each bound
+footprint one occurrence named `component:<footprint>` at the component pose
+in the board/1 frame:
+
+```text
+P = T(x, −y, 0) · Rz(r) · S · A
+S = I                         on the top side
+S = T(0, 0, −t) · Ry(180°)    on the bottom side
+```
+
+A bottom part is turned over about Y, not mirrored. The assembly needs a
+declared finished thickness; no nominal value stands in for it. A footprint
+without a binding is listed and gets no body. Unused models are ignored. The
+same input gives the same bytes. If a move leaves the substrate geometry
+unchanged, only the moved model occurrences change geometrically. Moving a
+footprint with drills can also move its openings in the substrate. Nothing is
+stored: the bound-model record, the Craft bridge exchange file and refreshing a
+linked board in place in SolidCraft are later work.
 
 ### Later integrations
 
@@ -135,6 +160,7 @@ Current operations:
 | `Body::bounding_box()` | The exact box of the body's curves and surfaces, in nanometres |
 | `read_step(bytes)` | Every solid and surface model of a file in its stated units, and each solid item refused with its entity number and reason |
 | `write_step(part_name, bodies)` | One AP242 part; the same bodies always give the same bytes (no time stamp) |
+| `write_step_assembly(name, parts, occurrences)` | One AP242 assembly: each part written once, placed by each rigid occurrence; the same input always gives the same bytes |
 | `Body::transformed(transform)` | A moved copy; the body itself is unchanged |
 | `StepRead::placements` | Every use of a body in the file's world frame: one entry for each body placed by an assembly occurrence (a single-body part used twice is one body placed twice), and each otherwise-unplaced body placed once where it is |
 | `StepRead::placed_bodies()`, `StepRead::bounding_box()` | The placed bodies, and their box in the world frame, each body measured after it is moved |
@@ -297,8 +323,9 @@ file listed under [Dependencies](../../ATTRIBUTION.md#dependencies) must include
   gives around 11 GB. This is not a measured limit or a scaling law for other
   files; shared geometry and body complexity change the cost.
 - **Writing assemblies.** `write_step` writes one part. A placed read is written
-  as one body per placement, so a part used twice is written twice; writing the
-  product structure back is left to STEP assembly export.
+  as one body per placement, so a part used twice is written twice.
+  `write_step_assembly` writes a product structure one level deep; nested
+  sub-assemblies are not written.
 - **Qualification set.** The fixtures cover planes, cylinders, holes, assemblies
   and three units. Cones, spheres, tori, B-spline surfaces, mapped items and
   bodies with voids are read by the kernel but not in the set yet.
@@ -322,13 +349,12 @@ file listed under [Dependencies](../../ATTRIBUTION.md#dependencies) must include
   native release binary for a full kernel round trip. The browser size is not
   measured; the kernel should load there only when a 3D view or STEP action
   needs it.
-- **Distance and assemblies.** Body distance, assembly export and a 3D view
-  are not implemented here. The substrate tessellation supplies geometry only.
+- **Distance and viewing.** Body distance and a 3D view are not implemented
+  here. The substrate tessellation supplies geometry only.
 
 ## Planar adapter for zone fill
 
-For #232 I selected the existing pin's planar geometry instead of adding
-`i_overlay`. `planar::Regions` holds immutable material regions and holes behind
+The planar adapter introduced for #232 uses SolidCore profiles for material and holes. `planar::Regions` holds immutable material regions and holes behind
 an opaque API. Input polygons and circle diameters use integer nanometres,
 including odd diameters with half-nanometre radii. Derived lines, arcs and
 free-form intersections retain their kernel precision through repeated operations;
@@ -345,13 +371,23 @@ coordinate limit. Independently enclosed and separated loops can be assembled
 into one face with up to 32,768 segments in total. The kernel still validates each
 loop, and worker transport and display meshing retain their own bounds.
 
-Boolean call recipes adapt `solidcore-ops/src/prism.rs` at the pin, using the
+SolidCore Boolean call recipes adapt `solidcore-ops/src/prism.rs` at the pin, using the
 kernel's own profile conversion, planar-face construction, Boolean and region
 reader. Each operation owns a fresh kernel and temporary bodies; it does not
 use or configure the process-global ops session, so planar calculation cannot
 change a later STEP operation's fix flags. Regions are joined in balanced rounds,
 with each region's own holes removed before joining separate material islands.
-No clipping or offset algorithm is implemented in PCBcraft.
+The adapter also clips line and circle boundaries directly in two dimensions as described below.
+
+For copper pours, the adapter intersects line and circular-arc segments with Cavalier
+Contours, splits them at crossings and uses material membership on either side to
+select the boundary of the result. A spatial index limits which cutter boundaries
+must be intersected. Subtracting the union of clearance cuts in one operation
+avoids repeatedly building and copying a solid body for the entire plane.
+The adapter checks loop closure, ownership and work limits before accepting a
+result. The solid kernel handles free-form curves and cases where the planar
+operation cannot establish the topology. Display triangles remain separate from
+the geometry used for clearance, connectivity and fabrication.
 
 Each immutable region value retains its prepared operand, including already
 constructed Boolean/union output. Clones share that disposable cache; separate
@@ -394,6 +430,7 @@ worker; cancellation terminates it immediately. The foreground validates the
 request fingerprint, geometry and display indices before publishing into the
 captured source slot. Source/session/view authority separately rejects obsolete
 completion. Native unwinding uses the existing guard; no hard native kernel-call
-timeout or process isolation is claimed. Gerber conversion remains #233 and must
-consume the same authoritative fill. See the [zone guide](../pcb/copper-zone-outlines.md)
+timeout or process isolation is claimed. Gerber output (#233) reads the same
+authoritative fill through `Regions::boundaries`, which reports each boundary as
+exact lines and circular arcs in nanometres without exposing kernel types. See the [zone guide](../pcb/copper-zone-outlines.md)
 for the supported board/rule/connection behavior.

@@ -1,0 +1,2146 @@
+use super::*;
+use crate::{
+    Session,
+    authoring::{Action, publishing},
+    board::definition::{CURRENT_FORMAT, CircularNpth},
+    library::{
+        parts::{CURRENT_PART_FORMAT, LEGACY_PART_FORMAT, MAX_DESCRIPTION_CHARS, METADATA_PART_FORMAT, PART_FORMAT, RATED_PART_FORMAT},
+        sources::{LOAD, NativeSource, PREPARE_PUBLICATION},
+    },
+    part_authoring::{self, ReferenceField},
+    schematic::Point,
+};
+use serde_json::json;
+
+const LIBRARY: &str = "check-workshop";
+
+/// Shared-command products: a published symbol with terminals 1-4, a published footprint with
+/// pads 1-3, the editors that drew them and a part draft mapping terminals 1-3 to pads 1-3.
+struct Fixture {
+    session: Session,
+    documents: Documents,
+    footprint_path: String,
+    footprint: Reference,
+    footprint_editor: crate::authoring::Session,
+    part_editor: part_authoring::Session,
+}
+
+/// Publish a captured draft through the shared preparation command and return its one document.
+/// `base` is the published revision the draft was edited from, or `None` for a new item.
+fn publish(session: &mut Session, item: &Item, manifest: &str, base: Option<u32>) -> (Reference, String, String) {
+    let mut params = json!({"item":item,"documents":{"library.json":manifest}});
+    if let Some(base) = base {
+        params["base_revision"] = json!(base);
+    }
+    let prepared = session.execute(PREPARE_PUBLICATION, &params).unwrap();
+    let reference: Reference = serde_json::from_value(prepared["address"].clone()).unwrap();
+    let (path, text) = prepared["documents"].as_object().unwrap().iter().next().unwrap();
+    (reference, path.clone(), text.as_str().unwrap().to_owned())
+}
+
+/// Draw a footprint with pads 1, 2 and 3 through ordinary editor transactions.
+fn footprint_editor() -> crate::authoring::Session {
+    let mut editor = crate::authoring::Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
+    let Primitive::Pad { mut pad } = editor.snapshot().objects[&1].clone() else { panic!("pad expected") };
+    pad.number = "3".into();
+    pad.center.x_nm = 1_500_000;
+    editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Pad { pad } }).unwrap();
+    editor
+}
+
+/// Build the fixture through shared commands and editor transactions. Terminal 4 stays
+/// unmapped, which a bounded part draft allows and publication refuses.
+fn fixture() -> Fixture {
+    let mut session = Session::default();
+    let mut symbol_editor = crate::authoring::Session::new(Item::new(Kind::Symbol).unwrap(), false).unwrap();
+    let drawn = symbol_editor.snapshot();
+    for (object, number) in [(1, "3"), (3, "4")] {
+        let Primitive::Pin { electrical_type, at, appearance, alternates, .. } = drawn.objects[&object].clone() else { panic!("pin expected") };
+        let primitive = Primitive::Pin {
+            number: number.into(),
+            name: Some(format!("P{number}")),
+            electrical_type,
+            at: Point { y_nm: 2_540_000, ..at },
+            appearance,
+            alternates,
+        };
+        symbol_editor.execute(symbol_editor.revision(), Action::Insert { primitive }).unwrap();
+    }
+    let manifest = publishing::new_library(LIBRARY, "Check workshop", &drawn.license).unwrap();
+    let (symbol, symbol_path, symbol_text) = publish(&mut session, &symbol_editor.snapshot(), &manifest, None);
+    let footprint_editor = footprint_editor();
+    let (footprint, footprint_path, footprint_text) = publish(&mut session, &footprint_editor.snapshot(), &manifest, None);
+    let documents = Documents::from([("library.json".into(), manifest), (symbol_path, symbol_text), (footprint_path.clone(), footprint_text)]);
+    session.execute(LOAD, &json!({"source":"check-fixture","documents":documents})).unwrap();
+
+    let mut part_editor = part_authoring::Session::new(Record::new_part(symbol).unwrap(), false).unwrap();
+    let package = ReferenceField::NewPackage { package: "main".into() };
+    let associated = part_editor.record().select_reference(&package, Some(footprint.clone()), session.libraries()).unwrap();
+    part_editor.replace(part_editor.revision(), associated).unwrap();
+    let mapped = with_package(part_editor.record(), |package| {
+        package.mapping = (1..=3).map(|n| (n.to_string(), vec![n.to_string()])).collect();
+    });
+    part_editor.replace(part_editor.revision(), mapped).unwrap();
+    Fixture { session, documents, footprint_path, footprint, footprint_editor, part_editor }
+}
+
+/// Edit the only package of a generic part draft.
+fn with_package(record: &Record, edit: impl FnOnce(&mut Package)) -> Record {
+    let mut record = record.clone();
+    let Record::Part(part) = &mut record else { panic!("part expected") };
+    edit(part.packages.values_mut().next().unwrap());
+    record
+}
+
+/// A part on the bundled two-terminal connector symbol whose one package uses `footprint`.
+fn connector_part(footprint: &Reference, mapping: &[(&str, &[&str])], unconnected: &[&str]) -> Record {
+    let symbol = Reference { library: "basic-components".into(), id: "connector".into(), revision: 4 };
+    let mut record = Record::new_part(symbol).unwrap();
+    let Record::Part(part) = &mut record else { panic!("part expected") };
+    part.packages.insert(
+        "main".into(),
+        Package {
+            name: "Main".into(),
+            footprint: footprint.clone(),
+            mapping: mapping.iter().map(|(terminal, pads)| ((*terminal).into(), pads.iter().map(|pad| (*pad).into()).collect())).collect(),
+            unconnected_pads: unconnected.iter().map(|pad| (*pad).into()).collect(),
+        },
+    );
+    record
+}
+
+/// Copy the authored pad at `index` to the end of the footprint document, `dx_nm` to the right.
+/// No shared command can author this, so it stands for a hand-edited or foreign library file.
+fn repeat_pad(text: &str, index: usize, dx_nm: i64) -> String {
+    let mut value: Value = serde_json::from_str(text).unwrap();
+    let pads = value["pads"].as_array_mut().unwrap();
+    let mut pad = pads[index].clone();
+    pad["center"]["x_nm"] = json!(pad["center"]["x_nm"].as_i64().unwrap() + dx_nm);
+    pads.push(pad);
+    serde_json::to_string_pretty(&value).unwrap() + "\n"
+}
+
+/// The fixture documents with the footprint document replaced by an edited copy.
+fn edited(fixture: &Fixture, edit: impl FnOnce(&str) -> String) -> Documents {
+    let mut documents = fixture.documents.clone();
+    let text = documents.get_mut(&fixture.footprint_path).unwrap();
+    *text = edit(text.as_str());
+    documents
+}
+
+/// Use the same part as a transported document and as an authoring draft on the command surface.
+fn part_inputs(documents: &Documents, part: &PartDefinition) -> Result<[Value; 2], serde_json::Error> {
+    let mut saved = part.clone();
+    saved.library = LIBRARY.into();
+    let mut transported = documents.clone();
+    transported.insert("parts/check-input.json".into(), serde_json::to_string(&saved)?);
+    Ok([json!({"documents":transported}), json!({"documents":documents,"record":part})])
+}
+
+/// Rules of a report, in report order.
+fn rules(report: &Report) -> Vec<RuleId> {
+    report.findings().iter().map(|finding| finding.rule).collect()
+}
+
+/// A transported footprint repeats pad 3 and the part draft leaves terminal 4 unmapped. The one
+/// synthetic step is the repeated pad (see [`repeat_pad`]); everything else is built by shared
+/// commands and editor transactions. The check reports exactly the two defects and leaves every
+/// session, history and document as it was.
+#[test]
+fn repeated_pad_three_and_unmapped_terminal_give_two_findings() {
+    let mut fixture = fixture();
+    let documents = edited(&fixture, |text| repeat_pad(text, 2, 2_000_000));
+    let item = fixture.footprint_editor.snapshot();
+    let record = fixture.part_editor.record().clone();
+    let params = json!({"documents":documents,"item":item.as_ref(),"record":record});
+    let editors = |fixture: &Fixture| {
+        let footprint = &fixture.footprint_editor;
+        (footprint.revision(), footprint.can_undo(), footprint.can_redo(), footprint.dirty(), footprint.inspect(), fixture.part_editor.inspect())
+    };
+    let revision = fixture.session.revision();
+    let before = (editors(&fixture), fixture.session.inspect(), revision, params.clone());
+
+    let report = fixture.session.execute(CHECK, &params).unwrap();
+    let again = fixture.session.execute(CHECK, &params).unwrap();
+    let capture = Capture::new(&documents, Some(item.as_ref()), Some(&record), fixture.session.libraries()).unwrap();
+    let direct = check(&capture);
+
+    assert_eq!(report, again, "same capture, same digest and findings");
+    assert_eq!(report, serde_json::to_value(&direct).unwrap(), "the command is the engine checker");
+    assert_eq!(direct.capture_digest(), capture.digest());
+    assert!(!direct.is_clean());
+    let [repeated, unmapped] = direct.findings() else { panic!("exactly two findings: {report}") };
+    assert_eq!(
+        *repeated,
+        Finding {
+            rule: RuleId::PadNumberRepeated,
+            severity: Severity::Error,
+            subject: Subject::Pad {
+                footprint: fixture.footprint.clone(),
+                number: "3".into(),
+                source: CaptureSource::Document { path: fixture.footprint_path.clone() },
+            },
+            occurrences: vec![PadOccurrenceRef { index: 2, ordinal: 1 }, PadOccurrenceRef { index: 3, ordinal: 2 }],
+            measured: Quantity { value: 2, unit: Unit::Count },
+            limit: Limit { value: 1, unit: Unit::Count, comparator: Comparator::Max },
+            basis: Basis::ProjectRule { doc: "docs/libraries/footprint-schema.md", section: "Semantic validation" },
+        }
+    );
+    assert_eq!(
+        *unmapped,
+        Finding {
+            rule: RuleId::PackageTerminalUnmapped,
+            severity: Severity::Error,
+            subject: Subject::Terminal { part: record.reference(), package: "main".into(), terminal: "4".into(), source: CaptureSource::Draft },
+            occurrences: Vec::new(),
+            measured: Quantity { value: 0, unit: Unit::Count },
+            limit: Limit { value: 1, unit: Unit::Count, comparator: Comparator::Min },
+            basis: Basis::ProjectRule { doc: "docs/libraries/part-schema.md", section: "Package maps" },
+        }
+    );
+    assert_eq!(report["findings"][0]["rule"], "pad.number.repeated");
+    assert_eq!(report["findings"][1]["rule"], "package.terminal.unmapped");
+    assert_eq!(report["findings"][0]["severity"], "error");
+    assert_eq!(report["findings"][1]["severity"], "error");
+    assert_eq!(
+        report["findings"][0]["basis"],
+        json!({"kind":"project_rule","doc":"docs/libraries/footprint-schema.md","section":"Semantic validation"})
+    );
+    assert_eq!(report["findings"][1]["basis"], json!({"kind":"project_rule","doc":"docs/libraries/part-schema.md","section":"Package maps"}));
+    // The default run is the edit stage; its errors come from rules that also run at publish.
+    assert_eq!(direct.stage(), Stage::Edit);
+    assert!(direct.blocks_publish());
+    assert_eq!(report["stage"], "edit");
+    assert_eq!(report["blocks_publish"], true);
+    assert_eq!(fixture.session.apply(CHECK, &params).unwrap(), revision);
+    assert_eq!((editors(&fixture), fixture.session.inspect(), fixture.session.revision(), params), before);
+}
+
+/// A package resolves the transported pad set before the catalog copy at the same reference.
+#[test]
+fn package_uses_transported_pad_set_before_catalog() -> Result<(), Box<dyn std::error::Error>> {
+    let mut fixture = fixture();
+    let record = connector_part(&fixture.footprint, &[("1", &["1"]), ("2", &["2", "3"])], &[]);
+    let mut changed: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
+    assert_eq!(changed["pads"][2]["number"], "3");
+    changed["pads"][2]["number"] = json!("9");
+    let documents = edited(&fixture, |_| changed.to_string());
+    let mut catalog_only = documents.clone();
+    catalog_only.remove(&fixture.footprint_path);
+
+    let baseline = fixture.session.execute(CHECK, &json!({"documents":catalog_only,"record":record}))?;
+    assert_eq!(baseline["findings"], json!([]));
+    let report = fixture.session.execute(CHECK, &json!({"documents":documents,"record":record}))?;
+    let [unaccounted, missing] = report["findings"].as_array().ok_or("expected findings")?.as_slice() else {
+        return Err(format!("expected exactly two findings: {report}").into());
+    };
+    assert_eq!(unaccounted["rule"], "package.pad.unaccounted");
+    assert_eq!(unaccounted["subject"]["number"], "9");
+    assert_eq!(missing["rule"], "package.pad.not_in_footprint");
+    assert_eq!(missing["subject"]["number"], "3");
+    Ok(())
+}
+
+/// Last good value: one pad numbered 1. First bad value: a second one, which is one finding
+/// listing both occurrences in authored order.
+#[test]
+fn single_pad_number_is_clean_second_occurrence_is_one_finding() {
+    let fixture = fixture();
+    let catalog = Catalog::default();
+    assert!(check(&Capture::from_documents(&fixture.documents, &catalog).unwrap()).is_clean());
+    let report = check(&Capture::from_documents(&edited(&fixture, |text| repeat_pad(text, 0, 2_000_000)), &catalog).unwrap());
+    assert_eq!(rules(&report), [RuleId::PadNumberRepeated]);
+    let finding = &report.findings()[0];
+    assert_eq!(finding.measured.value, 2);
+    assert_eq!(finding.occurrences, [PadOccurrenceRef { index: 0, ordinal: 1 }, PadOccurrenceRef { index: 3, ordinal: 2 }]);
+}
+
+/// Three pads with one number are one finding measured three, never one row per occurrence.
+#[test]
+fn three_occurrences_are_one_finding_measured_three() {
+    let fixture = fixture();
+    let documents = edited(&fixture, |text| repeat_pad(&repeat_pad(text, 2, 2_000_000), 2, 4_000_000));
+    let capture = Capture::from_documents(&documents, &Catalog::default()).unwrap();
+    let report = check(&capture);
+    assert_eq!(rules(&report), [RuleId::PadNumberRepeated]);
+    let finding = &report.findings()[0];
+    assert_eq!(finding.measured, Quantity { value: 3, unit: Unit::Count });
+    let ordinals: Vec<_> = finding.occurrences.iter().map(|occurrence| (occurrence.index, occurrence.ordinal)).collect();
+    assert_eq!(ordinals, [(2, 1), (3, 2), (4, 3)]);
+    let pads = &capture.footprints()[0].pads;
+    assert_eq!(pads.len(), 5, "every authored occurrence is kept");
+    assert_eq!(pads[4].pad.center.x_nm, 5_500_000);
+}
+
+/// A complete package map on the bundled connector is clean; leaving terminal 2 without a pad
+/// is one finding with a measured count of zero.
+#[test]
+fn fully_mapped_part_is_clean_and_dropping_one_terminal_is_one_finding() {
+    let fixture = fixture();
+    let catalog = Catalog::bundled();
+    let complete = connector_part(&fixture.footprint, &[("1", &["1"]), ("2", &["2"])], &["3"]);
+    assert!(check(&Capture::from_part_record(&complete, &fixture.documents, &catalog).unwrap()).is_clean());
+    let dropped = with_package(&complete, |package| {
+        package.mapping.remove("2");
+        package.unconnected_pads.push("2".into());
+    });
+    let report = check(&Capture::from_part_record(&dropped, &fixture.documents, &catalog).unwrap());
+    assert_eq!(rules(&report), [RuleId::PackageTerminalUnmapped]);
+    let finding = &report.findings()[0];
+    assert_eq!(finding.measured.value, 0);
+    assert_eq!(finding.limit, Limit { value: 1, unit: Unit::Count, comparator: Comparator::Min });
+    assert!(matches!(&finding.subject, Subject::Terminal { terminal, .. } if terminal == "2"));
+}
+
+/// A map naming pad 9 of a footprint with pads 1-3 reports that number with no occurrences.
+#[test]
+fn mapped_pad_absent_from_footprint_is_a_finding() {
+    let fixture = fixture();
+    let record = connector_part(&fixture.footprint, &[("1", &["1"]), ("2", &["2", "9"])], &["3"]);
+    let report = check(&Capture::from_part_record(&record, &fixture.documents, &Catalog::bundled()).unwrap());
+    assert_eq!(rules(&report), [RuleId::PackagePadNotInFootprint]);
+    let finding = &report.findings()[0];
+    assert!(matches!(&finding.subject, Subject::PackagePad { number, .. } if number == "9"));
+    assert!(finding.occurrences.is_empty());
+}
+
+/// Pad 3 neither mapped nor unconnected is one finding naming its authored occurrence; listing
+/// it as unconnected is clean.
+#[test]
+fn unaccounted_pad_is_a_finding() {
+    let fixture = fixture();
+    let catalog = Catalog::bundled();
+    let record = connector_part(&fixture.footprint, &[("1", &["1"]), ("2", &["2"])], &[]);
+    let report = check(&Capture::from_part_record(&record, &fixture.documents, &catalog).unwrap());
+    assert_eq!(rules(&report), [RuleId::PackagePadUnaccounted]);
+    assert_eq!(report.findings()[0].occurrences, [PadOccurrenceRef { index: 2, ordinal: 1 }]);
+    let accounted = with_package(&record, |package| package.unconnected_pads.push("3".into()));
+    assert!(check(&Capture::from_part_record(&accounted, &fixture.documents, &catalog).unwrap()).is_clean());
+}
+
+/// A symbol-less package carries no terminal map and is clean for `package.pad.unaccounted`,
+/// while a symbol-backed package with an empty map still reports every footprint pad.
+#[test]
+fn symbol_less_package_skips_unaccounted_pad_check_but_empty_symbol_map_reports_all_pads() {
+    let fixture = fixture();
+    let catalog = Catalog::bundled();
+    let mut symbol_less = Record::new_part(None).unwrap();
+    let Record::Part(part) = &mut symbol_less else { panic!("part expected") };
+    part.packages.insert(
+        "main".into(),
+        Package { name: "Main".into(), footprint: fixture.footprint.clone(), mapping: BTreeMap::new(), unconnected_pads: Vec::new() },
+    );
+    assert!(check(&Capture::from_part_record(&symbol_less, &fixture.documents, &catalog).unwrap()).is_clean());
+
+    let empty_map = connector_part(&fixture.footprint, &[], &[]);
+    let report = check(&Capture::from_part_record(&empty_map, &fixture.documents, &catalog).unwrap());
+    assert_eq!(
+        rules(&report),
+        [
+            RuleId::PackageTerminalUnmapped,
+            RuleId::PackageTerminalUnmapped,
+            RuleId::PackagePadUnaccounted,
+            RuleId::PackagePadUnaccounted,
+            RuleId::PackagePadUnaccounted,
+        ]
+    );
+    let unaccounted: Vec<_> = report
+        .findings()
+        .iter()
+        .filter(|finding| finding.rule == RuleId::PackagePadUnaccounted)
+        .map(|finding| match &finding.subject {
+            Subject::PackagePad { number, .. } => number.as_str(),
+            other => panic!("unexpected subject {other:?}"),
+        })
+        .collect();
+    assert_eq!(unaccounted, ["1", "2", "3"]);
+}
+
+/// An extra terminal must not hide an unaccounted pad; a real unconnected pad remains valid.
+#[test]
+fn unknown_terminal_assignment_is_refused_before_counting_pad_coverage() -> Result<(), Box<dyn std::error::Error>> {
+    let mut fixture = fixture();
+    let record = connector_part(&fixture.footprint, &[("1", &["1"]), ("2", &["2"])], &["3"]);
+    let Record::Part(known) = record else { return Err("expected a generic part".into()) };
+    let mut unknown = known.clone();
+    let package = unknown.packages.get_mut("main").ok_or("missing fixture package")?;
+    package.unconnected_pads.clear();
+    package.mapping.insert("99".into(), vec!["3".into()]);
+    for params in part_inputs(&fixture.documents, &known)? {
+        let report = fixture.session.execute(CHECK, &params)?;
+        assert_eq!(report["findings"], json!([]));
+    }
+    for params in part_inputs(&fixture.documents, &unknown)? {
+        let result = fixture.session.execute(CHECK, &params);
+        assert!(matches!(result, Err(crate::CommandError::InvalidParams(reason)) if reason.contains("unknown symbol terminal \"99\"")));
+    }
+    Ok(())
+}
+
+/// A package without a symbol can have a footprint but neither kind of pad assignment.
+#[test]
+fn symbol_less_package_assignments_are_refused() -> Result<(), Box<dyn std::error::Error>> {
+    let mut fixture = fixture();
+    let Record::Part(mut part) = Record::new_part(None)? else { return Err("expected a generic part".into()) };
+    let bare = Package { name: "Main".into(), footprint: fixture.footprint.clone(), mapping: BTreeMap::new(), unconnected_pads: Vec::new() };
+    part.packages.insert("main".into(), bare.clone());
+    for params in part_inputs(&fixture.documents, &part)? {
+        let report = fixture.session.execute(CHECK, &params)?;
+        assert_eq!(report["findings"], json!([]));
+    }
+    for bad in [
+        Package { mapping: BTreeMap::from([("1".into(), vec!["1".into()])]), ..bare.clone() },
+        Package { unconnected_pads: vec!["1".into()], ..bare },
+    ] {
+        part.packages.insert("main".into(), bad);
+        for params in part_inputs(&fixture.documents, &part)? {
+            let result = fixture.session.execute(CHECK, &params);
+            assert!(matches!(result, Err(crate::CommandError::InvalidParams(reason)) if reason.contains("part has no symbol")));
+        }
+    }
+    Ok(())
+}
+
+/// Pad 3 assigned to two terminals is one finding measured two with a maximum of one.
+#[test]
+fn pad_mapped_twice_is_a_finding() {
+    let fixture = fixture();
+    let record = connector_part(&fixture.footprint, &[("1", &["1", "3"]), ("2", &["2", "3"])], &[]);
+    let report = check(&Capture::from_part_record(&record, &fixture.documents, &Catalog::bundled()).unwrap());
+    assert_eq!(rules(&report), [RuleId::PackagePadRepeated]);
+    let finding = &report.findings()[0];
+    assert_eq!(finding.measured.value, 2);
+    assert_eq!(finding.limit.comparator, Comparator::Max);
+    assert_eq!(finding.occurrences, [PadOccurrenceRef { index: 2, ordinal: 1 }]);
+}
+
+/// Repeating a pad within a single terminal's list yields one finding, measured at two.
+#[test]
+fn pad_repeated_in_one_terminal_list_is_a_finding() -> Result<(), Box<dyn std::error::Error>> {
+    let mut fixture = fixture();
+    let base = connector_part(&fixture.footprint, &[("1", &["1"]), ("2", &["2"])], &["3"]);
+    let record = with_package(&base, |package| {
+        package.mapping.insert("1".into(), vec!["1".into(), "1".into()]);
+    });
+    let Record::Part(part) = record else { return Err("expected a generic part".into()) };
+    for params in part_inputs(&fixture.documents, &part)? {
+        let report = fixture.session.execute(CHECK, &params)?;
+        let [finding] = report["findings"].as_array().ok_or("expected findings")?.as_slice() else {
+            return Err(format!("expected exactly one finding: {report}").into());
+        };
+        assert_eq!(finding["rule"], "package.pad.repeated");
+        assert_eq!(finding["subject"]["number"], "1");
+        assert_eq!(finding["measured"], json!({"value":2,"unit":"count"}));
+    }
+    Ok(())
+}
+
+/// Invalid JSON, an unknown field and a repeated JSON key are errors, never a clean report;
+/// the command reports them as invalid parameters.
+#[test]
+fn malformed_document_is_an_error_not_a_clean_report() {
+    let mut fixture = fixture();
+    let invalid = |_: &str| String::from("{");
+    let unknown = |text: &str| {
+        let mut value: Value = serde_json::from_str(text).unwrap();
+        value["unexpected"] = json!(true);
+        value.to_string()
+    };
+    let repeated = |text: &str| text.replacen("\"name\":", "\"name\": \"Shadow\",\n  \"name\":", 1);
+    let edits: [&dyn Fn(&str) -> String; 3] = [&invalid, &unknown, &repeated];
+    for edit in edits {
+        let documents = edited(&fixture, edit);
+        let error = Capture::from_documents(&documents, &Catalog::default()).unwrap_err();
+        assert!(matches!(&error, CheckError::Malformed { file, .. } if *file == fixture.footprint_path), "{error}");
+        let refused = fixture.session.execute(CHECK, &json!({"documents":documents})).unwrap_err();
+        assert!(matches!(refused, crate::CommandError::InvalidParams(_)), "{refused}");
+    }
+}
+
+/// Category, manufacturer-part and 3D model contents do not affect the report; malformed files the
+/// check actually reads are refused with the file name.
+#[test]
+fn library_check_only_decodes_inspected_document_kinds() -> Result<(), crate::CommandError> {
+    let mut fixture = fixture();
+    let baseline = fixture.session.execute(CHECK, &json!({"documents":fixture.documents}))?;
+    assert_eq!(baseline["findings"], json!([]));
+    let truncated = "{";
+    for path in ["categories/truncated.json", "manufacturer-parts/truncated.json", "models/truncated.json", "lifecycle-assertions/truncated.json"] {
+        let mut documents = fixture.documents.clone();
+        documents.insert(path.into(), truncated.into());
+        assert_eq!(fixture.session.execute(CHECK, &json!({"documents":documents}))?, baseline, "{path}");
+    }
+    for path in ["library.json", "footprints/truncated.json", "symbols/truncated.json", "parts/truncated.json"] {
+        let mut documents = fixture.documents.clone();
+        documents.insert(path.into(), truncated.into());
+        let result = fixture.session.execute(CHECK, &json!({"documents":documents}));
+        assert!(matches!(&result, Err(crate::CommandError::InvalidParams(reason)) if reason.starts_with(path)), "{path}: {result:?}");
+    }
+    Ok(())
+}
+
+/// An unknown format, and a known one that does not match the authored holes, are errors.
+#[test]
+fn unsupported_or_mismatched_format_is_an_error() {
+    let fixture = fixture();
+    for format in ["pcbcraft-footprint/99", NPTH_FORMAT] {
+        let documents = edited(&fixture, |text| text.replacen(CURRENT_FORMAT, format, 1));
+        let error = Capture::from_documents(&documents, &Catalog::default()).unwrap_err();
+        assert_eq!(error, CheckError::UnsupportedFormat { file: fixture.footprint_path.clone(), format: format.into() });
+    }
+}
+
+/// The current footprint format accepts an orientation statement; historical format 6
+/// remains readable without one but cannot carry it.
+#[test]
+fn transported_footprint_orientation_follows_native_format() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::board::definition::MIXED_HOLES_FORMAT;
+
+    let mut fixture = fixture();
+    let mut definition: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
+    definition["format"] = json!(CURRENT_FORMAT);
+    definition["orientation"] = json!({"polarized":true,"pin_1":"1","zero":"ipc-7351"});
+    let current = edited(&fixture, |_| definition.to_string());
+    let report = fixture.session.execute(CHECK, &json!({"documents":current}))?;
+    assert_eq!(report["findings"], json!([]));
+
+    definition["format"] = json!(MIXED_HOLES_FORMAT);
+    let invalid = edited(&fixture, |_| definition.to_string());
+    let catalog = Catalog::default();
+    assert_eq!(
+        Capture::from_documents(&invalid, &catalog),
+        Err(CheckError::UnsupportedFormat { file: fixture.footprint_path.clone(), format: MIXED_HOLES_FORMAT.into() })
+    );
+    let _ = definition.as_object_mut().ok_or("expected a footprint definition object")?.remove("orientation");
+    let historical = edited(&fixture, |_| definition.to_string());
+    let capture = Capture::from_documents(&historical, &catalog).map_err(|error| error.to_string())?;
+    assert!(check(&capture).is_clean());
+    Ok(())
+}
+
+/// Footprint formats 8 (`opposite_copper`) and 9 (`pad_stack`) are accepted when their
+/// authored pad-stack fields match the declared format, and refused when mismatched.
+#[test]
+fn padstack_footprint_formats_eight_and_nine_are_checked() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::board::definition::{LAYER_PADSTACK_FORMAT, PADSTACK_FORMAT};
+
+    let mut fixture = fixture();
+    let catalog = Catalog::default();
+
+    let mut v8: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
+    v8["format"] = json!(PADSTACK_FORMAT);
+    let pad = v8["pads"][0].as_object_mut().ok_or("expected pad 0 object")?;
+    pad.remove("corner_radius_nm");
+    pad.insert("shape".into(), json!("circle"));
+    pad.insert("width_nm".into(), json!(1_600_000));
+    pad.insert("height_nm".into(), json!(1_600_000));
+    pad.insert("copper".into(), json!("all_copper"));
+    pad.insert("drill_nm".into(), json!(800_000));
+    pad.insert("opposite_copper".into(), json!({"shape":"circle","width_nm":1_800_000,"height_nm":1_800_000,"rotation":0,"corner_radius_nm":0}));
+    let v8_docs = edited(&fixture, |_| v8.to_string());
+    assert_eq!(fixture.session.execute(CHECK, &json!({"documents":v8_docs}))?["findings"], json!([]));
+
+    let mut v8_wrong = v8.clone();
+    v8_wrong["format"] = json!(CURRENT_FORMAT);
+    assert_eq!(
+        Capture::from_documents(&edited(&fixture, |_| v8_wrong.to_string()), &catalog),
+        Err(CheckError::UnsupportedFormat { file: fixture.footprint_path.clone(), format: CURRENT_FORMAT.into() })
+    );
+    let mut v8_missing = v8.clone();
+    v8_missing["pads"][0].as_object_mut().ok_or("expected pad 0 object")?.remove("opposite_copper");
+    assert_eq!(
+        Capture::from_documents(&edited(&fixture, |_| v8_missing.to_string()), &catalog),
+        Err(CheckError::UnsupportedFormat { file: fixture.footprint_path.clone(), format: PADSTACK_FORMAT.into() })
+    );
+
+    let mut v9: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
+    v9["format"] = json!(LAYER_PADSTACK_FORMAT);
+    v9["pads"][0]["pad_stack"] = json!({"mounting_mask":{"kind":"omitted"}});
+    let v9_docs = edited(&fixture, |_| v9.to_string());
+    assert_eq!(fixture.session.execute(CHECK, &json!({"documents":v9_docs}))?["findings"], json!([]));
+
+    let mut v9_wrong = v9.clone();
+    v9_wrong["format"] = json!(PADSTACK_FORMAT);
+    assert_eq!(
+        Capture::from_documents(&edited(&fixture, |_| v9_wrong.to_string()), &catalog),
+        Err(CheckError::UnsupportedFormat { file: fixture.footprint_path.clone(), format: PADSTACK_FORMAT.into() })
+    );
+    let mut v9_missing = v9;
+    v9_missing["pads"][0].as_object_mut().ok_or("expected pad 0 object")?.remove("pad_stack");
+    assert_eq!(
+        Capture::from_documents(&edited(&fixture, |_| v9_missing.to_string()), &catalog),
+        Err(CheckError::UnsupportedFormat { file: fixture.footprint_path.clone(), format: LAYER_PADSTACK_FORMAT.into() })
+    );
+    Ok(())
+}
+
+/// Footprint format 21 accepts optional assembly label settings and per-layer pad stacks;
+/// earlier footprint formats refuse `assembly_label`.
+#[test]
+fn transported_footprint_assembly_label_follows_native_format() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::board::definition::{LAYER_PADSTACK_FORMAT, ORIENTATION_FORMAT};
+
+    let mut fixture = fixture();
+    let catalog = Catalog::default();
+
+    let mut current: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
+    current["format"] = json!(CURRENT_FORMAT);
+    current["assembly_label"] = json!({"rotation": 90});
+    current["pads"][0]["pad_stack"] = json!({"mounting_mask":{"kind":"omitted"}});
+    let current_docs = edited(&fixture, |_| current.to_string());
+    assert_eq!(fixture.session.execute(CHECK, &json!({"documents":current_docs}))?["findings"], json!([]));
+
+    let mut v9 = current.clone();
+    v9["format"] = json!(LAYER_PADSTACK_FORMAT);
+    assert_eq!(
+        Capture::from_documents(&edited(&fixture, |_| v9.to_string()), &catalog),
+        Err(CheckError::UnsupportedFormat { file: fixture.footprint_path.clone(), format: LAYER_PADSTACK_FORMAT.into() })
+    );
+
+    let mut v7 = current;
+    v7["format"] = json!(ORIENTATION_FORMAT);
+    v7["pads"][0].as_object_mut().ok_or("expected pad 0 object")?.remove("pad_stack");
+    assert_eq!(
+        Capture::from_documents(&edited(&fixture, |_| v7.to_string()), &catalog),
+        Err(CheckError::UnsupportedFormat { file: fixture.footprint_path.clone(), format: ORIENTATION_FORMAT.into() })
+    );
+    Ok(())
+}
+
+/// The checker rejects invalid exact identities even when every pad is valid and distinct.
+#[test]
+fn rejects_invalid_transported_footprint_identity() -> Result<(), serde_json::Error> {
+    let fixture = fixture();
+    let original: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
+    let catalog = Catalog::default();
+    for (field, invalid) in [("library", json!("Bad library")), ("id", json!("-bad-id")), ("revision", json!(0))] {
+        let mut definition = original.clone();
+        definition[field] = invalid;
+        let documents = edited(&fixture, |_| definition.to_string());
+        assert_eq!(
+            Capture::from_documents(&documents, &catalog),
+            Err(CheckError::Malformed { file: fixture.footprint_path.clone(), reason: "invalid footprint identity".into() }),
+            "{field}"
+        );
+    }
+    Ok(())
+}
+
+/// A malformed pad number is an input error; valid repeated numbers still yield a report.
+#[test]
+fn transported_pad_number_spelling_is_checked_without_requiring_uniqueness() -> Result<(), Box<dyn std::error::Error>> {
+    let mut fixture = fixture();
+    let mut definition: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
+    definition["format"] = json!(CURRENT_FORMAT);
+    definition["pads"][0]["number"] = json!("bad pad");
+    let invalid = edited(&fixture, |_| definition.to_string());
+    let reason = "invalid footprint pad number at pads[0].number";
+    assert_eq!(
+        Capture::from_documents(&invalid, &Catalog::default()),
+        Err(CheckError::Malformed { file: fixture.footprint_path.clone(), reason: reason.into() })
+    );
+    assert_eq!(
+        fixture.session.execute(CHECK, &json!({"documents":invalid})),
+        Err(crate::CommandError::InvalidParams(format!("{}: {reason}", fixture.footprint_path)))
+    );
+
+    let duplicate = edited(&fixture, |text| repeat_pad(text, 0, 2_000_000));
+    let report = fixture.session.execute(CHECK, &json!({"documents":duplicate}))?;
+    let [finding] = report["findings"].as_array().ok_or("expected findings")?.as_slice() else {
+        return Err(format!("expected exactly one finding: {report}").into());
+    };
+    assert_eq!(finding["rule"], "pad.number.repeated");
+    assert_eq!(finding["subject"]["number"], "1");
+    assert_eq!(finding["measured"], json!({"value":2,"unit":"count"}));
+    assert_eq!(finding["occurrences"], json!([{"index":0,"ordinal":1},{"index":3,"ordinal":2}]));
+    Ok(())
+}
+
+/// A valid exact identity is sufficient to capture a footprint still missing all pads and holes.
+#[test]
+fn transported_footprint_identity_does_not_require_pads() -> Result<(), serde_json::Error> {
+    let fixture = fixture();
+    let mut definition: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
+    definition["pads"] = json!([]);
+    let documents = edited(&fixture, |_| definition.to_string());
+    let error = crate::board::definition::read_saved(documents[&fixture.footprint_path].as_bytes()).unwrap_err();
+    assert!(error.contains("pad identities"), "{error}");
+    let captured_pads = Capture::from_documents(&documents, &Catalog::default())
+        .map(|capture| capture.footprints().iter().map(|footprint| footprint.pads.len()).collect::<Vec<_>>());
+    assert_eq!(captured_pads, Ok(vec![0]));
+    Ok(())
+}
+
+/// Format-1 parts require a symbol; format-2 metadata-only parts without a symbol stay accepted.
+#[test]
+fn format_one_part_without_symbol_is_an_error_while_format_two_is_accepted() {
+    let fixture = fixture();
+    let path = "parts/spacer-r1.json".to_owned();
+    let part = |format: &str| {
+        json!({
+            "format": format,
+            "library": LIBRARY,
+            "id": "spacer",
+            "revision": 1,
+            "name": "Spacer",
+            "license": "MIT",
+            "source": {"kind": "authored", "reference": "local", "locator": path},
+            "packages": {}
+        })
+        .to_string()
+    };
+    let manifest = fixture.documents["library.json"].clone();
+    let legacy = Documents::from([("library.json".into(), manifest.clone()), (path.clone(), part(LEGACY_PART_FORMAT))]);
+    let error = Capture::from_documents(&legacy, &Catalog::default()).unwrap_err();
+    let reason = "Format 1 parts require a symbol; use pcbcraft-part/2 for optional drawings.";
+    assert_eq!(error, CheckError::Malformed { file: path.clone(), reason: reason.into() });
+    let draft = Record::Part(serde_json::from_str(&legacy[&path]).unwrap());
+    let draft_error = Capture::from_part_record(&draft, &Documents::new(), &Catalog::default()).unwrap_err();
+    assert_eq!(draft_error, CheckError::Malformed { file: "record".into(), reason: reason.into() });
+
+    let metadata_part = part(PART_FORMAT);
+    let metadata_only = Documents::from([("library.json".into(), manifest), (path, metadata_part)]);
+    let capture = Capture::from_documents(&metadata_only, &Catalog::default()).unwrap();
+    assert!(check(&capture).is_clean());
+}
+
+/// A malformed native identity is an input error for transported parts, not for drafts.
+#[test]
+fn transported_part_requires_native_identity_but_draft_does_not() -> Result<(), Box<dyn std::error::Error>> {
+    let mut fixture = fixture();
+    let Record::Part(mut part) = Record::new_part(None)? else { return Err("expected a generic part".into()) };
+    part.format = PART_FORMAT.into();
+    for (id, revision, reason) in [
+        ("spacer", 0, "Definition references require a positive revision."),
+        ("bad id", 1, "ID \"bad id\" must be 1 to 64 lowercase letters, digits and inner hyphens"),
+    ] {
+        part.id = id.into();
+        part.revision = revision;
+        let [transported, draft] = part_inputs(&fixture.documents, &part)?;
+        assert_eq!(
+            fixture.session.execute(CHECK, &transported),
+            Err(crate::CommandError::InvalidParams(format!("parts/check-input.json: {reason}")))
+        );
+        assert_eq!(fixture.session.execute(CHECK, &draft)?["findings"], json!([]));
+    }
+    Ok(())
+}
+
+/// A valid transported header leaves an empty package map for the checker to explain.
+#[test]
+fn transported_part_with_empty_package_map_reports_findings() -> Result<(), Box<dyn std::error::Error>> {
+    let mut fixture = fixture();
+    let draft = with_package(fixture.part_editor.record(), |package| package.mapping.clear());
+    let Record::Part(part) = draft else { return Err("expected a generic part".into()) };
+    let [transported, _] = part_inputs(&fixture.documents, &part)?;
+    let report = fixture.session.execute(CHECK, &transported)?;
+    assert_eq!(report["counts"], json!({"error": 7, "warning": 0, "info": 0}));
+    assert_eq!(report["findings"][0]["rule"], "package.terminal.unmapped");
+    assert_eq!(report["findings"][4]["rule"], "package.pad.unaccounted");
+    Ok(())
+}
+
+/// Current-format parts are checked as both transported documents and drafts,
+/// including a package map that is not ready for publication.
+#[test]
+fn checks_current_part_format_in_documents_and_drafts() {
+    let fixture = fixture();
+    let mut draft = fixture.part_editor.record().clone();
+    let Record::Part(part) = &mut draft else { panic!("part expected") };
+    assert_eq!(part.format, CURRENT_PART_FORMAT);
+    part.library = LIBRARY.into();
+    let mut documents = fixture.documents.clone();
+    documents.insert("parts/current.json".into(), serde_json::to_string(part).unwrap());
+
+    let transported = Capture::from_documents(&documents, &Catalog::default()).unwrap();
+    let draft = Capture::from_part_record(&draft, &fixture.documents, &Catalog::default()).unwrap();
+    assert_eq!(rules(&check(&transported)), [RuleId::PackageTerminalUnmapped]);
+    assert_eq!(rules(&check(&draft)), [RuleId::PackageTerminalUnmapped]);
+}
+
+/// Native format/content rules apply to both command inputs without swallowing incomplete-map findings.
+#[test]
+fn part_format_content_requirements_apply_to_documents_and_drafts() -> Result<(), Box<dyn std::error::Error>> {
+    let mut fixture = fixture();
+    let Record::Part(part) = fixture.part_editor.record().clone() else { return Err("expected a generic part".into()) };
+    let with_format = |mut part: PartDefinition, format: &str| {
+        part.format = format.into();
+        part
+    };
+    let mut rated = part.clone();
+    rated.set_supply_range("1", "4.5 V", "5.5 V")?;
+    let mut described = part.clone();
+    described.description = Some("Four-pin connector".into());
+
+    for accepted in [
+        with_format(rated.clone(), RATED_PART_FORMAT),
+        with_format(described.clone(), METADATA_PART_FORMAT),
+        with_format(part.clone(), LEGACY_PART_FORMAT),
+        with_format(part.clone(), PART_FORMAT),
+    ] {
+        for params in part_inputs(&fixture.documents, &accepted)? {
+            let report = fixture.session.execute(CHECK, &params)?;
+            assert_eq!(report["findings"][0]["rule"], "package.terminal.unmapped", "{}", accepted.format);
+        }
+    }
+    for refused in [
+        with_format(part.clone(), RATED_PART_FORMAT),
+        with_format(part, METADATA_PART_FORMAT),
+        with_format(rated.clone(), LEGACY_PART_FORMAT),
+        with_format(rated, PART_FORMAT),
+        with_format(described.clone(), LEGACY_PART_FORMAT),
+        with_format(described.clone(), PART_FORMAT),
+        with_format(described, RATED_PART_FORMAT),
+    ] {
+        let Err(PartFormatError::Incompatible(reason)) = refused.validate_format() else {
+            return Err(format!("expected native format/content incompatibility for {}", refused.format).into());
+        };
+        if refused.format == METADATA_PART_FORMAT {
+            assert_eq!(reason, "pcbcraft-part/5 requires a description, keyword or link.");
+        }
+        for (file, params) in ["parts/check-input.json", "record"].into_iter().zip(part_inputs(&fixture.documents, &refused)?) {
+            let result = fixture.session.execute(CHECK, &params);
+            assert_eq!(result, Err(crate::CommandError::InvalidParams(format!("{file}: {reason}"))));
+        }
+    }
+    Ok(())
+}
+
+/// Compatible part formats preserve the native error for malformed metadata or rating values.
+#[test]
+fn part_content_errors_keep_native_reasons_in_documents_and_drafts() -> Result<(), Box<dyn std::error::Error>> {
+    let mut fixture = fixture();
+    let Record::Part(mut valid) = fixture.part_editor.record().clone() else { return Err("expected a generic part".into()) };
+    valid.description = Some("x".repeat(MAX_DESCRIPTION_CHARS));
+    valid.set_supply_range("1", "4.5 V", "5.5 V")?;
+    for params in part_inputs(&fixture.documents, &valid)? {
+        let report = fixture.session.execute(CHECK, &params)?;
+        assert_eq!(report["findings"][0]["rule"], "package.terminal.unmapped");
+    }
+
+    let mut long_description = valid.clone();
+    long_description.description = Some("x".repeat(MAX_DESCRIPTION_CHARS + 1));
+    let mut reversed_rating = valid;
+    let range = reversed_rating.terminal_ratings.get_mut("1").ok_or("missing fixture rating")?;
+    std::mem::swap(&mut range.supply_min, &mut range.supply_max);
+    let description_reason = format!("`description` must be 1 to {MAX_DESCRIPTION_CHARS} characters on one line");
+    for (bad, reason) in
+        [(long_description, description_reason.as_str()), (reversed_rating, "Terminal 1: supply_min 5.5 V exceeds supply_max 4.5 V.")]
+    {
+        for (file, params) in ["parts/check-input.json", "record"].into_iter().zip(part_inputs(&fixture.documents, &bad)?) {
+            let result = fixture.session.execute(CHECK, &params);
+            assert_eq!(result, Err(crate::CommandError::InvalidParams(format!("{file}: {reason}"))));
+        }
+    }
+    Ok(())
+}
+
+/// An unknown version keeps the unsupported-format error on both input routes.
+#[test]
+fn unsupported_part_format_is_an_error_in_documents_and_drafts() -> Result<(), Box<dyn std::error::Error>> {
+    let mut fixture = fixture();
+    let Record::Part(mut part) = Record::new_part(None)? else { return Err("expected a generic part".into()) };
+    let format = "pcbcraft-part/99";
+    part.format = format.into();
+    let [transported, draft] = part_inputs(&fixture.documents, &part)?;
+    let saved: Documents = serde_json::from_value(transported["documents"].clone())?;
+    let catalog = Catalog::default();
+    assert_eq!(
+        Capture::from_documents(&saved, &catalog),
+        Err(CheckError::UnsupportedFormat { file: "parts/check-input.json".into(), format: format.into() })
+    );
+    assert_eq!(
+        Capture::from_part_record(&Record::Part(part), &fixture.documents, &catalog),
+        Err(CheckError::UnsupportedFormat { file: "record".into(), format: format.into() })
+    );
+    for (file, params) in [("parts/check-input.json", transported), ("record", draft)] {
+        let result = fixture.session.execute(CHECK, &params);
+        assert_eq!(result, Err(crate::CommandError::InvalidParams(format!("{file}: unsupported or mismatched format {format:?}"))));
+    }
+    Ok(())
+}
+
+/// An exact footprint or symbol found neither in the documents nor in the catalog is an error.
+#[test]
+fn unresolved_reference_is_an_error() {
+    let fixture = fixture();
+    let missing = Reference { library: LIBRARY.into(), id: "missing".into(), revision: 1 };
+    let record = connector_part(&missing, &[("1", &["1"]), ("2", &["2"])], &[]);
+    let error = Capture::from_part_record(&record, &fixture.documents, &Catalog::bundled()).unwrap_err();
+    assert_eq!(error, CheckError::Unresolved { kind: "footprint", reference: missing });
+    let error = Capture::from_part_record(&record, &fixture.documents, &Catalog::default()).unwrap_err();
+    assert!(matches!(error, CheckError::Unresolved { kind: "symbol", .. }), "{error}");
+}
+
+/// More pads than the native format allows, or a document over the file limit, is an error.
+#[test]
+fn oversized_capture_is_an_error() {
+    let fixture = fixture();
+    // Fill the footprint with copies of its first pad up to the limit, then one more; each input
+    // is parsed and serialized once.
+    let padded = |total: usize| {
+        edited(&fixture, |text| {
+            let mut value: Value = serde_json::from_str(text).unwrap();
+            let pads = value["pads"].as_array_mut().unwrap();
+            let copy = pads[0].clone();
+            pads.resize(total, copy);
+            serde_json::to_string_pretty(&value).unwrap() + "\n"
+        })
+    };
+    let documents = padded(MAX_PADS);
+    assert!(Capture::from_documents(&documents, &Catalog::default()).is_ok(), "the last good value is the limit");
+    let documents = padded(MAX_PADS + 1);
+    let error = Capture::from_documents(&documents, &Catalog::default()).unwrap_err();
+    assert!(matches!(error, CheckError::TooLarge { limit: MAX_PADS, .. }), "{error}");
+    let documents = edited(&fixture, |text| format!("{text}{}", " ".repeat(MAX_FILE_BYTES)));
+    let error = Capture::from_documents(&documents, &Catalog::default()).unwrap_err();
+    assert_eq!(error, CheckError::TooLarge { what: fixture.footprint_path.clone(), limit: MAX_FILE_BYTES });
+}
+
+/// The command handles 64 clean symbol-free packages on one 1,024-pad footprint. Replaying
+/// evaluation with exactly one grouping's charge fails if it groups the footprint again.
+#[test]
+fn packages_share_one_exact_footprint_index() {
+    let mut fixture = fixture();
+    let documents = edited(&fixture, |text| {
+        let mut value: Value = serde_json::from_str(text).unwrap();
+        let pad = value["pads"][0].clone();
+        value["pads"] = Value::Array(
+            (1..=MAX_PADS)
+                .map(|n| {
+                    let mut pad = pad.clone();
+                    pad["number"] = json!(n.to_string());
+                    pad
+                })
+                .collect(),
+        );
+        value.to_string()
+    });
+    let mut record = Record::new_part(None).unwrap();
+    let Record::Part(part) = &mut record else { panic!("part expected") };
+    part.packages = (0..MAX_PACKAGES)
+        .map(|i| {
+            (
+                format!("pkg-{i}"),
+                Package {
+                    name: format!("Package {i}"),
+                    footprint: fixture.footprint.clone(),
+                    mapping: BTreeMap::new(),
+                    unconnected_pads: Vec::new(),
+                },
+            )
+        })
+        .collect();
+    let result = fixture.session.execute(CHECK, &json!({"documents":documents,"record":record})).unwrap();
+    assert_eq!(result["findings"], json!([]));
+    let capture = Capture::from_part_record(&record, &documents, fixture.session.libraries()).unwrap();
+    assert_eq!(capture.packages().len(), 64);
+    let pads = &capture.footprints()[0].pads;
+    assert_eq!(pads.len(), 1024);
+    let work_units = pads.iter().map(|pad| 32 + 6 * pad.number.len()).sum();
+    let mut work = Budget::work(work_units);
+    let clean = evaluate(capture.footprints(), capture.packages(), &mut work, &mut Budget::report(MAX_REPORT_BYTES)).unwrap();
+    assert!(clean.is_empty());
+    assert_eq!(work.remaining, 0);
+}
+
+/// Flat names visible in discovery agree with the checker. Runtime-only UTF-8 and aggregate
+/// bounds still refuse at the command and leave project snapshot and Undo/Redo unchanged.
+#[test]
+fn command_rejects_bad_paths_and_runtime_byte_bounds_without_edits() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    let revision = session.revision();
+    session.apply(crate::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":revision})).unwrap();
+    let before = session.inspect();
+    let snapshot = session.snapshot().unwrap();
+    let schema = crate::command(CHECK).unwrap().to_json();
+    let contract = &schema["params"]["properties"]["documents"];
+    assert_eq!(contract["propertyNames"]["anyOf"][0]["const"], "library.json");
+    assert!(contract["description"].as_str().unwrap().contains("32 MiB total"));
+    let manifest = publishing::new_library(LIBRARY, "Check workshop", "MIT OR Apache-2.0").unwrap();
+    let mut documents = Documents::from([("library.json".into(), manifest)]);
+    for bad in ["bad.json", "categories/.json", "categories/sub/a.json", "categories/one\\two.json", "categories/one\u{0085}.json"] {
+        documents.insert(bad.into(), "{}".into());
+        assert!(matches!(session.execute(CHECK, &json!({"documents":documents})), Err(CommandError::InvalidParams(_))), "{bad:?}");
+        documents.remove(bad);
+    }
+    let last_name = format!("categories/{}.json", "é".repeat(61) + "x");
+    documents.insert(last_name.clone(), "é".repeat(MAX_FILE_BYTES / 2));
+    assert_eq!(session.execute(CHECK, &json!({"documents":documents})).unwrap()["findings"], json!([]));
+    let text = documents.remove(&last_name).unwrap();
+    documents.insert(last_name.clone(), text + "é");
+    assert!(matches!(session.execute(CHECK, &json!({"documents":documents})), Err(CommandError::InvalidParams(_))));
+    documents.remove(&last_name);
+    documents.insert(format!("categories/{}.json", "é".repeat(62)), "{}".into());
+    assert!(matches!(session.execute(CHECK, &json!({"documents":documents})), Err(CommandError::InvalidParams(_))));
+    documents.retain(|path, _| path == "library.json");
+    for i in 0..32 {
+        documents.insert(format!("categories/{i}.json"), " ".repeat(MAX_FILE_BYTES));
+    }
+    assert!(matches!(session.execute(CHECK, &json!({"documents":documents})), Err(CommandError::InvalidParams(_))));
+    assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+    assert_eq!(session.inspect(), before);
+}
+
+/// Discovery and both command paths require a manifest for native documents, not for drafts.
+#[test]
+fn command_document_schema_requires_manifest_only_for_nonempty_maps() {
+    let mut session = Session::default();
+    let item = footprint_editor().snapshot();
+    let manifest = publishing::new_library(LIBRARY, "Check workshop", &item.license).unwrap();
+    let (_, path, text) = publish(&mut session, &item, &manifest, None);
+
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    for x in [0, 10_000_000] {
+        let revision = session.revision();
+        session.apply(crate::PLACE_RESISTOR, &json!({"x_nm":x,"y_nm":0,"expected_revision":revision})).unwrap();
+    }
+    session.apply("edit.undo", &Value::Null).unwrap();
+    let before = session.inspect();
+    assert_eq!(before["can_undo"], true);
+    assert_eq!(before["can_redo"], true);
+    let revision = session.revision();
+    let snapshot = session.snapshot().unwrap();
+    let history_lengths = (session.undo.len(), session.redo.len());
+
+    let discovery = crate::command(CHECK).unwrap().to_json();
+    let contract = crate::command_api::contract_of(&discovery);
+    let published: Value = serde_json::from_str(include_str!("../../../../../docs/schemas/command-contracts.json")).unwrap();
+    let schema = &contract["params"]["properties"]["documents"];
+    assert_eq!(schema, &published["commands"][CHECK]["params"]["properties"]["documents"]);
+    assert_eq!(schema["if"], json!({"minProperties":1}));
+    assert_eq!(schema["then"], json!({"required":["library.json"]}));
+    assert!(schema.get("required").is_none());
+    assert!(schema.get("minProperties").is_none());
+
+    for (case, params, accepted) in [
+        ("draft only", json!({"documents":{},"item":item.as_ref()}), true),
+        ("manifest only", json!({"documents":{"library.json":manifest}}), true),
+        ("footprint without manifest", json!({"documents":{(path.as_str()):text}}), false),
+        ("same footprint with manifest", json!({"documents":{"library.json":manifest,(path.as_str()):text}}), true),
+        ("category without manifest", json!({"documents":{"categories/a.json":"{}"}}), false),
+        ("same category with manifest", json!({"documents":{"library.json":manifest,"categories/a.json":"{}"}}), true),
+        ("model without manifest", json!({"documents":{"models/a.json":"{}"}}), false),
+        ("same model with manifest", json!({"documents":{"library.json":manifest,"models/a.json":"{}"}}), true),
+    ] {
+        if accepted {
+            assert_eq!(session.execute(CHECK, &params).unwrap()["findings"], json!([]), "execute: {case}");
+            assert_eq!(session.apply(CHECK, &params).unwrap(), revision, "apply: {case}");
+        } else {
+            let missing_manifest = |message: &str| message.contains("library.json is required to bind document identity");
+            assert!(
+                matches!(session.execute(CHECK, &params), Err(CommandError::InvalidParams(message)) if missing_manifest(&message)),
+                "execute: {case}"
+            );
+            assert!(
+                matches!(session.apply(CHECK, &params), Err(CommandError::InvalidParams(message)) if missing_manifest(&message)),
+                "apply: {case}"
+            );
+        }
+        assert_eq!(session.revision(), revision, "{case}");
+        assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()), "{case}");
+        assert_eq!((session.undo.len(), session.redo.len()), history_lengths, "{case}");
+        assert_eq!(session.inspect(), before, "{case}");
+    }
+}
+
+/// The editor job shares the command result and refuses cancellation without reporting clean.
+#[test]
+fn snapshot_job_matches_command_and_refuses_cancellation() {
+    let mut fixture = fixture();
+    let params = json!({"documents":edited(&fixture, |text| repeat_pad(text, 2, 2_000_000))});
+    let expected = fixture.session.execute(CHECK, &params).unwrap();
+    assert_eq!(fixture.session.library_check_job().run(&params, Arc::new(AtomicBool::new(false))).unwrap(), expected);
+    let error = fixture.session.library_check_job().run(&params, Arc::new(AtomicBool::new(true))).unwrap_err();
+    assert_eq!(error, CommandError::Unavailable("Library check canceled".into()));
+}
+
+/// Two copies of the same assigned pad cost two entries, not one distinct number.
+#[test]
+fn aggregate_work_counts_repeated_assignments() -> Result<(), CheckError> {
+    let reference = Reference { library: LIBRARY.into(), id: "example".into(), revision: 1 };
+    let mut package = Package { name: "Main".into(), footprint: reference.clone(), mapping: BTreeMap::new(), unconnected_pads: vec!["1".into()] };
+    let mut measured = Budget::work(100);
+    bounded_package(&reference, "main", &package, &mut measured)?;
+    let limit = 100 - measured.remaining;
+    bounded_package(&reference, "main", &package, &mut Budget::work(limit))?;
+    package.unconnected_pads.push("1".into());
+    assert_eq!(
+        bounded_package(&reference, "main", &package, &mut Budget::work(limit)),
+        Err(CheckError::TooLarge { what: "Library check work units".into(), limit })
+    );
+    Ok(())
+}
+
+/// A report lists the longest prefix of its findings, in report order, that fits the report
+/// budget and counts the rest; it never refuses for them. A budget that fits one finding lists
+/// it; one byte less lists none but still counts it, so the report is not clean and still blocks
+/// publication; a second package's same-sized finding is counted and the capture is unchanged.
+#[test]
+fn aggregate_report_lists_a_prefix_and_counts_the_rest() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = fixture();
+    let catalog = Catalog::bundled();
+    let mut record = connector_part(&fixture.footprint, &[("1", &["1"]), ("2", &["2"])], &[]);
+    let from_record = |record: &Record, limit| {
+        Capture::new_bounded(&fixture.documents, None, Some(record), &catalog, &mut Budget::work(MAX_WORK), &mut Budget::report(limit))
+            .map_err(|error| error.to_string())
+    };
+    let limit = {
+        let mut budget = Budget::report(4096);
+        budget.envelope().map_err(|error| error.to_string())?;
+        4096 - budget.remaining + Budget::finding_bytes(&record.reference(), &CaptureSource::Draft, Some("main"), "3", 1)
+    };
+    let capture = from_record(&record, limit)?;
+    let report = check(&capture);
+    assert_eq!(rules(&report), [RuleId::PackagePadUnaccounted]);
+    assert_eq!(report.findings()[0].occurrences.len(), 1);
+    assert!(!report.truncated() && report.omitted() == 0);
+    assert!(serde_json::to_vec(&report)?.len() <= limit);
+
+    let none = check(&from_record(&record, limit - 1)?);
+    assert!(none.findings().is_empty() && none.truncated() && !none.is_clean() && none.blocks_publish());
+    assert_eq!((none.omitted(), none.counts().error, none.totals()[&RuleId::PackagePadUnaccounted]), (1, 1, 1));
+    assert_eq!(none.capture_digest(), report.capture_digest(), "the listing never changes the capture");
+    let canonical = serde_json::to_vec(&(capture.footprints(), capture.packages()))?;
+    assert_eq!(capture.digest(), format!("{:x}", Sha256::digest(canonical)));
+
+    let Record::Part(part) = &mut record else { return Err("expected a generic part".into()) };
+    let other = part.packages.get("main").ok_or("missing fixture package")?.clone();
+    part.packages.insert("next".into(), other);
+    let two = check(&from_record(&record, limit)?);
+    assert_eq!(rules(&two), [RuleId::PackagePadUnaccounted]);
+    assert!(matches!(&two.findings()[0].subject, Subject::PackagePad { package, .. } if package == "main"));
+    let value = serde_json::to_value(&two)?;
+    assert_eq!((&value["truncated"], &value["omitted"], &value["counts"]["error"]), (&json!(true), &json!(1), &json!(2)));
+    assert_eq!(
+        value["totals"],
+        json!({"pad.number.repeated":0,"package.terminal.unmapped":0,"package.pad.unaccounted":2,"package.pad.not_in_footprint":0,"package.pad.repeated":0})
+    );
+    assert!(serde_json::to_vec(&two)?.len() <= limit);
+    Ok(())
+}
+
+/// Truncation follows report order, not evaluation order. Package `main` (evaluated first)
+/// leaves pad 3 unaccounted; package `next` (evaluated second) leaves terminal 2 unmapped, a
+/// rule that comes first in report order. With room for one finding the report lists `next`'s
+/// unmapped terminal and counts `main`'s pad, exactly the first finding of the full report.
+#[test]
+fn truncated_report_lists_findings_in_report_order_not_evaluation_order() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = fixture();
+    let catalog = Catalog::bundled();
+    let mut record = connector_part(&fixture.footprint, &[("1", &["1"]), ("2", &["2"])], &[]);
+    let Record::Part(part) = &mut record else { return Err("expected a generic part".into()) };
+    let next = Package {
+        name: "Next".into(),
+        footprint: fixture.footprint.clone(),
+        mapping: BTreeMap::from([("1".into(), vec!["1".into()])]),
+        unconnected_pads: vec!["2".into(), "3".into()],
+    };
+    part.packages.insert("next".into(), next);
+    let full = check(&Capture::from_part_record(&record, &fixture.documents, &catalog).map_err(|error| error.to_string())?);
+    assert_eq!(rules(&full), [RuleId::PackageTerminalUnmapped, RuleId::PackagePadUnaccounted]);
+    let limit = {
+        let mut budget = Budget::report(4096);
+        budget.envelope().map_err(|error| error.to_string())?;
+        4096 - budget.remaining + Budget::finding_bytes(&record.reference(), &CaptureSource::Draft, Some("main"), "3", 1)
+    };
+    let mut work = Budget::work(MAX_WORK);
+    let capture = Capture::new_bounded(&fixture.documents, None, Some(&record), &catalog, &mut work, &mut Budget::report(limit))
+        .map_err(|error| error.to_string())?;
+    let report = check(&capture);
+    assert_eq!(report.findings(), &full.findings()[..1]);
+    assert_eq!((report.omitted(), report.totals()[&RuleId::PackagePadUnaccounted]), (1, 1));
+    Ok(())
+}
+
+/// A package's combined distinct pad count across all mapped terminals and `unconnected_pads` is
+/// bounded by `MAX_PADS`, while repeated pad numbers still reach `package.pad.repeated`.
+#[test]
+fn package_distinct_pad_limit_is_enforced_without_blocking_repeated_pads() {
+    let fixture = fixture();
+    let catalog = Catalog::bundled();
+    let base = connector_part(&fixture.footprint, &[], &[]);
+    let pads = |range: std::ops::RangeInclusive<usize>| range.map(|n| n.to_string()).collect::<Vec<_>>();
+    let half = MAX_PADS / 2;
+
+    let at_limit = with_package(&base, |package| {
+        package.mapping.insert("1".into(), pads(1..=half));
+        package.mapping.insert("2".into(), pads((half + 1)..=(MAX_PADS - 1)));
+        package.unconnected_pads = vec![MAX_PADS.to_string()];
+    });
+    assert!(Capture::from_part_record(&at_limit, &fixture.documents, &catalog).is_ok());
+
+    let over_across_terminals = with_package(&base, |package| {
+        package.mapping.insert("1".into(), pads(1..=half));
+        package.mapping.insert("2".into(), pads((half + 1)..=(MAX_PADS + 1)));
+    });
+    let error = Capture::from_part_record(&over_across_terminals, &fixture.documents, &catalog).unwrap_err();
+    assert!(matches!(error, CheckError::TooLarge { limit: MAX_PADS, .. }), "{error}");
+
+    let over_with_unconnected = with_package(&base, |package| {
+        package.mapping.insert("1".into(), pads(1..=half));
+        package.mapping.insert("2".into(), pads((half + 1)..=MAX_PADS));
+        package.unconnected_pads = vec![(MAX_PADS + 1).to_string()];
+    });
+    let error = Capture::from_part_record(&over_with_unconnected, &fixture.documents, &catalog).unwrap_err();
+    assert!(matches!(error, CheckError::TooLarge { limit: MAX_PADS, .. }), "{error}");
+
+    let repeated_count = half + 1;
+    let repeated = with_package(&base, |package| {
+        package.mapping.insert("1".into(), pads(1..=repeated_count));
+        package.mapping.insert("2".into(), pads(1..=repeated_count));
+        package.unconnected_pads = vec!["1".into()];
+    });
+    let report = check(&Capture::from_part_record(&repeated, &fixture.documents, &catalog).unwrap());
+    let repeated_findings: Vec<_> = report.findings().iter().filter(|finding| finding.rule == RuleId::PackagePadRepeated).collect();
+    assert_eq!(repeated_findings.len(), repeated_count);
+    let pad_one = repeated_findings
+        .iter()
+        .find(|finding| matches!(&finding.subject, Subject::PackagePad { number, .. } if number == "1"))
+        .expect("pad 1 should be reported as repeated");
+    assert_eq!(pad_one.measured.value, 3);
+}
+
+/// Non-plated holes are not pad occurrences, in a published document or in an editor draft.
+#[test]
+fn non_plated_holes_are_not_pad_occurrences() {
+    let mut fixture = fixture();
+    let editor = &mut fixture.footprint_editor;
+    let hole = CircularNpth { center: Point { x_nm: 0, y_nm: 3_000_000 }, diameter_nm: 1_000_000, machining: Vec::new() };
+    editor.execute(editor.revision(), Action::Insert { primitive: Primitive::NonPlatedHole { hole } }).unwrap();
+    let item = editor.snapshot();
+    let manifest = fixture.documents["library.json"].clone();
+    // The fixture already published this footprint, so the edit names the revision it started from.
+    let older = json!({"item":item.as_ref(),"documents":{"library.json":manifest}});
+    let error = fixture.session.execute(PREPARE_PUBLICATION, &older).unwrap_err();
+    assert!(error.to_string().contains("confirm before publishing"), "{error}");
+    let (_, path, text) = publish(&mut fixture.session, &item, &manifest, Some(fixture.footprint.revision));
+    assert!(text.contains(CURRENT_FORMAT));
+    let documents = Documents::from([("library.json".into(), manifest), (path, text)]);
+    for capture in [Capture::from_documents(&documents, &Catalog::default()).unwrap(), Capture::from_item(&item).unwrap()] {
+        let numbers: Vec<_> = capture.footprints()[0].pads.iter().map(|pad| pad.number.as_str()).collect();
+        assert_eq!(numbers, ["1", "2", "3"]);
+        assert!(check(&capture).is_clean());
+    }
+}
+
+/// Reports sort by rule and exact identity, not by document path, insertion or authored order.
+#[test]
+fn findings_order_is_independent_of_document_order() {
+    let fixture = fixture();
+    // Pad 2 is repeated before pad 1 is.
+    let text = repeat_pad(&repeat_pad(&fixture.documents[&fixture.footprint_path], 1, 2_000_000), 0, 2_000_000);
+    let mut copy: Value = serde_json::from_str(&text).unwrap();
+    copy["id"] = json!("aa-copy");
+    let entries = [
+        ("library.json".to_owned(), fixture.documents["library.json"].clone()),
+        (fixture.footprint_path.clone(), text),
+        ("footprints/zz-copy.json".to_owned(), copy.to_string()),
+    ];
+    let forward: Documents = entries.iter().cloned().collect();
+    let backward: Documents = entries.iter().rev().cloned().collect();
+    let report = check(&Capture::from_documents(&forward, &Catalog::default()).unwrap());
+    assert_eq!(report, check(&Capture::from_documents(&backward, &Catalog::default()).unwrap()));
+    let order: Vec<(String, String)> = report
+        .findings()
+        .iter()
+        .map(|finding| match &finding.subject {
+            Subject::Pad { footprint, number, .. } => (footprint.id.clone(), number.clone()),
+            other => panic!("unexpected subject {other:?}"),
+        })
+        .collect();
+    let id = fixture.footprint.id.clone();
+    assert_eq!(order, [("aa-copy".into(), "1".into()), ("aa-copy".into(), "2".into()), (id.clone(), "1".into()), (id, "2".into())]);
+}
+
+/// The check explains the defect without relaxing anything: the editor still refuses a second
+/// pad 3 and strict loading still reports the transported document as a problem.
+#[test]
+fn editor_still_refuses_repeated_pad_numbers() {
+    let fixture = fixture();
+    let mut editor = footprint_editor();
+    let before = editor.snapshot();
+    let Primitive::Pad { pad } = before.objects[&4].clone() else { panic!("pad expected") };
+    let error = editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Pad { pad } }).unwrap_err();
+    assert!(error.contains("pad identities"), "{error}");
+    assert_eq!(editor.snapshot(), before);
+    let documents = edited(&fixture, |text| repeat_pad(text, 2, 2_000_000));
+    let source = NativeSource::load(&documents).unwrap();
+    assert!(source.problems().iter().any(|problem| problem.starts_with(&fixture.footprint_path)), "{:?}", source.problems());
+}
+
+/// Repeated JSON keys in `library.json` or symbol documents (at top level or nested inside pins)
+/// are rejected before `serde_json::Value` decoding and surface as `InvalidParams`.
+#[test]
+fn repeated_keys_in_manifest_and_symbol_are_rejected_as_invalid_params() {
+    let mut fixture = fixture();
+    let symbol_path = fixture.documents.keys().find(|path| path.starts_with("symbols/")).unwrap().clone();
+    let cases = [
+        ("library.json".to_owned(), "\"name\":", "\"name\": \"Shadow\", \"name\":"),
+        (symbol_path.clone(), "\"name\":", "\"name\": \"Shadow\", \"name\":"),
+        (symbol_path.clone(), "\"terminal\":", "\"terminal\": \"99\", \"terminal\":"),
+    ];
+    for (target_path, needle, replacement) in cases {
+        let mut documents = fixture.documents.clone();
+        let original = documents[&target_path].clone();
+        let mutated = original.replacen(needle, replacement, 1);
+        assert_ne!(mutated, original, "expected {needle} in {target_path}");
+        documents.insert(target_path.clone(), mutated);
+
+        let error = Capture::from_documents(&documents, &Catalog::default()).unwrap_err();
+        assert!(
+            matches!(&error, CheckError::Malformed { file, reason } if *file == target_path && reason.contains("duplicate field")),
+            "expected duplicate-key Malformed error for {target_path}, got {error}"
+        );
+        let refused = fixture.session.execute(CHECK, &json!({"documents":documents})).unwrap_err();
+        assert!(matches!(refused, crate::CommandError::InvalidParams(_)), "{refused}");
+    }
+}
+
+/// Two transported part documents with the same library, ID and revision are a malformed
+/// capture; distinct revisions of the same part remain accepted.
+#[test]
+fn repeated_part_revision_is_malformed_but_distinct_revisions_are_accepted() {
+    let fixture = fixture();
+    let Record::Part(mut part) = fixture.part_editor.record().clone() else { panic!("part expected") };
+    part.library = LIBRARY.into();
+    let rev1 = serde_json::to_string(&part).unwrap();
+
+    let mut duplicate = fixture.documents.clone();
+    duplicate.insert("parts/a.json".into(), rev1.clone());
+    duplicate.insert("parts/b.json".into(), rev1.clone());
+    let error = Capture::from_documents(&duplicate, &Catalog::default()).unwrap_err();
+    assert_eq!(error, CheckError::Malformed { file: "parts/b.json".into(), reason: "Another document defines the same part revision".into() });
+
+    part.revision += 1;
+    let rev2 = serde_json::to_string(&part).unwrap();
+    let mut distinct = fixture.documents.clone();
+    distinct.insert("parts/a.json".into(), rev1);
+    distinct.insert("parts/b.json".into(), rev2);
+    let capture = Capture::from_documents(&distinct, &Catalog::default()).unwrap();
+    assert_eq!(capture.packages().len(), 2);
+}
+
+/// The done capture at the publish stage: two errors, no warnings or notes, and a report that
+/// blocks publication. The command and the engine checker agree.
+#[test]
+fn check_report_counts_by_severity() {
+    let mut fixture = fixture();
+    let documents = edited(&fixture, |text| repeat_pad(text, 2, 2_000_000));
+    let item = fixture.footprint_editor.snapshot();
+    let record = fixture.part_editor.record().clone();
+    let capture = Capture::new(&documents, Some(item.as_ref()), Some(&record), fixture.session.libraries()).unwrap();
+    let options = Options { stage: Stage::Publish, ..Options::default() };
+    let report = check_with(&capture, &options, RULES).unwrap();
+    assert_eq!(rules(&report), [RuleId::PadNumberRepeated, RuleId::PackageTerminalUnmapped]);
+    assert!(report.findings().iter().all(|finding| finding.severity == Severity::Error));
+    assert_eq!(report.counts(), Counts { error: 2, warning: 0, info: 0 });
+    assert!(report.blocks_publish());
+    assert_eq!(report.stage(), Stage::Publish);
+    let params = json!({"documents":documents,"item":item.as_ref(),"record":record,"stage":"publish"});
+    let value = fixture.session.execute(CHECK, &params).unwrap();
+    assert_eq!(value, serde_json::to_value(&report).unwrap());
+    assert_eq!(value["counts"], json!({"error":2,"warning":0,"info":0}));
+    assert_eq!(value["blocks_publish"], true);
+    assert_eq!(value["stage"], "publish");
+    // A clean capture counts nothing and blocks nothing.
+    let clean = check_with(&Capture::from_documents(&fixture.documents, &Catalog::default()).unwrap(), &options, RULES).unwrap();
+    assert_eq!((clean.counts(), clean.blocks_publish()), (Counts::default(), false));
+}
+
+/// A rule registered only for publication reports nothing at the edit stage and its finding at
+/// the publish stage. The default stage is edit.
+#[test]
+fn check_stage_filter() {
+    let fixture = fixture();
+    let capture = Capture::from_documents(&edited(&fixture, |text| repeat_pad(text, 2, 2_000_000)), &Catalog::default()).unwrap();
+    let publish_only = [Rule { stages: &[Stage::Publish], ..RULES[0] }];
+    assert_eq!(publish_only[0].id, RuleId::PadNumberRepeated);
+    let edit = check_with(&capture, &Options::default(), &publish_only).unwrap();
+    assert_eq!(edit.stage(), Stage::Edit);
+    assert!(edit.is_clean(), "a publish-only rule does not run while editing");
+    assert_eq!((edit.counts(), edit.blocks_publish()), (Counts::default(), false));
+    let publish = check_with(&capture, &Options { stage: Stage::Publish, ..Options::default() }, &publish_only).unwrap();
+    assert_eq!(rules(&publish), [RuleId::PadNumberRepeated]);
+    assert!(publish.blocks_publish());
+    // The built-in rule runs at every stage, and its error at the edit stage blocks publication.
+    let built_in = check_with(&capture, &Options::default(), RULES).unwrap();
+    assert_eq!(rules(&built_in), [RuleId::PadNumberRepeated]);
+    assert!(built_in.blocks_publish());
+}
+
+/// Lowering `package.pad.repeated` to a warning keeps its finding but no longer blocks
+/// publication when no other error is reported.
+#[test]
+fn check_override_lowers_to_warning() {
+    let mut fixture = fixture();
+    let record = connector_part(&fixture.footprint, &[("1", &["1", "3"]), ("2", &["2", "3"])], &[]);
+    let capture = Capture::from_part_record(&record, &fixture.documents, &Catalog::bundled()).unwrap();
+    let options = |severity: Severity| Options { stage: Stage::Publish, severity: BTreeMap::from([("package.pad.repeated".to_owned(), severity)]) };
+    let default = check_with(&capture, &Options { stage: Stage::Publish, ..Options::default() }, RULES).unwrap();
+    assert_eq!(rules(&default), [RuleId::PackagePadRepeated]);
+    assert!(default.blocks_publish());
+    let lowered = check_with(&capture, &options(Severity::Warning), RULES).unwrap();
+    assert_eq!(rules(&lowered), [RuleId::PackagePadRepeated]);
+    assert_eq!(lowered.findings()[0].severity, Severity::Warning);
+    assert_eq!(lowered.counts(), Counts { error: 0, warning: 1, info: 0 });
+    assert!(!lowered.blocks_publish());
+    assert_eq!(lowered.capture_digest(), default.capture_digest(), "an override changes the run, not the capture");
+    let params = json!({"documents":fixture.documents,"record":record,"stage":"publish","severity":{"package.pad.repeated":"warning"}});
+    let value = fixture.session.execute(CHECK, &params).unwrap();
+    assert_eq!(value, serde_json::to_value(&lowered).unwrap());
+    assert_eq!(value["findings"][0]["severity"], "warning");
+    assert_eq!(value["blocks_publish"], false);
+}
+
+/// An override naming no registered rule is refused, never ignored.
+#[test]
+fn check_override_unknown_rule_refused() {
+    let mut fixture = fixture();
+    let capture = Capture::from_documents(&fixture.documents, &Catalog::default()).unwrap();
+    let options = Options { severity: BTreeMap::from([("pad.number.missing".to_owned(), Severity::Warning)]), ..Options::default() };
+    assert_eq!(check_with(&capture, &options, RULES).unwrap_err(), CheckError::UnknownRule { rule: "pad.number.missing".into() });
+    let params = json!({"documents":fixture.documents,"severity":{"pad.number.missing":"warning"}});
+    let refused = fixture.session.execute(CHECK, &params).unwrap_err();
+    assert!(matches!(&refused, crate::CommandError::InvalidParams(message) if message.contains("pad.number.missing")), "{refused}");
+    let refused = fixture.session.execute(CHECK, &json!({"documents":fixture.documents,"severity":{"pad.number.repeated":"fatal"}})).unwrap_err();
+    assert!(matches!(refused, crate::CommandError::InvalidParams(_)), "{refused}");
+    let refused = fixture.session.execute(CHECK, &json!({"documents":fixture.documents,"stage":"review"})).unwrap_err();
+    assert!(matches!(refused, crate::CommandError::InvalidParams(_)), "{refused}");
+}
+
+/// Stage and severity values are JSON strings as the schema publishes; serde's externally tagged
+/// unit-variant form is refused, not run.
+#[test]
+fn check_stage_and_severity_require_strings() {
+    let mut fixture = fixture();
+    for params in [
+        json!({"documents":fixture.documents,"stage":{"place":null}}),
+        json!({"documents":fixture.documents,"severity":{"pad.number.repeated":{"warning":null}}}),
+    ] {
+        let refused = fixture.session.execute(CHECK, &params).unwrap_err();
+        assert!(matches!(refused, crate::CommandError::InvalidParams(_)), "{refused}");
+    }
+    let params = json!({"documents":fixture.documents,"stage":"place","severity":{"pad.number.repeated":"warning"}});
+    assert!(fixture.session.execute(CHECK, &params).is_ok());
+}
+
+/// A required rule can be lowered to a warning (last good value) but not to info (first bad
+/// value); an optional rule can.
+#[test]
+fn check_override_required_floor() {
+    let mut fixture = fixture();
+    let capture = Capture::from_documents(&fixture.documents, &Catalog::default()).unwrap();
+    let options = |severity: Severity| Options { severity: BTreeMap::from([("pad.number.repeated".to_owned(), severity)]), ..Options::default() };
+    assert!(RULES.iter().all(|rule| rule.required));
+    assert!(check_with(&capture, &options(Severity::Warning), RULES).is_ok());
+    assert_eq!(
+        check_with(&capture, &options(Severity::Info), RULES).unwrap_err(),
+        CheckError::BelowFloor { rule: "pad.number.repeated".into(), floor: Severity::Warning }
+    );
+    let optional = [Rule { required: false, ..RULES[0] }];
+    assert!(check_with(&capture, &options(Severity::Info), &optional).is_ok());
+    let params = json!({"documents":fixture.documents,"severity":{"pad.number.repeated":"info"}});
+    let refused = fixture.session.execute(CHECK, &params).unwrap_err();
+    assert!(matches!(&refused, crate::CommandError::InvalidParams(message) if message.contains("pad.number.repeated")), "{refused}");
+}
+
+/// Discovery, its committed contract, and both read-only command paths agree on severity
+/// overrides without changing the project revision, snapshot or history.
+#[test]
+fn command_severity_schema_matches_runtime_without_edits() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    for x in [0, 10_000_000] {
+        let revision = session.revision();
+        session.apply(crate::PLACE_RESISTOR, &json!({"x_nm":x,"y_nm":0,"expected_revision":revision})).unwrap();
+    }
+    session.apply("edit.undo", &Value::Null).unwrap();
+    let before = session.inspect();
+    assert_eq!(before["can_undo"], true);
+    assert_eq!(before["can_redo"], true);
+    let revision = session.revision();
+    let snapshot = session.snapshot().unwrap();
+    let history_lengths = (session.undo.len(), session.redo.len());
+
+    let discovery = crate::command(CHECK).unwrap().to_json();
+    let published: Value = serde_json::from_str(include_str!("../../../../../docs/schemas/command-contracts.json")).unwrap();
+    let schema = &discovery["params"]["properties"]["severity"];
+    let contract = crate::command_api::contract_of(&discovery);
+    assert_eq!(contract["params"]["properties"]["severity"], published["commands"][CHECK]["params"]["properties"]["severity"]);
+    assert_eq!(schema["type"], "object");
+    assert_eq!(schema["additionalProperties"], false);
+    assert!(schema.get("required").is_none());
+    let properties = schema["properties"].as_object().unwrap();
+    assert_eq!(properties.len(), RULES.len());
+
+    let manifest = publishing::new_library(LIBRARY, "Check workshop", "MIT OR Apache-2.0").unwrap();
+    let documents = json!({"library.json":manifest});
+    let rule = "pad.number.repeated";
+    for (id, value, accepted) in [
+        ("not-a-rule", json!("warning"), false),
+        (rule, json!("info"), false),
+        (rule, json!("warning"), true),
+        (rule, json!("error"), true),
+        (rule, json!({"warning":null}), false),
+    ] {
+        // In this closed object an override is accepted only by its named string enum.
+        let admitted = properties
+            .get(id)
+            .is_some_and(|property| property["type"] == "string" && value.is_string() && property["enum"].as_array().unwrap().contains(&value));
+        assert_eq!(admitted, accepted, "discovery: {id} = {value}");
+        let params = json!({"documents":documents,"severity":{(id):value}});
+        if accepted {
+            assert_eq!(session.execute(CHECK, &params).unwrap()["findings"], json!([]));
+            assert_eq!(session.apply(CHECK, &params).unwrap(), revision);
+        } else {
+            assert!(matches!(session.execute(CHECK, &params), Err(CommandError::InvalidParams(_))), "execute: {params}");
+            assert!(matches!(session.apply(CHECK, &params), Err(CommandError::InvalidParams(_))), "apply: {params}");
+        }
+        assert_eq!(session.revision(), revision);
+        assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+        assert_eq!((session.undo.len(), session.redo.len()), history_lengths);
+        assert_eq!(session.inspect(), before);
+    }
+}
+
+/// A rule set that registers one identity twice is refused with or without overrides, so an
+/// `info` override validated against an optional edit rule cannot lower a required publish rule
+/// with the same identity. The built-in rules have unique identities.
+#[test]
+fn check_duplicate_rule_ids_refused() {
+    let fixture = fixture();
+    let capture = Capture::from_documents(&edited(&fixture, |text| repeat_pad(text, 2, 2_000_000)), &Catalog::default()).unwrap();
+    let duplicated = [Rule { stages: &[Stage::Edit], required: false, ..RULES[0] }, Rule { stages: &[Stage::Publish], required: true, ..RULES[0] }];
+    let refused = CheckError::DuplicateRule { rule: "pad.number.repeated".into() };
+    let lowered = Options { stage: Stage::Publish, severity: BTreeMap::from([("pad.number.repeated".to_owned(), Severity::Info)]) };
+    assert_eq!(check_with(&capture, &lowered, &duplicated).unwrap_err(), refused);
+    assert_eq!(check_with(&capture, &Options { stage: Stage::Publish, ..Options::default() }, &duplicated).unwrap_err(), refused);
+    assert!(refused.to_string().contains("pad.number.repeated"), "{refused}");
+    let ids: BTreeSet<_> = RULES.iter().map(|rule| rule.id).collect();
+    assert_eq!(ids.len(), RULES.len());
+    let warned = Options { severity: BTreeMap::from([("pad.number.repeated".to_owned(), Severity::Warning)]), ..lowered };
+    let report = check_with(&capture, &warned, RULES).unwrap();
+    assert_eq!(report.findings()[0].severity, Severity::Warning);
+    assert!(!report.blocks_publish());
+}
+
+/// `blocks_publish` follows the rule's stages, not the stage that ran: the built-in errors block
+/// publication at edit, place and publish, while an error from a rule that never runs at publish
+/// is counted but blocks nothing.
+#[test]
+fn check_blocks_publish_follows_the_rule_stages() {
+    let mut fixture = fixture();
+    let documents = edited(&fixture, |text| repeat_pad(text, 2, 2_000_000));
+    let capture = Capture::from_documents(&documents, &Catalog::default()).unwrap();
+    for (stage, name) in [(Stage::Edit, "edit"), (Stage::Place, "place"), (Stage::Publish, "publish")] {
+        let report = check_with(&capture, &Options { stage, ..Options::default() }, RULES).unwrap();
+        assert_eq!(rules(&report), [RuleId::PadNumberRepeated], "{name}");
+        assert_eq!(report.counts(), Counts { error: 1, warning: 0, info: 0 }, "{name}");
+        assert!(report.blocks_publish(), "{name}");
+        let value = fixture.session.execute(CHECK, &json!({"documents":documents,"stage":name})).unwrap();
+        assert_eq!(value, serde_json::to_value(&report).unwrap(), "{name}");
+        assert_eq!((&value["stage"], &value["blocks_publish"]), (&json!(name), &json!(true)));
+    }
+    let edit_only = [Rule { stages: &[Stage::Edit], ..RULES[0] }];
+    let report = check_with(&capture, &Options::default(), &edit_only).unwrap();
+    assert_eq!(rules(&report), [RuleId::PadNumberRepeated]);
+    assert_eq!(report.findings()[0].severity, Severity::Error);
+    assert_eq!(report.counts(), Counts { error: 1, warning: 0, info: 0 });
+    assert!(!report.blocks_publish(), "an edit-only error does not block publication");
+}
+
+/// A rule registered only for placement reports at the place stage and nowhere else; an optional
+/// rule at `info`, by default or by override, is counted as info and blocks nothing.
+#[test]
+fn check_place_stage_and_info_findings() {
+    let fixture = fixture();
+    let capture = Capture::from_documents(&edited(&fixture, |text| repeat_pad(text, 2, 2_000_000)), &Catalog::default()).unwrap();
+    let place_only = [Rule { stages: &[Stage::Place], ..RULES[0] }];
+    for stage in [Stage::Edit, Stage::Publish] {
+        assert!(check_with(&capture, &Options { stage, ..Options::default() }, &place_only).unwrap().is_clean(), "{stage:?}");
+    }
+    let place = check_with(&capture, &Options { stage: Stage::Place, ..Options::default() }, &place_only).unwrap();
+    assert_eq!((place.stage(), rules(&place)), (Stage::Place, vec![RuleId::PadNumberRepeated]));
+    assert!(!place.blocks_publish(), "a place-only rule does not block publication");
+    assert_eq!(serde_json::to_value(&place).unwrap()["stage"], "place");
+
+    let note = [Rule { severity: Severity::Info, required: false, ..RULES[0] }];
+    let lowered = Options { severity: BTreeMap::from([("pad.number.repeated".to_owned(), Severity::Info)]), ..Options::default() };
+    let optional = [Rule { required: false, ..RULES[0] }];
+    for report in [check_with(&capture, &Options::default(), &note).unwrap(), check_with(&capture, &lowered, &optional).unwrap()] {
+        assert_eq!(rules(&report), [RuleId::PadNumberRepeated]);
+        assert_eq!(report.findings()[0].severity, Severity::Info);
+        assert_eq!(report.counts(), Counts { error: 0, warning: 0, info: 1 });
+        assert!(!report.is_clean());
+        assert!(!report.blocks_publish());
+        let value = serde_json::to_value(&report).unwrap();
+        assert_eq!(value["findings"][0]["severity"], "info");
+        assert_eq!(value["counts"], json!({"error":0,"warning":0,"info":1}));
+    }
+}
+
+const NPTH_FORMAT: &str = "pcbcraft-footprint/4";
+const SLOT_FORMAT: &str = "pcbcraft-footprint/5";
+
+/// Turn the pad at `index` into a through-hole land with a plated slot and set `format`, the
+/// way a published plated-slot footprint is written.
+fn slotted(text: &str, index: usize, format: &str) -> String {
+    let mut value: Value = serde_json::from_str(text).unwrap();
+    value["format"] = json!(format);
+    let pad = value["pads"][index].as_object_mut().unwrap();
+    pad.remove("corner_radius_nm");
+    pad.remove("drill_nm");
+    pad.insert("shape".into(), json!("circle"));
+    pad.insert("width_nm".into(), json!(1_800_000));
+    pad.insert("height_nm".into(), json!(1_800_000));
+    pad.insert("copper".into(), json!("all_copper"));
+    pad.insert("plated_slot".into(), json!({"width_nm":600_000,"length_nm":1_200_000,"rotation_mdeg":0}));
+    serde_json::to_string_pretty(&value).unwrap() + "\n"
+}
+
+/// A plated-slot footprint is checked like any other: its slotted pad is a pad, a repeated
+/// slotted pad number is one finding, and the slot format must match the authored holes.
+#[test]
+fn plated_slot_footprints_are_checked() {
+    let mut fixture = fixture();
+    let slot = edited(&fixture, |text| slotted(text, 2, SLOT_FORMAT));
+    assert!(NativeSource::load(&slot).unwrap().problems().is_empty(), "the slotted fixture is a valid footprint");
+    let capture = Capture::from_documents(&slot, &Catalog::default()).unwrap();
+    let pads = &capture.footprints()[0].pads;
+    let numbers: Vec<_> = pads.iter().map(|pad| pad.number.as_str()).collect();
+    assert_eq!(numbers, ["1", "2", "3"]);
+    assert!(pads[2].pad.plated_slot.is_some());
+    assert!(check(&capture).is_clean());
+    let value = fixture.session.execute(CHECK, &json!({"documents":slot})).unwrap();
+    assert_eq!(value["findings"], json!([]));
+
+    let repeated = edited(&fixture, |text| repeat_pad(&slotted(text, 2, SLOT_FORMAT), 2, 2_000_000));
+    let report = check(&Capture::from_documents(&repeated, &Catalog::default()).unwrap());
+    assert_eq!(rules(&report), [RuleId::PadNumberRepeated]);
+    assert_eq!(report.findings()[0].measured.value, 2);
+    assert_eq!(report.findings()[0].occurrences, [PadOccurrenceRef { index: 2, ordinal: 1 }, PadOccurrenceRef { index: 3, ordinal: 2 }]);
+
+    // The slot format without a slot, and a slot under an older format, are mismatches.
+    let unslotted = edited(&fixture, |text| text.replacen(CURRENT_FORMAT, SLOT_FORMAT, 1));
+    let older = edited(&fixture, |text| slotted(text, 2, NPTH_FORMAT));
+    for (documents, format) in [(unslotted, SLOT_FORMAT), (older, NPTH_FORMAT)] {
+        let error = Capture::from_documents(&documents, &Catalog::default()).unwrap_err();
+        assert_eq!(error, CheckError::UnsupportedFormat { file: fixture.footprint_path.clone(), format: format.into() });
+    }
+}
+
+/// 1,024 JEDEC 32x32 BGA ball labels (`A1..AM32`), matching `ball_grid.rs`.
+fn bga_1024_labels() -> Vec<String> {
+    const LETTERS: &[u8] = b"ABCDEFGHJKLMNPRTUVWY";
+    let mut labels = Vec::with_capacity(MAX_PADS);
+    for row in 0..32usize {
+        let prefix = if row < LETTERS.len() { String::from(LETTERS[row] as char) } else { format!("A{}", LETTERS[row - LETTERS.len()] as char) };
+        for col in 1..=32usize {
+            labels.push(format!("{prefix}{col}"));
+        }
+    }
+    labels
+}
+
+/// Build a native 1,024-pad 32x32 BGA footprint document, pretty-printed or compact.
+fn bga_1024_footprint_json(library: &str, id: &str, labels: &[String], pretty: bool, repeat_last_as_first: bool) -> String {
+    let pads: Vec<Value> = labels
+        .iter()
+        .enumerate()
+        .map(|(i, label)| {
+            let number = if repeat_last_as_first && i + 1 == labels.len() { &labels[0] } else { label };
+            json!({
+                "number": number,
+                "center": {"x_nm": ((i % 32) as i64) * 800_000, "y_nm": ((i / 32) as i64) * 800_000},
+                "width_nm": 400_000,
+                "height_nm": 400_000,
+                "rotation": 0,
+                "shape": "circle",
+                "copper": "component_side"
+            })
+        })
+        .collect();
+    let value = json!({
+        "format": CURRENT_FORMAT,
+        "library": library,
+        "id": id,
+        "revision": 1,
+        "name": id,
+        "license": "MIT OR Apache-2.0",
+        "source": {"kind": "original", "reference": id, "locator": id},
+        "pads": pads,
+        "graphics": []
+    });
+    if pretty { serde_json::to_string_pretty(&value).unwrap() + "\n" } else { value.to_string() }
+}
+
+/// Build a native 1,024-pin multi-unit `pcbcraft-symbol/4` document with the given terminal labels.
+fn bga_1024_symbol_json(id: &str, labels: &[String]) -> String {
+    const PINS_PER_UNIT: usize = 128;
+    let units: Vec<Value> = labels
+        .chunks(PINS_PER_UNIT)
+        .enumerate()
+        .map(|(unit, chunk)| {
+            let pins: Vec<Value> = chunk
+                .iter()
+                .enumerate()
+                .map(|(index, label)| {
+                    json!({
+                        "terminal": label,
+                        "at_nm": [(index as i64 % 16 - 8) * 1_270_000, (index as i64 / 16 - 4) * 1_270_000]
+                    })
+                })
+                .collect();
+            json!({
+                "id": format!("u{}", unit + 1),
+                "drawing": [{"type": "rect", "min_nm": [-11_430_000, -6_350_000], "max_nm": [10_160_000, 5_080_000]}],
+                "pins": pins
+            })
+        })
+        .collect();
+    let terminals: Vec<Value> = labels.iter().map(|label| json!({"id": label, "electrical_type": "passive"})).collect();
+    json!({
+        "format": "pcbcraft-symbol/4",
+        "id": id,
+        "revision": 1,
+        "name": id,
+        "reference_prefix": "U",
+        "default_value": "BGA",
+        "terminals": terminals,
+        "units": units
+    })
+    .to_string()
+}
+
+/// Build a native part document referencing an optional symbol and `package_count` packages.
+fn bga_part_json(library: &str, id: &str, symbol: Option<&str>, footprint: &str, package_count: usize, mapping: &Value) -> String {
+    let mut packages = serde_json::Map::new();
+    for i in 0..package_count {
+        packages.insert(
+            format!("p{i}"),
+            json!({
+                "name": format!("Pkg {i}"),
+                "footprint": {"library": library, "id": footprint, "revision": 1},
+                "mapping": mapping
+            }),
+        );
+    }
+    let mut part = json!({
+        "format": PART_FORMAT,
+        "library": library,
+        "id": id,
+        "revision": 1,
+        "name": id,
+        "license": "MIT OR Apache-2.0",
+        "source": {"kind": "original", "reference": id, "locator": id},
+        "packages": packages
+    });
+    if let Some(sym) = symbol {
+        part["symbol"] = json!({"library": library, "id": sym, "revision": 1});
+    }
+    part.to_string()
+}
+
+/// Natively loadable BGA-1024 libraries up to the 32 MiB source limit (exceeding the old
+/// 92-footprint / 33.5M-unit threshold) must be checkable and report real defects.
+#[test]
+fn native_limit_bga_footprints_are_checkable_and_report_defects() {
+    let labels = bga_1024_labels();
+    let manifest = publishing::new_library(LIBRARY, "BGA scale", "MIT OR Apache-2.0").unwrap();
+    let template = bga_1024_footprint_json(LIBRARY, "bga-000", &labels, true, false);
+    let mut documents = Documents::from([("library.json".into(), manifest)]);
+    let count = 128usize;
+    for i in 0..count {
+        let id = format!("bga-{i:03}");
+        let text = template.replace("bga-000", &id);
+        documents.insert(format!("footprints/{id}.json"), text);
+    }
+    let total_bytes: usize = documents.values().map(String::len).sum();
+    assert!(total_bytes > 28 * 1024 * 1024 && total_bytes <= crate::library::sources::MAX_SOURCE_BYTES, "bytes={total_bytes}");
+    assert!(NativeSource::load(&documents).unwrap().problems().is_empty(), "128 pretty BGA-1024 footprints must load natively");
+
+    let mut session = Session::default();
+    let clean = session.execute(CHECK, &json!({"documents": documents})).unwrap();
+    assert_eq!(clean["findings"], json!([]));
+
+    let last_id = format!("bga-{:03}", count - 1);
+    documents.insert(format!("footprints/{last_id}.json"), bga_1024_footprint_json(LIBRARY, &last_id, &labels, true, true));
+    let dirty = session.execute(CHECK, &json!({"documents": documents})).unwrap();
+    let findings = dirty["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0]["rule"], "pad.number.repeated");
+    assert_eq!(findings[0]["subject"]["footprint"]["id"], last_id);
+    assert_eq!(findings[0]["subject"]["number"], "A1");
+    assert_eq!(findings[0]["measured"]["value"], 2);
+}
+
+/// Clean symbol-backed 1,024-pin BGA part libraries exceeding the old 33.5M budget are checkable
+/// and report missing mappings, while empty-mapping amplification is bounded by the work budget
+/// and lists only what fits the report budget.
+#[test]
+fn native_limit_symbol_backed_bga_parts_are_checkable_and_amplification_is_bounded() {
+    let labels = bga_1024_labels();
+    let manifest = publishing::new_library(LIBRARY, "BGA parts", "MIT OR Apache-2.0").unwrap();
+    let sym = bga_1024_symbol_json("sym-bga", &labels);
+    let fp = bga_1024_footprint_json(LIBRARY, "fp-bga", &labels, false, false);
+    let full_map: Value = Value::Object(labels.iter().map(|label| (label.clone(), json!([label]))).collect());
+
+    let mut documents = Documents::from([
+        ("library.json".into(), manifest.clone()),
+        ("symbols/sym-bga.json".into(), sym.clone()),
+        ("footprints/fp-bga.json".into(), fp.clone()),
+    ]);
+    // 4 parts x 40 packages = 160 clean 1,024-pin BGA packages (~44M work units > old 33.5M).
+    for i in 0..4usize {
+        let id = format!("part-{i:02}");
+        documents.insert(format!("parts/{id}.json"), bga_part_json(LIBRARY, &id, Some("sym-bga"), "fp-bga", 40, &full_map));
+    }
+    assert!(NativeSource::load(&documents).unwrap().problems().is_empty());
+    let mut session = Session::default();
+    assert_eq!(session.execute(CHECK, &json!({"documents": documents})).unwrap()["findings"], json!([]));
+
+    // Remove one terminal mapping from the last part's packages and verify exact findings.
+    let mut partial_map = full_map.as_object().unwrap().clone();
+    partial_map.remove("AM32");
+    documents.insert("parts/part-03.json".into(), bga_part_json(LIBRARY, "part-03", Some("sym-bga"), "fp-bga", 1, &Value::Object(partial_map)));
+    let dirty = session.execute(CHECK, &json!({"documents": documents})).unwrap();
+    let rules_found: Vec<&str> = dirty["findings"].as_array().unwrap().iter().map(|f| f["rule"].as_str().unwrap()).collect();
+    assert_eq!(rules_found, ["package.terminal.unmapped", "package.pad.unaccounted"]);
+
+    // Amplification: parts of 64 empty-mapping packages on the 1,024-pin symbol. Each package is
+    // charged its own copy of the symbol's terminals (51,776 units) before they are checked, so
+    // the flood is bounded by MAX_WORK; within it, the report lists a prefix and counts the rest.
+    let flood = |parts: usize| {
+        let mut flood = Documents::from([
+            ("library.json".into(), manifest.clone()),
+            ("symbols/sym-bga.json".into(), sym.clone()),
+            ("footprints/fp-bga.json".into(), fp.clone()),
+        ]);
+        for i in 0..parts {
+            let id = format!("flood-{i:03}");
+            flood.insert(format!("parts/{id}.json"), bga_part_json(LIBRARY, &id, Some("sym-bga"), "fp-bga", MAX_PACKAGES, &json!({})));
+        }
+        flood
+    };
+    let per_package: usize = labels.iter().map(|label| 32 + 6 * label.len()).sum();
+    assert_eq!(per_package, 51_776);
+    let parts = 20usize;
+    let mut work = Budget::work(MAX_WORK);
+    let capture = Capture::new_bounded(&flood(parts), None, None, &Catalog::default(), &mut work, &mut Budget::report(MAX_REPORT_BYTES)).unwrap();
+    assert!(MAX_WORK - work.remaining >= parts * MAX_PACKAGES * per_package, "every package pays for its terminal copy");
+    let report = check(&capture);
+    // Every package also leaves each of its 1,024 pads unaccounted.
+    let unmapped = parts * MAX_PACKAGES * MAX_PADS;
+    assert_eq!(report.totals()[&RuleId::PackageTerminalUnmapped], unmapped);
+    assert_eq!(report.totals()[&RuleId::PackagePadUnaccounted], unmapped);
+    assert_eq!((report.counts().error, report.findings().len() + report.omitted()), (2 * unmapped, 2 * unmapped));
+    assert!(report.truncated() && report.findings().len() > 4_000, "{} listed", report.findings().len());
+    assert!(serde_json::to_vec(&report).unwrap().len() <= MAX_REPORT_BYTES);
+    let Subject::Terminal { part, package, terminal, .. } = &report.findings()[0].subject else { panic!("terminal finding expected") };
+    assert_eq!((part.id.as_str(), package.as_str(), terminal.as_str()), ("flood-000", "p0", "A1"));
+    // One part more than MAX_WORK pays for refuses on the work budget, before any copy is made.
+    let over = MAX_WORK / (MAX_PACKAGES * per_package) + 1;
+    let mut work = Budget::work(MAX_WORK);
+    let error = Capture::new_bounded(&flood(over), None, None, &Catalog::default(), &mut work, &mut Budget::report(MAX_REPORT_BYTES)).unwrap_err();
+    assert_eq!(error, CheckError::TooLarge { what: "Library check work units".into(), limit: MAX_WORK });
+}
+
+/// An ordinary registered folder with more findings than one report lists: 5,000 symbol-backed
+/// QFN-16 parts whose exposed pad 17 is neither mapped nor unconnected (each about 1,000 report
+/// bytes, so about 4,200 fit in 4 MiB). The desktop Check library job and headless
+/// `library.check` both list the first findings in report order and count all 5,000. Before,
+/// the 4,186th finding refused the whole check with only a report size error and no rows.
+#[test]
+fn many_defective_parts_get_a_truncated_report_not_a_size_error() {
+    const PARTS: usize = 5_000;
+    let terminals: Vec<String> = (1..=16).map(|n| n.to_string()).collect();
+    let pads: Vec<String> = (1..=17).map(|n| n.to_string()).collect();
+    let map = Value::Object(terminals.iter().map(|terminal| (terminal.clone(), json!([terminal]))).collect());
+    let mut documents = Documents::from([
+        ("library.json".into(), publishing::new_library("acme", "Acme", "MIT OR Apache-2.0").unwrap()),
+        ("symbols/tps62130.json".into(), bga_1024_symbol_json("tps62130", &terminals)),
+        ("footprints/qfn16-ep.json".into(), bga_1024_footprint_json("acme", "qfn16-ep", &pads, false, false)),
+    ]);
+    for i in 0..PARTS {
+        let id = format!("tps62130-rgt-{i:04}");
+        documents.insert(format!("parts/{id}.json"), bga_part_json("acme", &id, Some("tps62130"), "qfn16-ep", 1, &map));
+    }
+    let source = NativeSource::load(&documents).unwrap();
+    assert!(source.problems().is_empty(), "the folder loads natively: {:?}", source.problems().first());
+
+    let params = json!({"documents": documents});
+    let mut session = Session::default();
+    let start = std::time::Instant::now();
+    let desktop = session.library_check_job().run(&params, Arc::new(AtomicBool::new(false))).unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(session.execute(CHECK, &params).unwrap(), desktop, "headless and desktop give the same report");
+    let listed = desktop["findings"].as_array().unwrap();
+    let report_bytes = serde_json::to_vec(&desktop).unwrap().len();
+    println!(
+        "BENCH many_defective_parts parts={PARTS} listed={} omitted={} report_bytes={report_bytes} elapsed_ms={}",
+        listed.len(),
+        desktop["omitted"],
+        elapsed.as_millis()
+    );
+    assert!(listed.len() > 4_000 && listed.len() < PARTS, "{} listed", listed.len());
+    assert_eq!((&desktop["truncated"], &desktop["omitted"]), (&json!(true), &json!(PARTS - listed.len())));
+    assert_eq!((&desktop["counts"]["error"], &desktop["totals"]["package.pad.unaccounted"]), (&json!(PARTS), &json!(PARTS)));
+    assert_eq!(desktop["blocks_publish"], true);
+    for (i, finding) in listed.iter().enumerate() {
+        assert_eq!(finding["rule"], "package.pad.unaccounted");
+        assert_eq!(finding["subject"]["part"]["id"], format!("tps62130-rgt-{i:04}"), "listed findings are the report-order prefix");
+        assert_eq!(finding["subject"]["number"], "17");
+    }
+    assert!(report_bytes <= MAX_REPORT_BYTES);
+}
+
+/// Numeric terminal and pad labels `1..=1024`, the shortest distinct spelling of a full package.
+fn numeric_1024_labels() -> Vec<String> {
+    (1..=MAX_PADS).map(|number| number.to_string()).collect()
+}
+
+/// Reset this process's peak resident size (`VmHWM`) to its current resident size, so a later
+/// reading covers only what ran after the reset. Returns false where `/proc/self/clear_refs`
+/// cannot be written; the peak then also includes everything before the reset.
+fn reset_peak_resident() -> bool {
+    std::fs::write("/proc/self/clear_refs", "5").is_ok()
+}
+
+/// Current and peak resident memory of this test process, in KiB, from `/proc/self/status`.
+fn resident_kib() -> (u64, u64) {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let field = |name: &str| {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(name))
+            .and_then(|rest| rest.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    (field("VmRSS:"), field("VmHWM:"))
+}
+
+/// Check a natively loadable library in one capture and print its measured cost: input bytes,
+/// work units charged, units per input byte, elapsed time and the resident memory the check
+/// itself added. The check runs before the native load so the load's freed pages do not hide
+/// its growth; the peak is reset just before the check, so `check_rss_growth_kib` excludes the
+/// fixture and source text already held by the caller. Every measured case must stay within
+/// the documented 22 work units per source byte; the printed `BENCH` line is the filed measurement.
+fn measure_native_library(case: &str, documents: &Documents, catalog: &Catalog, expect_clean: bool) {
+    use std::time::Instant;
+    let bytes: usize = documents.values().map(String::len).sum();
+    assert!(bytes <= crate::library::sources::MAX_SOURCE_BYTES && documents.len() <= MAX_FILES, "{case}: bytes={bytes}");
+    let peak_reset = reset_peak_resident();
+    let (rss_before, _) = resident_kib();
+    let mut work = Budget::work(MAX_WORK);
+    let mut output = Budget::report(MAX_REPORT_BYTES);
+    let start = Instant::now();
+    let capture = Capture::new_bounded(documents, None, None, catalog, &mut work, &mut output).unwrap();
+    let report = check(&capture);
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let (_, peak) = resident_kib();
+    let growth = peak.saturating_sub(rss_before);
+    let load = Instant::now();
+    assert!(NativeSource::load(documents).unwrap().problems().is_empty(), "{case}: the library must load natively");
+    let load_ms = load.elapsed().as_secs_f64() * 1000.0;
+    let units = MAX_WORK - work.remaining;
+    assert_eq!(report.is_clean(), expect_clean, "{case}");
+    let pads: usize = capture.footprints().iter().map(|footprint| footprint.pads.len()).sum();
+    let mappings: usize = capture.packages().iter().map(|package| package.mapping.len()).sum();
+    let ratio = units as f64 / bytes as f64;
+    eprintln!(
+        "BENCH {case}: files={} bytes={bytes} footprints={} pads={pads} packages={} mappings={mappings} work_units={units} \
+         max_work={MAX_WORK} units_per_byte={ratio:.2} load_ms={load_ms:.1} check_ms={elapsed_ms:.1} rss_before_kib={rss_before} \
+         peak_reset={peak_reset} check_peak_rss_kib={peak} check_rss_growth_kib={growth} findings={}",
+        documents.len(),
+        capture.footprints().len(),
+        capture.packages().len(),
+        report.findings.len()
+    );
+    assert!(units <= bytes * 22, "{case}: {units} units for {bytes} bytes exceeds the documented 22 units per source byte");
+}
+
+/// Fill a library up to the native 32 MiB source limit with copies of one template document.
+fn fill_to_source_limit(documents: &mut Documents, dir: &str, template_id: &str, template: &str, width: usize) -> usize {
+    let used: usize = documents.values().map(String::len).sum();
+    let count = ((crate::library::sources::MAX_SOURCE_BYTES - used) / (template.len() + template.matches(template_id).count() * (width + 1)))
+        .min(MAX_FILES - documents.len());
+    for i in 0..count {
+        let id = format!("{template_id}-{i:0width$}");
+        documents.insert(format!("{dir}/{id}.json"), template.replace(template_id, &id));
+    }
+    count
+}
+
+/// Release measurement: pretty-printed 32x32 BGA footprints up to 32 MiB (the 11B scale case).
+#[test]
+#[ignore = "release measurement at the 32 MiB native source limit"]
+fn measure_native_limit_pretty_bga_footprints() {
+    let labels = bga_1024_labels();
+    let mut documents = Documents::from([("library.json".into(), publishing::new_library(LIBRARY, "Scale", "MIT OR Apache-2.0").unwrap())]);
+    fill_to_source_limit(&mut documents, "footprints", "tplbga", &bga_1024_footprint_json(LIBRARY, "tplbga", &labels, true, false), 4);
+    measure_native_library("pretty_bga_footprints", &documents, &Catalog::default(), true);
+}
+
+/// Release measurement: compact 1,024-pad footprints with numeric pads up to 32 MiB.
+#[test]
+#[ignore = "release measurement at the 32 MiB native source limit"]
+fn measure_native_limit_compact_footprints() {
+    let labels = numeric_1024_labels();
+    let mut documents = Documents::from([("library.json".into(), publishing::new_library(LIBRARY, "Scale", "MIT OR Apache-2.0").unwrap())]);
+    fill_to_source_limit(&mut documents, "footprints", "tplfp", &bga_1024_footprint_json(LIBRARY, "tplfp", &labels, false, false), 4);
+    measure_native_library("compact_numeric_footprints", &documents, &Catalog::default(), true);
+}
+
+/// Release measurement: clean 1,024-terminal parts mapped 1:1 with numeric labels, as many
+/// packages per part as fit in one 1 MiB part file, up to 32 MiB (the highest units per byte).
+#[test]
+#[ignore = "release measurement at the 32 MiB native source limit"]
+fn measure_native_limit_one_to_one_parts() {
+    let labels = numeric_1024_labels();
+    let full_map = Value::Object(labels.iter().map(|label| (label.clone(), json!([label]))).collect());
+    let package_bytes = full_map.to_string().len() + 128;
+    let packages = (MAX_FILE_BYTES / package_bytes).min(MAX_PACKAGES);
+    let mut documents = Documents::from([
+        ("library.json".into(), publishing::new_library(LIBRARY, "Scale", "MIT OR Apache-2.0").unwrap()),
+        ("symbols/sym.json".into(), bga_1024_symbol_json("sym", &labels)),
+        ("footprints/fp.json".into(), bga_1024_footprint_json(LIBRARY, "fp", &labels, false, false)),
+    ]);
+    fill_to_source_limit(&mut documents, "parts", "tplpart", &bga_part_json(LIBRARY, "tplpart", Some("sym"), "fp", packages, &full_map), 4);
+    measure_native_library("one_to_one_numeric_parts", &documents, &Catalog::default(), true);
+}
+
+/// Release measurement: symbol-backed packages that map one terminal and list the other 1,023
+/// pads as unconnected, the densest pad list per byte, up to 32 MiB.
+#[test]
+#[ignore = "release measurement at the 32 MiB native source limit"]
+fn measure_native_limit_unconnected_pad_lists() {
+    let labels = numeric_1024_labels();
+    let mut packages = serde_json::Map::new();
+    for i in 0..MAX_PACKAGES {
+        packages.insert(
+            format!("p{i}"),
+            json!({
+                "name": format!("Pkg {i}"),
+                "footprint": {"library": LIBRARY, "id": "fp", "revision": 1},
+                "mapping": {"1": ["1"]},
+                "unconnected_pads": &labels[1..]
+            }),
+        );
+    }
+    let part = json!({
+        "format": PART_FORMAT, "library": LIBRARY, "id": "tplpart", "revision": 1, "name": "tplpart",
+        "license": "MIT OR Apache-2.0", "source": {"kind": "original", "reference": "tplpart", "locator": "tplpart"},
+        "symbol": {"library": LIBRARY, "id": "sym", "revision": 1}, "packages": packages
+    })
+    .to_string();
+    let mut documents = Documents::from([
+        ("library.json".into(), publishing::new_library(LIBRARY, "Scale", "MIT OR Apache-2.0").unwrap()),
+        ("symbols/sym.json".into(), bga_1024_symbol_json("sym", &labels[..1])),
+        ("footprints/fp.json".into(), bga_1024_footprint_json(LIBRARY, "fp", &labels, false, false)),
+    ]);
+    fill_to_source_limit(&mut documents, "parts", "tplpart", &part, 4);
+    measure_native_library("unconnected_pad_lists", &documents, &Catalog::default(), true);
+}
+
+/// Release measurement: symbol-less parts with 64 packages each on one 1,024-pad footprint,
+/// the most packages per byte, up to 32 MiB or 8,192 files.
+#[test]
+#[ignore = "release measurement at the 32 MiB native source limit"]
+fn measure_native_limit_symbolless_packages() {
+    let labels = numeric_1024_labels();
+    let mut documents = Documents::from([
+        ("library.json".into(), publishing::new_library(LIBRARY, "Scale", "MIT OR Apache-2.0").unwrap()),
+        ("footprints/fp.json".into(), bga_1024_footprint_json(LIBRARY, "fp", &labels, false, false)),
+    ]);
+    fill_to_source_limit(&mut documents, "parts", "tplpart", &bga_part_json(LIBRARY, "tplpart", None, "fp", MAX_PACKAGES, &json!({})), 4);
+    measure_native_library("symbolless_packages", &documents, &Catalog::default(), true);
+}
+
+/// A natively loadable library filled to the 32 MiB source limit with the longest identity text
+/// the native formats allow: a 64-character library ID, 64-character part IDs, 128-byte file names
+/// and a symbol from another registered library with a 64-character library and symbol ID. Each
+/// part has 64 one-terminal packages on a one-pad footprint from a third registered library.
+/// Returns the documents and a session whose catalog holds the referenced symbol and footprint.
+fn long_identity_library() -> (Documents, Session) {
+    let library = "z".repeat(64);
+    let symbol_library = "s".repeat(64);
+    let symbol_id = "y".repeat(64);
+    let terminal = ["1".to_owned()];
+    let mut session = Session::default();
+    let symbols = Documents::from([
+        ("library.json".into(), publishing::new_library(&symbol_library, "Symbols", "MIT OR Apache-2.0").unwrap()),
+        (format!("symbols/{symbol_id}.json"), bga_1024_symbol_json(&symbol_id, &terminal)),
+    ]);
+    let footprints = Documents::from([
+        ("library.json".into(), publishing::new_library("x", "Footprints", "MIT OR Apache-2.0").unwrap()),
+        ("footprints/f.json".into(), bga_1024_footprint_json("x", "f", &terminal, false, false)),
+    ]);
+    for (id, documents) in [("long-symbols", &symbols), ("short-footprints", &footprints)] {
+        let source = NativeSource::load(documents).unwrap();
+        assert!(source.problems().is_empty(), "{id}: {:?}", source.problems());
+        session.install_library_source(id, Arc::new(source)).unwrap();
+    }
+    // The shortest valid package IDs: `a`..`z`, then `aa`..`bl`.
+    let letter = |i: usize| char::from(b'a' + u8::try_from(i % 26).unwrap());
+    let key = |i: usize| if i < 26 { letter(i).to_string() } else { format!("{}{}", letter((i - 26) / 26), letter(i - 26)) };
+    let packages: serde_json::Map<String, Value> = (0..MAX_PACKAGES)
+        .map(|i| (key(i), json!({"name": "a", "footprint": {"library": "x", "id": "f", "revision": 1}, "mapping": {"1": ["1"]}})))
+        .collect();
+    let mut documents =
+        Documents::from([("library.json".into(), publishing::new_library(&library, "Long identities", "MIT OR Apache-2.0").unwrap())]);
+    let mut used: usize = documents.values().map(String::len).sum();
+    for n in 0..MAX_FILES - 1 {
+        let id = format!("p{n:05}{}", "p".repeat(58));
+        let part = json!({
+            "format": PART_FORMAT, "library": library, "id": id, "revision": 1, "name": "n",
+            "license": "MIT OR Apache-2.0", "source": {"kind": "original", "reference": "r", "locator": "l"},
+            "symbol": {"library": symbol_library, "id": symbol_id, "revision": 1}, "packages": packages
+        })
+        .to_string();
+        if used + part.len() > crate::library::sources::MAX_SOURCE_BYTES {
+            break;
+        }
+        used += part.len();
+        documents.insert(format!("parts/{n:05}{}.json", "q".repeat(118)), part);
+    }
+    (documents, session)
+}
+
+/// The identity of a part (its reference, file path and symbol reference) is stored and charged
+/// once per part, not once per package. Charging it for each of the 64 packages, as before, costs
+/// this natively loadable 32 MiB folder about 32 work units per byte, over `MAX_WORK`, so headless
+/// `library.check` and the desktop Check library job refused it instead of reporting.
+#[test]
+fn native_limit_long_identities_are_charged_once_per_part() {
+    let (documents, session) = long_identity_library();
+    let bytes: usize = documents.values().map(String::len).sum();
+    let path = documents.keys().find(|path| path.starts_with("parts/")).unwrap();
+    assert_eq!(path.len(), "parts/".len() + 128);
+    assert!(bytes > crate::library::sources::MAX_SOURCE_BYTES - 8 * 1024 && documents.len() <= MAX_FILES, "bytes={bytes}");
+    let source = NativeSource::load(&documents).unwrap();
+    assert!(source.problems().is_empty(), "the folder must load natively: {:?}", source.problems().first());
+
+    let mut work = Budget::work(MAX_WORK);
+    let mut output = Budget::report(MAX_REPORT_BYTES);
+    let capture = Capture::new_bounded(&documents, None, None, session.libraries(), &mut work, &mut output).unwrap();
+    assert!(check(&capture).is_clean());
+    assert_eq!(capture.packages().len(), (documents.len() - 1) * MAX_PACKAGES);
+    let [first, second, ..] = capture.packages() else { panic!("expected packages") };
+    assert!(Arc::ptr_eq(&first.part, &second.part) && Arc::ptr_eq(&first.source, &second.source));
+    let units = MAX_WORK - work.remaining;
+    assert!(units <= bytes * 12, "{units} work units for {bytes} bytes; per-package identity charges reach about 32 per byte");
+
+    let params = json!({"documents": documents});
+    let desktop = session.library_check_job().run(&params, Arc::new(AtomicBool::new(false))).unwrap();
+    assert_eq!(desktop["findings"], json!([]));
+}
+
+/// Release measurement: the longest-identity folder of `long_identity_library` at 32 MiB.
+#[test]
+#[ignore = "release measurement at the 32 MiB native source limit"]
+fn measure_native_limit_long_identity_packages() {
+    let (documents, session) = long_identity_library();
+    measure_native_library("long_identity_packages", &documents, session.libraries(), true);
+}

@@ -31,12 +31,19 @@ impl State {
         Self { opened: self.opened.clone(), visible: self.visible.clone(), camera: self.camera.fork_navigation(), tab: self.tab, ..Self::default() }
     }
 
+    /// The canvas zoom, for the native-only tests of its navigation.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn zoom(&self) -> f32 {
+        self.camera.zoom()
+    }
+
     /// Fit the current package on the next paint using the shared editor camera.
     pub(super) fn fit(&mut self) {
         self.camera.request_fit();
     }
 
-    /// Replace the package atomically after validation and seed the top-side overlay.
+    /// Replace the package atomically after validation and seed the top-side overlay, with any
+    /// top assembly layer over it.
     fn install(&mut self, opened: Arc<Opened>) {
         self.visible = opened
             .package
@@ -45,7 +52,12 @@ impl State {
             .map(|layer| {
                 matches!(
                     layer.role,
-                    LayerRole::TopCopper | LayerRole::TopSilkscreen | LayerRole::Profile | LayerRole::PlatedDrill | LayerRole::NonPlatedDrill
+                    LayerRole::TopCopper
+                        | LayerRole::TopSilkscreen
+                        | LayerRole::TopAssembly
+                        | LayerRole::Profile
+                        | LayerRole::PlatedDrill
+                        | LayerRole::NonPlatedDrill
                 )
             })
             .collect();
@@ -74,6 +86,7 @@ impl State {
             serde_json::json!({
                 "filename": opened.name,
                 "generator_version": opened.package.generator_version,
+                "selected_outputs": opened.package.selected_outputs,
                 "layers": opened.package.layers.iter().zip(&self.visible).map(|(layer, visible)| serde_json::json!({
                     "filename": layer.name, "role": layer.role, "visible": visible, "drill_tools": layer.tools,
                 })).collect::<Vec<_>>(),
@@ -154,6 +167,11 @@ impl PcbApp {
                 return;
             }
             self.manufacturing_ribbon(ui);
+            if let Some(error) = &self.message {
+                ui.add(egui::Label::new(pcbcraft_chrome::shell::error(error.as_str())).wrap());
+            } else if let Some(notice) = &self.file_notice {
+                ui.add(egui::Label::new(pcbcraft_chrome::shell::dim(notice.as_str())).wrap());
+            }
             let area = ui.available_rect_before_wrap();
             self.editor_workspace(ui, area);
             #[cfg(not(target_arch = "wasm32"))]
@@ -161,7 +179,8 @@ impl PcbApp {
                 self.host_assistant(&ctx, Some(area), enabled, self.session.project().is_some());
             }
         });
-        let dialog_host = self.arrangement_dialog_host().or_else(|| self.rule_dialog_host()).unwrap_or(self.views.main);
+        let dialog_host =
+            self.arrangement_dialog_host().or_else(|| self.rule_dialog_host()).or_else(|| self.window_dialog_host()).unwrap_or(self.views.main);
         if self.views.host == dialog_host {
             self.project_dialogs(&ctx);
         }
@@ -171,6 +190,7 @@ impl PcbApp {
     fn manufacturing_ribbon(&mut self, ui: &mut egui::Ui) {
         let entries = self.workspace_entries();
         let id = self.views.active.id();
+        let setup = self.output_setup_tool();
         let Some(state) = self.views.active.manufacturing.as_mut() else { return };
         let loaded = state.opened.is_some();
         let mirrored = state.camera.mirrored();
@@ -178,7 +198,7 @@ impl PcbApp {
         let docked = self.views.host == self.views.main;
         let ready = !self.manufacturing_files.busy();
         let latest = self.fabrication_exports.latest(&self.session).map(std::path::Path::to_owned);
-        let mut open = vec![tool(ToolIcon::Shared("folder"), "Open ZIP", "Open a PCBcraft fabrication ZIP", ready)];
+        let mut open = vec![setup, tool(ToolIcon::Shared("folder"), "Open ZIP", "Open a PCBcraft fabrication ZIP", ready)];
         if latest.is_some() {
             open.push(tool(ToolIcon::Outputs, "Last export", "Open the last saved fabrication ZIP", ready));
         }
@@ -223,14 +243,24 @@ impl PcbApp {
             match action {
                 0 => self.split_editors(ui.ctx(), !self.views.is_split()),
                 1 => self.toggle_editor_window(ui.ctx()),
-                _ => self.open_editor_window(ui.ctx()),
+                // One Manufacturing view, not a copy of the window's layout.
+                _ => self.queue_view_action(ui.ctx(), self.views.active.id(), crate::editor_windows::ViewAction::OpenWindow),
             }
         }
-        if let Some(action) = package_action
-            && let Err(error) = self.open_fabrication_package(ui.ctx(), id, if action == 0 { None } else { latest })
-            && let Some(state) = self.views.active.manufacturing.as_mut()
-        {
-            state.failure = Some(error);
+        match package_action {
+            Some(0) => self.begin_output_setup(),
+            Some(action) => {
+                if let Err(error) = self.open_fabrication_package(ui.ctx(), id, if action == 1 { None } else { latest })
+                    && let Some(state) = self.views.active.manufacturing.as_mut()
+                {
+                    state.failure = Some(error);
+                }
+            }
+            None => {}
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if response.search {
+            self.open_command_search(ui.ctx());
         }
         if let Some(pick) = response.workspace {
             self.pick_workspace(ui.ctx(), pick);

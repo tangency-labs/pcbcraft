@@ -105,6 +105,7 @@ struct Moved {
     wires: BTreeSet<u64>,
     junctions: BTreeSet<u64>,
     net_labels: BTreeSet<u64>,
+    texts: BTreeSet<u64>,
 }
 
 #[derive(Serialize)]
@@ -117,6 +118,9 @@ struct Preview {
     wires: Vec<String>,
     junctions: Vec<String>,
     net_labels: Vec<String>,
+    /// Selected free text notes, which move with the selection.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    texts: Vec<String>,
     no_connects: Vec<Attachment>,
     /// Selected wires that stay on this sheet, because neither of their ends moves.
     staying_wires: Vec<String>,
@@ -214,9 +218,14 @@ fn plan(project: &Project, items: &Selection, name: String) -> Result<Preview, C
         moved.net_labels.insert(label.id);
         inside.insert(WireEndpoint::NetLabel(label.id));
     }
-    // Wires and markers follow what they attach to, so they cannot be split off on their own.
+    moved.texts = project.texts().iter().filter(|text| items.texts.contains(&text.object_id())).map(|text| text.id).collect();
+    // Wires, markers and notes follow the circuitry, so they cannot be split off on their own.
     if moved.symbols.is_empty() && moved.net_labels.is_empty() {
-        return Err(CommandError::InvalidParams("Select at least one symbol or net label to move.".into()));
+        return Err(CommandError::InvalidParams(if moved.texts.is_empty() {
+            "Select at least one symbol or net label to move.".into()
+        } else {
+            "Text notes move to a new sheet only with a symbol or net label; select one too.".into()
+        }));
     }
 
     let mut units_of: BTreeMap<u64, Vec<_>> = BTreeMap::new();
@@ -401,6 +410,7 @@ fn plan(project: &Project, items: &Selection, name: String) -> Result<Preview, C
         wires,
         junctions: junctions.iter().map(|id| format!("junction-{id}")).collect(),
         net_labels: items.net_labels.iter().cloned().collect(),
+        texts: items.texts.iter().cloned().collect(),
         no_connects: travelling_markers,
         staying_wires,
         staying_no_connects: staying_markers,
@@ -481,6 +491,7 @@ fn split(project: &Project, plan: &Preview, anchor: Option<Point>, cursor: &mut 
     child.net_labels = Arc::new(project.net_labels.iter().filter(|label| moved.net_labels.contains(&label.id)).cloned().collect());
     child.generated_legs = Arc::new(project.generated_legs.iter().filter(|leg| moved.wires.contains(&leg.wire)).cloned().collect());
     child.no_connect_ends = Arc::new(project.no_connect_ends.iter().filter(|id| moved.junctions.contains(id)).copied().collect());
+    child.texts = Arc::new(project.texts.iter().filter(|text| moved.texts.contains(&text.id)).cloned().collect());
 
     let mut labels = Vec::new();
     let mut slots = [0_u8; 2];
@@ -548,6 +559,7 @@ fn split(project: &Project, plan: &Preview, anchor: Option<Point>, cursor: &mut 
     Arc::make_mut(&mut sheet.wires).retain(|wire| !moved.wires.contains(&wire.ordinal) && !cut.contains_key(&wire.ordinal));
     Arc::make_mut(&mut sheet.junctions).retain(|id, _| !moved.junctions.contains(id));
     Arc::make_mut(&mut sheet.net_labels).retain(|label| !moved.net_labels.contains(&label.id));
+    Arc::make_mut(&mut sheet.texts).retain(|text| !moved.texts.contains(&text.id));
     Arc::make_mut(&mut sheet.generated_legs).retain(|leg| !moved.wires.contains(&leg.wire) && !cut.contains_key(&leg.wire));
     Arc::make_mut(&mut sheet.no_connect_ends).retain(|id| !moved.junctions.contains(id));
     Arc::make_mut(&mut sheet.subsheets).push(block);

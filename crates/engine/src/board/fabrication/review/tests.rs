@@ -14,6 +14,80 @@ fn gerber(function: &str, commands: &str) -> String {
     )
 }
 
+/// The export writes one anchored flash, and fabrication review reads its core and round expansion.
+#[test]
+fn polygon_pad_flashes_round_trip_through_fabrication_review() {
+    use super::super::{ApertureFunction, Frame, Gerber};
+    use crate::board::{definition::PadShape, view::PadLand};
+
+    let center = point(10_000_000, 5_000_000);
+    let (x, y) = (center.x_nm, center.y_nm);
+    let vertices = [point(x - 400_000, y - 200_000), point(x + 800_000, y - 200_000), point(x - 400_000, y + 500_000)];
+    let corners = [vertices[0], vertices[1], point(x + 800_000, y + 500_000), vertices[2]];
+    for stroke_nm in [0, 90_000] {
+        let mut writer = Gerber::new(Frame::BOARD_ZERO);
+        writer
+            .pad(
+                PadLand {
+                    center,
+                    corners,
+                    size_nm: (1_200_000, 700_000),
+                    shape: PadShape::Polygon { points: vertices.into(), stroke_nm },
+                    analytic: None,
+                    corner_radius_nm: 0,
+                    cardinal: true,
+                },
+                true,
+                ApertureFunction::SmdPad,
+            )
+            .unwrap();
+        let copper = writer.finish("Copper,L1,Top", "Positive", "Original");
+        assert_eq!(copper.matches("D03*").count(), 1);
+        assert!(copper.contains("X10000000Y-5000000D03*"));
+        assert!(!copper.contains("G36*"));
+        let archive = package(&[("copper.gbr", &copper)]);
+        let review = Package::read(archive.bytes()).unwrap();
+        let marks = &review.layers[0].marks;
+        assert_eq!(marks.len(), if stroke_nm == 0 { 1 } else { 7 });
+        assert!(matches!(&marks[0], Mark::Polygon(points) if **points == vertices.map(|p| point(p.x_nm, -p.y_nm))));
+        if stroke_nm != 0 {
+            assert!(matches!(marks[1], Mark::Strip { width_nm: 90_000, .. }));
+            assert!(matches!(marks[2], Mark::Stroke { diameter_nm: 90_000, .. }));
+        }
+    }
+}
+
+/// The stroked macro can omit an unsafe core only when the stroke covers the same copper.
+#[test]
+fn thin_polygon_pad_uses_stroke_only_or_refuses_export() {
+    use super::super::{ApertureFunction, Frame, Gerber};
+    use crate::board::{definition::PadShape, view::PadLand};
+
+    let corners = [point(-500_000, -250), point(500_000, -250), point(500_000, 250), point(-500_000, 250)];
+    let land = |stroke_nm| PadLand {
+        center: point(0, 0),
+        corners,
+        size_nm: (1_000_000, 500),
+        shape: PadShape::Polygon { points: corners.into(), stroke_nm },
+        analytic: None,
+        corner_radius_nm: 0,
+        cardinal: true,
+    };
+    let mut writer = Gerber::new(Frame::BOARD_ZERO);
+    for stroke in [0, 1_500] {
+        let error = writer.pad(land(stroke), true, ApertureFunction::SmdPad).unwrap_err();
+        assert!(error.contains("too narrow for Gerber"), "{error}");
+    }
+    writer.pad(land(90_000), true, ApertureFunction::SmdPad).unwrap();
+    let copper = writer.finish("Copper,L1,Top", "Positive", "Original");
+    assert_eq!(copper.matches("D03*").count(), 1);
+    assert!(!copper.lines().any(|line| line.starts_with("4,1,")));
+    let review = Package::read(package(&[("copper.gbr", &copper)]).bytes()).unwrap();
+    let marks = &review.layers[0].marks;
+    assert_eq!(marks.len(), 8);
+    assert!(marks.iter().all(|mark| matches!(mark, Mark::Strip { width_nm: 90_000, .. } | Mark::Stroke { diameter_nm: 90_000, .. })));
+}
+
 #[test]
 fn fabrication_review_reads_round_hits_and_finds_open_profile() {
     let outline = gerber("Profile,NP", "%ADD10C,0.100000*%\nD10*\nX0Y0D02*\nX2000000Y0D01*\n");
@@ -25,6 +99,57 @@ fn fabrication_review_reads_round_hits_and_finds_open_profile() {
     assert_eq!(drill.tools[0].hits, 1);
     assert!(matches!(drill.marks[0], Mark::Stroke { ends, diameter_nm: 300_000 } if ends == [point(1_250_000, -500_000); 2]));
     assert!(review.findings.contains(&Finding::OpenOutline { endpoints: 2, first: point(0, 0) }));
+}
+
+/// X3 component files take assembly roles, and a full-circle outline becomes display chords
+/// on its authored circle.
+#[test]
+fn fabrication_review_reads_assembly_layers_and_circle_outlines() {
+    let outline = "%ADD10C,0.100000*%\nD10*\nX1000000Y0D02*\nG75*\nG03*\nX1000000Y0I-1000000J0D01*\nG01*\n";
+    let top = gerber("Component,L1,Top", &format!("{outline}%ADD11P,0.360000X4X0.0*%\nD11*\n%TO.P,R1,1*%\nX0Y0D03*\n"));
+    let zip = package(&[("kit-Assembly_Top.gbr", &top), ("kit-Assembly_Bottom.gbr", &gerber("Component,L4,Bot", ""))]);
+    let review = Package::read(zip.bytes()).unwrap();
+    let roles: Vec<_> = review.layers.iter().map(|layer| serde_json::to_value(layer.role).unwrap().as_str().unwrap().to_owned()).collect();
+    assert_eq!(roles, ["top_assembly", "bottom_assembly"]);
+    assert_eq!(review.layers[0].role.label(), "Top assembly");
+    assert_eq!(review.layers[1].role.label(), "Bottom assembly");
+    assert!(!review.layers[0].role.is_drill());
+    let Some((diamond, chords)) = review.layers[0].marks.split_last() else { panic!("Expected the pin flash and outline") };
+    assert!(matches!(diamond, Mark::Polygon(_)));
+    assert!(chords.len() > 20);
+    for (index, mark) in chords.iter().enumerate() {
+        let Mark::Stroke { ends, diameter_nm } = mark else { panic!("Expected a chord") };
+        assert_eq!(*diameter_nm, 100_000);
+        if index > 0 {
+            let Mark::Stroke { ends: previous, .. } = &chords[index - 1] else { panic!("Expected a chord") };
+            assert_eq!(previous[1], ends[0]);
+        }
+        for end in ends {
+            assert!(((end.x_nm as f64).hypot(end.y_nm as f64) - 1_000_000.).abs() < 2_000., "{end:?}");
+        }
+    }
+}
+
+/// Arcs outside a pour need the writer's multi-quadrant mode, one circle and a return to
+/// linear plotting; an unknown component function is still refused.
+#[test]
+fn fabrication_review_refuses_unregistered_or_unfinished_arcs() {
+    let start = "%ADD10C,0.100000*%\nD10*\nX1000000Y0D02*\n";
+    for (commands, error) in [
+        (format!("{start}G03*\nX1000000Y0I-1000000J0D01*\nG01*\n"), "Unsupported Gerber record"),
+        (format!("{start}G75*\nG03*\nX2000000Y0I-1000000J0D01*\nG01*\n"), "Gerber arc radius differs at its ends"),
+        (format!("{start}G75*\nG03*\nX1000000Y0I0J0D01*\nG01*\n"), "Gerber arc without radius"),
+        (format!("{start}G75*\nG03*\nX1000000Y0I-1000000J0D01*\n"), "Incomplete or unsupported"),
+        (format!("{start}G75*\nG03*\nX1000000Y0I-1000000J0D03*\nG01*\n"), "Unsupported Gerber draw operation"),
+        // Outside an arc, an I/J offset on a flash or a move is not something the writer emits.
+        (format!("{start}X0Y0I5J0D03*\n"), "Unsupported Gerber draw operation"),
+        (format!("{start}X0Y0I5J0D02*\n"), "Unsupported Gerber draw operation"),
+    ] {
+        let zip = package(&[("kit-Assembly_Top.gbr", &gerber("Component,L1,Top", &commands))]);
+        assert!(Package::read(zip.bytes()).unwrap_err().contains(error), "{commands}");
+    }
+    let zip = package(&[("kit.gbr", &gerber("Component,L1,Bot", ""))]);
+    assert!(Package::read(zip.bytes()).unwrap_err().contains("Unsupported X2 file function"));
 }
 
 /// New exports correlate plot and drill frames even when the ZIP manifest validates each file.
@@ -164,4 +289,127 @@ fn fabrication_review_rejects_crossing_regions_with_nonzero_area() {
     let simple = gerber("Copper,L1,Top", "G36*\nX0Y0D02*\nX6Y-4D01*\nX8Y-2D01*\nX4Y0D01*\nX4Y4D01*\nX0Y0D01*\nG37*\n");
     let review = Package::read(package(&[("top.gbr", &simple)]).bytes()).unwrap();
     assert_eq!(review.layers[0].marks.len(), 3);
+}
+
+/// A copper pour region joins its circular hole by a cut-in, uses multi-quadrant arcs and may
+/// hold several contours; the review draws its exact area within the arc flattening. Arcs stay
+/// refused outside pours, where the writer never emits them.
+#[test]
+fn fabrication_review_draws_pour_regions_with_cut_ins_and_arcs() {
+    let pour = "G75*\n%TA.AperFunction,Conductor*%\nG36*\nX0Y0D02*\nX10000000Y0D01*\nX10000000Y5000000D01*\nX7000000Y5000000D01*\nG02*\n\
+X5000000Y3000000I-2000000J0D01*\nX3000000Y5000000I0J2000000D01*\nX5000000Y7000000I2000000J0D01*\nX7000000Y5000000I0J-2000000D01*\nG01*\n\
+X10000000Y5000000D01*\nX10000000Y10000000D01*\nX0Y10000000D01*\nX0Y0D01*\nX20000000Y0D02*\nX21000000Y0D01*\nX21000000Y1000000D01*\nX20000000Y1000000D01*\nX20000000Y0D01*\nG37*\n%TD.AperFunction*%\n";
+    let review = Package::read(package(&[("top.gbr", &gerber("Copper,L1,Top", pour))]).bytes()).unwrap();
+    let area: f64 = review.layers[0]
+        .marks
+        .iter()
+        .map(|mark| match mark {
+            Mark::Polygon(v) => {
+                v.iter()
+                    .zip(v.iter().cycle().skip(1))
+                    .map(|(a, b)| (a.x_nm as f64) * (b.y_nm as f64) - (a.y_nm as f64) * (b.x_nm as f64))
+                    .sum::<f64>()
+                    / 2.
+            }
+            other => panic!("{other:?}"),
+        })
+        .sum();
+    let exact = 101e12 - std::f64::consts::PI * 4e12;
+    // Chords within 1 µm of the hole's circle add at most its perimeter times 1 µm of copper.
+    let flattening = 2. * std::f64::consts::PI * 2e6 * 1e3;
+    assert!(area > exact && area - exact < flattening, "{area} against {exact}");
+
+    let open = pour.replace("X0Y0D01*\nX20000000Y0D02*", "X20000000Y0D02*");
+    assert!(Package::read(package(&[("top.gbr", &gerber("Copper,L1,Top", &open))]).bytes()).unwrap_err().contains("Gerber region is open"));
+    let pad_arc = "G75*\n%TA.AperFunction,SMDPad,CuDef*%\nG36*\nX0Y0D02*\nG02*\n";
+    assert!(Package::read(package(&[("top.gbr", &gerber("Copper,L1,Top", pad_arc))]).bytes()).unwrap_err().contains("Unsupported Gerber record"));
+}
+
+/// A pour with many tall staggered holes, each joined to the bottom edge by a cut-in, keeps
+/// every hole's edges active in most bands, so the sweep visits about the square of the hole
+/// count. That work is charged to the mark budget as the sweep runs: a small budget stops it
+/// although its trapezoids alone would fit, and the full review budget still reads the pour.
+#[test]
+fn fabrication_review_charges_pour_sweep_work_to_the_mark_budget() {
+    let mut pour = String::from("%TA.AperFunction,Conductor*%\nG36*\nX0Y0D02*\n");
+    for hole in 0..1600_i64 {
+        let (x, y) = (1_000 + hole * 5_000, 1_000 + hole * 1_000);
+        let (right, top) = (x + 2_000, y + 3_000_000);
+        // Up the cut-in, around the hole clockwise, and back down the same cut-in.
+        pour += &format!("X{x}Y0D01*\nX{x}Y{y}D01*\nX{x}Y{top}D01*\nX{right}Y{top}D01*\nX{right}Y{y}D01*\nX{x}Y{y}D01*\nX{x}Y0D01*\n");
+    }
+    pour += "X8100000Y0D01*\nX8100000Y5000000D01*\nX0Y5000000D01*\nX0Y0D01*\nG37*\n%TD.AperFunction*%\n";
+    let text = gerber("Copper,L1,Top", &pour);
+    let mut small = 20_000;
+    assert_eq!(super::gerber::read(&text, &mut small).err().as_deref(), Some("Fabrication geometry exceeds the review limit (G37*)"));
+    let mut full = super::MAX_MARKS;
+    let (layer, _) = super::gerber::read(&text, &mut full).unwrap();
+    assert!(layer.marks.len() < 20_000, "{} marks", layer.marks.len());
+}
+
+/// A pour arc whose centre is its start point (I0J0) has no circle, so the review refuses it
+/// instead of drawing a line; a quarter arc and a full circle with a radius are still drawn.
+#[test]
+fn fabrication_review_refuses_pour_arcs_without_radius() {
+    let read = |contour: &str| {
+        let pour = format!("G75*\n%TA.AperFunction,Conductor*%\nG36*\n{contour}G37*\n%TD.AperFunction*%\n");
+        Package::read(package(&[("top.gbr", &gerber("Copper,L1,Top", &pour))]).bytes())
+    };
+    let corner = |arc: &str| format!("X0Y0D02*\nX1000000Y0D01*\nG03*\n{arc}G01*\nX0Y0D01*\n");
+    assert!(read(&corner("X0Y1000000I0J0D01*\n")).unwrap_err().contains("arc without radius"));
+    assert!(read(&corner("X0Y1000000I-1000000J0D01*\n")).is_ok());
+    assert!(read("X1000000Y0D02*\nG03*\nX1000000Y0I-1000000J0D01*\nG01*\n").is_ok());
+}
+
+/// The open pour's vertex count includes the chords that flattening appends for an arc: 4,000
+/// full circles of 300 mm radius flatten to about 4.1 million points, over the review's limit.
+#[test]
+fn fabrication_review_counts_flattened_arc_points_toward_the_pour_limit() {
+    let mut pour = String::from("G75*\n%TA.AperFunction,Conductor*%\nG36*\nX300000000Y0D02*\nG03*\n");
+    pour += &"X300000000Y0I-300000000J0D01*\n".repeat(4_000);
+    let error = super::gerber::read(&gerber("Copper,L1,Top", &pour), &mut super::MAX_MARKS.clone()).err();
+    assert!(error.is_some_and(|error| error.contains("exceeds the review limit")), "the pour is refused");
+}
+
+/// Whether a point lies inside a polygon mark, by crossing number.
+fn inside(polygon: &[super::Point], x: f64, y: f64) -> bool {
+    let mut odd = false;
+    for (a, b) in polygon.iter().zip(polygon.iter().cycle().skip(1)) {
+        let (ax, ay, bx, by) = (a.x_nm as f64, a.y_nm as f64, b.x_nm as f64, b.y_nm as f64);
+        if (ay > y) != (by > y) && x < ax + (bx - ax) * (y - ay) / (by - ay) {
+            odd = !odd;
+        }
+    }
+    odd
+}
+
+/// Each contour of a region statement is filled on its own and the region is their union
+/// (§4.10.1): a clockwise 6 mm square inside a counter-clockwise 10 mm square adds nothing and
+/// removes nothing, so the review draws copper inside it.
+#[test]
+fn fabrication_review_fills_each_pour_contour_on_its_own() {
+    let pour = "%TA.AperFunction,Conductor*%\nG36*\nX0Y0D02*\nX10000000Y0D01*\nX10000000Y10000000D01*\nX0Y10000000D01*\nX0Y0D01*\n\
+X2000000Y2000000D02*\nX2000000Y8000000D01*\nX8000000Y8000000D01*\nX8000000Y2000000D01*\nX2000000Y2000000D01*\nG37*\n%TD.AperFunction*%\n";
+    let review = Package::read(package(&[("top.gbr", &gerber("Copper,L1,Top", pour))]).bytes()).unwrap();
+    let marks = &review.layers[0].marks;
+    let covered = |x: f64, y: f64| marks.iter().any(|mark| matches!(mark, Mark::Polygon(v) if inside(v, x, y)));
+    assert!(covered(5e6, 5e6), "inside the inner square is copper");
+    assert!(covered(1e6, 1e6) && !covered(11e6, 5e6));
+}
+
+/// An arc whose start and end lie at different distances from its centre is refused rather
+/// than drawn as some other curve: on one ray it would sweep a full disk. A writer's rounding of
+/// a few nanometres is still drawn.
+#[test]
+fn fabrication_review_refuses_pour_arcs_whose_radii_differ() {
+    let read = |end: &str, center: &str| {
+        let pour = format!(
+            "G75*\n%TA.AperFunction,Conductor*%\nG36*\nX0Y0D02*\nX1000000Y0D01*\nG03*\n{end}{center}D01*\nG01*\nX0Y0D01*\nG37*\n%TD.AperFunction*%\n"
+        );
+        Package::read(package(&[("top.gbr", &gerber("Copper,L1,Top", &pour))]).bytes())
+    };
+    for end in ["X2000000Y0", "X2000000Y1"] {
+        assert!(read(end, "I-1000000J0").unwrap_err().contains("radius"), "{end}");
+    }
+    assert!(read("X0Y1000003", "I-1000000J0").is_ok());
 }

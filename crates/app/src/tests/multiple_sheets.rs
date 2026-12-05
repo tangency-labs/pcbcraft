@@ -89,6 +89,67 @@ fn browser_sheet_lifecycle_and_local_canvas_selection() {
     }
 }
 
+/// A newly opened sheet fits its actual paper, while returning to its tab keeps the user's camera.
+#[test]
+fn browser_fits_an_off_origin_sheet_only_on_first_open() {
+    use pcbcraft_engine::{schematic::Point, sheets::page::SET_PAGE};
+
+    let mut h = sheet_harness(1800.);
+    let revision = h.state().session.revision();
+    h.state_mut().run(CREATE_SHEET, &json!({"name":"East signal breakout","expected_revision":revision}));
+    let sheet = h.state().session.project().unwrap().sheets().nth(1).unwrap().target;
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        SET_PAGE,
+        &json!({"sheet":sheet.id(),"paper":"a4","orientation":"landscape",
+        "at":{"x_nm":127_000_000,"y_nm":101_600_000},"expected_revision":revision}),
+    );
+    let at = Point { x_nm: 228_600_000, y_nm: 177_800_000 };
+    let revision = h.state().session.revision();
+    h.state_mut().run(PLACE_RESISTOR, &json!({"sheet":sheet.id(),"x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":revision}));
+    h.run();
+
+    let revision = h.state().session.revision();
+    click(&mut h, "East signal breakout");
+    assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(sheet)));
+    let assert_fitted = |h: &Harness<'_, PcbApp>| {
+        let drawing = h.state().session.project().unwrap().for_sheet(sheet).unwrap();
+        let camera = &h.state().views.active.camera;
+        let canvas = camera.painted_rect().unwrap();
+        let [min, max] = drawing.page().unwrap().corners().map(|point| camera.screen(point, canvas));
+        assert!(canvas.shrink(6.).contains_rect(egui::Rect::from_min_max(min, max)), "{min:?}–{max:?} outside {canvas:?}");
+        assert!(canvas.contains(camera.screen(at, canvas)));
+    };
+    assert_fitted(&h);
+    assert_eq!(h.state().session.revision(), revision);
+
+    h.state_mut().views.active.camera.set_zoom(2.);
+    h.state_mut().views.active.camera.center_on(at);
+    let adjusted = h.state().views.active.camera.saved_state();
+    click(&mut h, "Main");
+    click(&mut h, "East signal breakout");
+    assert_eq!(h.state().views.active.camera.saved_state(), adjusted);
+
+    // Opening a new tab from PCB Layout must fit even if its parked schematic
+    // already points at this sheet and carries the old zoom.
+    let app = h.state_mut();
+    let source = app.views.active.id();
+    app.views.switch_workspace(source, Workspace::Board, &app.session);
+    h.run();
+    assert_eq!(h.state().views.active.workspace, Workspace::Board);
+    let app = h.state_mut();
+    let opened = app.views.open_document(source, DocumentTarget::Sheet(sheet), &app.session).unwrap();
+    h.run();
+    assert_ne!(opened, source);
+    assert_eq!(h.state().views.active.id(), opened);
+    assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(sheet)));
+    assert_fitted(&h);
+
+    let app = h.state_mut();
+    app.views.switch_workspace(source, Workspace::Schematic, &app.session);
+    assert_eq!(app.views.view(source).unwrap().camera.saved_state(), adjusted);
+}
+
 /// Two panes read separate topology/geometry and GUI commands take the focused pane's address.
 /// Editing another sheet never retargets, pans or selects the first pane.
 #[test]
@@ -117,7 +178,7 @@ fn different_sheets_in_split_panes_keep_edits_and_net_inspection_local() {
     assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(power)));
     assert_eq!(h.state().views.view(first).unwrap().camera.saved_state(), before);
     assert!(h.state().views.view(first).unwrap().schematic.selection.is_empty());
-    click(&mut h, "Toggle Net Inspector");
+    toggle_net_inspector(&mut h);
     h.get_by_label("R2.1");
     h.get_by_label("R2.2");
     assert!(h.query_by_label("R1.1").is_none());
@@ -157,6 +218,34 @@ fn stale_sheet_forms_and_deleted_sheet_views_never_fall_back_to_editing_main() {
     h.run();
     assert_eq!(h.state().views.view(id).unwrap().target(), Some(DocumentTarget::Sheet(power)));
     assert_eq!(h.state().views.view(id).unwrap().camera.saved_state(), camera);
+}
+
+/// Grid spacing and snapping chosen through `view.set_grid` while a view's sheet is deleted are
+/// still that view's choices when undo brings the sheet back.
+#[test]
+fn grid_choices_made_while_a_sheet_is_unavailable_survive_its_return() {
+    let mut h = sheet_harness(1400.0);
+    let revision = h.state().session.revision();
+    h.state_mut().run(CREATE_SHEET, &json!({"name":"Power","expected_revision":revision}));
+    h.run();
+    let power = h.state().session.project().unwrap().sheets().nth(1).unwrap().target;
+    click(&mut h, "Power");
+    let id = h.state().views.active.id();
+    let revision = h.state().session.revision();
+    h.state_mut().session.apply(DELETE_SHEET, &json!({"sheet":power.id(),"expected_revision":revision})).unwrap();
+    h.run();
+    assert!(h.state().views.view(id).unwrap().unavailable());
+    let ctx = h.ctx.clone();
+    h.state_mut().run_window_command(&ctx, "view.set_grid", &json!({"view": id.0, "spacing_nm": 635_000, "snap": false})).unwrap();
+    let grid = |h: &Harness<'_, PcbApp>| {
+        let camera = &h.state().views.view(id).unwrap().camera;
+        (camera.snap_nm(), camera.snap_enabled())
+    };
+    assert_eq!(grid(&h), (635_000, false));
+    h.state_mut().session.apply("edit.undo", &Value::Null).unwrap();
+    h.run();
+    assert_eq!(h.state().views.view(id).unwrap().target(), Some(DocumentTarget::Sheet(power)));
+    assert_eq!(grid(&h), (635_000, false), "the sheet came back with the grid chosen while it was gone");
 }
 
 /// Deleting the active sheet externally cannot disable project-wide Save/Save As. A real
@@ -349,10 +438,10 @@ fn off_paper_drawing_keeps_the_theme_background_and_grid() {
     }
 }
 
-/// A catalog drag paints background-filled artwork against its current surface before drop,
-/// both inside and outside paper, without editing the project.
+/// A catalog drag paints background-filled artwork in the shared symbol-body colour before
+/// drop, both inside and outside paper, without editing the project (#732).
 #[test]
-fn catalog_drag_background_follows_paper_before_drop() {
+fn catalog_drag_background_uses_the_symbol_body_before_drop() {
     use pcbcraft_engine::{
         authoring::{Item, Kind, Primitive},
         library_graphics::{Fill, Geometry, Graphic},
@@ -385,10 +474,7 @@ fn catalog_drag_background_follows_paper_before_drop() {
         egui::DragAndDrop::set_payload(&h.ctx, crate::PartDrag { placement: crate::parts_browser::Placement::new(definition.clone()), source });
         let t = pcbcraft_chrome::Tokens::get();
         let [_, max] = before.page().unwrap().corners();
-        for (point, expected) in [
-            (Point { x_nm: 40 * GRID_NM, y_nm: 10 * GRID_NM }, t.schematic_paper),
-            (Point { x_nm: max.x_nm + 8 * GRID_NM, y_nm: 10 * GRID_NM }, t.canvas),
-        ] {
+        for point in [Point { x_nm: 40 * GRID_NM, y_nm: 10 * GRID_NM }, Point { x_nm: max.x_nm + 8 * GRID_NM, y_nm: 10 * GRID_NM }] {
             let canvas = h.get_by_label("Schematic canvas").rect();
             let screen = h.state().views.active.camera.screen(point, canvas);
             assert!(canvas.contains(screen));
@@ -396,8 +482,8 @@ fn catalog_drag_background_follows_paper_before_drop() {
             h.run();
             assert!(
                 h.output().shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Path(path)
-                    if path.closed && path.fill == expected && egui::Rect::from_points(&path.points).contains(screen))),
-                "catalog preview should match its surface before drop: dark={dark}, point={point:?}"
+                    if path.closed && path.fill == t.symbol_body && egui::Rect::from_points(&path.points).contains(screen))),
+                "catalog preview fill should be the symbol body before drop: dark={dark}, point={point:?}"
             );
             assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
         }

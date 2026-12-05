@@ -24,6 +24,35 @@ fn assign(s: &mut Session, symbol: &str, definition: &str, mapping: Value) -> St
     s.inspect()["project"]["board"]["footprints"].as_array().unwrap().last().unwrap()["id"].as_str().unwrap().into()
 }
 
+/// The native SMD pad anchor must be on the finished land, including its authored stroke.
+#[test]
+fn native_smd_polygon_contains_its_anchor() {
+    let mut definition = (*basic_components("resistor-0402").unwrap()).clone();
+    definition.format = POLYGON_PAD_FORMAT.into();
+    let points = [Point { x_nm: 100, y_nm: -200 }, Point { x_nm: 300, y_nm: -200 }, Point { x_nm: 100, y_nm: 200 }];
+    definition.pads[0].shape = PadShape::Polygon { points: points.into(), stroke_nm: 0 };
+    definition.pads[0].corner_radius_nm = 0;
+    let raw = serde_json::to_vec(&definition).unwrap();
+    assert!(read_saved(&raw).is_err());
+    assert!(definition.validate().is_err());
+
+    definition.pads[0].shape = PadShape::Polygon { points: points.into(), stroke_nm: 202 };
+    let raw = write_saved(&definition).unwrap();
+    assert_eq!(*read_saved(&raw).unwrap(), definition);
+
+    definition.assembly_label = Some(AssemblyLabel { rotation: Some(90), ..AssemblyLabel::default() });
+    assert!(write_saved(&definition).is_err(), "a historical polygon footprint cannot store label settings");
+    definition.format = CURRENT_FORMAT.into();
+    assert_eq!(*read_saved(&write_saved(&definition).unwrap()).unwrap(), definition);
+
+    definition.graphics.clear();
+    definition.artwork.clear();
+    definition.pads.truncate(1);
+    definition.pads[0].center = Point { x_nm: 10_000, y_nm: 20_000 };
+    definition.pads[0].rotation = 0;
+    assert_eq!(definition.body_centre(), Point { x_nm: 10_200, y_nm: 20_000 }, "polygon bounds must include the pad's local translation");
+}
+
 /// Isolate footprint codec boundaries from the editor and project integration.
 #[test]
 fn circular_npth_native_codec_is_lazy_and_closed() {
@@ -35,7 +64,11 @@ fn circular_npth_native_codec_is_lazy_and_closed() {
     assert_eq!(legacy_value["format"], "pcbcraft-footprint/1");
     assert!(legacy_value.get("non_plated_holes").is_none());
 
-    definition.non_plated_holes.push(CircularNpth { center: Point { x_nm: MAX_OFFSET_NM, y_nm: -MAX_OFFSET_NM }, diameter_nm: MAX_OFFSET_NM });
+    definition.non_plated_holes.push(CircularNpth {
+        center: Point { x_nm: MAX_OFFSET_NM, y_nm: -MAX_OFFSET_NM },
+        diameter_nm: MAX_OFFSET_NM,
+        machining: Vec::new(),
+    });
     assert_eq!(write_saved(&definition).unwrap_err(), "footprint format does not match its authored hole content");
     definition.format = NPTH_FORMAT.into();
     let bytes = write_saved(&definition).unwrap();
@@ -68,11 +101,11 @@ fn circular_npth_native_codec_is_lazy_and_closed() {
     assert_eq!(write_saved(&definition).unwrap(), legacy);
 }
 
-/// Format 13 round-trips with and without assembly label settings, accepts every earlier hole
+/// Format 21 round-trips with and without assembly label settings, accepts every earlier hole
 /// feature, and refuses malformed settings or settings in an earlier format. Existing footprints
 /// keep their format and bytes.
 #[test]
-fn assembly_label_native_codec_round_trips_format_13() {
+fn assembly_label_native_codec_round_trips_format_21() {
     let mut definition = (*basic_components("resistor-0402").unwrap()).clone();
     let legacy = write_saved(&definition).unwrap();
     assert_eq!(*read_saved(&legacy).unwrap(), definition, "an existing format still reads");
@@ -81,7 +114,7 @@ fn assembly_label_native_codec_round_trips_format_13() {
 
     definition.format = CURRENT_FORMAT.into();
     let bare = write_saved(&definition).unwrap();
-    assert_eq!(*read_saved(&bare).unwrap(), definition, "format 13 without settings round-trips");
+    assert_eq!(*read_saved(&bare).unwrap(), definition, "format 21 without settings round-trips");
     let value: Value = serde_json::from_slice(&bare).unwrap();
     assert!(value.get("assembly_label").is_none(), "omitted settings are not written");
 
@@ -89,7 +122,7 @@ fn assembly_label_native_codec_round_trips_format_13() {
     let label = AssemblyLabel { position: Some(Point { x_nm: 300_000, y_nm: -200_000 }), rotation: Some(90), size: Some(size) };
     definition.assembly_label = Some(label);
     let bytes = write_saved(&definition).unwrap();
-    assert_eq!(*read_saved(&bytes).unwrap(), definition, "format 13 with settings round-trips");
+    assert_eq!(*read_saved(&bytes).unwrap(), definition, "format 21 with settings round-trips");
     let value: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(
         value["assembly_label"],
@@ -121,26 +154,134 @@ fn assembly_label_native_codec_round_trips_format_13() {
     }
     let mut mixed = (*basic_components("resistor-0402").unwrap()).clone();
     mixed.format = MIXED_HOLES_FORMAT.into();
-    mixed.non_plated_holes.push(CircularNpth { center: Point { x_nm: 0, y_nm: 2_000_000 }, diameter_nm: 1_000_000 });
+    mixed.non_plated_holes.push(CircularNpth { center: Point { x_nm: 0, y_nm: 2_000_000 }, diameter_nm: 1_000_000, machining: Vec::new() });
     let saved_mixed = write_saved(&mixed).unwrap();
     let read_mixed = read_saved(&saved_mixed).unwrap();
     assert_eq!(*read_mixed, mixed);
     assert_eq!(write_saved(&read_mixed).unwrap(), saved_mixed);
 
-    for format in [LEGACY_FORMAT, NPTH_FORMAT, SLOT_FORMAT, MIXED_HOLES_FORMAT, ORIENTATION_FORMAT] {
+    for format in [
+        LEGACY_FORMAT,
+        NPTH_FORMAT,
+        SLOT_FORMAT,
+        MIXED_HOLES_FORMAT,
+        ORIENTATION_FORMAT,
+        PADSTACK_FORMAT,
+        LAYER_PADSTACK_FORMAT,
+        POLYGON_PAD_FORMAT,
+        USER_ARTWORK_FORMAT,
+        WINDOWED_PASTE_FORMAT,
+    ] {
         let mut downgraded = value.clone();
         downgraded["format"] = json!(format);
         assert_eq!(
             read_saved(&serde_json::to_vec(&downgraded).unwrap()).unwrap_err(),
-            "assembly label settings require footprint format 13",
+            "assembly label settings require footprint format 21",
             "{format}"
         );
     }
     let mut unknown = value;
     unknown["format"] = json!("pcbcraft-footprint/2");
     assert_eq!(read_saved(&serde_json::to_vec(&unknown).unwrap()).unwrap_err(), "unsupported footprint format pcbcraft-footprint/2");
-    definition.non_plated_holes.push(CircularNpth { center: Point { x_nm: 0, y_nm: 2_000_000 }, diameter_nm: 1_000_000 });
-    assert_eq!(*read_saved(&write_saved(&definition).unwrap()).unwrap(), definition, "format 13 also carries holes");
+    definition.non_plated_holes.push(CircularNpth { center: Point { x_nm: 0, y_nm: 2_000_000 }, diameter_nm: 1_000_000, machining: Vec::new() });
+    assert_eq!(*read_saved(&write_saved(&definition).unwrap()).unwrap(), definition, "format 21 also carries holes");
+    definition.pads[0].pad_stack = Some(Box::new(crate::board::padstack::PadStack {
+        mounting_mask: Some(crate::board::padstack::LayerFeature::Omitted),
+        ..crate::board::padstack::PadStack::default()
+    }));
+    assert_eq!(*read_saved(&write_saved(&definition).unwrap()).unwrap(), definition, "format 21 also carries per-layer pad stacks");
+}
+
+/// The current format also carries separate paste openings, which format 15 requires and the
+/// other historical formats refuse, and it keeps them beside assembly label settings.
+#[test]
+fn current_format_carries_windowed_paste_openings() {
+    use crate::board::padstack::{LandGeometry, OffsetLand, PadStack};
+    let window = |x_nm, y_nm| OffsetLand {
+        geometry: LandGeometry { width_nm: 200_000, height_nm: 200_000, rotation: 0, shape: PadShape::Rectangle, corner_radius_nm: 0 },
+        offset: Point { x_nm, y_nm },
+    };
+    let mut definition = (*basic_components("resistor-0402").unwrap()).clone();
+    definition.format = CURRENT_FORMAT.into();
+    definition.pads[0].pad_stack = Some(Box::new(PadStack {
+        mounting_paste_openings: [(-130_000, -130_000), (130_000, -130_000), (-130_000, 130_000), (130_000, 130_000)]
+            .map(|(x, y)| window(x, y))
+            .into(),
+        ..PadStack::default()
+    }));
+    definition.assembly_label = Some(AssemblyLabel { rotation: Some(90), ..AssemblyLabel::default() });
+    definition.validate().unwrap();
+    let bytes = write_saved(&definition).unwrap();
+    let reopened = read_saved(&bytes).unwrap();
+    assert_eq!(*reopened, definition);
+    assert_eq!(write_saved(&reopened).unwrap(), bytes);
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(value["format"], CURRENT_FORMAT);
+    assert_eq!(value["pads"][0]["pad_stack"]["mounting_paste_openings"].as_array().unwrap().len(), 4);
+    assert_eq!(value["assembly_label"], json!({"rotation": 90}));
+
+    let mut historical = value;
+    historical.as_object_mut().unwrap().remove("assembly_label");
+    historical["format"] = json!(WINDOWED_PASTE_FORMAT);
+    read_saved(&serde_json::to_vec(&historical).unwrap()).unwrap();
+    historical["format"] = json!(USER_ARTWORK_FORMAT);
+    let error = read_saved(&serde_json::to_vec(&historical).unwrap()).unwrap_err();
+    assert!(error.contains("separate paste openings require"), "unexpected error: {error}");
+}
+
+/// The current format also carries the format 14 records, which a format 14 file keeps without
+/// label settings. The body centre counts fabrication-layer shapes, and non-plated slots when the
+/// footprint has no body or pads.
+#[test]
+fn current_format_carries_format_14_records_and_bounds_their_body() {
+    use crate::{
+        board::{
+            slot::MechanicalSlot,
+            user_artwork::{Artwork, LayerRef, LocalSide, TechnicalPurpose},
+        },
+        library_graphics::{Fill, Geometry, Graphic},
+    };
+    let point = |x_nm, y_nm| Point { x_nm, y_nm };
+    let mut definition = (*basic_components("resistor-0402").unwrap()).clone();
+    definition.format = CURRENT_FORMAT.into();
+    definition.graphics.clear();
+    definition.artwork.clear();
+    definition.silkscreen.clear();
+    definition.pads.clear();
+    definition.mechanical_slots.push(MechanicalSlot {
+        center: point(2_000_000, 1_000_000),
+        width_nm: 1_000_000,
+        length_nm: 3_000_000,
+        rotation_mdeg: 0,
+        mounting_mask: false,
+        opposite_mask: false,
+    });
+    assert_eq!(definition.body_centre(), point(2_000_000, 1_000_000), "a slot-only footprint centres on its slot");
+    definition.assembly_label = Some(AssemblyLabel { rotation: Some(90), ..AssemblyLabel::default() });
+    let saved = write_saved(&definition).unwrap();
+    assert_eq!(*read_saved(&saved).unwrap(), definition, "format 21 carries a slot and label settings");
+
+    definition.format = USER_ARTWORK_FORMAT.into();
+    assert_eq!(write_saved(&definition).unwrap_err(), "assembly label settings require footprint format 21");
+    definition.assembly_label = None;
+    assert_eq!(*read_saved(&write_saved(&definition).unwrap()).unwrap(), definition, "format 14 still reads without label settings");
+    definition.format = ORIENTATION_FORMAT.into();
+    assert!(write_saved(&definition).unwrap_err().contains("require pcbcraft-footprint/14 or pcbcraft-footprint/21"));
+
+    definition.format = CURRENT_FORMAT.into();
+    definition.layer_artwork.push(Artwork::Shape {
+        layer: LayerRef::Technical { purpose: TechnicalPurpose::Fabrication, side: LocalSide::Opposite },
+        shape: Graphic {
+            geometry: Geometry::Rectangle { min: point(-6_000_000, -2_000_000), max: point(-2_000_000, 4_000_000) },
+            stroke_nm: 100_000,
+            fill: Fill::None,
+        },
+    });
+    definition.layer_artwork.push(Artwork::Shape {
+        layer: LayerRef::User { id: "guide".into() },
+        shape: Graphic { geometry: Geometry::Line { from: point(50_000_000, 0), to: point(60_000_000, 0) }, stroke_nm: 100_000, fill: Fill::None },
+    });
+    assert_eq!(definition.body_centre(), point(-4_000_000, 1_000_000), "fabrication shapes bound the body; user-layer guides do not");
 }
 
 /// Omitted settings put the label on the body centre: the middle of the fabrication outline, or
@@ -255,11 +396,37 @@ fn rotated_rounded_pads_bound_the_body_by_their_contour() {
     assert!((centre.x_nm - 5_457_107).abs() <= 2, "the rounded corner bounds the body: {centre:?}");
 }
 
-/// Fixture: a footprint authored in the Footprint Editor saves as format 13 even without assembly
-/// label settings, and adding, reopening and resetting the settings keeps format 13. Forking an
-/// existing footprint writes a new format-13 footprint and leaves the original in its own format.
+/// Pads near the ±100 mm coordinate limit can have copper extents whose raw bounding-box centre
+/// lies past ±100 mm; `body_centre()` clamps the default so an explicit custom label stays valid.
 #[test]
-fn new_footprints_save_as_format_13() {
+fn body_centre_clamps_extreme_pad_extents_within_offset_limit() {
+    let mut definition = (*basic_components("resistor-0402").unwrap()).clone();
+    definition.format = CURRENT_FORMAT.into();
+    definition.graphics.clear();
+    definition.artwork.clear();
+    let template =
+        RectPad { width_nm: 200_000, height_nm: 200_000, rotation: 0, shape: PadShape::Rectangle, corner_radius_nm: 0, ..definition.pads[0].clone() };
+    definition.pads = vec![
+        RectPad { number: "1".into(), center: Point { x_nm: 99_000_000, y_nm: -99_000_000 }, ..template.clone() },
+        RectPad {
+            number: "2".into(),
+            center: Point { x_nm: 100_000_000, y_nm: -100_000_000 },
+            width_nm: 10_000_000,
+            height_nm: 10_000_000,
+            ..template
+        },
+    ];
+    definition.validate().unwrap();
+    assert_eq!(definition.body_centre(), Point { x_nm: MAX_OFFSET_NM, y_nm: -MAX_OFFSET_NM });
+    let explicit = AssemblyLabel { position: Some(definition.assembly_label().position), ..AssemblyLabel::default() };
+    assert!(explicit.validate().is_ok());
+}
+
+/// Fixture: a footprint authored in the Footprint Editor saves as format 21 even without assembly
+/// label settings, and adding, reopening and resetting the settings keeps format 21. Forking an
+/// existing footprint writes a new format-21 footprint and leaves the original in its own format.
+#[test]
+fn new_footprints_save_as_format_21() {
     use crate::authoring::{Action, Item, Kind};
     let metadata = |item: &Item, assembly_label: Option<Option<AssemblyLabel>>| Action::Metadata {
         name: item.name.clone(),
@@ -282,9 +449,9 @@ fn new_footprints_save_as_format_13() {
     assert_eq!((reopened.format, reopened.assembly_label), (definition.format.clone(), Some(label)), "reopening keeps the settings");
     editor.execute(editor.revision(), metadata(&editor.snapshot(), Some(None))).unwrap();
     let reset = editor.snapshot().footprint().unwrap();
-    assert_eq!((reset.format.as_str(), reset.assembly_label), (CURRENT_FORMAT, None), "reset keeps format 13");
+    assert_eq!((reset.format.as_str(), reset.assembly_label), (CURRENT_FORMAT, None), "reset keeps format 21");
     let reopened = Item::edit_footprint(&reset).unwrap();
-    assert_eq!(reopened.footprint().unwrap().format, CURRENT_FORMAT, "a reopened footprint keeps format 13");
+    assert_eq!(reopened.footprint().unwrap().format, CURRENT_FORMAT, "a reopened footprint keeps format 21");
     assert_eq!(serde_json::to_value(&reopened).unwrap()["format"], "pcbcraft-library-item/1");
 
     let original = basic_components("resistor-0402").unwrap();
@@ -302,7 +469,7 @@ fn new_footprints_save_as_format_13() {
     let pinned = saved.iter().find(|(path, _)| path.starts_with("library/footprints/") && path.contains(&labelled.id)).unwrap().1;
     let pinned: Value = serde_json::from_slice(pinned).unwrap();
     assert_eq!((pinned["format"].as_str(), &pinned["assembly_label"]), (Some(CURRENT_FORMAT), &json!({"rotation":180})));
-    assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved, "a placed format-13 footprint re-saves unchanged");
+    assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved, "a placed format-21 footprint re-saves unchanged");
 }
 
 /// Load an authored fixture and place its mapped component. Route tests optionally connect
@@ -347,7 +514,7 @@ fn place_mounting_fixture(item: &crate::authoring::Item, connected: bool) -> Ses
 fn mounting_route_fixture(connected: bool) -> Session {
     use crate::authoring::{Action, Item, Kind, Primitive};
     let mut editor = crate::authoring::Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
-    let hole = CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000 };
+    let hole = CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() };
     editor.execute(editor.revision(), Action::Insert { primitive: Primitive::NonPlatedHole { hole } }).unwrap();
     place_mounting_fixture(editor.snapshot().as_ref(), connected)
 }
@@ -393,7 +560,7 @@ fn mounting_route(s: &Session, distance_nm: i64, two_transitions: bool) -> Value
     let layers = copper_layers(s);
     let footprint = board.footprints().next().unwrap();
     let start = footprint.pads.iter().find(|pad| pad.number == "2").unwrap().center;
-    let hole = footprint.non_plated_holes[0];
+    let hole = &footprint.non_plated_holes[0];
     let end = Point { x_nm: hole.center.x_nm + distance_nm, y_nm: hole.center.y_nm };
     let mut points = vec![start, Point { x_nm: start.x_nm, y_nm: -3_000_000 }, Point { x_nm: end.x_nm, y_nm: -3_000_000 }, end];
     let mut changes = vec![json!({"at":3,"layer":layers[1]})];
@@ -470,7 +637,9 @@ fn circular_npth_is_mechanical_through_transform_copy_history_and_reopen() {
         editor
             .execute(
                 editor.revision(),
-                Action::Insert { primitive: Primitive::NonPlatedHole { hole: CircularNpth { center, diameter_nm: 3_200_000 } } },
+                Action::Insert {
+                    primitive: Primitive::NonPlatedHole { hole: CircularNpth { center, diameter_nm: 3_200_000, machining: Vec::new() } },
+                },
             )
             .unwrap();
     }
@@ -483,7 +652,8 @@ fn circular_npth_is_mechanical_through_transform_copy_history_and_reopen() {
     wrong_envelope["format"] = json!("pcbcraft-library-item/1");
     assert_eq!(Item::decode(&serde_json::to_vec(&wrong_envelope).unwrap()).unwrap_err(), "Invalid or oversized native library item.");
     let current = editor.revision();
-    let invalid = Action::Insert { primitive: Primitive::NonPlatedHole { hole: CircularNpth { center: centers[0], diameter_nm: 0 } } };
+    let invalid =
+        Action::Insert { primitive: Primitive::NonPlatedHole { hole: CircularNpth { center: centers[0], diameter_nm: 0, machining: Vec::new() } } };
     for (revision, expected) in [
         (current - 1, "Library document changed; inspect it before editing."),
         (current, "invalid circular non-plated hole count, centre or finished diameter"),
@@ -595,7 +765,7 @@ fn circular_npth_is_mechanical_through_transform_copy_history_and_reopen() {
         pasted.non_plated_holes,
         transformed
             .iter()
-            .map(|hole| CircularNpth { center: Point { x_nm: hole.center.x_nm + 30_000_000, y_nm: hole.center.y_nm + 10_000_000 }, ..*hole })
+            .map(|hole| CircularNpth { center: Point { x_nm: hole.center.x_nm + 30_000_000, y_nm: hole.center.y_nm + 10_000_000 }, ..hole.clone() })
             .collect::<Vec<_>>()
     );
     let bytes = encode_documents(after_copy.clone()).unwrap();
@@ -938,7 +1108,7 @@ fn zone_fill_clears_non_plated_openings_without_electrical_contact() {
     drc::tests::outline(&mut s);
     let v = view(&s);
     let footprint = v.footprints().next().unwrap();
-    let hole = footprint.non_plated_holes[0];
+    let hole = &footprint.non_plated_holes[0];
     let target = v.net_class_target_for_copper(&format!("{}:2", footprint.id)).unwrap().unwrap();
     let bounds = [[-5_000_000, -5_000_000], [25_000_000, -5_000_000], [25_000_000, 35_000_000], [-5_000_000, 35_000_000]]
         .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
@@ -964,4 +1134,23 @@ fn zone_fill_clears_non_plated_openings_without_electrical_contact() {
         assert_eq!(island.region.contains([edge - 10_000, hole.center.y_nm]).unwrap(), Some(false));
         assert_eq!(island.region.contains([edge + 10_000, hole.center.y_nm]).unwrap(), Some(true));
     }
+}
+
+/// The full reference survives a clearance concern at the +0.1 mm Y offset from #613.
+#[test]
+fn reference_preview_warns_without_trimming_the_ink() {
+    use crate::authoring::{Item, Kind};
+    let mut item = Item::new(Kind::Footprint).unwrap();
+    item.reference_font = Some("pcbcraft-technical-1".into());
+    let preview = |item: &Item| item.footprint().unwrap().reference_preview("REF", Default::default(), super::super::DEFAULT_REFERENCE_OFFSET);
+    let (paths, trimmed) = preview(&item);
+    assert!(!paths.is_empty());
+    assert!(!trimmed, "the default offset clears the pads");
+    item.reference_offset = Some(Point { x_nm: 0, y_nm: 100_000 });
+    let (paths, trimmed) = preview(&item);
+    assert!(trimmed, "+0.1 mm Y moves the reference into the clearance");
+    let printed = item.footprint().unwrap().reference_paths("REF", Default::default(), super::super::DEFAULT_REFERENCE_OFFSET);
+    assert_eq!(paths, printed, "fabrication and the preview retain the same strokes");
+    item.reference_offset = Some(Point { x_nm: 0, y_nm: -100_000 });
+    assert!(!preview(&item).1, "moving out of the clearance clears the warning");
 }

@@ -13,10 +13,21 @@ the relevant guide or the map when a new document needs a reading path.
 Before implementing an issue, check its discussion and open PRs, then leave a
 `claimed` comment stating the scope you will work on. Follow the
 [issue claim policy](CONTRIBUTING.md#claim-the-issue-before-starting): the first
-claimant has merge priority, subject to review and verification. Coordinate with
-an existing claimant rather than starting a competing implementation; do not
-treat an unresolved or quiet claim as released without a maintainer's recorded
-decision. Comment on the issue when releasing your own claim.
+claimant has merge priority, subject to review and verification. Coordinate
+with an existing claimant before starting a separate implementation. When a
+claim goes quiet, follow the notice and response periods in the claim policy
+and wait for a maintainer to record the release on the issue before taking
+over. Comment on the issue if you release your own claim.
+
+## Re-review flagged PRs
+
+Only maintainers add `review: needs follow-up`. Before claiming new work,
+check your open PRs for the label. If a maintainer has flagged a PR, re-review
+the latest commit against unresolved review threads and CodeRabbit's review
+summary, including findings outside the diff. Address actionable findings
+within your scope and report anything that still needs a maintainer's decision.
+Summarize the fixes and verification on the PR so a maintainer can clear the
+label once the follow-up is complete.
 
 ## Opening issues
 
@@ -42,9 +53,12 @@ the work. For example, `[Bug]: KiCad import drops schematic paper size` matches
 `bug`, `area: interchange`, and `area: schematic`.
 
 When a PR completes an issue in this repository, use a closing reference such as
-`Fixes #675` in the PR description. The workflow can inherit the issue's area
-labels and an unambiguous classification. Use a plain issue reference for partial
-work, and apply and verify the relevant labels yourself.
+`Fixes #675` in the PR description. For partial work, add a standalone line such
+as `Part of #83` or `Part of #86 and #70` so the issue stays open. The workflow
+inherits area labels from both forms. It keeps an existing classification.
+Otherwise, it uses a title prefix, an unambiguous classification from closing
+references, or one from partial references if the closing references provide
+none. Verify that the labels fit the scope of the PR.
 
 ## License and sources: the rule that can't be undone
 
@@ -59,6 +73,10 @@ The project is MIT OR Apache-2.0, so code can move freely between the Craft apps
 ## How it's built
 
 - One command set: anything a person can do, MCP can do through the same internal commands.
+- When adding or changing an interactive editor control, publish stable live MCP targets for the
+  control and its actionable choices in the same PR. Reuse the shared chrome adapters and verify
+  the workflow through `ui.handles` and named input. When adding an engine command intended for
+  live use, update and verify the live MCP allowlist too.
 - No file surgery: agents never hand-edit project files to get things done.
 - Same controls as KiCad. New ideas go on top of that base, not in place of it. Don't copy KiCad's icons or artwork.
 - Project files stay friendly to Git: a save with no changes gives zero diff, and moving one part changes only that part's lines.

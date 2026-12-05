@@ -64,8 +64,43 @@ impl Cuts {
         self.tree.candidates(bounds, BOUND_RESERVE_NM)
     }
 
+    /// Prefer a local retry for a group whose union the kernel cannot classify.
+    /// If the local retry also fails, preserve the reverse-order whole-zone recovery.
+    pub(super) fn subtract_zone_clearances(&self, stock: Regions, canceled: Option<&AtomicBool>) -> Result<Regions, String> {
+        let Some(bounds) = stock.bounds_nm() else { return Ok(stock) };
+        if let Some(material) = stock.difference_many(&self.shapes) {
+            return Ok(material);
+        }
+        let combined_error = match self.subtract_grouped(stock.clone(), canceled, true) {
+            Ok(material) => return Ok(material),
+            Err(error) if order_dependent_refusal(&error) => error,
+            Err(error) => return Err(error),
+        };
+        self.subtract_individually(stock, self.candidates(bounds), canceled)
+            .map_err(|error| format!("{combined_error}; individual clearance cut: {error}"))
+    }
+
+    /// Subtract the exact cutters in reverse source order. Different intermediate
+    /// boundaries can avoid a kernel refusal without changing the requested difference.
+    fn subtract_individually(&self, mut stock: Regions, indices: Vec<usize>, canceled: Option<&AtomicBool>) -> Result<Regions, String> {
+        for index in indices.into_iter().rev() {
+            check_cancel(canceled)?;
+            stock = clip(&stock, &self.shapes[index], Operation::Difference)?;
+            if stock.is_empty() {
+                break;
+            }
+        }
+        Ok(stock)
+    }
+
     /// Subtraction only needs cutters that can reach this operand's envelope.
     pub(super) fn subtract(&self, stock: Regions, canceled: Option<&AtomicBool>) -> Result<Regions, String> {
+        self.subtract_grouped(stock, canceled, false)
+    }
+
+    /// Group nearby cutters. A zone may cut an uncombinable component separately
+    /// before applying the other components, whose source envelopes are disjoint.
+    fn subtract_grouped(&self, mut stock: Regions, canceled: Option<&AtomicBool>, retry_components: bool) -> Result<Regions, String> {
         let Some(bounds) = stock.bounds_nm() else { return Ok(stock) };
         let candidates = self.candidates(bounds);
         if candidates.is_empty() {
@@ -93,10 +128,22 @@ impl Cuts {
                     break;
                 }
             }
-            let ids = if inside { &mut enclosed } else { &mut boundary };
-            ids.push(groups.len());
-            let shapes: Vec<_> = group.into_iter().map(|i| self.shapes[i].clone()).collect();
-            groups.push(union(&shapes)?);
+            let shapes: Vec<_> = group.iter().map(|&i| self.shapes[i].clone()).collect();
+            match union(&shapes) {
+                Ok(combined) => {
+                    let ids = if inside { &mut enclosed } else { &mut boundary };
+                    ids.push(groups.len());
+                    groups.push(combined);
+                }
+                Err(error) if retry_components && order_dependent_refusal(&error) => {
+                    stock =
+                        self.subtract_individually(stock, group, canceled).map_err(|cause| format!("{error}; individual component cut: {cause}"))?;
+                    if stock.is_empty() {
+                        return Ok(stock);
+                    }
+                }
+                Err(error) => return Err(error),
+            }
         }
         check_cancel(canceled)?;
         if !enclosed.is_empty() {
@@ -123,6 +170,14 @@ impl Cuts {
         }
         subtract_groups(stock, groups, canceled)
     }
+}
+
+/// Restrict the alternate Boolean ordering to the kernel refusals it addresses: a point
+/// the kernel cannot classify, or a result loop left open where a cutter's vertex meets
+/// another boundary (#856). Subtracting the cutters one at a time builds different
+/// intermediate boundaries; other errors are returned unchanged.
+fn order_dependent_refusal(error: &str) -> bool {
+    error.contains("compute_point_parameters: no single nearest point") || error.contains("boundary loop that does not close")
 }
 
 /// Envelopes in separate components cannot influence each other's Boolean operands.
@@ -200,6 +255,11 @@ fn subtract_groups(mut stock: Regions, groups: Vec<Regions>, canceled: Option<&A
 
 /// Keep the original exact Boolean path for small, overlapping, boundary or uncertain cuts.
 fn difference(stock: &Regions, cutters: &[Regions]) -> Result<Regions, String> {
+    if cutters.len() > 1
+        && let Some(result) = stock.difference_many(cutters)
+    {
+        return Ok(result);
+    }
     clip(stock, &union(cutters)?, Operation::Difference)
 }
 
@@ -210,10 +270,10 @@ fn union(regions: &[Regions]) -> Result<Regions, String> {
     }
 }
 
-/// Evaluate a spoke over its local stock. Its overlap with the body is exactly the
-/// spoke's remaining material after subtracting the nearby thermal gaps. At publication
-/// subtract each gap minus the accepted spokes, the same set expression as adding
-/// those spokes back after clearing all gaps.
+/// A spoke reaches the plane if material survives the gaps, stock and foreign cuts.
+/// Subtract accepted raw spokes from the gaps: final zone assembly still clips their
+/// contribution to stock and excludes foreign material. If reordering these Booleans
+/// fails, retry in the original order with clipped spokes.
 pub(super) fn thermal_gaps(
     stock: Option<&Regions>,
     foreign: &Cuts,
@@ -222,24 +282,49 @@ pub(super) fn thermal_gaps(
     canceled: Option<&AtomicBool>,
 ) -> Result<Vec<Regions>, String> {
     let gaps = Cuts::new(gaps);
-    let mut connected = Vec::new();
+    let mut spokes = Vec::new();
     for candidate in candidates {
         check_cancel(canceled)?;
-        let spoke = candidate?;
+        spokes.push(candidate?);
+    }
+
+    let clip_spoke = |spoke: Regions| {
         let clipped = match (stock, spoke.bounds_nm()) {
             (Some(stock), Some(bounds)) if !stock.covers_box(bounds).map_err(|e| e.to_string())? => clip(&spoke, stock, Operation::Intersection)?,
             _ => spoke,
         };
-        let clipped = foreign.subtract(clipped, canceled)?;
-        if !gaps.subtract(clipped.clone(), canceled)?.is_empty() {
-            connected.push(clipped);
+        foreign.subtract(clipped, canceled)
+    };
+    let calculate = |clip_first: bool| {
+        let mut connected = Vec::new();
+        for spoke in &spokes {
+            check_cancel(canceled)?;
+            if clip_first {
+                let clipped = clip_spoke(spoke.clone())?;
+                if !gaps.subtract(clipped.clone(), canceled)?.is_empty() {
+                    connected.push(clipped);
+                }
+            } else {
+                let outside_gaps = gaps.subtract(spoke.clone(), canceled)?;
+                if !outside_gaps.is_empty() && !clip_spoke(outside_gaps)?.is_empty() {
+                    connected.push(spoke.clone());
+                }
+            }
+        }
+        let connected = Cuts::new(connected);
+        gaps.shapes
+            .iter()
+            .map(|gap| {
+                check_cancel(canceled)?;
+                connected.subtract(gap.clone(), canceled)
+            })
+            .collect::<Result<Vec<_>, String>>()
+    };
+    match calculate(false) {
+        Ok(shapes) => Ok(shapes),
+        Err(first) => {
+            check_cancel(canceled)?;
+            calculate(true).map_err(|second| format!("{first}; original thermal clipping order: {second}"))
         }
     }
-    let connected = Cuts::new(connected);
-    let mut shapes = Vec::with_capacity(gaps.shapes.len());
-    for gap in gaps.shapes {
-        check_cancel(canceled)?;
-        shapes.push(connected.subtract(gap, canceled)?);
-    }
-    Ok(shapes)
 }

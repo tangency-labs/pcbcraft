@@ -11,6 +11,13 @@ pub fn button(ui: &mut Ui, label: impl Into<WidgetText>) -> Response {
     response
 }
 
+/// Publish a stable identity alongside the shared button's display label and enabled state.
+pub fn named_button(ui: &mut Ui, enabled: bool, label: impl Into<WidgetText>, handle: impl Into<String>) -> Response {
+    let response = enabled_button(ui, enabled, label);
+    crate::automation::publish(ui, &response, handle);
+    response
+}
+
 /// Compact command action using shared button styling and native small-button sizing.
 pub fn small_button(ui: &mut Ui, label: impl Into<WidgetText>) -> Response {
     let label = label.into();
@@ -34,6 +41,31 @@ pub fn collapsing<R>(
     title: &str,
     default_open: bool,
     open: Option<bool>,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
+    collapsing_control(ui, id, title, default_open, open, None, add)
+}
+
+/// Give a shared disclosure a stable caller-owned name.
+pub fn named_collapsing<R>(
+    ui: &mut Ui,
+    id: impl egui::AsIdSalt,
+    title: &str,
+    default_open: bool,
+    open: Option<bool>,
+    handle: String,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
+    collapsing_control(ui, id, title, default_open, open, Some(handle), add)
+}
+
+fn collapsing_control<R>(
+    ui: &mut Ui,
+    id: impl egui::AsIdSalt,
+    title: &str,
+    default_open: bool,
+    open: Option<bool>,
+    handle: Option<String>,
     add: impl FnOnce(&mut Ui) -> R,
 ) -> Option<R> {
     let id = ui.make_persistent_id(id);
@@ -80,6 +112,9 @@ pub fn collapsing<R>(
     let accessible_action = format!("{logical_verb} {title}");
     let mut arrow_ui = ui.new_child(egui::UiBuilder::new().id_salt(id.with("disclosure")).max_rect(arrow));
     let disclosure = panel_disclosure_button(&mut arrow_ui, arrow, expanded, &accessible_action, &action);
+    if let Some(handle) = handle {
+        crate::automation::publish(&arrow_ui, &disclosure, handle);
+    }
     if response.clicked() || disclosure.clicked() {
         state.toggle(ui);
     }
@@ -105,9 +140,49 @@ fn panel_disclosure_button(ui: &mut Ui, rect: egui::Rect, open: bool, accessible
     response.on_hover_cursor(egui::CursorIcon::PointingHand).backing_on_hover_text(tooltip_label)
 }
 
+/// Shared bounded multiline text input with an accessible label; the caller owns validation.
+pub fn text_area(ui: &mut Ui, label: &str, id: egui::Id, value: &mut String, rows: usize, limit: usize) -> Response {
+    kit::text_area(ui, label, id, value, rows, limit)
+}
+
 /// Render an enabled or disabled command action without changing its command ownership.
 pub fn enabled_button(ui: &mut Ui, enabled: bool, label: impl Into<WidgetText>) -> Response {
     ui.add_enabled_ui(enabled, |ui| button(ui, label)).inner
+}
+
+/// A command button sized to its label and drawn with the toolkit's form styling, so it reads as
+/// a button in a modal body as it does in forms and panels. Disabled buttons stay visible.
+/// `handle` is its stable live MCP target, like [`named_button`]'s.
+pub fn form_button(ui: &mut Ui, enabled: bool, label: &str, handle: impl Into<String>) -> Response {
+    let t = crate::Tokens::get();
+    let text = ui.painter().layout_no_wrap(label.to_owned(), egui::TextStyle::Button.resolve(ui.style()), t.text).size().x;
+    let response = bounded_button(ui, label, label, text.ceil() + 2.0 * t.space_12, enabled);
+    crate::automation::publish(ui, &response, handle);
+    response
+}
+
+/// A square, control-height button filled with `color`, for a "change this colour" action
+/// beside the thing it colours. `label` stays its accessible name and its live MCP handle
+/// (`button:{label}`, as [`bounded_button`] publishes), so it can replace a text button without
+/// changing its automation target. Callers add their own hover text.
+pub fn swatch_button(ui: &mut Ui, enabled: bool, label: &str, color: egui::Color32) -> Response {
+    let t = crate::Tokens::get();
+    let side = t.control_height.min(ui.available_width().max(0.0));
+    let (_, rect) = ui.allocate_space(egui::vec2(side, t.control_height));
+    ui.push_id(label, |ui| {
+        ui.add_enabled_ui(enabled, |ui| {
+            let response = kit::button_at(ui, "swatch", rect, "", Button::Normal);
+            let patch = rect.shrink(t.space_6);
+            let fill = if enabled { color } else { color.gamma_multiply(0.4) };
+            ui.painter().rect_filled(patch, t.space_2 as u8, fill);
+            ui.painter().rect_stroke(patch, t.space_2 as u8, egui::Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+            crate::automation::publish(ui, &response, format!("button:{label}"));
+            response
+        })
+        .inner
+    })
+    .inner
 }
 
 /// Width-bounded command field with full accessible text; long labels truncate visually.
@@ -142,8 +217,14 @@ pub fn action(label: &str, primary: bool) -> impl Widget + '_ {
 
 /// Render a shared checkbox while retaining native change, focus and accessibility responses.
 pub fn checkbox(ui: &mut Ui, value: &mut bool, label: impl AsRef<str>) -> Response {
-    let response = kit::checkbox(ui, label.as_ref(), value);
-    crate::automation::publish(ui, &response, format!("checkbox:{}", label.as_ref()));
+    let label = label.as_ref();
+    named_checkbox(ui, value, label, format!("checkbox:{label}"))
+}
+
+/// Give an otherwise repeated checkbox its caller-owned automation identity.
+pub fn named_checkbox(ui: &mut Ui, value: &mut bool, label: &str, handle: impl Into<String>) -> Response {
+    let response = kit::checkbox(ui, label, value);
+    crate::automation::publish(ui, &response, handle);
     response
 }
 
@@ -151,6 +232,135 @@ pub fn checkbox(ui: &mut Ui, value: &mut bool, label: impl AsRef<str>) -> Respon
 pub fn search(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str, name: &str) -> Response {
     let response = kit::search_field(ui, id, value, hint).accessible_name(name);
     crate::automation::publish(ui, &response, format!("field:{name}"));
+    response
+}
+
+/// The longest text the command search field takes: a command id and its values as JSON.
+pub const COMMAND_SEARCH_LIMIT: usize = 4096;
+
+/// The shared toolkit's open command search field, outlined as an error when `invalid`.
+/// `focus` asks for keyboard focus and moves the caret to the end of the text, so typing
+/// continues text the caller put in the field; the caller sets it once per request.
+pub fn command_search_field(ui: &mut Ui, query: &mut String, invalid: bool, focus: bool) -> Response {
+    let t = solidcraft_theme::Tokens::get();
+    let geometry =
+        kit::SearchFieldGeometry { height: t.control_height + t.space_8, radius: kit::CommandSearch::field_radius(1.0, false), progress: 1.0 };
+    let response =
+        kit::CommandSearch::field(ui, query, invalid, focus, true, geometry, None, COMMAND_SEARCH_LIMIT).accessible_name("Search commands");
+    // A field that has been edited keeps its caret; one never edited starts at the end anyway.
+    if focus && let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), response.id) {
+        let end = egui::text::CCursor::new(query.chars().count());
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
+        state.store(ui.ctx(), response.id);
+    }
+    crate::automation::publish(ui, &response, "field:Search commands");
+    response
+}
+
+/// The window that shows open command search, kept for this frame's ribbons.
+fn command_search_window() -> egui::Id {
+    egui::Id::unique("pcbcraft_command_search_window")
+}
+
+/// The ribbon's Search commands control in the window `ctx` draws now.
+fn command_search_anchor_id(ctx: &egui::Context) -> egui::Id {
+    egui::Id::unique("pcbcraft_command_search_anchor").with(ctx.viewport_id())
+}
+
+/// Say which window shows open command search, `None` when it is closed. Set it once per frame
+/// before the ribbons are drawn: that window's ribbon gives its control's place to the field.
+pub fn set_command_search_window(ctx: &egui::Context, window: Option<egui::ViewportId>) {
+    ctx.data_mut(|data| data.insert_temp(command_search_window(), window));
+}
+
+/// Open command search is shown in the window `ctx` draws now.
+pub fn command_search_open_here(ctx: &egui::Context) -> bool {
+    ctx.data(|data| data.get_temp::<Option<egui::ViewportId>>(command_search_window())).flatten() == Some(ctx.viewport_id())
+}
+
+/// Remember where this window's ribbon put its Search commands control, for the open field.
+pub fn set_command_search_anchor(ctx: &egui::Context, rect: egui::Rect) {
+    let id = command_search_anchor_id(ctx);
+    ctx.data_mut(|data| data.insert_temp(id, rect));
+}
+
+/// Paint the closed Search commands control in `rect` the way the toolkit draws its closed
+/// command search field: an input surface with the magnifier, the hint and the `shortcut` keycap,
+/// or just the magnifier when `rect` is narrower than the hint needs. It is painted rather than
+/// built from the toolkit's field, whose one fixed identity belongs to the open search, so every
+/// window's ribbon can show the control while one of them shows the open field.
+pub(crate) fn paint_command_search_closed(ui: &Ui, rect: egui::Rect, shortcut: &str, hovered: bool) {
+    use egui::{FontId, Rect, pos2, vec2};
+    let t = solidcraft_theme::Tokens::get();
+    let painter = ui.painter();
+    let ink = if hovered { t.form_primary } else { t.control_border };
+    painter.rect(rect, kit::CommandSearch::field_radius(0.0, false), t.input_fill(), t.control_border_stroke(ink), egui::StrokeKind::Inside);
+    let icon = vec2(t.space_16, t.space_16);
+    if rect.width() + 0.5 < kit::CommandSearch::closed_width(ui.ctx(), Some(shortcut)) {
+        kit::icons::paint_icon(painter, Rect::from_center_size(rect.center(), icon), "zoom", 1.0);
+        return;
+    }
+    let left = rect.left() + t.space_4;
+    kit::icons::paint_icon(painter, Rect::from_min_size(pos2(left, rect.center().y - icon.y / 2.0), icon), "zoom", 1.0);
+    let hint = painter.layout_no_wrap(solidcraft_ui_text::tr_label("Search commands").to_owned(), FontId::proportional(t.font_button), t.form_dim);
+    painter.galley(pos2(left + icon.x + t.space_4, rect.center().y - hint.size().y / 2.0), hint, t.form_dim);
+    let cap = painter.layout_no_wrap(shortcut.to_owned(), FontId::monospace(t.font_small), t.form_dim);
+    let size = cap.size() + vec2(t.space_4, t.space_4);
+    let key = Rect::from_min_size(pos2(rect.right() - t.space_4 - size.x, rect.center().y - size.y / 2.0), size);
+    t.container_rect(painter, key, t.radius_xl.saturating_sub(t.space_6 as u8), t.dialog_footer, t.dialog_rule);
+    painter.galley(key.min + vec2(t.space_2, t.space_2), cap, t.form_dim);
+}
+
+/// Open command search, expanded in place from the ribbon's Search commands control: the focused
+/// field takes the control's place and grows to the left, and the results sheet unfolds directly
+/// below it. A window without the control shows it at its top right. `add` fills the sheet and
+/// gets the query as typed this frame; `command_line` picks the footer for a typed
+/// `id {values}` line. Returns whether a click landed outside the field and the sheet.
+pub fn command_search_popup(
+    ctx: &egui::Context,
+    query: &mut String,
+    invalid: bool,
+    focus: bool,
+    command_line: bool,
+    add: impl FnOnce(&mut Ui, &str),
+) -> bool {
+    let t = solidcraft_theme::Tokens::get();
+    let screen = ctx.content_rect().shrink(t.space_8);
+    let id = command_search_anchor_id(ctx);
+    let anchor = ctx
+        .data(|data| data.get_temp::<egui::Rect>(id))
+        .unwrap_or_else(|| egui::Rect::from_min_size(screen.right_top() - egui::vec2(t.space_24, 0.0), egui::vec2(t.space_24, t.space_24)));
+    let width = kit::CommandSearch::width().min(screen.width());
+    let left = (anchor.right() - width).max(screen.left());
+    let height = t.control_height + t.space_8;
+    let top = (anchor.center().y - height / 2.0).max(screen.top());
+    let area = egui::Area::new(egui::Id::unique("pcbcraft_command_search")).order(egui::Order::Foreground).fixed_pos(egui::pos2(left, top)).show(
+        ctx,
+        |ui| {
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing.y = t.space_4;
+            command_search_field(ui, query, invalid, focus);
+            kit::CommandSearch::sheet(ui, width, 1.0, command_line, |ui| add(ui, query));
+        },
+    );
+    area.response.clicked_elsewhere()
+}
+
+/// The results sheet's heading: Commands and how many match.
+pub fn command_search_heading(ui: &mut Ui, count: usize) {
+    kit::CommandSearch::heading(ui, "Commands", count);
+}
+
+/// One command search result in the shared toolkit's search row: the title with the typed text
+/// in bold and the command id below it. A command that needs typed values carries a `{ }` badge.
+pub fn command_search_row(ui: &mut Ui, query: &str, title: &str, id: &str, highlighted: bool, needs_values: bool) -> Response {
+    let mut row = kit::MenuItem::new(id, title, "");
+    row.highlighted = highlighted;
+    row.shortcut = if needs_values { "{ }" } else { "" };
+    let response = row.search_row(ui, query, id, needs_values.then_some(kit::SearchBadge::Kind));
+    // The kit only paints the highlight; selection tells assistive technology which row Enter runs.
+    ui.ctx().accesskit_node_builder(response.id, |node| node.set_selected(highlighted));
+    crate::automation::publish(ui, &response, format!("command:{id}"));
     response
 }
 
@@ -231,7 +441,11 @@ impl Choice {
     pub fn show_ui<R>(self, ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<Option<R>> {
         let width = self.width.unwrap_or(ui.spacing().combo_width).min(ui.available_width().max(0.0));
         let mut inner = None;
-        let draw = |ui: &mut Ui| kit::bounded_dropdown_menu(ui, self.id, &self.selected, width, |ui| inner = Some(add(ui)));
+        let draw = |ui: &mut Ui| {
+            let response = kit::bounded_dropdown_menu(ui, self.id, &self.selected, width, |ui| inner = Some(add(ui)));
+            crate::shell::keep_dropdown_above(ui, &response);
+            response
+        };
         let response = if let Some(label) = &self.label {
             ui.horizontal(|ui| {
                 let label = ui.label(label);
@@ -246,6 +460,12 @@ impl Choice {
         }
         egui::InnerResponse { inner, response }
     }
+}
+
+/// One-line form warning with the toolkit's shared warning glyph and colour, so the icon and
+/// the words carry the message together. `key` names the line for scenario tests.
+pub fn warning(ui: &mut Ui, key: &str, label: &str) -> Response {
+    kit::check_status_line(ui, key, label, kit::CheckStatus::Warning)
 }
 
 /// Determinate operation progress using the pinned toolkit's accessible meter and tokens.

@@ -1,0 +1,489 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:pcbcraft:schema:footprint:15",
+  "title": "PCBcraft footprint definition with windowed paste openings",
+  "description": "The format 14 vocabulary plus separate paste openings on a pad face. A format 15 definition has at least one pad with a paste opening list; other definitions keep their earlier format.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "format": {
+      "const": "pcbcraft-footprint/15"
+    },
+    "library": {
+      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/library"
+    },
+    "id": {
+      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/id"
+    },
+    "revision": {
+      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/revision"
+    },
+    "name": {
+      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/name"
+    },
+    "license": {
+      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/license"
+    },
+    "source": {
+      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/source"
+    },
+    "non_plated_holes": {
+      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/non_plated_holes"
+    },
+    "graphics": {
+      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/graphics"
+    },
+    "artwork": {
+      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/artwork"
+    },
+    "silkscreen": {
+      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/silkscreen"
+    },
+    "reference": {
+      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/reference"
+    },
+    "reference_offset": {
+      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/reference_offset"
+    },
+    "orientation": {
+      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/orientation"
+    },
+    "pads": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 1024,
+      "items": {
+        "$ref": "#/$defs/pad"
+      },
+      "contains": {
+        "$ref": "#/$defs/windowed_pad"
+      }
+    },
+    "user_layers": {
+      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/user_layers"
+    },
+    "layer_artwork": {
+      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/layer_artwork"
+    },
+    "outline_cutouts": {
+      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/outline_cutouts"
+    },
+    "outline_segments": {
+      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/outline_segments"
+    },
+    "mechanical_slots": {
+      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/mechanical_slots"
+    },
+    "fields": {
+      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/fields"
+    },
+    "process": {
+      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/process"
+    },
+    "assets": {
+      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/assets"
+    },
+    "imported_body_models": {
+      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/imported_body_models"
+    },
+    "reference_images": {
+      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/reference_images"
+    },
+    "net_ties": {
+      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/net_ties"
+    },
+    "jumper_groups": {
+      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/jumper_groups"
+    },
+    "rule_areas": {
+      "$ref": "urn:pcbcraft:schema:footprint:14#/properties/rule_areas"
+    }
+  },
+  "required": [
+    "format",
+    "library",
+    "id",
+    "revision",
+    "name",
+    "license",
+    "source",
+    "pads",
+    "graphics"
+  ],
+  "dependentRequired": {
+    "reference_offset": [
+      "reference"
+    ],
+    "reference_images": [
+      "assets"
+    ]
+  },
+  "$defs": {
+    "pad": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "number",
+        "center",
+        "width_nm",
+        "height_nm",
+        "rotation",
+        "shape",
+        "copper"
+      ],
+      "properties": {
+        "number": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/terminal_id"
+        },
+        "center": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"
+        },
+        "width_nm": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/size"
+        },
+        "height_nm": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/size"
+        },
+        "rotation": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/rotation"
+        },
+        "shape": {
+          "$ref": "urn:pcbcraft:schema:footprint:14#/$defs/pad_shape"
+        },
+        "copper": {
+          "enum": [
+            "component_side",
+            "all_copper"
+          ]
+        },
+        "corner_radius_nm": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 50000000
+        },
+        "drill_nm": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/size"
+        },
+        "pad_stack": {
+          "$ref": "#/$defs/pad_stack"
+        },
+        "machining": {
+          "$ref": "urn:pcbcraft:schema:footprint:14#/$defs/machining_operations"
+        },
+        "plated_slot": {
+          "$ref": "urn:pcbcraft:schema:footprint:5#/$defs/slotted_pad/properties/plated_slot"
+        },
+        "opposite_copper": {
+          "$ref": "urn:pcbcraft:schema:footprint:14#/$defs/land"
+        },
+        "process": {
+          "$ref": "urn:pcbcraft:schema:footprint:14#/$defs/process"
+        }
+      },
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "drill_nm",
+              "plated_slot"
+            ]
+          }
+        },
+        {
+          "if": {
+            "anyOf": [
+              {
+                "required": [
+                  "drill_nm"
+                ]
+              },
+              {
+                "required": [
+                  "plated_slot"
+                ]
+              }
+            ]
+          },
+          "then": {
+            "properties": {
+              "copper": {
+                "const": "all_copper"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "machining"
+            ]
+          },
+          "then": {
+            "required": [
+              "drill_nm"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "shape": {
+                "const": "rounded_rectangle"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "corner_radius_nm"
+            ],
+            "properties": {
+              "corner_radius_nm": {
+                "minimum": 1
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "corner_radius_nm": {
+                "const": 0
+              }
+            }
+          }
+        },
+        {
+          "not": {
+            "required": [
+              "pad_stack",
+              "opposite_copper"
+            ]
+          }
+        },
+        {
+          "description": "A component-side pad has no opposite-face copper land, so only a pad on all copper layers can list opposite-face paste openings.",
+          "if": {
+            "required": [
+              "pad_stack"
+            ],
+            "properties": {
+              "pad_stack": {
+                "required": [
+                  "opposite_paste_openings"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "copper": {
+                "const": "all_copper"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "pad_stack": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [],
+      "properties": {
+        "copper": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "layer",
+              "feature"
+            ],
+            "properties": {
+              "layer": {
+                "$ref": "urn:pcbcraft:schema:footprint:10#/$defs/selector"
+              },
+              "feature": {
+                "$ref": "urn:pcbcraft:schema:footprint:14#/$defs/feature"
+              }
+            }
+          }
+        },
+        "mounting_mask": {
+          "$ref": "urn:pcbcraft:schema:footprint:14#/$defs/feature"
+        },
+        "mounting_paste": {
+          "$ref": "urn:pcbcraft:schema:footprint:14#/$defs/feature"
+        },
+        "opposite_mask": {
+          "$ref": "urn:pcbcraft:schema:footprint:14#/$defs/feature"
+        },
+        "opposite_paste": {
+          "$ref": "urn:pcbcraft:schema:footprint:14#/$defs/feature"
+        },
+        "mounting_paste_openings": {
+          "$ref": "#/$defs/paste_openings"
+        },
+        "opposite_paste_openings": {
+          "$ref": "#/$defs/paste_openings"
+        }
+      },
+      "minProperties": 1,
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "mounting_paste",
+              "mounting_paste_openings"
+            ]
+          }
+        },
+        {
+          "not": {
+            "required": [
+              "opposite_paste",
+              "opposite_paste_openings"
+            ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "mounting_paste_openings"
+            ]
+          },
+          "then": {
+            "properties": {
+              "copper": {
+                "not": {
+                  "contains": {
+                    "required": [
+                      "layer",
+                      "feature"
+                    ],
+                    "properties": {
+                      "layer": {
+                        "required": [
+                          "side"
+                        ],
+                        "properties": {
+                          "side": {
+                            "const": "mounting"
+                          }
+                        }
+                      },
+                      "feature": {
+                        "required": [
+                          "kind"
+                        ],
+                        "properties": {
+                          "kind": {
+                            "const": "omitted"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "opposite_paste_openings"
+            ]
+          },
+          "then": {
+            "properties": {
+              "copper": {
+                "not": {
+                  "contains": {
+                    "required": [
+                      "layer",
+                      "feature"
+                    ],
+                    "properties": {
+                      "layer": {
+                        "required": [
+                          "side"
+                        ],
+                        "properties": {
+                          "side": {
+                            "const": "opposite"
+                          }
+                        }
+                      },
+                      "feature": {
+                        "required": [
+                          "kind"
+                        ],
+                        "properties": {
+                          "kind": {
+                            "const": "omitted"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "windowed_pad": {
+      "description": "A pad whose stack lists separate paste openings on at least one face.",
+      "required": [
+        "pad_stack"
+      ],
+      "properties": {
+        "pad_stack": {
+          "anyOf": [
+            {
+              "required": [
+                "mounting_paste_openings"
+              ]
+            },
+            {
+              "required": [
+                "opposite_paste_openings"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "paste_openings": {
+      "description": "Two or more separate paste openings on one face, offset from the pad centre. The engine also requires each to lie on the face's convex copper land without overlapping or touching another.",
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 64,
+      "items": {
+        "allOf": [
+          {
+            "$ref": "urn:pcbcraft:schema:footprint:14#/$defs/offset_land"
+          },
+          {
+            "properties": {
+              "geometry": {
+                "properties": {
+                  "shape": {
+                    "enum": [
+                      "rectangle",
+                      "rounded_rectangle",
+                      "circle",
+                      "oval"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        ]
+      }
+    }
+  }
+}

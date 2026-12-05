@@ -83,6 +83,10 @@ pub enum ToolIcon {
     Delete,
     Nets,
     Fit,
+    /// Original magnifier glyphs: a plus, a minus, or the framed object for Zoom to selection.
+    ZoomIn,
+    ZoomOut,
+    ZoomSelection,
     /// Dots for the drawing-grid visibility control.
     Grid,
     Browser,
@@ -145,6 +149,7 @@ pub struct TreeResponse {
     pub response: Response,
     pub clicked: bool,
     /// An editable layer swatch has a separate button; this never activates the row.
+    pub icon: Option<Response>,
     pub icon_clicked: bool,
     pub fold: bool,
 }
@@ -301,6 +306,9 @@ pub struct Workspaces<'a> {
     pub entries: &'a [Workspace<'a>],
     pub footer: &'a str,
     pub native_windows: bool,
+    /// The key that opens command search. `Some` puts the compact Search commands control at
+    /// the right end of the ribbon's tab row, showing this key; `None` leaves it out.
+    pub search: Option<egui::KeyboardShortcut>,
 }
 
 /// How a chosen workspace is presented; document state remains owned by the application.
@@ -323,6 +331,8 @@ pub struct WorkspacePick {
 pub struct RibbonResponse {
     pub workspace: Option<WorkspacePick>,
     pub quick: Option<usize>,
+    /// The Search commands control was clicked; the host opens command search.
+    pub search: bool,
     /// Paint slot the host completes with the current pane grids after drawing the workspace.
     pub background: Option<RibbonBackground>,
 }
@@ -352,8 +362,9 @@ impl RibbonBackground {
 /// index of the one shown; clicking another tab selects it. `add` draws the actions of the tab
 /// shown, whose index it receives, including a tab clicked this frame. The workspace tile yields
 /// space to longer tab lists at narrow widths; actions scroll with a gutter below the captions.
-/// Narrow headers tighten and wrap tabs; quick controls yield when space runs out and on View,
-/// which holds their full controls. Extra header rows reserve space above the action strip.
+/// Narrow headers tighten and wrap tabs. Search commands sits at the right end of the tab row, with the quick
+/// controls beside it; when tabs leave too little room, both move to a row of their own, so
+/// neither is ever hidden. Extra header rows reserve space above the action strip.
 ///
 /// The workspace tile returns a workspace/placement request. Picking the current row closes
 /// the picker; the split and window icons within its card create another view.
@@ -408,6 +419,11 @@ pub fn ribbon_with_controls(
 ) -> RibbonResponse {
     let RibbonLayout { workspaces, quick, pinned_fields, controls_label } = layout;
     let t = Tokens::get();
+    // Search and the quick controls share the tab row's right end; they always keep the room of
+    // a compact search and every quick control, wrapping onto their own row when tabs take it.
+    let search_shortcut = workspaces.search.map(|shortcut| ui.ctx().format_shortcut(&shortcut));
+    let quick_width = quick.len() as f32 * (t.space_24 + ui.spacing().item_spacing.x);
+    let trailing_min = quick_width + if search_shortcut.is_some() { solidcraft_ui_kit::CommandSearch::compact_width(t.space_24) } else { 0.0 };
     let wide = ui.available_width() >= 600.0;
     let tab_gap = if wide { t.space_6 } else { t.space_2 };
     let tab_padding = if wide { t.space_8 } else { t.space_4 };
@@ -416,7 +432,8 @@ pub fn ribbon_with_controls(
         .map(|title| {
             ui.painter().layout_no_wrap((*title).to_owned(), FontId::proportional(t.font_body), t.text).size().x + 2.0 * tab_padding + tab_gap
         })
-        .sum::<f32>();
+        .sum::<f32>()
+        + trailing_min;
     let tab_room = (ui.available_width() - if wide { WORKSPACE_WIDTH + t.space_8 * 5.0 } else { t.space_8 * 4.0 }).max(1.0);
     let extra_tab_rows = (tab_width / tab_room).ceil().max(1.0) - 1.0;
     let field_width = t.control_height * 6.0;
@@ -445,6 +462,7 @@ pub fn ribbon_with_controls(
         .show(ui, |ui| {
             let mut picked = None;
             let mut quick_pick = None;
+            let mut searched = false;
             ui.horizontal_top(|ui| {
                 let spacing = ui.spacing().item_spacing;
                 if compact_shell {
@@ -466,6 +484,7 @@ pub fn ribbon_with_controls(
                             ui.painter()
                                 .add(Shape::line(vec![c + vec2(-3.0, -1.5), c + vec2(0.0, 1.5), c + vec2(3.0, -1.5)], Stroke::new(1.0, t.text_dim)));
                             tile.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Choose workspace"));
+                            crate::automation::publish(ui, &tile, "toolbar:workspace");
                             picked = picker(ui, &tile, workspaces, !was_open);
                         }
                         ui.spacing_mut().item_spacing.y = 1.0;
@@ -479,10 +498,14 @@ pub fn ribbon_with_controls(
                             if wide {
                                 crate::controls::enabled_button(ui, false, "+").on_disabled_hover_text("Ribbon customization is not available yet.");
                             }
+                            if ui.available_width() < trailing_min {
+                                ui.end_row();
+                            }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let show_quick = tabs.get(*tab) != Some(&"View")
-                                    && ui.available_width() >= quick.len() as f32 * (t.space_24 + ui.spacing().item_spacing.x);
-                                for (index, tool) in quick.iter().enumerate().rev().filter(|_| show_quick) {
+                                if let Some(shortcut) = &search_shortcut {
+                                    searched = ribbon_search(ui, shortcut, quick_width);
+                                }
+                                for (index, tool) in quick.iter().enumerate().rev() {
                                     let (_, rect) = ui.allocate_space(vec2(t.space_24, t.space_24));
                                     let response = crate::controls::glyph_target_with_hover(
                                         ui,
@@ -496,6 +519,7 @@ pub fn ribbon_with_controls(
                                     response.widget_info(|| {
                                         WidgetInfo::selected(Role::Button, tool.enabled && ui.is_enabled(), tool.active, tool.description)
                                     });
+                                    crate::automation::publish_enabled(ui, &response, format!("toolbar:quick:{}", tool.description), tool.enabled);
                                     paint_icon(ui.painter(), tool.icon, rect.center(), t.space_16, t, tool.enabled);
                                     if response.clicked() {
                                         quick_pick = Some(index);
@@ -515,10 +539,11 @@ pub fn ribbon_with_controls(
                         let mut command_ui = ui
                             .new_child(egui::UiBuilder::new().id_salt("ribbon_command_host").max_rect(commands).layout(Layout::top_down(Align::Min)));
                         command_ui.set_clip_rect(ui.clip_rect().intersect(commands));
-                        ScrollArea::horizontal().id_salt("ribbon_actions").auto_shrink([false, true]).show(&mut command_ui, |ui| {
+                        let actions = ScrollArea::horizontal().id_salt("ribbon_actions").auto_shrink([false, true]).show(&mut command_ui, |ui| {
                             describe_scroll_viewport(ui);
                             ui.horizontal_top(|ui| add(ui, RibbonSection::Commands(*tab)));
                         });
+                        crate::automation::region(&command_ui, "toolbar:commands", actions.inner_rect, true);
                         if pinned_fields > 0 {
                             let controls = if side_controls {
                                 ui.painter().vline(commands.right() + t.space_6, row.top()..=row.bottom(), Stroke::new(1.0, t.border));
@@ -581,10 +606,11 @@ pub fn ribbon_with_controls(
                         // One divider between the joined workspace tile and command card.
                         paint_dividers(ui.painter(), rect, Dividers { right: true, ..Dividers::default() });
                     }
+                    crate::automation::publish(&workspace_ui, &tile, "toolbar:workspace");
                     picked = picker(ui, &tile, workspaces, !was_open);
                 }
             });
-            (picked, quick_pick)
+            (picked, quick_pick, searched)
         });
     if compact_shell {
         // The joined ribbon's only outline is its edge against the canvas.
@@ -593,8 +619,31 @@ pub fn ribbon_with_controls(
     RibbonResponse {
         workspace: panel.inner.0,
         quick: panel.inner.1,
+        search: panel.inner.2,
         background: Some(RibbonBackground { area: panel.response.rect, painter, shape: background }),
     }
+}
+
+/// Draw the compact Search commands control at the ribbon's right end, showing `shortcut`. It
+/// shows its hint where the row has room for it beside `reserved` (the quick controls), else just
+/// the magnifier. While command search is open in this window the control leaves its place empty
+/// for the expanded field ([`crate::controls::command_search_popup`]). Returns a click on it.
+fn ribbon_search(ui: &mut Ui, shortcut: &str, reserved: f32) -> bool {
+    use solidcraft_ui_kit::CommandSearch;
+    let t = Tokens::get();
+    let full = CommandSearch::closed_width(ui.ctx(), Some(shortcut));
+    let width = if ui.available_width() >= full + reserved { full } else { CommandSearch::compact_width(t.space_24) };
+    let (_, rect) = ui.allocate_space(vec2(width, t.space_24));
+    crate::controls::set_command_search_anchor(ui.ctx(), rect);
+    if crate::controls::command_search_open_here(ui.ctx()) {
+        return false;
+    }
+    let enabled = ui.is_enabled();
+    let response = ui.interact(rect, ui.scope_id().with("ribbon_search"), Sense::click()).on_hover_text(format!("Search commands ({shortcut})"));
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, "Search commands"));
+    crate::controls::paint_command_search_closed(ui, rect, shortcut, enabled && (response.hovered() || response.has_focus()));
+    crate::automation::publish(ui, &response, "toolbar:search");
+    response.clicked()
 }
 
 /// Draw the workspace tile: the accent rule, icon, workspace name and a "Workspace" caption with
@@ -695,6 +744,8 @@ fn picker_rows(ui: &mut Ui, workspaces: Workspaces<'_>, width: f32, height: f32,
     ScrollArea::vertical().id_salt("workspace_rows").max_height((height - 116.0).max(60.0)).show(ui, |ui| {
         for (index, entry) in workspaces.entries.iter().enumerate() {
             let (response, actions) = workspace_row(ui, entry, width, workspaces.native_windows);
+            let scope = format!("toolbar:workspace:{}", entry.id);
+            crate::automation::publish_enabled(ui, &response, &scope, entry.tabs.is_some());
             if entry.tabs.is_some() && response.clicked() {
                 if !entry.current {
                     picked = Some(WorkspacePick { index, placement: Placement::Here });
@@ -704,6 +755,12 @@ fn picker_rows(ui: &mut Ui, workspaces: Workspaces<'_>, width: f32, height: f32,
             if entry.tabs.is_some() {
                 choices.push((WorkspacePick { index, placement: Placement::Here }, response));
                 for (placement, button) in actions {
+                    let key = match placement {
+                        Placement::Here => "here",
+                        Placement::Beside => "beside",
+                        Placement::Window => "window",
+                    };
+                    crate::automation::publish(ui, &button, format!("{scope}:{key}"));
                     if button.clicked() {
                         picked = Some(WorkspacePick { index, placement });
                         ui.close();
@@ -862,6 +919,15 @@ fn ribbon_tab(ui: &mut Ui, title: &str, selected: bool, wide: bool) -> Response 
 /// part right of the arrow highlights when the row is selected. The kit draws the disclosure,
 /// while the row owns the PCBcraft glyph and any independent layer color target.
 pub fn tree_row(ui: &mut Ui, id: egui::Id, row: &TreeRow<'_>) -> TreeResponse {
+    tree_row_control(ui, id, row, None)
+}
+
+/// Publish the row and its independent disclosure under a host-scoped name.
+pub fn named_tree_row(ui: &mut Ui, id: egui::Id, row: &TreeRow<'_>, handle: String) -> TreeResponse {
+    tree_row_control(ui, id, row, Some(handle))
+}
+
+fn tree_row_control(ui: &mut Ui, id: egui::Id, row: &TreeRow<'_>, handle: Option<String>) -> TreeResponse {
     let t = Tokens::get();
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), TREE_ROW_HEIGHT), Sense::hover());
     let left = rect.left() + row.depth as f32 * TREE_INDENT;
@@ -902,13 +968,17 @@ pub fn tree_row(ui: &mut Ui, id: egui::Id, row: &TreeRow<'_>) -> TreeResponse {
         let galley = elided(p, row.label, font, t.text, (body.right() - t.space_6 - x).max(0.0));
         p.galley(pos2(x, cy - galley.size().y / 2.0), galley, t.text);
     }
+    if let Some(handle) = handle {
+        if let Some(disclosure) = &fold {
+            crate::automation::publish(ui, disclosure, format!("{handle}:fold"));
+        }
+        crate::automation::publish(ui, &response, handle);
+    }
     let fold_clicked = fold.is_some_and(|fold| fold.clicked());
     let response = if row.tip.is_empty() { response } else { response.on_hover_text(row.tip) };
     let icon_clicked = icon_response.as_ref().is_some_and(|response| response.clicked());
-    if let Some(icon) = icon_response {
-        icon.on_hover_text(format!("Change color for layer {}", row.label));
-    }
-    TreeResponse { clicked: response.clicked() && !fold_clicked && !icon_clicked, icon_clicked, fold: fold_clicked, response }
+    let icon = icon_response.map(|icon| icon.on_hover_text(format!("Change color for layer {}", row.label)));
+    TreeResponse { clicked: response.clicked() && !fold_clicked && !icon_clicked, icon, icon_clicked, fold: fold_clicked, response }
 }
 
 /// Lay out one line of text no wider than `width`, ending in an ellipsis when it is cut short.
@@ -1111,6 +1181,7 @@ pub fn ribbon_group_with_popups(
     }
     if let Some(group) = output.groups.first() {
         let response = &group.label_response;
+        crate::automation::publish(ui, response, format!("toolbar:{title}:menu"));
         response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), format!("{title} menu")));
         egui::Popup::menu(response).frame(crate::menu::frame()).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
             ui.set_min_width(t.control_height * 7.0);
@@ -1119,7 +1190,8 @@ pub fn ribbon_group_with_popups(
                 if index == tools.len() && index > 0 {
                     ui.separator();
                 }
-                let mut item = crate::MenuItem::new(tool.label).tool_icon(tool.icon).shortcut(tool.shortcut).enabled(tool.enabled);
+                let handle = format!("toolbar:{title}:menu:{}", tool.label);
+                let mut item = crate::MenuItem::new(tool.label).named(&handle).tool_icon(tool.icon).shortcut(tool.shortcut).enabled(tool.enabled);
                 if let Some(kind) = tool.menu_check {
                     item = item.with_check(kind, tool.active);
                 }
@@ -1140,17 +1212,31 @@ pub fn layer_choice<T: Copy + PartialEq>(ui: &mut Ui, label: &str, value: &mut T
     let selected = options.iter().find(|(option, _, _)| option == value);
     let selected_name = selected.map_or("Layer", |(_, name, _)| *name);
     let mut response = solidcraft_ui_kit::bounded_dropdown_menu(ui, label, "", ui.available_width(), |ui| {
+        // The toolkit caps the popup at the trigger width; widen it to the longest row, within the
+        // viewport, so a long authored name is not cut in the open list.
+        let longest = options.iter().map(|(_, name, _)| ui.painter().layout_job(layer_choice_label(ui, name)).size().x).fold(0.0_f32, f32::max);
+        let room = (ui.ctx().content_rect().width() - Tokens::get().space_24 * 2.0).max(0.0);
+        let row_width = (longest + ui.spacing().button_padding.x * 2.0).min(room);
+        if row_width > ui.max_rect().width() {
+            ui.set_max_width(row_width);
+            ui.set_min_width(row_width);
+        }
+        describe_scroll_viewport(ui);
         for (option, name, color) in options {
             let text = layer_choice_label(ui, name);
-            let response = ui.selectable_value(value, *option, text);
+            let response = ui.selectable_value(value, *option, text).on_hover_text(*name);
             layer_choice_patch(ui, response.rect, *color);
         }
     });
+    crate::shell::keep_dropdown_above(ui, &response);
     let t = Tokens::get();
     let text_rect = response.rect.shrink2(ui.spacing().button_padding);
     let mut text = layer_choice_label(ui, selected_name);
     text.wrap.max_width = (text_rect.width() - t.space_24).max(0.0);
     text.wrap.max_rows = 1;
+    // Elide within a word too: a one-word name wider than the field ("Bottom") would otherwise
+    // wrap whole onto the cut-off second row and leave the visible row empty.
+    text.wrap.break_anywhere = true;
     let galley = ui.painter().layout_job(text);
     ui.painter().with_clip_rect(text_rect).galley(pos2(text_rect.left(), text_rect.center().y - galley.size().y / 2.0), galley, t.text);
     if let Some((_, _, color)) = selected {
@@ -1191,8 +1277,21 @@ fn layer_choice_patch(ui: &Ui, rect: Rect, color: Color32) {
 /// Compact fields place the caption above the control for a wrapping persistent settings row.
 /// The caption uses the rendered control's center, including any host-imposed size constraints.
 pub fn ribbon_field(ui: &mut Ui, title: &str, compact: bool, add: impl FnOnce(&mut Ui) -> Response) -> Response {
+    ribbon_field_with_extra_width(ui, title, compact, 0.0, add)
+}
+
+/// A [`ribbon_field`] widened by `extra_controls` control heights, for a field whose control
+/// shares its slot with a companion button or shows long names, such as the active layer
+/// picker beside its **Color…** button. Negative values are treated as zero.
+pub fn ribbon_field_with_extra_width(
+    ui: &mut Ui,
+    title: &str,
+    compact: bool,
+    extra_controls: f32,
+    add: impl FnOnce(&mut Ui) -> Response,
+) -> Response {
     let t = Tokens::get();
-    let width = t.control_height * if compact { 5.5 } else { 6.0 };
+    let width = t.control_height * (if compact { 5.5 } else { 6.0 } + extra_controls.max(0.0));
     let height =
         if compact { t.control_height + t.font_small + t.space_8 } else { RIBBON_TOOL_HEIGHT + RIBBON_CAPTION_GAP + t.font_small + t.space_4 };
     let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
@@ -1313,8 +1412,9 @@ fn docked_card(ui: &mut Ui, panel: Panel, title: &str, bottom_clearance: f32, cl
 /// canvas and below popups, so it takes its own clicks and wheel input. Returns the card's
 /// rectangle and whether the header was clicked, which should toggle `collapsed`. Inherits
 /// the host's enabled state, including when a project dialog lives in another native window.
-pub fn floating_card(ui: &Ui, id: &'static str, title: &str, area: Rect, collapsed: bool, add: impl FnOnce(&mut Ui)) -> (Rect, bool) {
-    floating_card_with_id(ui, egui::Id::unique(id), title, area, collapsed, add)
+pub fn named_floating_card(ui: &Ui, id: egui::Id, title: &str, area: Rect, collapsed: bool, header: &str, add: impl FnOnce(&mut Ui)) -> (Rect, bool) {
+    let width = (area.width() * 0.4).min(260.0);
+    floating_card_body(ui, id, title, area, collapsed, false, width, Some(header), add)
 }
 
 /// Render a floating card with an explicit host identity, allowing independent native windows.
@@ -1365,6 +1465,22 @@ pub fn floating_card_width(
     width: f32,
     add: impl FnOnce(&mut Ui),
 ) -> (Rect, bool) {
+    floating_card_body(ui, id, title, area, collapsed, right, width, None, add)
+}
+
+/// Share the layout and collapse response between ordinary and named floating cards.
+#[allow(clippy::too_many_arguments)]
+fn floating_card_body(
+    ui: &Ui,
+    id: egui::Id,
+    title: &str,
+    area: Rect,
+    collapsed: bool,
+    right: bool,
+    width: f32,
+    header: Option<&str>,
+    add: impl FnOnce(&mut Ui),
+) -> (Rect, bool) {
     let t = Tokens::get();
     let compact = PanelStyle::compact(ui.ctx());
     let gap = edge_gap(ui.ctx());
@@ -1389,12 +1505,15 @@ pub fn floating_card_width(
             let card = frame.show(ui, |ui| {
                 ui.set_width(width - margins.x);
                 ui.spacing_mut().item_spacing.y = t.space_2;
-                let toggle = card_header(ui, title, collapsed).clicked();
+                let response = card_header(ui, title, collapsed);
+                if let Some(header) = header {
+                    crate::automation::publish(ui, &response, header);
+                }
                 if !collapsed && body_height > 0.0 {
                     ui.separator();
                     ScrollArea::vertical().max_height(body_height).min_scrolled_height(0.0).auto_shrink([false, true]).show(ui, add);
                 }
-                toggle
+                response.clicked()
             });
             if compact {
                 paint_dividers(ui.painter(), card.response.rect, Dividers::edge_card(card.response.rect, area, right));
@@ -1695,6 +1814,18 @@ pub(crate) fn paint_icon(p: &egui::Painter, icon: ToolIcon, center: Pos2, size: 
             for y in [17.0, 32.0, 47.0] {
                 p.circle_filled(at(13.0, y), 4.0 * size / 64.0, accent);
                 line(&[(25.0, y), (54.0, y)], stroke(4.0, ink));
+            }
+        }
+        ToolIcon::ZoomIn | ToolIcon::ZoomOut | ToolIcon::ZoomSelection => {
+            p.circle_stroke(at(27.0, 27.0), 17.0 * size / 64.0, stroke(4.5, ink));
+            line(&[(40.0, 40.0), (55.0, 55.0)], stroke(5.6, ink));
+            if icon == ToolIcon::ZoomSelection {
+                p.rect_filled(Rect::from_min_max(at(20.0, 20.0), at(34.0, 34.0)), (2.0 * size / 64.0) as u8, accent);
+            } else {
+                line(&[(19.0, 27.0), (35.0, 27.0)], stroke(4.0, accent));
+                if icon == ToolIcon::ZoomIn {
+                    line(&[(27.0, 19.0), (27.0, 35.0)], stroke(4.0, accent));
+                }
             }
         }
         ToolIcon::Fit => {
