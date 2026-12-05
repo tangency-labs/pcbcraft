@@ -5,12 +5,24 @@
 `list_commands` returns full command descriptors, including titles, summaries
 and parameter schemas, as its first text part. Use `detail: false` for a
 compact list of command IDs, opening summary sentences and window scopes.
+In a headless session, a command its scope refuses also carries
+`"allowed": false`, and `allowed_only: true` leaves those commands out; see
+[read-only sessions](headless-mcp.md).
 The built-in Assistant requests the compact list to stay within its tool
 output limit and uses `describe_command` to get an individual command's full
 descriptor. Builds from before the `detail` option was added reject that
 argument, so omit it when requesting full descriptors from those builds. A
-second text part, also given as the result's `structuredContent`, reads
-`{"command_api_version": 1, "catalog_revision": "<64 hex digits>", "capabilities": ["command_api", "error_codes", "version_check", "deprecation_warnings"]}`.
+second text part reads
+`{"command_api_version": 1, "catalog_revision": "<64 hex digits>", "capabilities": ["command_api", "error_codes", "version_check", "deprecation_warnings"]}`,
+plus `scope` in a headless session. The result's `structuredContent` holds the
+same fields and the listed commands under `commands`, so a client that reads
+only `structuredContent` gets the same list as the first text part. Both lists
+honor `filter`, `detail`, and `allowed_only`. The `catalog_revision` covers the
+unfiltered catalog. A headless `describe_command`
+likewise returns `{"command": <descriptor>, "scope": "edit"}` as
+`structuredContent`; its first text part is the descriptor and its second
+`{"scope": "edit"}`. A live editor's `describe_command` returns the descriptor
+as text only.
 These are three separate things:
 
 - `command_api_version` is one number for the whole public command contract,
@@ -153,8 +165,9 @@ Marking a deprecation changes discovery and its catalog revision, not the
 command contract snapshot or the API version.
 
 A successful call that uses something deprecated still returns its ordinary
-result as the first MCP text part. A second text part, also given as
-`structuredContent`, carries `{"warnings": [...]}`. Each entry has `code`
+result as the first MCP text part. A second text part carries
+`{"warnings": [...]}`, and `structuredContent` carries
+`{"result": <the result>, "warnings": [...]}`. Each entry has `code`
 (`deprecated`), `command`, `parameter` (`null` for a whole command), `since`,
 `replacement` and a human-readable `message`. Passing a deprecated parameter
 explicitly counts as use even when its value is `null` and the command accepts
@@ -207,6 +220,13 @@ edit reports `stale_revision`; a malformed revision is `invalid_params`. The rea
 query keeps its existing `stale` plan outcome for otherwise valid requests. The
 part and library document revisions that some window commands take are reported
 as `unavailable` when stale, for now.
+
+The project `revision` that results report and `expected_revision` checks is local
+to one session: a counter that advances with that session's edits and project
+lifecycle steps such as opening and closing a project. It is not saved with the
+project and never goes back, so two sessions can report different revisions for
+the same saved file. Use it only to order edits within one
+session; it does not identify a saved project version across sessions.
 At direct command and live control dispatch, catalog validation treats omitted
 or null parameters as an empty map; required keys still apply. Other non-object
 parameter values reaching that validation are `invalid_params`. At the outer

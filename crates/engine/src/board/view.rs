@@ -165,6 +165,9 @@ pub struct ResolvedPadStack {
     aperture_copper: Vec<(Uuid, PadLand)>,
     /// Index order is front mask, back mask, front paste, back paste.
     apertures: [Option<Option<PadLand>>; 4],
+    /// Separate windowed paste openings on the front and back faces. A nonempty face also
+    /// stores an explicitly empty single paste aperture so nothing derives one from copper.
+    paste_openings: [Vec<PadLand>; 2],
     aperture_error: Option<&'static str>,
 }
 
@@ -188,12 +191,13 @@ impl ResolvedPadStack {
             *id = layer(*id);
             move_land(land);
         }
-        for land in self.apertures.iter_mut().flatten().flatten() {
+        for land in self.apertures.iter_mut().flatten().flatten().chain(self.paste_openings.iter_mut().flatten()) {
             move_land(land);
         }
         if flip {
             self.apertures.swap(0, 1);
             self.apertures.swap(2, 3);
+            self.paste_openings.swap(0, 1);
         }
     }
 }
@@ -305,6 +309,13 @@ impl PadView {
     pub fn aperture_override(&self, side: Side, paste: bool) -> Option<Option<PadLand>> {
         let index = usize::from(side == Side::Back) + usize::from(paste) * 2;
         self.stack.as_ref()?.apertures[index].clone()
+    }
+
+    /// Separate paste openings on one board face, in board coordinates. Empty unless the pad
+    /// authors a windowed pattern for that face; [`Self::aperture_override`] then reports an
+    /// explicitly empty single paste opening on the same face.
+    pub fn paste_openings(&self, side: Side) -> &[PadLand] {
+        self.stack.as_ref().map_or(&[], |stack| &stack.paste_openings[usize::from(side == Side::Back)])
     }
 
     /// Resolve the plotted opening on this mask face, including authored suppression.
@@ -497,11 +508,12 @@ impl<'a> BoardView<'a> {
     }
 
     /// Clone an existing setup or build a disposable initial draft with the requested copper
-    /// count and retained drawing-layer IDs. New IDs may fail to allocate; no document changes.
+    /// count and retained technical-layer IDs, including the virtual Board Outline's. New IDs may
+    /// fail to allocate; no document changes.
     pub fn setup_draft(self, copper_layers: u64) -> Result<super::setup::BoardSetup, crate::CommandError> {
         match self.setup() {
             Some(setup) => Ok(setup.clone()),
-            None => super::setup::BoardSetup::initial(&self.project.board, copper_layers),
+            None => super::setup::BoardSetup::initial(self, copper_layers),
         }
     }
 
@@ -536,6 +548,20 @@ impl<'a> BoardView<'a> {
     /// Return the exact definition pinned by a canonical placement, independently of its schematic assignment.
     pub fn footprint_definition(self, id: &str) -> Option<&'a super::definition::FootprintDefinition> {
         self.project.board.definition_for(self.placement(id)?)
+    }
+
+    /// Resolved UTF-8 bytes of artwork text and visible positioned fields on installed layers.
+    /// Unknown and unresolved placements contribute zero. This does not project any paths.
+    pub fn footprint_artwork_text_bytes(self, id: &str) -> usize {
+        let Some(footprint) = self.placement(id) else { return 0 };
+        let Some(definition) = self.project.board.definition_for(footprint) else { return 0 };
+        if definition.layer_artwork.is_empty() && definition.fields.is_empty() {
+            return 0;
+        }
+        let Some(reference) = footprint.reference_on(self.project) else { return 0 };
+        let value = footprint.display_value(self.project);
+        let resolve = user_artwork_layers(self.project, footprint, definition);
+        super::user_artwork::text_bytes(&definition.layer_artwork, &definition.fields, (reference, &value), |layer| resolve(layer).is_some())
     }
 
     /// Resolve canonical selected IDs in their set order, omitting unknown or unresolved IDs.
@@ -619,26 +645,9 @@ impl<'a> BoardView<'a> {
         placements.filter_map(move |footprint| {
             #[cfg(test)]
             super::PLACEMENT_GEOMETRY_VISITS.set(super::PLACEMENT_GEOMETRY_VISITS.get() + 1);
-            let component = self.project.components.get(&footprint.component);
-            let historical = self.project.board.baseline.as_ref().and_then(|baseline| baseline.components.get(&footprint.component));
-            let reference = footprint
-                .board_reference
-                .as_deref()
-                .or_else(|| component.map(|component| component.reference()))
-                .or_else(|| historical.map(|component| component.reference.as_str()))?;
+            let reference = footprint.reference_on(self.project)?;
             let definition = self.project.board.definition_for(footprint);
-            let value =
-                component.map(|component| component.display_value()).or_else(|| historical.map(|part| part.display_value())).unwrap_or_else(|| {
-                    definition
-                        .map_or("", |definition| {
-                            definition
-                                .fields
-                                .iter()
-                                .find(|field| field.role == super::user_artwork::FieldRole::Value)
-                                .map_or(definition.name.as_str(), |field| field.value.as_str())
-                        })
-                        .into()
-                });
+            let value = footprint.display_value(self.project);
             let pins = footprint.terminals_by_pad();
             let jumpers =
                 definition.filter(|definition| !definition.jumper_groups.is_empty() && self.has_accepted_connectivity()).and_then(|definition| {
@@ -912,7 +921,26 @@ fn attach_pad_copper(placed: &mut FootprintView<'_>) -> Result<(), String> {
     Ok(())
 }
 
-/// Project documentation paths using the same footprint transform as all other local artwork.
+/// Resolve board-visible documentation layers and technical sides against the installed stack.
+fn user_artwork_layers<'a>(
+    project: &'a Project,
+    footprint: &super::Footprint,
+    definition: &'a super::definition::FootprintDefinition,
+) -> impl Fn(&super::user_artwork::LayerRef) -> Option<Uuid> + use<'a> {
+    let layers: std::collections::BTreeMap<_, _> = definition
+        .user_layers
+        .iter()
+        .filter(|layer| layer.visibility == super::user_artwork::Visibility::Board)
+        .filter_map(|layer| super::user_artwork::bound_layer(project, layer).map(|id| (layer.id.as_str(), id)))
+        .collect();
+    let installed = project.board.setup.as_ref().map(|setup| setup.layers()).unwrap_or_default();
+    let bottom = footprint.bottom;
+    move |layer| match layer {
+        super::user_artwork::LayerRef::User { id } => layers.get(id.as_str()).copied(),
+        _ => layer.sided_layer(installed, bottom),
+    }
+}
+
 /// Project owned paths to physical layers and retain their source ownership.
 fn user_graphics(
     project: &Project,
@@ -922,17 +950,7 @@ fn user_graphics(
     value: &str,
 ) -> Vec<UserGraphicView> {
     let Some(definition) = definition else { return Vec::new() };
-    let layers: std::collections::BTreeMap<_, _> = definition
-        .user_layers
-        .iter()
-        .filter(|layer| layer.visibility == super::user_artwork::Visibility::Board)
-        .filter_map(|layer| super::user_artwork::bound_layer(project, layer).map(|id| (layer.id.as_str(), id)))
-        .collect();
-    let installed = project.board.setup.as_ref().map(|setup| setup.layers()).unwrap_or_default();
-    let resolve = |layer: &super::user_artwork::LayerRef| match layer {
-        super::user_artwork::LayerRef::User { id } => layers.get(id.as_str()).copied(),
-        _ => layer.sided_layer(installed, footprint.bottom),
-    };
+    let resolve = user_artwork_layers(project, footprint, definition);
     let mut graphics: Vec<_> =
         super::user_artwork::paths(&definition.layer_artwork, &definition.fields, Some((reference, value)), |layer| resolve(layer).is_some())
             .filter_map(|(local_layer, path)| {
@@ -1083,9 +1101,17 @@ pub(super) fn resolve_pad_stack(
         }
         resolved.apertures = [&stack.mounting_mask, &stack.opposite_mask, &stack.mounting_paste, &stack.opposite_paste]
             .map(|feature| feature.as_ref().map(|feature| feature.place_on(pad.center, footprint)));
+        for (index, mounting) in [true, false].into_iter().enumerate() {
+            let openings = stack.paste_openings(mounting);
+            if !openings.is_empty() {
+                resolved.apertures[2 + index] = Some(None);
+                resolved.paste_openings[index] = openings.iter().filter_map(|land| land.place_on(pad.center, footprint)).collect();
+            }
+        }
         if footprint.bottom {
             resolved.apertures.swap(0, 1);
             resolved.apertures.swap(2, 3);
+            resolved.paste_openings.swap(0, 1);
         }
         return Some(resolved);
     }

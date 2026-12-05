@@ -19,6 +19,12 @@ impl ProjectFiles {
         self.job.as_ref().is_some_and(|job| matches!(job.operation, "open" | "import_kicad"))
     }
 
+    /// The `file.operation.id` of the running open or import that [`Self::abandon`] would
+    /// release, or `None` when no job runs or the running job is a save.
+    pub(crate) fn abandonable_operation(&self) -> Option<u64> {
+        self.abandonable().then_some(self.completed + 1)
+    }
+
     /// Stop waiting for the running open or import and return the notice to show. Its receiver moves to
     /// the stalled list, so a late result is never adopted; the current project and history are
     /// unchanged. Inspection reports the job `abandoned`. Refused for saves.
