@@ -578,10 +578,14 @@ fn class_routing_queries_and_commits_have_live_headless_parity() {
     assert!(call_editor(&mut live, &json!({"method":"engine.execute","params":edit})).is_err());
     assert!(Arc::ptr_eq(&project, &live.session.snapshot().unwrap()));
     live.blocked = false;
-    assert_eq!(
-        call_editor(&mut live, &json!({"method":"engine.execute","params":edit})).unwrap(),
-        headless.call("engine.execute", edit.clone()).unwrap()
-    );
+    // Each session draws its own track ID; the replies otherwise match.
+    let mut live_reply = call_editor(&mut live, &json!({"method":"engine.execute","params":edit})).unwrap();
+    let mut headless_reply = headless.call("engine.execute", edit.clone()).unwrap();
+    for reply in [&mut live_reply, &mut headless_reply] {
+        assert_eq!(reply["track_ids"].as_array().map(Vec::len), Some(1), "{reply}");
+        reply["track_ids"] = Value::Null;
+    }
+    assert_eq!(live_reply, headless_reply);
     assert!(call_editor(&mut live, &json!({"method":"engine.execute","params":edit})).is_err());
     assert!(headless.call("engine.execute", edit).is_err());
     assert!(live.session.project().unwrap().board_view(board).unwrap().tracks().iter().all(|track| track.width_nm == 500000));
@@ -631,8 +635,14 @@ fn zone_commands_share_live_and_headless_authority() {
     assert!(call_editor(&mut editor, &json!({"method":"engine.execute","params":add})).is_err());
     assert!(Arc::ptr_eq(&snapshot, &editor.session.snapshot().unwrap()));
     editor.blocked = false;
-    let result = call_editor(&mut editor, &json!({"method":"engine.execute","params":add})).unwrap();
-    assert_eq!(result, headless.call("engine.execute", add.clone()).unwrap());
+    // Each session draws its own zone ID; the replies otherwise match.
+    let mut result = call_editor(&mut editor, &json!({"method":"engine.execute","params":add})).unwrap();
+    let mut headless_result = headless.call("engine.execute", add.clone()).unwrap();
+    for reply in [&mut result, &mut headless_result] {
+        assert!(reply["zone_id"].is_string(), "{reply}");
+        reply["zone_id"] = Value::Null;
+    }
+    assert_eq!(result, headless_result);
     assert!(headless.call("engine.execute", add.clone()).is_err());
     assert!(call_editor(&mut editor, &json!({"method":"engine.execute","params":add})).is_err());
     let live_id = editor.session.project().unwrap().boards().next().unwrap().zones()[0].id;
