@@ -7,7 +7,8 @@ cause remove the cliff without changing the fill?
 ## Fixture
 
 `grid-32.pc` and `grid-33.pc` were written by
-`cargo run -p pcbcraft-engine --example zone_fill_grid_fixture -- DIR K` using
+`cargo run -p pcbcraft-engine --example zone_fill_grid_fixture -- DIR K`, which
+writes `DIR/zone-fill.pc` (renamed here), using
 shared commands only: three resistors whose pads carry the zone's net, a two-layer
 board, one front-copper zone, and `K` horizontal plus `K` vertical unconnected
 0.25 mm tracks at 1 mm pitch inside the zone. The fill keeps `(K - 1)²` small
