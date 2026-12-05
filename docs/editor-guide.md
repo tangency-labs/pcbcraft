@@ -557,10 +557,9 @@ The attributes beside placement record population and output/simulation exclusio
 Board
 exclusion prevents new placement. With reviewed board updates enabled, excluding
 an existing placement stages its removal for Apply; otherwise remove its footprint before excluding
-its component. BOM and simulation flags are retained intent for their future consumers.
-**Exclude from pick-and-place files** records omission from assembly position exports
-(reference, coordinates, orientation and board side); PCBcraft retains the flag,
-but does not yet generate those files.
+its component. **Exclude from BOM** and **Exclude from pick-and-place files** leave the part
+out of the [BOM or the placement file](manufacturing/bom-and-placement.md) only; the
+simulation flag is retained intent for a future consumer.
 
 **Reset changes** discards the compact draft, and **Cancel** discards the
 expanded draft. Attached wires follow coordinate changes through the same contact
@@ -647,6 +646,9 @@ or an edit made elsewhere since the preview is refused with the reason, and noth
 A footprint takes the catalog's default pin mapping, or matching terminal and pad numbers.
 The table reads `part.inspect_fields` and edits through `part.set_fields`, the
 [part commands](automation/part-commands.md) agents use.
+
+**Analyze → Reports → BOM** saves the Base [BOM and placement files](manufacturing/bom-and-placement.md)
+of the board as one ZIP. The same button is in the PCB Layout Analyze tab.
 
 ## Project Browser and sheets
 
@@ -805,7 +807,7 @@ The PCB ribbon separates **Layout**, **Draw**, **Analyze**, **Manufacture**,
 **Libraries** and **View**. Layout contains footprint placement, Route, clipboard,
 Modify and board setup/synchronization. Alignment and distribution are available
 in the Modify menu. Draw contains Line and Rectangle, which use the active layer.
-Analyze contains checks, measurement and cross-probing; Manufacture contains
+Analyze contains checks, measurement, cross-probing and the BOM report; Manufacture contains
 fabrication outputs; Libraries contains library editors and sources; View contains
 panels, navigation, Flip view and window layout.
 
