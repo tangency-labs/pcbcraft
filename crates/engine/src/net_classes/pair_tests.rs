@@ -396,7 +396,7 @@ fn clearance_to_schema_and_runtime_agree_on_keys_and_bounds() {
         let Some(map) = entries.as_object() else {
             return false;
         };
-        map.len() <= MAX_CLASSES - 1 && map.iter().all(|(key, value)| canonical_non_nil_uuid(key) && schema_integer_in_range(value))
+        map.len() < MAX_CLASSES && map.iter().all(|(key, value)| canonical_non_nil_uuid(key) && schema_integer_in_range(value))
     };
 
     let valid_id = Uuid::parse_str("01234567-89ab-4cde-8fab-0123456789ab").unwrap();
