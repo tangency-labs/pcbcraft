@@ -4320,12 +4320,13 @@ mod tests {
             let _ = take_board_record_writes();
             let done = check.step(&snapshot, 1).unwrap();
             assert!(take_board_record_writes() <= 1);
-            steps += 1;
-            assert_progress(check.progress(&snapshot), steps, &mut previous_total, final_total);
             if done {
                 break;
             }
+            steps += 1;
+            assert_progress(check.progress(&snapshot), steps, &mut previous_total, final_total);
         }
+        assert_eq!(check.progress(&snapshot), (final_total, final_total));
         assert_eq!(steps, final_total);
         assert_eq!(check.byte_count(), saved.len());
     }

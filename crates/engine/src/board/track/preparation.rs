@@ -1071,9 +1071,10 @@ impl CopperEditJob {
                     return Ok(false);
                 }
                 let source = &self.context.source;
-                let needs_relations = self.candidate.as_ref().is_some_and(|candidate| {
-                    relation_islands_needed(self.capturing_review, self.relation_stage, &source.snapshot, candidate)
-                });
+                let needs_relations = self
+                    .candidate
+                    .as_ref()
+                    .is_some_and(|candidate| relation_islands_needed(self.capturing_review, self.relation_stage, &source.snapshot, candidate));
                 let candidate = self.candidate.take();
                 let mut class_rules = None;
                 if let (Some(project), Some(lands), Some(builder), Some((copper, members))) =
