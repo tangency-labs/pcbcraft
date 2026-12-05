@@ -270,7 +270,8 @@ Optional parameters:
 - `layer`: one copper layer UUID of that board. Other layers are refused.
   Tracks, arcs and zones must be on the layer and pads must have copper on it.
   Through vias span every layer and are always included. A footprint is
-  included when one of its pads is.
+  included when the box around its pads' copper on that layer meets the
+  rectangle, so a region between two of its pads still lists it.
 - `kinds`: a nonempty list from `footprints`, `pads`, `tracks`, `arcs`, `vias`
   and `zones`. Omit it for all of them.
 - `limit`: at most this many records per page, 1 to 1000, default 200.
