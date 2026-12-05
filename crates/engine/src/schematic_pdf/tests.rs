@@ -849,6 +849,8 @@ fn sheet_text_is_drawn_at_its_anchor_height_and_rotation() {
 /// The extracted text of the one page an export of a single sheet writes.
 fn objects_text(bytes: &[u8]) -> String {
     extract(&objects(bytes), 3)
+}
+
 /// Follow page font references to self-contained Type 3 subsets. Each code has an embedded
 /// drawing program and a Unicode mapping, with no need for a reader's installed fonts.
 fn embedded_fonts(objects: &[&str], page: usize) -> Vec<usize> {
