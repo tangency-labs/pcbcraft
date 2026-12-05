@@ -1481,7 +1481,7 @@ fn build_periodic_bay_comb(m_bays: usize, widen_boundary: bool) -> (Session, Uui
     let mut boundary_ids = Vec::with_capacity(m_bays + 1);
     for j in 0..=total_rungs {
         let x = ac.x_nm - (j as i64) * pitch;
-        if j % 4 == 0 {
+        if j.is_multiple_of(4) {
             let width_nm = if widen_boundary { w * 2 } else { w };
             let locked = !widen_boundary;
             boundary_ids.push(push_track(at(x, spine_y), at(x, rail_y), width_nm, locked));
@@ -1502,7 +1502,7 @@ fn build_periodic_bay_comb(m_bays: usize, widen_boundary: bool) -> (Session, Uui
     // spine drops boundary `4k+4` to degree 2, merging bay `k+1`'s spine with the protected
     // boundary rung so no dangling stub is created; thus for even `m_bays`, exactly `m_bays / 2`
     // bay spines peel (`(m_bays / 2) * 4 + (3 * m_bays) * 2 = 8 * m_bays` tracks total).
-    debug_assert_eq!(m_bays % 2, 0);
+    debug_assert!(m_bays.is_multiple_of(2));
     let expected_removed = 8 * m_bays;
     (s, front, rail_pts, boundary_ids, expected_removed)
 }
@@ -1585,7 +1585,7 @@ fn build_alternating_rung_comb(k_rungs: usize) -> (Session, Uuid, Vec<Point>, Uu
     let bridge_id = push_track(at(ac.x_nm, spine_y), at(ac.x_nm, rail_y));
     for j in 1..=k_rungs {
         let x = ac.x_nm - (j as i64) * pitch;
-        let dx = if j % 2 == 1 { 250_000 } else { (100_000 + (j as i64) * 50).min(150_000) };
+        let dx = if !j.is_multiple_of(2) { 250_000 } else { (100_000 + (j as i64) * 50).min(150_000) };
         let elbow = at(x + dx, spine_y - 350_000);
         push_track(at(x, spine_y), elbow);
         push_track(elbow, at(x, rail_y));
@@ -1998,13 +1998,13 @@ fn general_peeling_matches_reference_greedy_removal_order() {
         for j in 1..=rungs {
             let x0 = ac.x_nm - ((j - 1) as i64) * pitch;
             let x1 = ac.x_nm - (j as i64) * pitch;
-            let locked = (next_u64() % 11) == 0;
-            let width_nm = if !locked && (next_u64() % 13) == 0 { w * 2 } else { w };
+            let locked = next_u64().is_multiple_of(11);
+            let width_nm = if !locked && next_u64().is_multiple_of(13) { w * 2 } else { w };
             push_track(at(x0, spine_y), at(x1, spine_y), width_nm, locked);
 
-            if j < rungs && (next_u64() % 5) == 0 {
+            if j < rungs && next_u64().is_multiple_of(5) {
                 let vid = Uuid::from_u128(0x0000_0000_0000_4000_8000_0002_0000_0000 | ((seed as u128) << 8) | (j as u128));
-                let v_locked = (next_u64() % 2) == 0;
+                let v_locked = next_u64().is_multiple_of(2);
                 board_data.vias.push(Via {
                     id: vid,
                     net_assignment: None,
@@ -2021,8 +2021,8 @@ fn general_peeling_matches_reference_greedy_removal_order() {
         for j in 0..=rungs {
             let x = ac.x_nm - (j as i64) * pitch;
             let mode = next_u64() % 4;
-            let locked = j > 0 && (next_u64() % 9) == 0;
-            let width_nm = if !locked && j > 0 && (next_u64() % 11) == 0 { w * 2 } else { w };
+            let locked = j > 0 && next_u64().is_multiple_of(9);
+            let width_nm = if !locked && j > 0 && next_u64().is_multiple_of(11) { w * 2 } else { w };
             if mode == 0 || j == 0 {
                 push_track(at(x, spine_y), at(x, rail_y), width_nm, locked);
             } else {
