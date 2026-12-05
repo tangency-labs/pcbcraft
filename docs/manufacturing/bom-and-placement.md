@@ -38,7 +38,8 @@ is the assigned package's name; a placed part with no package assignment, as in 
 older project, shows its placed footprint's name instead. Custom field columns are matched and sorted
 without regard to case and use the first spelling met in reference order; a
 custom field named like a fixed column, such as `Manufacturer`, is headed
-`Manufacturer (custom field)`. An empty cell means the part has no such value.
+`Manufacturer (custom field)`. An empty cell means the part has no such value. A BOM that would need more than
+4,194,304 custom field cells (parts times distinct custom field names) is refused.
 
 The grouped BOM has `References`, the same columns from `Value` through the custom
 fields, and `Quantity`. Parts share a row only when all those cells are equal, so
@@ -58,8 +59,9 @@ counterclockwise. Assembly profiles are not applied.
 
 Files are UTF-8 without a byte-order mark, with CRLF line ends. A cell that holds a
 comma, a double quote or a line break is quoted, and its quotes are doubled (RFC 4180).
-Rows are in natural reference order, so `R2` comes before `R10` and `R1A` sits
-between `R1` and `R2`. A cell that starts
+Rows are in natural reference order: every number in a reference compares as a
+number, so `R2` comes before `R10`, `R1A` sits between `R1` and `R2`, and `R1A2`
+comes before `R1A10`. A cell that starts
 with `=`, `+`, `-`, `@`, a tab or a carriage return gets a leading single quote, so a
 spreadsheet shows it as text instead of running it as a formula (CWE-1236): an
 authored value `=1+1` is written `'=1+1`. A plain decimal number, such as the
@@ -67,8 +69,9 @@ coordinate `-5.0000` or `-.5`, keeps its sign and is not prefixed.
 
 ## When the export is refused
 
-The BOM and the board must describe the same parts. While the board still has a
-part that was removed from the schematic or excluded from the board, a placed
+The BOM and the board must describe the same parts. While Update PCB still has a
+part to remove because it was removed from the schematic or excluded from the board,
+placed or not, a placed
 part whose package or pad map was changed in the schematic, or an unplaced part
 assigned a package other than the one Update PCB last accepted, the export is refused
 with the references and nothing is saved. Apply **Update PCB**, then export again.

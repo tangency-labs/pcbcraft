@@ -64,7 +64,7 @@ impl Session {
         let project = view.project();
         unsynchronized(project)?;
         let stem = file_part(&project.name);
-        let files = Tables::new(project, origin).files(&stem);
+        let files = Tables::new(project, origin)?.files(&stem);
         Ok((origin, files))
     }
 }
@@ -88,7 +88,12 @@ fn unsynchronized(project: &Project) -> Result<(), CommandError> {
             _ => package.push(reference),
         }
     }
-    // An assigned but unplaced part has no footprint to compare; its baseline says what is pending.
+    // An accepted but unplaced part has no footprint to compare; its baseline says what is pending.
+    for (id, accepted) in project.board.baseline.iter().flat_map(|baseline| &baseline.components) {
+        if !project.board.by_component.contains_key(id) && !project.component_is_board_eligible(*id) {
+            removed.push(accepted.reference.as_str());
+        }
+    }
     for assignment in assignments.values() {
         if !project.board.by_component.contains_key(&assignment.component) && assignment.pending_update(project) {
             package.push(project.components.get(&assignment.component).map_or("?", PartInstance::reference));
@@ -110,6 +115,19 @@ fn unsynchronized(project: &Project) -> Result<(), CommandError> {
     Err(CommandError::Unavailable(format!(
         "The board does not match the schematic: {}. Apply Update PCB, then export the BOM and placement files again.",
         reasons.join("; ")
+    )))
+}
+
+/// The most custom-field cells one BOM may hold: 2048 parts with 2048 distinct custom fields.
+const MAX_CUSTOM_CELLS: usize = 1 << 22;
+
+/// Refuse a BOM whose custom columns would need more cells than any real one, before allocating.
+fn custom_cell_budget(parts: usize, columns: usize) -> Result<(), CommandError> {
+    if parts.saturating_mul(columns) <= MAX_CUSTOM_CELLS {
+        return Ok(());
+    }
+    Err(CommandError::Unavailable(format!(
+        "The BOM would have {columns} custom field columns for {parts} parts, more than {MAX_CUSTOM_CELLS} cells. Use fewer distinct custom field names."
     )))
 }
 
@@ -138,7 +156,7 @@ struct Tables<'a> {
 }
 
 impl<'a> Tables<'a> {
-    fn new(project: &'a Project, origin: Resolved) -> Self {
+    fn new(project: &'a Project, origin: Resolved) -> Result<Self, CommandError> {
         let mut parts: Vec<_> = project.components.values().filter(|part| !part.metadata.attributes.exclude_from_board).collect();
         parts.sort_by(|a, b| reference_order(a.reference(), b.reference()).then(a.ordinal.cmp(&b.ordinal)));
         let mut custom = BTreeMap::new();
@@ -149,6 +167,7 @@ impl<'a> Tables<'a> {
                 }
             }
         }
+        custom_cell_budget(parts.len(), custom.len())?;
         // Mark a custom header as in the component table until no fixed or earlier header is
         // written the same, comparing the cells as written (after the formula guard).
         let mut headers: BTreeSet<_> = FIXED.iter().map(|fixed| fixed.to_lowercase()).collect();
@@ -174,7 +193,7 @@ impl<'a> Tables<'a> {
                 project.board.definition_for(footprint).map_or_else(|| footprint.definition.clone(), |definition| definition.name.clone())
             });
         }
-        Self { origin, parts, custom, placed, footprints }
+        Ok(Self { origin, parts, custom, placed, footprints })
     }
 
     fn files(&self, stem: &str) -> Vec<Output> {
@@ -310,16 +329,33 @@ fn is_number(text: &str) -> bool {
     whole.len() + fraction.len() > 0 && whole.bytes().chain(fraction.bytes()).all(|byte| byte.is_ascii_digit())
 }
 
-/// Order references by their letter prefix, then by their first number, then by any suffix, so
-/// R2 precedes R10 and R1A falls between R1 and R2.
+/// Order references naturally: digit runs compare as numbers and text runs as text, in order, so
+/// R2 precedes R10, R1A falls between R1 and R2, and R1A2 precedes R1A10.
 fn reference_order(a: &str, b: &str) -> Ordering {
-    fn split(text: &str) -> (&str, &str, &str) {
-        let (prefix, rest) = text.split_at(text.find(|c: char| c.is_ascii_digit()).unwrap_or(text.len()));
-        let (number, suffix) = rest.split_at(rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len()));
-        (prefix, number.trim_start_matches('0'), suffix)
+    fn runs(mut rest: &str) -> impl Iterator<Item = &str> {
+        std::iter::from_fn(move || {
+            let digit = rest.chars().next()?.is_ascii_digit();
+            let (run, tail) = rest.split_at(rest.find(|c: char| c.is_ascii_digit() != digit).unwrap_or(rest.len()));
+            rest = tail;
+            Some(run)
+        })
     }
-    let ((prefix_a, number_a, suffix_a), (prefix_b, number_b, suffix_b)) = (split(a), split(b));
-    prefix_a.cmp(prefix_b).then(number_a.len().cmp(&number_b.len())).then(number_a.cmp(number_b)).then(suffix_a.cmp(suffix_b)).then(a.cmp(b))
+    let (mut runs_a, mut runs_b) = (runs(a), runs(b));
+    loop {
+        let order = match (runs_a.next(), runs_b.next()) {
+            (None, None) => return a.cmp(b),
+            (None, Some(_)) => Ordering::Less,
+            (Some(_), None) => Ordering::Greater,
+            (Some(x), Some(y)) if x.starts_with(|c: char| c.is_ascii_digit()) && y.starts_with(|c: char| c.is_ascii_digit()) => {
+                let (x, y) = (x.trim_start_matches('0'), y.trim_start_matches('0'));
+                x.len().cmp(&y.len()).then(x.cmp(y))
+            }
+            (Some(x), Some(y)) => x.cmp(y),
+        };
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
 }
 
 #[cfg(test)]

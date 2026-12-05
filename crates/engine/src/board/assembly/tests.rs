@@ -279,6 +279,8 @@ fn population_and_exclusions_are_independent() {
     metadata(&mut f.s, &r2, json!({}), &["exclude_from_bom"]);
     metadata(&mut f.s, &unit_a, json!({}), &["exclude_from_position_files"]);
     metadata(&mut f.s, &r3, json!({}), &["exclude_from_board"]);
+    // R3 was accepted unplaced: Update PCB drops it from the board before the export agrees.
+    update(&mut f.s);
     let report = export(&mut f.s).unwrap();
     assert_eq!(
         lines(&file(&report, "-BOM.csv")),
@@ -343,6 +345,36 @@ fn pending_removal_refuses_the_export() {
     apply(&mut f.s, crate::DELETE_SYMBOL, json!({"symbol":r1}));
     let error = export(&mut f.s).unwrap_err().to_string();
     assert!(error.contains("R1, R2"), "{error}");
+
+    // R3 was accepted by Update PCB but never placed: its removal is pending all the same.
+    let mut f = valued();
+    let r3 = f.symbols[4].clone();
+    metadata(&mut f.s, &r3, json!({}), &["exclude_from_board"]);
+    let error = export(&mut f.s).unwrap_err().to_string();
+    assert!(error.contains("R3 removed") && error.contains("Update PCB"), "{error}");
+    let mut f = valued();
+    let r3 = f.symbols[4].clone();
+    apply(&mut f.s, crate::DELETE_SYMBOL, json!({"symbol":r3}));
+    let error = export(&mut f.s).unwrap_err().to_string();
+    assert!(error.contains("R3 removed"), "{error}");
+    update(&mut f.s);
+    assert!(export(&mut f.s).is_ok());
+}
+
+/// Every digit run compares as a number, so R1A2 precedes R1A10.
+#[test]
+fn reference_order_compares_every_number() {
+    let mut references = vec!["R1A10", "R10", "U1", "R1A2", "R2", "R1A", "R1"];
+    references.sort_by(|a, b| super::reference_order(a, b));
+    assert_eq!(references, ["R1", "R1A", "R1A2", "R1A10", "R2", "R10", "U1"]);
+}
+
+/// A BOM whose custom columns would need millions of cells is refused before any is allocated.
+#[test]
+fn custom_cell_budget_bounds_the_bom() {
+    assert!(super::custom_cell_budget(2048, 2048).is_ok());
+    let error = super::custom_cell_budget(2048, 2049).unwrap_err().to_string();
+    assert!(error.contains("custom field"), "{error}");
 }
 
 /// A package or pad-map choice that differs from the placed footprint is not on the board yet.
