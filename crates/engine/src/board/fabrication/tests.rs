@@ -2677,7 +2677,7 @@ fn a_routed_board_produces_gerber_and_drill_files() {
     let drill = file(&outputs, "-PTH.drl");
     assert!(drill.starts_with("M48\n") && drill.ends_with("M30\n"));
     assert!(drill.contains("T1C0.300\n"), "{drill}");
-    assert!(drill.contains("X7.000Y-20.000\n"), "{drill}");
+    assert!(drill.contains("X7.000000Y-20.000000\n"), "{drill}");
 }
 
 /// Exercise one bottom-side, quarter-turned footprint with plated lands and a board via.
@@ -2705,6 +2705,56 @@ fn drill_fixture(holes: &[crate::board::definition::CircularNpth]) -> Session {
     s
 }
 
+/// Decode one Excellon `X…Y…` coordinate pair to integer nanometres without floating point.
+fn xnc_nm(pair: &str) -> Point {
+    let number = |text: &str| -> i64 {
+        let (sign, text) = text.strip_prefix('-').map_or((1, text), |rest| (-1, rest));
+        let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+        assert!(fraction.len() <= 6, "{pair}: finer than a nanometre");
+        let fraction = format!("{fraction:0<6}");
+        sign * (whole.parse::<i64>().unwrap() * 1_000_000 + fraction.parse::<i64>().unwrap())
+    };
+    let (x, y) = pair.strip_prefix('X').and_then(|rest| rest.split_once('Y')).unwrap();
+    Point { x_nm: number(x), y_nm: number(y) }
+}
+
+/// Issue #919: drill coordinates are written in whole nanometres, so an off-grid hole and an
+/// origin off the micrometre grid move the written hit exactly with the origin, and a plated hit
+/// lands exactly on its Gerber copper flash. With 0.001 mm coordinates the −500 nm origin moved
+/// the hit by a full micrometre while the Gerber moved by half of one.
+#[test]
+fn drill_hits_follow_any_origin_exactly() {
+    use crate::board::definition::CircularNpth;
+    let hole = CircularNpth { center: Point { x_nm: 3_000_437, y_nm: 5_000_250 }, diameter_nm: 800_000, machining: Vec::new() };
+    let mut s = drill_fixture(&[hole]);
+    let via = Point { x_nm: 14_000_437, y_nm: 18_000_500 };
+    s.apply(crate::ADD_VIA, &json!({"at":via,"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":s.revision()})).unwrap();
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let mut npth_hits = Vec::new();
+    for origin in [Point { x_nm: 0, y_nm: 0 }, Point { x_nm: -500, y_nm: 0 }, Point { x_nm: 1_000_333, y_nm: -2_000_777 }] {
+        let anchor = if origin == (Point { x_nm: 0, y_nm: 0 }) {
+            json!({"kind":"board_zero"})
+        } else {
+            json!({"kind":"point","x_nm":origin.x_nm,"y_nm":origin.y_nm})
+        };
+        s.apply(crate::SET_PLACEMENT_ORIGIN, &json!({"board":board,"origin":anchor,"expected_revision":s.revision()})).unwrap();
+        let outputs = s.export_fabrication(&json!({})).unwrap();
+        let hits = |suffix: &str| -> Vec<Point> { file(&outputs, suffix).lines().filter(|line| line.starts_with('X')).map(xnc_nm).collect() };
+        let [npth] = hits("-NPTH.drl")[..] else { panic!("one non-plated hit") };
+        npth_hits.push((origin, npth));
+        // The via hit is written exactly where the Gerber flashes the via's copper.
+        let written = Point { x_nm: via.x_nm - origin.x_nm, y_nm: origin.y_nm - via.y_nm };
+        assert!(hits("-PTH.drl").contains(&written), "{origin:?}");
+        assert!(file(&outputs, "-Top.gbr").contains(&format!("X{}Y{}D03*", written.x_nm, written.y_nm)), "{origin:?}");
+    }
+    // Board zero writes (x, −y); every other origin shifts that by exactly the origin.
+    let (_, zero) = npth_hits[0];
+    assert_ne!(zero.x_nm % 1_000, 0, "the hole stays off the micrometre grid in the file");
+    for (origin, hit) in &npth_hits[1..] {
+        assert_eq!(*hit, Point { x_nm: zero.x_nm - origin.x_nm, y_nm: zero.y_nm + origin.y_nm }, "{origin:?}");
+    }
+}
+
 /// Separate round hits, preserve the plated output bytes, and include the new file in the manifest.
 #[test]
 fn mechanical_holes_use_their_own_drill_file() {
@@ -2725,7 +2775,7 @@ fn mechanical_holes_use_their_own_drill_file() {
     assert_eq!(
         file(&legacy, "-PTH.drl"),
         format!(
-            "M48\n; PCBcraft plated drill file\n; TYPE=PLATED\n{software}; #@! TF.FileFunction,Plated,1,4,PTH\nFMAT,2\nMETRIC\nT1C0.300\nT2C1.000\n%\nG90\nG05\nT1\nX11.000Y-22.000\nT2\nX29.000Y23.000\nX29.000Y21.000\nM30\n"
+            "M48\n; PCBcraft plated drill file\n; TYPE=PLATED\n{software}; #@! TF.FileFunction,Plated,1,4,PTH\nFMAT,2\nMETRIC\nT1C0.300\nT2C1.000\n%\nG90\nG05\nT1\nX11.000000Y-22.000000\nT2\nX29.000000Y23.000000\nX29.000000Y21.000000\nM30\n"
         )
     );
     assert!(!legacy.iter().any(|out| out.name.ends_with("-NPTH.drl")));
@@ -2735,7 +2785,7 @@ fn mechanical_holes_use_their_own_drill_file() {
     assert_eq!(
         npth.contents,
         format!(
-            "M48\n; PCBcraft non-plated drill file\n; TYPE=NON_PLATED\n{software}; #@! TF.FileFunction,NonPlated,1,4,NPTH\nFMAT,2\nMETRIC\nT1C3.200\n%\nG90\nG05\nT1\nX34.000Y20.000\nX35.000Y27.000\nM30\n"
+            "M48\n; PCBcraft non-plated drill file\n; TYPE=NON_PLATED\n{software}; #@! TF.FileFunction,NonPlated,1,4,NPTH\nFMAT,2\nMETRIC\nT1C3.200\n%\nG90\nG05\nT1\nX34.000000Y20.000000\nX35.000000Y27.000000\nM30\n"
         )
     );
     let capture = with.export_fabrication_archive(&params).unwrap();
@@ -2941,7 +2991,7 @@ fn fabrication_same_coordinates_tracks_resolved_export_frame() {
     let first_id = &first_ids[0].1;
     assert!(first_ids.iter().all(|(_, id)| id == first_id), "all files in one export share one frame id: {first_ids:?}");
     assert_eq!(extract_ids(&repeat), first_ids, "same frame gives the same id");
-    assert!(file(&first, "-PTH.drl").contains("X11.000Y-22.000\n"));
+    assert!(file(&first, "-PTH.drl").contains("X11.000000Y-22.000000\n"));
 
     let board = s.project().unwrap().board_target().unwrap().board;
     s.apply(
@@ -2954,7 +3004,7 @@ fn fabrication_same_coordinates_tracks_resolved_export_frame() {
     let moved_id = &moved_ids[0].1;
     assert!(moved_ids.iter().all(|(_, id)| id == moved_id), "all files in moved export share one frame id: {moved_ids:?}");
     assert_ne!(first_id, moved_id, "moving the placement origin must change the SameCoordinates id");
-    assert!(file(&moved, "-PTH.drl").contains("X10.000Y-22.000\n"));
+    assert!(file(&moved, "-PTH.drl").contains("X10.000000Y-22.000000\n"));
 }
 
 /// A half-unit diameter rounds up to a nonzero tool; a smaller diameter cannot produce any archive.
