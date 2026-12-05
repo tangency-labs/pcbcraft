@@ -4,7 +4,7 @@
 layer and between two of its pads. It is the measurement that length matching,
 tuning ([#85](https://github.com/tangency-labs/pcbcraft/issues/85)) and paths
 through series parts ([#909](https://github.com/tangency-labs/pcbcraft/issues/909))
-start from. The command is read-only: it changes no revision, history or saved
+start from; [`pcb.tune_track_length`](length-tuning.md) uses it for its targets. The command is read-only: it changes no revision, history or saved
 bytes, works headless and in the live editor, and keeps its report with
 `inspect: false`. There is no PCB Layout panel for it yet.
 

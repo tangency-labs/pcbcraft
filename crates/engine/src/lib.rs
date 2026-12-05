@@ -57,7 +57,7 @@ pub use board::rules::SET_RULES;
 pub use board::test_points::SET_TEST_POINT;
 pub use board::track::{
     ADD_TRACKS, ADD_VIA, DELETE_TRACKS, MERGE_TRACKS, MOVE_TRACKS, REPLACE_TRACK_PATH, RESHAPE_TRACKS, SET_COPPER_LOCKED, SET_TRACK_WIDTH,
-    SET_VIA_SIZE, UNROUTE_CONNECTION,
+    SET_VIA_SIZE, TUNE_TRACK_LENGTH, UNROUTE_CONNECTION,
 };
 pub use board::via_nets::SET_VIA_NET;
 pub use session_scope::{SessionScope, is_read_command};
@@ -241,6 +241,8 @@ enum ParamKind {
     TrackReplacements,
     ViaMoves,
     AlignMode,
+    /// Side of a tuned segment its meander bumps rise on.
+    MeanderSide,
     FootprintPitch,
     BoardSide,
     RuleLength,
@@ -460,6 +462,7 @@ impl ParamKind {
                 json!({"type":"array","minItems":1,"maxItems":board::track::MAX_TRACKS,"items":{"type":"object","properties":{"track":{"type":"string","format":"uuid"},"start":point_schema(),"end":point_schema(),"bends":{"type":"array","maxItems":board::track::MAX_PATH_POINTS-2,"items":point_schema()}},"required":["track","start","end"],"additionalProperties":false}})
             }
             Self::AlignMode => json!({"type":"string","enum":ALIGN_MODES}),
+            Self::MeanderSide => json!({"type":"string","enum":board::track::meander::Side::ALL}),
             Self::FootprintPitch => json!({"type":"integer","minimum":1,"maximum":board::transform::MAX_FOOTPRINT_PITCH_NM}),
             Self::BoardSide => json!({"type":"string","enum":["front","back"]}),
             Self::BoardRules => board::rules::schema(),
@@ -968,6 +971,8 @@ impl ParamKind {
             Self::TrackEnds => Err("must list tracks with a UUID and bounded start and end points"),
             Self::AlignMode if value.as_str().and_then(AlignMode::parse).is_some() => Ok(()),
             Self::AlignMode => Err("must be an alignment mode"),
+            Self::MeanderSide if value.as_str().is_some_and(|side| board::track::meander::Side::ALL.contains(&side)) => Ok(()),
+            Self::MeanderSide => Err("must be left, right or both"),
             Self::FootprintPitch if value.as_i64().is_some_and(|n| (1..=board::transform::MAX_FOOTPRINT_PITCH_NM).contains(&n)) => Ok(()),
             Self::FootprintPitch => Err("requires pitch_nm to be a positive whole number of nanometers within the maximum placement span"),
             Self::LayerChanges => Err("must contain layer changes with a vertex index and a copper layer UUID"),
@@ -2821,6 +2826,67 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: TUNE_TRACK_LENGTH,
+        title: "Tune Track Length",
+        summary: "Replace one straight track segment with a meander of 45-degree corners that adds a set length, or brings a net or a pad-to-pad path (measured as pcb.measure_routes does) to a target length, in one undo step through pcb.replace_track_path. Refused with the board unchanged if the segment is too short, the length falls outside the amplitude limits, or a bump would come within clearance of other copper or the board edge. Reports the bumps, the length added and the remaining error; dry_run changes nothing.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param { name: "track", required: true, summary: "UUID of the straight track segment to tune", kind: ParamKind::TrackId },
+            Param {
+                name: "add_length_nm",
+                required: false,
+                summary: "Centerline length to add in integer nanometers; give this or target_length_nm",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "target_length_nm",
+                required: false,
+                summary: "Routed length to reach in integer nanometers, for the net in target or between from and to; give this or add_length_nm",
+                kind: ParamKind::RuleLength,
+            },
+            Param { name: "target", required: false, summary: "Scoped net target whose length target_length_nm sets", kind: ParamKind::ClassTarget },
+            Param { name: "from", required: false, summary: "Pad the measured path starts at; give with to", kind: ParamKind::PadAddress },
+            Param { name: "to", required: false, summary: "Pad the measured path ends at; give with from", kind: ParamKind::PadAddress },
+            Param {
+                name: "amplitude_max_nm",
+                required: true,
+                summary: "Largest bump height, segment centerline to bump centerline, in integer nanometers",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "amplitude_min_nm",
+                required: false,
+                summary: "Smallest bump height; omitted, and never less than, width plus spacing plus one corner cut",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "spacing_nm",
+                required: false,
+                summary: "Edge-to-edge gap between parallel parts of the meander; omitted uses the clearance rule between the track's net and itself",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "chamfer_nm",
+                required: false,
+                summary: "Length of each 45-degree corner cut along its legs, 1 nm to half of width plus spacing; omitted uses half",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "side",
+                required: false,
+                summary: "Side bumps rise on, looking from the segment's start to its end from the top: left (default), right or both alternating",
+                kind: ParamKind::MeanderSide,
+            },
+            Param {
+                name: "dry_run",
+                required: false,
+                summary: "Plan, check and report the meander without changing revision or history",
+                kind: ParamKind::Flag,
+            },
+        ],
+    },
+    Command {
         id: MERGE_TRACKS,
         title: "Merge Tracks",
         summary: "Merge addressed collinear segments that share a free end, and stacked duplicates, on the same layer and width, in one undo step. The lowest UUID survives with the merged ends. Locked segments and ends at a junction, via or pad stay unchanged. Returns the full diff; dry_run changes nothing.",
@@ -4435,6 +4501,7 @@ impl Session {
             | MOVE_TRACKS
             | RESHAPE_TRACKS
             | REPLACE_TRACK_PATH
+            | TUNE_TRACK_LENGTH
             | MERGE_TRACKS
             | SET_TRACK_WIDTH
             | SET_VIA_NET
@@ -4777,6 +4844,10 @@ impl Session {
         if id == REPLACE_TRACK_PATH {
             return self.replace_track_path(params);
         }
+        if id == TUNE_TRACK_LENGTH {
+            self.validate_project_command(id, params)?;
+            return self.tune_track_length(params);
+        }
         if id == UNROUTE_CONNECTION {
             return self.unroute_connection(params);
         }
@@ -5092,6 +5163,7 @@ impl Session {
                 | MOVE_TRACKS
                 | RESHAPE_TRACKS
                 | REPLACE_TRACK_PATH
+                | TUNE_TRACK_LENGTH
                 | MERGE_TRACKS
                 | SET_TRACK_WIDTH
                 | SET_VIA_NET
@@ -5508,6 +5580,10 @@ impl Session {
             }
             REPLACE_TRACK_PATH => {
                 self.replace_track_path(params)?;
+            }
+            TUNE_TRACK_LENGTH => {
+                self.validate_project_command(id, params)?;
+                self.tune_track_length(params)?;
             }
             UNROUTE_CONNECTION => {
                 self.unroute_connection(params)?;

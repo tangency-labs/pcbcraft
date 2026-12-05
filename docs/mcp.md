@@ -450,6 +450,13 @@ Parallel routes and pads joined through a pour are `ambiguous`, unrouted pads
 `not_connected`. The read-only report is identical headless and live and kept
 with `inspect: false`; see [Route length](pcb/route-length.md).
 
+`pcb.tune_track_length` replaces one straight track segment with a meander of
+45° corners that adds `add_length_nm`, or brings the net or a pad-to-pad path
+to `target_length_nm`, in one undo step through `pcb.replace_track_path`. Bumps
+that would break clearance, a segment too short and a length outside the
+amplitude limits are refused with a reason. The reply reports the bumps, the
+length added and the error; see [Length tuning](pcb/length-tuning.md).
+
 ## MCP reference
 
 - <a name="command-api-version"></a>[Command API version](automation/command-api.md#command-api-version),

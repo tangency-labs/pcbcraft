@@ -93,6 +93,9 @@
   per layer pair, and the routed path between two of its pads with stubs listed separately.
   Parallel routes and pour-joined pads are `ambiguous`, never guessed; track inspection
   carries `length_nm`. See [Route length](../pcb/route-length.md).
+- `pcb.tune_track_length` replaces one straight segment with a 45° meander that adds a length
+  or reaches a net or pad-to-pad target, in one undo step, refusing bumps that would break
+  clearance. No canvas tool or differential-pair tuning yet. See [Length tuning](../pcb/length-tuning.md).
 - Closed outlines use even-odd nesting for cutouts. Meeting outlines form one union component and
   report `ambiguous_outline`, while disjoint cutouts stay cutouts.
 - Native background and browser incremental DRC support cancellation, stage progress, coalesced

@@ -1,0 +1,221 @@
+//! Length tuning of one straight track segment by a meander, applied through
+//! [`super::REPLACE_TRACK_PATH`] so the change is one undo step.
+//!
+//! The geometry comes from [`super::meander::plan`]. This module resolves the request (a
+//! length to add, or a target routed length measured as `pcb.measure_routes` measures it),
+//! takes the default spacing from the clearance rule, refuses a meander whose bumps would come
+//! within clearance of other copper or the board edge, and reports the result.
+use super::meander::{self, Side, Spec};
+use super::*;
+use crate::{board::route_length, nets::ClassTarget};
+
+/// Replace one straight segment with a meander that adds a length or reaches a target
+/// routed length, in one undo step.
+pub const TUNE_TRACK_LENGTH: &str = "pcb.tune_track_length";
+
+/// The routed length a target refers to, before tuning.
+struct Measured {
+    /// `net` for the whole net's routed length, `path` for the routed length between two pads.
+    scope: &'static str,
+    length_nm: i64,
+    target_nm: i64,
+}
+
+/// Whether a meander segment lies on the original segment's centerline, within 1 nm. Such
+/// segments are copper the board already had, so only the bumps are checked.
+fn on_line(start: Point, end: Point, pair: &[Point]) -> bool {
+    let (dx, dy) = ((end.x_nm - start.x_nm) as f64, (end.y_nm - start.y_nm) as f64);
+    let length = dx.hypot(dy);
+    pair.iter().all(|p| (((p.x_nm - start.x_nm) as f64 * dy - (p.y_nm - start.y_nm) as f64 * dx) / length).abs() <= 1.)
+}
+
+impl Session {
+    /// Measure the length a `target_length_nm` request refers to: the routed length between
+    /// `from` and `to` when both are given, otherwise the whole net's. The track must be part of
+    /// that net and, for a path, of the measured path. A path that is not `measured`
+    /// (ambiguous, not connected, unsupported) is refused with its reasons.
+    fn tuning_baseline(&self, params: &Value, track: Uuid) -> Result<Measured, CommandError> {
+        let target_nm: i64 = param(params, "target_length_nm")?;
+        let target = params.get("target").ok_or_else(|| CommandError::InvalidParams("target_length_nm needs a scoped net `target`".into()))?;
+        let mut query = json!({"target": target});
+        for key in ["board", "from", "to"] {
+            if let Some(value) = params.get(key) {
+                query[key] = value.clone();
+            }
+        }
+        let project = self.open_project()?;
+        let view = project
+            .board_view(project.resolve_board(params.get("board").and_then(Value::as_str))?)
+            .ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+        if !route_length::net_includes(project, view, &ClassTarget::parse(target)?, track)? {
+            return Err(CommandError::InvalidParams(format!("track {track} is not routed copper of the target net")));
+        }
+        let reply = self.measure_routes_query(&query)?;
+        let report = &reply["route_length"];
+        if report["path"].is_null() {
+            let length_nm = report["totals"]["length_nm"].as_i64().unwrap_or_default();
+            return Ok(Measured { scope: "net", length_nm, target_nm });
+        }
+        let path = &report["path"];
+        if path["status"] != "measured" {
+            return Err(CommandError::InvalidParams(format!(
+                "the pad-to-pad length is {}: {}",
+                path["status"].as_str().unwrap_or("unknown"),
+                path["reasons"].as_array().map(|r| r.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; ")).unwrap_or_default()
+            )));
+        }
+        let listed = path["objects"].as_array().is_some_and(|objects| objects.iter().any(|object| object == &json!(track)));
+        if !listed {
+            let truncated = path["object_total"].as_u64() > path["objects"].as_array().map(|objects| objects.len() as u64);
+            return Err(CommandError::InvalidParams(if truncated {
+                format!("the measured path lists too many objects to confirm that track {track} is on it")
+            } else {
+                format!("track {track} is not on the routed path between the two pads")
+            }));
+        }
+        Ok(Measured { scope: "path", length_nm: path["length_nm"].as_i64().unwrap_or_default(), target_nm })
+    }
+
+    /// Tune one straight segment: plan a meander, check its bumps against other copper and the
+    /// board edge, and apply it through [`Session::replace_track_path`] as one undo step.
+    ///
+    /// Exactly one of `add_length_nm` and `target_length_nm` is required; a target at or below
+    /// the current length is refused. `spacing_nm` defaults to the clearance the rules require
+    /// between the track's net and itself. A bump that would come within the pair clearance of
+    /// another net's copper, within `spacing_nm` of same-net copper the segment did not already
+    /// touch, or within the edge clearance of the board outline is refused and the object named.
+    /// Every refusal leaves board, revision and history unchanged; `dry_run` plans and checks
+    /// the same way and publishes nothing. The reply carries `revision` and
+    /// `tune_track_length` with the plan, the length added and the error, and the nested
+    /// `replace_track_path` report.
+    pub(crate) fn tune_track_length(&mut self, params: &Value) -> Result<Value, CommandError> {
+        let id: Uuid = param(params, "track")?;
+        let (add, target) = match (params.get("add_length_nm"), params.get("target_length_nm")) {
+            (Some(_), None) => (param::<i64>(params, "add_length_nm")?, None),
+            (None, Some(_)) => {
+                let measured = self.tuning_baseline(params, id)?;
+                if measured.target_nm <= measured.length_nm {
+                    return Err(CommandError::InvalidParams(format!(
+                        "the {} is already {} nm, at or above the {} nm target; a meander only adds length",
+                        if measured.scope == "net" { "net's routed length" } else { "pad-to-pad length" },
+                        measured.length_nm,
+                        measured.target_nm
+                    )));
+                }
+                (measured.target_nm - measured.length_nm, Some(measured))
+            }
+            _ => return Err(CommandError::InvalidParams("give exactly one of add_length_nm and target_length_nm".into())),
+        };
+        if params.get("target_length_nm").is_none() && ["target", "from", "to"].iter().any(|key| params.get(*key).is_some()) {
+            return Err(CommandError::InvalidParams("target, from and to describe a target_length_nm measurement".into()));
+        }
+        let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
+        let board = snapshot.resolve_board(params.get("board").and_then(Value::as_str))?;
+        let view = snapshot.board_view(board).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+        let track = view
+            .tracks()
+            .binary_search_by_key(&id, |t| t.id)
+            .map(|i| view.tracks()[i].clone())
+            .map_err(|_| CommandError::NotFound(format!("unknown track {id}")))?;
+        if track.locked {
+            return Err(locks::locked("Track", id));
+        }
+        let query = self.clearance_query_with_rules(board, &json!({}))?;
+        let name = id.to_string();
+        let index = query
+            .objects()
+            .iter()
+            .position(|object| object.name == name)
+            .ok_or_else(|| CommandError::Unavailable(format!("track {id} has no copper in the clearance query")))?;
+        let nets = query.objects()[index].intended_nets.clone();
+        let (spacing, spacing_from) = match params.get("spacing_nm") {
+            Some(_) => (param::<i64>(params, "spacing_nm")?, "spacing_nm"),
+            None => (query.membership_clearance(&nets, &nets), "clearance_rule"),
+        };
+        let side: Side = params.get("side").map(|_| param(params, "side")).transpose()?.unwrap_or_default();
+        let plan = meander::plan(&Spec {
+            start: track.start,
+            end: track.end,
+            width_nm: track.width_nm,
+            spacing_nm: spacing,
+            chamfer_nm: params.get("chamfer_nm").map(|_| param(params, "chamfer_nm")).transpose()?,
+            amplitude_min_nm: params.get("amplitude_min_nm").map(|_| param(params, "amplitude_min_nm")).transpose()?,
+            amplitude_max_nm: param(params, "amplitude_max_nm")?,
+            side,
+            add_nm: add,
+            max_points: MAX_PATH_POINTS,
+        })
+        .map_err(CommandError::InvalidParams)?;
+
+        // Copper the segment already touches (its end pads, a via) may stay touching it.
+        let source = &query.objects()[index];
+        let touching: BTreeSet<usize> =
+            query.probe(&source.contour, &source.layers, Some(index))?.decisions.iter().filter(|d| d.touches).map(|d| d.second).collect();
+        let outline = view.outline_edges();
+        let edge_clearance = query.authority().rules().values.edge_clearance_nm;
+        for pair in plan.points.windows(2).filter(|pair| !on_line(track.start, track.end, pair)) {
+            let contour = PadContour::capsule(pair[0], pair[1], track.width_nm as f64 / 2.);
+            for decision in query.probe(&contour, &[track.layer], Some(index))?.decisions {
+                let other = &query.objects()[decision.second].name;
+                if decision.conflicting_nets || decision.clearance_violation {
+                    return Err(CommandError::InvalidParams(format!(
+                        "the meander would come {:.0} nm from {other}, inside the {} nm clearance; lower amplitude_max_nm, change side or tune another segment",
+                        decision.gap_nm.max(0.),
+                        decision.clearance_nm
+                    )));
+                }
+                let same_net = query.objects()[decision.second].intended_nets == nets;
+                if same_net && !touching.contains(&decision.second) && decision.gap_nm < spacing as f64 {
+                    return Err(CommandError::InvalidParams(format!(
+                        "the meander would come {:.0} nm from same-net {other}, inside the {spacing} nm spacing",
+                        decision.gap_nm.max(0.)
+                    )));
+                }
+            }
+            if !outline.allows_copper(&contour, edge_clearance) {
+                return Err(CommandError::InvalidParams(format!(
+                    "the meander would leave the board or come within the {edge_clearance} nm edge clearance"
+                )));
+            }
+        }
+        drop(query);
+
+        let dry_run = params["dry_run"].as_bool() == Some(true);
+        let mut replace = json!({"tracks": [id], "points": plan.points, "dry_run": dry_run});
+        for key in ["board", "expected_revision"] {
+            if let Some(value) = params.get(key) {
+                replace[key] = value.clone();
+            }
+        }
+        let replaced = self.replace_track_path(&replace)?;
+        let added = plan.added_nm;
+        let length = target.map(|measured| {
+            let after = measured.length_nm as f64 + added;
+            json!({"scope": measured.scope, "before_nm": measured.length_nm, "target_nm": measured.target_nm,
+                "after_nm": after.round() as i64, "error_nm": (after - measured.target_nm as f64).round() as i64})
+        });
+        Ok(json!({
+            "revision": replaced["revision"],
+            "tune_track_length": {
+                "dry_run": dry_run,
+                "track": id,
+                "side": side,
+                "bumps": plan.bumps,
+                "amplitude_nm": {"min": plan.amplitude_nm.0, "max": plan.amplitude_nm.1},
+                "pitch_nm": plan.pitch_nm,
+                "chamfer_nm": plan.chamfer_nm,
+                "spacing_nm": spacing,
+                "spacing_from": spacing_from,
+                "segment_length_nm": track.length_nm(),
+                "requested_added_nm": add,
+                "added_nm": added.round() as i64,
+                "error_nm": (added - add as f64).round() as i64,
+                "length": length,
+                "replace_track_path": replaced["replace_track_path"],
+            }
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests;
