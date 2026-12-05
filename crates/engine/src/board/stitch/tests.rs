@@ -524,23 +524,26 @@ fn refused_readonly_and_unchanged_requests_leave_history_alone() {
     run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": vias, "group": group_a})).unwrap();
     let snapshot = s.snapshot().unwrap();
     let revision = s.revision();
+    enum Expected {
+        Invalid,
+        NotFound,
+    }
     for (command, params, expected) in [
-        (SET_VIA_STITCH_GROUP, json!({"vias": vias, "group": Uuid::nil()}), "invalid"),
-        (SET_VIA_STITCH_GROUP, json!({"vias": vias}), "invalid"),
-        (SET_VIA_STITCH_GROUP, json!({"vias": vias, "clear": false}), "invalid"),
-        (SET_VIA_STITCH_GROUP, json!({"vias": vias, "group": group_a, "clear": false}), "invalid"),
-        (SET_VIA_STITCH_GROUP, json!({"vias": vias, "group": group_a, "clear": true}), "invalid"),
-        (SET_VIA_STITCH_GROUP, json!({"vias": [], "group": group_a}), "invalid"),
-        (SET_VIA_STITCH_GROUP, json!({"vias": [Uuid::from_u128(1)], "group": group_a}), "invalid"),
-        (SET_VIA_STITCH_GROUP, json!({"vias": [vias[0], vias[0]], "group": group_a}), "invalid"),
-        (REMOVE_STITCH_GROUP, json!({"group": Uuid::from_u128(78)}), "not_found"),
-        (REMOVE_STITCH_GROUP, json!({"group": Uuid::nil()}), "invalid"),
+        (SET_VIA_STITCH_GROUP, json!({"vias": vias, "group": Uuid::nil()}), Expected::Invalid),
+        (SET_VIA_STITCH_GROUP, json!({"vias": vias}), Expected::Invalid),
+        (SET_VIA_STITCH_GROUP, json!({"vias": vias, "clear": false}), Expected::Invalid),
+        (SET_VIA_STITCH_GROUP, json!({"vias": vias, "group": group_a, "clear": false}), Expected::Invalid),
+        (SET_VIA_STITCH_GROUP, json!({"vias": vias, "group": group_a, "clear": true}), Expected::Invalid),
+        (SET_VIA_STITCH_GROUP, json!({"vias": [], "group": group_a}), Expected::Invalid),
+        (SET_VIA_STITCH_GROUP, json!({"vias": [Uuid::from_u128(1)], "group": group_a}), Expected::Invalid),
+        (SET_VIA_STITCH_GROUP, json!({"vias": [vias[0], vias[0]], "group": group_a}), Expected::Invalid),
+        (REMOVE_STITCH_GROUP, json!({"group": Uuid::from_u128(78)}), Expected::NotFound),
+        (REMOVE_STITCH_GROUP, json!({"group": Uuid::nil()}), Expected::Invalid),
     ] {
         let error = run(&mut s, command, params.clone()).unwrap_err();
         match expected {
-            "invalid" => assert!(matches!(error, CommandError::InvalidParams(_)), "{command} {params} -> {error:?}"),
-            "not_found" => assert!(matches!(error, CommandError::NotFound(_)), "{command} {params} -> {error:?}"),
-            _ => unreachable!(),
+            Expected::Invalid => assert!(matches!(error, CommandError::InvalidParams(_)), "{command} {params} -> {error:?}"),
+            Expected::NotFound => assert!(matches!(error, CommandError::NotFound(_)), "{command} {params} -> {error:?}"),
         }
         assert_eq!(s.revision(), revision);
         assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
