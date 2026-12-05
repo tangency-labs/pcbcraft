@@ -311,7 +311,7 @@ impl Regeneration {
                     return Err(blocked(addition.intent.id, block(Rule::ConflictingContact)));
                 }
                 let same_net = probe.members.len() == 1 && probe.members == item.intended_nets;
-                if !same_net && gap < required_nm as f64 && probe.spacing.is_none() {
+                if !same_net && too_close(&probe.shape, &obstacle.shape, gap, required_nm) && probe.spacing.is_none() {
                     probe.spacing = Some(block(Rule::CopperClearance));
                 }
             } else {
@@ -364,10 +364,40 @@ struct Obstacle<'a> {
     added: Option<Uuid>,
 }
 
+/// Decide spacing as authoring does: on an analytic contour a gap within the contact tolerance
+/// of the requirement meets it, so both paths accept or refuse the same taper.
+fn too_close(probe: &Contour, obstacle: &Contour, gap: f64, required_nm: i64) -> bool {
+    probe.clearance_gap(obstacle, gap, required_nm as f64) < required_nm as f64
+}
+
 /// Report the stable blocking object without publishing any candidate copper.
 fn blocked(id: Uuid, block: RuleBlock) -> CommandError {
     CommandError::InvalidParams(format!(
         "teardrop {id} blocked by {:?} at {} (gap {} nm; required {} nm)",
         block.rule, block.other_object, block.actual_nm, block.required_nm
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Contour, too_close};
+    use crate::schematic::Point;
+    use pcbcraft_geometry::planar::Regions;
+    use std::sync::Arc;
+
+    /// Authoring counts a gap within the contact tolerance of the requirement on an analytic
+    /// contour as meeting it. The regeneration decision does the same, keeps the raw comparison
+    /// between straight contours and still refuses a gap that is short by more than the tolerance.
+    #[test]
+    fn spacing_decision_normalizes_an_analytic_boundary_like_authoring() {
+        let at = Point { x_nm: 0, y_nm: 0 };
+        let taper = Contour::quadrilateral([at; 4]);
+        let analytic = Contour::from_regions(Arc::new(Regions::default()), at);
+        let required_nm = 200_000;
+        let in_band = required_nm as f64 - 5e-7;
+        assert!(!too_close(&taper, &analytic, in_band, required_nm));
+        assert!(too_close(&taper, &taper, in_band, required_nm));
+        assert!(too_close(&taper, &analytic, required_nm as f64 - 2e-6, required_nm));
+        assert!(!too_close(&taper, &analytic, required_nm as f64, required_nm));
+    }
 }
