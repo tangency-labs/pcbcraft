@@ -242,6 +242,17 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 continue;
             }
             board::route::PLAN_ROUTE => json!({"from":{"x_nm":0,"y_nm":0},"to":{"x_nm":1_000_000,"y_nm":0},"layer":layer}),
+            board::placement_report::PLACEMENT_REPORT => {
+                // A read: both hosts give the same report or the same refusal, never a scope
+                // refusal. The reported figures are checked in board::placement_report::tests.
+                let params = json!({"board":board,"limit":5});
+                let outcome = |result: Result<Value, CommandError>| result.map_err(|error| (error.code(), error.to_string()));
+                let expected = outcome(control.execute(id, &params));
+                assert!(expected.as_ref().err().is_none_or(|(code, _)| *code != ErrorCode::OutOfScope), "{id}: {expected:?}");
+                assert_eq!(outcome(reader.execute(id, &params)), expected, "{id}");
+                assert_eq!(outcome(reader.apply(id, &params).map(|revision| json!(revision))).err(), expected.err(), "{id}");
+                continue;
+            }
             net_classes::RESOLVE => json!({"classes":[]}),
             nets::INSPECT_APPEARANCE => json!({"target":net}),
             nets::intent::INSPECT => json!({"version":1,"target":{"kind":"net_class","project":project.id(),"class":class}}),

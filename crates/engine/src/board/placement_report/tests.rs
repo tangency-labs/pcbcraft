@@ -1,0 +1,173 @@
+use super::*;
+use crate::{CONNECT_PINS, PLACE_RESISTOR, SET_FOOTPRINT_TRANSFORM, Session, error_codes::ErrorCode};
+use serde_json::json;
+
+/// Two resistors, R2 directly above R1, with pin 1 joined to pin 1 and pin 2 to pin 2, placed
+/// and accepted through the shared production commands. Returns the session and both
+/// footprint IDs in placement order.
+fn two_resistors() -> (Session, [String; 2]) {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    for index in 0..2 {
+        session.apply(PLACE_RESISTOR, &json!({"x_nm":index * 10_000_000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    }
+    let symbols: Vec<_> = session.project().unwrap().symbols.iter().map(|symbol| (symbol.id(), symbol.component)).collect();
+    let definition = super::super::definition::basic_components("resistor-0402").unwrap();
+    for (index, (_, component)) in symbols.iter().enumerate() {
+        session
+            .apply(
+                super::super::assignment::ASSIGN_FOOTPRINT,
+                &json!({"component":format!("component-{component}"),"library":definition.library,"definition":definition.id,
+                "definition_revision":definition.revision,"mapping":{"1":"1","2":"2"},"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        session
+            .apply(
+                super::super::assignment::PLACE_ASSIGNED_FOOTPRINT,
+                &json!({"component":format!("component-{component}"),"x_nm":0,"y_nm":index as i64 * 4_000_000,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+    }
+    for terminal in ["1", "2"] {
+        session
+            .apply(
+                CONNECT_PINS,
+                &json!({"from":{"symbol":symbols[0].0,"terminal":terminal},"to":{"symbol":symbols[1].0,"terminal":terminal},
+                "expected_revision":session.revision()}),
+            )
+            .unwrap();
+    }
+    session.apply(super::super::update::INITIALIZE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
+    let ids: Vec<String> = session.project().unwrap().board.footprints().iter().map(|footprint| format!("footprint-{}", footprint.id)).collect();
+    (session, [ids[0].clone(), ids[1].clone()])
+}
+
+/// Move or rotate one footprint through the shared transform command.
+fn transform(session: &mut Session, footprint: &str, y_nm: i64, rotation: u16) {
+    session
+        .apply(
+            SET_FOOTPRINT_TRANSFORM,
+            &json!({"footprint":footprint,"x_nm":0,"y_nm":y_nm,"rotation":rotation,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+}
+
+fn report(session: &mut Session, params: Value) -> Value {
+    let before = session.revision();
+    let reply = session.execute(PLACEMENT_REPORT, &params).unwrap();
+    assert_eq!(session.revision(), before, "the report must not edit");
+    assert_eq!(reply["revision"], before);
+    reply["placement_report"].clone()
+}
+
+/// Parallel airwires have exact lengths and no crossing; turning R2 half way swaps its pads
+/// so the two airwires cross once, and turning it back restores the original figures.
+#[test]
+fn known_two_part_layout_gives_exact_lengths_and_crossings() {
+    let (mut session, [_, upper]) = two_resistors();
+    let straight = report(&mut session, json!({}));
+    assert_eq!((straight["airwires"].as_u64(), straight["length_nm"].as_i64(), straight["crossings"].as_u64()), (Some(2), Some(8_000_000), Some(0)));
+    assert_eq!(straight["version"], 1);
+    assert_eq!(straight["missing_endpoints"], 0);
+    assert_eq!(straight["crossing_net_pairs"]["rows"], json!([]));
+    for row in straight["nets"]["rows"].as_array().unwrap() {
+        assert_eq!((row["airwires"].as_u64(), row["length_nm"].as_i64(), row["crossings"].as_u64()), (Some(1), Some(4_000_000), Some(0)));
+    }
+    for row in straight["footprints"]["rows"].as_array().unwrap() {
+        assert_eq!((row["airwires"].as_u64(), row["length_nm"].as_i64()), (Some(2), Some(8_000_000)));
+    }
+    // Pads sit at x = ±0.525 mm, so each crossed airwire spans 1.05 mm by 4 mm.
+    transform(&mut session, &upper, 4_000_000, 180);
+    let crossed = report(&mut session, json!({}));
+    let diagonal = (1_050_000_f64).hypot(4_000_000.).round() as i64;
+    assert_eq!(diagonal, 4_135_517);
+    assert_eq!((crossed["airwires"].as_u64(), crossed["length_nm"].as_i64(), crossed["crossings"].as_u64()), (Some(2), Some(2 * diagonal), Some(1)));
+    let pair = &crossed["crossing_net_pairs"]["rows"][0];
+    assert_eq!(pair["crossings"], 1);
+    assert_ne!(pair["nets"][0], pair["nets"][1]);
+    assert!(crossed["nets"]["rows"].as_array().unwrap().iter().all(|row| row["crossings"] == 1));
+    transform(&mut session, &upper, 4_000_000, 0);
+    assert_eq!(report(&mut session, json!({})), straight);
+}
+
+/// Moving a part away lengthens its airwires by the distance moved; listing order and
+/// limits stay stable for the same placement.
+#[test]
+fn moving_a_part_changes_lengths_and_output_order_is_stable() {
+    let (mut session, [lower, upper]) = two_resistors();
+    transform(&mut session, &upper, 6_000_000, 0);
+    let moved = report(&mut session, json!({}));
+    assert_eq!((moved["length_nm"].as_i64(), moved["crossings"].as_u64()), (Some(12_000_000), Some(0)));
+    // Equal totals rank by footprint ID; equal airwires keep ratsnest order.
+    let parts: Vec<_> = moved["footprints"]["rows"].as_array().unwrap().iter().map(|row| row["footprint"].clone()).collect();
+    assert_eq!(parts, [json!(lower), json!(upper)]);
+    assert_eq!(report(&mut session, json!({})), moved);
+    let first = report(&mut session, json!({"limit":1}));
+    assert_eq!(first["limit"], 1);
+    for list in ["nets", "footprints", "longest_airwires"] {
+        assert_eq!(first[list]["rows"].as_array().unwrap().len(), 1, "{list}");
+        assert_eq!(first[list]["omitted"], 1, "{list}");
+        assert_eq!(first[list]["rows"][0], moved[list]["rows"][0], "{list}");
+    }
+    let longest = &moved["longest_airwires"]["rows"][0];
+    assert_eq!(longest["length_nm"], 6_000_000);
+    assert_eq!(longest["from"]["position"]["y_nm"], 0);
+    assert_eq!(longest["to"]["position"]["y_nm"], 6_000_000);
+    assert_eq!(longest["from"]["footprint"], json!(lower));
+    assert!(longest["from"]["reference"].is_string());
+}
+
+/// A footprint filter keeps airwires touching those placements and lists only them; unknown
+/// IDs, and boards without accepted connectivity, are refused without editing.
+#[test]
+fn footprint_filter_and_refusals() {
+    let (mut session, [lower, _]) = two_resistors();
+    let scoped = report(&mut session, json!({"footprints":[lower]}));
+    assert_eq!((scoped["airwires"].as_u64(), scoped["length_nm"].as_i64()), (Some(2), Some(8_000_000)));
+    assert_eq!(scoped["footprints"]["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(scoped["footprint_filter"], json!([lower]));
+    let error = session.execute(PLACEMENT_REPORT, &json!({"footprints":["footprint-999"]})).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::NotFound);
+    let error = session.execute(PLACEMENT_REPORT, &json!({"limit":0})).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::InvalidParams);
+    let mut fresh = Session::default();
+    fresh.apply("project.new", &json!({"create_board":true})).unwrap();
+    let error = fresh.execute(PLACEMENT_REPORT, &json!({})).unwrap_err();
+    assert_eq!((error.code(), error.to_string().contains("accepted connectivity")), (ErrorCode::Unavailable, true));
+}
+
+/// Only interiors that cross count: shared ends, touching ends and collinear overlap do not.
+#[test]
+fn crossing_test_excludes_touching_and_collinear_segments() {
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    assert!(segments_cross((p(0, 0), p(10, 10)), (p(0, 10), p(10, 0))));
+    assert!(!segments_cross((p(0, 0), p(10, 10)), (p(10, 10), p(20, 0))));
+    assert!(!segments_cross((p(0, 0), p(10, 0)), (p(5, 0), p(5, 10))));
+    assert!(!segments_cross((p(0, 0), p(10, 0)), (p(5, 0), p(15, 0))));
+    assert!(!segments_cross((p(0, 0), p(0, 0)), (p(-1, -1), p(1, 1))));
+    assert!(!segments_cross((p(0, 0), p(10, 0)), (p(0, 1), p(10, 1))));
+}
+
+/// The sweep finds exactly the pairs an all-pairs check finds, in the same order.
+#[test]
+fn sweep_matches_all_pairs() {
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % 2_000) as i64 - 1_000
+    };
+    let segments: Vec<(Point, Point)> =
+        (0..300).map(|_| (Point { x_nm: next(), y_nm: next() }, Point { x_nm: next() / 4, y_nm: next() / 4 })).collect();
+    let mut brute = Vec::new();
+    for i in 0..segments.len() {
+        for j in i + 1..segments.len() {
+            if segments_cross(segments[i], segments[j]) {
+                brute.push((i, j));
+            }
+        }
+    }
+    assert!(!brute.is_empty());
+    assert_eq!(crossing_pairs(&segments), brute);
+}
