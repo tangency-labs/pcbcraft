@@ -127,6 +127,8 @@ pub const UNTITLED: &str = "Untitled";
 #[derive(Clone, Copy, Debug)]
 enum ParamKind {
     PartTerminal,
+    /// A bounded list of pin or wire-end no-connect targets for one bulk edit.
+    NoConnectTargets,
     LogicalPartTerminal,
     PinFunction,
     Flag,
@@ -332,6 +334,7 @@ impl ParamKind {
                 json!({"type":"object","properties":{"part":{"type":"string","pattern":"^component-[1-9][0-9]*$"},"terminal":{"type":"string","pattern":"^[A-Za-z0-9+_-]{1,8}$"}},"required":["part","terminal"],"additionalProperties":false})
             }
             Self::PinFunction => json!({"type":["string","null"],"minLength":1,"maxLength":pin_functions::MAX_NAME}),
+            Self::NoConnectTargets => json!({"type":"array","minItems":1,"maxItems":no_connect::MAX_MARKERS,"items":Self::PartTerminal.schema()}),
             Self::PartTerminal => {
                 json!({"oneOf":[{"type":"object","properties":{"part":{"type":"string","pattern":"^component-[1-9][0-9]*$"},"terminal":{"type":"string","pattern":"^[A-Za-z0-9+_-]{1,8}$"}},"required":["part","terminal"],"additionalProperties":false},{"type":"object","properties":{"junction":{"type":"string","pattern":"^junction-[1-9][0-9]*$"}},"required":["junction"],"additionalProperties":false}]})
             }
@@ -625,6 +628,16 @@ impl ParamKind {
                     Ok(())
                 } else {
                     Err("must be a boolean")
+                }
+            }
+            // Each item is parsed by the command, so a refusal can name the offending index.
+            Self::NoConnectTargets => {
+                if value.as_array().is_some_and(|targets| (1..=no_connect::MAX_MARKERS).contains(&targets.len())) {
+                    Ok(())
+                } else {
+                    // The count is no_connect::MAX_MARKERS; the assertion below keeps the text in step.
+                    const _: () = assert!(no_connect::MAX_MARKERS == 4096);
+                    Err("must list 1 to 4096 pin or wire-end targets")
                 }
             }
             Self::PartTerminal => {
@@ -1360,14 +1373,20 @@ const CATALOG: &[Command] = &[
     Command {
         id: no_connect::SET,
         title: "Set No Connect",
-        summary: "Set/remove intentional disconnection on a logical pin or dangling wire end. Wiring remains unchanged; placed marks block new wires, while existing incompatible connections remain checkable conflicts. Undoable.",
+        summary: "Set/remove intentional disconnection on logical pins or dangling wire ends. Give exactly one of target or targets; a targets list is all or nothing, one revision and one undo step, and a refusal names the offending targets[index]. Targets already in the requested state, including repeats and marked pins whose appearance or type has since changed, are left unchanged. Wiring remains unchanged; placed marks block new wires, while existing incompatible connections remain checkable conflicts. Undoable.",
         params: &[
             EXPECTED_REVISION,
             Param {
                 name: "target",
                 kind: ParamKind::PartTerminal,
-                required: true,
-                summary: "Logical {part, terminal} address or {junction} wire-end identity",
+                required: false,
+                summary: "Logical {part, terminal} address or {junction} wire-end identity; omit when giving targets",
+            },
+            Param {
+                name: "targets",
+                kind: ParamKind::NoConnectTargets,
+                required: false,
+                summary: "List of {part, terminal} or {junction} targets, all set to the same marked state in one undo step; omit when giving target",
             },
             Param {
                 name: "marked",
@@ -1878,7 +1897,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: DRAW_WIRE,
         title: "Draw Wire",
-        summary: "Draw an orthogonal wire with explicit endpoint identities and bends. One undoable edit.",
+        summary: "Draw an orthogonal wire with explicit endpoint identities and bends. One undoable edit. The reply's wire_changes lists created wire IDs, split wires with the IDs that replaced them, and changed or removed wire IDs on that sheet.",
         params: &[
             Param {
                 required: true,
@@ -4509,7 +4528,8 @@ impl Session {
     }
 
     /// Run a shared command. Document edits normally answer [`Self::inspect`]; footprint moves
-    /// that drag attached track ends add a bounded `dragged_tracks` report to it. Circular
+    /// that drag attached track ends add a bounded `dragged_tracks` report to it, and wire
+    /// drawing adds `wire_changes` (see [`wire::wire_changes`]). Circular
     /// record replacement and track merging return their full authored diff. Library
     /// queries return catalog data and board-update preview returns its bounded
     /// review report. Queries never change authored project state or history.
@@ -4722,6 +4742,9 @@ impl Session {
         if reports_dragged_tracks(id, params) {
             return self.move_footprints_with_inspection(id, params, |_| Ok::<(), CommandError>(()));
         }
+        if id == DRAW_WIRE {
+            return self.draw_wire_with_changes(params, true);
+        }
         self.apply(id, params)?;
         if id == board::identity::CREATE_BOARD {
             let mut result = self.inspect();
@@ -4748,8 +4771,12 @@ impl Session {
     /// Run a command as [`Self::execute`] would, but answer without the project inspection, for
     /// clients that asked for none. Footprint moves (see [`reports_dragged_tracks`]) answer
     /// `{"revision","dragged_tracks"}`; every other command answers `{"revision"}` from
-    /// [`Self::apply`]. Scope and stale-revision refusals come first, as in `execute`.
+    /// [`Self::apply`], except that `schematic.draw_wire` adds `wire_changes`. Scope and
+    /// stale-revision refusals come first, as in `execute`.
     pub fn execute_without_inspection(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
+        if id == DRAW_WIRE {
+            return self.draw_wire_with_changes(params, false);
+        }
         if !reports_dragged_tracks(id, params) {
             return self.apply(id, params).map(|revision| json!({"revision":revision}));
         }

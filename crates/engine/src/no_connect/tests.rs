@@ -71,6 +71,120 @@ fn edits_and_checks_preserve_actual_connectivity_and_history() {
     assert!(!s.snapshot().unwrap().has_no_connect(terminal));
 }
 
+/// Place `count` more resistors in a row beside the first and return every placed pin target.
+fn many_targets(s: &mut Session, count: i64) -> Vec<Target> {
+    for index in 1..=count {
+        s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":index*12_700_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    }
+    let p = s.snapshot().unwrap();
+    p.symbols().iter().flat_map(|symbol| symbol.terminals()).filter_map(|terminal| p.no_connect_target(terminal)).collect()
+}
+
+/// A targets list marks 100 pins as one revision and one undo step. Repeated and already
+/// marked targets are left as they are, and unmarking the same list is also one step.
+#[test]
+fn a_hundred_targets_are_one_undo_step() {
+    let (mut s, first, _) = placed(false);
+    mark(&mut s, &first, true);
+    let mut targets = many_targets(&mut s, 49);
+    assert_eq!(targets.len(), 100);
+    targets.push(targets[3].clone());
+    let before = s.snapshot().unwrap();
+    s.apply(SET, &json!({"targets":targets,"marked":true,"expected_revision":s.revision()})).unwrap();
+    let marked = s.snapshot().unwrap();
+    assert_eq!(marked.no_connect_count(), 100);
+    let revision = s.revision();
+    s.apply(SET, &json!({"targets":targets,"marked":true,"expected_revision":revision})).unwrap();
+    assert_eq!(s.revision(), revision, "a list already in the requested state is a no-op");
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.snapshot().unwrap().no_connect_count(), 1);
+    crate::assert_same_content(&before, &s.snapshot().unwrap());
+    s.apply("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.snapshot().unwrap().no_connect_count(), 100);
+    s.apply(SET, &json!({"targets":targets,"marked":false,"expected_revision":s.revision()})).unwrap();
+    assert_eq!(s.snapshot().unwrap().no_connect_count(), 0);
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.snapshot().unwrap().no_connect_count(), 100);
+}
+
+/// One bad target refuses the whole list, names its index and value, and leaves the project
+/// and revision unchanged. Giving both or neither of target and targets is refused too.
+#[test]
+fn one_bad_target_refuses_the_whole_list() {
+    let (mut s, first, _) = placed(false);
+    let targets = many_targets(&mut s, 4);
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    let mut values: Vec<Value> = targets.iter().map(|target| json!(target)).collect();
+    for (bad, wording) in [
+        (json!({"part":first.part,"terminal":"99"}), "No placed appearance"),
+        (json!({"part":"component-999","terminal":"1"}), "Unknown part instance"),
+        (json!({"junction":"junction-999"}), "Unknown wire endpoint"),
+        (json!({"part":first.part}), "Expected a part terminal"),
+    ] {
+        values.insert(5, bad.clone());
+        let error = s.apply(SET, &json!({"targets":values,"marked":true,"expected_revision":revision})).unwrap_err().to_string();
+        assert!(error.contains("targets[5]") && error.contains(wording) && error.contains(&bad.to_string()), "{error}");
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+        assert_eq!(s.revision(), revision);
+        values.remove(5);
+    }
+    for params in [
+        json!({"target":first,"targets":values,"marked":true,"expected_revision":revision}),
+        json!({"marked":true,"expected_revision":revision}),
+        json!({"targets":[],"marked":true,"expected_revision":revision}),
+    ] {
+        assert!(s.apply(SET, &params).is_err(), "{params}");
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    }
+}
+
+/// Open a project whose first part carries marks on pin 1, captured as an output, and on a
+/// terminal `OLD` with no placed appearance, as an older or edited project can hold them.
+fn retained_marks() -> (Session, Target) {
+    let (mut s, target, _) = placed(false);
+    mark(&mut s, &target, true);
+    let mut docs = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    let mut entry: Value = serde_json::from_slice(&docs["project.json"]).unwrap();
+    entry["components"][0]["no_connects"] = json!([{"terminal":"1","electrical_type":"output"},{"terminal":"OLD","electrical_type":"input"}]);
+    docs.insert("project.json".into(), serde_json::to_vec(&entry).unwrap());
+    s.open_snapshot(persistence::decode_documents(&docs).unwrap());
+    (s, target)
+}
+
+/// Marking a pin whose appearance is gone leaves its retained mark alone instead of refusing,
+/// so it does not refuse a whole list.
+#[test]
+fn marking_a_retained_mark_without_appearance_changes_nothing() {
+    let (mut s, target) = retained_marks();
+    let missing = Target { part: target.part.clone(), terminal: "OLD".into() };
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    s.apply(SET, &json!({"target":missing,"marked":true,"expected_revision":revision})).unwrap();
+    assert_eq!(s.revision(), revision);
+    let other = Target { part: target.part.clone(), terminal: "2".into() };
+    s.apply(SET, &json!({"targets":[missing, other],"marked":true,"expected_revision":revision})).unwrap();
+    let after = s.snapshot().unwrap();
+    let part = after.components.values().find(|part| part.id() == target.part).unwrap();
+    assert_eq!(part.no_connects.get("OLD"), Some(&ElectricalType::Input));
+    assert!(part.no_connects.contains_key("2"));
+    assert_eq!(after.no_connect_count(), before.no_connect_count() + 1);
+}
+
+/// Marking a pin whose type changed after it was marked keeps the captured type and makes no
+/// revision; the check keeps reporting the changed type.
+#[test]
+fn marking_a_retained_mark_with_a_changed_type_keeps_it() {
+    let (mut s, target) = retained_marks();
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    s.apply(SET, &json!({"target":target,"marked":true,"expected_revision":revision})).unwrap();
+    s.apply(SET, &json!({"targets":[target],"marked":true,"expected_revision":revision})).unwrap();
+    assert_eq!(s.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(s.snapshot().unwrap().check_no_connects(revision).markers[0].issues, vec!["no_connect_incompatible_terminal"]);
+}
+
 /// Split and packed codecs retain exact intent bytes and reject unsupported or malformed
 /// extensions. Existing documents without markers remain byte-identical through the codec.
 #[test]
