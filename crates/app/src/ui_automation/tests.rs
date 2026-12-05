@@ -365,6 +365,54 @@ fn a_command_refused_by_the_rules_dialog_runs_after_its_dismiss_target() {
     assert_eq!(h.state().session.revision(), revision + 1);
 }
 
+/// A dialog that closes during the pass that accepts a click's move frame (as a pair save
+/// closes its form) leaves that pass's targets painted under the dialog. The press must not be
+/// issued against them: it waits for the settling paint, where the vanished target cancels the
+/// rest of the click through the release path. A click that itself closes the dialog still
+/// completes, because it has no button frame left.
+#[test]
+fn queued_press_waits_for_the_settling_paint_after_a_dialog_closes_mid_pass() {
+    let mut h = ready();
+    let ctx = h.ctx.clone();
+    h.state_mut().dialog = crate::Dialog::About;
+    h.run();
+    let dismiss = inspected_dialog(&h)["dismiss"].as_str().unwrap().to_owned();
+    let before = document_state(&h);
+    command(&mut h, "ui.click", json!({"window":0,"target":{"handle":dismiss}})).unwrap();
+
+    // The move frame enters a pass that painted About, and About closes after painting:
+    // the same accepted-paint step `editor_host_frame` runs with its painted discriminant.
+    let mut pass = h.input_mut().clone();
+    h.state_mut().automation_input(&ctx, &mut pass);
+    assert!(pass.events.iter().any(|event| matches!(event, Event::PointerMoved(_))));
+    assert!(!pass.events.iter().any(|event| matches!(event, Event::PointerButton { .. })));
+    h.state_mut().dialog = crate::Dialog::None;
+    h.state_mut().automation_painted(&ctx, std::mem::discriminant(&crate::Dialog::About));
+    let job = h.state().automation.job.as_ref().unwrap();
+    assert!(job.frames.front().is_some_and(|events| presses(events)));
+    assert_eq!(h.state().automation.snapshots[&HostId::ROOT].authority.dialog, std::mem::discriminant(&crate::Dialog::About));
+
+    // The next pass gets no button frame on that geometry; the job stays pending.
+    let mut next = h.input_mut().clone();
+    h.state_mut().automation_input(&ctx, &mut next);
+    assert!(!next.events.iter().any(|event| matches!(event, Event::PointerButton { .. })), "{:?}", next.events);
+    assert_eq!(h.state().automation.status()["state"], "pending");
+
+    // The settling paint drops About's targets, so the held press is cancelled, not issued.
+    let status = finish(&mut h);
+    assert_eq!(status["state"], "cancelled", "{status}");
+    assert!(status["reason"].as_str().unwrap().contains("moved"), "{status}");
+    assert!(inspected_dialog(&h).is_null());
+    assert_eq!(document_state(&h), before);
+
+    // A click that closes the dialog itself completes once its last button frame is accepted.
+    h.state_mut().dialog = crate::Dialog::About;
+    h.run();
+    click_handle(&mut h, &dismiss);
+    assert!(inspected_dialog(&h).is_null());
+    assert_eq!(document_state(&h), before);
+}
+
 #[test]
 fn stale_resize_focus_disable_timeout_and_physical_input_cancel_pending_events() {
     for reason in ["stale", "resize", "focus", "disable", "replacement", "generation", "timeout", "physical", "leave"] {

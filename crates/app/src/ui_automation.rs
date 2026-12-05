@@ -524,6 +524,9 @@ impl PcbApp {
             } else {
                 ctx.request_repaint_after(Duration::from_millis(16));
             }
+        } else if self.automation.job.as_ref().is_some_and(|job| job.host == host && job.frames.front().is_some_and(|events| presses(events))) {
+            // A button frame held back for this settling paint is checked against it on the next pass.
+            ctx.request_repaint_after(Duration::from_millis(16));
         }
         self.automation.snapshots.retain(|host, _| self.views.hosts.contains_key(host));
         // A closed window cannot receive its off-window release; its gestures were already cancelled.
@@ -712,7 +715,7 @@ impl PcbApp {
             Some("Project or input destination changed")
         } else if self.files.busy() {
             Some("A file operation owns the editor")
-        } else if job.frames.front().is_some_and(|events| events.iter().any(|e| matches!(e, Event::PointerButton { .. })))
+        } else if job.frames.front().is_some_and(|events| presses(events))
             && self.automation.snapshots.get(&job.host).is_none_or(|snapshot| {
                 job.guards.iter().any(|(name, point)| snapshot.point(Point::Named(Named { handle: name.clone() })).ok() != Some(*point))
             })
@@ -740,6 +743,11 @@ impl PcbApp {
 
     /// The events one pass of `viewport` receives: an off-window release ahead of physical
     /// input after a cancellation, or the queued job's next frame after it.
+    ///
+    /// A button frame needs targets painted under the job's current authority. After a pass in
+    /// which a dialog opened, closed or switched, the host's snapshot keeps the dialog it was
+    /// painted under, so the frame waits for the settling paint; the next pass then checks the
+    /// job's targets against that paint and cancels through the release path if they moved.
     fn automation_events(&self, viewport_id: egui::ViewportId) -> (Vec<Event>, Vec<Event>) {
         let release = match self.automation.release {
             Some((host, button, modifiers)) if viewport_id == viewport(host) => off_window_release(button, modifiers),
@@ -749,6 +757,7 @@ impl PcbApp {
         if let Some(job) = &self.automation.job
             && viewport_id == viewport(job.host)
             && let Some(events) = job.frames.front()
+            && (!presses(events) || self.automation.snapshots.get(&job.host).is_some_and(|snapshot| snapshot.authority == job.authority))
         {
             frame.push(Event::ModifiersChanged(job.modifiers));
             frame.extend_from_slice(events);
@@ -774,6 +783,11 @@ impl PcbApp {
             self.automation.injected = Some((viewport_id, frame, false));
         }
     }
+}
+
+/// Whether a queued frame presses or releases a pointer button.
+fn presses(events: &[Event]) -> bool {
+    events.iter().any(|event| matches!(event, Event::PointerButton { .. }))
 }
 
 /// The events that end an injected gesture: restore the person's modifiers and, when a
