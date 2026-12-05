@@ -123,20 +123,6 @@ impl Sources {
         serde_json::to_string(&list).is_ok_and(|text| text.len() <= MAX_STORAGE_BYTES)
     }
 
-    /// Save `registration` when the list stays within `MAX_STORAGE_BYTES`. A refused refresh of a
-    /// registered source keeps its saved registration, so the loaded source and its history stay.
-    ///
-    /// :return: false only for a refused source that was not registered before; the caller must
-    ///     unload it.
-    pub(crate) fn remember(&mut self, registration: Registration) -> bool {
-        if self.fits(&registration) {
-            self.registered.retain(|r| r.source != registration.source);
-            self.registered.push(registration);
-            return true;
-        }
-        self.registered.iter().any(|r| r.source == registration.source)
-    }
-
     /// Allocate a session source ID that cannot collide with restored or MCP-loaded registrations.
     pub(super) fn next_source(&mut self, session: &pcbcraft_engine::Session) -> String {
         loop {
@@ -370,40 +356,40 @@ impl Sources {
                         let picked = job.picked.as_ref().and_then(|picked| picked.get().cloned());
                         let empty = job.empty.as_ref().and_then(|empty| empty.get().cloned());
                         match result {
-                            Ok(Some((source, path, writable))) => match session.install_library_source(&job.source, source) {
-                                Ok(()) => {
-                                    self.failed_names.remove(&job.source);
-                                    self.statuses.insert(job.source.clone(), "Available".into());
-                                    let data = session.libraries().inspect();
-                                    let name = data
-                                        .as_array()
-                                        .into_iter()
-                                        .flatten()
-                                        .find(|s| s["source"] == job.source)
-                                        .and_then(|s| s["name"].as_str())
-                                        .unwrap_or(&job.source)
-                                        .to_owned();
-                                    // Browser reads are pathless and read-only, but count against the same saved-list bound.
-                                    let (path, writable) = if cfg!(target_arch = "wasm32") { (Some(String::new()), false) } else { (path, writable) };
-                                    if let Some(path) = path {
-                                        let registration = Registration { source: job.source.clone(), path, name, writable };
-                                        if !self.remember(registration) {
-                                            // Refuse it rather than save a list `restore` would drop as a whole.
-                                            let _ = session.execute(sources::REMOVE, &json!({"source":job.source}));
-                                            self.statuses.insert(job.source.clone(), LIST_FULL_MESSAGE.into());
-                                        }
-                                    }
-                                }
-                                Err(error) => {
-                                    if !matches!(error, pcbcraft_engine::CommandError::CapExceeded(_)) {
-                                        session.mark_library_unavailable(&job.source);
-                                    }
+                            Ok(Some((source, path, writable))) => {
+                                // Browser reads are pathless and read-only, but count against the same saved-list bound.
+                                let (path, writable) = if cfg!(target_arch = "wasm32") { (Some(String::new()), false) } else { (path, writable) };
+                                let registration =
+                                    path.map(|path| Registration { source: job.source.clone(), path, name: source.name().to_owned(), writable });
+                                if registration.as_ref().is_some_and(|registration| !self.fits(registration)) {
+                                    // Refused before installing, so the saved list stays loadable and a loaded
+                                    // source keeps its catalog, path and history.
                                     if let Some(name) = picked {
                                         self.failed_names.insert(job.source.clone(), name);
                                     }
-                                    self.statuses.insert(job.source, error.to_string());
+                                    self.statuses.insert(job.source, LIST_FULL_MESSAGE.into());
+                                } else {
+                                    match session.install_library_source(&job.source, source) {
+                                        Ok(()) => {
+                                            self.failed_names.remove(&job.source);
+                                            self.statuses.insert(job.source.clone(), "Available".into());
+                                            if let Some(registration) = registration {
+                                                self.registered.retain(|r| r.source != job.source);
+                                                self.registered.push(registration);
+                                            }
+                                        }
+                                        Err(error) => {
+                                            if !matches!(error, pcbcraft_engine::CommandError::CapExceeded(_)) {
+                                                session.mark_library_unavailable(&job.source);
+                                            }
+                                            if let Some(name) = picked {
+                                                self.failed_names.insert(job.source.clone(), name);
+                                            }
+                                            self.statuses.insert(job.source, error.to_string());
+                                        }
+                                    }
                                 }
-                            },
+                            }
                             Ok(None) => {
                                 if let Some(previous) = job.previous_status {
                                     self.statuses.insert(job.source, previous);

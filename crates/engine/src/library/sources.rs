@@ -519,6 +519,10 @@ impl NativeSource {
     pub fn library(&self) -> &str {
         &self.library
     }
+    /// Manifest display name, as `library.list_sources` reports it once installed.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
     /// Validated native items, retaining exact revisions and source-relative diagnostic paths.
     pub fn items(&self) -> &[Item] {
         &self.items
