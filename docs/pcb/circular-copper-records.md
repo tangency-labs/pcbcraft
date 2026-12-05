@@ -1,9 +1,12 @@
 # Exact circular copper records
 
 Part of [#259](https://github.com/tangency-labs/pcbcraft/issues/259). Native
-storage, validation and shared circular arc contact geometry for copper
-connectivity, ratsnest, via inspection, shared clearance queries and DRC
-are available. Curved routing and native Gerber arcs remain follow-up work.
+storage, validation, shared circular arc contact geometry (copper connectivity,
+ratsnest, via inspection, short detection, shared clearance queries and DRC),
+exact integer transforms (`pcb.transform_arc_tracks`, `pcb.move_items`) and
+board clipboard (`pcb.copy`, `pcb.cut`, `pcb.paste`, `pcb.delete_items` using
+`pcbcraft-clipboard/14`) are available. Curved routing and native Gerber arcs
+remain follow-up work.
 
 `pcb.set_arc_tracks` replaces the complete arc list of the addressed board.
 Supply `board`, `expected_revision` and `arcs`; `dry_run: true` validates and
@@ -45,6 +48,37 @@ invalid directions, duplicate identities, foreign/non-copper layers and invalid
 dimensions fail before any project or history change. This is geometric record
 validation, not a manufacturing tolerance or a claim that a route is safe.
 
+## Exact integer transforms and clipboard
+
+`pcb.transform_arc_tracks` transforms selected circular arcs on a board using
+exact integer nanometre arithmetic without trigonometric rounding or endpoint
+snapping. Supply `board`, `expected_revision`, `arcs` (non-empty array of
+unique non-nil arc UUIDs in lowercase hyphenated form), and optional `anchor` (defaults to `(0, 0)`), `mirror`
+(`"horizontal"` flips X left-to-right about the anchor; `"vertical"`
+flips Y top-to-bottom about it), `rotation` (`0`, `90`, `180`
+or `270` degrees counterclockwise about `anchor`), `dx_nm`/`dy_nm` translation,
+and `dry_run`. Transforms apply in fixed order: mirror across `anchor`,
+quarter-turn rotate about `anchor`, then translate. Every step preserves the
+exact squared integer radius (0 nm drift); a single mirror flips `direction`
+(`clockwise` ↔ `counterclockwise`), while quarter-turn rotation preserves it.
+Four 90° rotations or two identical mirrors return the exact original arc.
+`dry_run: true` runs the same validation and native board size check as apply
+and returns the `before` and `after` lists without changing revision or undo
+history; apply publishes the validated change in one undo step.
+
+`pcb.move_items`, `pcb.copy`, `pcb.cut` and `pcb.delete_items` select arcs via
+`items.arcs` (unique non-nil arc UUIDs in lowercase hyphenated form). Move translates the selection without rotating it. It refuses
+footprint selections when the board contains arcs, because moving a footprint
+cannot carry an attached arc endpoint. It also refuses `preserve_contacts: true`
+on arc boards: that mode only checks contacts between pads, straight tracks and
+vias. `pcb.paste` takes the clipboard `text` and a destination, with optional quarter-turn
+`rotation`; it has no `items` argument. Board clipboard fragments with circular
+arcs use `pcbcraft-clipboard/14`, which can also carry filled silkscreen
+drawings and editable silkscreen text. Combining arcs with pinned non-plated holes, plated slots or device
+supply ranges in one fragment is refused. Fragments without arcs keep their
+existing clipboard format (including `pcbcraft-clipboard/13` for text or `/12`
+for filled silkscreen without text) and omit `arcs`.
+
 ## Supported and unsupported consumers
 
 Board copper connectivity (`copper`, `copper_nets`, `copper_with_nets`),
@@ -54,7 +88,10 @@ geometry without chord substitution. Contact tests and spatial bounds include
 the end projected onto the start circle as well as the authored round end.
 Via inspection resolves derived `net` and
 `connected_to_pad` across arcs while retaining authored `net_assignment`,
-`assignment_mode` and registry `net_state`.
+`assignment_mode` and registry `net_state`. `pcb.transform_arc_tracks`,
+`pcb.move_items` and board clipboard commands (`pcb.copy`, `pcb.cut`,
+`pcb.paste`, `pcb.delete_items`) also support circular arcs directly while
+enforcing bounds and copper short checks.
 
 PCB Layout draws circular tracks with bounded screen-space sampling and supports
 pan, zoom, Fit, and layer visibility. If the board also contains saved teardrop
@@ -69,12 +106,13 @@ Canvas picking and editing remain unavailable while any arc exists. Shared
 spacing on common copper layers, track width, electrical shorts and spacing
 to straight Board Outline edges. When a current zone fill cannot be computed,
 DRC reports the affected zones as unavailable. Route-rule contact queries,
-route planning, copper preparation, group transforms, and clipboard capture
-and paste still refuse arc boards. Default fabrication exports and recipes
-that select copper layers also refuse arc boards. Recipes that omit copper
-layers can export the other supported outputs. Board inspection exposes the
-exact `arcs` list and `geometry_supported: false` for these editing and output
-operations. Logical schematic inspection remains independent of physical geometry.
+route planning, copper preparation and `pcb.move_tracks` still refuse arc
+boards instead of omitting arcs or treating their endpoints as a straight
+segment. Default fabrication exports and recipes that select copper layers
+also refuse arc boards. Recipes that omit copper layers can export the other
+supported outputs. Board inspection exposes the exact `arcs` list and
+`geometry_supported: false` for these editing and output operations. Logical
+schematic inspection remains independent of physical geometry.
 
 Saving, reopening, undo/redo and `pcb.set_arc_tracks` remain available.
 Folder and archive saves preserve authored arcs in the
@@ -83,9 +121,10 @@ alongside locks, profiles, setup and via intent. Clearing the last arc
 omits the array and keeps the board header. The diagnostic single-document
 writer refuses arcs.
 
-Hit testing, snapping, transforms, clipboard and native Gerber arcs remain
-follow-up work. The screen approximation is used for drawing. Electrical
-checks use the saved geometry.
+Hit testing, snapping and native Gerber arcs remain follow-up work. The screen
+approximation is used for drawing and never changes the saved geometry or
+drives connectivity; electrical checks use the saved geometry, and there is no
+flattening or polyline conversion in this contract.
 
 ## External updates
 

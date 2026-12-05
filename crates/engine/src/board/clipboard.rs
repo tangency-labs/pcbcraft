@@ -1,6 +1,7 @@
 //! Portable board selections with explicit schematic ownership and destination layer mapping.
 use super::{
     Footprint,
+    arc::ArcTrack,
     assignment::{Assignment, SchematicPackages},
     drawing::{Drawing, Drawings},
     setup::{Layer, LayerPurpose},
@@ -23,6 +24,7 @@ use uuid::Uuid;
 
 mod connectivity;
 
+const ARC_FORMAT: &str = "pcbcraft-clipboard/14";
 const NPTH_FORMAT: &str = "pcbcraft-clipboard/7";
 const SLOT_FORMAT: &str = "pcbcraft-clipboard/8";
 const RATED_CIRCUIT_FORMAT: &str = "pcbcraft-clipboard/9";
@@ -42,6 +44,16 @@ fn circuit_format(circuits: &[Circuit]) -> Option<&'static str> {
         (false, HoleContent::Npth) => Some(NPTH_FORMAT),
         (false, HoleContent::Legacy) => None,
     }
+}
+
+/// Arcs and newer embedded-circuit data need different envelopes; never encode a lossy mix.
+fn refuse_mixed_arc_clipboard(pinned_format: Option<&'static str>, has_arcs: bool) -> Result<(), CommandError> {
+    if has_arcs && pinned_format.is_some() {
+        return Err(invalid(
+            "combining circular copper arcs with pinned footprint holes or device supply ranges in a board clipboard fragment is not supported",
+        ));
+    }
+    Ok(())
 }
 
 /// Keep the released format ladder when no newer embedded dependency is present.
@@ -85,11 +97,14 @@ pub struct BoardSelection {
     #[serde(default)]
     /// Through-via UUIDs.
     pub vias: BTreeSet<Uuid>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    /// Circular copper arc UUIDs.
+    pub arcs: BTreeSet<Uuid>,
 }
 impl BoardSelection {
     /// Count selected physical objects independently of their owning components.
     pub fn len(&self) -> usize {
-        self.footprints.len() + self.drawings.len() + self.zones.len() + self.tracks.len() + self.vias.len()
+        self.footprints.len() + self.drawings.len() + self.zones.len() + self.tracks.len() + self.vias.len() + self.arcs.len()
     }
     /// Whether the selection contains no physical objects.
     pub fn is_empty(&self) -> bool {
@@ -104,12 +119,20 @@ impl BoardSelection {
             ("zones", selection.zones.len(), super::zones::MAX_ZONES),
             ("tracks", selection.tracks.len(), super::track::MAX_TRACKS),
             ("vias", selection.vias.len(), super::track::MAX_VIAS),
+            ("arcs", selection.arcs.len(), super::arc::MAX_ARCS),
         ] {
             if count > limit || value.get(key).is_some_and(|v| v.as_array().is_none_or(|a| a.len() != count)) {
                 return None;
             }
         }
         if selection.footprints.iter().any(|id| crate::schematic::wiring::parse_id(id, "footprint-").is_none()) {
+            return None;
+        }
+        if value
+            .get("arcs")
+            .and_then(Value::as_array)
+            .is_some_and(|ids| ids.iter().any(|id| id.as_str().and_then(super::arc::parse_canonical_id).is_none()))
+        {
             return None;
         }
         Some(selection)
@@ -201,6 +224,8 @@ struct Envelope {
     drawings: Vec<Drawing>,
     tracks: Vec<Track>,
     vias: Vec<Via>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    arcs: Vec<ArcTrack>,
 }
 
 /// Immutable, validated clipboard data. No source session, catalog, view or filesystem is retained.
@@ -216,6 +241,7 @@ pub struct BoardFragment {
     drawings: Vec<Drawing>,
     tracks: Vec<Track>,
     vias: Vec<Via>,
+    arcs: Vec<ArcTrack>,
 }
 
 /// A disposable physical preview caches the logical/package candidate once. Moving its ghost
@@ -263,6 +289,11 @@ impl BoardPastePreview {
         for via in &mut board.vias {
             if self.selected.vias.contains(&via.id) {
                 via.at = crate::clipboard::transformed(via.at, self.anchor, at, turns)?;
+            }
+        }
+        for arc in &mut board.arcs {
+            if self.selected.arcs.contains(&arc.id) {
+                *arc = arc.transformed(self.anchor, at, turns)?;
             }
         }
         Ok(Arc::new(next))
@@ -385,17 +416,19 @@ impl BoardFragment {
         }
         let target = project.resolve_board(None)?;
         let view = project.board_view(target).ok_or_else(|| invalid("board unavailable"))?;
-        view.require_linear_copper().map_err(CommandError::Unavailable)?;
+        view.require_no_teardrops().map_err(CommandError::Unavailable)?;
         let footprints: Vec<_> =
             project.board.footprints().iter().filter(|f| selection.footprints.contains(&format!("footprint-{}", f.id))).cloned().collect();
         let drawings: Vec<_> = view.drawings().into_iter().filter(|d| selection.drawings.contains(&d.id)).collect();
         let tracks: Vec<_> = view.tracks().iter().filter(|t| selection.tracks.contains(&t.id)).cloned().collect();
         let vias: Vec<_> = view.vias().iter().filter(|v| selection.vias.contains(&v.id)).cloned().collect();
+        let arcs: Vec<_> = view.arc_tracks().iter().filter(|a| selection.arcs.contains(&a.id)).cloned().collect();
         if selection.is_empty()
             || footprints.len() != selection.footprints.len()
             || drawings.len() != selection.drawings.len()
             || tracks.len() != selection.tracks.len()
             || vias.len() != selection.vias.len()
+            || arcs.len() != selection.arcs.len()
         {
             return Err(invalid("copy needs existing selected board objects"));
         }
@@ -445,7 +478,7 @@ impl BoardFragment {
             circuits.push(Circuit { source_sheet: sheet.target.id(), name: sheet.name.into(), fragment });
         }
         connectivity::validate(project, &circuits, &components)?;
-        let used: BTreeSet<_> = drawings.iter().map(|d| d.layer).chain(tracks.iter().map(|t| t.layer)).collect();
+        let used: BTreeSet<_> = drawings.iter().map(|d| d.layer).chain(tracks.iter().map(|t| t.layer)).chain(arcs.iter().map(|a| a.layer)).collect();
         let layers = view.layers().into_iter().filter(|l| used.contains(&l.id)).collect();
         let anchor = footprints
             .first()
@@ -453,9 +486,21 @@ impl BoardFragment {
             .or_else(|| drawings.first().and_then(|d| d.points.first().copied()))
             .or_else(|| tracks.first().map(|t| t.start))
             .or_else(|| vias.first().map(|v| v.at))
+            .or_else(|| arcs.first().map(|a| a.start))
             .ok_or_else(|| invalid("nothing to copy"))?;
-        let result =
-            Self { source_project: project.id(), source_board: target.board, cut, anchor, circuits, footprints, layers, drawings, tracks, vias };
+        let result = Self {
+            source_project: project.id(),
+            source_board: target.board,
+            cut,
+            anchor,
+            circuits,
+            footprints,
+            layers,
+            drawings,
+            tracks,
+            vias,
+            arcs,
+        };
         Self::from_text(&result.to_text()?)
     }
 
@@ -475,12 +520,14 @@ impl BoardFragment {
         let locked = envelope.tracks.iter().any(|track| track.locked) || envelope.vias.iter().any(|via| via.locked);
         let legacy = legacy_format(assigned, locked, envelope.drawings.iter().any(|drawing| drawing.stroke_nm.is_some()));
         let filled = envelope.drawings.iter().any(|drawing| drawing.filled);
+        let has_arcs = !envelope.arcs.is_empty();
+        let arc_format = envelope.format == ARC_FORMAT;
         let text = envelope.drawings.iter().any(|drawing| drawing.text.is_some());
-        if text != (envelope.format == TEXT_DRAWING_FORMAT)
-            || (!text && filled != (envelope.format == FILLED_DRAWING_FORMAT))
+        if (!has_arcs && text) != (envelope.format == TEXT_DRAWING_FORMAT) && !arc_format
+            || (!has_arcs && !text && filled) != (envelope.format == FILLED_DRAWING_FORMAT) && !arc_format
             || (!matches!(
                 envelope.format.as_str(),
-                TEXT_DRAWING_FORMAT | FILLED_DRAWING_FORMAT | NPTH_FORMAT | SLOT_FORMAT | RATED_CIRCUIT_FORMAT | RATED_SLOT_FORMAT
+                ARC_FORMAT | TEXT_DRAWING_FORMAT | FILLED_DRAWING_FORMAT | NPTH_FORMAT | SLOT_FORMAT | RATED_CIRCUIT_FORMAT | RATED_SLOT_FORMAT
             ) && envelope.format != legacy)
             || envelope.kind != "board"
             || envelope.source_project.is_nil()
@@ -495,6 +542,7 @@ impl BoardFragment {
             || envelope.drawings.len() > 512
             || envelope.tracks.len() > super::track::MAX_TRACKS
             || envelope.vias.len() > super::track::MAX_VIAS
+            || envelope.arcs.len() > super::arc::MAX_ARCS
         {
             return Err(invalid("board clipboard resource limit exceeded"));
         }
@@ -524,8 +572,13 @@ impl BoardFragment {
             }
             circuits.push(Circuit { source_sheet: circuit.sheet, name: circuit.name, fragment });
         }
-        if !text && !filled && envelope.format != circuit_format(&circuits).unwrap_or(legacy) {
+        let pinned_format = circuit_format(&circuits);
+        refuse_mixed_arc_clipboard(pinned_format, has_arcs)?;
+        if !arc_format && !text && !filled && envelope.format != pinned_format.unwrap_or(legacy) {
             return Err(invalid("board clipboard format does not match its pinned footprint holes or device supply ranges"));
+        }
+        if arc_format != has_arcs {
+            return Err(invalid("board clipboard format does not match its circular copper arcs"));
         }
         let mut owners = BTreeSet::new();
         for footprint in &envelope.footprints {
@@ -604,8 +657,19 @@ impl BoardFragment {
                 return Err(invalid("duplicate copied via"));
             }
         }
+        for arc in &envelope.arcs {
+            arc.validate().map_err(invalid)?;
+            if !uuids.insert(arc.id) || !layers.get(&arc.layer).is_some_and(|l| l.purpose == LayerPurpose::Copper) {
+                return Err(invalid("invalid copied arc layer/identity"));
+            }
+            used.insert(arc.layer);
+        }
         if used.len() != layers.len()
-            || envelope.footprints.is_empty() && envelope.drawings.is_empty() && envelope.tracks.is_empty() && envelope.vias.is_empty()
+            || envelope.footprints.is_empty()
+                && envelope.drawings.is_empty()
+                && envelope.tracks.is_empty()
+                && envelope.vias.is_empty()
+                && envelope.arcs.is_empty()
         {
             return Err(invalid("empty board fragment or unused source layers"));
         }
@@ -620,6 +684,7 @@ impl BoardFragment {
             drawings: envelope.drawings,
             tracks: envelope.tracks,
             vias: envelope.vias,
+            arcs: envelope.arcs,
         })
     }
 
@@ -629,18 +694,24 @@ impl BoardFragment {
         if self.footprints.iter().any(|footprint| footprint.locked) {
             return Err(invalid("footprint locks are not supported by the board clipboard format"));
         }
+        let pinned_format = circuit_format(&self.circuits);
+        let has_arcs = !self.arcs.is_empty();
+        refuse_mixed_arc_clipboard(pinned_format, has_arcs)?;
+        let filled = self.drawings.iter().any(|drawing| drawing.filled);
         let circuits = self
             .circuits
             .iter()
             .map(|c| Ok(CircuitEnvelope { sheet: c.source_sheet, name: c.name.clone(), text: c.fragment.to_text()? }))
             .collect::<Result<_, CommandError>>()?;
         let text = serde_json::to_string(&Envelope {
-            format: if self.drawings.iter().any(|drawing| drawing.text.is_some()) {
+            format: if has_arcs {
+                ARC_FORMAT
+            } else if self.drawings.iter().any(|drawing| drawing.text.is_some()) {
                 TEXT_DRAWING_FORMAT
-            } else if self.drawings.iter().any(|drawing| drawing.filled) {
+            } else if filled {
                 FILLED_DRAWING_FORMAT
             } else {
-                circuit_format(&self.circuits).unwrap_or_else(|| {
+                pinned_format.unwrap_or_else(|| {
                     legacy_format(
                         self.vias.iter().any(|via| via.net_assignment.is_some()),
                         self.tracks.iter().any(|track| track.locked) || self.vias.iter().any(|via| via.locked),
@@ -660,6 +731,7 @@ impl BoardFragment {
             drawings: self.drawings.clone(),
             tracks: self.tracks.clone(),
             vias: self.vias.clone(),
+            arcs: self.arcs.clone(),
         })
         .map_err(invalid)?;
         if text.len() > crate::clipboard::MAX_BYTES {
@@ -678,6 +750,14 @@ impl BoardFragment {
     /// Counts of copied footprints, drawings, tracks and through vias for a paste review.
     pub fn counts(&self) -> (usize, usize, usize, usize) {
         (self.footprints.len(), self.drawings.len(), self.tracks.len(), self.vias.len())
+    }
+    /// Number of copied circular copper arcs in this fragment.
+    pub fn arc_count(&self) -> usize {
+        self.arcs.len()
+    }
+    /// Copied circular copper arcs in this fragment.
+    pub fn arcs(&self) -> &[ArcTrack] {
+        &self.arcs
     }
     /// Source circuits require explicit schematic destinations when duplicating components.
     pub fn circuits(&self) -> &[Circuit] {
@@ -751,7 +831,7 @@ impl BoardFragment {
         check_copper: bool,
     ) -> Result<(Project, BoardSelection), CommandError> {
         let target = destination.resolve_board(None)?;
-        destination.board_view(target).ok_or_else(|| invalid("board unavailable"))?.require_linear_copper().map_err(CommandError::Unavailable)?;
+        destination.board_view(target).ok_or_else(|| invalid("board unavailable"))?.require_no_teardrops().map_err(CommandError::Unavailable)?;
         let mapping = self.layer_mapping(destination, &options.layers)?;
         let mut next = destination.clone();
         let mut components = BTreeMap::new();
@@ -893,15 +973,26 @@ impl BoardFragment {
             selected.vias.insert(copy.id);
             Arc::make_mut(&mut next.board).vias.push(copy);
         }
+        for source in &self.arcs {
+            let mut copy = source.transformed(self.anchor, at, options.items.quarter_turns)?;
+            copy.id = crate::fresh_id()?;
+            copy.layer = mapping[&source.layer];
+            selected.arcs.insert(copy.id);
+            Arc::make_mut(&mut next.board).arcs.push(copy);
+        }
+        if !self.arcs.is_empty() {
+            Arc::make_mut(&mut next.board).arcs.sort_by_key(|a| a.id);
+        }
         let mut tracks = next.board.tracks.clone();
         let mut vias = next.board.vias.clone();
         super::track::validate(&next, &mut tracks, &mut vias).map_err(invalid)?;
+        super::arc::validate(&next, &next.board.arcs).map_err(invalid)?;
         {
             let board = Arc::make_mut(&mut next.board);
             board.tracks = tracks;
             board.vias = vias;
         }
-        let added = selected.tracks.union(&selected.vias).copied().collect();
+        let added = selected.tracks.union(&selected.vias).chain(&selected.arcs).copied().collect();
         if check_copper && let Some((a, b)) = super::track::short_for_copper_edit(&next, &added, &selected.footprints).map_err(invalid)? {
             return Err(invalid(format!("pasted copper would connect nets {a} and {b}")));
         }
@@ -948,42 +1039,61 @@ impl Session {
         if selection.is_empty() {
             return Err(invalid("select physical objects to delete"));
         }
-        let mut transaction = Self {
-            libraries: self.libraries.clone(),
-            project: self.snapshot(),
-            revision: self.revision,
-            history_root_revision: self.history_root_revision,
-            ..Self::default()
+        let project = self.open_project()?;
+        project.board_view(target).ok_or_else(|| invalid("board unavailable"))?.require_no_teardrops().map_err(CommandError::Unavailable)?;
+        if project.board.arcs.iter().filter(|a| selection.arcs.contains(&a.id)).count() != selection.arcs.len() {
+            return Err(invalid("select existing arcs to delete"));
+        }
+        let remaining_arcs: Vec<_> = project.board.arcs.iter().filter(|a| !selection.arcs.contains(&a.id)).cloned().collect();
+        let has_other = !selection.footprints.is_empty()
+            || !selection.tracks.is_empty()
+            || !selection.vias.is_empty()
+            || !selection.drawings.is_empty()
+            || !selection.zones.is_empty();
+        let mut next = if has_other {
+            let mut scratch = project.clone();
+            Arc::make_mut(&mut scratch.board).arcs.clear();
+            let mut transaction = Self {
+                libraries: self.libraries.clone(),
+                project: Some(Arc::new(scratch)),
+                revision: self.revision,
+                history_root_revision: self.history_root_revision,
+                ..Self::default()
+            };
+            if !selection.footprints.is_empty() {
+                transaction.apply(
+                    crate::DELETE_FOOTPRINTS,
+                    &json!({"board":target.board,"footprints":selection.footprints,"expected_revision":transaction.revision()}),
+                )?;
+            }
+            if !selection.tracks.is_empty() || !selection.vias.is_empty() {
+                let mut args = json!({"board":target.board,"expected_revision":transaction.revision()});
+                if !selection.tracks.is_empty() {
+                    args["tracks"] = json!(selection.tracks);
+                }
+                if !selection.vias.is_empty() {
+                    args["vias"] = json!(selection.vias);
+                }
+                transaction.apply(crate::DELETE_TRACKS, &args)?;
+            }
+            for drawing in selection.drawings {
+                transaction
+                    .apply(crate::DELETE_DRAWING, &json!({"board":target.board,"drawing":drawing,"expected_revision":transaction.revision()}))?;
+            }
+            if !selection.zones.is_empty() {
+                transaction.apply(
+                    super::zones::DELETE_ZONES,
+                    &json!({"board":target.board,"zones":selection.zones,"expected_revision":transaction.revision()}),
+                )?;
+            }
+            transaction.open_project()?.clone()
+        } else {
+            project.clone()
         };
-        if !selection.footprints.is_empty() {
-            transaction.apply(
-                crate::DELETE_FOOTPRINTS,
-                &json!({"board":target.board,"footprints":selection.footprints,"expected_revision":transaction.revision()}),
-            )?;
-        }
-        if !selection.tracks.is_empty() || !selection.vias.is_empty() {
-            let mut args = json!({"board":target.board,"expected_revision":transaction.revision()});
-            if !selection.tracks.is_empty() {
-                args["tracks"] = json!(selection.tracks);
-            }
-            if !selection.vias.is_empty() {
-                args["vias"] = json!(selection.vias);
-            }
-            transaction.apply(crate::DELETE_TRACKS, &args)?;
-        }
-        for drawing in selection.drawings {
-            transaction.apply(crate::DELETE_DRAWING, &json!({"board":target.board,"drawing":drawing,"expected_revision":transaction.revision()}))?;
-        }
-        if !selection.zones.is_empty() {
-            transaction.apply(
-                super::zones::DELETE_ZONES,
-                &json!({"board":target.board,"zones":selection.zones,"expected_revision":transaction.revision()}),
-            )?;
-        }
-        let next = transaction.open_project()?.clone();
+        Arc::make_mut(&mut next.board).arcs = remaining_arcs;
+        super::arc::validate(&next, &next.board.arcs).map_err(invalid)?;
         let next = crate::clipboard::validate_candidate(next)?;
-        self.change(next)?;
-        Ok(())
+        self.change_with_checked_arcs(next)
     }
     /// Revalidate a complete paste at the captured revision and publish one electrical/history
     /// transaction. No unrelated pending board update can be accepted by duplication.
@@ -1011,8 +1121,7 @@ impl Session {
         let at = Point { x_nm: params["x_nm"].as_i64().unwrap_or_default(), y_nm: params["y_nm"].as_i64().unwrap_or_default() };
         let (next, _) = fragment.placed(project, at, self.next_object_id()?, &options)?;
         let next = crate::clipboard::validate_candidate(next)?;
-        self.change(next)?;
-        Ok(())
+        self.change_with_checked_arcs(next)
     }
 }
 

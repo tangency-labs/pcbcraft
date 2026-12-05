@@ -233,9 +233,10 @@ Mixed Delete and Cut are one undo step and retain schematic components.
 
 Track/via lock flags survive Copy, Duplicate and Paste on the new object IDs.
 Existing source copper remains protected, and Cut/Delete refuse the whole
-selection if removing a locked track or via would be required. Board fragments
-with locked copper use `pcbcraft-clipboard/3` unless they have explicit via
-targets, which require `pcbcraft-clipboard/4` and can also carry copper locks.
+selection if removing a locked track or via would be required. Without circular
+arcs, filled or text silkscreen drawings, pinned holes or slots, or device supply ranges,
+board fragments with locked copper use `pcbcraft-clipboard/3`; fragments with
+explicit via targets use `pcbcraft-clipboard/4` and can also carry copper locks.
 A board fragment whose circuit embeds a rated schematic fragment uses the board
 format `pcbcraft-clipboard/9`, or `/11` when it also carries plated slots.
 Both formats can carry the previously supported board content.
@@ -279,7 +280,8 @@ copper or bounds check retains the preview for correction without a partial edit
 The engine and MCP also support `pcb.copy`, `pcb.cut`, `pcb.paste` and
 `pcb.delete_items`. Copy/Cut/Delete take
 an explicit `board`, `expected_revision`, and `items`, whose optional arrays are
-`footprints` (canonical placement IDs), `drawings`, `tracks` and `vias` (UUIDs).
+`footprints` (canonical placement IDs), and `drawings`, `zones`, `tracks`,
+`vias` and `arcs` (UUIDs). Copy and Cut refuse zone selections; Delete accepts them.
 Copy/Cut return portable `clipboard` text even with `inspect:false`; MCP does not
 operate the system clipboard. Mixed cuts and deletes create one undo step.
 Removing physical objects retains their schematic counterparts.
@@ -308,6 +310,16 @@ in each editor.
 
 Paste restores the holes as part of the pinned footprint and the ratings as
 part of the pinned device definition.
+
+Board fragments carrying [circular copper arcs](../pcb/circular-copper-records.md)
+use `pcbcraft-clipboard/14`, which can also carry track/via locks, explicit
+via assignments, filled silkscreen drawings and editable silkscreen text. Combining
+arcs with any of the pinned features in the table is refused. Without arcs,
+text drawings select `pcbcraft-clipboard/13`, even alongside filled drawings;
+filled drawings without text keep `pcbcraft-clipboard/12`. Engine and MCP paste rotate
+arcs in exact integer quarter turns; PCB Layout renders arc boards view-only
+(without canvas picking or editing), and boards with both arcs and teardrops
+show an unsupported-geometry notice.
 
 Ordinary PCB paste duplicates logical and physical objects together. It takes
 `text`, `x_nm`, `y_nm`, `board`, `expected_revision`, and a `schematic_targets`

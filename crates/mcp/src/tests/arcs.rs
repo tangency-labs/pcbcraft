@@ -4,7 +4,10 @@ use crate::{
     live::{Editor, call_editor},
 };
 use pcbcraft_engine::{
-    board::{arc::SET_ARCS, setup::LayerPurpose},
+    board::{
+        arc::{SET_ARCS, TRANSFORM_ARCS},
+        setup::LayerPurpose,
+    },
     persistence::encode_documents,
 };
 
@@ -68,4 +71,32 @@ fn circular_arc_diffs_and_native_bytes_match_live_and_headless() {
     replay.open_snapshot(snapshot);
     replay.apply(SET_ARCS, &params).unwrap();
     assert_eq!(encode_documents(replay.snapshot().unwrap()).unwrap(), encode_documents(editor.0.snapshot().unwrap()).unwrap());
+
+    // Transforming the arc through MCP matches live and headless Session::apply byte-for-byte.
+    let transform_snapshot = editor.0.snapshot().unwrap();
+    let mut transform_params = json!({
+        "board": board.board,
+        "expected_revision": editor.0.revision(),
+        "arcs": ["00000000-0000-0000-0000-000000000001"],
+        "anchor": {"x_nm": 1000000, "y_nm": -500000},
+        "rotation": 90,
+        "mirror": "horizontal",
+        "dry_run": true
+    });
+    for dry_run in [true, false] {
+        transform_params["dry_run"] = json!(dry_run);
+        let payload = json!({"command": TRANSFORM_ARCS, "version": version, "inspect": false, "params": transform_params});
+        let h = headless.call("engine.execute", payload.clone()).unwrap();
+        let l = call_editor(&mut editor, &json!({"method": "engine.execute", "params": payload})).unwrap();
+        assert_eq!(h, l);
+        assert_eq!(h["arc_tracks"]["after"][0]["direction"], "counterclockwise");
+        if dry_run {
+            assert_eq!(encode_documents(editor.0.snapshot().unwrap()).unwrap(), encode_documents(transform_snapshot.clone()).unwrap());
+        }
+    }
+    let mut replay_transform = Session::default();
+    replay_transform.open_snapshot(transform_snapshot);
+    transform_params["expected_revision"] = json!(replay_transform.revision());
+    replay_transform.apply(TRANSFORM_ARCS, &transform_params).unwrap();
+    assert_eq!(encode_documents(replay_transform.snapshot().unwrap()).unwrap(), encode_documents(editor.0.snapshot().unwrap()).unwrap());
 }
