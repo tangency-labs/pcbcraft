@@ -217,6 +217,16 @@ edits, history and view are kept, and the document limit does not apply. A cance
 leaves documents intact. Browser downloads and native-definition exports do not
 confirm a durable editor save, so they retain the unsaved state.
 
+**Library › Browse** shows Parts Library beside the document (#619). When a loaded
+source holds the document's library identity, Parts Library selects that item. The
+document's publish source is searched first, then the other loaded sources: the first
+one holding the document's published revision wins, otherwise the first one holding
+the identity, with its latest revision. Conflicting revisions are not selected. A new
+draft opens Parts Library with nothing selected. A Parts Library pane already open in
+the same window is reused instead of opening another, and then shows the selected item
+in place of what it showed before. The document keeps its pane, history and unsaved
+edits. Live clients use `app.library_document_browse` with the editor pane's `view`.
+
 Export Native Definition writes a new standalone file. Exports and new
 published revisions use [`pcbcraft-symbol/5`](symbol-schema.md) for symbols and
 [`pcbcraft-footprint/7`](footprint-schema.md) for footprints, including after
