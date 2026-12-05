@@ -108,15 +108,31 @@ pub struct PlacementReport {
 
 /// Straight pad-to-pad length of one airwire, rounded to the nearest nanometre.
 pub fn airwire_length_nm(from: Point, to: Point) -> i64 {
-    let dx = (to.x_nm - from.x_nm) as f64;
-    let dy = (to.y_nm - from.y_nm) as f64;
+    let dx = to.x_nm as f64 - from.x_nm as f64;
+    let dy = to.y_nm as f64 - from.y_nm as f64;
     dx.hypot(dy).round() as i64
 }
 
-/// Sign of the turn from `a`→`b` to `a`→`c`, exact in 128-bit integers.
+/// Sign of the turn from `a`→`b` to `a`→`c`, exact over the whole `i64` range: each
+/// difference fits in `i128`, and each product's magnitude fits in `u128`, so the two
+/// products are compared by sign and magnitude without overflow.
 fn orientation(a: Point, b: Point, c: Point) -> i8 {
-    let cross = i128::from(b.x_nm - a.x_nm) * i128::from(c.y_nm - a.y_nm) - i128::from(b.y_nm - a.y_nm) * i128::from(c.x_nm - a.x_nm);
-    cross.signum() as i8
+    /// A product of two differences as (sign, magnitude).
+    fn product(left: i128, right: i128) -> (i8, u128) {
+        let sign = (left.signum() * right.signum()) as i8;
+        (sign, left.unsigned_abs() * right.unsigned_abs())
+    }
+    let delta = |to: i64, from: i64| i128::from(to) - i128::from(from);
+    let first = product(delta(b.x_nm, a.x_nm), delta(c.y_nm, a.y_nm));
+    let second = product(delta(b.y_nm, a.y_nm), delta(c.x_nm, a.x_nm));
+    // Sign of first - second.
+    match (first.0, second.0) {
+        (f, s) if f > s => 1,
+        (f, s) if f < s => -1,
+        (0, _) => 0,
+        (1, _) => first.1.cmp(&second.1) as i8,
+        _ => second.1.cmp(&first.1) as i8,
+    }
 }
 
 /// Whether two segments cross at one point inside both. Shared or touching ends, an end lying
@@ -127,29 +143,45 @@ pub fn segments_cross(a: (Point, Point), b: (Point, Point)) -> bool {
     d1 * d2 < 0 && d3 * d4 < 0
 }
 
-/// Every crossing pair `(i, j)` with `i < j`, in increasing order. A sweep over X keeps only
-/// segments whose X range still reaches the current one and tests a pair exactly once its
-/// bounding boxes overlap, so the cost is O(n log n) plus the overlapping-box pairs, not a
-/// test of every pair.
-pub fn crossing_pairs(segments: &[(Point, Point)]) -> Vec<(usize, usize)> {
+/// Call `visit(i, j)` with `i < j` once for every crossing pair, in sweep order, without
+/// storing the pairs. A sweep over X keeps only segments whose X range still reaches the
+/// current one and tests a pair exactly once its bounding boxes overlap, so the cost is
+/// O(n log n) plus the overlapping-box pairs, not a test of every pair.
+pub fn for_each_crossing(segments: &[(Point, Point)], mut visit: impl FnMut(usize, usize)) {
     let bounds = |(a, b): (Point, Point)| (a.x_nm.min(b.x_nm), a.x_nm.max(b.x_nm), a.y_nm.min(b.y_nm), a.y_nm.max(b.y_nm));
     let mut order: Vec<usize> = (0..segments.len()).collect();
     order.sort_by_key(|&index| (bounds(segments[index]).0, index));
     let mut active: Vec<usize> = Vec::new();
-    let mut pairs = Vec::new();
     for &index in &order {
         let (min_x, _, min_y, max_y) = bounds(segments[index]);
         active.retain(|&other| bounds(segments[other]).1 >= min_x);
         for &other in &active {
             let (_, _, other_min_y, other_max_y) = bounds(segments[other]);
             if other_max_y >= min_y && other_min_y <= max_y && segments_cross(segments[other], segments[index]) {
-                pairs.push((other.min(index), other.max(index)));
+                visit(other.min(index), other.max(index));
             }
         }
         active.push(index);
     }
-    pairs.sort_unstable();
-    pairs
+}
+
+/// Most distinct net pairs a report may count crossings for; past it the report is refused
+/// rather than holding a map that grows with the crossing count.
+pub const MAX_CROSSING_NET_PAIRS: usize = 65_536;
+
+/// Rank crossing counts per net pair: most crossings first, then by the pair's names with
+/// the smaller name first, then by net index, so a cut list keeps the documented rows.
+fn rank_net_pairs(pairs: BTreeMap<(usize, usize), usize>, name: impl Fn(usize) -> String) -> Vec<NetPairRow> {
+    let mut rows: Vec<(NetPairRow, (usize, usize))> = pairs
+        .into_iter()
+        .map(|((a, b), crossings)| {
+            let (first, second) = (name(a), name(b));
+            let nets = if first <= second { [first, second] } else { [second, first] };
+            (NetPairRow { nets, crossings }, (a, b))
+        })
+        .collect();
+    rows.sort_by(|a, b| b.0.crossings.cmp(&a.0.crossings).then_with(|| a.0.nets.cmp(&b.0.nets)).then(a.1.cmp(&b.1)));
+    rows.into_iter().map(|(row, _)| row).collect()
 }
 
 impl BoardView<'_> {
@@ -157,10 +189,12 @@ impl BoardView<'_> {
     /// airwires with an end on one of those placements and lists only those placements;
     /// `None` reports the whole board. Each ranked list keeps `limit` rows: nets and
     /// footprints by length, longest first; net pairs by crossings, most first; ties by
-    /// name or ID, so the same placement always gives the same report. Errors are the
-    /// ratsnest's own, such as a board without accepted connectivity.
-    pub fn placement_report(self, footprints: Option<&BTreeSet<u64>>, limit: usize) -> Result<PlacementReport, String> {
-        let ratsnest = self.ratsnest()?;
+    /// name or ID, so the same placement always gives the same report. The ratsnest's own
+    /// errors, such as a board without accepted connectivity, are `unavailable`; crossings
+    /// among more than [`MAX_CROSSING_NET_PAIRS`] net pairs are `cap_exceeded`, with no
+    /// partial totals.
+    pub fn placement_report(self, footprints: Option<&BTreeSet<u64>>, limit: usize) -> Result<PlacementReport, crate::CommandError> {
+        let ratsnest = self.ratsnest().map_err(crate::CommandError::Unavailable)?;
         let project = self.project();
         let baseline = project.board.baseline.as_ref();
         let net_name = |net: usize| baseline.and_then(|baseline| baseline.net_name(net)).unwrap_or_else(|| "Unresolved net".into());
@@ -169,7 +203,6 @@ impl BoardView<'_> {
         let lines: Vec<&Airwire> = ratsnest.lines.iter().filter(|line| selected(&line.from) || selected(&line.to)).collect();
         let lengths: Vec<i64> = lines.iter().map(|line| airwire_length_nm(line.from.position, line.to.position)).collect();
         let segments: Vec<(Point, Point)> = lines.iter().map(|line| (line.from.position, line.to.position)).collect();
-        let crossings = crossing_pairs(&segments);
 
         let mut nets = BTreeMap::<usize, (usize, i64, usize)>::new();
         let mut parts = BTreeMap::<u64, (usize, i64)>::new();
@@ -185,13 +218,26 @@ impl BoardView<'_> {
             }
         }
         let mut pairs = BTreeMap::<(usize, usize), usize>::new();
-        for &(left, right) in &crossings {
+        let mut crossings = 0_usize;
+        let mut over_budget = false;
+        for_each_crossing(&segments, |left, right| {
             let (a, b) = (lines[left].net, lines[right].net);
-            *pairs.entry((a.min(b), a.max(b))).or_default() += 1;
+            let key = (a.min(b), a.max(b));
+            if !pairs.contains_key(&key) && pairs.len() >= MAX_CROSSING_NET_PAIRS {
+                over_budget = true;
+                return;
+            }
+            *pairs.entry(key).or_default() += 1;
+            crossings += 1;
             nets.entry(a).or_default().2 += 1;
             if a != b {
                 nets.entry(b).or_default().2 += 1;
             }
+        });
+        if over_budget {
+            return Err(crate::CommandError::CapExceeded(format!(
+                "Airwires cross between more than {MAX_CROSSING_NET_PAIRS} pairs of nets; narrow the report with `footprints`."
+            )));
         }
 
         let mut net_rows: Vec<NetRow> =
@@ -204,8 +250,6 @@ impl BoardView<'_> {
             })
             .collect();
         part_rows.sort_by(|a, b| b.1.length_nm.cmp(&a.1.length_nm).then(a.0.cmp(&b.0)));
-        let mut pair_rows: Vec<((usize, usize), usize)> = pairs.into_iter().collect();
-        pair_rows.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         let mut longest: Vec<usize> = (0..lines.len()).collect();
         longest.sort_by(|&a, &b| lengths[b].cmp(&lengths[a]).then(a.cmp(&b)));
         longest.truncate(limit);
@@ -241,14 +285,11 @@ impl BoardView<'_> {
         Ok(PlacementReport {
             airwires: lines.len(),
             length_nm: lengths.iter().sum(),
-            crossings: crossings.len(),
+            crossings,
             missing_endpoints,
             nets: Ranked::cut(net_rows, limit),
             footprints: Ranked::cut(part_rows.into_iter().map(|(_, row)| row).collect(), limit),
-            crossing_net_pairs: Ranked::cut(
-                pair_rows.into_iter().map(|((a, b), crossings)| NetPairRow { nets: [net_name(a), net_name(b)], crossings }).collect(),
-                limit,
-            ),
+            crossing_net_pairs: Ranked::cut(rank_net_pairs(pairs, net_name), limit),
             longest_airwires: Ranked { omitted: lines.len() - longest.len(), rows: longest_rows },
         })
     }
@@ -277,7 +318,7 @@ impl crate::Session {
                     .collect::<Result<BTreeSet<u64>, _>>()?,
             ),
         };
-        let report = view.placement_report(footprints.as_ref(), limit).map_err(crate::CommandError::Unavailable)?;
+        let report = view.placement_report(footprints.as_ref(), limit)?;
         let mut value = serde_json::to_value(&report).map_err(|error| crate::CommandError::Unavailable(error.to_string()))?;
         value["version"] = json!(REPORT_VERSION);
         value["board"] = json!(board.board);

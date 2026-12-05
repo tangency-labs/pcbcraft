@@ -169,5 +169,30 @@ fn sweep_matches_all_pairs() {
         }
     }
     assert!(!brute.is_empty());
-    assert_eq!(crossing_pairs(&segments), brute);
+    let mut swept = Vec::new();
+    for_each_crossing(&segments, |i, j| swept.push((i, j)));
+    swept.sort_unstable();
+    assert_eq!(swept, brute);
+}
+
+/// The orientation test is exact at the ends of the `i64` range, where differences and
+/// their products no longer fit the coordinate type.
+#[test]
+fn crossing_test_is_exact_over_the_whole_coordinate_range() {
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    assert!(segments_cross((p(i64::MIN, 0), p(i64::MAX, 0)), (p(1, -1), p(1, 1))));
+    assert!(segments_cross((p(i64::MIN, i64::MIN), p(i64::MAX, i64::MAX)), (p(i64::MIN, i64::MAX), p(i64::MAX, i64::MIN))));
+    assert!(!segments_cross((p(i64::MIN, 0), p(i64::MAX, 0)), (p(i64::MIN, 1), p(i64::MAX, 1))));
+}
+
+/// Tied net pairs rank by their names, not by accepted net index, and each pair names the
+/// smaller name first.
+#[test]
+fn tied_net_pairs_rank_by_name_not_index() {
+    let names = ["Z", "M", "A"];
+    let pairs: BTreeMap<(usize, usize), usize> = [((0, 1), 2), ((0, 2), 2), ((1, 2), 2), ((0, 0), 5)].into_iter().collect();
+    let rows = rank_net_pairs(pairs, |net| names[net].to_owned());
+    let ranked: Vec<_> = rows.iter().map(|row| (row.nets.clone(), row.crossings)).collect();
+    let pair = |a: &str, b: &str| [a.to_owned(), b.to_owned()];
+    assert_eq!(ranked, [(pair("Z", "Z"), 5), (pair("A", "M"), 2), (pair("A", "Z"), 2), (pair("M", "Z"), 2)]);
 }

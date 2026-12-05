@@ -71,11 +71,14 @@ The reply's `placement_report` holds:
 
 Each list has `rows` and `omitted`. `limit` (1 to 1000, default 20) sets the rows per
 list. `footprints` limits the report to airwires with an end on those placements, and
-lists only those placements; an unknown ID is `not_found`. Ties are broken by net name,
-footprint ID or ratsnest order, so the same placement always gives the same report.
+lists only those placements; an unknown ID is `not_found`. Ties are broken by net name
+(net pairs by both names, the smaller first), footprint ID or ratsnest order, so the
+same placement always gives the same report.
 
 Crossings are found with a sweep over X that tests a pair only when their bounding
-boxes overlap. A board without accepted connectivity is refused as `unavailable`.
+boxes overlap. A board without accepted connectivity is refused as `unavailable`. If
+airwires cross between more than 65,536 pairs of nets, the report is refused as
+`cap_exceeded` with no partial totals; narrow it with `footprints`.
 The report does not cover per net class totals, decoupling distances or a dry-run
 move; compare two placements by running it before and after a move.
 
