@@ -288,8 +288,8 @@ mod tests {
         assert_eq!(load(&root).unwrap(), authored);
     }
 
-    /// Native folder Save/Open reads registered variant documents, and deleting the last
-    /// variant removes its file and restores the exact original bytes.
+    /// Native folder Save/Open of a project with no board reads its registered variant
+    /// documents from `variants/`, and deleting the last variant removes the file and folder.
     #[test]
     fn assembly_variant_folder_save_reopen_and_delete() {
         use pcbcraft_engine::{CREATE_VARIANT, DELETE_VARIANT};
@@ -297,12 +297,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("variant-board");
         let mut session = Session::default();
-        session.apply("project.new", &json!({"name":"Variant board","create_board":true})).unwrap();
+        session.apply("project.new", &json!({"name":"Variant board"})).unwrap();
         let empty = encode_documents(session.snapshot().unwrap()).unwrap();
         save(&root, None, &empty, &mut |_| Ok(())).unwrap();
-        let board = session.project().unwrap().board_target().unwrap().board;
         let id = "00000000-0000-0000-0000-000000000084";
-        session.apply(CREATE_VARIANT, &json!({"board":board,"variant":id,"name":"Lite","expected_revision":session.revision()})).unwrap();
+        session.apply(CREATE_VARIANT, &json!({"variant":id,"name":"Lite","expected_revision":session.revision()})).unwrap();
         let authored = encode_documents(session.snapshot().unwrap()).unwrap();
         save(&root, Some(&empty), &authored, &mut |_| Ok(())).unwrap();
         let reopened = open(&root.join(ENTRY_POINT)).unwrap();
@@ -310,7 +309,7 @@ mod tests {
         assert_eq!(encode_documents(reopened).unwrap(), authored);
 
         // A variant document the registry does not list is refused by name, on open and preview.
-        let listed = authored.keys().find(|path| path.contains("/variants/")).unwrap();
+        let listed = authored.keys().find(|path| path.starts_with("variants/")).unwrap();
         let stray = listed.replace(id, "00000000-0000-0000-0000-000000000085");
         fs::write(root.join(&stray), &authored[listed]).unwrap();
         for error in [open(&root).unwrap_err(), preview(&root).unwrap_err()] {
@@ -322,7 +321,7 @@ mod tests {
         let deleted = encode_documents(session.snapshot().unwrap()).unwrap();
         save(&root, Some(&authored), &deleted, &mut |_| Ok(())).unwrap();
         assert!(open(&root).unwrap().assembly_variants().is_empty());
-        let variant_files: Vec<_> = authored.keys().filter(|path| path.contains("/variants/")).collect();
+        let variant_files: Vec<_> = authored.keys().filter(|path| path.starts_with("variants/")).collect();
         assert_eq!(variant_files.len(), 1);
         assert!(!root.join(variant_files[0]).exists());
         assert!(!root.join(variant_files[0]).parent().unwrap().exists());

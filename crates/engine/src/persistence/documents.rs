@@ -45,7 +45,7 @@ pub const MAX_DOCUMENTS_BYTES: usize = 48 * 1024 * 1024;
 pub const MAX_DOCUMENTS: usize = 4096;
 /// The sole project entry-point version emitted by the native writer.
 pub const CURRENT_PROJECT_FORMAT: &str = "pcbcraft-project/68";
-/// The current vocabulary plus registered board assembly variants. Written only when a variant
+/// The current vocabulary plus registered project assembly variants. Written only when a variant
 /// exists, so projects without variants keep project/68 and their bytes.
 pub const VARIANT_PROJECT_FORMAT: &str = "pcbcraft-project/69";
 const PRE_INTENT_PROJECT_FORMAT: &str = "pcbcraft-project/63";
@@ -200,9 +200,9 @@ fn project_write_format(project: &Project) -> &'static str {
     if project.assembly_variants().is_empty() { CURRENT_PROJECT_FORMAT } else { VARIANT_PROJECT_FORMAT }
 }
 
-/// The registered document of one variant, in its board's folder.
-fn variant_path(board_path: &str, id: Uuid) -> Option<String> {
-    board_path.strip_suffix("board.json").filter(|prefix| !prefix.is_empty()).map(|prefix| format!("{prefix}variants/{id}.json"))
+/// The registered document of one variant, in the project's `variants` folder.
+fn variant_path(id: Uuid) -> String {
+    format!("variants/{id}.json")
 }
 
 /// Select the sheet writer generation from the presence of an authored parent-pin position.
@@ -854,7 +854,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let mut assembly_variants = Vec::with_capacity(variant_ids.len());
     for id in variant_ids {
-        let path = board_path.as_deref().and_then(|board| variant_path(board, id)).ok_or("Assembly variants require a registered board folder.")?;
+        let path = variant_path(id);
         let bytes = documents.get(&path).ok_or_else(|| format!("{path}: missing assembly variant document"))?;
         refuse_newer_tag(&path, bytes, crate::board::assembly::variants::FORMAT)?;
         let variant = crate::board::assembly::variants::Variant::decode(bytes).map_err(|error| format!("{path}: {error}"))?;
@@ -864,8 +864,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         assembly_variants.push(variant);
         used.insert(path);
     }
-    let board = registrations.as_ref().and_then(|records| records.first()).map(|record| record.id);
-    crate::board::assembly::variants::validate(&assembly_variants, board).map_err(|error| format!("{ENTRY_POINT}: {error}"))?;
+    crate::board::assembly::variants::validate(&assembly_variants).map_err(|error| format!("{ENTRY_POINT}: {error}"))?;
     let instance_records = if occurrences {
         match (project_instances_path(&documents[ENTRY_POINT])?, project.schematic_instances.clone()) {
             (Some(path), None) => {
@@ -2616,13 +2615,9 @@ impl DocumentsEncoder {
                     if !p.lifecycle.is_empty() {
                         self.documents.insert(LIFECYCLE_PATH.into(), p.lifecycle.encode()?);
                     }
-                    crate::board::assembly::variants::validate(p.assembly_variants(), p.board_target().map(|target| target.board))?;
+                    crate::board::assembly::variants::validate(p.assembly_variants())?;
                     for variant in p.assembly_variants() {
-                        let path = p
-                            .board_document_path()
-                            .and_then(|board| variant_path(&board, variant.id))
-                            .ok_or("Assembly variants require a registered board folder.")?;
-                        self.documents.insert(path, variant.encode()?);
+                        self.documents.insert(variant_path(variant.id), variant.encode()?);
                     }
                     let format = project_write_format(p);
                     write!(self.bytes, "{{\n  \"format\": \"{format}\",\n  \"id\": \"{}\",\n  \"name\": {},\n", p.id, json(&p.name)?)

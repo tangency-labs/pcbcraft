@@ -6168,37 +6168,6 @@
         "type": "object"
       }
     },
-    "pcb.create_variant": {
-      "params": {
-        "additionalProperties": false,
-        "properties": {
-          "board": {
-            "format": "uuid",
-            "type": "string"
-          },
-          "expected_revision": {
-            "minimum": 0,
-            "type": "integer"
-          },
-          "name": {
-            "type": "string"
-          },
-          "variant": {
-            "format": "uuid",
-            "not": {
-              "const": "00000000-0000-0000-0000-000000000000"
-            },
-            "type": "string"
-          }
-        },
-        "required": [
-          "expected_revision",
-          "variant",
-          "name"
-        ],
-        "type": "object"
-      }
-    },
     "pcb.cut": {
       "params": {
         "additionalProperties": false,
@@ -6462,29 +6431,6 @@
         },
         "required": [
           "expected_revision"
-        ],
-        "type": "object"
-      }
-    },
-    "pcb.delete_variant": {
-      "params": {
-        "additionalProperties": false,
-        "properties": {
-          "expected_revision": {
-            "minimum": 0,
-            "type": "integer"
-          },
-          "variant": {
-            "format": "uuid",
-            "not": {
-              "const": "00000000-0000-0000-0000-000000000000"
-            },
-            "type": "string"
-          }
-        },
-        "required": [
-          "expected_revision",
-          "variant"
         ],
         "type": "object"
       }
@@ -8373,19 +8319,6 @@
       }
     },
     "pcb.inspect_layer_groups": {
-      "params": {
-        "additionalProperties": false,
-        "properties": {
-          "board": {
-            "format": "uuid",
-            "type": "string"
-          }
-        },
-        "required": [],
-        "type": "object"
-      }
-    },
-    "pcb.inspect_variants": {
       "params": {
         "additionalProperties": false,
         "properties": {
@@ -12586,33 +12519,6 @@
         "type": "object"
       }
     },
-    "pcb.rename_variant": {
-      "params": {
-        "additionalProperties": false,
-        "properties": {
-          "expected_revision": {
-            "minimum": 0,
-            "type": "integer"
-          },
-          "name": {
-            "type": "string"
-          },
-          "variant": {
-            "format": "uuid",
-            "not": {
-              "const": "00000000-0000-0000-0000-000000000000"
-            },
-            "type": "string"
-          }
-        },
-        "required": [
-          "expected_revision",
-          "variant",
-          "name"
-        ],
-        "type": "object"
-      }
-    },
     "pcb.relations": {
       "params": {
         "additionalProperties": false,
@@ -15002,43 +14908,6 @@
         "type": "object"
       }
     },
-    "pcb.set_variant_population": {
-      "params": {
-        "additionalProperties": false,
-        "properties": {
-          "expected_revision": {
-            "minimum": 0,
-            "type": "integer"
-          },
-          "population": {
-            "additionalProperties": {
-              "type": [
-                "boolean",
-                "null"
-              ]
-            },
-            "minProperties": 1,
-            "propertyNames": {
-              "pattern": "^component-[1-9][0-9]*$"
-            },
-            "type": "object"
-          },
-          "variant": {
-            "format": "uuid",
-            "not": {
-              "const": "00000000-0000-0000-0000-000000000000"
-            },
-            "type": "string"
-          }
-        },
-        "required": [
-          "expected_revision",
-          "variant",
-          "population"
-        ],
-        "type": "object"
-      }
-    },
     "pcb.set_via_net": {
       "params": {
         "additionalProperties": false,
@@ -15744,6 +15613,32 @@
         "type": "object"
       }
     },
+    "project.bom": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "grouped": {
+            "type": "boolean"
+          },
+          "variant": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "format": "uuid",
+                "not": {
+                  "const": "00000000-0000-0000-0000-000000000000"
+                },
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
     "project.compare_netlist": {
       "params": {
         "additionalProperties": false,
@@ -15755,6 +15650,93 @@
         },
         "required": [
           "netlist"
+        ],
+        "type": "object"
+      }
+    },
+    "project.create_variant": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "variant": {
+            "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "variant",
+          "name"
+        ],
+        "type": "object"
+      }
+    },
+    "project.delete_variant": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "variant": {
+            "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "variant"
+        ],
+        "type": "object"
+      }
+    },
+    "project.export_bom": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "format": {
+            "enum": [
+              "csv",
+              "tsv",
+              "xlsx",
+              "html"
+            ],
+            "type": "string"
+          },
+          "grouped": {
+            "type": "boolean"
+          },
+          "variant": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "format": "uuid",
+                "not": {
+                  "const": "00000000-0000-0000-0000-000000000000"
+                },
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "required": [
+          "format"
         ],
         "type": "object"
       }
@@ -15797,6 +15779,14 @@
         "type": "object"
       }
     },
+    "project.inspect_variants": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
     "project.new": {
       "params": {
         "additionalProperties": false,
@@ -15822,6 +15812,70 @@
         },
         "required": [
           "name"
+        ],
+        "type": "object"
+      }
+    },
+    "project.rename_variant": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "variant": {
+            "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "variant",
+          "name"
+        ],
+        "type": "object"
+      }
+    },
+    "project.set_variant_population": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "population": {
+            "additionalProperties": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "minProperties": 1,
+            "propertyNames": {
+              "pattern": "^component-[1-9][0-9]*$"
+            },
+            "type": "object"
+          },
+          "variant": {
+            "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "variant",
+          "population"
         ],
         "type": "object"
       }

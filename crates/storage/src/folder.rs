@@ -358,7 +358,7 @@ fn recover(root: &Path, checkpoint: &mut impl FnMut(&str) -> Result<(), String>)
             return Err(format!("{relative} changed during recovery; publication stopped."));
         }
         let removed_owned_leaf =
-            after.is_none() && (relative.ends_with("/board.json") || relative.ends_with("/instances.json") || relative.contains("/variants/"));
+            after.is_none() && (relative.ends_with("/board.json") || relative.ends_with("/instances.json") || relative.starts_with("variants/"));
         if current != after {
             if let Some(bytes) = after {
                 let temporary = format!("publication-{index}.tmp");
@@ -485,25 +485,9 @@ fn read_documents_at(root: &Path, recovering: bool, entry_point: &str) -> Result
     {
         documents.insert(path, bytes);
     }
-    // The registered board's whole variants folder is read within the scan bounds; decode
-    // reports a registered document that is missing and refuses one that is not registered.
-    if let Some(entry) = documents.get(entry_point)
-        && let Some(board) = pcbcraft_engine::persistence::project_board_path(entry)?
-        && let Some((folder, _)) = board.rsplit_once('/')
-    {
-        let variants = Path::new(folder).join("variants");
-        match fs::symlink_metadata(root.join(&variants)) {
-            Ok(_) => {
-                for directory in variants.ancestors().filter(|directory| !directory.as_os_str().is_empty()) {
-                    regular_directory(&root.join(directory))?;
-                }
-                scan(root, &root.join(&variants), &mut documents, 0, multiplier, &mut entries)?;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(error(e)),
-        }
-    }
-    for name in ["sheets", "library", "assets"] {
+    // `variants` is scanned whole: decode reports a registered document that is missing and
+    // refuses one that is not registered.
+    for name in ["sheets", "library", "assets", "variants"] {
         let path = root.join(name);
         match fs::symlink_metadata(&path) {
             Ok(_) => scan(root, &path, &mut documents, 0, multiplier, &mut entries)?,
