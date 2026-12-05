@@ -638,7 +638,7 @@ impl RectPad {
             || self.pad_stack.as_ref().is_some_and(|stack| stack.has_concave_polygon())
     }
 
-    /// Whether a face carries separate paste openings, which need footprint format 15.
+    /// Whether a face carries separate paste openings, which need footprint format 15 or 21.
     pub(crate) fn has_paste_openings(&self) -> bool {
         self.pad_stack.as_ref().is_some_and(|stack| stack.has_paste_openings())
     }

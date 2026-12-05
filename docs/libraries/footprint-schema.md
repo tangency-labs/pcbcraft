@@ -437,7 +437,7 @@ openings. An omitted opening closes the derived aperture, and an unspecified
 opening uses the usual pad-derived geometry. PCB Layout uses board-local Pad
 Properties overrides keyed by the placed footprint and pad number. Footprint
 Editor changes define reusable defaults. Several paste openings on one face,
-for a windowed thermal-pad stencil, need format 15; see
+for a windowed thermal-pad stencil, need format 15 or 21; see
 [windowed paste openings](footprint-schema-v14.md#windowed-paste-openings).
 
 ## Semantic validation

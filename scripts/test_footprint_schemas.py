@@ -449,7 +449,7 @@ class Footprint14CandidateTests(unittest.TestCase):
         self.assertNotEqual(self.check(document, enable=False).returncode, 0)
 
     def test_native_footprint_windowed_paste_openings(self):
-        """Accept 2 to 64 simple paste openings per face in format 15 only, never beside a single opening."""
+        """Accept 2 to 64 simple paste openings per face in format 15 (format 21 is tested below), never beside a single opening."""
         document = json.loads((ROOT / "libraries/basic-components/footprints/resistor-0402.json").read_text())
         window = {"geometry": {"width_nm": 200000, "height_nm": 200000, "rotation": 0, "shape": "rectangle"},
                   "offset": {"x_nm": -130000, "y_nm": 0}}
