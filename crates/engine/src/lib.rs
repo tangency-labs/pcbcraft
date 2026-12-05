@@ -126,6 +126,8 @@ pub const UNTITLED: &str = "Untitled";
 
 #[derive(Clone, Copy, Debug)]
 enum ParamKind {
+    /// Where `pcb.place_near_pad` puts the part relative to its anchor.
+    PlacementDirection,
     PartTerminal,
     LogicalPartTerminal,
     PinFunction,
@@ -460,6 +462,7 @@ impl ParamKind {
                 json!({"type":"array","minItems":1,"maxItems":board::track::MAX_TRACKS,"items":{"type":"object","properties":{"track":{"type":"string","format":"uuid"},"start":point_schema(),"end":point_schema(),"bends":{"type":"array","maxItems":board::track::MAX_PATH_POINTS-2,"items":point_schema()}},"required":["track","start","end"],"additionalProperties":false}})
             }
             Self::AlignMode => json!({"type":"string","enum":ALIGN_MODES}),
+            Self::PlacementDirection => json!({"type":"string","enum":board::near::DIRECTIONS}),
             Self::FootprintPitch => json!({"type":"integer","minimum":1,"maximum":board::transform::MAX_FOOTPRINT_PITCH_NM}),
             Self::BoardSide => json!({"type":"string","enum":["front","back"]}),
             Self::BoardRules => board::rules::schema(),
@@ -968,6 +971,8 @@ impl ParamKind {
             Self::TrackEnds => Err("must list tracks with a UUID and bounded start and end points"),
             Self::AlignMode if value.as_str().and_then(AlignMode::parse).is_some() => Ok(()),
             Self::AlignMode => Err("must be an alignment mode"),
+            Self::PlacementDirection if value.as_str().is_some_and(|name| board::near::DIRECTIONS.contains(&name)) => Ok(()),
+            Self::PlacementDirection => Err("must be auto, left, right, above or below"),
             Self::FootprintPitch if value.as_i64().is_some_and(|n| (1..=board::transform::MAX_FOOTPRINT_PITCH_NM).contains(&n)) => Ok(()),
             Self::FootprintPitch => Err("requires pitch_nm to be a positive whole number of nanometers within the maximum placement span"),
             Self::LayerChanges => Err("must contain layer changes with a vertex index and a copper layer UUID"),
@@ -1258,6 +1263,7 @@ const SYMBOL_FIELD_EDITS: [&str; 8] = ["reference", "value", "designator_locked"
 /// Assign a pinned generic footprint and record its physical pad mapping.
 pub const PLACE_FOOTPRINT: &str = "pcb.place_footprint";
 pub use board::assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINTS};
+pub use board::near::PLACE_NEAR_PAD;
 pub use board::transform::{ALIGN_FOOTPRINTS, ALIGN_MODES, AlignMode};
 pub use board::update::INITIALIZE_BASELINE as INITIALIZE_UPDATE_BASELINE;
 pub use board::update::{APPLY_UPDATE, CANCEL_UPDATE, PREVIEW_UPDATE};
@@ -2309,6 +2315,47 @@ const CATALOG: &[Command] = &[
                 required: false,
                 name: "side",
                 summary: "front or back; a back footprint is mirrored and uses the back copper and technical layers. Omitted keeps the side",
+                kind: ParamKind::BoardSide,
+            },
+            EXPECTED_REVISION,
+        ],
+    },
+    Command {
+        id: PLACE_NEAR_PAD,
+        title: "Place Footprint Near Pad",
+        summary: "Move one footprint next to a pad of another footprint. Its courtyard sits gap_nm beyond the anchor footprint's courtyard in the chosen direction, with its pad on the anchor pad's net (or its origin) level with that pad. auto tries every direction, nearest first. Refused, naming each direction's reason, when the spot overlaps another courtyard, enters a footprint rule area or leaves the board. Track ends on its pads follow them. One undoable edit.",
+        params: &[
+            BOARD,
+            Param { required: true, name: "footprint", summary: "Placed footprint ID to move", kind: ParamKind::FootprintId },
+            Param {
+                required: true,
+                name: "anchor_footprint",
+                summary: "Placed footprint ID that owns the anchor pad; it does not move",
+                kind: ParamKind::FootprintId,
+            },
+            Param { required: true, name: "anchor_pad", summary: "Physical pad number on the anchor footprint", kind: ParamKind::PhysicalPadId },
+            Param {
+                required: false,
+                name: "direction",
+                summary: "left, right, above or below the anchor footprint as seen from the top with Y down, or auto (default) for the nearest free one",
+                kind: ParamKind::PlacementDirection,
+            },
+            Param {
+                required: false,
+                name: "gap_nm",
+                summary: "Courtyard-to-courtyard gap in nanometers, default 0 (touching)",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                required: false,
+                name: "rotation",
+                summary: "Counterclockwise whole degrees from 0 through 359 for the moved footprint; omitted keeps its rotation",
+                kind: ParamKind::BoardRotation,
+            },
+            Param {
+                required: false,
+                name: "side",
+                summary: "front or back for the moved footprint; omitted keeps its side",
                 kind: ParamKind::BoardSide,
             },
             EXPECTED_REVISION,
@@ -4343,6 +4390,7 @@ impl Session {
             | PLACE_ASSIGNED_FOOTPRINTS
             | board::padstack::SET_PAD_PROPERTIES
             | SET_FOOTPRINT_TRANSFORM
+            | PLACE_NEAR_PAD
             | SET_FOOTPRINT_REFERENCE_OFFSET
             | SET_FOOTPRINT_REFERENCE_TEXT
             | DELETE_FOOTPRINTS
@@ -4747,7 +4795,7 @@ impl Session {
 
     /// Run a command as [`Self::execute`] would, but answer without the project inspection, for
     /// clients that asked for none. Footprint moves (see [`reports_dragged_tracks`]) answer
-    /// `{"revision","dragged_tracks"}`; every other command answers `{"revision"}` from
+    /// `{"revision","dragged_tracks"}`, plus `placement` for `pcb.place_near_pad`; every other command answers `{"revision"}` from
     /// [`Self::apply`]. Scope and stale-revision refusals come first, as in `execute`.
     pub fn execute_without_inspection(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
         if !reports_dragged_tracks(id, params) {
@@ -4755,8 +4803,12 @@ impl Session {
         }
         self.authorize_command(id)?;
         self.refuse_stale(id, params)?;
-        let dragged = self.move_footprints(id, params, |_, _| Ok::<(), CommandError>(()))?;
-        Ok(json!({"revision":self.revision,"dragged_tracks":dragged.report()}))
+        let (dragged, placement) = self.move_footprints(id, params, |_, _, _| Ok::<(), CommandError>(()))?;
+        let mut reply = json!({"revision":self.revision,"dragged_tracks":dragged.report()});
+        if let Some(placement) = placement {
+            reply["placement"] = placement;
+        }
+        Ok(reply)
     }
 
     /// Run a footprint move (see [`reports_dragged_tracks`]) as [`Self::execute`] answers it, the
@@ -4780,6 +4832,7 @@ impl Session {
 
     /// Build the inspection reply of a footprint move against the prospective project and let
     /// `check_reply` accept it before publication. A no-op move checks the unchanged inspection.
+    /// `pcb.place_near_pad` adds its chosen `placement` to the reply before it is checked.
     fn move_footprints_with_inspection<E: From<CommandError>>(
         &mut self,
         id: &str,
@@ -4787,9 +4840,12 @@ impl Session {
         check_reply: impl FnOnce(&Value) -> Result<(), E>,
     ) -> Result<Value, E> {
         let mut reply = None;
-        self.move_footprints(id, params, |session: &Self, dragged: &board::track::DraggedTracks| -> Result<(), E> {
+        self.move_footprints(id, params, |session: &Self, dragged: &board::track::DraggedTracks, placement: Option<&Value>| -> Result<(), E> {
             let mut inspection = session.inspect();
             inspection["dragged_tracks"] = dragged.report();
+            if let Some(placement) = placement {
+                inspection["placement"] = placement.clone();
+            }
             check_reply(&inspection)?;
             reply = Some(inspection);
             Ok(())
@@ -4798,26 +4854,41 @@ impl Session {
     }
 
     /// Validate and plan a footprint move, show `check` the session as it would be after the
-    /// move, then publish it and tell the edit observer. Callers check scope and revision first.
+    /// move (with the `pcb.place_near_pad` placement report, if any), then publish it and tell
+    /// the edit observer. Callers check scope and revision first.
     /// A refusal from `check` restores the session exactly (see [`Self::publish_change_checked`]).
     /// A no-op move publishes nothing, is not reported to the observer and reports no tracks.
+    /// Returns the dragged tracks and, for `pcb.place_near_pad`, the chosen placement report.
     fn move_footprints<E: From<CommandError>>(
         &mut self,
         id: &str,
         params: &Value,
-        check: impl FnOnce(&Self, &board::track::DraggedTracks) -> Result<(), E>,
-    ) -> Result<board::track::DraggedTracks, E> {
+        check: impl FnOnce(&Self, &board::track::DraggedTracks, Option<&Value>) -> Result<(), E>,
+    ) -> Result<(board::track::DraggedTracks, Option<Value>), E> {
         self.validate_project_command(id, params)?;
-        let (next, dragged) = if id == SET_FOOTPRINT_TRANSFORM { self.transformed_footprint(params)? } else { self.aligned_footprints(params)? };
+        let (next, dragged, placement) = match id {
+            SET_FOOTPRINT_TRANSFORM => {
+                let (next, dragged) = self.transformed_footprint(params)?;
+                (next, dragged, None)
+            }
+            PLACE_NEAR_PAD => {
+                let (next, dragged, placement) = self.placed_near_pad(params)?;
+                (next, dragged, Some(placement))
+            }
+            _ => {
+                let (next, dragged) = self.aligned_footprints(params)?;
+                (next, dragged, None)
+            }
+        };
         let Some(next) = next else {
-            check(self, &dragged)?;
-            return Ok(dragged);
+            check(self, &dragged, placement.as_ref())?;
+            return Ok((dragged, placement));
         };
         let (next, highest) = self.prepare_change(next)?;
         let next = self.retain_allocation_watermark(Arc::new(next));
-        self.publish_change_checked(next, highest, |session| check(session, &dragged))?;
+        self.publish_change_checked(next, highest, |session| check(session, &dragged, placement.as_ref()))?;
         self.report_committed(id, params);
-        Ok(dragged)
+        Ok((dragged, placement))
     }
 
     /// Run the shared command without building an inspection snapshot. Returns the current
@@ -4989,6 +5060,7 @@ impl Session {
                 | PLACE_FOOTPRINT
                 | board::padstack::SET_PAD_PROPERTIES
                 | SET_FOOTPRINT_TRANSFORM
+                | PLACE_NEAR_PAD
                 | SET_FOOTPRINT_REFERENCE_OFFSET
                 | SET_FOOTPRINT_REFERENCE_TEXT
                 | DELETE_FOOTPRINTS
@@ -5121,6 +5193,7 @@ impl Session {
                 | PLACE_ASSIGNED_FOOTPRINTS
                 | board::padstack::SET_PAD_PROPERTIES
                 | SET_FOOTPRINT_TRANSFORM
+                | PLACE_NEAR_PAD
                 | SET_FOOTPRINT_REFERENCE_OFFSET
                 | SET_FOOTPRINT_REFERENCE_TEXT
                 | DELETE_FOOTPRINTS
@@ -5371,6 +5444,12 @@ impl Session {
             board::padstack::SET_PAD_PROPERTIES => self.set_pad_properties(params)?,
             SET_FOOTPRINT_TRANSFORM => {
                 self.set_footprint_transform(params)?;
+            }
+            PLACE_NEAR_PAD => {
+                // Published here so that `apply` alone reports the edit to the observer.
+                if let (Some(next), _, _) = self.placed_near_pad(params)? {
+                    self.change(next)?;
+                }
             }
             SET_FOOTPRINT_REFERENCE_OFFSET => self.set_footprint_reference_offset(params)?,
             SET_FOOTPRINT_REFERENCE_TEXT => self.set_footprint_reference_text(params)?,
@@ -6205,10 +6284,11 @@ pub fn is_document_preview(id: &str, params: &Value) -> bool {
 }
 
 /// Whether `id` with `params` is a footprint move whose result names the tracks it drags:
-/// `pcb.set_footprint_transform`, and `pcb.align_footprints` except set-pitch distribution,
+/// `pcb.set_footprint_transform`, `pcb.place_near_pad`, and `pcb.align_footprints` except set-pitch distribution,
 /// which runs through the prepared copper path and answers like other copper edits.
 pub fn reports_dragged_tracks(id: &str, params: &Value) -> bool {
-    id == SET_FOOTPRINT_TRANSFORM || (id == ALIGN_FOOTPRINTS && !board::track::preparation::can_prepare_copper_edit(id, params))
+    matches!(id, SET_FOOTPRINT_TRANSFORM | PLACE_NEAR_PAD)
+        || (id == ALIGN_FOOTPRINTS && !board::track::preparation::can_prepare_copper_edit(id, params))
 }
 
 /// Generate a persistent document or board-record ID and report unavailable system entropy.

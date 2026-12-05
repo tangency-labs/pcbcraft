@@ -208,7 +208,7 @@ for target qualification, inspection and unresolved-state behavior.
 
 ## Footprint moves and dragged tracks
 
-`pcb.set_footprint_transform` and `pcb.align_footprints` carry the ends of tracks
+`pcb.set_footprint_transform`, `pcb.place_near_pad` and `pcb.align_footprints` carry the ends of tracks
 that sit on a moved pad on the track's layer; the rest of each track stretches
 (see [align to a reference footprint](../pcb/align-to-reference-footprint.md)).
 Their result names those tracks in `dragged_tracks`, taken from the same pass
@@ -230,12 +230,59 @@ unchanged transform that makes no edit, reports `count: 0` and an empty list.
 
 With the default `inspect: true`, `dragged_tracks` is added beside the project
 inspection. With `inspect: false` the result is only `revision` and
-`dragged_tracks`. Undo restores the tracks with the footprints in one step.
+`dragged_tracks`, plus `placement` for `pcb.place_near_pad`. Undo restores the tracks with the footprints in one step.
 In an open editor, a move whose complete reply (the inspection with
 `dragged_tracks`) would exceed the 16 MiB live reply limit is refused with
 `cap_exceeded` before anything changes; retry it with `inspect: false`.
 Set-pitch distribution (`pitch_nm`) runs as a prepared copper edit and does not
 report its dragged tracks yet, and neither does `pcb.move_items`.
+
+## Placing a footprint next to a pad
+
+`pcb.place_near_pad` moves one footprint next to a pad of another footprint, so
+an agent can put a decoupling capacitor, series resistor or pull-up at the pin it
+serves without working out coordinates:
+
+```json
+{"footprint": "footprint-12", "anchor_footprint": "footprint-3", "anchor_pad": "8",
+ "direction": "auto", "gap_nm": 200000, "rotation": 90, "expected_revision": 41}
+```
+
+- The moved part's courtyard sits `gap_nm` (default 0, touching) beyond the
+  anchor footprint's courtyard on the `direction` side: `left`, `right`, `above`
+  or `below`, as seen from the top with Y pointing down. Parts without a
+  courtyard are measured by their pad copper.
+- Across that direction, the moved part's first pad on the anchor pad's net is
+  level with the anchor pad. When it shares no net, its origin is.
+- `rotation` and `side` (`front` or `back`) set the moved part's orientation;
+  omitted, it keeps its own. The position is computed at that orientation.
+- `auto` (the default) tries the four directions nearest first, by the distance
+  from the anchor pad to the aligned pad, and takes the first free one.
+
+A spot is free when the moved courtyard overlaps no other same-side courtyard
+(touching is allowed, as in DRC), enters no footprint rule area that forbids
+footprints, does not bring the part's own such rule areas over another
+courtyard, and stays inside a closed board outline when one exists. A rule
+area that cannot be resolved refuses every spot. A part without a courtyard is
+not checked for courtyard overlaps or for entering rule areas, since DRC does
+not check those either. It is still checked against the board outline, by its
+pad copper, and still refused when its own rule areas would cover another
+courtyard or when a rule area cannot be resolved. A part with neither a
+courtyard nor pads is not checked against the board outline. When no
+tried spot is free, the command is refused as `unavailable` and nothing
+changes. The message names each direction and its reason, for example
+`No free spot next to U1 (footprint-3) pad 8. right: courtyard overlaps R4 (footprint-9).`
+
+The move uses the same transform as `pcb.set_footprint_transform`: a locked
+part is refused, track ends on its pads follow ([dragged tracks](#footprint-moves-and-dragged-tracks)),
+moves that would join two nets are refused, and Undo restores it in one step.
+The result adds `placement` with the chosen `x_nm`, `y_nm`, `rotation`, `side`,
+`direction`, `gap_nm`, `anchor` and `aligned_pad` (null when no pad shares the
+anchor's net), also with `inspect: false`.
+
+Not yet covered: choosing which pad faces the anchor, a distance limit, a list
+of anchor pads, a dry run that lists the candidates, and batch placement
+([#969](https://github.com/tangency-labs/pcbcraft/issues/969)).
 
 ## Route planning and connected drags
 
