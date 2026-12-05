@@ -28,7 +28,8 @@ impl Project {
         if address.project != self.id || address.scope != self.net_scope() {
             return "foreign";
         }
-        match self.net_registry.record(address.net).map(|r| &r.state) {
+        let records = &self.net_registry.records;
+        match records.binary_search_by_key(&address.net, |record| record.id).ok().map(|i| &records[i].state) {
             Some(State::Active {}) => "active",
             Some(State::Ambiguous { .. }) => "ambiguous",
             Some(State::Retired { .. }) => "retired",
