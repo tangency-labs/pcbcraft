@@ -2996,6 +2996,13 @@ fn headless_lean_checked_cut_keeps_preview_and_clipboard() {
     assert_eq!(denied["structuredContent"]["error"]["code"], "invalid_params");
     assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
     decision["accept_loss"] = json!([losses[0]["id"]]);
+    // Relation reads are reviewed read commands: a read-only session lists its own snapshot's
+    // relations and the same native features, but cannot preview or apply.
+    assert_eq!(lean_relation_result(&mut read_only, "pcb.relations", json!({}))["relations"], json!([]));
+    assert_eq!(
+        lean_relation_result(&mut read_only, "pcb.feature_catalog", json!({"fp":footprint}))["features"],
+        lean_relation_result(&mut server, "pcb.feature_catalog", json!({"fp":footprint}))["features"]
+    );
     for (id, args) in [("pcb.preview_relation", preview_params), ("pcb.apply_relation_preview", decision.clone())] {
         let refused = lean_execute(&mut read_only, id, args);
         assert_eq!(refused["isError"], true, "{refused}");

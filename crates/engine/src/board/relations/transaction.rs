@@ -274,7 +274,7 @@ pub(crate) fn verify_final_with_contacts(
     let final_resolver = catalog::Resolver::new(candidate);
     for row in out.iter_mut().flat_map(|rows| &mut rows.relations) {
         let prior = by_id.remove(&row.id);
-        if row.state != State::Ok {
+        if !matches!(row.state, State::Ok {}) {
             continue;
         }
         let mut refs = row.refs.clone();
@@ -282,7 +282,7 @@ pub(crate) fn verify_final_with_contacts(
         let mut loses = false;
         let mut explicit_model = false;
         let mut repick = false;
-        if let Some((base, prior)) = previous.zip(prior).filter(|(_, prior)| prior.refs == row.refs && prior.state == State::Ok) {
+        if let Some((base, prior)) = previous.zip(prior).filter(|(_, prior)| prior.refs == row.refs && matches!(prior.state, State::Ok {})) {
             for (pick, old_ref) in prior.refs.iter().enumerate() {
                 let offered = catalog::correspondence(base, &final_resolver, old_ref);
                 let choice = choices.remove(&(row.id, pick as u8));
@@ -363,7 +363,7 @@ pub(crate) fn verify_final_with_contacts(
                 report.affected = true;
                 affected.extend(row.refs.iter().filter_map(|r| r.footprint().map(|(id, _)| id)));
             }
-        } else if let Some(prior) = prior.filter(|p| p.refs == row.refs && p.state == State::Ok) {
+        } else if let Some(prior) = prior.filter(|p| p.refs == row.refs && matches!(p.state, State::Ok {})) {
             if explicit_model {
                 return Err(reason(
                     "lost_reference",

@@ -4694,6 +4694,9 @@
           "accept_loss": {
             "items": {
               "format": "uuid",
+              "not": {
+                "const": "00000000-0000-0000-0000-000000000000"
+              },
               "type": "string"
             },
             "maxItems": 2048,
@@ -4703,6 +4706,9 @@
           "confirm_remaps": {
             "items": {
               "format": "uuid",
+              "not": {
+                "const": "00000000-0000-0000-0000-000000000000"
+              },
               "type": "string"
             },
             "maxItems": 4096,
@@ -4715,6 +4721,9 @@
           },
           "token": {
             "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
             "type": "string"
           }
         },
@@ -4734,6 +4743,9 @@
           "accept_loss": {
             "items": {
               "format": "uuid",
+              "not": {
+                "const": "00000000-0000-0000-0000-000000000000"
+              },
               "type": "string"
             },
             "maxItems": 2048,
@@ -4747,6 +4759,9 @@
           "confirm_remaps": {
             "items": {
               "format": "uuid",
+              "not": {
+                "const": "00000000-0000-0000-0000-000000000000"
+              },
               "type": "string"
             },
             "maxItems": 4096,
@@ -4860,6 +4875,9 @@
         "properties": {
           "token": {
             "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
             "type": "string"
           }
         },
@@ -6148,6 +6166,9 @@
           "ids": {
             "items": {
               "format": "uuid",
+              "not": {
+                "const": "00000000-0000-0000-0000-000000000000"
+              },
               "type": "string"
             },
             "maxItems": 2048,
@@ -6727,6 +6748,9 @@
           },
           "id": {
             "format": "uuid",
+            "not": {
+              "const": "00000000-0000-0000-0000-000000000000"
+            },
             "type": "string"
           }
         },
@@ -11587,6 +11611,9 @@
                 },
                 "relation": {
                   "format": "uuid",
+                  "not": {
+                    "const": "00000000-0000-0000-0000-000000000000"
+                  },
                   "type": "string"
                 }
               },
@@ -12062,6 +12089,9 @@
                 },
                 "relation": {
                   "format": "uuid",
+                  "not": {
+                    "const": "00000000-0000-0000-0000-000000000000"
+                  },
                   "type": "string"
                 }
               },

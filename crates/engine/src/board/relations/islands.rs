@@ -228,8 +228,9 @@ impl<'a> Copper<'a> {
 }
 
 /// Return whether two revisions of the same track occupy identical copper geometry and layer.
+/// A straight segment's copper does not depend on its direction, so reversed endpoints match.
 fn same_track_geometry(a: &Track, b: &Track) -> bool {
-    a.layer == b.layer && a.width_nm == b.width_nm && a.start == b.start && a.end == b.end
+    a.layer == b.layer && a.width_nm == b.width_nm && ((a.start == b.start && a.end == b.end) || (a.start == b.end && a.end == b.start))
 }
 
 /// Return whether two revisions of the same via occupy identical copper geometry and layers.
@@ -314,7 +315,12 @@ pub(super) fn check_with(
     bodies: &BTreeSet<String>,
     precomputed: Option<Contacts<'_>>,
 ) -> Result<(), CommandError> {
-    if bodies.is_empty() {
+    // A named footprint that is no longer placed has no final land: when none remains, skip
+    // projecting the candidate's pads at all.
+    let placed = |body: &String| {
+        crate::schematic::wiring::parse_id(body, "footprint-").is_some_and(|fp| super::catalog::footprint(&candidate.board, fp).is_some())
+    };
+    if !bodies.iter().any(placed) {
         return Ok(());
     }
     let Some(after) = Copper::read(candidate, precomputed.as_ref().map(|c| c.lands)) else { return Ok(()) };
@@ -513,4 +519,31 @@ pub(super) fn check_with(
         super::probes::hit(super::probes::Op::VanishedCandidates { removed: vanished.len(), queries, candidates });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Reversing a track's endpoints keeps its copper; moving either endpoint, or changing its
+    /// layer or width, does not.
+    #[test]
+    fn reversed_track_endpoints_are_the_same_copper() {
+        let at = |x_nm, y_nm| Point { x_nm, y_nm };
+        let track =
+            Track { id: Uuid::from_u128(1), locked: false, layer: Uuid::from_u128(2), width_nm: 200_000, start: at(0, 0), end: at(1_000_000, 0) };
+        let reversed = Track { start: track.end, end: track.start, ..track.clone() };
+        assert!(same_track_geometry(&track, &track));
+        assert!(same_track_geometry(&track, &reversed));
+        assert!(same_track_geometry(&reversed, &track));
+        for changed in [
+            Track { end: at(2_000_000, 0), ..track.clone() },
+            Track { start: at(1_000_000, 0), end: at(0, 1), ..track.clone() },
+            Track { start: track.end, end: track.end, ..track.clone() },
+            Track { width_nm: 250_000, ..reversed.clone() },
+            Track { layer: Uuid::from_u128(3), ..reversed.clone() },
+        ] {
+            assert!(!same_track_geometry(&track, &changed), "{changed:?}");
+        }
+    }
 }

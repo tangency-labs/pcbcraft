@@ -35,6 +35,19 @@ fn direct_pad_ties(candidate: &Project, target: BoardTarget) -> DirectPadTies {
     candidate.board_view(target).map_or_else(DirectPadTies::default, DirectPadTies::capture)
 }
 
+/// Outer relation verification of a non-review copper edit needs final island contacts only
+/// when a relation row of either revision names a footprint still placed on the candidate: it
+/// checks only islands holding a land of a named footprint, so rows that name only removed
+/// footprints need no routed or pad contact walk. Shared candidate preparation still runs.
+fn relation_islands_needed(capturing_review: bool, stage: crate::board::relations::RelationStage, source: &Project, candidate: &Project) -> bool {
+    !capturing_review
+        && stage == crate::board::relations::RelationStage::Outer
+        && [&source.board.relations, &candidate.board.relations]
+            .into_iter()
+            .flatten()
+            .any(|relations| relations.names_a_footprint_on(&candidate.board))
+}
+
 /// Whether to capture an immutable copper-edit job for these command parameters.
 pub fn can_prepare_copper_edit(command: &str, params: &Value) -> bool {
     is_copper_edit(command) || is_pitch_edit(command, params)
@@ -333,7 +346,19 @@ impl Session {
                 crate::board::relations::probes::hit(crate::board::relations::probes::Op::Publish(self.relation_stage));
                 self.publish_change(candidate, highest);
             } else {
-                self.change((*candidate).clone())?;
+                // A captured pitch alignment discloses its whole validated selection, including the
+                // fixed anchor, as the native Align handler does; other copper edits name no poses.
+                let poses: Vec<u64> = if is_pitch_edit(prepared.command, &prepared.params) {
+                    prepared.params["footprints"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|id| id.as_str().and_then(|id| crate::schematic::wiring::parse_id(id, "footprint-")))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                self.change_with_native_poses((*candidate).clone(), poses)?;
             }
             self.report_committed(prepared.command, &prepared.params);
         }
@@ -346,11 +371,9 @@ impl Session {
 }
 impl CopperEditJob {
     /// Whether this copper edit needs final island contacts (including direct pad contacts) for
-    /// outer relation verification on the worker thread.
+    /// outer relation verification on the worker thread; see [`relation_islands_needed`].
     fn needs_relation_islands(&self, candidate: &Project) -> bool {
-        !self.capturing_review
-            && self.relation_stage == crate::board::relations::RelationStage::Outer
-            && (self.context.source.snapshot.board.relations.is_some() || candidate.board.relations.is_some())
+        relation_islands_needed(self.capturing_review, self.relation_stage, &self.context.source.snapshot, candidate)
     }
 
     /// Keep the unroute continuation private until the shared deletion checks finish.
@@ -688,10 +711,9 @@ impl CopperEditJob {
                     self.work = 0;
                     return Ok(false);
                 }
-                let needs_relations = !self.capturing_review
-                    && self.relation_stage == crate::board::relations::RelationStage::Outer
-                    && (self.context.source.snapshot.board.relations.is_some()
-                        || self.candidate.as_ref().is_some_and(|candidate| candidate.board.relations.is_some()));
+                let needs_relations = self.candidate.as_ref().is_some_and(|candidate| {
+                    relation_islands_needed(self.capturing_review, self.relation_stage, &self.context.source.snapshot, candidate)
+                });
                 if let (Some(builder), Some(lands), Some(candidate)) = (&mut self.builder, &self.lands, &self.candidate) {
                     let (tracks, vias) = (&candidate.board.tracks, &candidate.board.vias);
                     let members = builder.members();
@@ -785,10 +807,9 @@ impl CopperEditJob {
                     self.work = self.work.saturating_add(budget);
                     return Ok(false);
                 }
-                let needs_relations = !self.capturing_review
-                    && self.relation_stage == crate::board::relations::RelationStage::Outer
-                    && (self.context.source.snapshot.board.relations.is_some()
-                        || self.candidate.as_ref().is_some_and(|candidate| candidate.board.relations.is_some()));
+                let needs_relations = self.candidate.as_ref().is_some_and(|candidate| {
+                    relation_islands_needed(self.capturing_review, self.relation_stage, &self.context.source.snapshot, candidate)
+                });
                 let class_rules = if let (Some(candidate), Some(lands), Some(builder), Some((copper, members))) =
                     (&self.candidate, &self.lands, self.builder.take(), self.class_islands.take())
                 {

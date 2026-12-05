@@ -63,7 +63,7 @@ pub(crate) struct Relation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum State {
-    Ok,
+    Ok {},
     Lost { since_revision: u64 },
 }
 
@@ -254,7 +254,7 @@ impl Relations {
     /// Normalize only references to a matching placed pin whose new namespace is proved by
     /// the native migration plan. Latched display history is not a live binding; leave it intact.
     pub(super) fn migrate_library_addresses(&mut self, board: &super::Board, replacements: &crate::library::compatibility::migration::Replacements) {
-        for reference in self.relations.iter_mut().filter(|row| row.state == State::Ok).flat_map(|row| &mut row.refs) {
+        for reference in self.relations.iter_mut().filter(|row| matches!(row.state, State::Ok {})).flat_map(|row| &mut row.refs) {
             let (fp, def) = match reference {
                 Reference::BoardOrigin {} => continue,
                 Reference::Origin { fp, def }
@@ -286,6 +286,13 @@ impl Relations {
                     .any(|reference| reference.footprint().map_or(carries_outline_datum, |(fp, _)| footprints.contains(&format!("footprint-{fp}"))))
             })
             .count()
+    }
+
+    /// Whether any row, in any state, names a footprint placed on `board`. Island verification
+    /// checks only final islands holding a land of a named footprint, so a board whose rows name
+    /// only footprints that no longer exist has nothing for it to check.
+    pub(crate) fn names_a_footprint_on(&self, board: &super::Board) -> bool {
+        self.relations.iter().flat_map(|row| &row.refs).filter_map(Reference::footprint).any(|(fp, _)| catalog::footprint(board, fp).is_some())
     }
 
     /// Strict F1 ingestion: validate saved rows structurally without resolving or settling.

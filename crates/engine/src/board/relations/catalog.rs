@@ -74,8 +74,9 @@ fn pad<'a>(board: &'a Board, fp: &'a Footprint, number: &str) -> Option<&'a Rect
 }
 
 /// Resolve the sole unambiguous physical copper land for layer-unqualified pad features.
-/// Mask/paste-only stacks keep the base land. Ignore omitted copper layers: the present
-/// lands must agree, and at least one land must remain, to offer a corner or edge.
+/// Mask/paste-only stacks keep the base land. An omitted copper layer (inner or outer) does not
+/// prevent a corner or edge pick when every present land has the same geometry and offset;
+/// present lands that differ, or no present land at all, prevent the pick.
 fn pad_land(board: &Board, fp: &Footprint, p: &RectPad) -> Option<(Point, LandGeometry)> {
     let base = p.land();
     if p.opposite_copper.as_ref().is_some_and(|opposite| opposite != &base) {
@@ -284,7 +285,7 @@ pub(super) fn measure(resolver: &Resolver<'_>, kind: Kind, refs: &[Reference; 2]
 
 /// Read a live row without falling back to stored display geometry, including if suppressed.
 pub(super) fn live_measure(resolver: &Resolver<'_>, row: &Relation) -> Option<Measure> {
-    (row.state == State::Ok).then(|| measure(resolver, row.kind, &row.refs)).flatten()
+    matches!(row.state, State::Ok {}).then(|| measure(resolver, row.kind, &row.refs)).flatten()
 }
 
 impl Measure {

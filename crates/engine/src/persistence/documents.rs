@@ -1574,9 +1574,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         .relations
         .as_deref()
         .map(|raw| {
-            let record = crate::board::relations::Relations::decode_json(raw.get())
-                .map_err(|error| format!("{}: relations: {error}", board_path.as_deref().unwrap_or("board.json")))?;
-            record.validate().map_err(|error| format!("board.json: {error}"))?;
+            let path = board_path.as_deref().unwrap_or("board.json");
+            let record = crate::board::relations::Relations::decode_json(raw.get()).map_err(|error| format!("{path}: relations: {error}"))?;
+            record.validate().map_err(|error| format!("{path}: relations: {error}"))?;
             Ok::<_, String>(Arc::new(record))
         })
         .transpose()?;

@@ -168,6 +168,44 @@ fn relation_storage_objects_reject_positional_records() {
     assert!(Relations::decode_json(r#"{"relations":[],"relations":[]}"#).is_err());
 }
 
+/// A live state is exactly `{"kind":"ok"}`: a field that belongs to another state is refused, never dropped on load.
+#[test]
+fn ok_state_refuses_fields_of_other_states() {
+    let mut s = fixture(false);
+    let reference = pick(&mut s, 0, "fp.origin", None);
+    add(&mut s, "horizontal", origin(), reference);
+    let saved = bytes(&s);
+    let path = test_board_path(&saved);
+    let board: Value = serde_json::from_slice(&saved[&path]).unwrap();
+    assert_eq!(board["relations"]["relations"][0]["state"], json!({"kind":"ok"}));
+    assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+
+    let mut altered = board.clone();
+    altered["relations"]["relations"][0]["state"] = json!({"kind":"ok","since_revision":7});
+    assert!(serde_json::from_value::<Relations>(altered["relations"].clone()).is_err());
+    let mut documents = saved.clone();
+    documents.insert(path, serde_json::to_vec(&altered).unwrap());
+    let error = decode_documents(&documents).err().unwrap_or_default();
+    assert!(error.contains("since_revision"), "{error}");
+}
+
+/// A structurally decoded relation record that fails validation names the registered board document and the field.
+#[test]
+fn relation_validation_errors_name_the_registered_board_path() {
+    let mut s = fixture(false);
+    let reference = pick(&mut s, 0, "fp.origin", None);
+    add(&mut s, "horizontal", origin(), reference);
+    let saved = bytes(&s);
+    let path = test_board_path(&saved);
+    assert_ne!(path, "board.json");
+    let mut board: Value = serde_json::from_slice(&saved[&path]).unwrap();
+    board["relations"]["relations"] = json!([]);
+    let mut documents = saved.clone();
+    documents.insert(path.clone(), serde_json::to_vec(&board).unwrap());
+    let error = decode_documents(&documents).err().unwrap_or_default();
+    assert!(error.starts_with(&format!("{path}: relations: expected 1 through")), "{error}");
+}
+
 /// Catalog follows the same native rectangle projection across side, turns and odd sizes.
 #[test]
 fn a_cat_ref_transforms_and_closed_catalog() {
@@ -699,8 +737,11 @@ fn a_generic_exact_cancel_and_engine_result_bounds() {
     let expected_revision = s.revision();
     assert!(s.apply(board::clipboard::CUT, &json!({"items":items,"expected_revision":expected_revision})).is_err());
     assert!(!s.available(CANCEL));
+    assert!(!s.available(APPLY));
+    assert!(s.available(PREVIEW));
     let old = reviewed(&mut s, board::clipboard::CUT, args.clone());
     assert!(s.available(CANCEL));
+    assert!(s.available(APPLY));
     assert!(old.get("clipboard").is_none());
     let copied = run(&mut s, board::clipboard::COPY, args.clone()).unwrap();
     assert_eq!(copied["clipboard"], board::clipboard::BoardFragment::capture(s.project().unwrap(), &selection, false).unwrap().to_text().unwrap());
@@ -714,6 +755,8 @@ fn a_generic_exact_cancel_and_engine_result_bounds() {
     );
     run(&mut s, CANCEL, json!({"token":old["token"]})).unwrap();
     assert!(!s.available(CANCEL));
+    assert!(!s.available(APPLY));
+    assert!(s.available(PREVIEW));
     unchanged(&mut s, |s| run(s, APPLY, decision(&old)));
     let live = reviewed(&mut s, board::clipboard::CUT, args.clone());
     unchanged(&mut s, |s| run(s, CANCEL, json!({"token":old["token"]})));
@@ -842,8 +885,21 @@ fn a_format_native_id_bound_in_commands_and_lost_readback() {
     let mut invalid = reference.clone();
     invalid["fp"] = json!(crate::MAX_OBJECT_ID + 1);
     let live = reviewed(&mut s, board::clipboard::DELETE, json!({"items":{"footprints":[format!("footprint-{}",reference["fp"])]}}));
-    unchanged(&mut s, |s| run(s, ADD, json!({"relation":{"kind":"horizontal","refs":[origin(),invalid]}})));
-    unchanged(&mut s, |s| run(s, EDIT, json!({"id":id,"edit":{"repick":{"kind":"horizontal","refs":[origin(),invalid]}}})));
+    // An in-range ID that names no live footprint passes input validation and reaches resolution.
+    let mut absent = reference.clone();
+    absent["fp"] = json!(crate::MAX_OBJECT_ID);
+    for refs in [json!([origin(), invalid]), json!([origin(), absent])] {
+        let in_range = refs[1] == absent;
+        let added = unchanged(&mut s, |s| run(s, ADD, json!({"relation":{"kind":"horizontal","refs":refs}})));
+        let edited = unchanged(&mut s, |s| run(s, EDIT, json!({"id":id,"edit":{"repick":{"kind":"horizontal","refs":refs}}})));
+        for error in [added, edited] {
+            if in_range {
+                assert_eq!(error.details()["reason"], "lost_reference", "{error}");
+            } else {
+                assert!(matches!(error, CommandError::InvalidParams(_)), "{error}");
+            }
+        }
+    }
     unchanged(&mut s, |s| {
         run(
             s,
@@ -1576,6 +1632,28 @@ fn a_preview_edge_complete_native_poses_match_certified_publication() {
         assert_eq!(events[0].revision, before + 1);
         assert!(Arc::ptr_eq(&candidate, &events[0].project));
     }
+}
+
+/// A pitch distribution prepared on the copper worker discloses its whole validated selection,
+/// including the footprint that stays fixed, even when no relation names either footprint.
+#[test]
+fn a_preview_edge_pitch_alignment_discloses_the_fixed_anchor() {
+    let mut s = fixture(false);
+    let reference = pick(&mut s, 0, "fp.origin", None);
+    add(&mut s, "horizontal", origin(), reference);
+    let old = s.project().unwrap().board.footprints().to_vec();
+    let ids: Vec<_> = old.iter().map(|f| format!("footprint-{}", f.id)).collect();
+    let params = json!({"footprints":[ids[1],ids[2]],"mode":"distribute_x","pitch_nm":5_000_000});
+    assert!(board::track::preparation::can_prepare_copper_edit(crate::ALIGN_FOOTPRINTS, &params));
+    let p = reviewed(&mut s, crate::ALIGN_FOOTPRINTS, params);
+    let next = s.checked_generic_candidate().unwrap().board.footprints().to_vec();
+    assert_eq!(next[0], old[0]);
+    assert_eq!([next[1] == old[1], next[2] == old[2]].iter().filter(|fixed| **fixed).count(), 1, "exactly one footprint is the fixed anchor");
+    let poses: Vec<_> = next[1..].iter().map(|f| json!({"fp":f.id,"x_nm":f.x_nm,"y_nm":f.y_nm,"rotation":f.rotation,"bottom":f.bottom})).collect();
+    assert_eq!(p["disclosure"], json!({"poses":poses,"losses":[],"remaps":[]}));
+    let (_, ops) = trace(|| run(&mut s, APPLY, decision(&p)).unwrap());
+    assert_eq!(ops, [Op::Publish(RelationStage::Outer)]);
+    assert_eq!(s.project().unwrap().board.footprints(), next.as_slice());
 }
 
 /// Projected and lifecycle deletion must settle only after the canonical outer candidate.

@@ -183,7 +183,10 @@ fn checked_relation_cut_recovers_lost_witness_and_exact_native_documents() {
     let fp = project.board_view(project.board_target().unwrap()).unwrap().footprint_ids().next().unwrap();
     let feature = run(&mut s, "pcb.feature_catalog", json!({"fp":fp})).unwrap()["features"][0]["reference"].clone();
     let row = run(&mut s, "pcb.add_relation", json!({"relation":{"kind":"horizontal","refs":[{"tag":"board.origin"},feature]}})).unwrap();
-    let witness = run(&mut s, "pcb.relations", json!({})).unwrap()["relations"][0]["measure"]["witnesses"].clone();
+    let live = run(&mut s, "pcb.relations", json!({})).unwrap();
+    let live = live["relations"].as_array().unwrap().iter().find(|r| r["id"] == row["id"]).expect("added relation is listed");
+    let witness = live["measure"]["witnesses"].clone();
+    assert_eq!(witness.as_array().map(Vec::len), Some(2), "{live}");
     let recorder = Arc::new(JournalRecorder::start(dir.path().to_owned(), "entry".to_owned()).unwrap());
     s.observe_edits(Some(recorder.clone()));
     let args = json!({"items":{"footprints":[fp]}});
@@ -203,9 +206,10 @@ fn checked_relation_cut_recovers_lost_witness_and_exact_native_documents() {
     let mut opened = Session::default();
     opened.open_snapshot(recovered.project);
     let findings = run(&mut opened, "pcb.relations", json!({})).unwrap();
-    assert_eq!(findings["relations"][0]["status"], "lost");
-    assert_eq!(findings["relations"][0]["last_resolved"], witness);
-    assert!(findings["relations"][0].get("measure").is_none());
+    let lost = findings["relations"].as_array().unwrap().iter().find(|r| r["id"] == row["id"]).expect("recovered relation is listed");
+    assert_eq!(lost["status"], "lost");
+    assert_eq!(lost.get("last_resolved"), Some(&witness), "{lost}");
+    assert!(lost.get("measure").is_none());
     let project = opened.project().unwrap();
     assert_eq!(project.board_view(project.board_target().unwrap()).unwrap().footprint_ids().len(), 0);
     let captured = opened.snapshot().unwrap();

@@ -256,7 +256,7 @@ fn draft_schema() -> Value {
 impl Parameter {
     /// Schema is shared by discovery and the committed compatibility snapshot.
     pub(crate) fn schema(self) -> Value {
-        let id = json!({"type":"string","format":"uuid"});
+        let id = crate::non_nil_uuid_schema();
         match self {
             Self::Id => id,
             Self::Ids | Self::RemapIds => json!({"type":"array","maxItems":self.cap(),"uniqueItems":true,"items":id}),
@@ -336,7 +336,7 @@ fn picked(project: &crate::Project, id: Uuid, draft: Draft) -> Result<Relation, 
         side,
         driving: false,
         suppressed: draft.suppressed,
-        state: State::Ok,
+        state: State::Ok {},
         label: draft.label,
         last_resolved: measure.witnesses(),
     })
@@ -394,6 +394,7 @@ pub(crate) fn stale() -> CommandError {
 
 impl Session {
     /// Cancellation only needs a still-current review, not permission to edit board geometry.
+    /// Apply also needs that current review; Preview stays available before any token exists.
     pub(crate) fn relation_available(&self, command: &str) -> bool {
         if command == CANCEL {
             return self.current_relation_preview().is_some();
@@ -403,7 +404,8 @@ impl Session {
                 && match command {
                     LIST | FEATURES => true,
                     ADD | EDIT | DELETE => p.board.arcs.is_empty() && p.board.teardrops.is_empty(),
-                    PREVIEW | APPLY => p.board.arcs.is_empty(),
+                    PREVIEW => p.board.arcs.is_empty(),
+                    APPLY => p.board.arcs.is_empty() && self.current_relation_preview().is_some(),
                     _ => false,
                 }
         })
