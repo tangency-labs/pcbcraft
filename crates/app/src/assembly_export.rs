@@ -22,9 +22,9 @@ pub(super) const BOM_DESCRIPTION: &str = "Show the bill of materials and export 
 /// File formats offered by the table, as (engine key, label).
 const FORMATS: [(&str, &str); 4] = [("csv", "CSV"), ("tsv", "TSV"), ("xlsx", "Excel (XLSX)"), ("html", "HTML")];
 
-/// Table state owned by the open dialog. The build, row mode, format and sort never touch the
-/// project.
-#[derive(Debug)]
+/// Table state owned by the open dialog and kept for the session when it closes. The build, row
+/// mode, format and sort never touch the project.
+#[derive(Clone, Debug)]
 pub(super) struct Table {
     /// Base (empty) or a variant ID.
     build: String,
@@ -74,10 +74,10 @@ impl PcbApp {
         }
     }
 
-    /// Open the BOM table on Base, per part.
+    /// Open the BOM table with the choices it had when last closed, at first Base, per part, CSV.
     pub(super) fn open_bom(&mut self) {
         if self.bom_export_enabled() {
-            self.dialog = Dialog::Bom(Box::default());
+            self.dialog = Dialog::Bom(Box::new(self.bom_table.clone()));
         }
     }
 
@@ -138,7 +138,9 @@ impl PcbApp {
         if assembly {
             self.message = self.start_bom_export(ctx, &table.build).err();
         }
-        if !close && !closing {
+        if close || closing {
+            self.bom_table = *table;
+        } else {
             self.dialog = Dialog::Bom(table);
         }
     }

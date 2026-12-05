@@ -504,6 +504,8 @@ pub struct PcbApp {
     /// The ribbon's stable saved slot, mapped to the active workspace's visual tab order.
     ribbon_tab: usize,
     dialog: Dialog,
+    /// The BOM table's last choices, restored when it opens again in this session.
+    bom_table: assembly_export::Table,
     #[cfg(not(target_arch = "wasm32"))]
     updater: desktop_update::Updater,
     /// Whether the Home page replaces the ribbon and canvas. The project stays open behind it.

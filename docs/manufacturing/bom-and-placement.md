@@ -12,6 +12,11 @@ the project has a board.
 | **Format** and **Export file** | Save the table as CSV, TSV, Excel (XLSX) or HTML |
 | **Export assembly ZIP** | Save the BOM and placement ZIP of the chosen build; needs a board |
 
+Every column keeps room for its heading, so the table fits the dialog by shortening
+long cells (hover shows the full text). Closed and opened again in the same session,
+the table keeps its build, rows, format and sort; a build whose variant was deleted
+goes back to Base.
+
 **Export file** suggests `<project>-BOM.<format>` (`<project>-BOM_Grouped.<format>`
 when grouped, with `-<variant>` after the project name for a variant). The CSV is
 byte for byte the BOM file of the assembly ZIP. The TSV uses the same cells and
