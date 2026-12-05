@@ -978,7 +978,12 @@ impl PcbApp {
                     let problems: Vec<_> = data.into_iter().flat_map(|s| s["problems"].as_array()).flatten().filter_map(Value::as_str).collect();
                     let problem = status.or_else(|| problems.first().copied());
                     let count = data
-                        .map(|s| ["symbols", "footprints", "parts", "manufacturer_parts"].iter().map(|k| s[*k].as_u64().unwrap_or(0)).sum::<u64>())
+                        .map(|s| {
+                            ["symbols", "footprints", "parts", "manufacturer_parts", "models"]
+                                .iter()
+                                .map(|k| s[*k].as_u64().unwrap_or(0))
+                                .sum::<u64>()
+                        })
                         .unwrap_or(0)
                         .to_string();
                     let open = state.opened.contains(id);
@@ -1015,6 +1020,7 @@ impl PcbApp {
                             (2, "Footprints", "footprints"),
                             (3, "Generic parts", "parts"),
                             (4, "Orderable parts", "manufacturer_parts"),
+                            (5, "3D models", "models"),
                         ] {
                             let count = data.and_then(|s| s[field].as_u64()).unwrap_or(0);
                             if count == 0 {
@@ -1453,7 +1459,8 @@ fn kind_index(kind: Kind) -> usize {
         Kind::Footprint => 2,
         Kind::Part => 3,
         Kind::ManufacturerPart => 4,
-        Kind::Category | Kind::Model => 0,
+        Kind::Model => 5,
+        Kind::Category => 0,
     }
 }
 /// User-facing names follow #315 without renaming persisted records or commands.
