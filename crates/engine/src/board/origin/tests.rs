@@ -33,8 +33,8 @@ fn board() -> Session {
     s
 }
 
-/// Every coordinate pair of a Gerber (integer nm) or Excellon (mm, three decimals, read as
-/// integer micrometres) file, in file order, with the rest of each line.
+/// Every coordinate pair of a Gerber (integer nm) or Excellon (mm, six decimals, read as
+/// integer nanometres) file, in file order, with the rest of each line.
 fn coordinates(output: &Output) -> Vec<(i64, i64, String)> {
     let drill = output.name.ends_with(".drl");
     let number = |text: &str| -> i64 { if drill { text.replace('.', "").parse().unwrap() } else { text.parse().unwrap() } };
