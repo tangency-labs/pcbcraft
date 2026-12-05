@@ -261,7 +261,9 @@ impl Action {
         let schematic = app.views.active.workspace == Workspace::Schematic && !app.views.active.unavailable();
         match self {
             Self::Copy | Self::Cut | Self::Duplicate => {
-                project && schematic && (!app.views.active.schematic.selection.is_empty() || app.views.active.schematic.selected_hierarchy.is_some())
+                // A sheet pin alone gives the clipboard nothing (see `schematic_clipboard_objects`).
+                let hierarchy = app.views.active.schematic.selected_hierarchy.is_some_and(|(kind, _)| kind != crate::hierarchy::Kind::SheetPin);
+                project && schematic && (!app.views.active.schematic.selection.is_empty() || hierarchy)
             }
             Self::Paste | Self::PasteOptions => project && schematic,
             Self::Sources => true,

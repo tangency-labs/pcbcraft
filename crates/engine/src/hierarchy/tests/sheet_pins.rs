@@ -230,3 +230,18 @@ fn sheet_pin_target_snaps_any_point_to_the_nearest_edge() {
         assert_eq!(p.sheet_pin_target(block, pointer), Some(expected), "{pointer:?}");
     }
 }
+
+/// A moved pin's preview reports connectivity for the new position, even when the source
+/// project's connectivity was read first: a net label at the old point no longer reaches it.
+#[test]
+fn a_moved_pin_preview_does_not_reuse_the_old_connectivity() {
+    let mut f = fixture();
+    apply(&mut f.s, crate::net_labels::ADD, json!({"sheet":f.parent.id(),"name":"VIN","style":"global","x_nm":0,"y_nm":4*G}));
+    let source = f.parent_projection();
+    let joined = source.electrical_connectivity().nets.clone();
+    let preview = source.moved_sheet_pin(&f.block, &format!("label-{}", f.input), at(0, 7 * G)).unwrap();
+    f.move_pin(f.input, 0, 7 * G).unwrap();
+    let committed = f.parent_projection().electrical_connectivity().nets.clone();
+    assert_ne!(committed, joined, "moving the pin off the label changes the nets");
+    assert_eq!(preview.electrical_connectivity().nets, committed);
+}

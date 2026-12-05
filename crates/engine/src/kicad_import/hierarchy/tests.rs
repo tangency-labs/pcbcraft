@@ -544,3 +544,34 @@ fn imported_sheet_pins_and_the_move_command_agree() {
     assert_eq!(parent_pin(moved, target), Some(ParentPin { edge: PinEdge::Top, offset_nm: 10_160_000 }));
     assert_eq!(parent_pin(moved, target), parent_pin(reference, reference_target));
 }
+
+/// On an imported sheet off the grid, a request at a pin's own off-grid point is a no-op and a
+/// request at a corner is refused, although each lies within half a grid step of an outline
+/// grid point.
+#[test]
+fn off_grid_imported_pins_keep_their_point_and_refuse_corners() {
+    let child = r#"(kicad_sch (hierarchical_label "OUT" (shape output) (at 40 45 180)))"#;
+    let root = project(&format!(
+        r#"(sheet (uuid "{A}") (at 10 20) (size 25 25)
+          (property "Sheetname" "Child") (property "Sheetfile" "child.kicad_sch")
+          (pin "OUT" output (at 35 27 0)))"#
+    ));
+    let occurrences = load("root.kicad_sch", |file, _| Ok(if file == "root.kicad_sch" { root.clone() } else { child.to_owned() })).unwrap();
+    let mut session = crate::Session::default();
+    session.open_snapshot(Arc::new(build_sheet_structure(&occurrences, "Interfaces").unwrap()));
+    let project = session.project().unwrap();
+    let block = format!("sheet-symbol-{}", project.sheet_symbols()[0].id);
+    let pin = project.sheet_pins(&project.sheet_symbols()[0]).next().unwrap();
+    let (label, at, sheet) = (format!("label-{}", pin.label.id), pin.at, project.sheet_target().id());
+    assert_eq!(at, Point { x_nm: 35_000_000, y_nm: 27_000_000 });
+    let revision = session.revision();
+    let params = |x: i64, y: i64| serde_json::json!({"sheet":sheet,"id":block,"pin":label,"x_nm":x,"y_nm":y,"expected_revision":revision});
+    session.apply(crate::hierarchy::MOVE_SHEET_PIN, &params(at.x_nm, at.y_nm)).unwrap();
+    assert_eq!(session.revision(), revision, "own point moved the pin");
+    let before = session.snapshot().unwrap();
+    for (x, y) in [(10_000_000, 20_000_000), (35_000_000, 45_000_000)] {
+        let error = session.apply(crate::hierarchy::MOVE_SHEET_PIN, &params(x, y)).unwrap_err();
+        assert!(error.to_string().contains("corners"), "({x}, {y}): {error}");
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    }
+}

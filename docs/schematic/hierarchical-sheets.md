@@ -40,7 +40,8 @@ Drag a sheet pin from its stub or name, or select or hover it and press **M** (o
 **G**, or **Move** in the ribbon or its context menu) and then click, to move it
 along the outline. The pin snaps to the nearest grid point on the nearest edge, so
 it slides along an edge and jumps to another one as the pointer crosses over;
-corners and a point held by another pin are refused. Attached wires stretch with
+a drop at a corner lands on the nearest grid point beside it, a point held by
+another pin is refused, and `schematic.move_sheet_pin` refuses a corner. Attached wires stretch with
 it, and **Esc** cancels. A moved pin keeps its place through renames, direction
 changes, other labels coming and going, sheet moves and resizes; a resize that
 would cut through it is refused. Pins that were never moved keep the automatic

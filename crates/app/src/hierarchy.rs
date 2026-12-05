@@ -102,7 +102,9 @@ impl Drag {
     pub fn geometry(&self, project: &Project, camera: &Camera, rect: Rect, pointer: Pos2) -> Geometry {
         let point = camera.snap(pointer, rect);
         if self.pin.is_some() {
-            return Geometry { at: project.sheet_pin_target(&self.block, point).unwrap_or(point), size: self.size };
+            // The release passes the preview, whose block keeps the size the moved pin grew.
+            let block = project.sheet_symbols().iter().find(|s| s.id == self.block.id).unwrap_or(&self.block);
+            return Geometry { at: project.sheet_pin_target(block, point).unwrap_or(point), size: self.size };
         }
         let Some(corner) = self.corner else {
             return Geometry {
@@ -360,15 +362,18 @@ fn pin_at<'a>(
     let step = camera.unit_step();
     project.sheet_symbols().iter().rev().find_map(|block| {
         let bounds = block_rect(project, block, camera, rect);
+        // Hit areas of neighbouring pins overlap when zoomed out: the nearest stub wins.
         project
             .sheet_pins(block)
-            .find(|pin| {
+            .filter_map(|pin| {
                 let ink = pin_ink(painter, bounds, camera.screen(pin.at, rect), pin.edge, &pin.label.name, step, egui::Color32::PLACEHOLDER);
                 let [a, b] = ink.stub;
                 let t = ((pointer - a).dot(b - a) / (b - a).length_sq().max(0.001)).clamp(0., 1.);
-                (a + (b - a) * t).distance(pointer) <= theme::SCHEMATIC_PIN_HIT_RADIUS || ink.text.is_some_and(|(text, _)| text.contains(pointer))
+                let distance = (a + (b - a) * t).distance(pointer);
+                (distance <= theme::SCHEMATIC_PIN_HIT_RADIUS || ink.text.is_some_and(|(text, _)| text.contains(pointer))).then_some((distance, pin))
             })
-            .map(|pin| (block, pin))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, pin)| (block, pin))
     })
 }
 
@@ -694,7 +699,9 @@ pub(super) fn input(
         Some(Action::Enter)
     } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::E)) {
         Some(Action::Edit)
-    } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::M)) {
+    } else if ui
+        .input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::M) || (kind == Kind::SheetPin && i.consume_key(egui::Modifiers::NONE, Key::G)))
+    {
         Some(Action::Move)
     } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Delete) || i.consume_key(egui::Modifiers::NONE, Key::Backspace)) {
         Some(Action::Delete)

@@ -275,6 +275,16 @@ impl Project {
             .find(|candidate| candidate.label.id == label)
             .ok_or_else(|| CommandError::NotFound("unknown pin on this sheet symbol".into()))?
             .at;
+        // Checked on the raw point: on a sheet off the grid, the pin's own point and a corner each
+        // snap to some other outline grid point within half a step.
+        if at == current {
+            return Ok(self.clone());
+        }
+        let size = self.sheet_symbol_size(block);
+        let (right, bottom) = (block.at.x_nm.saturating_add(size.x_nm), block.at.y_nm.saturating_add(size.y_nm));
+        if [block.at.x_nm, right].contains(&at.x_nm) && [block.at.y_nm, bottom].contains(&at.y_nm) {
+            return Err(CommandError::InvalidParams("a sheet pin must sit on the sheet symbol outline, away from its corners".into()));
+        }
         let half = (schematic::GRID_NM / 2).unsigned_abs();
         let target = self
             .sheet_pin_target(block, at)
@@ -286,7 +296,6 @@ impl Project {
         if self.sheet_pins(block).any(|other| other.at == target) {
             return Err(CommandError::InvalidParams("another sheet pin already occupies that position".into()));
         }
-        let size = self.sheet_symbol_size(block);
         let layout = ParentPin::from_border(block.at, size, target)
             .ok_or_else(|| CommandError::InvalidParams("a sheet pin must sit on the sheet symbol outline".into()))?;
         let child = self.sheets.iter().position(|s| s.sheet_id == block.child).ok_or_else(|| CommandError::NotFound("missing child sheet".into()))?;
@@ -295,8 +304,11 @@ impl Project {
         if let Some(record) = labels.iter_mut().find(|l| l.id == label) {
             record.parent_pin = Some(layout);
         }
-        if next.sheet_symbol_size(&next.subsheets[index]) != size {
-            Arc::make_mut(&mut next.sheet_mut().subsheets)[index].size = Some(size);
+        let shrunk = next.sheet_symbol_size(&next.subsheets[index]) != size;
+        // The pin's contacts on this sheet changed: `sheet_mut` drops the cached connectivity.
+        let sheet = next.sheet_mut();
+        if shrunk {
+            Arc::make_mut(&mut sheet.subsheets)[index].size = Some(size);
         }
         next.validate_hierarchy().map_err(CommandError::InvalidParams)?;
         Ok(next)
