@@ -11,15 +11,22 @@ pub(crate) struct Comparison {
 /// Compare a complete, bounded cache to a native calculation without altering authored
 /// connectivity or saving either derived result. Contact means positive-area overlap.
 pub(crate) fn compare(view: BoardView<'_>, reference: BTreeMap<Uuid, Regions>) -> Result<Comparison, String> {
+    view.require_pad_group_drc_support()?;
     view.require_no_teardrops()?;
-    if super::super::track::lands(view).len() + view.tracks().len() + view.vias().len() + view.arc_tracks().len() > 1024 {
+    let conductors = super::super::track::lands(view).len() + view.tracks().len() + view.vias().len() + view.arc_tracks().len();
+    if conductors > 1024 {
         return Err("routed copper exceeds the import verification budget".into());
     }
     let (geometry, copper, members) = BoardGeometry::try_with_physical_islands(view)?;
+    let extra_copper = (conductors..geometry.items.len()).filter(|&index| !geometry.items[index].mechanical).count();
+    if conductors + extra_copper > 1024 {
+        return Err("routed and footprint copper exceeds the import verification budget".into());
+    }
     let mut source = Fill { board: view.target, zones: Vec::new(), problems: Vec::new(), copper, members };
     let native = compute(view)?;
     let mut contours = BTreeMap::new();
     let mut changed_zones = BTreeSet::new();
+    let mut touches_bridge = false;
     for zone in view.zones() {
         let material = reference.get(&zone.id).ok_or("source fill is missing a zone")?;
         let mut islands = Vec::new();
@@ -43,7 +50,12 @@ pub(crate) fn compare(view: BoardView<'_>, reference: BTreeMap<Uuid, Regions>) -
                     std::collections::btree_map::Entry::Vacant(entry) => entry.insert(region(&item.contour, 0)?),
                 };
                 if !clip(&piece, shape, Operation::Intersection)?.is_empty() {
-                    contacts.push(index);
+                    if geometry.is_tie_bridge(index) {
+                        touches_bridge = true;
+                        changed_zones.insert(zone.id);
+                    } else {
+                        contacts.push(index);
+                    }
                 }
             }
             islands.push(Island { region: piece, mesh: DisplayMesh::default(), contacts });
@@ -60,5 +72,5 @@ pub(crate) fn compare(view: BoardView<'_>, reference: BTreeMap<Uuid, Regions>) -
         source.zones.push(ZoneFill { id: zone.id, net: zone.net, layer: zone.layer, islands, dropped: 0, removed: Vec::new(), clearance_nm: 0 });
     }
     join_contacts(&geometry.members, |node| geometry.items[node].island, &mut source, None)?;
-    Ok(Comparison { changed_zones, copper_matches: source.copper == native.copper })
+    Ok(Comparison { changed_zones, copper_matches: !touches_bridge && source.copper == native.copper })
 }
