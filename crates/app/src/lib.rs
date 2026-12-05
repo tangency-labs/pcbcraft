@@ -76,6 +76,7 @@ mod net_labels;
 mod no_connect;
 mod output_setup;
 mod pad_properties;
+mod pair_editor;
 mod part_documents;
 mod parts_browser;
 mod path_edit;
@@ -397,6 +398,7 @@ enum Dialog {
     BoardProperties(Box<board_properties::Edit>),
     BoardRules(Box<board_rules::Edit>),
     Rules(Box<net_class_editor::Edit>),
+    Pairs(Box<pair_editor::Edit>),
     /// Sparse schematic wire appearance owned by one captured net identity and revision.
     /// Expanded selection properties retain their originating view and revision.
     EditFields(Box<properties::Edit>),
@@ -473,6 +475,8 @@ pub struct PcbApp {
     remote_check: live_control::RemoteCheck,
     #[cfg(not(target_arch = "wasm32"))]
     remote_copper: live_control::RemoteCopper,
+    #[cfg(not(target_arch = "wasm32"))]
+    remote_pair: live_control::RemotePair,
     #[cfg(not(target_arch = "wasm32"))]
     remote_package_completion: live_control::RemotePackageCompletion,
     #[cfg(not(target_arch = "wasm32"))]
@@ -3007,6 +3011,7 @@ impl PcbApp {
             Dialog::BoardProperties(edit) => self.board_properties_dialog(ctx, edit),
             Dialog::BoardRules(edit) => self.board_rules_dialog(ctx, edit),
             Dialog::Rules(edit) => self.rules_dialog(ctx, edit),
+            Dialog::Pairs(edit) => self.pair_dialog(ctx, edit),
             Dialog::Sheet(edit) => self.sheet_dialog(ctx, edit),
             Dialog::Hierarchy(edit) => self.hierarchy_dialog(ctx, edit),
             Dialog::SplitSheet(edit) => self.split_sheet_dialog(ctx, edit),
@@ -3215,12 +3220,22 @@ impl PcbApp {
             }
             Some(Ok(Some(request))) => request,
         };
+        self.run_live_request(ctx, request);
+    }
+
+    /// Dispatch an authenticated live request, deferring expensive snapshot work before execution.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn run_live_request(&mut self, ctx: &egui::Context, request: live_control::Request) {
         if self.defer_design_check(ctx, request.body()) {
             self.start_remote_check(ctx, request, false);
             return;
         }
         if self.defer_copper(request.body()) {
             self.start_remote_copper(ctx, request, false);
+            return;
+        }
+        if self.defer_pair(request.body()) {
+            self.start_remote_pair(ctx, request, false);
             return;
         }
         if self.defer_package_completion(request.body()) {
@@ -3366,6 +3381,7 @@ impl PcbApp {
             self.library_checks.poll(&self.session.libraries().cache_identity());
             self.poll_remote_check(&ctx);
             self.poll_remote_copper(&ctx);
+            self.poll_remote_pair(&ctx);
             self.poll_remote_package_completion(&ctx);
             self.poll_remote_screenshots(&ctx);
             self.poll_live_control(&ctx);
@@ -3414,6 +3430,8 @@ impl PcbApp {
         let observing = self.automation.observing;
         #[cfg(target_arch = "wasm32")]
         let observing = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        let painted_dialog = std::mem::discriminant(&self.dialog);
         pcbcraft_chrome::automation::begin(ui.ctx(), observing);
         self.editor_host_contents(ui, integrated_titlebar);
         // Native host gestures remain outside every workspace's early return,
@@ -3423,7 +3441,7 @@ impl PcbApp {
         }
         self.editor_drag_cursor(&ctx);
         #[cfg(not(target_arch = "wasm32"))]
-        self.automation_painted(ui.ctx());
+        self.automation_painted(ui.ctx(), painted_dialog);
     }
 
     /// Dispatch workspace content without bypassing the common native-host epilogue.
