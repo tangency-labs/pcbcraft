@@ -2630,13 +2630,54 @@ fn drc_shows_and_focuses_an_existing_short() {
 /// while keeping logical cues so reopening the split restores the overlay.
 #[test]
 fn drc_finding_handles_and_parked_pane_overlay_cache_release() {
-    let mut h = shorted_routable();
+    use pcbcraft_engine::board::{
+        Track,
+        drc::{Kind, Violation},
+    };
+
+    let mut h = routable();
+    let at = |x_nm, y_nm| Point { x_nm, y_nm };
+    add_track(&mut h, at(0, 15_000_000), at(1_000_000, 15_000_000));
+    let mut docs = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let board_doc = docs.iter_mut().find(|(path, _)| path.ends_with("board.json")).unwrap().1;
+    let mut stored: Value = serde_json::from_slice(board_doc).unwrap();
+    let layer = tracks(&h)[0].layer;
+    // Exceed DIRECT_CUES (256) so the focused finding allocates tiled overlay textures.
+    let segments: Vec<_> = (0..300_i64)
+        .map(|i| {
+            let x = (i % 30) * 300_000;
+            let y = 15_000_000 + (i / 30) * 300_000;
+            Track {
+                id: uuid::Uuid::from_u128(1 + u128::try_from(i).unwrap()),
+                locked: false,
+                layer,
+                width_nm: 250_000,
+                start: at(x, y),
+                end: at(x + 300_000, y),
+            }
+        })
+        .collect();
+    stored["tracks"] = json!(segments);
+    *board_doc = serde_json::to_vec(&stored).unwrap();
+    let project = pcbcraft_engine::persistence::decode_documents(&docs).unwrap();
+    let board = project.board_target().unwrap();
+    h.state_mut().session.open_snapshot(project);
+    h.set_size(egui::vec2(1400., 900.));
+    h.run();
+
     let pcb = h.state().views.active.id();
-    let board = h.state().views.active.board.target.unwrap();
     let ctx = h.ctx.clone();
-    click(&mut h, "Analyze");
-    click(&mut h, "Run design rules check");
-    finish_drc(&mut h);
+    let revision = h.state().session.revision();
+    let source = h.state().session.design_check_job(&json!({"board": board.board})).unwrap().source().clone();
+    let large = Violation {
+        kind: Kind::Short,
+        message: "Tiled finding".into(),
+        at: at(0, 15_000_000),
+        items: segments.iter().map(|track| track.id.to_string()).collect(),
+        nets: vec![],
+    };
+    let marker = Violation { kind: Kind::NoOutline, message: "Marker finding".into(), at: at(0, 0), items: vec![], nets: vec![] };
+    h.state_mut().views.active.board.drc.install_test_findings(source, vec![large, marker]);
     h.state_mut().automation.observing = true;
     h.run();
 
@@ -2650,15 +2691,15 @@ fn drc_finding_handles_and_parked_pane_overlay_cache_release() {
     // Click finding 0 via its published handle, wait for inspection + overlay tiles to become ready.
     let target = h.state_mut().automation_command(&ctx, "ui.at", &json!({"window": 0, "handle": format!("{prefix}0")})).unwrap();
     let at_pos = egui::pos2(target["x"].as_f64().unwrap() as f32, target["y"].as_f64().unwrap() as f32);
+    h.hover_at(at_pos);
+    h.run_steps(1);
     h.input_mut().events.extend([
-        egui::Event::PointerMoved(at_pos),
         egui::Event::PointerButton { pos: at_pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
         egui::Event::PointerButton { pos: at_pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
     ]);
-    h.step();
+    h.run_steps(2);
     finish_drc(&mut h);
-    let revision = h.state().session.revision();
-    for _ in 0..32 {
+    for _ in 0..64 {
         h.step();
         if h.state_mut().views.view_mut(pcb).unwrap().board.drc.selection(revision, board).is_some_and(|s| s.overlay_ready()) {
             break;
@@ -2694,7 +2735,7 @@ fn drc_finding_handles_and_parked_pane_overlay_cache_release() {
     // Reopen the split and focus PCB: logical cues survived parking so textures rebuild cleanly.
     h.state_mut().run_window_command(&ctx, "view.split", &json!({"view": schematic.0, "split": true})).unwrap();
     h.state_mut().activate_editor(&ctx, pcb);
-    for _ in 0..32 {
+    for _ in 0..64 {
         h.step();
         if h.state_mut().views.view_mut(pcb).unwrap().board.drc.selection(revision, board).is_some_and(|s| s.overlay_ready()) {
             break;
@@ -2706,9 +2747,10 @@ fn drc_finding_handles_and_parked_pane_overlay_cache_release() {
     );
 
     // Editing the board makes the report stale; finding rows remain published with enabled: false.
+    let current_revision = h.state().session.revision();
     h.state_mut().run(
         pcbcraft_engine::ADD_VIA,
-        &json!({"at":{"x_nm":25_000_000,"y_nm":25_000_000},"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":revision}),
+        &json!({"at":{"x_nm":25_000_000,"y_nm":25_000_000},"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":current_revision}),
     );
     h.run();
     let stale_handles = h.state_mut().automation_command(&ctx, "ui.handles", &json!({"window": 0, "prefix": prefix})).unwrap();

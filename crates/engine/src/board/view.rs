@@ -2026,7 +2026,12 @@ mod tests {
             "name": "Assembly Notes",
             "purpose": "user"
         }));
-        session.apply(crate::SET_BOARD_SETUP, &json!({"setup":setup,"expected_revision":session.revision()})).unwrap();
+        session
+            .apply(
+                crate::SET_BOARD_SETUP,
+                &json!({"setup":setup,"resolve_existing_footprints":true,"expected_revision":session.revision()}),
+            )
+            .unwrap();
 
         let mut project = Project::clone(&session.snapshot().unwrap());
         let fp_key = project.board.footprints()[0].key().unwrap();

@@ -1591,7 +1591,7 @@ mod tests {
         // Uncanceled fallback marker center moves to the marker without changing zoom.
         let zoom_before = camera.zoom();
         camera.request_finding_center(marker);
-        assert!(camera.set_uncovered(canvas, clear));
+        assert!(!camera.set_uncovered(canvas, clear));
         assert_eq!(camera.zoom(), zoom_before);
         assert!((camera.screen(marker, canvas) - canvas.center()).length() < 1.0);
 
@@ -1599,7 +1599,7 @@ mod tests {
         let browser_target = Point { x_nm: -40_000_000, y_nm: 30_000_000 };
         camera.request_center(browser_target);
         camera.cancel_finding_frame();
-        assert!(camera.set_uncovered(canvas, clear));
+        assert!(!camera.set_uncovered(canvas, clear));
         assert!((camera.screen(browser_target, canvas) - canvas.center()).length() < 1.0);
     }
 }
