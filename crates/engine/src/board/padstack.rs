@@ -82,6 +82,10 @@ impl OffsetLand {
     pub fn place(&self, pad: Point, transform: &impl Fn(Point) -> Point) -> Option<PadLand> {
         Some(self.geometry.place(self.center(pad)?, transform))
     }
+
+    pub(super) fn place_on(&self, pad: Point, footprint: &super::Footprint) -> Option<PadLand> {
+        Some(self.geometry.place_on(self.center(pad)?, footprint))
+    }
 }
 
 /// Explicit geometry or an explicitly absent feature. Omitted overrides inherit.
@@ -94,17 +98,17 @@ pub enum LayerFeature {
 
 impl LayerFeature {
     /// Project a feature that has geometry and keep a deliberate omission empty.
-    pub(super) fn place(&self, center: Point, transform: &impl Fn(Point) -> Point) -> Option<PadLand> {
+    pub(super) fn place_on(&self, center: Point, footprint: &super::Footprint) -> Option<PadLand> {
         match self {
-            Self::Shape { land } => land.place(center, transform),
+            Self::Shape { land } => land.place_on(center, footprint),
             Self::Omitted => None,
         }
     }
 
     /// Check geometry whenever the override defines a physical shape.
-    fn valid(&self, center: Point, drill_nm: Option<i64>) -> bool {
+    fn valid(&self, center: Point, drill_nm: Option<i64>, paste: bool) -> bool {
         match self {
-            Self::Shape { land } => land.valid(center, drill_nm),
+            Self::Shape { land } => (paste || !land.geometry.shape.has_paste_anchor_addback()) && land.valid(center, drill_nm),
             Self::Omitted => true,
         }
     }
@@ -132,9 +136,38 @@ pub struct PadStack {
     pub mounting_paste: Option<LayerFeature>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
     pub opposite_paste: Option<LayerFeature>,
+    /// Two or more separate paste openings on the mounting face, for a windowed stencil. They
+    /// replace that face's single paste aperture, carry no copper, and need footprint format 15,
+    /// or board format 67 when only a board-local pad override carries them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "present_openings")]
+    pub mounting_paste_openings: Vec<OffsetLand>,
+    /// Two or more separate paste openings on the opposite face, with the same rules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "present_openings")]
+    pub opposite_paste_openings: Vec<OffsetLand>,
+}
+
+/// Most separate paste openings one pad face can carry.
+pub const MAX_PASTE_OPENINGS: usize = 64;
+
+/// A present opening list must hold at least two openings, so a single opening keeps its
+/// `mounting_paste` or `opposite_paste` encoding and an empty list cannot vanish on save.
+fn present_openings<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<OffsetLand>, D::Error> {
+    let openings = Vec::<OffsetLand>::deserialize(deserializer)?;
+    if !(2..=MAX_PASTE_OPENINGS).contains(&openings.len()) {
+        return Err(serde::de::Error::custom(format!("a paste opening list holds 2 to {MAX_PASTE_OPENINGS} openings")));
+    }
+    Ok(openings)
 }
 
 impl PadStack {
+    pub(super) fn has_analytic_lands(&self) -> bool {
+        self.copper
+            .iter()
+            .map(|entry| &entry.feature)
+            .chain([&self.mounting_mask, &self.opposite_mask, &self.mounting_paste, &self.opposite_paste].into_iter().flatten())
+            .any(|feature| matches!(feature, LayerFeature::Shape { land } if land.geometry.shape.uses_analytic_material()))
+    }
+
     /// Whether any explicit copper or process feature needs polygon support.
     pub(super) fn has_polygon(&self) -> bool {
         self.copper
@@ -144,22 +177,122 @@ impl PadStack {
             .any(|feature| matches!(feature, LayerFeature::Shape { land } if land.geometry.shape.is_polygon()))
     }
 
-    /// Transform the authored orientations and offset vectors around the pad's own center.
+    /// Whether any override needs the format-14 outline semantics.
+    pub(super) fn has_concave_polygon(&self) -> bool {
+        self.copper
+            .iter()
+            .map(|entry| &entry.feature)
+            .chain([&self.mounting_mask, &self.opposite_mask, &self.mounting_paste, &self.opposite_paste].into_iter().flatten())
+            .any(|feature| matches!(feature, LayerFeature::Shape { land } if land.geometry.shape.needs_concave_format()))
+    }
+
+    /// Transform the authored orientations and offset vectors around the pad's own center,
+    /// including every separate paste opening. Fails when an offset leaves native bounds.
     pub(crate) fn transformed(mut self, transform: crate::library_graphics::Transform) -> Result<Self, String> {
         let zero = Point { x_nm: 0, y_nm: 0 };
         let vector = crate::library_graphics::Transform { pivot: zero, offset: zero, ..transform };
-        for feature in self.copper.iter_mut().map(|entry| &mut entry.feature).chain(
-            [&mut self.mounting_mask, &mut self.opposite_mask, &mut self.mounting_paste, &mut self.opposite_paste]
-                .into_iter()
-                .filter_map(Option::as_mut),
-        ) {
-            if let LayerFeature::Shape { land } = feature {
-                land.offset = vector.point(land.offset)?;
-                land.geometry.rotation = transform.angle(land.geometry.rotation as i16);
-                land.geometry.shape = land.geometry.shape.reflected_local(transform);
-            }
+        let lands = self
+            .copper
+            .iter_mut()
+            .map(|entry| &mut entry.feature)
+            .chain(
+                [&mut self.mounting_mask, &mut self.opposite_mask, &mut self.mounting_paste, &mut self.opposite_paste]
+                    .into_iter()
+                    .filter_map(Option::as_mut),
+            )
+            .filter_map(|feature| match feature {
+                LayerFeature::Shape { land } => Some(land),
+                LayerFeature::Omitted => None,
+            })
+            .chain(self.mounting_paste_openings.iter_mut())
+            .chain(self.opposite_paste_openings.iter_mut());
+        for land in lands {
+            land.offset = vector.point(land.offset)?;
+            land.geometry.rotation = land.geometry.shape.transformed_rotation(land.geometry.rotation, transform);
+            land.geometry.shape = land.geometry.shape.reflected_local(transform);
         }
         Ok(self)
+    }
+
+    /// Separate paste openings on the mounting or opposite face. Empty when that face uses
+    /// its single paste aperture or the pad-derived opening.
+    pub fn paste_openings(&self, mounting: bool) -> &[OffsetLand] {
+        if mounting { &self.mounting_paste_openings } else { &self.opposite_paste_openings }
+    }
+
+    /// Whether either face has a windowed paste pattern, which needs footprint format 15.
+    pub fn has_paste_openings(&self) -> bool {
+        !self.mounting_paste_openings.is_empty() || !self.opposite_paste_openings.is_empty()
+    }
+
+    /// Check both faces' separate paste openings against the pad they belong to. Each face lists
+    /// either nothing or 2 to [`MAX_PASTE_OPENINGS`] openings and then has no single paste
+    /// aperture. Every opening is a rectangle, rounded rectangle, circle or oval with positive
+    /// size and a valid offset; its bounding rectangle lies on the convex copper land of the same
+    /// face (the face's copper override, else the shared land); and no two openings overlap or
+    /// touch. A component-side pad has no opposite-face copper, so it rejects opposite-face
+    /// openings. The reference land's own size and offset are checked before it is placed, so an
+    /// out-of-range land is reported instead of overflowing. Process paste margins do not resize
+    /// the openings. Returns the first rule broken.
+    pub(crate) fn validate_paste_openings(&self, pad: &super::definition::RectPad) -> Result<(), &'static str> {
+        for mounting in [true, false] {
+            let openings = self.paste_openings(mounting);
+            if openings.is_empty() {
+                continue;
+            }
+            if !(2..=MAX_PASTE_OPENINGS).contains(&openings.len()) {
+                return Err("a face lists 2 to 64 separate paste openings");
+            }
+            let single = if mounting { &self.mounting_paste } else { &self.opposite_paste };
+            if single.is_some() {
+                return Err("a face uses either one paste opening or a list of openings, not both");
+            }
+            if !mounting && pad.copper == CopperBinding::ComponentSide {
+                return Err("separate paste openings need a copper land on the same face; a component-side pad has no opposite-face copper");
+            }
+            let reference = self.paste_reference_land(pad, mounting).ok_or("separate paste openings need a copper land on the same face")?;
+            if reference.geometry.shape.uses_analytic_material() || reference.geometry.shape.needs_concave_format() {
+                return Err("separate paste openings need a convex rectangle, rounded rectangle, circle, oval or polygon land");
+            }
+            if !reference.valid(pad.center, None) {
+                return Err("separate paste openings need a copper land with a positive size and an offset within bounds");
+            }
+            let land = reference.place(pad.center, &|point| point).ok_or("the copper land offset is outside native bounds")?;
+            let contour = land.contour();
+            let mut placed = Vec::with_capacity(openings.len());
+            for opening in openings {
+                if !matches!(opening.geometry.shape, PadShape::Rectangle | PadShape::RoundedRectangle | PadShape::Circle | PadShape::Oval) {
+                    return Err("a separate paste opening is a rectangle, rounded rectangle, circle or oval");
+                }
+                if !opening.valid(pad.center, None) {
+                    return Err("a separate paste opening needs a positive size, a valid corner radius and an offset within bounds");
+                }
+                let opening = opening.place(pad.center, &|point| point).ok_or("a separate paste opening offset is outside native bounds")?;
+                if opening.corners.iter().any(|&corner| contour.boundary_margin_nm(corner) < 0.) {
+                    return Err("a separate paste opening extends beyond the pad's copper land");
+                }
+                placed.push(opening.contour());
+            }
+            for (index, a) in placed.iter().enumerate() {
+                if placed[index + 1..].iter().any(|b| a.touches(b)) {
+                    return Err("separate paste openings must not overlap or touch");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve the land that holds one face's paste openings in footprint coordinates: an explicit
+    /// copper override for that face, else the shared land. A pad stack never coexists with a
+    /// legacy opposite-face land. None when the face's copper is deliberately omitted.
+    fn paste_reference_land(&self, pad: &super::definition::RectPad, mounting: bool) -> Option<OffsetLand> {
+        let side = if mounting { CopperSelector::Mounting } else { CopperSelector::Opposite };
+        let zero = Point { x_nm: 0, y_nm: 0 };
+        match self.copper.iter().find(|entry| entry.layer == side).map(|entry| &entry.feature) {
+            Some(LayerFeature::Shape { land }) => Some(land.clone()),
+            Some(LayerFeature::Omitted) => None,
+            None => Some(OffsetLand { geometry: pad.land(), offset: zero }),
+        }
     }
 
     /// Check that each selector is unique and supported for this pad construction.
@@ -176,15 +309,18 @@ impl PadStack {
                     }
                     && !(binding == CopperBinding::ComponentSide
                         && entry.feature == LayerFeature::Omitted
+                        && !self.has_paste_openings()
                         && ![&self.mounting_mask, &self.opposite_mask, &self.mounting_paste, &self.opposite_paste]
                             .into_iter()
                             .any(|feature| matches!(feature, Some(LayerFeature::Shape { .. }))))
-                    && entry.feature.valid(center, drill)
+                    && entry.feature.valid(center, drill, false)
+                    && match &entry.feature {
+                        LayerFeature::Shape { land } => land.geometry.continuous_copper(),
+                        LayerFeature::Omitted => true,
+                    }
             })
-            && [&self.mounting_mask, &self.opposite_mask, &self.mounting_paste, &self.opposite_paste]
-                .into_iter()
-                .flatten()
-                .all(|feature| feature.valid(center, None))
+            && [&self.mounting_mask, &self.opposite_mask].into_iter().flatten().all(|feature| feature.valid(center, None, false))
+            && [&self.mounting_paste, &self.opposite_paste].into_iter().flatten().all(|feature| feature.valid(center, None, true))
     }
 }
 
@@ -218,7 +354,16 @@ impl LandGeometry {
                 PadShape::RoundedRectangle => (1..=self.width_nm.min(self.height_nm) / 2).contains(&self.corner_radius_nm),
                 PadShape::Circle => self.width_nm == self.height_nm && self.corner_radius_nm == 0,
                 PadShape::Polygon { points, stroke_nm } => self.corner_radius_nm == 0 && PadShape::valid_polygon(points, *stroke_nm),
+                PadShape::Compound { .. } | PadShape::ChamferedRectangle { .. } | PadShape::Trapezoid { .. } => {
+                    self.corner_radius_nm == 0 && self.shaped_material(center, 0, false).is_ok_and(|material| !material.is_empty())
+                }
             }
+    }
+
+    /// Check the topology after erosion for copper only. Process apertures may split.
+    pub(super) fn continuous_copper(&self) -> bool {
+        !matches!(self.shape, PadShape::Compound { offset_nm, .. } if offset_nm != 0)
+            || self.shape.analytic_material([self.width_nm, self.height_nm]).is_ok_and(|material| material.region_count() == 1)
     }
 
     /// Project a local land without changing the center or diameter of its physical hole.
@@ -233,17 +378,39 @@ impl LandGeometry {
 
     /// Materialize the exact same integer corner convention as ordinary footprint pads.
     pub(super) fn place(&self, center: Point, transform: &impl Fn(Point) -> Point) -> PadLand {
+        self.place_with_pose(center, transform, 0, false)
+    }
+
+    pub(super) fn place_on(&self, center: Point, footprint: &super::Footprint) -> PadLand {
+        self.place_with_pose(center, &|point| footprint.point(point), footprint.rotation, footprint.bottom)
+    }
+
+    fn place_with_pose(&self, center: Point, transform: &impl Fn(Point) -> Point, rotation: u16, bottom: bool) -> PadLand {
+        let center_on_board = transform(center);
         PadLand {
-            center: transform(center),
+            center: center_on_board,
             corners: self.local_corners(center).map(transform),
             size_nm: (self.width_nm, self.height_nm),
             shape: self.shape.map_polygon(|p| {
                 let (x_nm, y_nm) = super::rotate(p.x_nm, p.y_nm, self.rotation);
                 transform(Point { x_nm: center.x_nm + x_nm, y_nm: center.y_nm + y_nm })
             }),
+            analytic: self.analytic_at(center_on_board, rotation, bottom),
             corner_radius_nm: self.corner_radius_nm,
             cardinal: self.rotation.is_multiple_of(90),
         }
+    }
+
+    pub(super) fn analytic_at(&self, center: Point, rotation: u16, bottom: bool) -> Option<super::view::AnalyticLand> {
+        if !self.shape.uses_analytic_material() {
+            return None;
+        }
+        self.shaped_material(center, rotation, bottom).ok().map(super::view::AnalyticLand::new)
+    }
+
+    fn shaped_material(&self, center: Point, rotation: u16, bottom: bool) -> Result<pcbcraft_geometry::planar::Regions, String> {
+        let material = self.shape.analytic_material([self.width_nm, self.height_nm])?;
+        super::compound_pad::place_material(material, center, self.rotation, rotation, bottom)
     }
 }
 
@@ -263,6 +430,7 @@ impl PlatedPadStack {
         let valid = |land: &LandGeometry| {
             // Integer rotation can round the projected land in either direction.
             land.valid(center)
+                && land.continuous_copper()
                 && drill_nm > 0
                 && drill_nm < land.width_nm.min(land.height_nm)
                 && land.place(center, &|point| point).contour().boundary_margin_nm(center) > drill_nm as f64 / 2.
@@ -292,8 +460,8 @@ impl PlatedPadStack {
             layers,
             drill_center: transform(self.center),
             drill_nm: self.drill_nm,
-            default_land: self.default_land.place(self.center, &transform),
-            opposite_land: self.opposite_land.as_ref().map(|land| (opposite_layer, land.place(self.center, &transform))),
+            default_land: self.default_land.place_with_pose(self.center, &transform, rotation, bottom),
+            opposite_land: self.opposite_land.as_ref().map(|land| (opposite_layer, land.place_with_pose(self.center, &transform, rotation, bottom))),
         })
     }
 }
@@ -376,10 +544,22 @@ pub(crate) fn validate_footprint(
     for (number, pad) in &footprint.pad_overrides {
         let default = definition.and_then(|d| d.pads.iter().find(|candidate| candidate.number == *number));
         if !default.is_some_and(|default| {
-            pad.number == *number && pad.center == default.center && pad.copper == default.copper && pad.valid() && pad != default
+            let mut default = default.clone();
+            default.process = None;
+            pad.process.is_none()
+                && pad.number == *number
+                && pad.center == default.center
+                && pad.copper == default.copper
+                && pad.valid()
+                && pad != &default
         }) {
             return Err(format!("Footprint {} has an invalid board override for pad {number}", footprint.id));
         }
+        let process = default
+            .and_then(|default| default.process)
+            .unwrap_or_default()
+            .inherit(definition.and_then(|definition| definition.process).unwrap_or_default());
+        process.validate_apertures(pad).map_err(|why| format!("Footprint {} pad {number} process opening: {why}", footprint.id))?;
     }
     if has_padstacks || footprint.pad_overrides.values().any(|pad| pad.pad_stack.as_ref().is_some_and(|stack| !stack.copper.is_empty())) {
         for default in definition.into_iter().flat_map(|definition| &definition.pads) {
@@ -447,7 +627,15 @@ impl crate::Session {
         let properties = view.pad_properties(id, number).ok_or_else(|| CommandError::NotFound("unknown physical pad".into()))?;
         let mut replacement = serde_json::from_value::<Option<super::definition::RectPad>>(params["properties"].clone())
             .map_err(|error| CommandError::InvalidParams(error.to_string()))?;
-        if replacement.as_ref() == Some(properties.default) {
+        let mut default = properties.default.clone();
+        let inherited_process = default.process.take();
+        if let Some(pad) = &mut replacement {
+            if pad.process.is_some() && pad.process != inherited_process {
+                return Err(CommandError::InvalidParams("Edit pad zone process settings in the footprint definition.".into()));
+            }
+            pad.process = None;
+        }
+        if replacement.as_ref() == Some(&default) {
             replacement = None;
         }
         if replacement.as_ref() == properties.overridden.then_some(properties.effective) {
@@ -483,4 +671,4 @@ impl crate::Session {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

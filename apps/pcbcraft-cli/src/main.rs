@@ -10,15 +10,17 @@ use pcbcraft_mcp::{
 
 const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FOLDER]
        pcbcraft-cli mcp --connect PORT [--token-file FILE] [--wait SECONDS]
+       pcbcraft-cli mcp --connection-file FILE [--wait SECONDS]
                         Serve MCP on stdin and stdout. --read-only applies only to headless sessions.
                         --connect reads the editor's credential from
                         --token-file, or else from PCBCRAFT_CONTROL_TOKEN.
+                        --connection-file reads the port and credential from a desktop startup file.
        pcbcraft-cli convert SOURCE DESTINATION
                         Convert a previous split project to a new destination. A .pc destination
                         creates a ZIP package; other names create a new project folder.
        pcbcraft-cli import-kicad SOURCE DESTINATION
-                        Import a KiCad project (.kicad_pro) or root schematic (.kicad_sch) as a new project
-                        at DESTINATION, a .pc package or a new folder, and list what was left out.
+                        Import a KiCad project, root schematic or standalone board as a new project at
+                        DESTINATION, a .pc package or a new folder, and list what was left out.
        pcbcraft-cli import-kicad --board BOARD SCHEMATIC DESTINATION
                         Also import footprints, routed copper, and the outline from the matching .kicad_pcb file.
        pcbcraft-cli --help, -h
@@ -47,10 +49,16 @@ fn main() -> ExitCode {
         [command, flag, board, source, destination] if command == "import-kicad" && flag == "--board" => {
             import_kicad(Path::new(source), Some(Path::new(board)), Path::new(destination))
         }
-        [command, flag, port, options @ ..] if command == "mcp" && flag == "--connect" => match connect_options(options) {
-            Some((token_file, wait)) => connect_editor(port, token_file, wait).and_then(|backend| serve(Box::new(backend))),
-            None => Err(format!("unrecognized --connect options\n{}", usage())),
-        },
+        [command, flag, target, options @ ..] if command == "mcp" && (flag == "--connect" || flag == "--connection-file") => {
+            let explicit_port = flag == "--connect";
+            match connect_options(options, explicit_port) {
+                Some((token_file, wait)) => {
+                    let remote = if explicit_port { connect_editor(target, token_file) } else { Remote::from_connection_file(Path::new(target)) };
+                    remote.and_then(|remote| serve(Box::new(if let Some(seconds) = wait { remote.with_wait(seconds) } else { remote })))
+                }
+                None => Err(format!("unrecognized {} options\n{}", flag.to_string_lossy(), usage())),
+            }
+        }
         [command, options @ ..] if command == "mcp" => {
             let Some((scope, path)) = headless_options(options) else {
                 eprintln!("{}", usage());
@@ -123,13 +131,13 @@ fn load_project(path: &Path, scope: SessionScope) -> Result<std::sync::Arc<pcbcr
     project.map_err(|error| format!("could not open {}: {error}", path.display()))
 }
 
-/// `--connect`'s optional `--token-file FILE` and `--wait SECONDS`, each at most once; `None`
-/// for anything else.
-fn connect_options(options: &[OsString]) -> Option<(Option<&Path>, Option<u64>)> {
+/// Both live modes accept a reply timeout. Only the explicit port mode takes a
+/// separate token file.
+fn connect_options(options: &[OsString], explicit_port: bool) -> Option<(Option<&Path>, Option<u64>)> {
     let (mut token_file, mut wait) = (None, None);
     for pair in options.chunks(2) {
         match pair {
-            [flag, path] if flag == "--token-file" && token_file.is_none() => token_file = Some(Path::new(path)),
+            [flag, path] if flag == "--token-file" && explicit_port && token_file.is_none() => token_file = Some(Path::new(path)),
             [flag, seconds] if flag == "--wait" && wait.is_none() => wait = Some(seconds.to_str()?.trim().parse().ok()?),
             _ => return None,
         }
@@ -138,21 +146,16 @@ fn connect_options(options: &[OsString]) -> Option<(Option<&Path>, Option<u64>)>
 }
 
 /// Read the explicitly selected port and the credential: from the token file the editor wrote
-/// (its in-app chat), or else from the environment the person's MCP client sets. `wait`: how
-/// long a reply may take, for an endpoint that holds requests for approval.
-fn connect_editor(port: &std::ffi::OsStr, token_file: Option<&Path>, wait: Option<u64>) -> Result<Remote, String> {
+/// (its in-app chat), or else from the environment the person's MCP client sets.
+fn connect_editor(port: &std::ffi::OsStr, token_file: Option<&Path>) -> Result<Remote, String> {
     let port = port.to_str().and_then(|port| port.parse().ok()).ok_or("--connect requires a local port number")?;
-    let remote = match token_file {
-        Some(path) => Remote::from_token_file(port, path)?,
+    match token_file {
+        Some(path) => Remote::from_token_file(port, path),
         None => {
             let token = std::env::var(TOKEN_ENV).map_err(|_| format!("Set {TOKEN_ENV} from the editor's Local MCP configuration"))?;
-            Remote::new(port, &token)?
+            Remote::new(port, &token)
         }
-    };
-    Ok(match wait {
-        Some(seconds) => remote.with_wait(seconds),
-        None => remote,
-    })
+    }
 }
 
 /// Serve the selected backend on stdio.
@@ -180,20 +183,29 @@ mod tests {
         for bad in [&["--read-only", "--read-only"][..], &["--project"], &["--project", "x", "--project", "y"], &["--read-only", "--connect", "10"]] {
             assert_eq!(headless_options(&options(bad)), None, "{bad:?}");
         }
-        assert_eq!(connect_options(&options(&["--read-only"])), None);
+        assert_eq!(connect_options(&options(&["--read-only"]), true), None);
+        assert_eq!(headless_options(&options(&["--connection-file", "editor.json"])), None);
     }
 
     /// Connect takes a token file and a wait once each.
     #[test]
     fn connect_takes_a_token_file_and_a_wait_once_each() {
-        assert_eq!(connect_options(&[]), Some((None, None)));
+        assert_eq!(connect_options(&[], true), Some((None, None)));
         let given = options(&["--token-file", "/run/a.token", "--wait", "600"]);
-        assert_eq!(connect_options(&given), Some((Some(Path::new("/run/a.token")), Some(600))));
+        assert_eq!(connect_options(&given, true), Some((Some(Path::new("/run/a.token")), Some(600))));
         let reversed = options(&["--wait", "30", "--token-file", "b"]);
-        assert_eq!(connect_options(&reversed), Some((Some(Path::new("b")), Some(30))));
+        assert_eq!(connect_options(&reversed, true), Some((Some(Path::new("b")), Some(30))));
         for bad in [&["--token-file"][..], &["--wait", "soon"], &["--wait", "1", "--wait", "2"], &["--token", "abc"], &["--token-file", "a", "extra"]]
         {
-            assert_eq!(connect_options(&options(bad)), None, "{bad:?}");
+            assert_eq!(connect_options(&options(bad), true), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn connection_file_mode_accepts_only_the_reply_timeout() {
+        assert_eq!(connect_options(&options(&["--wait", "30"]), false), Some((None, Some(30))));
+        for flags in [["--token-file", "another.token"], ["--connection-file", "another.json"], ["--connect", "12345"]] {
+            assert_eq!(connect_options(&options(&flags), false), None);
         }
     }
 }

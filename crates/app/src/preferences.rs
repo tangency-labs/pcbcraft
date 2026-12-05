@@ -182,6 +182,9 @@ pub struct Preferences {
     /// through the ordinary save; one of [`INTERVAL_MINUTES`]. 0, the default, never saves on
     /// its own.
     pub save_to_project_minutes: u8,
+    /// Check for stable releases at startup and periodically in official desktop packages.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub check_updates_automatically: bool,
 }
 
 impl Default for Preferences {
@@ -212,6 +215,8 @@ impl Default for Preferences {
             panel_placement: PanelPlacement::default(),
             autosave_minutes: DEFAULT_SNAPSHOT_MINUTES,
             save_to_project_minutes: 0,
+            #[cfg(not(target_arch = "wasm32"))]
+            check_updates_automatically: true,
         }
     }
 }
@@ -383,6 +388,8 @@ const SAVING: usize = 6;
 /// The AI page follows Shortcuts and Saving, as SolidCraft's Assistant page does. Desktop only.
 #[cfg(not(target_arch = "wasm32"))]
 const AI: usize = 7;
+#[cfg(not(target_arch = "wasm32"))]
+const UPDATES: usize = 8;
 
 /// The settings a page draws, and the shortcut list the read-only Shortcuts page shows.
 pub(crate) struct PageData<'a> {
@@ -462,11 +469,15 @@ impl PreferencesWindow {
         #[cfg(not(target_arch = "wasm32"))]
         pages.push(Page { icon: MenuIcon::Assistant, label: "AI", draw: ai_page });
         #[cfg(not(target_arch = "wasm32"))]
-        let saving_page = self.state.page == SAVING;
+        if crate::desktop_update::PACKAGED {
+            pages.push(Page { icon: MenuIcon::Download, label: "Updates", draw: updates });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let native_page_defaults = matches!(self.state.page, SAVING | UPDATES);
         #[cfg(target_arch = "wasm32")]
-        let saving_page = false;
+        let native_page_defaults = false;
         // Search results span pages, so there is no single page whose defaults to restore.
-        let defaults_enabled = (matches!(self.state.page, APPEARANCE | NAVIGATION | VIEWS | SCHEMATIC | LIBRARIES) || saving_page)
+        let defaults_enabled = (matches!(self.state.page, APPEARANCE | NAVIGATION | VIEWS | SCHEMATIC | LIBRARIES) || native_page_defaults)
             && !settings::searching(&self.state.query);
         #[cfg(not(target_arch = "wasm32"))]
         let saving_dirty = self.saving.is_some_and(|draft| draft != (preferences.autosave_minutes, preferences.save_to_project_minutes));
@@ -534,7 +545,7 @@ impl PreferencesWindow {
                     data.libraries.defaults();
                 }
                 #[cfg(not(target_arch = "wasm32"))]
-                if saving_page {
+                if self.state.page == SAVING {
                     let mut defaults = *data.preferences;
                     restore_page_defaults(&mut defaults, SAVING);
                     *data.saving = Some((defaults.autosave_minutes, defaults.save_to_project_minutes));
@@ -577,8 +588,20 @@ fn restore_page_defaults(preferences: &mut Preferences, page: usize) {
             preferences.autosave_minutes = defaults.autosave_minutes;
             preferences.save_to_project_minutes = defaults.save_to_project_minutes;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        UPDATES => preferences.check_updates_automatically = defaults.check_updates_automatically,
         _ => {}
     }
+}
+
+/// Draw the desktop update preference. Help can always start a manual check.
+#[cfg(not(target_arch = "wasm32"))]
+fn updates(ui: &mut Ui, data: &mut PageData<'_>) {
+    settings::section(ui, "Updates", |ui| {
+        settings::row(ui, "Check for updates automatically", |ui| {
+            settings::checkbox(ui, "Enabled", "Check for updates automatically", &mut data.preferences.check_updates_automatically);
+        });
+    });
 }
 
 /// The interval choices for a snapshot or save setting, Off first.
@@ -916,12 +939,16 @@ mod tests {
             panel_placement: PanelPlacement::FocusedPane,
             autosave_minutes: 10,
             save_to_project_minutes: 1,
+            #[cfg(not(target_arch = "wasm32"))]
+            check_updates_automatically: false,
         };
         for style in [grid::Style::Off, grid::Style::Dots, grid::Style::Lines] {
             let preferences = Preferences { board_grid_style: style, ..preferences };
             assert_eq!(Preferences::parse(&preferences.to_text()), preferences);
         }
         assert_eq!(Preferences::parse("{}").panel_placement, PanelPlacement::WindowEdges);
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(Preferences::parse("{}").check_updates_automatically);
         // Settings saved before units existed show mils, as the grid did then.
         assert_eq!(Preferences::parse("{\"grid_opacity_percent\":40}").units, Unit::Mil);
         // Settings saved before paper keep the grid outside it, as the canvas did then.
@@ -1084,12 +1111,18 @@ mod tests {
             panel_placement: PanelPlacement::FocusedPane,
             autosave_minutes: 10,
             save_to_project_minutes: 10,
+            #[cfg(not(target_arch = "wasm32"))]
+            check_updates_automatically: false,
         };
         #[cfg(not(target_arch = "wasm32"))]
         let (expected_autosave, expected_save_to_project) = {
             restore_page_defaults(&mut preferences, SAVING);
             assert_eq!((preferences.autosave_minutes, preferences.save_to_project_minutes), (0, 0));
             assert_eq!(preferences.theme, ThemeChoice::Light, "the Saving reset leaves other pages alone");
+            assert!(!preferences.check_updates_automatically);
+            restore_page_defaults(&mut preferences, UPDATES);
+            assert!(preferences.check_updates_automatically);
+            assert_eq!(preferences.theme, ThemeChoice::Light);
             (0, 0)
         };
         #[cfg(target_arch = "wasm32")]
