@@ -155,9 +155,11 @@ fn write_asset(directory: &Directory, path: &str, bytes: &[u8]) -> Result<(), St
     }
     let (target, name) = parent(directory, path, true)?.ok_or("Missing asset directory.")?;
     if target.open_file(name).map_err(|e| e.to_string())?.is_some() {
-        return target.confirm_file(name, bytes).map_err(|error| {
+        target.confirm_file(name, bytes).map_err(|error| {
             format!("A different file already exists at {path} and was left unchanged ({error}); inspect the library folder before importing again.")
-        });
+        })?;
+        // An earlier attempt may have linked it and then failed its directory sync.
+        return target.sync().and_then(|_| directory.sync()).map_err(|e| format!("Could not confirm the model file: {e}"));
     }
     let cleanup = write_new(directory, &target, name, bytes)?;
     target.sync().and_then(|_| directory.sync()).map_err(|e| format!("Could not confirm the model file: {e}"))?;
