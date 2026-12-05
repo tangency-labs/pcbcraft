@@ -790,8 +790,11 @@ It runs in headless and read-only sessions. An open editor refuses it with
 `unavailable`, because reading STEP would block the editor.
 
 In the desktop app, **Parts Library › New › 3D model** opens a file picker and
-a form for these values ([how to](library-workspace.md#how-to-import-a-3d-model)),
-then runs `app.library_import_model`, which imports a file by path and
+a form for the name, license, redistribution and source
+([how to](library-workspace.md#how-to-import-a-3d-model)). The form derives the
+ID from the name, so it imports new models only; `id`, `up_axis`,
+`origin_offset`, `base_revision` and `allow_older` (and so a new revision) are
+command parameters. The form runs `app.library_import_model`, which imports a file by path and
 publishes it: `source` (a registered writable library, as for
 `app.library_publish`), `path` (an absolute `.step` or `.stp` file), the same
 `metadata`, and optional `base_revision` and `allow_older`. A worker thread reads
