@@ -383,18 +383,15 @@ impl Sources {
                                         .and_then(|s| s["name"].as_str())
                                         .unwrap_or(&job.source)
                                         .to_owned();
+                                    // Browser reads are pathless and read-only, but count against the same saved-list bound.
+                                    let (path, writable) = if cfg!(target_arch = "wasm32") { (Some(String::new()), false) } else { (path, writable) };
                                     if let Some(path) = path {
-                                        let registration = Registration { source: job.source.clone(), path, name: name.clone(), writable };
+                                        let registration = Registration { source: job.source.clone(), path, name, writable };
                                         if !self.remember(registration) {
                                             // Refuse it rather than save a list `restore` would drop as a whole.
                                             let _ = session.execute(sources::REMOVE, &json!({"source":job.source}));
                                             self.statuses.insert(job.source.clone(), LIST_FULL_MESSAGE.into());
                                         }
-                                    }
-                                    #[cfg(target_arch = "wasm32")]
-                                    {
-                                        self.registered.retain(|r| r.source != job.source);
-                                        self.registered.push(Registration { source: job.source, path: String::new(), name, writable: false });
                                     }
                                 }
                                 Err(error) => {
