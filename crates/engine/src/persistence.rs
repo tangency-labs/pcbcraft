@@ -20,7 +20,10 @@ pub(crate) mod assets;
 pub use archive::ArchiveEncoder;
 mod documents;
 #[cfg(test)]
-pub(crate) use documents::historical_documents;
+pub(crate) use documents::{
+    BOARD_ONLY_FORMAT, BOARD_TEXT_FORMAT, FILLED_DRAWING_BOARD_FORMAT, LOCAL_NETS_BOARD_FORMAT, PAD_OVERRIDE_BOARD_FORMAT, POUR_KEEPOUT_BOARD_FORMAT,
+    STITCH_GROUP_BOARD_FORMAT, WINDOWED_PASTE_BOARD_FORMAT, ZONE_HOLES_BOARD_FORMAT, historical_documents,
+};
 pub(crate) use documents::{PairDocumentBudget, PairDocumentProbe, check_board_document_size, document_row_framing_bytes};
 pub mod layout;
 mod part_group_storage;

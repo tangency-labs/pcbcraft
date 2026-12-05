@@ -1189,10 +1189,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         return Err("board.json: via stitch groups require a board setup.".into());
     }
     let supports_windowed_paste = supports_stitch_groups || board.format == WINDOWED_PASTE_BOARD_FORMAT;
-    let has_windowed_paste = board
-        .footprints
-        .iter()
-        .any(|footprint| footprint.pad_overrides.values().any(crate::board::definition::RectPad::has_paste_openings));
+    let has_windowed_paste =
+        board.footprints.iter().any(|footprint| footprint.pad_overrides.values().any(crate::board::definition::RectPad::has_paste_openings));
     if (board.format == WINDOWED_PASTE_BOARD_FORMAT && !has_windowed_paste) || (!supports_windowed_paste && has_windowed_paste) {
         return Err("board.json: separate paste openings in a pad override require board format 67, and format 67 requires one".into());
     }

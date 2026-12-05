@@ -7,11 +7,8 @@ use crate::{
         track::tests::{routed_fixture, view},
     },
     persistence::{
-        CURRENT_BOARD_FORMAT, decode_documents,
-        documents::{
-            BOARD_ONLY_FORMAT, BOARD_TEXT_FORMAT, FILLED_DRAWING_BOARD_FORMAT, LOCAL_NETS_BOARD_FORMAT, PAD_OVERRIDE_BOARD_FORMAT,
-            POUR_KEEPOUT_BOARD_FORMAT, STITCH_GROUP_BOARD_FORMAT, WINDOWED_PASTE_BOARD_FORMAT, ZONE_HOLES_BOARD_FORMAT,
-        },
+        BOARD_ONLY_FORMAT, BOARD_TEXT_FORMAT, CURRENT_BOARD_FORMAT, FILLED_DRAWING_BOARD_FORMAT, LOCAL_NETS_BOARD_FORMAT, PAD_OVERRIDE_BOARD_FORMAT,
+        POUR_KEEPOUT_BOARD_FORMAT, STITCH_GROUP_BOARD_FORMAT, WINDOWED_PASTE_BOARD_FORMAT, ZONE_HOLES_BOARD_FORMAT, decode_documents,
         encode_documents, has_current_write_formats,
     },
     schematic::Point,
@@ -142,7 +139,7 @@ fn boards_without_groups_keep_current_format_and_step_down_on_clear() {
 fn stitch_groups_coexist_with_pad_overrides_and_board_only_footprints() {
     let mut s = routed_fixture();
     let vias = place_vias(&mut s, 2, 0);
-    let group = Uuid::from_u128(0x6061_77);
+    let group = Uuid::from_u128(0x0060_6177);
 
     // Format 60 (pad overrides) + stitch group -> 77, then clear -> 60.
     let fp_id = format!("footprint-{}", s.project().unwrap().board.footprints()[0].id);
