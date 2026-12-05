@@ -49,12 +49,13 @@ fn adding_a_length_is_one_undo_step_and_measures_exact() {
     let before = encode_documents(s.snapshot().unwrap()).unwrap();
     let length = measured(&mut s, &target, None);
     let revision = s.revision();
-    let reply = tune(&mut s, json!({"track":middle,"add_length_nm":3_000_000,"amplitude_max_nm":1_500_000,"side":away})).unwrap();
+    let reply = tune(&mut s, json!({"track":middle,"add_length_nm":3_000_000,"amplitude_max_nm":3_000_000,"side":away})).unwrap();
     assert_eq!(s.revision(), revision + 1, "one tuning is one edit");
     let report = &reply["tune_track_length"];
     assert_eq!(report["requested_added_nm"], 3_000_000);
     assert!(report["error_nm"].as_i64().unwrap().abs() <= 1, "{report}");
-    assert_eq!(report["spacing_from"], "clearance_rule");
+    assert_eq!((report["spacing_from"].clone(), report["spacing_nm"].clone()), (json!("three_widths"), json!(3 * DEFAULT_WIDTH_NM)));
+    assert_eq!(report["layout"], "spread");
     assert_eq!(report["replace_track_path"]["removed"], json!([middle]));
     assert!(report["bumps"].as_u64().unwrap() >= 1);
     assert!((measured(&mut s, &target, None) - length - 3_000_000).abs() <= 1_000, "the measurement agrees within 1 µm");
@@ -70,14 +71,14 @@ fn a_pad_to_pad_target_is_reached() {
     let before = measured(&mut s, &target, Some((&from, &to)));
     let goal = before + 4_321_000;
     let reply =
-        tune(&mut s, json!({"track":middle,"target_length_nm":goal,"target":target,"from":from,"to":to,"amplitude_max_nm":1_500_000,"side":away}))
+        tune(&mut s, json!({"track":middle,"target_length_nm":goal,"target":target,"from":from,"to":to,"amplitude_max_nm":3_000_000,"side":away}))
             .unwrap();
     let length = &reply["tune_track_length"]["length"];
     assert_eq!((length["scope"].clone(), length["before_nm"].clone(), length["target_nm"].clone()), (json!("path"), json!(before), json!(goal)));
     assert!(length["error_nm"].as_i64().unwrap().abs() <= 1);
     assert!((measured(&mut s, &target, Some((&from, &to))) - goal).abs() <= 1_000);
     let first = view(&s).tracks()[0].id;
-    let error = tune(&mut s, json!({"track":first,"target_length_nm":goal,"target":target,"amplitude_max_nm":1_500_000})).unwrap_err();
+    let error = tune(&mut s, json!({"track":first,"target_length_nm":goal - 1_000,"target":target,"amplitude_max_nm":3_000_000})).unwrap_err();
     assert!(error.contains("at or above"), "{error}");
 }
 
@@ -87,7 +88,7 @@ fn a_dry_run_changes_nothing() {
     let (mut s, _, _, _, middle, away) = tunable();
     let before = encode_documents(s.snapshot().unwrap()).unwrap();
     let revision = s.revision();
-    let reply = tune(&mut s, json!({"track":middle,"add_length_nm":2_000_000,"amplitude_max_nm":1_500_000,"side":away,"dry_run":true})).unwrap();
+    let reply = tune(&mut s, json!({"track":middle,"add_length_nm":2_000_000,"amplitude_max_nm":3_000_000,"side":away,"dry_run":true})).unwrap();
     assert_eq!(reply["tune_track_length"]["dry_run"], true);
     assert_eq!(reply["tune_track_length"]["replace_track_path"]["added"], json!([]));
     assert_eq!((s.revision(), encode_documents(s.snapshot().unwrap()).unwrap()), (revision, before));
@@ -105,14 +106,31 @@ fn blocked_or_short_segments_are_refused() {
     let obstacle = view(&s).tracks().iter().find(|t| t.start == beside[0]).unwrap().id;
     let before = encode_documents(s.snapshot().unwrap()).unwrap();
     let revision = s.revision();
-    let error = tune(&mut s, json!({"track":middle,"add_length_nm":3_000_000,"amplitude_max_nm":1_500_000,"side":away})).unwrap_err();
+    let error = tune(&mut s, json!({"track":middle,"add_length_nm":3_000_000,"amplitude_max_nm":3_000_000,"side":away})).unwrap_err();
     assert!(error.contains("clearance") && error.contains(&obstacle.to_string()), "{error}");
     assert_eq!((s.revision(), encode_documents(s.snapshot().unwrap()).unwrap()), (revision, before));
 
     let short = view(&s).tracks().iter().find(|t| t.id != middle && (t.end == segment.start || t.start == segment.start)).unwrap().id;
-    let error = tune(&mut s, json!({"track":short,"add_length_nm":1_000_000,"amplitude_max_nm":1_500_000})).unwrap_err();
+    let error = tune(&mut s, json!({"track":short,"add_length_nm":1_000_000,"amplitude_max_nm":3_000_000})).unwrap_err();
     assert!(error.contains("one bump needs"), "{error}");
-    let error = tune(&mut s, json!({"track":middle,"amplitude_max_nm":1_500_000})).unwrap_err();
+    let error = tune(&mut s, json!({"track":middle,"amplitude_max_nm":3_000_000})).unwrap_err();
     assert!(error.contains("exactly one"), "{error}");
     assert_eq!(s.revision(), revision);
+}
+
+/// The default leg gap is the larger of the clearance rule and three track widths, and says
+/// which applied; an explicit `spacing_nm` wins.
+#[test]
+fn the_default_spacing_is_the_larger_of_clearance_and_three_widths() {
+    assert_eq!(default_spacing(200_000, 150_000), (450_000, "three_widths"));
+    assert_eq!(default_spacing(500_000, 100_000), (500_000, "clearance_rule"));
+    assert_eq!(default_spacing(300_000, 100_000), (300_000, "clearance_rule"));
+    let (mut s, _, _, _, middle, away) = tunable();
+    let reply = tune(&mut s, json!({"track":middle,"add_length_nm":2_000_000,"amplitude_max_nm":3_000_000,"side":away,"spacing_nm":300_000,"layout":"packed","dry_run":true}))
+        .unwrap();
+    let report = &reply["tune_track_length"];
+    assert_eq!(
+        (report["spacing_nm"].clone(), report["spacing_from"].clone(), report["layout"].clone()),
+        (json!(300_000), json!("spacing_nm"), json!("packed"))
+    );
 }

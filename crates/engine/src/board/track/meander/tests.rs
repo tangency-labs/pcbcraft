@@ -12,6 +12,7 @@ fn spec(add_nm: i64) -> Spec {
         amplitude_min_nm: None,
         amplitude_max_nm: 1_500_000,
         side: Side::Left,
+        layout: Layout::Spread,
         add_nm,
         max_points: crate::board::track::MAX_PATH_POINTS,
     }
@@ -139,4 +140,37 @@ fn refuses_what_the_segment_cannot_hold() {
     between.amplitude_min_nm = Some(1_000_000);
     between.amplitude_max_nm = 1_000_000;
     assert!(plan(&between).unwrap_err().contains("falls between"));
+}
+
+/// The default spread layout uses the most bumps whose amplitude still reaches the minimum, so
+/// the meander stays as low as the length allows, and spaces them along the whole segment;
+/// the packed layout uses the fewest bumps at up to the maximum amplitude in the middle.
+#[test]
+fn spread_bumps_stay_low_and_cover_the_segment() {
+    let spread = plan(&spec(2_000_000)).unwrap();
+    assert_eq!(spread.bumps, 2, "three bumps would fall below the 600000 nm minimum");
+    assert!(spread.amplitude_nm.0 >= 600_000 && spread.amplitude_nm.1 < 800_000, "{:?}", spread.amplitude_nm);
+    assert!((spread.added_nm - 2_000_000.).abs() <= 1.);
+    let off_line: Vec<i64> = spread.points.iter().filter(|p| p.y_nm != 0).map(|p| p.x_nm).collect();
+    let (first, last) = (*off_line.first().unwrap(), *off_line.last().unwrap());
+    assert!(first < 6_000_000 && last > 14_000_000, "spread from {first} to {last}");
+    assert!(first >= 400_000 && last <= 19_600_000, "one pitch of lead-in at each end");
+    assert!((first - (20_000_000 - last)).abs() <= 400_000, "spread symmetrically");
+
+    let mut packed = spec(2_000_000);
+    packed.layout = Layout::Packed;
+    let packed = plan(&packed).unwrap();
+    assert_eq!(packed.bumps, 1);
+    assert!(packed.amplitude_nm.0 > spread.amplitude_nm.1, "packing needs higher bumps");
+    assert!((packed.added_nm - 2_000_000.).abs() <= 1.);
+    // The spread layout keeps the self-spacing at every bump count the segment holds.
+    for add in [1_000_000, 5_000_000, 9_000_000, 20_000_000, 30_000_000] {
+        for side in [Side::Left, Side::Both] {
+            let mut many = spec(add);
+            many.side = side;
+            let meander = plan(&many).unwrap();
+            assert_self_spacing(&meander.points, 400_000, 0.);
+            assert!((meander.added_nm - add as f64).abs() <= 1., "{add}");
+        }
+    }
 }

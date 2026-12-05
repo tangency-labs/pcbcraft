@@ -243,6 +243,8 @@ enum ParamKind {
     AlignMode,
     /// Side of a tuned segment its meander bumps rise on.
     MeanderSide,
+    /// How a tuned segment's meander bumps are chosen and placed.
+    MeanderLayout,
     FootprintPitch,
     BoardSide,
     RuleLength,
@@ -463,6 +465,7 @@ impl ParamKind {
             }
             Self::AlignMode => json!({"type":"string","enum":ALIGN_MODES}),
             Self::MeanderSide => json!({"type":"string","enum":board::track::meander::Side::ALL}),
+            Self::MeanderLayout => json!({"type":"string","enum":board::track::meander::Layout::ALL}),
             Self::FootprintPitch => json!({"type":"integer","minimum":1,"maximum":board::transform::MAX_FOOTPRINT_PITCH_NM}),
             Self::BoardSide => json!({"type":"string","enum":["front","back"]}),
             Self::BoardRules => board::rules::schema(),
@@ -973,6 +976,8 @@ impl ParamKind {
             Self::AlignMode => Err("must be an alignment mode"),
             Self::MeanderSide if value.as_str().is_some_and(|side| board::track::meander::Side::ALL.contains(&side)) => Ok(()),
             Self::MeanderSide => Err("must be left, right or both"),
+            Self::MeanderLayout if value.as_str().is_some_and(|layout| board::track::meander::Layout::ALL.contains(&layout)) => Ok(()),
+            Self::MeanderLayout => Err("must be spread or packed"),
             Self::FootprintPitch if value.as_i64().is_some_and(|n| (1..=board::transform::MAX_FOOTPRINT_PITCH_NM).contains(&n)) => Ok(()),
             Self::FootprintPitch => Err("requires pitch_nm to be a positive whole number of nanometers within the maximum placement span"),
             Self::LayerChanges => Err("must contain layer changes with a vertex index and a copper layer UUID"),
@@ -2851,7 +2856,7 @@ const CATALOG: &[Command] = &[
             Param {
                 name: "amplitude_max_nm",
                 required: true,
-                summary: "Largest bump height, segment centerline to bump centerline, in integer nanometers",
+                summary: "Largest bump height, segment centerline to bump centerline, in integer nanometers; a cap for the spread layout",
                 kind: ParamKind::RuleLength,
             },
             Param {
@@ -2863,7 +2868,7 @@ const CATALOG: &[Command] = &[
             Param {
                 name: "spacing_nm",
                 required: false,
-                summary: "Edge-to-edge gap between parallel parts of the meander; omitted uses the clearance rule between the track's net and itself",
+                summary: "Edge-to-edge gap between parallel parts of the meander; omitted uses the larger of the clearance rule between the track's net and itself and three track widths",
                 kind: ParamKind::RuleLength,
             },
             Param {
@@ -2877,6 +2882,12 @@ const CATALOG: &[Command] = &[
                 required: false,
                 summary: "Side bumps rise on, looking from the segment's start to its end from the top: left (default), right or both alternating",
                 kind: ParamKind::MeanderSide,
+            },
+            Param {
+                name: "layout",
+                required: false,
+                summary: "spread (default): the lowest amplitude that reaches the length, bumps spread along the segment; packed: the fewest bumps up to amplitude_max_nm, packed in the middle",
+                kind: ParamKind::MeanderLayout,
             },
             Param {
                 name: "dry_run",

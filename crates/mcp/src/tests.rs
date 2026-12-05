@@ -3302,7 +3302,7 @@ fn tuning_a_track_length_matches_over_headless_and_live() {
     assert!(listed(headless.call("engine.commands", json!({})).unwrap()));
     assert!(listed(call_editor(&mut editor, &json!({"method":"engine.commands","params":{}})).unwrap()));
     let before = headless.call("project.inspect", json!({})).unwrap();
-    let params = json!({"board":board.board,"track":track,"add_length_nm":3_000_000,"amplitude_max_nm":1_000_000,
+    let params = json!({"board":board.board,"track":track,"add_length_nm":3_000_000,"amplitude_max_nm":3_000_000,
         "expected_revision":before["revision"]});
     let request = json!({"command":pcbcraft_engine::TUNE_TRACK_LENGTH,"params":params,"inspect":false});
     let from_headless = headless.call("engine.execute", request.clone()).unwrap();

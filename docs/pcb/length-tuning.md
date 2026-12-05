@@ -33,8 +33,13 @@ keeps its report with `inspect: false`. There is no PCB Layout tool for it yet.
     length, is refused. Via barrels are not counted.
 - `amplitude_max_nm` (required) and `amplitude_min_nm` bound the bump height, from the
   segment's centerline to the bump top's centerline.
+- `layout` is `spread` (default) or `packed`; see [Geometry](#geometry).
 - `spacing_nm` is the edge-to-edge gap between parallel parts of the meander. Omitted, it is
-  the clearance the rules require between the track's net and itself.
+  the larger of the clearance the rules require between the track's net and itself and three
+  track widths. Legs only one clearance apart couple to each other, so a signal partly
+  crosses between them and the meander adds less delay than its length suggests. Three widths
+  is a common rule of thumb against that, not a guarantee; check critical nets with a field
+  solver or simulation. An explicit `spacing_nm` always wins.
 - `chamfer_nm` is the length of each 45° corner cut along the two legs it joins, from 1 nm to
   half of width plus spacing. Omitted, it is half.
 - `side` is `left` (default), `right`, or `both` (alternating, starting left), looking from
@@ -49,9 +54,15 @@ what four 45° cuts save over square corners. Neighbouring legs are one pitch pl
 cuts apart, centerline to centerline, where the pitch is the width plus the spacing. The
 amplitude is at least one pitch plus one corner cut. Together these keep every part of the
 meander at least the spacing, edge to edge, from any part more than two segments away along
-it. One pitch of straight track stays at each end of the segment, and the bumps are centred.
+it. At least one pitch of straight track stays at each end of the segment.
 
-The command uses the fewest equal bumps that reach the length within `amplitude_max_nm`.
+With `layout: "spread"` (the default) the command uses the most equal bumps the segment
+holds whose amplitude still reaches the minimum. That is the lowest amplitude that reaches
+the length, so the meander takes less area and stays further from neighbouring signals.
+`amplitude_max_nm` is then only a cap. The bumps are spaced with equal gaps along the
+segment, with half a gap beyond the lead-in at each end, and never closer together than in
+the packed layout. With `layout: "packed"` it uses the fewest bumps that reach the length
+within `amplitude_max_nm` and packs them at the minimum gap in the middle of the segment.
 Heights are whole nanometres and differ by at most 1 nm, so on a horizontal or vertical
 segment the added length is within 1 nm of the request. At other angles each vertex is
 rounded to the nanometre grid; the result stays well within 1 µm. A path holds at most 256
@@ -79,8 +90,9 @@ segment, so a clearance problem the board already had there is left to the desig
 The reply carries `revision` and `tune_track_length`:
 
 - `track`, `side`, `dry_run`;
-- `bumps`, `amplitude_nm` (`min`, `max`), `pitch_nm` (leg to leg), `chamfer_nm`,
-  `spacing_nm` and `spacing_from` (`clearance_rule` or `spacing_nm`);
+- `layout`, `bumps`, `amplitude_nm` (`min`, `max`), `pitch_nm` (leg to leg within a bump),
+  `chamfer_nm`, `spacing_nm` and `spacing_from` (`clearance_rule`, `three_widths` or
+  `spacing_nm`);
 - `segment_length_nm`, `requested_added_nm`, `added_nm` and `error_nm` (added minus
   requested);
 - `length`, for a `target_length_nm` request: `scope` (`net` or `path`), `before_nm`,

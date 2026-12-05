@@ -34,6 +34,24 @@ impl Side {
     pub const ALL: [&'static str; 3] = ["left", "right", "both"];
 }
 
+/// How bumps are chosen and placed along the segment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Layout {
+    /// The most bumps that still reach `amplitude_min_nm`, so the lowest amplitude that reaches
+    /// the length, spread evenly over the segment. `amplitude_max_nm` is only a cap.
+    #[default]
+    Spread,
+    /// The fewest bumps that reach the length within `amplitude_max_nm`, packed together at
+    /// the minimum gap in the middle of the segment.
+    Packed,
+}
+
+impl Layout {
+    /// The accepted wire spellings, in schema order.
+    pub const ALL: [&'static str; 2] = ["spread", "packed"];
+}
+
 /// What one meander must achieve and the room it may use. All lengths are integer nanometres.
 #[derive(Clone, Copy, Debug)]
 pub struct Spec {
@@ -52,6 +70,7 @@ pub struct Spec {
     /// Largest bump height.
     pub amplitude_max_nm: i64,
     pub side: Side,
+    pub layout: Layout,
     /// Centerline length to add.
     pub add_nm: i64,
     /// Most path points the result may have, ends included.
@@ -89,8 +108,14 @@ fn corner_loss(chamfer: f64) -> f64 {
     4. * chamfer * (2. - std::f64::consts::SQRT_2)
 }
 
-/// Plan the fewest equal bumps that add `add_nm` within the amplitude limits, centred on the
-/// segment with one pitch of straight track kept at each end.
+/// Plan equal bumps that add `add_nm` within the amplitude limits, keeping at least one pitch
+/// of straight track at each end of the segment.
+///
+/// [`Layout::Spread`] takes the most bumps the segment holds whose amplitude still reaches the
+/// minimum, which is the lowest amplitude that reaches the length, and spaces them evenly with
+/// equal gaps (half gaps beyond the lead-in at the ends). [`Layout::Packed`] takes the fewest
+/// bumps within `amplitude_max_nm` and packs them at the minimum gap in the middle. Neighbouring
+/// bumps are never closer than in the packed layout.
 ///
 /// Bump heights are whole nanometres, split as evenly as possible, so on a horizontal or
 /// vertical segment the added length is within 1 nm of the request; other angles add the
@@ -140,18 +165,33 @@ pub fn plan(spec: &Spec) -> Result<Meander, String> {
     }
     let (add, loss) = (spec.add_nm as f64, corner_loss(chamfer as f64));
     let most = bump_gain(spec.amplitude_max_nm as f64, chamfer as f64);
-    // A nanometre of slack keeps float rounding from asking for one more bump than needed.
-    let bumps = ((add - 1.) / most).ceil().max(1.) as usize;
-    if bumps > fit {
-        return Err(format!(
+    let too_much = || {
+        format!(
             "the segment holds at most {fit} bumps, which add at most {:.0} nm at amplitude_max_nm {} nm; {} nm is needed. Raise amplitude_max_nm or tune a longer segment",
             fit as f64 * most,
             spec.amplitude_max_nm,
             spec.add_nm
-        ));
+        )
+    };
+    // The summed bump heights that add exactly `add` with `n` bumps.
+    let total = |n: usize| ((add + n as f64 * loss) / 2.).round() as i64;
+    let bumps = match spec.layout {
+        Layout::Packed => {
+            // A nanometre of slack keeps float rounding from asking for one more bump than needed.
+            let bumps = ((add - 1.) / most).ceil().max(1.) as usize;
+            if bumps > fit {
+                return Err(too_much());
+            }
+            bumps
+        }
+        Layout::Spread => (1..=fit).rev().find(|&n| total(n) / n as i64 >= min).unwrap_or(1),
+    };
+    let mut total = total(bumps);
+    if spec.layout == Layout::Packed {
+        total = total.min(bumps as i64 * spec.amplitude_max_nm);
     }
-    let total = (((add + bumps as f64 * loss) / 2.).round() as i64).min(bumps as i64 * spec.amplitude_max_nm);
     let (base, extra) = (total / bumps as i64, (total % bumps as i64) as usize);
+    let top = base + i64::from(extra > 0);
     if base < min {
         let least = bump_gain(min as f64, chamfer as f64);
         return Err(if bumps == 1 {
@@ -165,6 +205,29 @@ pub fn plan(spec: &Spec) -> Result<Meander, String> {
             )
         });
     }
+    if top > spec.amplitude_max_nm {
+        return Err(if bumps == fit {
+            too_much()
+        } else {
+            format!(
+                "{} nm falls between {bumps} and {} bumps within amplitudes {min} to {} nm; widen the amplitude range",
+                spec.add_nm,
+                bumps + 1,
+                spec.amplitude_max_nm
+            )
+        });
+    }
+    // Where each bump's base starts along the segment: packed in the middle, or spread with
+    // equal whole-nanometre gaps, never tighter than the packed gap of one pitch.
+    let base_width = leg_pitch + 2 * chamfer;
+    let packed = |bump: usize| ((length - span(bumps) as f64) / 2.).floor() as i64 + 2 * leg_pitch * bump as i64;
+    let gap = (length.floor() as i64 - 2 * pitch - bumps as i64 * base_width) / bumps as i64;
+    let starts: Vec<i64> = (0..bumps)
+        .map(|bump| match spec.layout {
+            Layout::Spread if gap >= pitch => pitch + gap / 2 + (base_width + gap) * bump as i64,
+            _ => packed(bump),
+        })
+        .collect();
     let (ux, uy) = (dx / length, dy / length);
     // Left of the direction of travel with y growing down the screen.
     let (nx, ny) = (uy, -ux);
@@ -172,9 +235,8 @@ pub fn plan(spec: &Spec) -> Result<Meander, String> {
         x_nm: spec.start.x_nm + (along as f64 * ux + across as f64 * nx).round() as i64,
         y_nm: spec.start.y_nm + (along as f64 * uy + across as f64 * ny).round() as i64,
     };
-    let offset = ((length - span(bumps) as f64) / 2.).floor() as i64;
     let mut points = vec![spec.start];
-    for bump in 0..bumps {
+    for (bump, start) in starts.iter().enumerate() {
         let amplitude = base + i64::from(bump < extra);
         let sign = match spec.side {
             Side::Left => 1,
@@ -182,7 +244,7 @@ pub fn plan(spec: &Spec) -> Result<Meander, String> {
             Side::Both if bump % 2 == 0 => 1,
             Side::Both => -1,
         };
-        let up = offset + chamfer + 2 * leg_pitch * bump as i64;
+        let up = start + chamfer;
         let down = up + leg_pitch;
         for (along, across) in [
             (up - chamfer, 0),

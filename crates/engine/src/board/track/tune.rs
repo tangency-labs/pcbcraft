@@ -5,7 +5,7 @@
 //! length to add, or a target routed length measured as `pcb.measure_routes` measures it),
 //! takes the default spacing from the clearance rule, refuses a meander whose bumps would come
 //! within clearance of other copper or the board edge, and reports the result.
-use super::meander::{self, Side, Spec};
+use super::meander::{self, Layout, Side, Spec};
 use super::*;
 use crate::{board::route_length, nets::ClassTarget};
 
@@ -27,6 +27,14 @@ fn on_line(start: Point, end: Point, pair: &[Point]) -> bool {
     let (dx, dy) = ((end.x_nm - start.x_nm) as f64, (end.y_nm - start.y_nm) as f64);
     let length = dx.hypot(dy);
     pair.iter().all(|p| (((p.x_nm - start.x_nm) as f64 * dy - (p.y_nm - start.y_nm) as f64 * dx) / length).abs() <= 1.)
+}
+
+/// The default gap between parallel legs of one meander: the clearance rule between the
+/// track's net and itself, or three track widths when that is larger, since legs one
+/// clearance apart couple and shorten the effective delay. Returns the gap and which rule set
+/// it (`clearance_rule` or `three_widths`); a tie reports the clearance rule.
+fn default_spacing(clearance_nm: i64, width_nm: i64) -> (i64, &'static str) {
+    if 3 * width_nm > clearance_nm { (3 * width_nm, "three_widths") } else { (clearance_nm, "clearance_rule") }
 }
 
 impl Session {
@@ -80,8 +88,8 @@ impl Session {
     /// board edge, and apply it through [`Session::replace_track_path`] as one undo step.
     ///
     /// Exactly one of `add_length_nm` and `target_length_nm` is required; a target at or below
-    /// the current length is refused. `spacing_nm` defaults to the clearance the rules require
-    /// between the track's net and itself. A bump that would come within the pair clearance of
+    /// the current length is refused. `spacing_nm` defaults to [`default_spacing`]; `layout`
+    /// defaults to spread. A bump that would come within the pair clearance of
     /// another net's copper, within `spacing_nm` of same-net copper the segment did not already
     /// touch, or within the edge clearance of the board outline is refused and the object named.
     /// Every refusal leaves board, revision and history unchanged; `dry_run` plans and checks
@@ -130,9 +138,10 @@ impl Session {
         let nets = query.objects()[index].intended_nets.clone();
         let (spacing, spacing_from) = match params.get("spacing_nm") {
             Some(_) => (param::<i64>(params, "spacing_nm")?, "spacing_nm"),
-            None => (query.membership_clearance(&nets, &nets), "clearance_rule"),
+            None => default_spacing(query.membership_clearance(&nets, &nets), track.width_nm),
         };
         let side: Side = params.get("side").map(|_| param(params, "side")).transpose()?.unwrap_or_default();
+        let layout: Layout = params.get("layout").map(|_| param(params, "layout")).transpose()?.unwrap_or_default();
         let plan = meander::plan(&Spec {
             start: track.start,
             end: track.end,
@@ -142,6 +151,7 @@ impl Session {
             amplitude_min_nm: params.get("amplitude_min_nm").map(|_| param(params, "amplitude_min_nm")).transpose()?,
             amplitude_max_nm: param(params, "amplitude_max_nm")?,
             side,
+            layout,
             add_nm: add,
             max_points: MAX_PATH_POINTS,
         })
@@ -200,6 +210,7 @@ impl Session {
                 "dry_run": dry_run,
                 "track": id,
                 "side": side,
+                "layout": layout,
                 "bumps": plan.bumps,
                 "amplitude_nm": {"min": plan.amplitude_nm.0, "max": plan.amplitude_nm.1},
                 "pitch_nm": plan.pitch_nm,

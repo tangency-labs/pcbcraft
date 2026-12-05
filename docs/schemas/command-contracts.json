@@ -11926,6 +11926,13 @@
             ],
             "type": "object"
           },
+          "layout": {
+            "enum": [
+              "spread",
+              "packed"
+            ],
+            "type": "string"
+          },
           "side": {
             "enum": [
               "left",
