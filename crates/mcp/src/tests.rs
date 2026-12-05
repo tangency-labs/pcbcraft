@@ -2960,6 +2960,29 @@ fn assembly_files_match_through_headless_and_live_mcp() {
     let mut editor = OpenEditor(live);
     let request = json!({"method":"engine.execute","params":{"command":EXPORT_ASSEMBLY,"params":{},"inspect":false}});
     assert_eq!(call_editor(&mut editor, &request).unwrap()["assembly"], result["assembly"]);
+
+    // A variant made through MCP leaves R1 off its placement file, live and headless alike.
+    let variant = "00000000-0000-0000-0000-000000000084";
+    let ordinal = component.as_str().unwrap();
+    for (command, params) in [
+        (pcbcraft_engine::CREATE_VARIANT, json!({"variant":variant,"name":"Lite"})),
+        (pcbcraft_engine::SET_VARIANT_POPULATION, json!({"variant":variant,"population":{ordinal:false}})),
+    ] {
+        let revision = body(&call(&mut server, "inspect_project", json!({})))["revision"].clone();
+        let mut params = params;
+        params["expected_revision"] = revision;
+        let response = call(&mut server, "execute", json!({"command":command,"params":params.clone(),"inspect":false}));
+        assert_ne!(response["isError"], true, "{response}");
+        let request = json!({"method":"engine.execute","params":{"command":command,"params":params,"inspect":false}});
+        call_editor(&mut editor, &request).unwrap();
+    }
+    let response = call(&mut server, "execute", json!({"command":EXPORT_ASSEMBLY,"params":{"variant":variant},"inspect":false}));
+    assert_ne!(response["isError"], true, "{response}");
+    let lite = body(&response)["assembly"].clone();
+    assert!(lite["files"][0]["name"].as_str().unwrap().contains("-Lite-"), "{lite}");
+    assert!(!lite["files"][2]["contents"].as_str().unwrap().contains("R1,"), "{lite}");
+    let request = json!({"method":"engine.execute","params":{"command":EXPORT_ASSEMBLY,"params":{"variant":variant},"inspect":false}});
+    assert_eq!(call_editor(&mut editor, &request).unwrap()["assembly"], lite);
 }
 
 /// The placement origin is set through the shared dispatcher, and the fabrication result names

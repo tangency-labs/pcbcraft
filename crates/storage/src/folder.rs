@@ -357,7 +357,8 @@ fn recover(root: &Path, checkpoint: &mut impl FnMut(&str) -> Result<(), String>)
         if current != before && current != after {
             return Err(format!("{relative} changed during recovery; publication stopped."));
         }
-        let removed_owned_leaf = after.is_none() && (relative.ends_with("/board.json") || relative.ends_with("/instances.json"));
+        let removed_owned_leaf =
+            after.is_none() && (relative.ends_with("/board.json") || relative.ends_with("/instances.json") || relative.contains("/variants/"));
         if current != after {
             if let Some(bytes) = after {
                 let temporary = format!("publication-{index}.tmp");
@@ -483,6 +484,14 @@ fn read_documents_at(root: &Path, recovering: bool, entry_point: &str) -> Result
         && let Some(bytes) = bound_existing(&crate::bound::Directory::open(root).map_err(error)?, &path)?
     {
         documents.insert(path, bytes);
+    }
+    // Only registered variant documents are read; decode reports a missing one.
+    let variants =
+        documents.get(entry_point).map(|entry| pcbcraft_engine::persistence::project_variant_paths(entry)).transpose()?.unwrap_or_default();
+    for path in variants {
+        if let Some(bytes) = bound_existing(&crate::bound::Directory::open(root).map_err(error)?, &path)? {
+            documents.insert(path, bytes);
+        }
     }
     for name in ["sheets", "library", "assets"] {
         let path = root.join(name);

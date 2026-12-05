@@ -108,6 +108,7 @@ pub fn is_read_command(id: &str) -> bool {
             | CHECK_ASSEMBLY
             | EXPORT_FABRICATION
             | EXPORT_ASSEMBLY
+            | crate::INSPECT_VARIANTS
             | net_classes::INSPECT
             | net_classes::RESOLVE
             | nets::INSPECT_CLASSES

@@ -47,6 +47,7 @@ pub mod sheet_text;
 pub mod sheets;
 pub mod wire;
 pub use board::assembly::EXPORT_ASSEMBLY;
+pub use board::assembly::variants::{CREATE_VARIANT, DELETE_VARIANT, INSPECT_VARIANTS, RENAME_VARIANT, SET_VARIANT_POPULATION};
 pub use board::assembly_profile::{ADOPT_ASSEMBLY_PROFILE, PREVIEW_ASSEMBLY_PROFILE, SET_ASSEMBLY_PROFILE};
 pub use board::drawing::{ADD_DRAWING, DELETE_DRAWING, SET_DRAWING};
 pub use board::drc::CHECK_DESIGN;
@@ -277,6 +278,12 @@ enum ParamKind {
     OutputRecipeId,
     /// Complete authored output recipe content, or null to remove it.
     OutputRecipeContent,
+    /// Stable non-nil UUID of an assembly variant; a new UUID when creating one.
+    VariantId,
+    /// An assembly variant UUID, or null for Base.
+    VariantSelection,
+    /// Fitted choices by component ID: true, false, or null to follow Base again.
+    VariantPopulation,
     ClassRules,
     ClassSet,
     ClassId,
@@ -503,6 +510,10 @@ impl ParamKind {
             Self::ViaProtection => board::via_protection::schema(),
             Self::AssemblyProfileId => json!({"type":"string","format":"uuid"}),
             Self::OutputRecipeId => non_nil_uuid_schema(),
+            Self::VariantId => non_nil_uuid_schema(),
+            Self::VariantSelection => json!({"oneOf":[{"type":"null"},non_nil_uuid_schema()]}),
+            Self::VariantPopulation => json!({"type":"object","minProperties":1,
+                "propertyNames":{"pattern":"^component-[1-9][0-9]*$"},"additionalProperties":{"type":["boolean","null"]}}),
             Self::OutputRecipeContent => board::output_recipe::schema(),
             Self::AssemblyProfile => board::assembly_profile::schema(),
             Self::AssemblyProfileRevision => json!({"type":["integer","null"],"minimum":1,"maximum":u32::MAX}),
@@ -997,6 +1008,21 @@ impl ParamKind {
             Self::ViaProtection => Err("must be open, tented_top, tented_bottom, tented, plugged, filled, filled_capped or null"),
             Self::OutputRecipeId if serde_json::from_value::<uuid::Uuid>(value.clone()).is_ok_and(|id| !id.is_nil()) => Ok(()),
             Self::OutputRecipeId => Err("must identify an output recipe by non-nil UUID"),
+            Self::VariantId if serde_json::from_value::<uuid::Uuid>(value.clone()).is_ok_and(|id| !id.is_nil()) => Ok(()),
+            Self::VariantId => Err("must identify an assembly variant by non-nil UUID"),
+            Self::VariantSelection if value.is_null() || serde_json::from_value::<uuid::Uuid>(value.clone()).is_ok_and(|id| !id.is_nil()) => Ok(()),
+            Self::VariantSelection => Err("must be an assembly variant UUID, or null for Base"),
+            Self::VariantPopulation
+                if value.as_object().is_some_and(|choices| {
+                    !choices.is_empty()
+                        && choices.iter().all(|(component, fitted)| {
+                            (fitted.is_null() || fitted.is_boolean()) && schematic::wiring::parse_id(component, "component-").is_some()
+                        })
+                }) =>
+            {
+                Ok(())
+            }
+            Self::VariantPopulation => Err("must map one or more component IDs to true, false or null"),
             Self::OutputRecipeContent if board::output_recipe::valid_content(value) => Ok(()),
             Self::OutputRecipeContent => Err("must be valid output recipe content or null"),
             Self::AssemblyProfileId if serde_json::from_value::<uuid::Uuid>(value.clone()).is_ok_and(|id| !id.is_nil()) => Ok(()),
@@ -3360,7 +3386,66 @@ const CATALOG: &[Command] = &[
     Command {
         id: EXPORT_ASSEMBLY,
         title: "Generate BOM and Placement Files",
-        summary: "Generate the Base per-part BOM, grouped BOM and placement CSV files of a board from one snapshot. Every part that belongs on the board is listed once, placed or not; do-not-populate parts are marked and left out of the grouped quantities and placement file. Refused while Update PCB has removals, package or pad-map changes to apply. Returns each file's name and text without editing the project.",
+        summary: "Generate the per-part BOM, grouped BOM and placement CSV files of a board from one snapshot, for Base or one assembly variant. Every part that belongs on the board is listed once, placed or not; parts the build does not fit (Base do-not-populate, or the variant's choice) are marked DNP and left out of the grouped quantities and placement file. Refused while Update PCB has removals, package or pad-map changes to apply, and for an unknown variant or one with choices for deleted parts. Returns each file's name and text without editing the project.",
+        params: &[
+            BOARD,
+            Param {
+                name: "variant",
+                required: false,
+                summary: "Assembly variant UUID from pcb.inspect_variants; absent or null exports Base",
+                kind: ParamKind::VariantSelection,
+            },
+        ],
+    },
+    Command {
+        id: CREATE_VARIANT,
+        title: "Create Assembly Variant",
+        summary: "Create a named assembly variant of a board in one undo step. It starts with no choices, so every part follows Base do-not-populate until pcb.set_variant_population changes it. Names are 1-80 characters, unique on the board without regard to case, and never Base. A board keeps at most 128 variants.",
+        params: &[
+            BOARD,
+            Param { required: true, ..EXPECTED_REVISION },
+            Param { name: "variant", required: true, summary: "A new stable variant UUID chosen by the caller", kind: ParamKind::VariantId },
+            Param { name: "name", required: true, summary: "Variant name, used in its export file names", kind: ParamKind::Name },
+        ],
+    },
+    Command {
+        id: RENAME_VARIANT,
+        title: "Rename Assembly Variant",
+        summary: "Rename an assembly variant in one undo step. Its choices and identity are unchanged.",
+        params: &[
+            Param { required: true, ..EXPECTED_REVISION },
+            Param { name: "variant", required: true, summary: "Variant UUID from pcb.inspect_variants", kind: ParamKind::VariantId },
+            Param { name: "name", required: true, summary: "New variant name", kind: ParamKind::Name },
+        ],
+    },
+    Command {
+        id: SET_VARIANT_POPULATION,
+        title: "Set Variant Population",
+        summary: "Set whether an assembly variant fits each listed part, in one undo step: true fits it, false leaves it off, null clears the choice so the part follows Base do-not-populate again. A choice for a deleted part is kept as stale and can only be cleared. Base do-not-populate, the board and connectivity are not changed.",
+        params: &[
+            Param { required: true, ..EXPECTED_REVISION },
+            Param { name: "variant", required: true, summary: "Variant UUID from pcb.inspect_variants", kind: ParamKind::VariantId },
+            Param {
+                name: "population",
+                required: true,
+                summary: "Object of component IDs from project inspection to true, false or null",
+                kind: ParamKind::VariantPopulation,
+            },
+        ],
+    },
+    Command {
+        id: DELETE_VARIANT,
+        title: "Delete Assembly Variant",
+        summary: "Delete an assembly variant and its choices in one undo step.",
+        params: &[
+            Param { required: true, ..EXPECTED_REVISION },
+            Param { name: "variant", required: true, summary: "Variant UUID from pcb.inspect_variants", kind: ParamKind::VariantId },
+        ],
+    },
+    Command {
+        id: INSPECT_VARIANTS,
+        title: "Inspect Assembly Variants",
+        summary: "List a board's assembly variants: ID, name, each choice with the part's current reference (null when the part was deleted) and the stale component IDs that refuse the variant's export. Edits nothing.",
         params: &[BOARD],
     },
     Command {
@@ -3917,6 +4002,8 @@ pub struct Project {
     lifecycle: Arc<library::sources::lifecycle::Assessments>,
     /// Authored fabrication selections, sorted by stable recipe ID and shared by Undo.
     output_recipes: Arc<Vec<board::output_recipe::Recipe>>,
+    /// Authored assembly variants of the board, sorted by stable variant ID and shared by Undo.
+    assembly_variants: Arc<Vec<board::assembly::variants::Variant>>,
     /// Authored part groups, independent of membership.
     part_groups: Arc<part_groups::Catalog>,
     /// Explicit part-group memberships, sorted by part instance and group; stored with the instances.
@@ -4594,6 +4681,11 @@ impl Session {
             | board::teardrop::EDIT_TEARDROPS
             | SET_ASSEMBLY_PROFILE
             | SET_OUTPUT_RECIPE
+            | CREATE_VARIANT
+            | RENAME_VARIANT
+            | SET_VARIANT_POPULATION
+            | DELETE_VARIANT
+            | INSPECT_VARIANTS
             | PREVIEW_ASSEMBLY_PROFILE
             | ADOPT_ASSEMBLY_PROFILE
             | SET_SILKSCREEN
@@ -4876,6 +4968,10 @@ impl Session {
         if id == EXPORT_ASSEMBLY {
             self.validate_project_command(id, params)?;
             return Ok(json!({"revision":self.revision,"assembly":self.assembly_report(params)?}));
+        }
+        if id == INSPECT_VARIANTS {
+            self.validate_project_command(id, params)?;
+            return self.inspect_variants(params);
         }
         if id == INSPECT_LAYER_GROUPS {
             self.validate_project_command(id, params)?;
@@ -5231,8 +5327,20 @@ impl Session {
     fn validate_project_command(&self, id: &str, params: &Value) -> Result<(), CommandError> {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
         check_params(command, params)?;
-        let check_copper_geometry =
-            id.starts_with("pcb.") && !matches!(id, INSPECT_LAYER_GROUPS | SET_OUTPUT_RECIPE | CHECK_ASSEMBLY | EXPORT_FABRICATION | EXPORT_ASSEMBLY);
+        let check_copper_geometry = id.starts_with("pcb.")
+            && !matches!(
+                id,
+                INSPECT_LAYER_GROUPS
+                    | SET_OUTPUT_RECIPE
+                    | CHECK_ASSEMBLY
+                    | EXPORT_FABRICATION
+                    | EXPORT_ASSEMBLY
+                    | CREATE_VARIANT
+                    | RENAME_VARIANT
+                    | SET_VARIANT_POPULATION
+                    | DELETE_VARIANT
+                    | INSPECT_VARIANTS
+            );
         if check_copper_geometry
             && !matches!(
                 id,
@@ -5488,6 +5596,7 @@ impl Session {
                     assembly_profiles: Arc::default(),
                     lifecycle: Arc::default(),
                     output_recipes: Arc::default(),
+                    assembly_variants: Arc::default(),
                     part_groups: Arc::default(),
                     part_group_memberships: Arc::default(),
                     prefer_compact_part_groups: false,
@@ -5685,6 +5794,10 @@ impl Session {
             SET_PLACEMENT_ORIGIN => self.set_placement_origin(params)?,
             SET_ASSEMBLY_PROFILE => self.set_assembly_profile(params)?,
             SET_OUTPUT_RECIPE => self.set_output_recipe(params)?,
+            CREATE_VARIANT | RENAME_VARIANT | SET_VARIANT_POPULATION | DELETE_VARIANT => self.edit_variant(id, params)?,
+            INSPECT_VARIANTS => {
+                self.inspect_variants(params)?;
+            }
             ADOPT_ASSEMBLY_PROFILE => self.adopt_assembly_profile(params)?,
             PREVIEW_ASSEMBLY_PROFILE => return Err(CommandError::Unavailable("Use execute for an assembly profile preview.".into())),
             SET_SILKSCREEN => self.set_silkscreen(params)?,
