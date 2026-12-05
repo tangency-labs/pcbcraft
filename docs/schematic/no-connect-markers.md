@@ -62,6 +62,9 @@ named contact at an unmarked endpoint already supplies an electrical termination
 
 `schematic.set_no_connect` takes `target: {part, terminal}` or
 `target: {junction: "junction-N"}`, plus `marked` and `expected_revision`.
+A `targets` list of the same objects replaces `target` for a bulk edit: it is
+all or nothing and one Undo step (see [board and schematic
+commands](../automation/board-commands.md#intentional-no-connect-targets)).
 `schematic.check_no_connects` is a read-only project query,
 including when MCP requests `inspect:false`; both commands use project-owned
 terminal or junction addresses. GUI and MCP share the same engine edits and

@@ -15233,11 +15233,50 @@
                 "type": "object"
               }
             ]
+          },
+          "targets": {
+            "items": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "part": {
+                      "pattern": "^component-[1-9][0-9]*$",
+                      "type": "string"
+                    },
+                    "terminal": {
+                      "pattern": "^[A-Za-z0-9+_-]{1,8}$",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "part",
+                    "terminal"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "junction": {
+                      "pattern": "^junction-[1-9][0-9]*$",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "junction"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "maxItems": 4096,
+            "minItems": 1,
+            "type": "array"
           }
         },
         "required": [
           "expected_revision",
-          "target",
           "marked"
         ],
         "type": "object"

@@ -157,7 +157,15 @@ names are not checked yet.
 `schematic.set_no_connect` uses `target: {"part":"component-N","terminal":"1"}`
 for a logical pin, or `target: {"junction":"junction-N"}` for a physical open
 wire end, plus `marked` and `expected_revision`. Both forms use the same edits
-as Q and the Capture tool. `schematic.check_no_connects` returns a read-only,
+as Q and the Capture tool. To mark or clear many at once, send `targets`, a
+list of 1 to 4096 such objects, instead of `target`; every listed target gets
+the same `marked` state. The list is checked as a whole before anything
+changes and is one revision and one Undo step. An unknown or malformed target,
+a wire end that is not dangling, or a target past the marker limit refuses the
+whole call with an error that starts `targets[N]` and the target's value, and
+the revision stays the same. A target
+already in the requested state, or listed twice, is left unchanged, and a list
+that changes nothing is a no-op. `schematic.check_no_connects` returns a read-only,
 revision-qualified report even with `inspect:false`; its `markers`/`findings`
 arrays describe pins and `wire_markers`/`wire_findings` describe wire ends.
 Totals and truncation cover both. These markers record intent without changing
