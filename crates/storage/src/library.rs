@@ -24,7 +24,27 @@ pub fn load(root: &Path) -> Result<NativeSource, String> {
     let (documents, problems) = read_documents(root)?;
     let mut source = NativeSource::load(&documents)?;
     source.add_adapter_problems(problems);
+    source.load_reference_images(|relative, limit| read_reference_image(root, relative, limit));
     Ok(source)
+}
+
+/// Traverse only the declared relative path from a bound library directory.
+fn read_reference_image(root: &Path, relative: &str, limit: usize) -> Result<Vec<u8>, String> {
+    let (parents, name) = relative.rsplit_once('/').map_or(("", relative), |(parents, name)| (parents, name));
+    let mut folder = crate::bound::Directory::open(root).map_err(|e| e.to_string())?;
+    for part in parents.split('/').filter(|part| !part.is_empty()) {
+        folder = folder.child(part, false).map_err(|e| e.to_string())?.ok_or("missing reference image folder")?;
+    }
+    let file = folder.open_file(name).map_err(|e| e.to_string())?.ok_or("missing reference image file")?;
+    if file.metadata().map_err(|e| e.to_string())?.len() > limit as u64 {
+        return Err("reference image exceeds the read size limit".into());
+    }
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() > limit {
+        return Err("reference image exceeds the read size limit".into());
+    }
+    Ok(bytes)
 }
 
 /// Read a folder for the shared checker without installing it. A filesystem diagnostic
@@ -120,13 +140,13 @@ fn recovery_problems(root: &Path, checkpoint: &impl Fn() -> Result<(), String>) 
     for (index, entry) in fs::read_dir(root).map_err(|e| e.to_string())?.enumerate() {
         checkpoint()?;
         if index >= MAX_FILES {
-            problems.push("Library root entry limit reached; part-deletion recovery inspection is incomplete.".into());
+            problems.push("Library root entry limit reached; item-deletion recovery inspection is incomplete.".into());
             break;
         }
         let entry = entry.map_err(|e| e.to_string())?;
         if entry.file_name().to_str().is_some_and(|name| name.starts_with(deletion::RECOVERY_PREFIX)) {
             problems.push(format!(
-                "Pending part-deletion recovery: {}. Inspect and restore or move this recovery folder before publishing or deleting more parts.",
+                "Pending item-deletion recovery: {}. Inspect and restore or move this recovery folder before publishing or deleting more library items.",
                 entry.path().display()
             ));
         }
@@ -159,6 +179,76 @@ fn read_file(path: &Path) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folder_reference_image_is_verified_and_reopens_from_the_pinned_project() {
+        use pcbcraft_engine::{ASSIGN_FOOTPRINT, PLACE_RESISTOR, Session, persistence};
+        use serde_json::{Value, json};
+        use sha2::{Digest, Sha256};
+        use std::sync::Arc;
+
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path();
+        fs::create_dir(root.join("footprints")).unwrap();
+        fs::create_dir(root.join("images")).unwrap();
+        fs::write(root.join("library.json"), include_str!("../../../examples/native-parts/library.json")).unwrap();
+
+        let png: &[u8] = &[
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 4, 8, 2, 0, 0, 0, 43, 141, 121, 110, 0, 0, 0, 9, 112,
+            72, 89, 115, 0, 0, 15, 97, 0, 0, 15, 97, 1, 168, 63, 167, 105, 0, 0, 0, 18, 73, 68, 65, 84, 120, 156, 99, 80, 105, 168, 87, 48, 232, 100,
+            192, 70, 1, 0, 109, 232, 7, 241, 230, 141, 131, 244, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+        ];
+        let digest = format!("{:x}", Sha256::digest(png));
+        let mut definition: Value = serde_json::from_str(include_str!("../../../examples/native-parts/footprints/resistor-0603.json")).unwrap();
+        definition["format"] = json!("pcbcraft-footprint/14");
+        definition["assets"] =
+            json!([{"id":"photo","sha256":digest,"media_type":"image/png","storage":"library_relative","path":"images/photo.png"}]);
+        definition["reference_images"] = json!([{"asset":"photo","center":{"x_nm":0,"y_nm":0},"width_nm":2_000_000,"height_nm":4_000_000}]);
+        fs::write(root.join("footprints/resistor-0603.json"), serde_json::to_vec(&definition).unwrap()).unwrap();
+        let image = root.join("images/photo.png");
+        fs::write(&image, png).unwrap();
+        let source = load(root).unwrap();
+        assert!(source.problems().is_empty(), "{:?}", source.problems());
+        let original = source.items()[0].footprint().unwrap();
+
+        let mut session = Session::default();
+        session.install_library_source("photo-fixture", Arc::new(source)).unwrap();
+        assert_eq!(session.libraries().reference_image_payload(&digest), Some(png));
+        session.apply("project.new", &json!({})).unwrap();
+        session.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+        let component = session.inspect()["project"]["components"][0]["id"].clone();
+        session
+            .apply(
+                ASSIGN_FOOTPRINT,
+                &json!({"component":component,"library":"parts-demo","definition":"resistor-0603",
+            "definition_revision":1,"mapping":{"1":"1","2":"2"},"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let encoded = persistence::encode_packed(session.snapshot().unwrap()).unwrap();
+
+        let mut changed = png.to_vec();
+        changed[20] ^= 1;
+        fs::write(&image, changed).unwrap();
+        let source = load(root).unwrap();
+        assert!(source.problems().iter().any(|note| note.contains("SHA-256")));
+        session.install_library_source("photo-fixture", Arc::new(source)).unwrap();
+        assert!(session.libraries().reference_image_payload(&digest).is_none());
+
+        let reopened = persistence::decode_packed(&encoded).unwrap().project;
+        let pinned = reopened.footprint_catalog().into_iter().find(|d| d.library == "parts-demo").unwrap();
+        assert_eq!(pinned, original);
+        assert_eq!(reopened.reference_image_payload(&pinned.assets[0]), Some(png));
+        assert_eq!(persistence::encode_packed(reopened).unwrap(), encoded);
+
+        #[cfg(unix)]
+        {
+            fs::remove_file(&image).unwrap();
+            fs::write(root.join("photo.png"), png).unwrap();
+            std::os::unix::fs::symlink(root.join("photo.png"), &image).unwrap();
+            let linked = load(root).unwrap();
+            assert!(linked.problems().iter().any(|note| note.starts_with("images/photo.png:")));
+        }
+    }
 
     /// Categorized parts and a multi-unit part resolve through the real bounded folder adapter.
     #[test]
