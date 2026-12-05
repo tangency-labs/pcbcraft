@@ -798,8 +798,10 @@ publishes it: `source` (a registered writable library, as for
 at most 64 MiB + 1 byte, runs the same preparation, writes the asset and then
 the record, and refreshes the catalog, so `library.search` with `kind: "model"`
 lists the model. The outcome is reported in `library_editors.notice`, and an
-uncertain write in `library_editors.publication.unconfirmed` (document `0`);
-importing again verifies that same revision instead of writing another. Headless
+uncertain write in `library_editors.publication.unconfirmed` (document `0`).
+While it is unconfirmed, any import (or **Review edits** in the close prompt)
+verifies that captured model, whatever file and metadata the new request names;
+once it is confirmed, send the intended import again. Headless
 MCP answers `needs_live_editor`.
 
 ## Part definitions and categories
