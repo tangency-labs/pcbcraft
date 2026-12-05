@@ -1361,6 +1361,60 @@ mod tests {
         assert_eq!(record.on(target).derive(view(&s)), Ok(original));
     }
 
+    /// A Highlight collisions drag with clearance warnings allowed names the source copper it
+    /// passes too close to. On a board with an active teardrop the same drag also passes through
+    /// teardrop regeneration, and the warning must reach the prepared edit after that phase. The
+    /// drag publishes, the teardrop keeps its record, and Undo restores the saved bytes.
+    #[test]
+    fn clearance_warnings_survive_teardrop_regeneration() {
+        use crate::board::teardrop::{EDIT_TEARDROPS, Length, Parameters, Record};
+
+        fn add(s: &mut Session, layer: Uuid, points: [Point; 2], width_nm: i64) -> Uuid {
+            let old: BTreeSet<_> = view(s).tracks().iter().map(|track| track.id).collect();
+            s.apply(ADD_TRACKS, &json!({"layer":layer,"width_nm":width_nm,"points":points,"expected_revision":s.revision()})).unwrap();
+            view(s).tracks().iter().find(|track| !old.contains(&track.id)).unwrap().id
+        }
+        let p = |x: i64, y: i64| Point { x_nm: x * 100_000, y_nm: y * 100_000 };
+        let mut s = routed_fixture();
+        crate::board::drc::tests::outline(&mut s);
+        let layer = copper_layers(&s)[0];
+        let board = view(&s).target.board;
+        let center = p(120, 250);
+        s.apply(ADD_VIA, &json!({"at":center,"via_diameter_nm":500_000,"via_drill_nm":300_000,"expected_revision":s.revision()})).unwrap();
+        let track = add(&mut s, layer, [center, p(126, 250)], 100_000);
+        let via = view(&s).vias().iter().find(|via| via.at == center).unwrap().id;
+        let parameters = Parameters { length: Length::Percent(20), max_length_nm: None, width_pct: 80, max_width_nm: None };
+        let record = Record { id: Uuid::from_u128(0x7ea6), via, track, parameters };
+        let edits = json!({"add":[record],"remove":[]});
+        s.execute(EDIT_TEARDROPS, &json!({"board":board,"edits":edits,"expected_revision":s.revision()})).unwrap();
+        assert_eq!(view(&s).teardrops(), &[record]);
+
+        let (fixed, joint) = (p(20, 120), p(20, 140));
+        let follower = add(&mut s, layer, [fixed, joint], 250_000);
+        let segment = add(&mut s, layer, [joint, p(80, 140)], 250_000);
+        let obstacle = add(&mut s, layer, [p(40, 173), p(60, 173)], 250_000);
+        let bytes = encode_documents(s.snapshot().unwrap()).unwrap();
+        let revision = s.revision();
+        // The dragged segment ends 50 um from the obstacle, below the 200 um rule.
+        let params = json!({"mode":"highlight","allow_clearance_violations":true,"expected_revision":revision,"tracks":[
+            {"track":segment,"start":p(20,170),"end":p(80,170)},
+            {"track":follower,"start":fixed,"end":p(20,170)}
+        ]});
+        let mut job = s.prepare_copper_edit(RESHAPE_TRACKS, &params).unwrap();
+        let mut regenerated = false;
+        while !job.step(1) {
+            regenerated |= job.progress().stage == "Regenerating teardrops";
+        }
+        assert!(regenerated);
+        let prepared = job.take_result().unwrap().unwrap();
+        assert_eq!(prepared.drag_clearance_collisions(), &BTreeSet::from([obstacle.to_string()]));
+        s.commit_copper_edit(prepared).unwrap();
+        assert_eq!(s.revision(), revision + 1);
+        assert_eq!(view(&s).teardrops(), &[record]);
+        s.apply("edit.undo", &Value::Null).unwrap();
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
+    }
+
     /// Drive a teardropped via toward the lower left corner of a 1.8 mm x 3 mm obstacle centred
     /// on the first footprint that requires 400,000 nm. At the near position only the taper is
     /// too close (309,511 nm; the via is 443,398 nm and the track 450,000 nm away). Authoring
