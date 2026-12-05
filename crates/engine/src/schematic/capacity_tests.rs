@@ -351,8 +351,7 @@ fn multi_sheet_paste_enforces_net_label_limit_per_sheet() {
     for target in [main, second] {
         let preview_err = frag_one
             .preview(&before.for_sheet(target).unwrap(), session.next_object_id().unwrap(), &clipboard::PasteOptions::default())
-            .err()
-            .expect("preview over per-sheet limit should fail");
+            .expect_err("preview over per-sheet limit should fail");
         assert!(matches!(preview_err, crate::CommandError::CapExceeded(ref reason) if reason == "pasted objects exceed project limits"));
         let paste_err = session
             .apply(
