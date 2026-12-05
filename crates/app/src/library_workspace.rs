@@ -413,7 +413,7 @@ impl PcbApp {
                                 ("Symbol", ToolIcon::Symbol, "New symbol", true),
                                 ("Footprint", ToolIcon::Footprint, "New footprint", true),
                                 ("Generic part", ToolIcon::Bom, "New generic part", true),
-                                ("3D model", ToolIcon::Shared("library"), "Import 3D model…", can_import_model),
+                                ("3D model", ToolIcon::Shared("box"), "Import 3D model…", can_import_model),
                             ],
                         ),
                         (
@@ -1546,7 +1546,7 @@ fn kind_slug(kind: usize) -> (&'static str, ToolIcon) {
         2 => ("footprint", ToolIcon::Footprint),
         3 => ("part", ToolIcon::Bom),
         4 => ("orderable", ToolIcon::Shared("library")),
-        _ => ("model", ToolIcon::Shared("library")),
+        _ => ("model", ToolIcon::Shared("box")),
     }
 }
 
