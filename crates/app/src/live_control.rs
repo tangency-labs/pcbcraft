@@ -303,11 +303,28 @@ fn is_package_completion(body: &Value) -> bool {
     body["method"] == "engine.execute" && body["params"]["command"] == pcbcraft_engine::COMPLETE_PACKAGES
 }
 
+/// Differential-pair edits, including dry-run previews, prepare on a background worker.
+fn is_pair_job(body: &Value) -> bool {
+    body["method"] == "engine.execute" && body["params"]["command"].as_str().is_some_and(nets::is_pair_edit)
+}
+
+/// Refuse a pair edit's complete reply, the project inspection unless `inspect` is false, when it
+/// exceeds the live reply limit. The engine runs this check before publication, so a refusal
+/// leaves no edit, no Undo step and no observer notification.
+fn check_pair_reply_size(reply: &Value) -> Result<(), Failure> {
+    pcbcraft_mcp::live::check_reply_size(reply).map_err(|_| {
+        Failure::new(
+            ErrorCode::CapExceeded,
+            "The pair edit's reply, the project inspection, exceeds the 16 MiB live reply limit; no edit was applied. Retry with `inspect: false`.",
+        )
+    })
+}
+
 /// Whether the editor runs this request on a background worker instead of answering it in the
 /// frame that receives it. Such a job publishes only through its commit grant or is read-only, so
 /// an expired one has changed nothing.
 fn is_deferred_job(body: &Value) -> bool {
-    is_design_check(body) || is_copper_job(body) || is_package_completion(body)
+    is_design_check(body) || is_copper_job(body) || is_package_completion(body) || is_pair_job(body)
 }
 
 impl std::fmt::Debug for LiveControl {
@@ -861,7 +878,7 @@ impl PcbApp {
 
     /// Pair commands, including read-only previews, must not drain the Save encoder inline.
     pub(super) fn defer_pair(&self, body: &Value) -> bool {
-        body["method"] == "engine.execute" && body["params"]["command"].as_str().is_some_and(nets::is_pair_edit)
+        is_pair_job(body)
     }
 
     /// Capture the same stop flag used for ordinary queued UI input, not just the port number.
@@ -891,8 +908,8 @@ impl PcbApp {
             return;
         };
         let command = request.body()["params"]["command"].as_str().unwrap_or_default();
-        let result = if let Some(reason) = (LiveEditor { app: self, ctx }).refusal(command) {
-            Err(Failure::new(ErrorCode::Unavailable, reason))
+        let result = if let Some(failure) = (LiveEditor { app: self, ctx }).refusal_failure(command) {
+            Err(failure)
         } else if let Err(failure) = check_deferred_version(command, &request.body()["params"]) {
             Err(failure)
         } else if self.remote_pair.queue.busy() {
@@ -931,8 +948,8 @@ impl PcbApp {
         {
             let revision = self.session.revision();
             let command = request.body()["params"]["command"].as_str().unwrap_or_default();
-            let result = if let Some(reason) = (LiveEditor { app: self, ctx }).refusal(command) {
-                Err(Failure::new(ErrorCode::Unavailable, reason))
+            let result = if let Some(failure) = (LiveEditor { app: self, ctx }).refusal_failure(command) {
+                Err(failure)
             } else if !completion.source.is_current(&self.session) {
                 Err(obsolete(self.pair_lease_current(&request, &owner), OBSOLETE, revision))
             } else {
@@ -948,7 +965,8 @@ impl PcbApp {
                             return Err(Failure::new(ErrorCode::Cancelled, OBSOLETE));
                         }
                     }
-                    self.session.complete_pair_edit(edit, inspect).map_err(Failure::from)
+                    // Refuse a reply the transport cannot carry before the edit is published.
+                    self.session.complete_pair_edit_with_reply_check(edit, inspect, check_pair_reply_size)
                 })
             };
             if revision != self.session.revision() {
@@ -1611,6 +1629,23 @@ mod tests {
         request.answer(Ok(json!({"total": 0})));
         assert_eq!(client.receive(4096)?.unwrap()["result"]["total"], 0);
         Ok(())
+    }
+
+    /// Pair edits and their dry-run previews prepare on a background worker, so the socket holds
+    /// them for the deferred wait, not the short command wait.
+    #[test]
+    fn pair_edits_are_deferred_jobs() {
+        let waits = Waits { command: Duration::from_millis(100), deferred: Duration::from_secs(30) };
+        for command in [nets::CREATE_PAIR, nets::UPDATE_PAIR, nets::REMOVE_PAIR] {
+            for dry_run in [true, false] {
+                let body = json!({"method":"engine.execute","params":{"command":command,"params":{"dry_run":dry_run}}});
+                assert!(is_deferred_job(&body), "{command} dry_run={dry_run}");
+                assert_eq!(waits.for_request(&body), waits.deferred, "{command} dry_run={dry_run}");
+            }
+        }
+        let other = json!({"method":"engine.execute","params":{"command":"project.rename","params":{"name":"x"}}});
+        assert!(!is_deferred_job(&other));
+        assert_eq!(waits.for_request(&other), waits.command);
     }
 
     /// An expired deferred job gets a typed `cancelled` reply; an expired ordinary request, which
@@ -2653,6 +2688,62 @@ mod copper_tests {
         assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
         app.session.apply("edit.redo", &Value::Null).unwrap();
         assert!(Arc::ptr_eq(&after, &app.session.snapshot().unwrap()));
+    }
+
+    /// A dialog that holds the editor refuses a pair edit with the same structured blocker as
+    /// direct dispatch, both when the request is admitted and when its prepared job completes,
+    /// and nothing is published.
+    #[test]
+    fn remote_pair_refusal_names_the_blocking_dialog() {
+        let (mut app, ctx, _) = fixture();
+        let pins: Vec<_> = (0..4)
+            .map(|i| {
+                app.session
+                    .apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":i * 25_400_000,"y_nm":0,"expected_revision":app.session.revision()}))
+                    .unwrap();
+                json!({"symbol":app.session.project().unwrap().symbols().last().unwrap().id(),"terminal":"1"})
+            })
+            .collect();
+        for [a, b] in pins.as_chunks::<2>().0 {
+            app.session.apply(pcbcraft_engine::CONNECT_PINS, &json!({"from":a,"to":b,"expected_revision":app.session.revision()})).unwrap();
+            app.session.apply(nets::PROMOTE, &json!({"anchor":a,"expected_revision":app.session.revision()})).unwrap();
+        }
+        let registry = app.session.project().unwrap().inspect_net_registry().unwrap();
+        let ids: Vec<_> = registry["nets"].as_array().unwrap().iter().map(|net| net["id"].clone()).collect();
+        let [positive, negative] = ids.as_slice() else { panic!("two independently promoted nets") };
+        let before = app.session.snapshot().unwrap();
+        let revision = app.session.revision();
+        let body = json!({"method":"engine.execute","params":{"command":nets::CREATE_PAIR,"inspect":false,"params":{
+            "pair":nets::new_pair_id().unwrap(),"positive":positive,"negative":negative,"name":"Link","expected_revision":revision}}});
+        let assert_blocked = |result: &Value| {
+            assert_eq!(result["code"], "unavailable", "{result}");
+            assert_eq!(result["details"]["blocker"], "dialog", "{result}");
+            assert_eq!(result["details"]["dialog"]["kind"], "about", "{result}");
+        };
+
+        // Admission: the dialog is already open.
+        app.dialog = Dialog::About;
+        let (admitted, reply, _) = request(&app, body.clone());
+        app.start_remote_pair(&ctx, admitted, false);
+        assert_blocked(&reply.try_recv().unwrap());
+        assert!(!app.remote_pair.queue.busy());
+
+        // Completion: the dialog opens while the job prepares.
+        app.dialog = Dialog::None;
+        let (prepared, reply, authority) = request(&app, body);
+        app.start_remote_pair(&ctx, prepared, false);
+        app.dialog = Dialog::About;
+        let result = (0..512)
+            .find_map(|_| {
+                app.poll_remote_pair_with_boundary(&ctx, |_| panic!("a refused edit does not arbitrate a commit"));
+                reply.try_recv().ok()
+            })
+            .unwrap();
+        assert_blocked(&result);
+        assert_eq!(*authority.decision.lock().unwrap(), RequestDecision::Pending);
+        assert_eq!(app.session.revision(), revision);
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+        assert!(app.session.project().unwrap().differential_pairs().is_empty());
     }
 
     /// An effectful deferred `pcb.merge_tracks` apply must acquire `RequestAuthority::grant_commit`

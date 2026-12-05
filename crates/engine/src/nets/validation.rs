@@ -520,6 +520,17 @@ impl Registry {
         project.net_records_proof.contains(&RecordsProof::new(self, project))
     }
 
+    /// Validate `project` after an edit of its net-class catalog. When `before` holds a records
+    /// proof for exactly the same records, sheets, units, components, project, scope and circuit
+    /// use, the catalog is the only changed input, so only class bindings are re-verified (a
+    /// dangling binding is still refused) and no graph is built. Otherwise the registry is
+    /// validated in full.
+    pub(crate) fn validate_after_catalog_edit(&self, before: &Project, project: &Project) -> Result<(), String> {
+        let mut unchanged = RecordsProof::new(self, project);
+        unchanged.classes = Arc::downgrade(&before.net_classes);
+        if before.net_records_proof.contains(&unchanged) { self.revalidate_class_bindings(project) } else { self.validate(project) }
+    }
+
     /// Re-verify only class bindings when the net-class catalog changed without altering
     /// topology or net records, avoiding an O(project) graph rebuild on catalog edits.
     pub(super) fn revalidate_class_bindings(&self, project: &Project) -> Result<(), String> {

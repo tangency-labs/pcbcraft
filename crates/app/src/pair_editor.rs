@@ -142,11 +142,11 @@ fn chooser(ui: &mut egui::Ui, title: &str, handle: &str, label: &str, rows: &[ch
         .width(ui.available_width().min(500.))
         .selected_text(label)
         .show_ui(ui, |ui| {
-            for (id, label) in rows.iter().take(50) {
+            for (id, label) in rows.iter().take(choices::VISIBLE) {
                 let option = ui.selectable_value(selected, Some(*id), label.as_ref());
                 automation::publish(ui, &option, format!("{handle}:{id}"));
             }
-            if rows.len() > 50 {
+            if rows.len() > choices::VISIBLE {
                 ui.label("Use Filter choices to narrow this list.");
             }
         })

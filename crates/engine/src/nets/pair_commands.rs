@@ -409,20 +409,54 @@ impl Session {
     /// # Errors
     /// A read-only scope returns `OutOfScope`; a prepared edit from a different session or obsolete snapshot returns `StaleRevision`.
     pub fn complete_pair_edit(&mut self, prepared: PreparedPairEdit, inspect: bool) -> Result<Value, CommandError> {
+        self.complete_pair_edit_with_reply_check(prepared, inspect, |_| Ok(()))
+    }
+
+    /// Complete a prepared edit as [`Self::complete_pair_edit`] does, but hand the complete reply
+    /// (the preview, the project inspection, or only the revision when `inspect` is false) to
+    /// `check_reply` first. The inspection is built against the session as it would be after the
+    /// edit; a refusal returns its error and leaves the project, revision, Undo/Redo and the edit
+    /// observer untouched. A live host uses this to refuse a reply its transport cannot carry
+    /// before the edit is published.
+    ///
+    /// # Errors
+    /// As [`Self::complete_pair_edit`], plus any refusal from `check_reply`.
+    pub fn complete_pair_edit_with_reply_check<E: From<CommandError>>(
+        &mut self,
+        prepared: PreparedPairEdit,
+        inspect: bool,
+        check_reply: impl FnOnce(&Value) -> Result<(), E>,
+    ) -> Result<Value, E> {
         self.authorize_command(prepared.command)?;
         if !prepared.source.is_current(self) {
-            return Err(CommandError::StaleRevision { current: self.revision() });
+            return Err(CommandError::StaleRevision { current: self.revision() }.into());
         }
         if prepared.params["dry_run"].as_bool() == Some(true) {
+            let preview = prepared.edit.preview(self.revision());
+            check_reply(&preview)?;
             self.remember_pair_budget(prepared.budget);
-            return Ok(prepared.edit.preview(self.revision()));
+            return Ok(preview);
         }
         let revision = self.revision();
-        self.publish_prepared_pair(&prepared);
+        let mut reply = None;
+        let check = |session: &Self| -> Result<(), E> {
+            let value = if inspect { session.inspect() } else { json!({"revision":session.revision()}) };
+            check_reply(&value)?;
+            reply = Some(value);
+            Ok(())
+        };
+        if let Some(candidate) = prepared.edit.replacement.as_ref() {
+            // The source check compared the exact Arc. A pair-only edit changes neither the
+            // numeric identities nor their watermark, so there is nothing to recalculate.
+            self.publish_change_checked(candidate.clone(), self.revision(), check)?;
+        } else {
+            check(self)?;
+        }
+        self.remember_pair_budget(prepared.budget);
         if self.revision() != revision {
             self.report_committed(prepared.command, &prepared.params);
         }
-        Ok(if inspect { self.inspect() } else { json!({"revision":self.revision()}) })
+        reply.ok_or_else(|| CommandError::Unavailable("The pair edit produced no reply.".into()).into())
     }
 
     /// Hold one disposable proved budget, keyed by the exact open snapshot.
