@@ -138,8 +138,8 @@ fn csv_export_matches_the_board_bom_files() {
     assert!(grouped["contents"].as_str().unwrap().starts_with(&format!("{GROUPED_HEADER}\r\n")));
 }
 
-/// TSV has one tab-separated line per row with no quoting (fields hold no control characters),
-/// and a formula-like cell is guarded as in CSV. HTML escapes markup. Names carry the variant.
+/// TSV has one tab-separated line per row (fields hold no control characters), a cell with a
+/// double quote is quoted as in Excel's own TSV, and a formula-like cell is guarded as in CSV. HTML escapes markup. Names carry the variant.
 #[test]
 fn tsv_and_html_exports() {
     let Schematic { mut s, parts: [r1, ..] } = schematic();
@@ -148,6 +148,7 @@ fn tsv_and_html_exports() {
         &mut s,
         &symbol,
         json!({"description":{"name":"Description","value":"a, b <i>&"},
+        "datasheet":{"name":"Datasheet","value":"\"precision\" 1%"},
         LCSC:{"name":"LCSC","value":"=cmd"}}),
         &[],
     );
@@ -156,7 +157,7 @@ fn tsv_and_html_exports() {
     let text = tsv["contents"].as_str().unwrap();
     let lines: Vec<_> = text.strip_suffix("\r\n").unwrap().split("\r\n").collect();
     assert_eq!(lines.len(), 4);
-    assert_eq!(lines[1], format!("R1\t10k\t{R0402}\t\t\t\ta, b <i>&\t'=cmd\t\t{r1}\t1"));
+    assert_eq!(lines[1], format!("R1\t10k\t{R0402}\t\t\t\"\"\"precision\"\" 1%\"\ta, b <i>&\t'=cmd\t\t{r1}\t1"));
 
     apply(&mut s, CREATE_VARIANT, json!({"variant":LITE,"name":"Lite"}));
     let html = export(&mut s, json!({"format":"html","variant":LITE,"grouped":true})).unwrap();
