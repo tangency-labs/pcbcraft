@@ -18,7 +18,10 @@ the table keeps its build, rows, format and sort; a build whose variant was dele
 goes back to Base.
 
 **Export file** suggests `<project>-BOM.<format>` (`<project>-BOM_Grouped.<format>`
-when grouped, with `-<variant>` after the project name for a variant). The CSV is
+when grouped, with `-<variant>` after the project name for a variant). In file names
+and ZIP members every character other than an ASCII letter, digit or hyphen becomes
+`_`, so the project `My board` and the variant `Lite build` give
+`My_board-Lite_build-BOM.csv`, and a name with nothing else left becomes `board`. The CSV is
 byte for byte the BOM file of the assembly ZIP. The TSV uses the same cells and
 formula guard, separated by tabs. The XLSX has one sheet named `BOM` with a bold,
 frozen header row, text cells and the quantities as numbers; its creation time is
@@ -171,7 +174,7 @@ read-only sessions may run it, and `inspect: false` keeps the result.
 | `project.rename_variant` | Renames `variant` to `name` |
 | `project.set_variant_population` | Sets `population`, an object of component ID to `true` (fitted), `false` (not fitted) or `null` (follow Base); other parts keep their choice |
 | `project.delete_variant` | Deletes `variant` |
-| `project.inspect_variants` | Lists the project's variants with their choices, each part's reference and the `stale` choices for deleted parts |
+| `project.inspect_variants` | Lists the project's variants with their explicit choices only, each with the part's reference (null for a deleted part, whose choice is also listed in `stale`); parts that follow Base are not listed, so a new variant has an empty `population` |
 
 The four edits take `expected_revision`; none needs a board. Each edit that changes
 the project is one undo step; renaming a variant to its own name, or setting the

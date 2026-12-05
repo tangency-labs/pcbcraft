@@ -485,12 +485,13 @@ fn read_documents_at(root: &Path, recovering: bool, entry_point: &str) -> Result
     {
         documents.insert(path, bytes);
     }
-    // `variants` is scanned whole: decode reports a registered document that is missing and
-    // refuses one that is not registered.
+    // Every file directly in `variants` is read: decode reports a registered variant document
+    // that is missing and refuses one that is not registered. Its subfolders belong to an older
+    // project whose layout root is named `variants`, and the registry reads those.
     for name in ["sheets", "library", "assets", "variants"] {
         let path = root.join(name);
         match fs::symlink_metadata(&path) {
-            Ok(_) => scan(root, &path, &mut documents, 0, multiplier, &mut entries)?,
+            Ok(_) => scan(root, &path, &mut documents, 0, name != "variants", multiplier, &mut entries)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(error(e)),
         }
@@ -503,7 +504,15 @@ fn read_documents_at(root: &Path, recovering: bool, entry_point: &str) -> Result
 
 /// Walk bounded owned subdirectories, leaving ordinary OS metadata untouched and refusing
 /// every other unexpected file before reading it. Ignored files still count toward the scan bound.
-fn scan(root: &Path, directory: &Path, documents: &mut Documents, depth: usize, multiplier: usize, entries: &mut usize) -> Result<(), String> {
+fn scan(
+    root: &Path,
+    directory: &Path,
+    documents: &mut Documents,
+    depth: usize,
+    descend: bool,
+    multiplier: usize,
+    entries: &mut usize,
+) -> Result<(), String> {
     regular_directory(directory)?;
     if depth > 3 {
         return Err(format!("{}: unexpected project directory", directory.display()));
@@ -516,7 +525,9 @@ fn scan(root: &Path, directory: &Path, documents: &mut Documents, depth: usize, 
         let path = entry.map_err(error)?.path();
         let metadata = fs::symlink_metadata(&path).map_err(error)?;
         if metadata.is_dir() {
-            scan(root, &path, documents, depth + 1, multiplier, entries)?;
+            if descend {
+                scan(root, &path, documents, depth + 1, true, multiplier, entries)?;
+            }
             continue;
         }
         let relative = path.strip_prefix(root).map_err(error)?.to_str().ok_or("Invalid document filename")?.replace(std::path::MAIN_SEPARATOR, "/");

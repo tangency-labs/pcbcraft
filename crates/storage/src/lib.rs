@@ -327,6 +327,25 @@ mod tests {
         assert!(!root.join(variant_files[0]).parent().unwrap().exists());
     }
 
+    /// An older project whose layout root is named `variants` keeps unrelated files beside its
+    /// board: only the flat variant documents in `variants/` are scanned.
+    #[test]
+    fn a_variants_layout_root_keeps_registry_only_reads() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("rooted");
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"name":"Rooted","create_board":true})).unwrap();
+        let project = std::sync::Arc::new(session.snapshot().unwrap().with_board_folders("variants").unwrap());
+        let documents = encode_documents(project).unwrap();
+        let board = documents.keys().find(|path| path.ends_with("board.json")).unwrap().clone();
+        assert!(board.starts_with("variants/boards/"), "{board}");
+        save(&root, None, &documents, &mut |_| Ok(())).unwrap();
+        fs::write(root.join(&board).with_file_name("README.md"), "notes").unwrap();
+        open(&root).unwrap();
+        preview(&root).unwrap();
+    }
+
     /// Capture every name and file byte so previews cannot silently create locks or recover data.
     fn tree(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
         let mut output = BTreeMap::new();
