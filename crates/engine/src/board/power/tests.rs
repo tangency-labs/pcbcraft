@@ -641,7 +641,7 @@ mod command {
             let track = view(&session).tracks()[0].id;
             // Exercise an already-routed initial snapshot with no promoted identities.
             let mut unregistered = session.project().unwrap().clone();
-            std::sync::Arc::make_mut(&mut unregistered.net_registry).records.clear();
+            std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut unregistered.net_registry).records).clear();
             let mut reader = crate::Session::with_scope(crate::SessionScope::ReadOnly);
             reader.open_snapshot(std::sync::Arc::new(unregistered));
             let reply = reader.execute(VOLTAGE_DROP_CONTEXT, &json!({"board":board,"track":track})).unwrap();
