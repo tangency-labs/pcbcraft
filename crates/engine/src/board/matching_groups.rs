@@ -389,8 +389,9 @@ impl Session {
     /// Create, replace or remove one group as a single revision-checked transaction with one
     /// Undo step. A dry run validates the same candidate and reports it without publishing; a
     /// dry-run create reports a provisional UUID that a later create does not reuse. An update
-    /// equal to the stored group publishes nothing. Refusals leave the snapshot, revision and
-    /// history unchanged. Returns the revision, board, `dry_run` and the created, updated or
+    /// equal to the stored group publishes nothing. A candidate whose board document would exceed
+    /// the native size limit is refused, dry run or not. Refusals leave the snapshot, revision
+    /// and history unchanged. Returns the revision, board, `dry_run` and the created, updated or
     /// removed group.
     pub(crate) fn edit_matching_group(&mut self, command: &str, params: &Value) -> Result<Value, CommandError> {
         self.check_revision(params)?;
@@ -433,6 +434,9 @@ impl Session {
         let mut candidate = project.clone();
         Arc::make_mut(&mut candidate.board).matching_groups = Arc::new(groups);
         validate(&candidate).map_err(CommandError::InvalidParams)?;
+        // Groups add to board.json, so refuse a candidate the native board document cannot
+        // hold, as other board edits do; a dry run refuses the same candidate.
+        crate::persistence::check_board_document_size(&candidate).map_err(CommandError::InvalidParams)?;
         if !dry_run {
             self.publish_prepared_change(candidate, 0);
         }

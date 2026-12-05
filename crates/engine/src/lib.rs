@@ -4398,10 +4398,6 @@ impl Session {
             | part_groups::INSPECT
             | part_groups::SET_GROUPS
             | part_groups::INSPECT_GROUPS
-            | board::matching_groups::CREATE
-            | board::matching_groups::UPDATE
-            | board::matching_groups::REMOVE
-            | board::matching_groups::INSPECT
             | nets::PROMOTE
             | nets::RESOLVE_AMBIGUITY
             | PLACE_RESISTOR
@@ -4500,6 +4496,10 @@ impl Session {
             | board::movement::MOVE_ITEMS
             | board::clipboard::DELETE
             | DELETE_ITEMS => self.project.is_some(),
+            // Matching groups belong to a board, so a schematic-only project does not offer them.
+            board::matching_groups::CREATE | board::matching_groups::UPDATE | board::matching_groups::REMOVE | board::matching_groups::INSPECT => {
+                self.project.as_ref().is_some_and(|p| p.board_target().is_some())
+            }
             INITIALIZE_BOARD_SETUP => self.project.as_ref().is_some_and(|p| p.board.setup.is_none()),
             SET_BOARD_SETUP | PREVIEW_BOARD_SETUP | INSPECT_LAYER_GROUPS => self.project.as_ref().is_some_and(|p| p.board.setup.is_some()),
             CANCEL_BOARD_SETUP_PREVIEW => self.board_setup_preview().is_some(),
@@ -5165,6 +5165,14 @@ impl Session {
             );
         if !handler_checks_state && !self.available(id) {
             return Err(CommandError::Unavailable(match id {
+                board::matching_groups::CREATE
+                | board::matching_groups::UPDATE
+                | board::matching_groups::REMOVE
+                | board::matching_groups::INSPECT
+                    if self.project.is_some() =>
+                {
+                    "no physical board exists; create a board first".to_owned()
+                }
                 sheets::CREATE_SHEET
                 | sheets::RENAME_SHEET
                 | sheets::page::SET_PAGE

@@ -271,3 +271,20 @@ fn reader_refuses_groups_under_older_headers_and_malformed_records() {
     edit(&reference, "\"reference\":null");
     assert!(edit(&reference, &format!("\"reference\":{{\"kind\":\"net\",\"net\":\"{unknown}\"}}")).contains("reference"));
 }
+
+/// A schematic-only project does not offer the commands, and refuses them as unavailable
+/// with a board message rather than a missing-project one.
+#[test]
+fn schematic_only_projects_do_not_offer_matching_groups() {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":false})).unwrap();
+    for command in [CREATE, UPDATE, REMOVE, INSPECT] {
+        assert!(!session.available(command), "{command}");
+    }
+    let error = session.execute(INSPECT, &json!({})).unwrap_err();
+    assert_eq!(error, CommandError::Unavailable("no physical board exists; create a board first".into()));
+    let (session, _, _) = board_with_nets(0);
+    for command in [CREATE, UPDATE, REMOVE, INSPECT] {
+        assert!(session.available(command), "{command}");
+    }
+}
