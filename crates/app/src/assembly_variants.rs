@@ -10,7 +10,7 @@ use pcbcraft_chrome::{
 };
 use pcbcraft_engine::{CREATE_VARIANT, DELETE_VARIANT, RENAME_VARIANT, SET_VARIANT_POPULATION, schematic::fields::new_id};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The tool's description, which is also its accessible name.
 pub(super) const VARIANTS_DESCRIPTION: &str = "Create assembly variants and choose the parts each one fits";
@@ -74,10 +74,11 @@ impl PcbApp {
         }
         let variant = variants.iter().find(|variant| variant.id.to_string() == table.variant).copied();
         let rows = project.component_rows();
+        let parts: BTreeMap<_, _> = project.components().map(|part| (part.id(), part)).collect();
         let mut shown: Vec<_> = rows
             .iter()
             .filter_map(|row| {
-                let part = project.components().find(|part| part.id() == row.component)?;
+                let part = *parts.get(&row.component)?;
                 let base = fitted(!part.metadata.attributes.do_not_populate);
                 let choice = variant.map_or("", |variant| variant.choice(part).map_or("Base", fitted));
                 Some((row, [row.reference.clone(), row.value.clone(), base.to_owned(), choice.to_owned()]))

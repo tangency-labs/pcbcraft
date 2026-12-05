@@ -309,6 +309,15 @@ mod tests {
         assert_eq!(reopened.assembly_variants(), session.project().unwrap().assembly_variants());
         assert_eq!(encode_documents(reopened).unwrap(), authored);
 
+        // A variant document the registry does not list is refused by name, on open and preview.
+        let listed = authored.keys().find(|path| path.contains("/variants/")).unwrap();
+        let stray = listed.replace(id, "00000000-0000-0000-0000-000000000085");
+        fs::write(root.join(&stray), &authored[listed]).unwrap();
+        for error in [open(&root).unwrap_err(), preview(&root).unwrap_err()] {
+            assert!(error.contains(&stray), "{error}");
+        }
+        fs::remove_file(root.join(&stray)).unwrap();
+
         session.apply(DELETE_VARIANT, &json!({"variant":id,"expected_revision":session.revision()})).unwrap();
         let deleted = encode_documents(session.snapshot().unwrap()).unwrap();
         save(&root, Some(&authored), &deleted, &mut |_| Ok(())).unwrap();
