@@ -202,7 +202,7 @@ struct GlobalTag {
 /// spacing stay the same. A point at the anchor reads as a signal coming in, a point at the far
 /// end as one going out, both ends as bidirectional and a square tag as passive. An input tag
 /// also has a notched far end, like an arrow's tail, so it differs from the plain tag. Tri-state
-/// adds a bar to the bidirectional outline. No shape keeps the plain tag pointing at the anchor.
+/// adds a bar behind a shallower anchor point of the bidirectional outline. No shape keeps the plain tag pointing at the anchor.
 fn global_tag(shape: Option<Shape>, width: f32) -> GlobalTag {
     // Shapes shaped at both ends use half-length noses, so the name keeps the same margin.
     let (n, h, m) = (7., 9., 3.5);
@@ -216,7 +216,12 @@ fn global_tag(shape: Option<Shape>, width: f32) -> GlobalTag {
             (vec![vec2(0., -h), vec2(width - n, -h), vec2(width, 0.), vec2(width - n, h), vec2(0., h), vec2(0., -h)], None, (width - n) / 2.)
         }
         Some(Shape::Bidirectional) => (both, None, width / 2.),
-        Some(Shape::TriState) => (both, Some([vec2(m, -h), vec2(m, h)]), width / 2.),
+        Some(Shape::TriState) => {
+            // A shallow anchor chevron keeps the bar clear of the name.
+            let c = h / 4.;
+            let outline = vec![vec2(0., 0.), vec2(c, -h), vec2(width - m, -h), vec2(width, 0.), vec2(width - m, h), vec2(c, h), vec2(0., 0.)];
+            (outline, Some([vec2(c, -h), vec2(c, h)]), width / 2.)
+        }
         Some(Shape::Passive) => (vec![vec2(0., -h), vec2(width, -h), vec2(width, h), vec2(0., h), vec2(0., -h)], None, width / 2.),
     };
     GlobalTag { outline, bar, middle }
