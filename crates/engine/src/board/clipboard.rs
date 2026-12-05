@@ -28,6 +28,7 @@ const SLOT_FORMAT: &str = "pcbcraft-clipboard/8";
 const RATED_CIRCUIT_FORMAT: &str = "pcbcraft-clipboard/9";
 const RATED_SLOT_FORMAT: &str = "pcbcraft-clipboard/11";
 const FILLED_DRAWING_FORMAT: &str = "pcbcraft-clipboard/12";
+const TEXT_DRAWING_FORMAT: &str = "pcbcraft-clipboard/13";
 
 /// Select the board format for the ratings and hole definitions carried by its circuits.
 fn circuit_format(circuits: &[Circuit]) -> Option<&'static str> {
@@ -249,7 +250,7 @@ impl BoardPastePreview {
         if let Some(drawings) = &mut board.drawings {
             for item in &mut drawings.items {
                 if self.selected.drawings.contains(&item.id) {
-                    item.points = item.points.iter().map(|p| crate::clipboard::transformed(*p, self.anchor, at, turns)).collect::<Result<_, _>>()?;
+                    transform_drawing(item, self.anchor, at, turns)?;
                 }
             }
         }
@@ -266,6 +267,16 @@ impl BoardPastePreview {
         }
         Ok(Arc::new(next))
     }
+}
+
+/// Place a drawing using the same transform for pasted geometry and its preview.
+fn transform_drawing(drawing: &mut Drawing, anchor: Point, at: Point, turns: u8) -> Result<(), CommandError> {
+    drawing.points = drawing.points.iter().map(|p| crate::clipboard::transformed(*p, anchor, at, turns)).collect::<Result<_, _>>()?;
+    if let Some(text) = &mut drawing.text {
+        text.rotation_mdeg = (text.rotation_mdeg + u32::from(turns % 4) * 90_000) % 360_000;
+        drawing.validate().map_err(invalid)?;
+    }
+    Ok(())
 }
 
 /// Keep clipboard failures in the shared command error vocabulary.
@@ -468,9 +479,13 @@ impl BoardFragment {
         let locked = envelope.tracks.iter().any(|track| track.locked) || envelope.vias.iter().any(|via| via.locked);
         let legacy = legacy_format(assigned, locked, envelope.drawings.iter().any(|drawing| drawing.stroke_nm.is_some()));
         let filled = envelope.drawings.iter().any(|drawing| drawing.filled);
-        if filled != (envelope.format == FILLED_DRAWING_FORMAT)
-            || (!matches!(envelope.format.as_str(), FILLED_DRAWING_FORMAT | NPTH_FORMAT | SLOT_FORMAT | RATED_CIRCUIT_FORMAT | RATED_SLOT_FORMAT)
-                && envelope.format != legacy)
+        let text = envelope.drawings.iter().any(|drawing| drawing.text.is_some());
+        if text != (envelope.format == TEXT_DRAWING_FORMAT)
+            || (!text && filled != (envelope.format == FILLED_DRAWING_FORMAT))
+            || (!matches!(
+                envelope.format.as_str(),
+                TEXT_DRAWING_FORMAT | FILLED_DRAWING_FORMAT | NPTH_FORMAT | SLOT_FORMAT | RATED_CIRCUIT_FORMAT | RATED_SLOT_FORMAT
+            ) && envelope.format != legacy)
             || envelope.kind != "board"
             || envelope.source_project.is_nil()
             || envelope.source_board.is_nil()
@@ -513,7 +528,7 @@ impl BoardFragment {
             }
             circuits.push(Circuit { source_sheet: circuit.sheet, name: circuit.name, fragment });
         }
-        if !filled && envelope.format != circuit_format(&circuits).unwrap_or(legacy) {
+        if !text && !filled && envelope.format != circuit_format(&circuits).unwrap_or(legacy) {
             return Err(invalid("board clipboard format does not match its pinned footprint holes or device supply ranges"));
         }
         let mut owners = BTreeSet::new();
@@ -624,7 +639,9 @@ impl BoardFragment {
             .map(|c| Ok(CircuitEnvelope { sheet: c.source_sheet, name: c.name.clone(), text: c.fragment.to_text()? }))
             .collect::<Result<_, CommandError>>()?;
         let text = serde_json::to_string(&Envelope {
-            format: if self.drawings.iter().any(|drawing| drawing.filled) {
+            format: if self.drawings.iter().any(|drawing| drawing.text.is_some()) {
+                TEXT_DRAWING_FORMAT
+            } else if self.drawings.iter().any(|drawing| drawing.filled) {
                 FILLED_DRAWING_FORMAT
             } else {
                 circuit_format(&self.circuits).unwrap_or_else(|| {
@@ -844,11 +861,7 @@ impl BoardFragment {
                 let mut copy = source.clone();
                 copy.id = crate::fresh_id()?;
                 copy.layer = layer;
-                copy.points = source
-                    .points
-                    .iter()
-                    .map(|p| crate::clipboard::transformed(*p, self.anchor, at, options.items.quarter_turns))
-                    .collect::<Result<_, _>>()?;
+                transform_drawing(&mut copy, self.anchor, at, options.items.quarter_turns)?;
                 selected.drawings.insert(copy.id);
                 data.items.push(copy);
             }

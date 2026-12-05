@@ -49,7 +49,8 @@
   protects branch and free-end contacts, and can move ordinary bends in uniform traces.
   It can displace through vias, preserves spacing by default and can merge same-net copper.
 - A route retains its starting net through vertices and vias and refuses foreign-net adoption
-  from unconnected pads. Layer-colored previews remain stable during background preparation and
+  from unconnected pads. Routes, `pcb.add_tracks` and `pcb.add_via` refuse new tracks and vias
+  inside a footprint rule area that forbids them on that layer. Layer-colored previews remain stable during background preparation and
   show a clearance halo and pointer-following crosshair. Held Ctrl overrides proximity-based grid
   snapping, which also recognizes pads, track ends and vias.
 - V places a through via with an explicit diameter and drill and switches the routing layer.
@@ -79,6 +80,12 @@
   relationship. Vias, pads and zones are named as not checked, unknown copper thickness stays
   unknown, and the read-only report is identical headless and live; see
   [Track current capacity](../pcb/track-capacity.md).
+- One command accumulates the DC voltage drop of one addressed net from a source
+  pad to load pads over the routed tree: straight and arc tracks at true lengths,
+  via barrels bounded by the published plating range with both bounds reported,
+  zones as ideal nodes, and branch currents resolved. Parallel copper, zone
+  crossings and unspecified thickness are explicit statuses with reasons, never
+  guesses; see [DC voltage drop](../pcb/voltage-drop.md).
 - Closed outlines use even-odd nesting for cutouts. Meeting outlines form one union component and
   report `ambiguous_outline`, while disjoint cutouts stay cutouts.
 - Native background and browser incremental DRC support cancellation, stage progress, coalesced
@@ -87,7 +94,8 @@
   automatically. Copper edits that would short nets are refused.
 - Footprint reference text can be selected and moved with owner highlighting and airwires.
   Properties can set board-local text appearance or rename the shared designator. The changes
-  appear in silkscreen output.
+  appear in silkscreen output. Footprints without silkscreen reference lettering show an
+  editor-only label that grows with zoom up to a fixed size.
 - Properties accepts exact footprint X, Y, rotation and side. The Modify menu and
   `pcb.align_footprints` align or distribute footprints, with
   [exact origin pitch](../pcb/set-pitch-distribution.md) and
@@ -255,8 +263,9 @@ UUIDs and neutral numbers for meaningful nets, with bounded anchors, split/merge
 lineage and explicit ambiguity resolution through shared headless/live MCP
 commands. It survives undo, save/reopen and first-board creation without storing
 a second connectivity graph. [Differential pair records](../formats/net-registry-storage.md#differential-pair-records)
-retain explicit positive and negative net UUIDs and stored review intent. This
-is storage and inspection only, not pair authoring or routing.
+retain explicit positive and negative net UUIDs and stored review intent.
+[Rules](../pcb/net-class-editor.md#differential-pairs) and shared MCP commands can create,
+edit and remove them, with one Undo per change. Pairs do not affect routing yet.
 [Net-class assignments](../formats/net-class-assignments.md)
 can be authored through shared commands, with retained origins, split inheritance,
 merge conflicts and protected class removal. [Class-aware routing, clearance

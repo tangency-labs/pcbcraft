@@ -9,10 +9,10 @@ use crate::{
     persistence::{
         CURRENT_BOARD_FORMAT, decode_documents,
         documents::{
-            BOARD_ONLY_FORMAT, FILLED_DRAWING_BOARD_FORMAT, PAD_OVERRIDE_BOARD_FORMAT, POUR_KEEPOUT_BOARD_FORMAT, STITCH_GROUP_BOARD_FORMAT,
-            ZONE_HOLES_BOARD_FORMAT,
+            BOARD_ONLY_FORMAT, BOARD_TEXT_FORMAT, FILLED_DRAWING_BOARD_FORMAT, LOCAL_NETS_BOARD_FORMAT, PAD_OVERRIDE_BOARD_FORMAT,
+            POUR_KEEPOUT_BOARD_FORMAT, STITCH_GROUP_BOARD_FORMAT, WINDOWED_PASTE_BOARD_FORMAT, ZONE_HOLES_BOARD_FORMAT,
         },
-        encode_documents,
+        encode_documents, has_current_write_formats,
     },
     schematic::Point,
 };
@@ -114,6 +114,7 @@ fn boards_without_groups_keep_current_format_and_step_down_on_clear() {
     let mut s = routed_fixture();
     let vias = place_vias(&mut s, 3, 0);
     let plain = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert!(has_current_write_formats(&plain, &s.snapshot().unwrap()));
     let (path, mut board) = board_document(&plain);
     assert_eq!(board["format"], CURRENT_BOARD_FORMAT);
     assert!(plain.values().all(|bytes| !String::from_utf8_lossy(bytes).contains("stitch_group")));
@@ -129,6 +130,8 @@ fn boards_without_groups_keep_current_format_and_step_down_on_clear() {
     run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": vias, "group": Uuid::from_u128(9)})).unwrap();
     let grouped = encode_documents(s.snapshot().unwrap()).unwrap();
     assert_eq!(board_document(&grouped).1["format"], STITCH_GROUP_BOARD_FORMAT);
+    assert!(has_current_write_formats(&grouped, &s.snapshot().unwrap()));
+    assert!(!has_current_write_formats(&plain, &s.snapshot().unwrap()));
     run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": vias, "clear": true})).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), plain);
 }
@@ -312,6 +315,50 @@ fn stitch_groups_coexist_with_pour_keepouts() {
     assert_eq!(board_document(&after_remove).1["format"], POUR_KEEPOUT_BOARD_FORMAT);
 }
 
+/// Format 77 carries stitch groups together with format 67 windowed paste overrides, and steps
+/// back down to 67 when the last stitch group is cleared or removed.
+#[test]
+fn stitch_groups_coexist_with_windowed_paste_overrides() {
+    use crate::board::definition::PadShape;
+    use crate::board::padstack::{LandGeometry, OffsetLand, PadStack, SET_PAD_PROPERTIES};
+
+    let mut s = routed_fixture();
+    let vias = place_vias(&mut s, 2, 0);
+    let group = Uuid::from_u128(0x6777);
+    let fp_id = format!("footprint-{}", s.project().unwrap().board.footprints()[0].id);
+    let mut windowed = view(&s).pad_properties(&fp_id, "1").unwrap().default.clone();
+    let openings: Vec<OffsetLand> = [(-130_000, -130_000), (130_000, -130_000), (-130_000, 130_000), (130_000, 130_000)]
+        .map(|(x_nm, y_nm)| OffsetLand {
+            geometry: LandGeometry { width_nm: 200_000, height_nm: 200_000, rotation: 0, shape: PadShape::Rectangle, corner_radius_nm: 0 },
+            offset: Point { x_nm, y_nm },
+        })
+        .into();
+    windowed.pad_stack = Some(Box::new(PadStack { mounting_paste_openings: openings, ..PadStack::default() }));
+    run(&mut s, SET_PAD_PROPERTIES, json!({"footprint": fp_id, "pad": "1", "properties": windowed})).unwrap();
+    let with_windowed = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(board_document(&with_windowed).1["format"], WINDOWED_PASTE_BOARD_FORMAT);
+    assert!(has_current_write_formats(&with_windowed, &s.snapshot().unwrap()));
+
+    run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": vias, "group": group})).unwrap();
+    let combined = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(board_document(&combined).1["format"], STITCH_GROUP_BOARD_FORMAT);
+    assert!(has_current_write_formats(&combined, &s.snapshot().unwrap()));
+    let reopened = decode_documents(&combined).unwrap();
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), combined);
+    assert!(reopened.board.footprints()[0].pad_overrides["1"].has_paste_openings());
+
+    s.open_snapshot(reopened);
+    run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": vias, "clear": true})).unwrap();
+    let stepped_down = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(board_document(&stepped_down).1["format"], WINDOWED_PASTE_BOARD_FORMAT);
+    assert_eq!(stepped_down, with_windowed);
+
+    run(&mut s, SET_VIA_STITCH_GROUP, json!({"vias": vias, "group": group})).unwrap();
+    run(&mut s, REMOVE_STITCH_GROUP, json!({"group": group})).unwrap();
+    let after_remove = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(board_document(&after_remove).1["format"], WINDOWED_PASTE_BOARD_FORMAT);
+}
+
 /// Grouped vias need format 77, a board setup and a non-nil group UUID.
 /// An explicit null group is not omission, even under format 77.
 #[test]
@@ -330,6 +377,9 @@ fn decode_refuses_groups_outside_their_format() {
         FILLED_DRAWING_BOARD_FORMAT,
         ZONE_HOLES_BOARD_FORMAT,
         POUR_KEEPOUT_BOARD_FORMAT,
+        BOARD_TEXT_FORMAT,
+        LOCAL_NETS_BOARD_FORMAT,
+        WINDOWED_PASTE_BOARD_FORMAT,
     ] {
         let mut smuggled = value.clone();
         smuggled["format"] = json!(format);
@@ -338,9 +388,8 @@ fn decode_refuses_groups_outside_their_format() {
         bad.insert(key.clone(), serde_json::to_vec(&smuggled).unwrap());
         assert!(matches!(decode_documents(&bad), Err(error) if error.contains("via stitch groups require board format")), "{format}");
     }
-    // Format 62 without filled drawings, format 63 without zone holes, and format 64 without pour
-    // keepouts keep their own refusals (not reported as newer than 77), and skipped formats 58 and
-    // 65 stay unsupported.
+    // Older feature formats without their required record keep their own refusals (not reported as
+    // newer than 77), and skipped formats 58 and 68 stay unsupported.
     {
         let mut bare_filled = value.clone();
         bare_filled["format"] = json!(FILLED_DRAWING_BOARD_FORMAT);
@@ -366,6 +415,30 @@ fn decode_refuses_groups_outside_their_format() {
         assert!(err.contains("format 64 requires a pour keepout") && !err.contains("newer"), "unexpected format 64 refusal: {err}");
     }
     {
+        let mut bare_text = value.clone();
+        bare_text["format"] = json!(BOARD_TEXT_FORMAT);
+        let mut bad = plain.clone();
+        bad.insert(key.clone(), serde_json::to_vec(&bare_text).unwrap());
+        let err = decode_documents(&bad).unwrap_err();
+        assert!(err.contains("format 65 requires a text drawing") && !err.contains("newer"), "unexpected format 65 refusal: {err}");
+    }
+    {
+        let mut bare_local_nets = value.clone();
+        bare_local_nets["format"] = json!(LOCAL_NETS_BOARD_FORMAT);
+        let mut bad = plain.clone();
+        bad.insert(key.clone(), serde_json::to_vec(&bare_local_nets).unwrap());
+        let err = decode_documents(&bad).unwrap_err();
+        assert!(err.contains("format 66 requires a nonempty local net table") && !err.contains("newer"), "unexpected format 66 refusal: {err}");
+    }
+    {
+        let mut bare_windowed = value.clone();
+        bare_windowed["format"] = json!(WINDOWED_PASTE_BOARD_FORMAT);
+        let mut bad = plain.clone();
+        bad.insert(key.clone(), serde_json::to_vec(&bare_windowed).unwrap());
+        let err = decode_documents(&bad).unwrap_err();
+        assert!(err.contains("format 67 requires one") && !err.contains("newer"), "unexpected format 67 refusal: {err}");
+    }
+    {
         let mut empty_keepouts = value.clone();
         empty_keepouts["format"] = json!(STITCH_GROUP_BOARD_FORMAT);
         empty_keepouts["pour_keepouts"] = json!([]);
@@ -374,7 +447,16 @@ fn decode_refuses_groups_outside_their_format() {
         let err = decode_documents(&bad).unwrap_err();
         assert!(err.contains("nonempty pour_keepouts") && !err.contains("newer"), "unexpected empty pour_keepouts refusal on 77: {err}");
     }
-    for skipped_format in ["pcbcraft-board/58", "pcbcraft-board/65"] {
+    {
+        let mut empty_local_nets = value.clone();
+        empty_local_nets["format"] = json!(STITCH_GROUP_BOARD_FORMAT);
+        empty_local_nets["local_nets"] = json!([]);
+        let mut bad = plain.clone();
+        bad.insert(key.clone(), serde_json::to_vec(&empty_local_nets).unwrap());
+        let err = decode_documents(&bad).unwrap_err();
+        assert!(err.contains("local net table") && !err.contains("newer"), "unexpected empty local_nets refusal on 77: {err}");
+    }
+    for skipped_format in ["pcbcraft-board/58", "pcbcraft-board/68"] {
         let mut skipped = value.clone();
         skipped["format"] = json!(skipped_format);
         let mut bad = plain.clone();
@@ -391,6 +473,9 @@ fn decode_refuses_groups_outside_their_format() {
         FILLED_DRAWING_BOARD_FORMAT,
         ZONE_HOLES_BOARD_FORMAT,
         POUR_KEEPOUT_BOARD_FORMAT,
+        BOARD_TEXT_FORMAT,
+        LOCAL_NETS_BOARD_FORMAT,
+        WINDOWED_PASTE_BOARD_FORMAT,
         STITCH_GROUP_BOARD_FORMAT,
     ] {
         let mut smuggled = value.clone();
