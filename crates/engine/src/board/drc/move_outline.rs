@@ -14,6 +14,9 @@ use std::collections::BTreeSet;
 
 #[cfg(test)]
 thread_local! { pub(in crate::board) static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+/// Working-state entries freed by [`MoveOutline::release`].
+#[cfg(test)]
+thread_local! { pub(in crate::board) static RELEASED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 #[derive(Default)]
 pub(in crate::board) struct MoveOutline {
@@ -167,6 +170,46 @@ impl MoveOutline {
             }
         }
         Ok(None)
+    }
+
+    /// Free at most `budget` working-state entries of a builder whose outline was taken: the
+    /// edge index's arena nodes or emptied layer trees, then the resolved profile drawings and
+    /// any unused footprint paths (one drawing each), then the outline layers, then the edge
+    /// payload and union-find lists, whose elements are plain indices (one deallocation each).
+    /// Returns the unused budget; a non-zero result means nothing is left but emptied containers,
+    /// the legacy rectangle (four points) and a finished profile resolver, which is `None` here.
+    pub(in crate::board) fn release(&mut self, budget: usize) -> usize {
+        let mut left = self.index.release(budget);
+        if let Some(profile) = &mut self.profile {
+            while left > 0 && profile.pop().is_some() {
+                left -= 1;
+            }
+        }
+        while left > 0 && self.owned.pop().is_some() {
+            left -= 1;
+        }
+        while left > 0 && self.layers.pop_first().is_some() {
+            left -= 1;
+        }
+        if left > 0 && self.indexed.capacity() > 0 {
+            self.indexed = Vec::new();
+            left -= 1;
+        }
+        if left > 0 && self.parent.capacity() > 0 {
+            self.parent = Vec::new();
+            left -= 1;
+        }
+        if left > 0 && self.size.capacity() > 0 {
+            self.size = Vec::new();
+            left -= 1;
+        }
+        if left > 0 && self.roots.capacity() > 0 {
+            self.roots = Vec::new();
+            left -= 1;
+        }
+        #[cfg(test)]
+        RELEASED.set(RELEASED.get() + budget - left);
+        left
     }
 
     fn root(&self, mut i: usize) -> usize {

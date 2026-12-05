@@ -1164,7 +1164,7 @@ pub(super) use move_edge::MoveEdge;
 mod move_outline;
 pub(super) use move_outline::MoveOutline;
 #[cfg(test)]
-pub(super) use move_outline::STEPS as MOVE_OUTLINE_STEPS;
+pub(super) use move_outline::{RELEASED as MOVE_OUTLINE_RELEASED, STEPS as MOVE_OUTLINE_STEPS};
 
 mod job;
 pub use job::{CheckJob, CheckProgress, CheckSource};

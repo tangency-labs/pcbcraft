@@ -34,8 +34,8 @@ pub(super) struct Work {
     pub swapped: bool,
 }
 
-/// Working-state entries (index nodes, attachment sites, outline paths, net rules and contact
-/// geometry) freed by one release unit, the same bound as a probe unit's node visits.
+/// Working-state entries (index nodes, outline-builder entries, attachment sites, outline paths,
+/// net rules and contact geometry) freed by one release unit, the same bound as a probe unit's node visits.
 const RELEASE_PER_UNIT: usize = 16;
 
 #[cfg(test)]
@@ -75,6 +75,8 @@ pub(in crate::board) struct Regeneration {
     kept: Vec<Record>,
     indexed: usize,
     index: Index,
+    /// The outline builder stays after its outline is taken: its edge index, resolved profile and
+    /// union-find lists grow with the outline, so release units free them, not the completing unit.
     building_outline: Option<Box<MoveOutline>>,
     rules: Option<NetRules>,
     outline: Option<Outline>,
@@ -158,6 +160,13 @@ impl Regeneration {
     /// the contact geometry's query index (one group per copper layer and one spanning group).
     fn release_unit(&mut self) -> bool {
         let mut left = self.index.release(RELEASE_PER_UNIT);
+        if let Some(builder) = &mut self.building_outline {
+            left = builder.release(left);
+            if left > 0 {
+                // Only emptied containers and the four-point legacy rectangle remain.
+                self.building_outline = None;
+            }
+        }
         while left > 0 && self.sites.pop_first().is_some() {
             left -= 1;
         }
@@ -229,7 +238,6 @@ impl Regeneration {
         let Some(outline) = self.outline.as_ref() else {
             let builder = self.building_outline.get_or_insert_with(|| Box::new(MoveOutline::new(board)));
             let Some(outline) = builder.step(board)? else { return Ok(false) };
-            self.building_outline = None;
             if outline.polygons.is_empty() {
                 return Err(CommandError::Unavailable("teardrops require a closed Board Outline".into()));
             }

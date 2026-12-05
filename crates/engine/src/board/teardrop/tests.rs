@@ -2004,6 +2004,83 @@ mod regeneration {
         assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), bytes);
     }
 
+    /// The move outline's edge index, profile and union-find lists grow with the outline. On an
+    /// outline of 4,092 closed edges, every regeneration `step(1)` stays within one unit's sixteen
+    /// node visits, checks and releases, and release units free the outline builder before the
+    /// swap, instead of the unit that completes the outline dropping it whole.
+    #[test]
+    fn regeneration_releases_a_many_edge_move_outline_in_bounded_units() {
+        use crate::board::{
+            drc::{MOVE_OUTLINE_RELEASED, MOVE_OUTLINE_STEPS},
+            teardrop::regeneration::take_work,
+        };
+        use std::sync::Arc;
+
+        let (mut session, intent) = checked_site();
+        let mut project = session.project().unwrap().clone();
+        let board = Arc::make_mut(&mut project.board);
+        let items = &mut board.drawings.as_mut().unwrap().items;
+        let outer = items[0].clone();
+        assert_eq!(items.len(), 1);
+        // 511 closed squares of eight vertices (corners and side midpoints), clear of the site.
+        for i in 0..511i64 {
+            let (x, y) = ((i % 32) * 500_000, (i / 32) * 500_000);
+            let corners = [(0, 0), (50_000, 0), (100_000, 0), (100_000, 50_000), (100_000, 100_000), (50_000, 100_000), (0, 100_000), (0, 50_000)];
+            items.push(crate::board::drawing::Drawing {
+                id: Uuid::from_u128(20_000 + i as u128),
+                points: corners.iter().map(|&(dx, dy)| point(x + dx, y + dy)).collect(),
+                ..outer.clone()
+            });
+        }
+        items.sort_by_key(|item| item.id);
+        let edges: usize = items.iter().map(|item| item.points.len()).sum();
+        assert_eq!(edges, 4 + 511 * 8);
+        session.open_snapshot(Arc::new(project));
+        let revision = session.revision();
+        let params = json!({"tracks":[intent.track],"vias":[intent.via],"dx_nm":200_000,"dy_nm":200_000,"expected_revision":revision});
+        let mut job = session.prepare_copper_edit(MOVE_TRACKS, &params).unwrap();
+        for _ in 0..100_000 {
+            if job.progress().stage == "Regenerating teardrops" {
+                break;
+            }
+            assert!(!job.step(256));
+        }
+        assert_eq!(job.progress().stage, "Regenerating teardrops");
+        let _ = take_work();
+        MOVE_OUTLINE_STEPS.set(0);
+        MOVE_OUTLINE_RELEASED.set(0);
+        let (mut outline_steps, mut released, mut calls) = (0usize, 0usize, 0usize);
+        for _ in 0..1_000_000 {
+            if job.progress().stage != "Regenerating teardrops" {
+                break;
+            }
+            assert!(!job.step(1));
+            let work = take_work();
+            let steps = MOVE_OUTLINE_STEPS.replace(0);
+            assert!(work.visited + work.checked + work.released <= 16 && steps <= 16, "{steps} outline decisions, {} released", work.released);
+            outline_steps += steps;
+            released += work.released;
+            calls += 1;
+        }
+        assert_eq!(job.progress().stage, "Checking board size");
+        let outline_released = MOVE_OUTLINE_RELEASED.replace(0);
+        assert!(outline_steps >= edges, "{outline_steps} outline decisions");
+        // At least one arena node per eight indexed edges, plus the four union-find lists.
+        assert!(outline_released >= edges / 8 + 4, "released {outline_released} outline-builder entries");
+        assert!(released >= outline_released && calls > outline_released / 16);
+        let mut done = false;
+        for _ in 0..1_000_000 {
+            if job.step(256) {
+                done = true;
+                break;
+            }
+        }
+        assert!(done);
+        session.commit_copper_edit(job.take_result().unwrap().unwrap()).unwrap();
+        assert_eq!(session.revision(), revision + 1);
+        assert_eq!(view(&session).teardrops(), &[Record::from(intent)]);
+    }
+
     /// A native move yields inside keepout validation even at the board-wide vertex limit.
     #[test]
     fn moved_via_steps_maximum_keepouts_before_publish() {
@@ -2275,7 +2352,7 @@ mod regeneration {
     fn assert_profile_resolution_is_stepped(mut session: Session, intent: ViaTeardrop) {
         use crate::board::{
             cutouts::{PROFILE_OPS_PER_DECISION, PROFILE_WORK, ProfileSteps},
-            drc::MOVE_OUTLINE_STEPS,
+            drc::{MOVE_OUTLINE_RELEASED, MOVE_OUTLINE_STEPS},
             setup::LayerPurpose,
         };
         use std::sync::Arc;
@@ -2309,6 +2386,7 @@ mod regeneration {
         for cancel in [true, false] {
             let mut job = session.prepare_copper_edit(MOVE_TRACKS, &params).unwrap();
             MOVE_OUTLINE_STEPS.set(0);
+            MOVE_OUTLINE_RELEASED.set(0);
             PROFILE_WORK.set(0);
             let (mut work, mut yields) = (0, 0);
             for _ in 0..500_000 {
@@ -2334,6 +2412,8 @@ mod regeneration {
             } else {
                 assert_eq!(work, total, "the move resolves the profile once");
                 assert!(yields > 64, "{yields} yields");
+                // The resolved profile drawings are freed by release units, one drawing each.
+                assert!(MOVE_OUTLINE_RELEASED.replace(0) >= expected.len());
                 session.commit_copper_edit(job.take_result().unwrap().unwrap()).unwrap();
             }
         }
