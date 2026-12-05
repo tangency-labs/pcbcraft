@@ -437,7 +437,7 @@ impl PcbApp {
     /// Logical coordinates belong to this window; another window can publish identical names.
     /// Retire injected button ownership only after its release frame has been accepted. Queued
     /// screenshots of this window that have settled ask it for this pass's frame.
-    pub(super) fn automation_painted(&mut self, ctx: &egui::Context) {
+    pub(super) fn automation_painted(&mut self, ctx: &egui::Context, painted_dialog: std::mem::Discriminant<crate::Dialog>) {
         if !self.automation.observing || ctx.will_discard() {
             return;
         }
@@ -459,6 +459,11 @@ impl PcbApp {
             self.automation.release = None;
         }
         let Some(authority) = self.automation_authority(host) else { return };
+        // Targets and overlays on this pass were painted under `painted_dialog`. If a dialog
+        // opened, closed, or switched mid-frame, keep the painted discriminant on the snapshot
+        // so `automation_current` treats it as stale until the settling pass paints.
+        let mut snapshot_authority = authority.clone();
+        snapshot_authority.dialog = painted_dialog;
         let targets = pcbcraft_chrome::automation::targets(ctx);
         let rect = ctx.content_rect();
         let canvases = self.automation_canvases(host);
@@ -470,10 +475,9 @@ impl PcbApp {
                 .collect()
         });
         let window = self.automation_measure(ctx, host);
-        let changed =
-            self.automation.snapshots.get(&host).is_none_or(|s| {
-                s.rect != rect || s.targets != targets || s.authority != authority || s.canvases != canvases || s.overlays != overlays
-            });
+        let changed = self.automation.snapshots.get(&host).is_none_or(|s| {
+            s.rect != rect || s.targets != targets || s.authority != snapshot_authority || s.canvases != canvases || s.overlays != overlays
+        });
         if changed {
             self.automation.next_layout = self.automation.next_layout.saturating_add(1);
         }
@@ -488,12 +492,15 @@ impl PcbApp {
                 pointer_down: ctx.input(|i| i.pointer.any_down()),
                 scale: ctx.pixels_per_point(),
                 targets,
-                authority: authority.clone(),
+                authority: snapshot_authority,
                 canvases,
                 overlays,
                 window,
             },
         );
+        if painted_dialog != authority.dialog {
+            self.repaint_editors(ctx);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         self.automation_issue_screenshots(ctx, host);
         if let Some(job) = &mut self.automation.job
@@ -517,6 +524,9 @@ impl PcbApp {
             } else {
                 ctx.request_repaint_after(Duration::from_millis(16));
             }
+        } else if self.automation.job.as_ref().is_some_and(|job| job.host == host && job.frames.front().is_some_and(|events| presses(events))) {
+            // A button frame held back for this settling paint is checked against it on the next pass.
+            ctx.request_repaint_after(Duration::from_millis(16));
         }
         self.automation.snapshots.retain(|host, _| self.views.hosts.contains_key(host));
         // A closed window cannot receive its off-window release; its gestures were already cancelled.
@@ -705,7 +715,7 @@ impl PcbApp {
             Some("Project or input destination changed")
         } else if self.files.busy() {
             Some("A file operation owns the editor")
-        } else if job.frames.front().is_some_and(|events| events.iter().any(|e| matches!(e, Event::PointerButton { .. })))
+        } else if job.frames.front().is_some_and(|events| presses(events))
             && self.automation.snapshots.get(&job.host).is_none_or(|snapshot| {
                 job.guards.iter().any(|(name, point)| snapshot.point(Point::Named(Named { handle: name.clone() })).ok() != Some(*point))
             })
@@ -733,6 +743,11 @@ impl PcbApp {
 
     /// The events one pass of `viewport` receives: an off-window release ahead of physical
     /// input after a cancellation, or the queued job's next frame after it.
+    ///
+    /// A button frame needs targets painted under the job's current authority. After a pass in
+    /// which a dialog opened, closed or switched, the host's snapshot keeps the dialog it was
+    /// painted under, so the frame waits for the settling paint; the next pass then checks the
+    /// job's targets against that paint and cancels through the release path if they moved.
     fn automation_events(&self, viewport_id: egui::ViewportId) -> (Vec<Event>, Vec<Event>) {
         let release = match self.automation.release {
             Some((host, button, modifiers)) if viewport_id == viewport(host) => off_window_release(button, modifiers),
@@ -742,6 +757,7 @@ impl PcbApp {
         if let Some(job) = &self.automation.job
             && viewport_id == viewport(job.host)
             && let Some(events) = job.frames.front()
+            && (!presses(events) || self.automation.snapshots.get(&job.host).is_some_and(|snapshot| snapshot.authority == job.authority))
         {
             frame.push(Event::ModifiersChanged(job.modifiers));
             frame.extend_from_slice(events);
@@ -767,6 +783,11 @@ impl PcbApp {
             self.automation.injected = Some((viewport_id, frame, false));
         }
     }
+}
+
+/// Whether a queued frame presses or releases a pointer button.
+fn presses(events: &[Event]) -> bool {
+    events.iter().any(|event| matches!(event, Event::PointerButton { .. }))
 }
 
 /// The events that end an injected gesture: restore the person's modifiers and, when a

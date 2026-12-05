@@ -1008,7 +1008,7 @@ fn documents_encoder_steps_large_net_lineage_incrementally_and_matches_serde() {
         assert_eq!(registry.records.len(), 2);
         let second_id = registry.records[1].id;
         let anchor = registry.records[0].primary.clone();
-        registry.records[0].lineage = (0..LINEAGE_LEN)
+        Arc::make_mut(&mut registry.records)[0].lineage = (0..LINEAGE_LEN)
             .map(|index| crate::nets::Lineage {
                 snapshot: crate::board::update::SourceCapture { capture_id: Uuid::from_u128(100 + index as u128), content_digest: "a".repeat(64) },
                 net: (index % 2 == 0).then_some(second_id),
