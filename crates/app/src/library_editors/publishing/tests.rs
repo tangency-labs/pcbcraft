@@ -858,6 +858,32 @@ fn an_uncertain_model_import_is_verified_by_importing_again() {
     assert!(!app.library_editors.publisher.busy());
 }
 
+/// "Review edits" in the close prompt verifies an uncertain 3D model import, which has no
+/// document to show, instead of closing the prompt with the recovery left unresolved.
+#[test]
+fn reviewing_edits_verifies_an_uncertain_model_import() {
+    use pcbcraft_engine::library::model_import;
+    let (mut app, temp) = fixture();
+    let ctx = Context::default();
+    let root = temp.path().join("workshop");
+    let manifest = pcbcraft_storage::library::publishing::read_manifest(&root).unwrap();
+    let destination = pcbcraft_storage::library::load(&root).unwrap();
+    let metadata = model_import::Metadata::parse(&box_metadata()).unwrap();
+    let prepared = model_import::prepare(BOX, &metadata, &destination, &manifest, 0, None, false).unwrap();
+    let generation = app.session.libraries().generation();
+    app.library_editors.publisher.recovery = Some(Request {
+        document: 0,
+        source: "workshop-source".into(),
+        path: root.to_str().unwrap().to_owned(),
+        generation,
+        prepared: Capture::Model(Arc::new(prepared)),
+    });
+    app.review_library_edits(&ctx, None);
+    finish(&mut app, &ctx);
+    assert_eq!(app.library_editors.notice.as_deref(), Some("Saved Box body to the library."));
+    assert!(app.library_editors.publisher.recovery.is_none());
+}
+
 /// Deliver a finished publisher result as the worker would, then handle it.
 #[allow(clippy::unwrap_used)]
 fn complete_with(app: &mut PcbApp, ctx: &Context, completion: Completion) {
