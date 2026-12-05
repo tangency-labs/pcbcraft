@@ -167,7 +167,11 @@ that is not dangling or a target past the marker limit. Removing marks
 (`marked: false`) has no dangling-end requirement, so a list can clear retained
 marks whose wire end has since been connected. A target
 already in the requested state, or listed twice, is left unchanged, and a list
-that changes nothing is a no-op. `schematic.check_no_connects` returns a read-only,
+that changes nothing is a no-op. This includes a marked pin whose placed
+appearance was removed or whose electrical type changed after it was marked:
+marking it again keeps the stored mark and its captured type, and
+`schematic.check_no_connects` keeps reporting the conflict. To capture the new
+type, remove the mark and add it again. `schematic.check_no_connects` returns a read-only,
 revision-qualified report even with `inspect:false`; its `markers`/`findings`
 arrays describe pins and `wire_markers`/`wire_findings` describe wire ends.
 Totals and truncation cover both. These markers record intent without changing

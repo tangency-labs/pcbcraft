@@ -139,6 +139,52 @@ fn one_bad_target_refuses_the_whole_list() {
     }
 }
 
+/// Open a project whose first part carries marks on pin 1, captured as an output, and on a
+/// terminal `OLD` with no placed appearance, as an older or edited project can hold them.
+fn retained_marks() -> (Session, Target) {
+    let (mut s, target, _) = placed(false);
+    mark(&mut s, &target, true);
+    let mut docs = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    let mut entry: Value = serde_json::from_slice(&docs["project.json"]).unwrap();
+    entry["components"][0]["no_connects"] = json!([{"terminal":"1","electrical_type":"output"},{"terminal":"OLD","electrical_type":"input"}]);
+    docs.insert("project.json".into(), serde_json::to_vec(&entry).unwrap());
+    s.open_snapshot(persistence::decode_documents(&docs).unwrap());
+    (s, target)
+}
+
+/// Marking a pin whose appearance is gone leaves its retained mark alone instead of refusing,
+/// so it does not refuse a whole list.
+#[test]
+fn marking_a_retained_mark_without_appearance_changes_nothing() {
+    let (mut s, target) = retained_marks();
+    let missing = Target { part: target.part.clone(), terminal: "OLD".into() };
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    s.apply(SET, &json!({"target":missing,"marked":true,"expected_revision":revision})).unwrap();
+    assert_eq!(s.revision(), revision);
+    let other = Target { part: target.part.clone(), terminal: "2".into() };
+    s.apply(SET, &json!({"targets":[missing, other],"marked":true,"expected_revision":revision})).unwrap();
+    let after = s.snapshot().unwrap();
+    let part = after.components.values().find(|part| part.id() == target.part).unwrap();
+    assert_eq!(part.no_connects.get("OLD"), Some(&ElectricalType::Input));
+    assert!(part.no_connects.contains_key("2"));
+    assert_eq!(after.no_connect_count(), before.no_connect_count() + 1);
+}
+
+/// Marking a pin whose type changed after it was marked keeps the captured type and makes no
+/// revision; the check keeps reporting the changed type.
+#[test]
+fn marking_a_retained_mark_with_a_changed_type_keeps_it() {
+    let (mut s, target) = retained_marks();
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    s.apply(SET, &json!({"target":target,"marked":true,"expected_revision":revision})).unwrap();
+    s.apply(SET, &json!({"targets":[target],"marked":true,"expected_revision":revision})).unwrap();
+    assert_eq!(s.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(s.snapshot().unwrap().check_no_connects(revision).markers[0].issues, vec!["no_connect_incompatible_terminal"]);
+}
+
 /// Split and packed codecs retain exact intent bytes and reject unsupported or malformed
 /// extensions. Existing documents without markers remain byte-identical through the codec.
 #[test]

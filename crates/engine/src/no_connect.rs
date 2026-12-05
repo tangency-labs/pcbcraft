@@ -284,13 +284,19 @@ fn name_target(error: CommandError, index: usize, value: &Value) -> CommandError
 
 impl Project {
     /// Set or clear one logical terminal's intent in this candidate, capturing the pin's current
-    /// effective electrical type when marking. Returns whether the candidate changed; a terminal
-    /// already in the requested state is unchanged. Marking needs a placed appearance and room
-    /// under the per-part and project marker limits; unmarking refuses only an unknown terminal
-    /// that carries no retained intent. Errors leave the candidate unchanged.
+    /// effective electrical type when marking. Returns whether the candidate changed. Marking a
+    /// terminal that already carries intent leaves it unchanged, even when its placed appearance
+    /// is gone or its type has changed since: the record keeps its captured type and the check
+    /// keeps reporting the conflict until the mark is removed and authored again. A new mark
+    /// needs a placed appearance and room under the per-part and project marker limits;
+    /// unmarking refuses only an unknown terminal that carries no retained intent. Errors leave
+    /// the candidate unchanged.
     fn mark_terminal(&mut self, target: &Target, marked: bool) -> Result<bool, CommandError> {
         let id = target.ordinal().ok_or_else(|| CommandError::InvalidParams("Invalid part identity.".into()))?;
         let part = self.components.get(&id).ok_or_else(|| CommandError::NotFound("Unknown part instance.".into()))?;
+        if marked && part.no_connects.contains_key(&target.terminal) {
+            return Ok(false);
+        }
         if !marked && !part.no_connects.contains_key(&target.terminal) && !part.definition.pins().iter().any(|pin| pin.number == target.terminal) {
             return Err(CommandError::NotFound("Unknown terminal.".into()));
         }

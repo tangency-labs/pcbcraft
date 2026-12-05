@@ -1373,7 +1373,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: no_connect::SET,
         title: "Set No Connect",
-        summary: "Set/remove intentional disconnection on logical pins or dangling wire ends. Give exactly one of target or targets; a targets list is all or nothing, one revision and one undo step, and a refusal names the offending targets[index]. Targets already in the requested state, including repeats, are left unchanged. Wiring remains unchanged; placed marks block new wires, while existing incompatible connections remain checkable conflicts. Undoable.",
+        summary: "Set/remove intentional disconnection on logical pins or dangling wire ends. Give exactly one of target or targets; a targets list is all or nothing, one revision and one undo step, and a refusal names the offending targets[index]. Targets already in the requested state, including repeats and marked pins whose appearance or type has since changed, are left unchanged. Wiring remains unchanged; placed marks block new wires, while existing incompatible connections remain checkable conflicts. Undoable.",
         params: &[
             EXPECTED_REVISION,
             Param {

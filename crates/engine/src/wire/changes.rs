@@ -89,7 +89,8 @@ fn lies_on(piece: &[Point], route: &[Point]) -> bool {
 /// reported. A new wire lying wholly on the old route of a changed wire counts as one of its
 /// pieces, not as created, so a T-join reports the split wire's old ID and the IDs that
 /// replaced it. Every new wire and every changed wire that still exists is reported with its
-/// current route; a changed wire keeping its ID is listed first in its own `into`.
+/// current route: a changed wire keeping its ID is listed first in its own `into` when new
+/// pieces lie on its old route, and in `changed` when none do.
 pub fn wire_changes(before: &Project, after: &Project) -> WireChanges {
     let routes = |project: &Project| -> BTreeMap<u64, _> {
         project.wires.iter().map(|wire| (wire.ordinal(), (wire.endpoints(), project.wire_path(wire)))).collect()
@@ -104,8 +105,9 @@ pub fn wire_changes(before: &Project, after: &Project) -> WireChanges {
         if kept.is_some_and(|(ends, path)| ends == endpoints && path == route) {
             continue;
         }
-        // New wires on the old route are its pieces. A wire keeping this ID is always among them,
-        // with its current route, even when healing extended it past the old route.
+        // New wires on the old route are its pieces. When there are any, a wire keeping this ID
+        // is listed with them, with its current route, even when healing extended it past the
+        // old route; otherwise it is reported in `changed`.
         let added: Vec<u64> = new
             .iter()
             .filter(|(candidate, (_, path))| !old.contains_key(candidate) && lies_on(path, route))
