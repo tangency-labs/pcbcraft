@@ -221,11 +221,12 @@ fn tidied(
     let board = project.board_view(target).ok_or_else(|| CommandError::NotFound("unknown board ID".into()))?;
     super::super::transform::require_unlocked_placements(project, ids.iter().map(|&id| project.board.placement(id)))?;
     let views: Vec<FootprintView<'_>> = board.footprints().collect();
-    let layers = board.layers();
+    // The resolved profile includes footprint-owned cutouts and outline paths, as DRC and
+    // fabrication see them; an invalid footprint profile falls back to the authored outline.
     let edges: Vec<(Point, Point)> = board
-        .drawings()
+        .profile_drawings()
+        .unwrap_or_else(|_| board.authored_outline())
         .into_iter()
-        .filter(|drawing| layers.iter().any(|layer| layer.id == drawing.layer && layer.purpose == super::super::setup::LayerPurpose::Outline))
         .flat_map(|drawing| {
             let closing = drawing.closed.then(|| drawing.points.last().copied().zip(drawing.points.first().copied())).flatten();
             drawing.points.windows(2).map(|pair| (pair[0], pair[1])).chain(closing).collect::<Vec<_>>()

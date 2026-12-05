@@ -144,6 +144,31 @@ fn board_edge_across_the_reference_moves_it_inside() {
     assert!(moved[1] >= -1_000_000, "inside the top edge: {moved:?}");
 }
 
+/// A footprint-owned board cutout counts as off the board, as DRC and fabrication treat it:
+/// the reference does not move into a cutout where it would otherwise go.
+#[test]
+fn footprint_cutouts_are_off_the_board() {
+    let (mut first, a, _) = crowded();
+    crate::board::drc::tests::outline_square(&mut first, -10, -10, 60);
+    tidy(&mut first, &[&a], None).unwrap();
+    let below = reference_box(&first, &a);
+    assert!(below[1] > 0, "without the cutout the reference goes below: {below:?}");
+
+    // `a` sits at the origin unturned, so its footprint coordinates are board coordinates.
+    let (mut session, a, _) = crowded();
+    crate::board::drc::tests::outline_square(&mut session, -10, -10, 60);
+    let ring = inflate(below, 100_000);
+    let mut project = session.project().unwrap().clone();
+    for definition in Arc::make_mut(&mut project.board).definitions.values_mut() {
+        Arc::make_mut(definition).outline_cutouts =
+            vec![[(ring[0], ring[1]), (ring[2], ring[1]), (ring[2], ring[3]), (ring[0], ring[3])].map(|(x_nm, y_nm)| Point { x_nm, y_nm }).to_vec()];
+    }
+    session.open_snapshot(Arc::new(project));
+    assert!(view(&session).profile_drawings().is_ok(), "the cutouts are a valid profile");
+    tidy(&mut session, &[&a], None).unwrap();
+    assert!(!overlaps(reference_box(&session, &a), ring), "the reference stays out of the cutout");
+}
+
 /// Unknown targets and stale revisions refuse the edit without touching the board.
 #[test]
 fn invalid_requests_change_nothing() {
