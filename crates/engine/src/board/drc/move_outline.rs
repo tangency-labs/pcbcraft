@@ -1,5 +1,7 @@
 //! Copper moves need edge and containment decisions, not the DRC ambiguity report.
-//! Enumerate authored edges once and union only closed boundaries that actually meet.
+//! Enumerate the profile's edges once and union only closed boundaries that actually meet.
+//! The profile is the one authoring checks: on a board whose footprints own outline paths, the
+//! authored drawings are resolved with those cutouts and segments before the edges are walked.
 use super::{BoardView, CommandError, Contour, Outline, OutlineEdge, Uuid, courtyard};
 use crate::board::{
     drawing::Drawing,
@@ -16,6 +18,14 @@ pub(in crate::board) struct MoveOutline {
     outline: Outline,
     layers: BTreeSet<Uuid>,
     legacy: Option<Drawing>,
+    // Footprint-owned paths are projected one per decision before the edge walk starts.
+    owned_layer: Option<Uuid>,
+    footprint: usize,
+    path: usize,
+    owned: Vec<Drawing>,
+    collected: bool,
+    // The resolved profile replaces the board's drawings only when a footprint owns a path.
+    profile: Option<Vec<Drawing>>,
     drawing: usize,
     point: usize,
     index: Index,
@@ -29,21 +39,62 @@ pub(in crate::board) struct MoveOutline {
 
 impl MoveOutline {
     pub(in crate::board) fn new(view: BoardView<'_>) -> Self {
+        // Footprint-owned paths are projected onto the first Board Outline layer, as in authoring.
+        let layers: Vec<Uuid> = view.layers().into_iter().filter(|l| l.purpose == LayerPurpose::Outline).map(|l| l.id).collect();
         Self {
-            layers: view.layers().into_iter().filter(|l| l.purpose == LayerPurpose::Outline).map(|l| l.id).collect(),
+            owned_layer: layers.first().copied(),
+            layers: layers.into_iter().collect(),
             legacy: view.legacy_outline_drawing(),
             ..Default::default()
         }
     }
 
-    /// At most sixteen edge, search-node, drawing or component decisions per unit.
+    /// Project one footprint-owned path, or pass one footprint that has none left. After the last
+    /// footprint, a board with such paths resolves the same profile as authoring in one decision:
+    /// the join and the cutout placement check are single calls into the geometry crate. A
+    /// profile that authoring cannot resolve refuses the move.
+    fn collect(&mut self, view: BoardView<'_>) -> Result<(), CommandError> {
+        let board = &view.project().board;
+        let Some(footprint) = board.footprints().get(self.footprint) else {
+            if !self.owned.is_empty() {
+                let mut profile = view.authored_outline();
+                view.resolve_profile(&mut profile, &self.owned).map_err(CommandError::InvalidParams)?;
+                self.owned = Vec::new();
+                self.profile = Some(profile);
+            }
+            self.collected = true;
+            return Ok(());
+        };
+        let path = self
+            .owned_layer
+            .zip(board.definition_for(footprint))
+            .and_then(|(layer, definition)| view.footprint_outline_path(layer, footprint, definition, self.path));
+        match path {
+            Some(path) => {
+                self.owned.push(path);
+                self.path += 1;
+            }
+            None => {
+                self.footprint += 1;
+                self.path = 0;
+            }
+        }
+        Ok(())
+    }
+
+    /// At most sixteen footprint-path, edge, search-node, drawing or component decisions per unit.
     pub(in crate::board) fn step(&mut self, view: BoardView<'_>) -> Result<Option<Outline>, CommandError> {
         for _ in 0..16 {
             #[cfg(test)]
             STEPS.set(STEPS.get() + 1);
-            let drawing = match &view.project().board.drawings {
-                Some(data) => data.items.get(self.drawing),
-                None => self.legacy.as_ref().filter(|_| self.drawing == 0),
+            if !self.collected {
+                self.collect(view)?;
+                continue;
+            }
+            let drawing = match (&self.profile, &view.project().board.drawings) {
+                (Some(profile), _) => profile.get(self.drawing),
+                (None, Some(data)) => data.items.get(self.drawing),
+                (None, None) => self.legacy.as_ref().filter(|_| self.drawing == 0),
             };
             let Some(drawing) = drawing else {
                 let next = self.outline.component.len();

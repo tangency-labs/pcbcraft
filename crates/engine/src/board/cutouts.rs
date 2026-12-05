@@ -1,13 +1,15 @@
 //! Footprint-owned openings projected into the Board Outline.
 
 use super::{
-    definition::MAX_OFFSET_NM,
+    Footprint,
+    definition::{FootprintDefinition, MAX_OFFSET_NM},
     drawing::{Drawing, MAX_POINTS, compatibility_id},
     setup::LayerPurpose,
     view::BoardView,
 };
 use crate::schematic::Point;
 use pcbcraft_geometry::substrate::{self, BoardPoint, OutlinePath};
+use uuid::Uuid;
 
 const MAX_CUTOUTS: usize = 16;
 
@@ -60,26 +62,35 @@ impl BoardView<'_> {
             let definition = project.board.definition_for(footprint);
             layer.into_iter().flat_map(move |layer| {
                 definition.into_iter().flat_map(move |definition| {
-                    definition
-                        .outline_cutouts
-                        .iter()
-                        .map(|ring| (ring, true))
-                        .chain(definition.outline_segments.iter().map(|line| (line, false)))
-                        .enumerate()
-                        .map(move |(index, (points, closed))| Drawing {
-                            id: compatibility_id(
-                                self.target.board,
-                                format!("pcbcraft:footprint-outline:1:{}:{closed}:{index}", footprint.id).as_bytes(),
-                            ),
-                            layer,
-                            points: points.iter().map(|&point| footprint.point(point)).collect(),
-                            closed,
-                            filled: false,
-                            stroke_nm: None,
-                            text: None,
-                        })
+                    let paths = definition.outline_cutouts.len() + definition.outline_segments.len();
+                    (0..paths).filter_map(move |index| self.footprint_outline_path(layer, footprint, definition, index))
                 })
             })
+        })
+    }
+
+    /// One footprint-owned Board Outline path at the current placement, so a stepped caller can
+    /// project a single path per unit. `index` counts the definition's cutouts first and then
+    /// its open segments, the order [`Self::footprint_outline`] yields.
+    pub(super) fn footprint_outline_path(
+        self,
+        layer: Uuid,
+        footprint: &Footprint,
+        definition: &FootprintDefinition,
+        index: usize,
+    ) -> Option<Drawing> {
+        let (points, closed) = match definition.outline_cutouts.get(index) {
+            Some(ring) => (ring, true),
+            None => (definition.outline_segments.get(index - definition.outline_cutouts.len())?, false),
+        };
+        Some(Drawing {
+            id: compatibility_id(self.target.board, format!("pcbcraft:footprint-outline:1:{}:{closed}:{index}", footprint.id).as_bytes()),
+            layer,
+            points: points.iter().map(|&point| footprint.point(point)).collect(),
+            closed,
+            filled: false,
+            stroke_nm: None,
+            text: None,
         })
     }
 

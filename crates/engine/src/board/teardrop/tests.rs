@@ -2076,4 +2076,61 @@ mod regeneration {
         assert_eq!(session.revision(), revision);
         assert_eq!((session.undo.len(), session.redo.len()), history);
     }
+
+    /// A footprint-owned cutout belongs to the profile a move is checked against. Moving the via
+    /// and its track into the opening is refused with authoring's own decision by the stepped job
+    /// and by apply, leaving the snapshot, revision and history unchanged. A move clear of the
+    /// opening still publishes.
+    #[test]
+    fn move_into_footprint_cutout_is_refused_like_authoring() {
+        use crate::board::{definition::USER_ARTWORK_FORMAT, geometry::Contour};
+        use std::sync::Arc;
+
+        let (mut session, intent) = checked_site();
+        let mut project = session.project().unwrap().clone();
+        let board = Arc::make_mut(&mut project.board);
+        let key = board.footprints()[0].key().unwrap();
+        let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+        definition.format = USER_ARTWORK_FORMAT.to_owned();
+        // A 4 mm square opening, 18 mm from the footprint origin and clear of every pad.
+        definition.outline_cutouts =
+            vec![vec![point(4_000_000, 16_000_000), point(8_000_000, 16_000_000), point(8_000_000, 20_000_000), point(4_000_000, 20_000_000)]];
+        session.open_snapshot(Arc::new(project));
+
+        let board = view(&session);
+        let cutouts: Vec<_> = board.footprint_outline().collect();
+        assert!(!cutouts.is_empty() && cutouts.iter().all(|cutout| cutout.closed));
+        board.profile_drawings().unwrap();
+        let via = board.vias()[0].at;
+        let ring = &cutouts[0].points;
+        let middle = |of: fn(&Point) -> i64| (ring.iter().map(of).min().unwrap() + ring.iter().map(of).max().unwrap()) / 2;
+        let (dx, dy) = (middle(|p| p.x_nm) - via.x_nm, middle(|p| p.y_nm) - via.y_nm);
+        let core = intent.derive(board).unwrap().vertices.map(|p| point(p.x_nm + dx, p.y_nm + dy));
+        let block = super::super::command::check_edge(board, &board.outline_edges(), &Contour::quadrilateral(core), None).unwrap().unwrap();
+        assert_eq!(block.rule, super::super::edit::Rule::OutsideBoardOutline);
+        assert_eq!(block.other_object, cutouts[0].id.to_string());
+        let expected = format!(
+            "teardrop {} blocked by {:?} at {} (gap {} nm; required {} nm)",
+            intent.id, block.rule, block.other_object, block.actual_nm, block.required_nm
+        );
+
+        let before = session.snapshot().unwrap();
+        let revision = session.revision();
+        let history = (session.undo.len(), session.redo.len());
+        let into = json!({"tracks":[intent.track],"vias":[intent.via],"dx_nm":dx,"dy_nm":dy,"expected_revision":revision});
+        let mut job = session.prepare_copper_edit(MOVE_TRACKS, &into).unwrap();
+        while !job.step(1) {}
+        assert!(matches!(job.take_result(), Err(CommandError::InvalidParams(message)) if message == expected));
+        drop(job);
+        assert!(matches!(session.apply(MOVE_TRACKS, &into), Err(CommandError::InvalidParams(message)) if message == expected));
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        assert_eq!(session.revision(), revision);
+        assert_eq!((session.undo.len(), session.redo.len()), history);
+
+        let (dx, dy) = (400_000, 200_000);
+        session.apply(MOVE_TRACKS, &json!({"tracks":[intent.track],"vias":[intent.via],"dx_nm":dx,"dy_nm":dy,"expected_revision":revision})).unwrap();
+        assert_eq!(session.revision(), revision + 1);
+        assert_eq!(view(&session).vias()[0].at, point(via.x_nm + dx, via.y_nm + dy));
+        assert_eq!(view(&session).teardrops(), &[Record::from(intent)]);
+    }
 }
