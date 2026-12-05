@@ -798,3 +798,27 @@ fn a_sheet_pin_context_menu_moves_the_pin() {
     h.run();
     assert_eq!(h.state().session.project().unwrap().endpoint_position(end), Some(Point { x_nm: 16 * grid, y_nm: 8 * grid }));
 }
+
+/// A drag that starts on a hierarchical label moves it, as a net label: no M key, and the
+/// release places it where the pointer is, keeping the grab offset.
+#[test]
+fn dragging_a_hierarchical_label_moves_it_without_m() {
+    let grid = pcbcraft_engine::schematic::GRID_NM;
+    let mut h = hierarchy_harness(1400.);
+    let revision = h.state().session.revision();
+    h.state_mut().run(engine::ADD_LABEL, &json!({"name":"Fan Power","direction":"output","x_nm":0,"y_nm":0,"expected_revision":revision}));
+    h.run();
+    let label = h.state().session.project().unwrap().hierarchical_labels()[0].id;
+    let text = screen(&h, Point { x_nm: 3 * grid, y_nm: 0 });
+    let to = screen(&h, Point { x_nm: 7 * grid, y_nm: 4 * grid });
+    h.drag_at(text);
+    h.run();
+    h.hover_at(to);
+    h.run();
+    h.drop_at(to);
+    h.run();
+    assert!(h.state().views.active.schematic.tool.is_none());
+    let moved = &h.state().session.project().unwrap().hierarchical_labels()[0];
+    assert_eq!((moved.id, moved.at), (label, Point { x_nm: 4 * grid, y_nm: 4 * grid }));
+    assert_eq!(h.state().views.active.schematic.selected_hierarchy, Some((crate::hierarchy::Kind::Label, label)));
+}
