@@ -137,29 +137,9 @@ editor's commands and share the undo history with your own. See [AI assistants a
 An authored edit belongs in the engine, and the GUI calls it through the same command path MCP
 uses, so a person and an agent edit one project model.
 
-```mermaid
-flowchart TD
-  desktop["pcbcraft<br/>desktop app"] --> app
-  web["pcbcraft-web<br/>browser app"] --> app
-  web --> engine
-  cli["pcbcraft-cli"] --> mcp
-  cli --> storage
-  cli --> engine
-  app["app<br/>UI composition, canvas tools"] --> chrome
-  app --> mcp
-  app --> agents["craft-agents<br/>Assistant agents"]
-  app --> storage
-  app --> solid["board-solid<br/>board geometry, STEP writer"]
-  app --> engine
-  mcp["mcp<br/>tool discovery, dispatch"] --> control["craft-control<br/>local transport"]
-  mcp --> engine
-  storage["storage<br/>folder and archive I/O"] --> engine
-  solid --> geometry
-  engine["engine<br/>project model, commands, undo"] --> geometry["geometry"]
-  engine --> kicad["kicad<br/>KiCad file reader"]
-  engine --> units["units"]
-  chrome["chrome<br/>presentation primitives"] --> units
-```
+<p align="center">
+  <img src="docs/media/readme/architecture.svg" width="100%" alt="PCBCraft crates: the desktop, web and CLI launchers feed the app and mcp crates, which send commands to the engine; storage, geometry, units and kicad sit around the engine">
+</p>
 
 | Crate | Role |
 | --- | --- |
