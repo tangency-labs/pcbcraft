@@ -857,3 +857,111 @@ fn an_uncertain_model_import_is_verified_by_importing_again() {
     assert!(error.unwrap_err().to_string().contains("Verify the previous uncertain publication"));
     assert!(!app.library_editors.publisher.busy());
 }
+
+/// Deliver a finished publisher result as the worker would, then handle it.
+#[allow(clippy::unwrap_used)]
+fn complete_with(app: &mut PcbApp, ctx: &Context, completion: Completion) {
+    let (send, receive) = mpsc::sync_channel(1);
+    app.library_editors.publisher.pending = Some(receive);
+    send.send(Event::Finished(Ok(completion))).unwrap();
+    app.poll_library_publication(ctx);
+}
+
+/// The Parts Library ribbon offers Import 3D model… while a writable library exists. A picked
+/// STEP file opens a form that names the destination library and the record metadata; Import
+/// stays disabled until the licence and redistribution are stated, then runs the
+/// `app.library_import_model` path, and the library's item list shows the model.
+#[test]
+fn gui_import_3d_model_from_a_picked_file_lists_the_model() {
+    use egui_kittest::{
+        Harness,
+        kittest::{NodeT, Queryable},
+    };
+    let (mut app, temp) = fixture();
+    let step = temp.path().join("box.step");
+    std::fs::write(&step, BOX).unwrap();
+    let ctx = Context::default();
+    let view = app.views.active.id();
+    app.run_window_command(&ctx, "app.library_browse", &json!({"view":view.0,"source":"workshop-source","type":0})).unwrap();
+    let mut h = Harness::builder().with_size(egui::vec2(1500., 900.)).with_max_steps(64).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    assert!(!h.get_by_label("Import 3D model…").accesskit_node().is_disabled());
+    let ctx = h.ctx.clone();
+    complete_with(h.state_mut(), &ctx, Completion::ModelPicked(step.clone()));
+    h.run();
+    h.get_by_label("Import 3D model");
+    assert_eq!(h.get_by_role_and_label(egui::Role::TextInput, "Name").value().as_deref(), Some("box"));
+    assert!(h.get_by_role_and_label(egui::Role::Button, "Import").accesskit_node().is_disabled());
+    h.get_by_role_and_label(egui::Role::TextInput, "License").click();
+    h.run();
+    h.get_by_role_and_label(egui::Role::TextInput, "License").type_text("CC0-1.0");
+    h.run();
+    crate::tests::click(&mut h, "Redistribution");
+    crate::tests::click(&mut h, "Allowed");
+    assert!(!h.get_by_role_and_label(egui::Role::Button, "Import").accesskit_node().is_disabled());
+    crate::tests::click(&mut h, "Import");
+    finish(h.state_mut(), &ctx);
+    h.run();
+    assert_eq!(h.state().library_editors.notice.as_deref(), Some("Saved box to the library."));
+    assert!(matches!(h.state().dialog, Dialog::None));
+    let record = std::fs::read_to_string(temp.path().join("workshop/models/box-r1.json")).unwrap();
+    assert!(record.contains("CC0-1.0") && record.contains("\"allowed\"") && record.contains("box.step"), "{record}");
+    assert!(!record.contains(temp.path().to_str().unwrap()), "the record never stores the host path: {record}");
+    h.get_by_label("3D model workshop/box r1");
+}
+
+/// A refused import keeps the form open with the reason, and Cancel closes it without writing.
+#[test]
+fn gui_import_3d_model_shows_refusals_in_the_form() {
+    use egui_kittest::{Harness, kittest::Queryable};
+    let (mut app, temp) = fixture();
+    let step = temp.path().join("box.step");
+    std::fs::write(&step, BOX).unwrap();
+    let ctx = Context::default();
+    complete_with(&mut app, &ctx, Completion::ModelPicked(step));
+    let mut h = Harness::builder().with_size(egui::vec2(1500., 900.)).with_max_steps(64).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    h.get_by_role_and_label(egui::Role::TextInput, "License").click();
+    h.run();
+    h.get_by_role_and_label(egui::Role::TextInput, "License").type_text("CC0-1.0");
+    h.run();
+    crate::tests::click(&mut h, "Redistribution");
+    crate::tests::click(&mut h, "Unknown");
+    // A second operation is running, so the shared command refuses before any worker starts.
+    let (_send, receive) = mpsc::sync_channel(1);
+    h.state_mut().library_editors.publisher.pending = Some(receive);
+    crate::tests::click(&mut h, "Import");
+    h.get_by_label("Finish the current library operation first.");
+    h.state_mut().library_editors.publisher.pending = None;
+    crate::tests::click(&mut h, "Cancel");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(!temp.path().join("workshop/models").exists());
+}
+
+/// With no writable library registered there is nowhere to import to, so the tool is disabled.
+#[test]
+fn import_3d_model_needs_a_writable_library() {
+    use egui_kittest::{
+        Harness,
+        kittest::{NodeT, Queryable},
+    };
+    let (mut app, _temp) = fixture();
+    app.library_sources.registered.clear();
+    let mut h = Harness::builder().with_size(egui::vec2(1500., 900.)).with_max_steps(64).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    assert!(h.get_by_label("Import 3D model…").accesskit_node().is_disabled());
+}
+
+/// The live editor's MCP command list offers `app.library_import_model` with the shared
+/// metadata schema, and not the headless-only inline preparation.
+#[test]
+fn live_mcp_lists_the_model_import_with_its_metadata_schema() {
+    let (mut app, _temp) = fixture();
+    let ctx = Context::default();
+    let request = json!({"method":"engine.commands"});
+    let list = pcbcraft_mcp::live::call_editor(&mut crate::live_control::LiveEditor { app: &mut app, ctx: &ctx }, &request).unwrap();
+    let commands = list.as_array().unwrap();
+    let import = commands.iter().find(|entry| entry["id"] == "app.library_import_model").expect("listed");
+    assert_eq!(import["params"]["properties"]["metadata"]["required"], json!(["name", "license", "redistribution", "source"]), "{import}");
+    assert!(!commands.iter().any(|entry| entry["id"] == sources::PREPARE_MODEL_IMPORT));
+}
