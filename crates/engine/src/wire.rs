@@ -396,6 +396,8 @@ fn bounds(points: impl IntoIterator<Item = Point>) -> Option<(Point, Point)> {
 impl Session {
     /// Commit one complete route, including its free points, as one revision and undo step.
     /// Interior wire targets split only on commit; overlaps heal in the same candidate.
+    /// Stationary pins lying on the new route connect to it, as a part placed on a wire does.
+    /// Two targets at one point without bends join directly (see `join_coincident`).
     /// All geometry and endpoint checks precede adoption, so a rejected draft changes nothing.
     pub(crate) fn draw_wire(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
@@ -412,10 +414,15 @@ impl Session {
         let [Some(from), Some(to)] = positions else {
             return Err(CommandError::NotFound("wire endpoint does not exist".to_owned()));
         };
+        let bends = parse_bends(&params["bends"]).ok_or_else(|| CommandError::InvalidParams("invalid wire bends".to_owned()))?;
+        if from == to && bends.is_empty() {
+            let candidate = Self::join_coincident(project, self.revision(), anchors, auto_heal(params))?;
+            self.change(candidate)?;
+            return Ok(());
+        }
         if from == to {
             return Err(CommandError::InvalidParams("a wire needs distinct endpoint positions".to_owned()));
         }
-        let bends = parse_bends(&params["bends"]).ok_or_else(|| CommandError::InvalidParams("invalid wire bends".to_owned()))?;
         let path: Vec<_> = std::iter::once(from).chain(bends.iter().copied()).chain(std::iter::once(to)).collect();
         if path.windows(2).any(|pair| pair[0] == pair[1] || (pair[0].x_nm != pair[1].x_nm && pair[0].y_nm != pair[1].y_nm)) {
             return Err(CommandError::InvalidParams("wire legs must be nonzero and horizontal or vertical".to_owned()));
@@ -429,9 +436,34 @@ impl Session {
             _ => [edit.resolve(anchors[0])?, edit.resolve(anchors[1])?],
         };
         edit.draw(endpoints, &path)?;
+        edit.connect_drawn_pins()?;
         let candidate = edit.finish(auto_heal(params))?;
         self.change(candidate)?;
         Ok(())
+    }
+
+    /// Join two targets at one point, the zero-length case of drawing a wire: two touching
+    /// pins gain a zero-length wire, and a pin or junction merges with a wire end or wire
+    /// point under it. Free points, labels and sheet pins still need a wire with distinct
+    /// endpoint positions, and targets already on one net are refused.
+    fn join_coincident(project: &Project, revision: u64, anchors: [Anchor; 2], auto_heal: bool) -> Result<Project, CommandError> {
+        if anchors.iter().any(|anchor| matches!(anchor, Anchor::Free(_))) {
+            return Err(CommandError::InvalidParams("a wire needs distinct endpoint positions".to_owned()));
+        }
+        let mut edit = heal::Edit::new(project, revision);
+        let ends = [edit.resolve(anchors[0])?, edit.resolve(anchors[1])?];
+        if ends[0] == ends[1] || edit.joined(ends[0], ends[1]) {
+            return Err(CommandError::InvalidParams("these endpoints are already connected".to_owned()));
+        }
+        let at = edit.project.endpoint_position(ends[0]).ok_or_else(|| CommandError::NotFound("wire endpoint does not exist".to_owned()))?;
+        match ends {
+            [WireEndpoint::Terminal(_), WireEndpoint::Terminal(_)] => edit.link_pins(ends[0], ends[1], at)?,
+            [WireEndpoint::Junction(_), _] | [_, WireEndpoint::Junction(_)] => {
+                edit.merge(ends[0], ends[1])?;
+            }
+            _ => return Err(CommandError::InvalidParams("a wire needs distinct endpoint positions".to_owned())),
+        }
+        edit.finish(auto_heal)
     }
 
     /// Slice one wire at a point on its drawn route into two wires joined by a new junction there.
@@ -701,6 +733,21 @@ mod tests {
         assert_eq!(session.inspect(), before);
     }
 
+    /// Add a straight free wire as an older file can hold it: running over a pin without the
+    /// contact that drawing it now makes.
+    fn legacy_wire(session: &mut Session, from: Value, to: Value) {
+        let [from, to] = [from, to].map(|point| serde_json::from_value::<Point>(point).unwrap());
+        let mut project = session.project().unwrap().clone();
+        let first = session.next_object_id().unwrap();
+        let sheet = project.sheet_mut();
+        Arc::make_mut(&mut sheet.junctions).extend([(first, from), (first + 1, to)]);
+        let endpoints = [WireEndpoint::Junction(first), WireEndpoint::Junction(first + 1)];
+        Arc::make_mut(&mut sheet.wires).push(Wire { ordinal: first + 2, endpoints, bends: Some(Vec::new()) });
+        sheet.connectivity = Arc::default();
+        project.numeric_id_high_water = Some(first + 2);
+        session.change(project).unwrap();
+    }
+
     /// Place a connector turned half a turn beside a resistor, as in a supply input.
     fn connector_and_resistor() -> Session {
         let mut session = empty();
@@ -767,8 +814,8 @@ mod tests {
     #[test]
     fn a_pin_boxed_in_by_another_net_is_refused() {
         let mut session = connector_and_resistor();
-        draw(&mut session, point(11, 0), point(13, 0), json!([]));
-        draw(&mut session, point(12, -1), point(12, 1), json!([]));
+        legacy_wire(&mut session, point(11, 0), point(13, 0));
+        legacy_wire(&mut session, point(12, -1), point(12, 1));
         let before = session.inspect();
         assert!(matches!(connect(&mut session, ("symbol-3", "1"), ("symbol-2", "1")), Err(CommandError::Unavailable(_))));
         assert_eq!(session.inspect(), before);
@@ -779,8 +826,8 @@ mod tests {
     #[test]
     fn a_wire_reaching_in_from_far_away_still_boxes_a_pin_in() {
         let mut session = connector_and_resistor();
-        draw(&mut session, point(11, 0), point(13, 0), json!([]));
-        draw(&mut session, point(12, -200), point(12, 200), json!([]));
+        legacy_wire(&mut session, point(11, 0), point(13, 0));
+        legacy_wire(&mut session, point(12, -200), point(12, 200));
         let before = session.inspect();
         assert!(matches!(connect(&mut session, ("symbol-3", "1"), ("symbol-2", "1")), Err(CommandError::Unavailable(_))));
         assert_eq!(session.inspect(), before);

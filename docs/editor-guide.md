@@ -421,7 +421,13 @@ every wire at that junction to the target, using its exact position even on a di
 A segment target creates a branch automatically. Ambiguous contacts are refused.
 Moving or placing a part onto a wire connects its touching pins; placing a two-pin part
 across one straight run removes the span between its pins, inserting it without a short.
+Drawing a wire through a placed pin connects that pin too, splitting the new wire there, so
+the result does not depend on which came first. Pin ends that merely touch stay apart until
+joined; a zero-length wire joins them, as KiCad import does, and moving a part away with
+**disconnect** removes that contact.
 Moving a whole wire onto a part also connects an exactly touching endpoint to its pin.
+`schematic.draw_wire` with both ends at one point and no bends joins two touching pins, or a
+pin and the wire end or wire point under it, and reports when they are already connected.
 Drags move by the grid's snapped travel, so an off-grid wire retains its offset until attached. Release to commit one undoable edit;
 **Esc**, releasing outside the sheet, or an edit made meanwhile cancels it. Multi-item
 selections and explicit **Select Wire** selections still move whole routes. Agents use `schematic.move_wire_segment`,

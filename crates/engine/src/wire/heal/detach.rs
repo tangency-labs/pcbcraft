@@ -66,7 +66,8 @@ impl Edit {
 
 impl Project {
     /// Partition electrical contacts at a validated selection boundary without moving geometry.
-    /// Each cut creates one free junction shared by the wires on its detached side. Moving
+    /// Each cut creates one free junction shared by the wires on its detached side. A cut
+    /// zero-length contact between touching pins is removed unless other wires meet there. Moving
     /// junctions keep their IDs (and attached intent); stationary routes retain their exact paths.
     /// The ordinary edit allocator bounds new IDs, and failure discards the entire candidate.
     pub(crate) fn detached_selection(&self, items: &crate::selection::Selection, revision: u64) -> Result<Project, CommandError> {
@@ -96,16 +97,40 @@ impl Project {
                 cuts.insert(end, (!moving_owner, edit.free(at)?));
             }
         }
+        let mut contacts = Vec::new();
         for (index, wire) in self.wires.iter().enumerate() {
             let moving = items.wires.contains(&wire.id());
             let endpoints =
                 wire.endpoints.map(|end| cuts.get(&end).filter(|(cut_moving, _)| *cut_moving == moving).map_or(end, |(_, replacement)| *replacement));
             if endpoints != wire.endpoints {
                 let path = self.wire_path(wire);
+                if path.len() < 2 {
+                    contacts.push((wire.ordinal, endpoints));
+                    continue;
+                }
                 let next = &mut Arc::make_mut(&mut edit.project.sheet_mut().wires)[index];
                 next.bends = Some(super::super::interior(&path)?);
                 next.endpoints = endpoints;
             }
+        }
+        // A zero-length contact between touching pins goes with the pin that leaves it. When
+        // other wires also met there, it stays as their link to the pin that remains.
+        for (ordinal, endpoints) in &contacts {
+            let shared = endpoints
+                .iter()
+                .filter(|end| cuts.values().any(|(_, cut)| cut == *end))
+                .any(|end| edit.project.wires.iter().any(|other| other.ordinal != *ordinal && other.endpoints.contains(end)));
+            let wires = Arc::make_mut(&mut edit.project.sheet_mut().wires);
+            if shared {
+                if let Some(wire) = wires.iter_mut().find(|wire| wire.ordinal == *ordinal) {
+                    wire.endpoints = *endpoints;
+                }
+            } else {
+                wires.retain(|wire| wire.ordinal != *ordinal);
+            }
+        }
+        if !contacts.is_empty() {
+            edit.project.prune_junctions();
         }
         edit.project.sheet_mut().connectivity = Arc::default();
         Ok(edit.project)
