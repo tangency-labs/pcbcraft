@@ -2604,7 +2604,7 @@ mod copper_tests {
             })
             .unwrap();
         assert_eq!(result["result"]["pair_change"]["changed"], true);
-        assert_eq!(*authority.0.lock().unwrap(), RequestDecision::Pending);
+        assert_eq!(*authority.decision.lock().unwrap(), RequestDecision::Pending);
 
         let (cancelled, reply, authority) = request(&app, make_body(nets::CREATE_PAIR, revision, false));
         app.start_remote_pair(&ctx, cancelled, false);
@@ -2615,7 +2615,7 @@ mod copper_tests {
             })
             .unwrap();
         assert_eq!(result["code"], "cancelled");
-        assert_eq!(*authority.0.lock().unwrap(), RequestDecision::Cancelled);
+        assert_eq!(*authority.decision.lock().unwrap(), RequestDecision::Cancelled);
         assert_eq!(app.session.revision(), revision);
         assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
         app.session.apply("edit.redo", &Value::Null).unwrap();
@@ -2634,7 +2634,7 @@ mod copper_tests {
             .unwrap();
         assert_eq!(result["result"]["revision"], revision + 1);
         authority.cancel();
-        assert_eq!(*authority.0.lock().unwrap(), RequestDecision::Committing);
+        assert_eq!(*authority.decision.lock().unwrap(), RequestDecision::Committing);
         let after = app.session.snapshot().unwrap();
         assert_eq!(after.differential_pairs()[0].id, id);
 
@@ -2647,7 +2647,7 @@ mod copper_tests {
             })
             .unwrap();
         assert_eq!(result["result"]["revision"], revision + 1);
-        assert_eq!(*authority.0.lock().unwrap(), RequestDecision::Pending);
+        assert_eq!(*authority.decision.lock().unwrap(), RequestDecision::Pending);
         assert!(Arc::ptr_eq(&after, &app.session.snapshot().unwrap()));
         app.session.apply("edit.undo", &Value::Null).unwrap();
         assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
