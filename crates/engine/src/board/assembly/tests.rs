@@ -219,6 +219,25 @@ fn named_fields_get_columns_and_cells_are_escaped() {
     assert_eq!(lines(&grouped).len(), 5, "R1, R2 and R3 differ in their fields: {grouped}");
 }
 
+/// A custom field named like a fixed column gets its own header, as in the component table.
+#[test]
+fn custom_fields_named_like_fixed_columns_keep_distinct_headers() {
+    let mut f = valued();
+    let r1 = f.symbols[2].clone();
+    metadata(
+        &mut f.s,
+        &r1,
+        json!({"8d1e3a2c-0000-4000-8000-000000000004":{"name":"mpn","value":"custom"},
+            "8d1e3a2c-0000-4000-8000-000000000005":{"name":"Quantity","value":"2"}}),
+        &[],
+    );
+    let report = export(&mut f.s).unwrap();
+    assert_eq!(
+        lines(&file(&report, "-BOM.csv"))[0],
+        "Reference,Value,Footprint,Manufacturer,MPN,Datasheet,Description,mpn (custom field),Quantity (custom field),DNP,Component ID,Quantity"
+    );
+}
+
 /// DNP keeps a part in the BOM, marked, but out of the grouped count and the placement file.
 /// The BOM and position-file exclusions each affect only their own file, and a part kept off
 /// the board appears in neither.

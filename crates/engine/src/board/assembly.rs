@@ -123,8 +123,8 @@ struct Tables<'a> {
     origin: Resolved,
     /// Parts that belong on the board, in natural reference order.
     parts: Vec<&'a PartInstance>,
-    /// Custom field columns: lower-case name to the header spelling first seen.
-    custom: BTreeMap<String, &'a str>,
+    /// Custom field columns: lower-case name to its header, the spelling first seen.
+    custom: BTreeMap<String, String>,
     /// Each part's placement; board-only placements have no part.
     placed: BTreeMap<u64, &'a Footprint>,
     /// Each part's package name: its package choice's definition, else a legacy placement's.
@@ -138,8 +138,8 @@ impl<'a> Tables<'a> {
         let mut custom = BTreeMap::new();
         for part in parts.iter().filter(|part| !part.metadata.attributes.exclude_from_bom) {
             for (id, field) in &part.metadata.fields {
-                if !ORDERING.contains(&id.as_str()) && !NAMED.iter().any(|(named, _)| named == id) {
-                    custom.entry(field.name.to_lowercase()).or_insert(field.name.as_str());
+                if is_custom(id) {
+                    custom.entry(field.name.to_lowercase()).or_insert_with(|| custom_header(&field.name));
                 }
             }
         }
@@ -181,8 +181,7 @@ impl<'a> Tables<'a> {
             part.metadata
                 .fields
                 .iter()
-                .filter(|(id, _)| !ORDERING.contains(&id.as_str()) && !NAMED.iter().any(|(named, _)| named == id))
-                .find(|(_, field)| field.name.to_lowercase() == *name)
+                .find(|(id, field)| is_custom(id) && field.name.to_lowercase() == *name)
                 .map_or(String::new(), |(_, field)| field.value.clone())
         }));
         Part { part, cells }
@@ -193,7 +192,10 @@ impl<'a> Tables<'a> {
     }
 
     fn columns(&self) -> impl Iterator<Item = &str> {
-        ["Value", "Footprint", "Manufacturer", "MPN"].into_iter().chain(NAMED.iter().map(|(_, header)| *header)).chain(self.custom.values().copied())
+        ["Value", "Footprint", "Manufacturer", "MPN"]
+            .into_iter()
+            .chain(NAMED.iter().map(|(_, header)| *header))
+            .chain(self.custom.values().map(String::as_str))
     }
 
     fn bom(&self, parts: &[Part]) -> String {
@@ -262,6 +264,20 @@ impl<'a> Tables<'a> {
             });
         csv(std::iter::once(header).chain(rows))
     }
+}
+
+/// Whether a field ID is a custom field rather than one with a fixed column.
+fn is_custom(id: &str) -> bool {
+    !ORDERING.contains(&id) && !NAMED.iter().any(|(named, _)| *named == id)
+}
+
+/// Every fixed column header of the three files.
+const FIXED: [&str; 11] =
+    ["Reference", "References", "Value", "Footprint", "Manufacturer", "MPN", "Datasheet", "Description", "DNP", "Component ID", "Quantity"];
+
+/// A custom field's column header, marked as in the component table when a fixed column has its name.
+fn custom_header(name: &str) -> String {
+    if FIXED.iter().any(|fixed| fixed.eq_ignore_ascii_case(name)) { format!("{name} (custom field)") } else { name.to_owned() }
 }
 
 fn csv(lines: impl Iterator<Item = String>) -> String {
