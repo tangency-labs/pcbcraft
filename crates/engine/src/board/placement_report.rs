@@ -12,7 +12,10 @@ use super::{
 use crate::schematic::Point;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::ControlFlow,
+};
 
 pub const PLACEMENT_REPORT: &str = "pcb.placement_report";
 
@@ -146,8 +149,10 @@ pub fn segments_cross(a: (Point, Point), b: (Point, Point)) -> bool {
 /// Call `visit(i, j)` with `i < j` once for every crossing pair, in sweep order, without
 /// storing the pairs. A sweep over X keeps only segments whose X range still reaches the
 /// current one and tests a pair exactly once its bounding boxes overlap, so the cost is
-/// O(n log n) plus the overlapping-box pairs, not a test of every pair.
-pub fn for_each_crossing(segments: &[(Point, Point)], mut visit: impl FnMut(usize, usize)) {
+/// O(n log n) plus the overlapping-box pairs, not a test of every pair. When `visit`
+/// returns `Break`, the sweep stops at once, tests no further pair and returns `Break`;
+/// otherwise every crossing is visited and it returns `Continue`.
+pub fn for_each_crossing(segments: &[(Point, Point)], mut visit: impl FnMut(usize, usize) -> ControlFlow<()>) -> ControlFlow<()> {
     let bounds = |(a, b): (Point, Point)| (a.x_nm.min(b.x_nm), a.x_nm.max(b.x_nm), a.y_nm.min(b.y_nm), a.y_nm.max(b.y_nm));
     let mut order: Vec<usize> = (0..segments.len()).collect();
     order.sort_by_key(|&index| (bounds(segments[index]).0, index));
@@ -158,11 +163,12 @@ pub fn for_each_crossing(segments: &[(Point, Point)], mut visit: impl FnMut(usiz
         for &other in &active {
             let (_, _, other_min_y, other_max_y) = bounds(segments[other]);
             if other_max_y >= min_y && other_min_y <= max_y && segments_cross(segments[other], segments[index]) {
-                visit(other.min(index), other.max(index));
+                visit(other.min(index), other.max(index))?;
             }
         }
         active.push(index);
     }
+    ControlFlow::Continue(())
 }
 
 /// Most distinct net pairs a report may count crossings for; past it the report is refused
@@ -219,13 +225,11 @@ impl BoardView<'_> {
         }
         let mut pairs = BTreeMap::<(usize, usize), usize>::new();
         let mut crossings = 0_usize;
-        let mut over_budget = false;
-        for_each_crossing(&segments, |left, right| {
+        let sweep = for_each_crossing(&segments, |left, right| {
             let (a, b) = (lines[left].net, lines[right].net);
             let key = (a.min(b), a.max(b));
             if !pairs.contains_key(&key) && pairs.len() >= MAX_CROSSING_NET_PAIRS {
-                over_budget = true;
-                return;
+                return ControlFlow::Break(());
             }
             *pairs.entry(key).or_default() += 1;
             crossings += 1;
@@ -233,8 +237,9 @@ impl BoardView<'_> {
             if a != b {
                 nets.entry(b).or_default().2 += 1;
             }
+            ControlFlow::Continue(())
         });
-        if over_budget {
+        if sweep.is_break() {
             return Err(crate::CommandError::CapExceeded(format!(
                 "Airwires cross between more than {MAX_CROSSING_NET_PAIRS} pairs of nets; narrow the report with `footprints`."
             )));

@@ -170,9 +170,21 @@ fn sweep_matches_all_pairs() {
     }
     assert!(!brute.is_empty());
     let mut swept = Vec::new();
-    for_each_crossing(&segments, |i, j| swept.push((i, j)));
+    let full = for_each_crossing(&segments, |i, j| {
+        swept.push((i, j));
+        ControlFlow::Continue(())
+    });
+    assert!(full.is_continue());
     swept.sort_unstable();
     assert_eq!(swept, brute);
+    // A break from the visitor ends the sweep: no further pair is visited.
+    let mut visits = 0;
+    let stopped = for_each_crossing(&segments, |_, _| {
+        visits += 1;
+        if visits == 3 { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+    });
+    assert!(stopped.is_break());
+    assert_eq!(visits, 3);
 }
 
 /// The orientation test is exact at the ends of the `i64` range, where differences and
