@@ -267,7 +267,8 @@ area that cannot be resolved refuses every spot. A part without a courtyard is
 not checked for courtyard overlaps or for entering rule areas, since DRC does
 not check those either. It is still checked against the board outline, by its
 pad copper, and still refused when its own rule areas would cover another
-courtyard or when a rule area cannot be resolved. When no
+courtyard or when a rule area cannot be resolved. A part with neither a
+courtyard nor pads is not checked against the board outline. When no
 tried spot is free, the command is refused as `unavailable` and nothing
 changes. The message names each direction and its reason, for example
 `No free spot next to U1 (footprint-3) pad 8. right: courtyard overlaps R4 (footprint-9).`

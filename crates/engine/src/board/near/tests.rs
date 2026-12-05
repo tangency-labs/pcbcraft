@@ -19,19 +19,19 @@ fn bundled(id: &str) -> FootprintDefinition {
     (*basic_components(id).unwrap()).clone()
 }
 
-/// A board with a 1206 part standing in for an IC (`anchor`), a capacitor (`cap`) whose pin 2
-/// shares the anchor's pin 2 net, and a spare part (`other`), placed far apart. `cap` and
-/// `other` use the given definitions, seeded into the board before their assignment.
-fn fixture_with(cap: FootprintDefinition, other: FootprintDefinition) -> (Session, String, String, String) {
+/// A board with one placed part per `(definition, x_nm, y_nm)`, in order, each definition
+/// seeded into the board before its assignment, and the first part's pin 2 connected to the
+/// second part's pin 2. Returns the placed footprint IDs in the same order.
+fn board_with(parts: Vec<(FootprintDefinition, i64, i64)>) -> (Session, Vec<String>) {
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board":true})).unwrap();
     session.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
-    for index in 0..3 {
+    for index in 0..parts.len() as i64 {
         session.apply(PLACE_RESISTOR, &json!({"x_nm":index * 10_000_000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
     }
     let symbols: Vec<_> = session.project().unwrap().symbols.iter().map(|symbol| (symbol.id(), symbol.component)).collect();
     let mut footprints = Vec::new();
-    for ((_, component), (definition, x)) in symbols.iter().zip([(bundled("resistor-1206"), 0), (cap, 30_000_000), (other, 60_000_000)]) {
+    for ((_, component), (definition, x, y)) in symbols.iter().zip(parts) {
         // Assignment retains only used definitions, so each is seeded just before its own assignment.
         let mut project = session.project().unwrap().clone();
         Arc::make_mut(&mut project.board).definitions.insert(definition.key(), Arc::new(definition.clone()));
@@ -44,7 +44,7 @@ fn fixture_with(cap: FootprintDefinition, other: FootprintDefinition) -> (Sessio
                     "definition_revision":definition.revision,"mapping":{"1":"1","2":"2"},"expected_revision":session.revision()}),
             )
             .unwrap();
-        session.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":x,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+        session.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":x,"y_nm":y,"expected_revision":session.revision()})).unwrap();
         footprints.push(view(&session).footprints().find(|footprint| footprint.component == component).unwrap().id);
     }
     session
@@ -53,6 +53,13 @@ fn fixture_with(cap: FootprintDefinition, other: FootprintDefinition) -> (Sessio
             &json!({"from":{"symbol":symbols[0].0,"terminal":"2"},"to":{"symbol":symbols[1].0,"terminal":"2"},"expected_revision":session.revision()}),
         )
         .unwrap();
+    (session, footprints)
+}
+
+/// A board with a 1206 part standing in for an IC (`anchor`), a capacitor (`cap`) whose pin 2
+/// shares the anchor's pin 2 net, and a spare part (`other`), placed far apart.
+fn fixture_with(cap: FootprintDefinition, other: FootprintDefinition) -> (Session, String, String, String) {
+    let (session, footprints) = board_with(vec![(bundled("resistor-1206"), 0, 0), (cap, 30_000_000, 0), (other, 60_000_000, 0)]);
     let [anchor, cap, other] = footprints.try_into().unwrap();
     (session, anchor, cap, other)
 }
@@ -268,4 +275,42 @@ fn the_edit_observer_hears_each_placement_once() {
     let executed = session.revision();
     let events = log.0.lock().unwrap().clone();
     assert_eq!(events, vec![(PLACE_NEAR_PAD.to_owned(), applied), (PLACE_NEAR_PAD.to_owned(), executed)]);
+}
+
+/// A 0402 resistor with 128 small rule areas forbidding footprints, each a 0.1 mm square in
+/// the left half of an anchor placed `offset` away from the resistor's origin.
+fn blocking_resistor(offset: Point) -> FootprintDefinition {
+    variant("resistor-0402", "blocking-resistor", |definition| {
+        definition.format = USER_ARTWORK_FORMAT.into();
+        definition.rule_areas = (0..128_i64)
+            .map(|index| {
+                let (x, y) = (offset.x_nm - 1_000_000 + (index % 8) * 50_000, offset.y_nm - 300_000 + (index / 8) * 30_000);
+                let corner = |dx, dy| Point { x_nm: x + dx, y_nm: y + dy };
+                RuleArea {
+                    id: format!("block-{index}"),
+                    name: Some(format!("Block {index}")),
+                    boundary: vec![corner(0, 0), corner(100_000, 0), corner(100_000, 100_000), corner(0, 100_000)],
+                    holes: Vec::new(),
+                    layers: vec![CopperSelector::Mounting],
+                    disallow: vec![Restriction::Footprints],
+                }
+            })
+            .collect();
+    })
+}
+
+/// More than a findings page of other parts' rule areas over the anchor, sorting before the
+/// moved part's own area, cannot hide that the move would bring that area over the anchor.
+#[test]
+fn many_unrelated_rule_areas_cannot_hide_the_moved_parts_own_area() {
+    let blocker_at = Point { x_nm: 0, y_nm: -20_000_000 };
+    let blocker = blocking_resistor(Point { x_nm: -blocker_at.x_nm, y_nm: -blocker_at.y_nm });
+    let mut parts = vec![(bundled("resistor-1206"), 0, 0), (bundled("capacitor-0402"), 30_000_000, 0)];
+    parts.extend((0..12).map(|_| (blocker.clone(), blocker_at.x_nm, blocker_at.y_nm)));
+    parts.push((fenced_resistor(), 60_000_000, 0));
+    let (mut session, footprints) = board_with(parts);
+    let (anchor, fenced) = (&footprints[0], footprints.last().unwrap());
+    let before_fenced = footprints[2..footprints.len() - 1].iter().filter(|owner| owner.as_str() < fenced.as_str()).count() * 128;
+    assert!(before_fenced > 1000, "only {before_fenced} unrelated hits sort before {fenced}");
+    refused_right(&mut session, anchor, fenced, &format!("R1 ({anchor}) would be inside this part's rule area: Footprint courtyard overlaps"));
 }

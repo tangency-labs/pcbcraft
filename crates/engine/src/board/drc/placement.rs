@@ -26,7 +26,7 @@ impl BoardView<'_> {
     /// that leaves the closed board outline. Touching courtyards pass, as in DRC. A footprint
     /// without a courtyard is not checked for courtyard overlaps or entered rule areas; its own
     /// rule areas and unresolved areas still count, and its pad copper bounds stand in for the
-    /// outline check. The outline is checked only when a closed outline
+    /// outline check (skipped when it has no pads either). The outline is checked only when a closed outline
     /// resolves without a cut-out error. Empty when nothing conflicts or for an unknown ID.
     pub(crate) fn placement_conflicts(self, footprint: &str) -> Vec<String> {
         let Some(target) = self.footprint(footprint) else { return Vec::new() };
