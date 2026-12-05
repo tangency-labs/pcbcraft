@@ -551,7 +551,7 @@ fn round_trip_fixture() -> Result<Session, Box<dyn std::error::Error>> {
 
     let p = |x_nm, y_nm| Point { x_nm, y_nm };
     let mut s = decorated_aperture_fixture(
-        &[(PadShape::Circle, 800_000, 800_000, 0); 2],
+        &std::array::from_fn::<_, 2, _>(|_| (PadShape::Circle, 800_000, 800_000, 0)),
         (90, true),
         (p(123, 457), p(2_000_000, 0)),
         p(31_000_001, -21_000_003),
