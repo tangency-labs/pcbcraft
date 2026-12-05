@@ -1051,4 +1051,29 @@ mod tests {
             assert!(persistence::decode(&serde_json::to_vec(&bad).unwrap()).is_err(), "{bad}");
         }
     }
+
+    /// A wire drawn over a row of 40 pins on a sheet of 5,000 pins connects all of them within
+    /// the edit's comparison budget, however many other pins the sheet holds (#967).
+    #[test]
+    fn a_wire_over_a_long_row_of_pins_on_a_large_sheet_connects_them_all() {
+        let mut session = empty();
+        for index in 0..2_500_i64 {
+            let (column, row) = (index % 100, index / 100);
+            let at = json!({"definition":"resistor","x_nm":column * 4 * GRID_NM,"y_nm":row * 30 * GRID_NM,"rotation":90,"expected_revision":session.revision()});
+            session.apply(PLACE_SYMBOL, &at).unwrap_or_else(|error| panic!("symbol {index}: {error}"));
+        }
+        let project = session.snapshot().unwrap();
+        let pins: Vec<_> = project.symbols.iter().flat_map(|symbol| symbol.terminals().into_iter().zip(symbol.pins())).collect();
+        assert_eq!(pins.len(), 5_000);
+        let y = pins[0].1.y_nm;
+        let mut row: Vec<_> = pins.iter().filter(|(_, at)| at.y_nm == y).collect();
+        row.sort_by_key(|(_, at)| at.x_nm);
+        let row = &row[..40];
+        let from = json!({"x_nm":row[0].1.x_nm - GRID_NM,"y_nm":y});
+        let to = json!({"x_nm":row[39].1.x_nm + GRID_NM,"y_nm":y});
+        session.apply(DRAW_WIRE, &json!({"from":from,"to":to,"bends":[],"expected_revision":session.revision()})).unwrap();
+        let nets = &session.project().unwrap().connectivity().nets;
+        let joined = nets.iter().find(|net| net.contains(&row[0].0)).unwrap();
+        assert!(row.iter().all(|(pin, _)| joined.contains(pin)), "{} of 40 pins joined", joined.len());
+    }
 }

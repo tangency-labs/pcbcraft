@@ -248,6 +248,11 @@ impl Edit {
     /// pin merges into it. Ends already on a pin or other fixed contact are left alone, and
     /// pins under a power terminal or contact label keep joining through that name. A
     /// no-connect marker on a pin under the route refuses the edit.
+    ///
+    /// Each drawn route gathers the pins on it in one pass over the sheet, skipping pins
+    /// outside its bounds without spending the comparison budget, and then only searches its
+    /// own pieces for each pin. The budget therefore grows with the pins on the route, not
+    /// with the pins on the sheet times the splits.
     pub(super) fn connect_drawn_pins(&mut self) -> Result<(), CommandError> {
         // A named marker already joins coincident pins and the routes through its anchor.
         let named: BTreeSet<_> = self
@@ -265,38 +270,63 @@ impl Edit {
             .map(|(pin, at)| (WireEndpoint::Terminal(pin), at))
             .filter(|(_, at)| !named.contains(&(at.x_nm, at.y_nm)))
             .collect();
-        let mut pending: Vec<u64> = self.preferred.iter().copied().collect();
-        while let Some(id) = pending.pop() {
-            let Some(wire) = self.project.wires.iter().find(|w| w.ordinal == id).cloned() else {
+        let drawn: Vec<u64> = self.preferred.iter().copied().collect();
+        for id in drawn {
+            let Some(wire) = self.project.wires.iter().find(|w| w.ordinal == id) else {
                 continue;
             };
-            let path = self.project.wire_path(&wire);
+            let path = self.project.wire_path(wire);
+            let Some((low, high)) = super::bounds(path.iter().copied()) else {
+                continue;
+            };
+            let mut hits = Vec::new();
             for &(pin, at) in &pins {
+                if at.x_nm < low.x_nm || at.x_nm > high.x_nm || at.y_nm < low.y_nm || at.y_nm > high.y_nm {
+                    continue;
+                }
                 self.compare()?;
-                if wire.endpoints.contains(&pin) || !path.windows(2).any(|s| on_segment(at, s[0], s[1])) {
+                if path.windows(2).any(|s| on_segment(at, s[0], s[1])) {
+                    hits.push((pin, at));
+                }
+            }
+            // The drawn route and the pieces it is split into; only these can hold a hit.
+            let mut pieces = vec![id];
+            for (pin, at) in hits {
+                let mut found = None;
+                for &piece in &pieces {
+                    self.compare()?;
+                    let Some(wire) = self.project.wires.iter().find(|w| w.ordinal == piece) else {
+                        continue;
+                    };
+                    let path = self.project.wire_path(wire);
+                    if path.windows(2).any(|s| on_segment(at, s[0], s[1])) {
+                        found = Some((piece, wire.endpoints, path));
+                        break;
+                    }
+                }
+                let Some((piece, endpoints, path)) = found else {
+                    continue;
+                };
+                if endpoints.contains(&pin) {
                     continue;
                 }
                 let end = if path.first() == Some(&at) {
-                    Some(wire.endpoints[0])
+                    Some(endpoints[0])
                 } else if path.last() == Some(&at) {
-                    Some(wire.endpoints[1])
+                    Some(endpoints[1])
                 } else {
                     None
                 };
                 match end {
                     Some(end @ WireEndpoint::Junction(_)) => {
                         self.merge(end, pin)?;
-                        pending.push(id);
-                        break;
                     }
                     Some(_) => {}
                     None => {
                         let before = self.project.wires.len();
-                        let node = self.split(id, at)?;
+                        let node = self.split(piece, at)?;
                         self.merge(node, pin)?;
-                        pending.push(id);
-                        pending.extend(self.project.wires[before..].iter().map(|w| w.ordinal));
-                        break;
+                        pieces.extend(self.project.wires[before..].iter().map(|w| w.ordinal));
                     }
                 }
             }
