@@ -100,8 +100,9 @@ drawings with circular-arc edges are refused with `invalid_params` by both
 exact and display substrate generation; graphics on other layers are not
 substrate inputs. Round through pad and via drills are removed at their resolved
 board centres, using drill rather than copper-land diameters. Circular footprint
-non-plated holes are removed using their finished diameters. Plated slots can
-be stored in pinned footprints but are not yet subtracted from the substrate.
+non-plated holes are removed at their resolved board centres using their
+finished diameters. The substrate uses the placed profiles of both plated and
+non-plated through slots.
 
 The solid is in the shared board/1 frame: the origin at board zero, +X along
 board X, +Y along board −Y, and Z = 0 at the finished top surface. The body spans

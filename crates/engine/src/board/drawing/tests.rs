@@ -280,7 +280,7 @@ fn curved_board_format_preserves_pad_and_via_marks_across_clear_and_undo() {
 }
 
 /// Circular-arc drawing edges enforce the shared 1 nm circle contract, step board storage lazily
-/// to pcbcraft-board/76 and board clipboard to pcbcraft-clipboard/13, translate and rotate arc
+/// to pcbcraft-board/76 and board clipboard to pcbcraft-clipboard/14, translate and rotate arc
 /// centers on move and paste, include arc extrema in outline bounds, and refuse chorded Gerber.
 #[test]
 fn curved_drawing_validation_format_clipboard_move_and_fabrication_refusal() {
@@ -395,7 +395,7 @@ fn curved_drawing_validation_format_clipboard_move_and_fabrication_refusal() {
     let err = decode_documents(&no_arcs).unwrap_err();
     assert!(err.contains("pcbcraft-board/76"), "{err}");
 
-    // Board clipboard steps to pcbcraft-clipboard/13 and rotates arc centers on paste.
+    // Board clipboard steps to pcbcraft-clipboard/14 and rotates arc centers on paste.
     let fragment = crate::board::clipboard::BoardFragment::capture(
         s.project().unwrap(),
         &crate::board::clipboard::BoardSelection { drawings: [id].into(), ..Default::default() },
@@ -404,7 +404,7 @@ fn curved_drawing_validation_format_clipboard_move_and_fabrication_refusal() {
     .unwrap();
     let text = fragment.to_text().unwrap();
     let clip: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(clip["format"], "pcbcraft-clipboard/13");
+    assert_eq!(clip["format"], "pcbcraft-clipboard/14");
     assert_eq!(crate::board::clipboard::BoardFragment::from_text(&text).unwrap().to_text().unwrap(), text);
 
     let mut bad_clip = clip.clone();
@@ -510,7 +510,7 @@ fn filled_silkscreen_survives_storage_and_fabrication() {
 }
 
 /// Filled silkscreen polygons refuse circular-arc edges on both add and set without mutating
-/// state, while a separate curved drawing coexists on board/76 and clipboard/13 and lazily
+/// state, while a separate curved drawing coexists on board/76 and clipboard/14 and lazily
 /// steps back to board/62 when the curved drawing is removed.
 #[test]
 fn filled_drawing_cannot_carry_arcs_and_coexists_with_curved_drawings() {
@@ -559,7 +559,7 @@ fn filled_drawing_cannot_carry_arcs_and_coexists_with_curved_drawings() {
     assert_eq!(s.revision(), filled_rev);
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), filled_only_docs);
 
-    // Add a separate curved outline drawing; storage steps to /76 and clipboard to /13.
+    // Add a separate curved outline drawing; storage steps to /76 and clipboard to /14.
     s.apply(
         ADD_DRAWING,
         &json!({
@@ -589,14 +589,14 @@ fn filled_drawing_cannot_carry_arcs_and_coexists_with_curved_drawings() {
     };
     assert_eq!(metered, both_docs);
 
-    // Clipboard carrying both a filled polygon and a curved drawing uses /13 and round-trips.
+    // Clipboard carrying both a filled polygon and a curved drawing uses /14 and round-trips.
     let clip_text =
         BoardFragment::capture(s.project().unwrap(), &BoardSelection { drawings: [filled_id, curved_id].into(), ..Default::default() }, false)
             .unwrap()
             .to_text()
             .unwrap();
     let clip: Value = serde_json::from_str(&clip_text).unwrap();
-    assert_eq!(clip["format"], "pcbcraft-clipboard/13");
+    assert_eq!(clip["format"], "pcbcraft-clipboard/14");
     assert_eq!(BoardFragment::from_text(&clip_text).unwrap().to_text().unwrap(), clip_text);
 
     // Removing the curved drawing steps storage lazily back to /62 (preserving the filled drawing).
@@ -617,4 +617,35 @@ fn filled_drawing_cannot_carry_arcs_and_coexists_with_curved_drawings() {
     let plain = encode_documents(s.snapshot().unwrap()).unwrap();
     assert_eq!(serde_json::from_slice::<Value>(&plain[&board_path]).unwrap()["format"], crate::persistence::CURRENT_BOARD_FORMAT);
     assert_eq!(s.project().unwrap().board_write_format(), crate::persistence::CURRENT_BOARD_FORMAT);
+}
+
+#[test]
+fn non_square_text_aligns_the_physical_stroke_with_its_anchor() {
+    use crate::schematic::TextAlign;
+    let anchor = Point { x_nm: 2_000_000, y_nm: 4_000_000 };
+    let radius = 75_000;
+    let mut drawing = Drawing {
+        id: Uuid::nil(),
+        layer: Uuid::nil(),
+        points: vec![anchor],
+        closed: false,
+        filled: false,
+        stroke_nm: Some(2 * radius),
+        arcs: Vec::new(),
+        text: Some(Text {
+            content: "Ω".into(),
+            height_nm: 1_000_000,
+            width_nm: 2_000_000,
+            rotation_mdeg: 0,
+            horizontal: TextAlign::Start,
+            vertical: VerticalAlign::Top,
+            mirrored: false,
+        }),
+    };
+    let ohm = drawing.text_paths();
+    assert_eq!(ohm.iter().flatten().map(|point| point.x_nm).min(), Some(anchor.x_nm + radius));
+    drawing.text.as_mut().unwrap().content = "?".into();
+    assert_ne!(ohm, drawing.text_paths());
+    drawing.text.as_mut().unwrap().horizontal = TextAlign::End;
+    assert_eq!(drawing.text_paths().iter().flatten().map(|point| point.x_nm).max(), Some(anchor.x_nm - radius));
 }

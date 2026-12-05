@@ -4,18 +4,16 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
-use std::collections::BTreeSet;
-
 pub mod assembly;
 
 use pcbcraft_engine::board::{
-    setup::LayerPurpose,
+    post_machining::Operation,
     view::{BoardTarget, BoardView},
 };
 use pcbcraft_engine::schematic::Point;
 use pcbcraft_geometry::{
     Body, ErrorCode, GeometryError, Result, Transform,
-    substrate::{self, BoardPoint, OutlinePath, RoundDrill},
+    substrate::{self, BoardPoint, OutlinePath, Recess, RecessProfile, RoundDrill, SlotDrill},
 };
 
 /// The nominal fallback used when the stackup has no finished thickness declaration.
@@ -53,8 +51,7 @@ pub struct BoardSolid {
 impl BoardSolid {
     /// Make the substrate of the explicitly addressed immutable board. Use the resolved Board
     /// Outline layer (including legacy rectangles), through via drills, resolved circular pad
-    /// drills and the finished openings of resolved footprint non-plated holes. Plated slot
-    /// openings are not yet subtracted from the substrate solid.
+    /// drills, circular non-plated holes and the finished profiles of through slots.
     /// Use the stackup's finished thickness declaration, not the minimum or sum of stock plies.
     /// The solid is in the shared board/1 frame: the origin at board zero, +X along board X, +Y
     /// along board −Y, and Z = 0 at the finished top surface, so the body spans −thickness..0.
@@ -63,7 +60,8 @@ impl BoardSolid {
     pub fn build(board: BoardView<'_>) -> Result<Self> {
         let (thickness, outline, drills) = board_profile(board)?;
         // The substrate is built from Z = 0 up; lower it so the finished top lies at Z = 0.
-        let body = substrate::build(&outline, &drills, thickness.nm())?.transformed(&Transform::translation([0, 0, -thickness.nm()]))?;
+        let body = substrate::build_with_recesses(&outline, &drills, &slot_drills(board), &recesses(board), thickness.nm())?
+            .transformed(&Transform::translation([0, 0, -thickness.nm()]))?;
         Ok(Self { target: board.target, thickness, body })
     }
 }
@@ -71,22 +69,68 @@ impl BoardSolid {
 /// Build a disposable 3D display mesh and report the same thickness source as the solid.
 pub fn display_board(board: BoardView<'_>, chord_nm: i64) -> Result<(substrate::BoardMesh, Thickness)> {
     let (thickness, outline, drills) = board_profile(board)?;
-    Ok((substrate::display_board(&outline, &drills, thickness.nm(), chord_nm)?, thickness))
+    let recesses = recesses(board);
+    let slots = slot_drills(board);
+    let mesh = if recesses.is_empty() {
+        substrate::display_board_with_slots(&outline, &drills, &slots, thickness.nm(), chord_nm)?
+    } else {
+        let body = substrate::build_with_recesses(&outline, &drills, &slots, &recesses, thickness.nm())?;
+        let mut mesh = substrate::tessellate(&body, chord_nm)?;
+        for point in &mut mesh.positions_nm {
+            point[2] -= thickness.nm();
+        }
+        mesh
+    };
+    Ok((mesh, thickness))
 }
 
 /// Return planar board stock for surface artwork in the same frame as the display mesh.
 pub fn display_outline(board: BoardView<'_>) -> Result<pcbcraft_geometry::planar::Regions> {
-    substrate::planar_outline(&outline_paths(board)?)
+    use pcbcraft_geometry::planar::{Operation, Regions};
+    let stock = substrate::planar_outline(&outline_paths(board)?)?;
+    let slots = slot_drills(board);
+    if slots.is_empty() {
+        return Ok(stock);
+    }
+    let cutters = slots.into_iter().map(SlotDrill::profile).collect::<Result<Vec<_>>>()?;
+    stock.boolean(&Regions::union_all(&cutters)?, Operation::Difference)
+}
+
+fn recesses(board: BoardView<'_>) -> Vec<Recess> {
+    board
+        .machined_recesses()
+        .map(|hole| {
+            let (diameter_nm, profile) = match hole.operation {
+                Operation::Counterbore { diameter_nm, depth_nm, .. } => (diameter_nm, RecessProfile::Counterbore { depth_nm }),
+                Operation::Countersink { diameter_nm, angle_mdeg, .. } => {
+                    (diameter_nm, RecessProfile::Countersink { included_angle_mdeg: angle_mdeg })
+                }
+            };
+            Recess {
+                pilot: RoundDrill { center: board1_point(hole.center), diameter_nm: hole.pilot_nm },
+                diameter_nm,
+                from_bottom: hole.from_bottom,
+                profile,
+            }
+        })
+        .collect()
+}
+
+/// Resolve plated and non-plated slot profiles in the substrate coordinate frame.
+fn slot_drills(board: BoardView<'_>) -> Vec<SlotDrill> {
+    board
+        .footprints()
+        .flat_map(|footprint| footprint.pads.into_iter().filter_map(|pad| pad.plated_slot).chain(footprint.mechanical_slots))
+        .map(|slot| SlotDrill { ends: slot.cap_centres().map(board1_point), width_nm: slot.width_nm() })
+        .collect()
 }
 
 /// Collect the board/1 outline for both the substrate and surface artwork.
 fn outline_paths(board: BoardView<'_>) -> Result<Vec<OutlinePath>> {
-    let outline_layers: BTreeSet<_> =
-        board.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Outline).map(|layer| layer.id).collect();
     board
-        .drawings()
+        .profile_drawings()
+        .map_err(|error| GeometryError::new(ErrorCode::InvalidParams, error))?
         .into_iter()
-        .filter(|drawing| outline_layers.contains(&drawing.layer))
         .map(|drawing| {
             if !drawing.arcs.is_empty() {
                 return Err(GeometryError::new(ErrorCode::InvalidParams, "board substrate does not yet support curved Board Outline drawings"));
@@ -103,7 +147,6 @@ fn board_profile(board: BoardView<'_>) -> Result<(Thickness, Vec<OutlinePath>, V
     let outline = outline_paths(board)?;
     let vias = board.vias().iter().map(|via| RoundDrill { center: board1_point(via.at), diameter_nm: via.drill_nm });
     let footprints = board.footprints().flat_map(|footprint| {
-        // Circular pad drills only; plated slot openings are not yet subtracted.
         let pads = footprint.pads.into_iter().filter_map(|pad| Some(RoundDrill { center: board1_point(pad.center), diameter_nm: pad.drill_nm? }));
         let holes =
             footprint.non_plated_holes.into_iter().map(|hole| RoundDrill { center: board1_point(hole.center), diameter_nm: hole.diameter_nm });

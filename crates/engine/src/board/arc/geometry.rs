@@ -57,8 +57,13 @@ impl ArcGeometry {
 
     /// Derive exact unexpanded circular geometry from a validated drawing [`ArcEdge`].
     pub(in crate::board) fn from_edge(arc: crate::board::geometry::ArcEdge) -> Result<Self, String> {
+        Self::from_edge_with_radius(arc, 0.0)
+    }
+
+    /// Derive exact circular geometry with a caller-supplied stroke half-width from a validated [`ArcEdge`].
+    pub(in crate::board) fn from_edge_with_radius(arc: crate::board::geometry::ArcEdge, half_width: f64) -> Result<Self, String> {
         super::validate_arc_geometry(arc.center, arc.start, arc.end)?;
-        Self::from_validated(arc.center, arc.start, arc.end, arc.direction, 0.0)
+        Self::from_validated(arc.center, arc.start, arc.end, arc.direction, half_width)
     }
 
     /// Build exact circular sweep geometry after endpoint and center validation.

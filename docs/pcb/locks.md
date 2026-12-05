@@ -51,10 +51,11 @@ Copy, duplicate and paste preserve lock flags while assigning new identities
 and the requested new positions to copies. Existing source objects remain
 protected. Cut refuses a selection containing locked copper. Native folder and
 archive saves preserve copper locks in the current board format. Board-kind
-clipboard formats 3, 4, 7, 8, 9, 11, 12 and 13 also carry locks when present.
-Format 12 is used when the selection includes a filled silkscreen polygon
-without curved drawings, and format 13 is used when the selection includes a
-curved drawing.
+clipboard formats 3, 4, 7, 8, 9, 11, 12, 13 and 14 also carry locks when
+present. Format 12 is used when the selection includes a filled silkscreen
+polygon without text or curved drawings, format 13 is used when the selection
+includes standalone silkscreen text without curved drawings, and format 14 is
+used when the selection includes a curved drawing.
 Clearing the last copper lock keeps the board format current. Inspection exposes
 an explicit `locked` boolean for every track and via, and typed board snapshots
 carry it for later walkaround/shove consumers. No routing solver is added here.

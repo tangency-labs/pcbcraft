@@ -1,6 +1,6 @@
 //! Board inspection primitives; physical geometry and selection ownership stay with callers.
 use crate::Tokens;
-use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, vec2};
+use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, Vec2, vec2};
 
 const CONTEXT_OPACITY: f32 = 0.42;
 
@@ -132,6 +132,17 @@ pub fn non_plated_hole(p: &Painter, center: Pos2, radius: f32, selected: bool) {
     p.circle(center, radius, t.board_canvas, egui::Stroke::new(1., ink));
 }
 
+/// Paint the capsule of a finished non-plated slot.
+pub fn non_plated_slot(p: &Painter, ends: [Pos2; 2], radius: f32, selected: bool) {
+    if ends[0] == ends[1] {
+        non_plated_hole(p, ends[0], radius, selected);
+        return;
+    }
+    let t = Tokens::get();
+    let ink = if selected { t.icon_active_2 } else { t.board_ink };
+    p.add(egui::Shape::convex_polygon(slot_polygon(ends, radius), t.board_canvas, Stroke::new(1., ink)));
+}
+
 /// Paint a through via: a round pad of `radius` with its drill hole, never smaller than a dot.
 /// Selection lightens through-hole copper without an accent ring. Net focus takes precedence
 /// over selection, matching pads; the placement preview retains its separate ghost color.
@@ -248,16 +259,21 @@ fn slot_polygon([a, b]: [Pos2; 2], radius: f32) -> Vec<Pos2> {
 }
 
 /// Physical land contour, with screen-projected radius independent of UI corner tokens.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum PadContour {
     Rectangle,
     RoundedRectangle { radius: f32 },
     Circle,
     Oval,
+    Polygon { points: Vec<Pos2>, radius: f32, triangles: Option<Vec<[u32; 3]>> },
+    Mesh { points: Vec<Pos2>, triangles: Vec<[u32; 3]> },
 }
 
 /// Tessellate a physical contour in its own rotated axes without inflating its copper bounds.
 pub fn pad_contour(pad: &PadDrawing) -> Vec<Pos2> {
+    if let PadContour::Polygon { points, radius, .. } = &pad.contour {
+        return rounded_polygon(points, *radius);
+    }
     let Some(corners) = pad.copper else { return Vec::new() };
     let u = corners[1] - corners[0];
     let v = corners[3] - corners[0];
@@ -269,6 +285,8 @@ pub fn pad_contour(pad: &PadDrawing) -> Vec<Pos2> {
     let at = |x: f32, y: f32| corners[0] + u * (x / width) + v * (y / height);
     match pad.contour {
         PadContour::Rectangle => corners.to_vec(),
+        PadContour::Polygon { .. } => Vec::new(),
+        PadContour::Mesh { .. } => corners.to_vec(),
         PadContour::Circle => (0..64)
             .map(|i| {
                 let angle = i as f32 * std::f32::consts::TAU / 64.;
@@ -291,6 +309,70 @@ pub fn pad_contour(pad: &PadDrawing) -> Vec<Pos2> {
                 })
                 .collect()
         }
+    }
+}
+
+/// Outline the same rendered material, including the boundary of any mesh hole.
+pub fn pad_outline(pad: &PadDrawing, stroke: Stroke) -> Shape {
+    let PadContour::Mesh { points, triangles } = &pad.contour else { return Shape::closed_line(pad_contour(pad), stroke) };
+    let mut boundary = std::collections::BTreeSet::new();
+    for &[a, b, c] in triangles {
+        for (from, to) in [(a, b), (b, c), (c, a)] {
+            let key = (from.min(to) as usize, from.max(to) as usize);
+            if !boundary.insert(key) {
+                boundary.remove(&key);
+            }
+        }
+    }
+    Shape::Vec(boundary.into_iter().map(|(from, to)| Shape::line_segment([points[from], points[to]], stroke)).collect())
+}
+
+/// Sample the outward round stroke at each vertex of a strictly convex screen polygon.
+fn rounded_polygon(points: &[Pos2], radius: f32) -> Vec<Pos2> {
+    if radius <= f32::EPSILON || points.len() < 3 {
+        return points.to_vec();
+    }
+    let cross = |a: egui::Vec2, b: egui::Vec2| a.x * b.y - a.y * b.x;
+    let orient = cross(points[1] - points[0], points[2] - points[1]).signum();
+    let normal = |edge: egui::Vec2| vec2(edge.y, -edge.x).normalized() * orient;
+    let mut outline = Vec::with_capacity(points.len() * 9);
+    for (i, &corner) in points.iter().enumerate() {
+        let from = normal(corner - points[(i + points.len() - 1) % points.len()]);
+        let to = normal(points[(i + 1) % points.len()] - corner);
+        let start = from.y.atan2(from.x);
+        let sweep = cross(from, to).atan2(from.dot(to));
+        outline.extend((0..=8).map(|step| {
+            let angle = start + sweep * step as f32 / 8.;
+            corner + vec2(angle.cos(), angle.sin()) * radius
+        }));
+    }
+    outline
+}
+
+/// Shrink an anchor-centered label rectangle until all its corners fit the convex copper core.
+fn polygon_label_scale(points: &[Pos2], center: Pos2, axis: Vec2, width: f32, height: f32) -> f32 {
+    let along = axis.normalized() * (width * 0.5);
+    let across = axis.rot90().normalized() * (height * 0.5);
+    let centroid = points.iter().fold(Vec2::ZERO, |sum, p| sum + (*p - center)) / points.len() as f32;
+    points.iter().zip(points.iter().cycle().skip(1)).fold(1_f32, |scale, (&a, &b)| {
+        let normal = (b - a).rot90();
+        let reach = normal.dot(along).abs() + normal.dot(across).abs();
+        if reach == 0. {
+            return scale;
+        }
+        let inward = normal.dot(centroid + (center - a)).signum();
+        let distance = inward * normal.dot(center - a);
+        scale.min((distance / reach).max(0.))
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn polygon_pad_label_is_limited_by_copper_at_the_anchor() {
+    let points = [egui::pos2(-2., -2.), egui::pos2(98., -2.), egui::pos2(-2., 98.)];
+    for points in [points, [points[2], points[1], points[0]]] {
+        let scale = polygon_label_scale(&points, Pos2::ZERO, Vec2::X, 200., 200.);
+        assert!((scale - 0.02).abs() < 1e-6);
     }
 }
 
@@ -318,7 +400,12 @@ fn pad_label(p: &Painter, pad: &PadDrawing, corners: [Pos2; 4], copper: Color32)
             width -= inset;
             height -= inset;
         }
-        PadContour::Rectangle => {}
+        PadContour::Polygon { ref points, .. } => {
+            let scale = polygon_label_scale(points, pad.center, axis, width, height);
+            width *= scale;
+            height *= scale;
+        }
+        PadContour::Rectangle | PadContour::Mesh { .. } => {}
     }
     if width < 12. || height < 12. {
         return;
@@ -348,6 +435,9 @@ fn pad_label(p: &Painter, pad: &PadDrawing, corners: [Pos2; 4], copper: Color32)
     let canvas = Tokens::get().board_canvas;
     let label_ink = copper_label_ink(if opening { canvas } else { copper });
     let galley = crate::canvas_text::layout(p, text, FontId::monospace(size), label_ink, egui::Align::Center);
+    if matches!(pad.contour, PadContour::Polygon { .. }) && (galley.rect.width() > width - 2. || galley.rect.height() > height - 2.) {
+        return;
+    }
     let pos = pad.center - galley.rect.center().to_vec2();
     let text = egui::epaint::TextShape::new(pos, galley, label_ink).with_angle_and_anchor(angle, Align2::CENTER_CENTER);
     p.add(if opening { outlined_copper_label(text, canvas) } else { egui::Shape::Text(text) });
@@ -380,12 +470,28 @@ pub struct GraphicDrawing {
     /// Effective visible technical-layer color; None keeps the shared library-preview default.
     pub color: Option<Color32>,
     pub closed: bool,
+    pub triangles: Vec<[u32; 3]>,
     pub stroke_width: Option<f32>,
     /// Reference paths do not expand the footprint's selection bounds.
     pub reference: bool,
 }
 
 impl GraphicDrawing {
+    /// Paint a triangulated fill followed by its optional physical outline.
+    pub fn paint_physical(p: &Painter, points: &[Pos2], triangles: &[[u32; 3]], closed: bool, width: f32, color: Color32) {
+        if !triangles.is_empty() {
+            let mut mesh = egui::Mesh::default();
+            for &point in points {
+                mesh.colored_vertex(point, color);
+            }
+            mesh.indices.extend(triangles.iter().flatten().copied());
+            p.add(egui::Shape::mesh(mesh));
+        }
+        if width > 0.0 {
+            physical_stroke(p, points, closed, width, color);
+        }
+    }
+
     /// Screen-space ink bounds including physical stroke width.
     pub fn bounds(&self) -> Rect {
         self.points.iter().fold(Rect::NOTHING, |rect, point| rect.union(Rect::from_pos(*point))).expand(self.stroke_width.unwrap_or(0.0) / 2.0)
@@ -401,6 +507,11 @@ pub fn footprint_bounds(pads: &[PadDrawing], graphics: &[GraphicDrawing], center
     let mut bounds = Rect::from_pos(center);
     for pad in pads {
         bounds = bounds.union(Rect::from_pos(pad.center));
+        if let PadContour::Mesh { points, .. } = &pad.contour {
+            for &point in points {
+                bounds = bounds.union(Rect::from_pos(point));
+            }
+        }
         if let Some(points) = pad.copper {
             for point in points {
                 bounds = bounds.union(Rect::from_pos(point));
@@ -417,16 +528,53 @@ pub fn footprint_bounds(pads: &[PadDrawing], graphics: &[GraphicDrawing], center
     bounds.expand(4.0)
 }
 
+/// The editor-only reference label drawn above a footprint without generated silkscreen lettering.
+///
+/// The painter and [`footprint_reference_bounds`] take the same value, so the hover outline, hit
+/// area and visibility cull always match the drawn text. An empty `text` paints nothing.
+#[derive(Clone, Copy, Debug)]
+pub struct EditorReference<'a> {
+    /// The designator to show; empty when the footprint has silkscreen reference lettering.
+    pub text: &'a str,
+    /// Screen offset of the label from its default anchor above the footprint.
+    pub shift: egui::Vec2,
+    /// Font size in points, normally from [`editor_reference_size`].
+    pub size: f32,
+}
+
+impl<'a> EditorReference<'a> {
+    /// A label at the default anchor and the zoom-independent body font size, for previews
+    /// that have no board camera.
+    pub fn fixed(text: &'a str) -> Self {
+        Self { text, shift: egui::Vec2::ZERO, size: Tokens::get().font_body }
+    }
+}
+
+/// Font size of the editor-only reference label at a view scale of `px_per_mm` screen points per
+/// millimetre.
+///
+/// The label grows with zoom so it stays readable next to enlarged pads, never drops below the
+/// body font size and stops at a fixed upper limit. The result is a whole number of points: egui
+/// caches laid-out text by font size, so rounding keeps zoom steps from re-laying out every label.
+pub fn editor_reference_size(px_per_mm: f32) -> f32 {
+    /// Height the label follows while zooming, like lettering of this physical size.
+    const HEIGHT_MM: f32 = 0.5;
+    /// The same ceiling as pad labels, so the reference never outgrows the pad annotations.
+    const MAX_SIZE: f32 = 28.;
+    let body = Tokens::get().font_body;
+    (px_per_mm * HEIGHT_MM).round().clamp(body, MAX_SIZE)
+}
+
 /// Anchor for the editor-only reference on footprints without generated silkscreen lettering.
 fn reference_anchor(bounds: Rect, shift: egui::Vec2) -> Pos2 {
     bounds.center_top() - vec2(0., Tokens::get().space_2) + shift
 }
 
 /// Hit bounds for the editor-only reference, using the same font and anchor as its painter.
-pub fn footprint_reference_bounds(p: &Painter, bounds: Rect, text: &str, shift: egui::Vec2) -> Rect {
+pub fn footprint_reference_bounds(p: &Painter, bounds: Rect, reference: EditorReference<'_>) -> Rect {
     let t = Tokens::get();
-    let size = p.layout_no_wrap(text.to_owned(), FontId::proportional(t.font_body), t.board_ink).size();
-    Align2::CENTER_BOTTOM.anchor_size(reference_anchor(bounds, shift), size)
+    let size = p.layout_no_wrap(reference.text.to_owned(), FontId::proportional(reference.size), t.board_ink).size();
+    Align2::CENTER_BOTTOM.anchor_size(reference_anchor(bounds, reference.shift), size)
 }
 
 /// Paint physical land contours and plated drills at their projected dimensions, with separate
@@ -447,7 +595,8 @@ pub fn footprint(
     reference_shift: egui::Vec2,
 ) {
     let bounds = footprint_bounds(pads, graphics, center);
-    footprint_in_bounds(p, pads, graphics, reference, center, copper, selected, highlighted, copper_focused, reference_shift, bounds, None, None);
+    let reference = EditorReference { shift: reference_shift, ..EditorReference::fixed(reference) };
+    footprint_in_bounds(p, pads, graphics, reference, center, copper, selected, highlighted, copper_focused, bounds, None, None);
 }
 
 /// A plated slot opening with its pad label and styling as resolved by its own footprint pass,
@@ -464,8 +613,9 @@ pub struct SlotOpening {
 ///
 /// Each adjacent pair is drawn as its own segment at exactly `width`, and a disc of half that
 /// width fills each vertex once. A multi-point egui stroke would miter its joins, leaving a
-/// corner outside the swept stroke. A closed path also joins its last vertex to the first.
-fn physical_stroke(p: &Painter, points: &[Pos2], closed: bool, width: f32, color: Color32) {
+/// corner outside the swept stroke. A closed path also joins its last vertex to the first. A
+/// one-point path draws just its disc, so dots such as those of `i` and `j` survive.
+pub fn physical_stroke(p: &Painter, points: &[Pos2], closed: bool, width: f32, color: Color32) {
     let stroke = Stroke::new(width, color);
     for pair in points.windows(2) {
         p.line_segment([pair[0], pair[1]], stroke);
@@ -489,18 +639,18 @@ pub fn slot_opening(p: &Painter, opening: &SlotOpening) {
 /// Paint the selection frame and editor reference from the caller's shared visible hit bounds.
 /// With `slots`, plated slot openings and their labels are collected for [`slot_opening`]
 /// instead of being painted here; without it, every opening is painted in this pass.
+/// `reference` must be the same value the caller passed to [`footprint_reference_bounds`].
 #[allow(clippy::too_many_arguments)]
 pub fn footprint_in_bounds(
     p: &Painter,
     pads: &[PadDrawing],
     graphics: &[GraphicDrawing],
-    reference: &str,
+    reference: EditorReference<'_>,
     center: Pos2,
     copper: Color32,
     selected: bool,
     highlighted: bool,
     copper_focused: bool,
-    reference_shift: egui::Vec2,
     bounds: Rect,
     reference_overview: Option<egui::Shape>,
     mut slots: Option<&mut Vec<SlotOpening>>,
@@ -517,7 +667,7 @@ pub fn footprint_in_bounds(
         let base = graphic.color.unwrap_or_else(|| graphic_color(graphic.style));
         let color = copper_emphasis(base, (selected || highlighted).then_some(true));
         match graphic.stroke_width {
-            Some(width) => physical_stroke(&context, &graphic.points, graphic.closed, width, color),
+            Some(width) => GraphicDrawing::paint_physical(&context, &graphic.points, &graphic.triangles, graphic.closed, width, color),
             None => {
                 let stroke = Stroke::new(width, color);
                 context.add(if graphic.closed {
@@ -539,7 +689,7 @@ pub fn footprint_in_bounds(
     for pad in pads {
         let color = copper_emphasis(pad.color.unwrap_or(copper), (!copper_focused && (selected || highlighted)).then_some(true));
         if let Some(points) = pad.copper {
-            p.add(egui::Shape::convex_polygon(pad_contour(pad), color, Stroke::NONE));
+            paint_pad_copper(p, pad, color);
             match slots.as_deref_mut() {
                 Some(slots) if pad.plated_slot.is_some() => {
                     slots.push(SlotOpening { pad: pad.clone(), corners: points, color, dimmed: copper_focused });
@@ -556,12 +706,26 @@ pub fn footprint_in_bounds(
         }
     }
     context.text(
-        reference_anchor(bounds, reference_shift),
+        reference_anchor(bounds, reference.shift),
         Align2::CENTER_BOTTOM,
-        reference,
-        FontId::proportional(t.font_body),
+        reference.text,
+        FontId::proportional(reference.size),
         copper_emphasis(t.board_ink, (selected || highlighted).then_some(true)),
     );
+}
+
+/// Use the supplied triangulation for a simple concave pad and the rounded convex path otherwise.
+pub fn paint_pad_copper(p: &egui::Painter, pad: &PadDrawing, color: Color32) {
+    if let PadContour::Polygon { points, triangles: Some(triangles), .. } | PadContour::Mesh { points, triangles } = &pad.contour {
+        let mut mesh = egui::Mesh::default();
+        for &point in points {
+            mesh.colored_vertex(point, color);
+        }
+        mesh.indices.extend(triangles.iter().flatten().copied());
+        p.add(egui::Shape::mesh(mesh));
+    } else {
+        p.add(egui::Shape::convex_polygon(pad_contour(pad), color, Stroke::NONE));
+    }
 }
 
 /// Open a land's plated hole or slot to the canvas, then label the land above the opening.
@@ -830,6 +994,9 @@ fn outlined_copper_label(text: egui::epaint::TextShape, halo: Color32) -> egui::
 mod net_label_tests;
 
 #[cfg(test)]
+mod reference_tests;
+
+#[cfg(test)]
 mod stroke_tests;
 
 #[cfg(test)]
@@ -857,7 +1024,12 @@ mod slot_tests {
 /// Short diagonal strokes at the real polygon boundary distinguish zone intent from fill.
 /// Screen-space spacing stays stable while panning; viewport clipping never creates fake edges.
 pub fn zone_hatch(p: &Painter, points: &[Pos2], color: Color32) {
-    zone_hatch_segments(points, p.clip_rect(), |segment| {
+    zone_hatch_with_holes(p, points, &[], color);
+}
+
+/// Hatch the material between the exterior and any interior zone boundaries.
+pub fn zone_hatch_with_holes(p: &Painter, points: &[Pos2], holes: &[Vec<Pos2>], color: Color32) {
+    zone_hatch_segments_with_holes(points, holes, p.clip_rect(), |segment| {
         p.line_segment(segment, Stroke::new(0.7, color.gamma_multiply(0.5)));
     });
 }
@@ -865,7 +1037,13 @@ pub fn zone_hatch(p: &Painter, points: &[Pos2], color: Color32) {
 /// Scan globally phased 45-degree lines through the polygon, retaining only bounded end strokes.
 /// Pairing half-open edge intersections handles concavity and either winding. Work is bounded
 /// by the visible diagonal range and 512 scan lines, independently of offscreen polygon area.
-fn zone_hatch_segments(points: &[Pos2], clip: Rect, mut emit: impl FnMut([Pos2; 2])) {
+#[cfg(test)]
+fn zone_hatch_segments(points: &[Pos2], clip: Rect, emit: impl FnMut([Pos2; 2])) {
+    zone_hatch_segments_with_holes(points, &[], clip, emit);
+}
+
+/// Pair crossings of the exterior and interior paths in the same scan.
+fn zone_hatch_segments_with_holes(points: &[Pos2], holes: &[Vec<Pos2>], clip: Rect, mut emit: impl FnMut([Pos2; 2])) {
     const SPACING: f32 = 18.;
     const LENGTH: f32 = 18.;
     if points.len() < 3 {
@@ -881,7 +1059,10 @@ fn zone_hatch_segments(points: &[Pos2], clip: Rect, mut emit: impl FnMut([Pos2; 
     for index in 0..count {
         let diagonal = first + index as f32 * SPACING;
         intersections.clear();
-        for (a, b) in points.iter().zip(points.iter().cycle().skip(1)).take(points.len()) {
+        let edges = std::iter::once(points)
+            .chain(holes.iter().map(Vec::as_slice))
+            .flat_map(|ring| ring.iter().zip(ring.iter().cycle().skip(1)).take(ring.len()));
+        for (a, b) in edges {
             let (start, end) = (a.x + a.y, b.x + b.y);
             if (start <= diagonal && end > diagonal) || (end <= diagonal && start > diagonal) {
                 intersections.push(a.x + (diagonal - start) * (b.x - a.x) / (end - start));

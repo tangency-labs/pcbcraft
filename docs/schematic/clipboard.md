@@ -310,11 +310,12 @@ Paste restores the holes as part of the pinned footprint and the ratings as
 part of the pinned device definition.
 
 When copied board drawings carry circular-arc edges, the board envelope uses
-`pcbcraft-clipboard/13` and transforms arc centers with paste position and
-rotation. This override retains filled silkscreen polygons (which otherwise use
+`pcbcraft-clipboard/14` and transforms arc centers with paste position and
+rotation. This override retains standalone silkscreen text (which otherwise uses
+`pcbcraft-clipboard/13`), filled silkscreen polygons (which otherwise use
 `pcbcraft-clipboard/12`) and any of the pinned definitions above. Without
 curved drawings the existing board envelope choices still apply; schematic
-formats are unchanged. Older readers refuse `/13`.
+formats are unchanged. Older readers refuse `/14`.
 
 Ordinary PCB paste duplicates logical and physical objects together. It takes
 `text`, `x_nm`, `y_nm`, `board`, `expected_revision`, and a `schematic_targets`
