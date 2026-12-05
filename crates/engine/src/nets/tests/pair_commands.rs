@@ -523,6 +523,42 @@ fn pair_capacity_reuses_only_exact_net_record_proof() {
     assert!(opened.net_registry.require_records_proof(&opened).is_ok());
 }
 
+/// The cold capacity probe writes net rows through the shared Save encoder, so one net with a
+/// long lineage list advances an entry per work unit instead of in a single native row write.
+#[test]
+fn pair_capacity_probe_steps_large_net_lineage_incrementally() {
+    const LINEAGE_LEN: usize = 64;
+    let units = |project: Arc<Project>| {
+        let mut probe = crate::persistence::PairDocumentProbe::new(project, 0);
+        let mut units = 0usize;
+        while probe.step(1).unwrap().is_none() {
+            units += 1;
+        }
+        units
+    };
+    for board in [false, true] {
+        let (session, _) = pair_fixture(board);
+        let small = session.snapshot().unwrap();
+        small.net_registry.validate(&small).unwrap();
+        let mut large = Project::clone(&small);
+        let registry = Arc::make_mut(&mut large.net_registry);
+        let other = registry.records[1].id;
+        let anchor = registry.records[0].primary.clone();
+        Arc::make_mut(&mut registry.records)[0].lineage = (0..LINEAGE_LEN)
+            .map(|index| Lineage {
+                snapshot: crate::board::update::SourceCapture { capture_id: Uuid::from_u128(100 + index as u128), content_digest: "a".repeat(64) },
+                net: (index % 2 == 0).then_some(other),
+                anchor: anchor.clone(),
+            })
+            .collect();
+        let large = Arc::new(large);
+        large.net_registry.validate(&large).unwrap();
+        assert!(large.net_registry.has_records_proof(&large));
+        let (small_units, large_units) = (units(small), units(large));
+        assert!(large_units >= small_units + LINEAGE_LEN, "lineage was written in one unit: {small_units} -> {large_units}");
+    }
+}
+
 /// An explicitly recorded review reason survives naming edits with unchanged endpoints,
 /// while updating endpoints with both members live clears `NeedsReview` back to `Active`.
 #[test]
