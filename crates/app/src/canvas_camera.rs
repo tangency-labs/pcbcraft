@@ -114,6 +114,8 @@ enum CenterRequest {
     GeometryChange(Point),
     /// Fit these model-space corners of a DRC finding to the uncovered pane once it has area.
     FrameBounds([Point; 2]),
+    /// Center a DRC finding's fallback marker without changing zoom; canceled with the finding.
+    FindingCenter(Point),
     /// Frame these opposite model-space corners once the canvas has settled its geometry.
     Frame([Point; 2]),
 }
@@ -530,14 +532,22 @@ impl Camera {
         self.center_requested = Some(CenterRequest::FrameBounds(bounds));
     }
 
+    /// Center a DRC finding's fallback marker once the owning pane has its layout, keeping
+    /// current zoom and clearing if the finding is dismissed before paint.
+    pub(super) fn request_finding_center(&mut self, point: Point) {
+        self.cancel_zoom();
+        self.fit_requested = None;
+        self.center_requested = Some(CenterRequest::FindingCenter(point));
+    }
+
     /// Keep the pending finding frame if cards cover the entire pane.
     pub(super) fn finding_frame_blocked(&self) -> bool {
         matches!(self.center_requested, Some(CenterRequest::FrameBounds(_))) && self.uncovered.is_some_and(|rect| !rect.is_positive())
     }
 
-    /// Cancel only the DRC fit, leaving ordinary camera navigation alone.
+    /// Cancel only the DRC fit or fallback marker center, leaving ordinary camera navigation alone.
     pub(super) fn cancel_finding_frame(&mut self) {
-        if matches!(self.center_requested, Some(CenterRequest::FrameBounds(_))) {
+        if matches!(self.center_requested, Some(CenterRequest::FrameBounds(_) | CenterRequest::FindingCenter(_))) {
             self.center_requested = None;
         }
     }
@@ -568,7 +578,7 @@ impl Camera {
         self.uncovered = next;
         if let Some(request) = self.center_requested.take() {
             match request {
-                CenterRequest::NextLayout(point) => self.center_on(point),
+                CenterRequest::NextLayout(point) | CenterRequest::FindingCenter(point) => self.center_on(point),
                 CenterRequest::GeometryChange(point) if !stable => self.center_on(point),
                 CenterRequest::GeometryChange(_) => return false,
                 CenterRequest::FrameBounds([min, max]) => {
@@ -1559,5 +1569,37 @@ mod tests {
         for corner in crate::sheet_text::extent(&session.project().unwrap().texts()[0]) {
             assert!(rect.contains(camera.screen(corner, rect)), "{corner:?} stays outside {rect:?} after Fit");
         }
+    }
+
+    /// Canceling a DRC finding clears a pending fallback marker center without clearing ordinary
+    /// Browser `request_center` requests; an uncanceled fallback center keeps the current zoom.
+    #[test]
+    fn cancel_finding_frame_clears_fallback_center_without_touching_ordinary_center() {
+        let canvas = Rect::from_min_size(Pos2::ZERO, vec2(600., 400.));
+        let clear = canvas.shrink(20.);
+        let marker = Point { x_nm: 25_000_000, y_nm: -15_000_000 };
+
+        // Canceled fallback marker center must not move the camera on the next paint.
+        let mut camera = Camera::board();
+        camera.set_uncovered(canvas, clear);
+        let before = camera.saved_state();
+        camera.request_finding_center(marker);
+        camera.cancel_finding_frame();
+        assert!(!camera.set_uncovered(canvas, clear));
+        assert_eq!(camera.saved_state(), before);
+
+        // Uncanceled fallback marker center moves to the marker without changing zoom.
+        let zoom_before = camera.zoom();
+        camera.request_finding_center(marker);
+        assert!(camera.set_uncovered(canvas, clear));
+        assert_eq!(camera.zoom(), zoom_before);
+        assert!((camera.screen(marker, canvas) - canvas.center()).length() < 1.0);
+
+        // Ordinary Browser `request_center` survives `cancel_finding_frame`.
+        let browser_target = Point { x_nm: -40_000_000, y_nm: 30_000_000 };
+        camera.request_center(browser_target);
+        camera.cancel_finding_frame();
+        assert!(camera.set_uncovered(canvas, clear));
+        assert!((camera.screen(browser_target, canvas) - canvas.center()).length() < 1.0);
     }
 }

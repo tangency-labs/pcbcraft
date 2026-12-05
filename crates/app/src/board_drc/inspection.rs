@@ -133,12 +133,18 @@ impl Work for Job {
                     if active.targets.whole {
                         let total = footprint.extent_item_count();
                         if active.index < total {
-                            if !active.targets.pads.is_empty()
-                                && let Some(number) = footprint.pad_number(active.index)
-                                && active.targets.pads.contains(number)
-                                && let Some(corners) = footprint.pad_corners(active.index)
-                            {
-                                out.selection.add(Cue::Pad(corners), corners, 0);
+                            if !active.targets.pads.is_empty() {
+                                if let Some(number) = footprint.pad_number(active.index)
+                                    && active.targets.pads.contains(number)
+                                {
+                                    for corners in footprint.pad_land_corners(active.index) {
+                                        out.selection.add(Cue::Pad(corners), corners, 0);
+                                    }
+                                } else if let Some((number, corners)) = footprint.extent_pad_copper_artwork(active.index)
+                                    && active.targets.pads.contains(number)
+                                {
+                                    out.selection.add(Cue::Pad(corners), corners, 0);
+                                }
                             }
                             if let Some(bounds) = footprint.extent_item(active.index, &mut active.tracker) {
                                 out.selection.include(bounds, 0);
@@ -147,15 +153,27 @@ impl Work for Job {
                         } else {
                             self.placement = None;
                         }
-                    } else if let Some(number) = footprint.pad_number(active.index) {
-                        if active.targets.pads.contains(number)
-                            && let Some(corners) = footprint.pad_corners(active.index)
+                    } else if active.index < footprint.pad_count() {
+                        if let Some(number) = footprint.pad_number(active.index)
+                            && active.targets.pads.contains(number)
                         {
-                            out.selection.add(Cue::Pad(corners), corners, 0);
+                            for corners in footprint.pad_land_corners(active.index) {
+                                out.selection.add(Cue::Pad(corners), corners, 0);
+                            }
                         }
                         active.index += 1;
                     } else {
-                        self.placement = None;
+                        let artwork_index = active.index - footprint.pad_count();
+                        if artwork_index < footprint.layer_artwork_count() {
+                            if let Some((number, corners)) = footprint.pad_copper_artwork(artwork_index)
+                                && active.targets.pads.contains(number)
+                            {
+                                out.selection.add(Cue::Pad(corners), corners, 0);
+                            }
+                            active.index += 1;
+                        } else {
+                            self.placement = None;
+                        }
                     }
                 } else {
                     self.placement = None;

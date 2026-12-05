@@ -160,7 +160,7 @@ impl Field {
     }
 
     /// A field may carry metadata alone. Only fields with all three presentation parts draw.
-    fn text(&self) -> Option<(&LayerRef, Text)> {
+    pub(super) fn text(&self) -> Option<(&LayerRef, Text)> {
         let layer = self.layer.as_ref()?;
         Some((layer, Text { at: self.at?, style: self.style?, content: Content::Field { id: self.id.clone() } }))
     }
@@ -256,7 +256,7 @@ impl Text {
     }
 
     /// Resolve field and label text into the same local stroke paths as board text.
-    fn paths(&self, component: Option<(&str, &str)>, fields: &[Field]) -> impl Iterator<Item = Path> + use<> {
+    pub(super) fn paths(&self, component: Option<(&str, &str)>, fields: &[Field]) -> impl Iterator<Item = Path> + use<> {
         let stroke_nm = self.style.stroke_nm;
         self.drawing(component, fields).text_paths().into_iter().map(move |points| Path { points, stroke_nm, closed: false, triangles: Vec::new() })
     }

@@ -2463,6 +2463,12 @@ fn drc_distinct_short_activation_and_repaint_are_batched() {
         modifiers: egui::Modifiers::NONE,
     });
     h.step();
+    {
+        let selection = h.state_mut().views.active.board.drc.selection(revision, board).unwrap();
+        let all_ids: BTreeSet<_> = selection.overlay_texture_ids().into_iter().collect();
+        let (press_uploads, press_bytes, _, _) = drain_overlay_uploads(&recorded, &all_ids, tokens);
+        assert_eq!((press_uploads, press_bytes), (0, 0), "middle-button press must not upload overlay tiles");
+    }
     let drag_end = pointer + egui::vec2(18., 12.);
     h.input_mut().events.push(egui::Event::PointerMoved(drag_end));
     h.step();
@@ -2471,11 +2477,14 @@ fn drc_distinct_short_activation_and_repaint_are_batched() {
         let selection = h.state_mut().views.active.board.drc.selection(revision, board).unwrap();
         assert!(!selection.overlay_ready(), "post-pan overlay rebuild should be in progress on first frame");
         assert!(selection.visits_this_paint <= 256);
+        let all_ids: BTreeSet<_> = selection.overlay_texture_ids().into_iter().collect();
+        let (pan_uploads, pan_bytes, _, _) = drain_overlay_uploads(&recorded, &all_ids, tokens);
+        assert!(pan_uploads <= 1, "at most one overlay tile uploaded on pan trigger frame, got {pan_uploads}");
+        assert!(pan_bytes <= 256 * 256 * 4, "pan trigger tile upload exceeded 256 KiB: {pan_bytes}");
     }
     let (pan_prims, pan_verts, pan_indices) = tessellated_overlay(&h, &tile_ids);
     assert!(pan_prims > 0 && pan_prims <= tile_ids.len(), "first pan frame must emit retained tile quads, got {pan_prims}");
     assert_eq!((pan_verts, pan_indices), (pan_prims * 4, pan_prims * 6));
-    recorded.lock().unwrap().clear();
     h.input_mut().events.push(egui::Event::PointerButton {
         pos: drag_end,
         button: egui::PointerButton::Middle,
@@ -2506,11 +2515,14 @@ fn drc_distinct_short_activation_and_repaint_are_batched() {
         let selection = h.state_mut().views.active.board.drc.selection(revision, board).unwrap();
         assert!(!selection.overlay_ready(), "post-zoom overlay rebuild should be in progress on first frame");
         assert!(selection.visits_this_paint <= 256);
+        let all_ids: BTreeSet<_> = selection.overlay_texture_ids().into_iter().collect();
+        let (zoom_uploads, zoom_bytes, _, _) = drain_overlay_uploads(&recorded, &all_ids, tokens);
+        assert!(zoom_uploads <= 1, "at most one overlay tile uploaded on zoom trigger frame, got {zoom_uploads}");
+        assert!(zoom_bytes <= 256 * 256 * 4, "zoom trigger tile upload exceeded 256 KiB: {zoom_bytes}");
     }
     let (zoom_prims, zoom_verts, zoom_indices) = tessellated_overlay(&h, &post_pan_ids);
     assert!(zoom_prims > 0 && zoom_prims <= post_pan_ids.len(), "first wheel-zoom frame must emit retained tile quads, got {zoom_prims}");
     assert_eq!((zoom_verts, zoom_indices), (zoom_prims * 4, zoom_prims * 6));
-    recorded.lock().unwrap().clear();
     let post_zoom_ids = finish_overlay_rebuild(&mut h, &post_pan_ids, 160);
     assert!(!post_zoom_ids.is_empty() && post_zoom_ids.len() <= 64);
     assert!(post_zoom_ids.iter().all(|id| !post_pan_ids.contains(id)), "post-zoom rebuild must swap to fresh tile IDs");
@@ -2611,6 +2623,98 @@ fn drc_shows_and_focuses_an_existing_short() {
     assert!(app.views.highlight_for(schematic, &app.session).is_empty());
     assert_eq!(h.state().session.revision(), revision);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// DRC finding rows publish pane-scoped live handles (`board_drc:{view}:finding:{index}`) that
+/// track stale/current disabled state, and parking a PCB split pane releases its overlay textures
+/// while keeping logical cues so reopening the split restores the overlay.
+#[test]
+fn drc_finding_handles_and_parked_pane_overlay_cache_release() {
+    let mut h = shorted_routable();
+    let pcb = h.state().views.active.id();
+    let board = h.state().views.active.board.target.unwrap();
+    let ctx = h.ctx.clone();
+    click(&mut h, "Analyze");
+    click(&mut h, "Run design rules check");
+    finish_drc(&mut h);
+    h.state_mut().automation.observing = true;
+    h.run();
+
+    let prefix = format!("board_drc:{}:finding:", pcb.0);
+    let handles = h.state_mut().automation_command(&ctx, "ui.handles", &json!({"window": 0, "prefix": prefix})).unwrap();
+    let rows = handles["handles"].as_array().unwrap();
+    assert!(rows.len() >= 2, "expected published DRC finding row handles: {handles}");
+    assert!(rows.iter().any(|t| t["name"] == format!("{prefix}0") && t["enabled"] == true), "{handles}");
+    assert!(rows.iter().any(|t| t["name"] == format!("{prefix}1") && t["enabled"] == true), "{handles}");
+
+    // Click finding 0 via its published handle, wait for inspection + overlay tiles to become ready.
+    let target = h.state_mut().automation_command(&ctx, "ui.at", &json!({"window": 0, "handle": format!("{prefix}0")})).unwrap();
+    let at_pos = egui::pos2(target["x"].as_f64().unwrap() as f32, target["y"].as_f64().unwrap() as f32);
+    h.input_mut().events.extend([
+        egui::Event::PointerMoved(at_pos),
+        egui::Event::PointerButton { pos: at_pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+        egui::Event::PointerButton { pos: at_pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+    ]);
+    h.step();
+    finish_drc(&mut h);
+    let revision = h.state().session.revision();
+    for _ in 0..32 {
+        h.step();
+        if h.state_mut().views.view_mut(pcb).unwrap().board.drc.selection(revision, board).is_some_and(|s| s.overlay_ready()) {
+            break;
+        }
+    }
+    assert!(
+        !h.state_mut().views.view_mut(pcb).unwrap().board.drc.selection(revision, board).unwrap().overlay_texture_ids().is_empty(),
+        "visible PCB pane should hold ready overlay textures"
+    );
+
+    // Open Schematic beside PCB: both panes are visible so PCB retains its overlay textures.
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Open Schematic beside current view");
+    h.run();
+    let schematic = h.state().views.hosts[&h.state().views.host]
+        .layout
+        .visible_views()
+        .into_iter()
+        .find(|&id| h.state().views.view(id).unwrap().workspace == Workspace::Schematic)
+        .unwrap();
+    assert!(
+        !h.state_mut().views.view_mut(pcb).unwrap().board.drc.selection(revision, board).unwrap().overlay_texture_ids().is_empty(),
+        "visible split PCB pane should retain overlay textures"
+    );
+
+    // Collapse the split keeping Schematic active: PCB parks and immediately drops overlay textures.
+    h.state_mut().run_window_command(&ctx, "view.split", &json!({"view": schematic.0, "split": false})).unwrap();
+    assert!(
+        h.state_mut().views.view_mut(pcb).unwrap().board.drc.selection(revision, board).unwrap().overlay_texture_ids().is_empty(),
+        "parked PCB pane must release finding overlay textures"
+    );
+
+    // Reopen the split and focus PCB: logical cues survived parking so textures rebuild cleanly.
+    h.state_mut().run_window_command(&ctx, "view.split", &json!({"view": schematic.0, "split": true})).unwrap();
+    h.state_mut().activate_editor(&ctx, pcb);
+    for _ in 0..32 {
+        h.step();
+        if h.state_mut().views.view_mut(pcb).unwrap().board.drc.selection(revision, board).is_some_and(|s| s.overlay_ready()) {
+            break;
+        }
+    }
+    assert!(
+        !h.state_mut().views.view_mut(pcb).unwrap().board.drc.selection(revision, board).unwrap().overlay_texture_ids().is_empty(),
+        "reopened PCB pane should rebuild overlay textures from retained cues"
+    );
+
+    // Editing the board makes the report stale; finding rows remain published with enabled: false.
+    h.state_mut().run(
+        pcbcraft_engine::ADD_VIA,
+        &json!({"at":{"x_nm":25_000_000,"y_nm":25_000_000},"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":revision}),
+    );
+    h.run();
+    let stale_handles = h.state_mut().automation_command(&ctx, "ui.handles", &json!({"window": 0, "prefix": prefix})).unwrap();
+    let stale_rows = stale_handles["handles"].as_array().unwrap();
+    assert!(stale_rows.len() >= 2, "stale finding rows should remain visible: {stale_handles}");
+    assert!(stale_rows.iter().all(|t| t["enabled"] == false), "stale finding rows must publish enabled: false: {stale_handles}");
 }
 /// Vias of different sizes show their sizes as "Mixed" and offer no field that would overwrite
 /// the other dimension; vias of one size stay editable.

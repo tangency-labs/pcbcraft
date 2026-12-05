@@ -822,6 +822,7 @@ impl EditorViews {
         }
         let mut ready = None;
         let mut done = false;
+        self.release_hidden_overlay_caches();
         for view in self.all_mut() {
             let board = view.board.target;
             let checking = view.board.drc.poll(session, board);
@@ -835,7 +836,7 @@ impl EditorViews {
                     if let Some(bounds) = focus.bounds {
                         view.camera.request_frame_bounds(bounds);
                     } else {
-                        view.camera.request_center(focus.at);
+                        view.camera.request_finding_center(focus.at);
                     }
                     ready = Some((input, board, focus.counterparts));
                 }
@@ -1230,6 +1231,7 @@ impl EditorViews {
         if let Some(view) = self.view_mut(id) {
             view.switch(workspace, session);
         }
+        self.release_hidden_overlay_caches();
     }
 
     /// Switch the originating pane's document, retaining prior navigation privately. Views in
@@ -1279,12 +1281,24 @@ impl EditorViews {
         }
     }
 
+    /// Release finding overlay caches for views not currently visible as PCB canvases (parked
+    /// split panes, inactive tabs, schematic workspaces or auxiliary views).
+    fn release_hidden_overlay_caches(&mut self) {
+        let visible: BTreeSet<ViewId> = self.hosts.values().flat_map(|host| host.layout.visible_views()).collect();
+        for view in self.all_mut() {
+            if !visible.contains(&view.id()) || view.workspace != Workspace::Board || view.auxiliary() {
+                view.board.drc.clear_overlay_cache();
+            }
+        }
+    }
+
     /// Invalidate captured input across focus, layout and project transitions without editing.
     pub(super) fn suspend(&mut self) {
         self.pending_reveal.clear();
         for view in self.all_mut() {
             view.release_input();
         }
+        self.release_hidden_overlay_caches();
     }
 
     /// Change only the current host's focused pane. Other hosts keep their focus and panels.
@@ -1723,7 +1737,8 @@ impl PcbApp {
             // In Compact it also follows a right-docked Selection filters card instead of overlapping it.
             let drc_area = follow(drc_area, [on_side(&self.views.active.panels, FILTERS, Position::Right, filters_rect)], compact);
             let revision = self.session.revision();
-            match self.views.active.board.drc.show(ui, drc_area, revision, self.preferences.units) {
+            let view = self.views.active.id().0;
+            match self.views.active.board.drc.show(ui, view, drc_area, revision, self.preferences.units) {
                 crate::board_drc::Action::Focus { board, index } => {
                     if self.views.probe_drc_finding(self.views.active.id(), board, index, &self.session) {
                         self.repaint_editors(ui.ctx());
@@ -2124,7 +2139,15 @@ mod tests {
                 vec![Violation { kind: Kind::Short, message: String::new(), at: Point { x_nm: 0, y_nm: 0 }, items, nets: Vec::new() }],
             );
             assert!(views.probe_drc_finding(pcb, board, 0, &session));
-            views.poll_drc(&session, &egui::Context::default());
+            // `jobs::Queue` runs inline incremental batches in `#[cfg(test)]`.
+            let ctx = egui::Context::default();
+            for _ in 0..100 {
+                views.poll_drc(&session, &ctx);
+                if !views.view(pcb).unwrap().board.drc.pending() {
+                    break;
+                }
+            }
+            assert!(!views.view(pcb).unwrap().board.drc.pending(), "DRC finding probe did not finish in bounded batches: {name}");
             let expected_symbols: BTreeSet<_> = expected.iter().map(|&i| symbols[i].clone()).collect();
             let expected_placements: BTreeSet<_> = expected.iter().map(|&i| ids[i].clone()).collect();
             assert_eq!(views.schematic_paint_highlight(schematic, &session).symbols, expected_symbols, "{name}");

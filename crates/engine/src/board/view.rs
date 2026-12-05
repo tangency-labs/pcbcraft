@@ -927,10 +927,89 @@ impl<'a> InspectionFootprint<'a> {
         Some(self.definition?.pads.get(index)?.number.as_str())
     }
 
-    /// Project the same four bounds corners as the ordinary board view.
-    pub fn pad_corners(&self, index: usize) -> Option<[Point; 4]> {
-        let pad = self.effective_pad(index)?;
-        Some(rectangle_points(self.footprint, pad.center, pad.width_nm, pad.height_nm, pad.rotation))
+    /// Resolve the copper land corner quads that the board view draws for one pad across its
+    /// applicable copper layers, including `pad_stack` overrides and `opposite_copper` lands.
+    /// Simple pads without overrides or analytic shapes skip stack resolution.
+    pub fn pad_land_corners(&self, index: usize) -> Vec<[Point; 4]> {
+        let Some(pad) = self.effective_pad(index) else { return Vec::new() };
+        let default_corners = || {
+            if pad.shape.uses_analytic_material() {
+                pad.land().place_on(pad.center, self.footprint).bounds_points()
+            } else {
+                rectangle_points(self.footprint, pad.center, pad.width_nm, pad.height_nm, pad.rotation)
+            }
+        };
+        if pad.pad_stack.is_none() && pad.opposite_copper.is_none() {
+            return vec![default_corners()];
+        }
+        let copper_layers = CopperLayers::resolve(self.project.board.setup.as_ref(), pad.copper, self.footprint.bottom);
+        let stack = resolve_pad_stack(self.footprint, pad, &copper_layers);
+        let inherits = match &copper_layers {
+            CopperLayers::Resolved { layers, .. } => {
+                let overridden = stack.as_ref().map_or(&[][..], |s| s.copper.as_slice());
+                layers.iter().any(|id| !overridden.iter().any(|(key, _)| key == id))
+            }
+            _ => true,
+        };
+        let mut lands = Vec::new();
+        if inherits {
+            lands.push(default_corners());
+        }
+        if let Some(stack) = stack {
+            for (_, land) in stack.copper {
+                if let Some(land) = land {
+                    let corners = land.bounds_points();
+                    if !lands.contains(&corners) {
+                        lands.push(corners);
+                    }
+                }
+            }
+        }
+        lands
+    }
+
+    /// Number of pinned layer-artwork items for bounded pad-owned copper checks.
+    pub fn layer_artwork_count(&self) -> usize {
+        self.definition.map_or(0, |definition| definition.layer_artwork.len())
+    }
+
+    /// Return the owning pad number and board-space bounds quad when `index` addresses installed
+    /// pad-owned copper artwork.
+    pub fn pad_copper_artwork(&self, index: usize) -> Option<(&str, [Point; 4])> {
+        let definition = self.definition?;
+        let super::user_artwork::Artwork::Shape {
+            layer: layer @ super::user_artwork::LayerRef::Copper { owner: super::user_artwork::CopperOwner::Pad { number }, .. },
+            shape,
+        } = definition.layer_artwork.get(index)?
+        else {
+            return None;
+        };
+        resolve_user_artwork_layer(self.project, self.footprint, definition, layer)?;
+        let corners = match &shape.geometry {
+            crate::library_graphics::Geometry::Rectangle { min, max } => [
+                self.footprint.point(*min),
+                self.footprint.point(Point { x_nm: max.x_nm, y_nm: min.y_nm }),
+                self.footprint.point(*max),
+                self.footprint.point(Point { x_nm: min.x_nm, y_nm: max.y_nm }),
+            ],
+            _ => {
+                let [min, max] = artwork_bounds(self.footprint, shape, (shape.stroke_nm + 1) / 2)?;
+                [min, Point { x_nm: max.x_nm, y_nm: min.y_nm }, max, Point { x_nm: min.x_nm, y_nm: max.y_nm }]
+            }
+        };
+        Some((number.as_str(), corners))
+    }
+
+    /// Return the owning pad number and bounds quad when a whole-footprint extent step
+    /// addresses installed pad-owned copper artwork.
+    pub fn extent_pad_copper_artwork(&self, extent_index: usize) -> Option<(&str, [Point; 4])> {
+        let definition = self.definition?;
+        let start = definition.pads.len()
+            + definition.non_plated_holes.len()
+            + definition.mechanical_slots.len()
+            + definition.graphics.len()
+            + definition.artwork.len();
+        self.pad_copper_artwork(extent_index.checked_sub(start)?)
     }
 
     /// Total number of bounded framing items for whole-placement extent collection.
@@ -941,6 +1020,8 @@ impl<'a> InspectionFootprint<'a> {
                 + definition.mechanical_slots.len()
                 + definition.graphics.len()
                 + definition.artwork.len()
+                + definition.layer_artwork.len()
+                + definition.fields.len()
                 + definition.silkscreen.len()
                 + definition.outline_cutouts.len()
                 + definition.outline_segments.len()
@@ -974,28 +1055,15 @@ impl<'a> InspectionFootprint<'a> {
                 let top = center.y_nm - land.geometry.width_nm.max(land.geometry.height_nm) / 2;
                 tracker.top_pad = Some(tracker.top_pad.map_or(top, |prev| prev.min(top)));
             }
-            let corners = rectangle_points(self.footprint, pad.center, pad.width_nm, pad.height_nm, pad.rotation);
-            if pad.pad_stack.is_none() && pad.opposite_copper.is_none() {
-                return point_bounds(corners, 0);
+            let mut bounds = point_bounds(self.pad_land_corners(index).into_iter().flatten(), 0);
+            if let Some(drill_nm) = pad.drill_nm {
+                bounds = merge_bounds(bounds, point_bounds([self.footprint.point(pad.center)], (drill_nm + 1) / 2));
             }
-            let copper_layers = CopperLayers::resolve(self.project.board.setup.as_ref(), pad.copper, self.footprint.bottom);
-            let stack = resolve_pad_stack(self.footprint, pad, &copper_layers);
-            let inherits = match &copper_layers {
-                CopperLayers::Resolved { layers, .. } => layers.len() > stack.as_ref().map_or(0, |s| s.copper.len()),
-                _ => true,
-            };
-            let mut points = Vec::new();
-            if inherits {
-                points.extend(corners);
+            if let Some(slot) = pad.plated_slot {
+                let at = self.footprint.point(pad.center);
+                bounds = merge_bounds(bounds, slot.resolve(at, self.footprint.rotation, self.footprint.bottom).map(|slot| slot.extents()));
             }
-            if let Some(stack) = stack {
-                for (_, land) in stack.copper {
-                    if let Some(land) = land {
-                        points.extend(land.bounds_points());
-                    }
-                }
-            }
-            return point_bounds(points, 0);
+            return bounds;
         }
         let index = index - definition.pads.len();
         if let Some(hole) = definition.non_plated_holes.get(index) {
@@ -1017,6 +1085,31 @@ impl<'a> InspectionFootprint<'a> {
             return artwork_bounds(self.footprint, &artwork.graphic, half);
         }
         let index = index - definition.artwork.len();
+        if let Some(item) = definition.layer_artwork.get(index) {
+            resolve_user_artwork_layer(self.project, self.footprint, definition, item.layer())?;
+            return match item {
+                super::user_artwork::Artwork::Shape { shape, .. } => artwork_bounds(self.footprint, shape, (shape.stroke_nm + 1) / 2),
+                super::user_artwork::Artwork::Text { text, .. } => self.user_text_bounds(definition, text),
+                super::user_artwork::Artwork::Dimension(note) => {
+                    let mut bounds = None;
+                    for path in note.paths().ok()? {
+                        let half = (path.stroke_nm + 1) / 2;
+                        bounds = merge_bounds(bounds, point_bounds(path.points.into_iter().map(|point| self.footprint.point(point)), half));
+                    }
+                    bounds
+                }
+            };
+        }
+        let index = index - definition.layer_artwork.len();
+        if let Some(field) = definition.fields.get(index) {
+            if !field.visible {
+                return None;
+            }
+            let (layer, text) = field.text()?;
+            resolve_user_artwork_layer(self.project, self.footprint, definition, layer)?;
+            return self.user_text_bounds(definition, &text);
+        }
+        let index = index - definition.fields.len();
         if let Some(path) = definition.silkscreen.get(index) {
             let style = self.project.board.silkscreen.unwrap_or_default();
             for point in &path.points {
@@ -1038,6 +1131,16 @@ impl<'a> InspectionFootprint<'a> {
             return self.unclipped_reference_bounds(definition, *tracker);
         }
         None
+    }
+
+    /// Bound one placed user-artwork or positioned-field text item using the ordinary text path
+    /// resolver, without invoking silkscreen clipping.
+    fn user_text_bounds(&self, definition: &super::definition::FootprintDefinition, text: &super::user_artwork::Text) -> Option<[Point; 2]> {
+        let reference = self.footprint.reference_on(self.project);
+        let value = self.footprint.display_value(self.project);
+        let component = reference.map(|reference| (reference, value.as_ref()));
+        let half = (text.style.stroke_nm + 1) / 2;
+        point_bounds(text.paths(component, &definition.fields).flat_map(|path| path.points).map(|point| self.footprint.point(point)), half)
     }
 
     /// Compute the unclipped generated reference extent using the tracked pad/silk top, avoiding
@@ -1075,6 +1178,37 @@ impl<'a> InspectionFootprint<'a> {
             }),
             half,
         )
+    }
+}
+
+/// Merge two optional axis-aligned bounding boxes.
+fn merge_bounds(a: Option<[Point; 2]>, b: Option<[Point; 2]>) -> Option<[Point; 2]> {
+    match (a, b) {
+        (Some([amin, amax]), Some([bmin, bmax])) => Some([
+            Point { x_nm: amin.x_nm.min(bmin.x_nm), y_nm: amin.y_nm.min(bmin.y_nm) },
+            Point { x_nm: amax.x_nm.max(bmax.x_nm), y_nm: amax.y_nm.max(bmax.y_nm) },
+        ]),
+        (Some(bounds), None) | (None, Some(bounds)) => Some(bounds),
+        (None, None) => None,
+    }
+}
+
+/// Resolve one footprint-local layer reference against the installed board stack.
+fn resolve_user_artwork_layer(
+    project: &Project,
+    footprint: &super::Footprint,
+    definition: &super::definition::FootprintDefinition,
+    layer: &super::user_artwork::LayerRef,
+) -> Option<Uuid> {
+    match layer {
+        super::user_artwork::LayerRef::User { id } => {
+            let user = definition.user_layers.iter().find(|user| user.id == *id && user.visibility == super::user_artwork::Visibility::Board)?;
+            super::user_artwork::bound_layer(project, user)
+        }
+        _ => {
+            let installed = project.board.setup.as_ref().map(|setup| setup.layers()).unwrap_or_default();
+            layer.sided_layer(installed, footprint.bottom)
+        }
     }
 }
 
@@ -1854,5 +1988,164 @@ mod tests {
         assert!(min.x_nm <= origin_x - 10_000_000 - 75_000);
         assert!(max.x_nm >= origin_x + 50_000_000 + 75_000);
         assert!(max.y_nm >= origin_y + 127 * 500_000 + 500_000);
+    }
+
+    /// Whole-footprint inspection bounds include installed `layer_artwork` (shapes, text,
+    /// dimensions) and visible positioned fields while ignoring hidden fields, `FootprintOnly`
+    /// layers and unbound user layers — without invoking silkscreen clipping or full resolution.
+    #[test]
+    fn inspection_footprint_bounds_include_installed_layer_artwork_and_visible_fields() {
+        use super::super::user_artwork::{
+            Artwork, Content, Dimension, DimensionNote, Field, FieldRole, Layer, LayerRef, LocalSide, TechnicalPurpose, Text, TextStyle, Visibility,
+        };
+        use crate::library_graphics::{Fill, Geometry, Graphic};
+
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        session.apply(crate::PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+        let symbol = session.project().unwrap().symbols()[0].id();
+        let revision = session.revision();
+        session
+            .apply(
+                crate::PLACE_FOOTPRINT,
+                &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0,"expected_revision":revision}),
+            )
+            .unwrap();
+        session
+            .apply(
+                crate::INITIALIZE_BOARD_SETUP,
+                &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        // Add one board-side User layer named "Assembly Notes" so the footprint's Board-visible
+        // user layer binds to it, while "Unbound Notes" stays unbound.
+        let mut setup = serde_json::to_value(session.project().unwrap().board.setup.as_ref().unwrap()).unwrap();
+        let user_id = Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_0000_cafe);
+        setup["layers"].as_array_mut().unwrap().push(json!({
+            "id": user_id,
+            "name": "Assembly Notes",
+            "purpose": "user",
+            "visible": true
+        }));
+        session.apply(crate::SET_BOARD_SETUP, &json!({"setup":setup,"expected_revision":session.revision()})).unwrap();
+
+        let mut project = Project::clone(&session.snapshot().unwrap());
+        let fp_key = project.board.footprints()[0].key().unwrap();
+        let mut def = (**project.board.definitions.get(&fp_key).unwrap()).clone();
+        let style = TextStyle {
+            height_nm: 1_000_000,
+            width_nm: 800_000,
+            stroke_nm: 150_000,
+            rotation_mdeg: 0,
+            horizontal: None,
+            vertical: None,
+            mirrored: false,
+        };
+        def.user_layers = vec![
+            Layer { id: "u_bound".into(), name: "Assembly Notes".into(), visibility: Visibility::Board },
+            Layer { id: "u_private".into(), name: "Assembly Notes".into(), visibility: Visibility::FootprintOnly },
+            Layer { id: "u_unbound".into(), name: "Unbound Notes".into(), visibility: Visibility::Board },
+        ];
+        def.layer_artwork = vec![
+            Artwork::Shape {
+                layer: LayerRef::Technical { purpose: TechnicalPurpose::Fabrication, side: LocalSide::Mounting },
+                shape: Graphic {
+                    stroke_nm: 200_000,
+                    fill: Fill::None,
+                    geometry: Geometry::Line { from: Point { x_nm: -25_000_000, y_nm: 0 }, to: Point { x_nm: -20_000_000, y_nm: 0 } },
+                },
+            },
+            Artwork::Text {
+                layer: LayerRef::User { id: "u_bound".into() },
+                text: Text { at: Point { x_nm: 30_000_000, y_nm: 0 }, style, content: Content::Literal { value: "NOTE".into() } },
+            },
+            Artwork::Dimension(Box::new(DimensionNote {
+                layer: LayerRef::Technical { purpose: TechnicalPurpose::Fabrication, side: LocalSide::Mounting },
+                dimension: Dimension::Aligned {
+                    from: Point { x_nm: 0, y_nm: -15_000_000 },
+                    to: Point { x_nm: 5_000_000, y_nm: -15_000_000 },
+                    offset_nm: -3_000_000,
+                },
+                style: Some(style),
+                units: None,
+                precision: None,
+                prefix: None,
+                suffix: None,
+                override_text: None,
+                label_at: None,
+            })),
+            // Private and unbound user layers must NOT expand bounds.
+            Artwork::Shape {
+                layer: LayerRef::User { id: "u_private".into() },
+                shape: Graphic {
+                    stroke_nm: 100_000,
+                    fill: Fill::None,
+                    geometry: Geometry::Line { from: Point { x_nm: -200_000_000, y_nm: 0 }, to: Point { x_nm: -190_000_000, y_nm: 0 } },
+                },
+            },
+            Artwork::Shape {
+                layer: LayerRef::User { id: "u_unbound".into() },
+                shape: Graphic {
+                    stroke_nm: 100_000,
+                    fill: Fill::None,
+                    geometry: Geometry::Line { from: Point { x_nm: 0, y_nm: 200_000_000 }, to: Point { x_nm: 5_000_000, y_nm: 200_000_000 } },
+                },
+            },
+        ];
+        def.fields = vec![
+            Field {
+                id: "f_val".into(),
+                name: "Value".into(),
+                value: "10k".into(),
+                visible: true,
+                role: FieldRole::Value,
+                layer: Some(LayerRef::Technical { purpose: TechnicalPurpose::Fabrication, side: LocalSide::Mounting }),
+                at: Some(Point { x_nm: 0, y_nm: 22_000_000 }),
+                style: Some(style),
+            },
+            Field {
+                id: "f_hidden".into(),
+                name: "Hidden".into(),
+                value: "SECRET".into(),
+                visible: false,
+                role: FieldRole::Custom,
+                layer: Some(LayerRef::Technical { purpose: TechnicalPurpose::Fabrication, side: LocalSide::Mounting }),
+                at: Some(Point { x_nm: 200_000_000, y_nm: 0 }),
+                style: Some(style),
+            },
+        ];
+        Arc::make_mut(&mut project.board).definitions.insert(fp_key, Arc::new(def));
+        project.board_graphics.lock().unwrap().slots.clear();
+        let project = Arc::new(project);
+        let board = project.boards().next().unwrap();
+        let id = board.footprint_ids().next().unwrap();
+
+        super::super::silkscreen::CLIPPED_CALLS.with(|c| c.set(0));
+        FOOTPRINT_GEOMETRY_RESOLUTIONS.with(|c| c.set(0));
+        super::super::PLACEMENT_GEOMETRY_VISITS.set(0);
+
+        let fp = board.inspection_footprint(&id).unwrap();
+        let mut tracker = ExtentTracker::default();
+        let mut total_bounds: Option<[Point; 2]> = None;
+        for i in 0..fp.extent_item_count() {
+            if let Some([lo, hi]) = fp.extent_item(i, &mut tracker) {
+                let [min, max] = total_bounds.get_or_insert([lo, hi]);
+                min.x_nm = min.x_nm.min(lo.x_nm);
+                min.y_nm = min.y_nm.min(lo.y_nm);
+                max.x_nm = max.x_nm.max(hi.x_nm);
+                max.y_nm = max.y_nm.max(hi.y_nm);
+            }
+        }
+        assert_eq!(super::super::silkscreen::CLIPPED_CALLS.with(|c| c.get()), 0);
+        assert_eq!(FOOTPRINT_GEOMETRY_RESOLUTIONS.with(|c| c.get()), 0);
+        assert_eq!(super::super::PLACEMENT_GEOMETRY_VISITS.get(), 0);
+        let [min, max] = total_bounds.unwrap();
+        assert!(min.x_nm <= -25_100_000, "fabrication shape should expand min.x: {min:?}");
+        assert!(max.x_nm >= 30_000_000, "bound user-layer text should expand max.x: {max:?}");
+        assert!(min.y_nm <= -18_000_000, "fabrication dimension should expand min.y: {min:?}");
+        assert!(max.y_nm >= 22_000_000, "visible positioned field should expand max.y: {max:?}");
+        assert!(min.x_nm > -100_000_000, "FootprintOnly layer artwork must not expand min.x: {min:?}");
+        assert!(max.x_nm < 100_000_000, "hidden field must not expand max.x: {max:?}");
+        assert!(max.y_nm < 100_000_000, "unbound user-layer artwork must not expand max.y: {max:?}");
     }
 }

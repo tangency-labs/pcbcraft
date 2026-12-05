@@ -29,7 +29,7 @@ pub struct Note {
 impl Note {
     /// Resolve local geometry and styled label paths. Invalid local coordinates, annotation text
     /// or a manufacturing layer prevent an authored dimension from reaching a board.
-    pub(super) fn paths(&self) -> Result<Vec<Path>, String> {
+    pub(in crate::board) fn paths(&self) -> Result<Vec<Path>, String> {
         if !self.layer.allows_annotations() {
             return Err("footprint dimensions require a user or fabrication layer".into());
         }

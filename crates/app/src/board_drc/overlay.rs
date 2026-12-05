@@ -430,6 +430,7 @@ fn clip_segment(a: [f64; 2], b: [f64; 2], min_x: f64, max_x: f64, min_y: f64, ma
 pub(crate) struct FindingSelection {
     // Fixed-size cue chunks keep preparation allocations bounded as a row grows.
     chunks: Vec<Vec<Cue>>,
+    cue_count: usize,
     bounds: Option<[Point; 2]>,
     cache: Option<OverlayCache>,
     retained: Option<ReadyOverlay>,
@@ -448,7 +449,7 @@ impl FindingSelection {
     }
 
     fn total_cues(&self) -> usize {
-        self.chunks.iter().map(Vec::len).sum()
+        self.cue_count
     }
 
     #[cfg(test)]
@@ -482,6 +483,7 @@ impl FindingSelection {
         }
         if let Some(chunk) = self.chunks.last_mut() {
             chunk.push(cue);
+            self.cue_count += 1;
         }
     }
 
@@ -886,5 +888,22 @@ mod tests {
             post_pan_ms,
             post_zoom_ms,
         );
+    }
+
+    /// `total_cues` stays exact in O(1) as cues span multiple chunks, while bounds-only `include`
+    /// updates leave the cue count unchanged.
+    #[test]
+    fn cue_count_tracks_add_without_counting_bounds_only_include() {
+        let mut selection = FindingSelection::default();
+        assert_eq!(selection.total_cues(), 0);
+        for i in 0..300_i64 {
+            let a = Point { x_nm: i * 100_000, y_nm: 0 };
+            let b = Point { x_nm: i * 100_000 + 50_000, y_nm: 100_000 };
+            selection.add(Cue::Track { from: a, to: b, width_nm: 100_000 }, [a, b], 50_000);
+        }
+        assert_eq!(selection.total_cues(), 300);
+        selection.include([Point { x_nm: -50_000_000, y_nm: -50_000_000 }, Point { x_nm: 50_000_000, y_nm: 50_000_000 }], 0);
+        assert_eq!(selection.total_cues(), 300);
+        assert_eq!(selection.bounds(), Some([Point { x_nm: -50_000_000, y_nm: -50_000_000 }, Point { x_nm: 50_000_000, y_nm: 50_000_000 }]));
     }
 }
