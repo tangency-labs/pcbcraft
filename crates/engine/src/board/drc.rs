@@ -1152,6 +1152,7 @@ pub(crate) mod contour_tests;
 pub(crate) mod short_tests;
 
 mod courtyard;
+pub(crate) mod placement;
 mod silkscreen;
 
 mod job;
