@@ -8,6 +8,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
+use uuid::Uuid;
 
 /// Create the same board and symbol through the ordinary authoring commands used by clients.
 fn fixture() -> Session {
@@ -308,6 +309,17 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             sources::PREPARE_PART_PUBLICATION => part_publication.clone(),
             sources::PREPARE_PUBLICATION => item_publication.clone(),
             check::CHECK => json!({"documents":part_publication["documents"],"record":part_publication["record"]}),
+            board::reference_check::CHECK => {
+                // A read: an absent track gives the same lookup failure on both hosts, never
+                // a scope refusal. The successful zone-only check is in reference_check's tests.
+                let params = json!({"board":board,"track":Uuid::from_u128(0x263),"expected_revision":revision});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_eq!(expected.code(), ErrorCode::NotFound, "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
             sources::lifecycle::LOOKUP => json!({"library":"parts-demo","assertion":"resistor-assessment","assertion_revision":1}),
             _ => {
                 let invalid = json!({"expected_revision":revision + 1,"extra":true});

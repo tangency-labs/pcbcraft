@@ -80,6 +80,7 @@ impl Work for pcbcraft_engine::board::fill::FillJob {
 #[cfg(not(target_arch = "wasm32"))]
 impl Work for pcbcraft_engine::board::reference_check::Job {
     type Output = pcbcraft_engine::board::reference_check::Report;
+    type Source = CheckSource;
 
     fn source(&self) -> &CheckSource {
         self.source()

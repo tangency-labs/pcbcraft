@@ -551,6 +551,7 @@ impl RemoteCheckReport {
 
 impl Work for RemoteCheckJob {
     type Output = RemoteCheckReport;
+    type Source = Source;
 
     /// Both job types make the shared snapshot authority available to the queue.
     fn source(&self) -> &Source {

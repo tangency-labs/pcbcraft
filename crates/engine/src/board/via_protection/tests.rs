@@ -168,7 +168,12 @@ fn native_reader_refuses_malformed_protection() {
         })
         .is_ok()
     );
-    assert!(edit(&protected, &|board| board["format"] = json!("pcbcraft-board/69")).unwrap_err().contains("newer"));
+    // Reference intent took format 69, so a protection-only 69 header is refused by the
+    // vocabulary rule rather than the newer-format rule; 71 is still from a newer release.
+    assert!(
+        edit(&protected, &|board| board["format"] = json!("pcbcraft-board/69")).unwrap_err().contains("reference_intent requires board format 69")
+    );
+    assert!(edit(&protected, &|board| board["format"] = json!("pcbcraft-board/71")).unwrap_err().contains("newer"));
     assert_eq!(persistence::CURRENT_BOARD_FORMAT, plain_format, "unprotected boards keep the current write format");
 }
 
@@ -296,4 +301,61 @@ fn fabrication_refuses_vias_sharing_a_schedule_position() {
     let error = view(&session).fabrication_outputs().unwrap_err();
     assert!(error.contains(&first.to_string()) && error.contains(&second.to_string()), "{error}");
     assert!(error.contains("0.000,-20.000"), "{error}");
+}
+
+/// Reference intent rides above via protection in the format ladder: a board with both
+/// round-trips at format 69, clearing only the intent preserves the protection and restores
+/// the exact via-only bytes, and the pre-protection experimental encodings are refused by name.
+#[test]
+fn reference_intent_rides_above_via_protection_in_the_format_ladder() {
+    let (mut session, via) = fixture();
+    set(&mut session, json!({"vias":[via],"protection":"tented"})).unwrap();
+    let protected = save(&session);
+    let protected_text = board_text(&protected);
+
+    // Add one plane default through the same setup command that carries the protection board.
+    let before = session.snapshot().unwrap();
+    let setup = json!(before.board_setup().unwrap());
+    let layers = view(&session).setup().unwrap().layers().to_vec();
+    let copper = layers.iter().find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Copper).unwrap().id;
+    let nets = session.project().unwrap().inspect_net_registry().unwrap();
+    let net = Uuid::parse_str(nets["nets"][0]["id"].as_str().unwrap()).unwrap();
+    session
+        .apply(
+            crate::SET_BOARD_SETUP,
+            &json!({"board":board(&session),"setup":setup,"reference_intent":{"plane_defaults":[{"layer":copper,"net":net}]},
+                "expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let both = save(&session);
+    let shared: Value = serde_json::from_str(&board_text(&both)).unwrap();
+    assert_eq!(shared["format"], "pcbcraft-board/69");
+    assert_eq!(encode_documents(decode_documents(&both).unwrap()).unwrap(), both);
+
+    // Clearing only the intent restores the exact protection-only bytes and format.
+    let before = session.snapshot().unwrap();
+    let setup = json!(before.board_setup().unwrap());
+    session
+        .apply(crate::SET_BOARD_SETUP, &json!({"board":board(&session),"setup":setup,"reference_intent":{},"expected_revision":session.revision()}))
+        .unwrap();
+    assert_eq!(board_text(&save(&session)), protected_text, "clearing intent restores the via-only bytes");
+
+    // The pre-protection experiment wrote reference intent at format 68; refuse it by name.
+    let path = test_board_path(&both);
+    let edit = |documents: &Documents, change: &dyn Fn(&mut Value)| {
+        let mut board: Value = serde_json::from_slice(&documents[&path]).unwrap();
+        change(&mut board);
+        let mut documents = documents.clone();
+        documents.insert(path.clone(), serde_json::to_vec(&board).unwrap());
+        decode_documents(&documents)
+    };
+    assert!(
+        edit(&both, &|board| board["format"] = json!("pcbcraft-board/68")).unwrap_err().contains("reference_intent requires board format 69"),
+        "an old experimental 68 with intent names the collision"
+    );
+    // A format 70 header without an exact review is refused from below.
+    assert!(
+        edit(&both, &|board| board["format"] = json!("pcbcraft-board/70")).unwrap_err().contains("format 70 requires at least one exact review"),
+        "format 70 requires lineage"
+    );
 }

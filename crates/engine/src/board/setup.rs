@@ -905,7 +905,7 @@ impl Session {
             }
             None
         };
-        let silk_changed = silkscreen.is_some_and(|settings| project.board.silkscreen.unwrap_or_default() != *settings);
+        let silk_changed = silkscreen.is_some_and(|settings| project.board.silkscreen.unwrap_or_default() != settings);
         if before != setup || silk_changed || revised_intent.is_some() {
             let mut project = project.clone();
             let board = Arc::make_mut(&mut project.board);

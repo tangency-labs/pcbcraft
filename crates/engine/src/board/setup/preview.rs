@@ -196,7 +196,7 @@ impl Session {
         if !preview.matches(self) {
             return Err(CommandError::Unavailable("board setup preview is stale; preview again".into()));
         }
-        if &preview.request != request {
+        if preview.request != request {
             return Err(CommandError::InvalidParams(
                 "board setup preview does not match the candidate, consent, silkscreen settings, reference intent or reaffirmed bindings".into(),
             ));

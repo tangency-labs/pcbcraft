@@ -56,10 +56,10 @@ pub mod post_machining;
 pub mod power;
 pub mod ratsnest;
 pub mod reference;
-pub mod region;
-pub(crate) mod relations;
 pub mod reference_check;
 pub mod reference_intent;
+pub mod region;
+pub(crate) mod relations;
 pub mod route;
 pub mod route_length;
 pub mod rules;
@@ -547,6 +547,7 @@ impl Board {
     pub(crate) fn same_physical(&self, other: &Self) -> bool {
         let Self {
             relations: _,
+            reference_intent: _,
             local_nets,
             zones,
             pour_keepouts,

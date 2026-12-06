@@ -4100,11 +4100,12 @@ impl BoardRows {
             11 => self.optional_rows(bytes, b"  \"local_nets\": [\n", board.local_nets.rows())?,
             12 => {
                 if board.reference_intent.is_empty() {
+                    // An absent intent writes no field, so it must not consume a step either.
                     self.phase = 17;
-                } else {
-                    bytes.write_all(b"  \"reference_intent\": {\n").map_err(|error| error.to_string())?;
-                    self.advance();
+                    return self.step(bytes, board);
                 }
+                bytes.write_all(b"  \"reference_intent\": {\n").map_err(|error| error.to_string())?;
+                self.advance();
             }
             13 => self.optional_rows_with_end(
                 bytes,

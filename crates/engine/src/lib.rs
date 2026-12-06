@@ -6480,6 +6480,7 @@ impl Session {
                 || !project.board.assignments.is_empty()
                 || project.board.footprints().iter().any(|footprint| footprint.mapping.is_some())
                 || project.board.has_test_points()
+                || !project.board.reference_intent.is_empty()
                 || relations && project.board.relations.is_some())
     }
 
@@ -6605,7 +6606,7 @@ impl Session {
             }
             board::track::protect_locked(previous, &project)?;
             let retains_arcs = !previous.board.arcs.is_empty() && previous.board.arcs == project.board.arcs;
-            if retains_arcs && Self::board_changed_beyond_reference_intent(&previous.board, &mut project.board) {
+            if retains_arcs && Self::board_changed_beyond_reference_intent(&previous.board, &project.board) {
                 return Err(if relation_stage == RelationStage::Outer && (previous.board.relations.is_some() || project.board.relations.is_some()) {
                     relations::reason("arc_board", board::arc::UNSUPPORTED, Value::Null)
                 } else {
@@ -6616,7 +6617,7 @@ impl Session {
                 && !previous.board.teardrops.is_empty()
                 && !Arc::ptr_eq(&previous.board, &project.board)
                 && previous.board.teardrops == project.board.teardrops
-                && Self::board_changed_beyond_reference_intent(&previous.board, &mut project.board)
+                && Self::board_changed_beyond_reference_intent(&previous.board, &project.board)
             {
                 return Err(CommandError::Unavailable(board::teardrop::UNSUPPORTED.into()));
             }
@@ -6688,21 +6689,6 @@ impl Session {
         if !defer_net_reconciliation {
             reconcile(&mut project, source)?;
         }
-        // Copper, package maps, test-point marks and reference intent can exhaust the native board
-        // document before record-count limits. Check the changed board before publishing history.
-        if source.is_none_or(|previous| !Arc::ptr_eq(&previous.board, &project.board))
-            && (!project.board.tracks.is_empty()
-                || !project.board.vias.is_empty()
-                || !project.board.assignments.is_empty()
-                || project.board.footprints().iter().any(|footprint| footprint.mapping.is_some())
-                || project.board.has_test_points()
-                || !project.board.reference_intent.is_empty())
-        {
-            persistence::check_board_document_size(&project).map_err(CommandError::InvalidParams)?;
-        } else {
-            board::zones::validate(&project).map_err(CommandError::InvalidParams)?;
-            board::teardrop::validate(&project).map_err(CommandError::InvalidParams)?;
-        }
         Ok((project, highest))
     }
 
@@ -6745,28 +6731,28 @@ impl Session {
         Ok(relations::Prepared { snapshot: project, highest, digest, disclosure })
     }
 
-    /// A preview's private session captures one prepared candidate; ordinary callers publish
-    /// without acquiring or accepting approval.
-
     /// The compatibility guard still rejects all other board changes when it cannot revalidate
     /// existing arc or teardrop geometry. Reference intent does not affect physical copper, so
     /// compare the complete candidate with only that field temporarily restored to its old value.
-    fn board_changed_beyond_reference_intent(before: &Arc<board::Board>, after: &mut Arc<board::Board>) -> bool {
+    /// The comparison runs on a private copy and never disturbs the shared board.
+    fn board_changed_beyond_reference_intent(before: &Arc<board::Board>, after: &Arc<board::Board>) -> bool {
         if Arc::ptr_eq(before, after) {
             return false;
         }
         if before.reference_intent == after.reference_intent {
             return before != after;
         }
-        let candidate = Arc::make_mut(after);
-        let intent = std::mem::replace(&mut candidate.reference_intent, before.reference_intent.clone());
-        let changed = before.as_ref() != &*candidate;
-        candidate.reference_intent = intent;
-        changed
+        // Compare on a private copy with the old intent restored, so the shared board and its
+        // pointer identity are never disturbed by the check itself.
+        let mut candidate = (**after).clone();
+        candidate.reference_intent = before.reference_intent.clone();
+        before.as_ref() != &candidate
     }
 
-    /// Prepare and publish an edit, retaining the allocation watermark and bounded undo history.
-    /// New edits clear redo and advance the revision past the highest ID allocated in the edit.
+    /// A preview's private session captures one prepared candidate; ordinary callers publish
+    /// without acquiring or accepting approval. Prepare and publish an edit, retaining the
+    /// allocation watermark and bounded undo history. New edits clear redo and advance the
+    /// revision past the highest ID allocated in the edit.
     fn change(&mut self, project: Project) -> Result<(), CommandError> {
         self.change_with_native_poses(project, [])
     }

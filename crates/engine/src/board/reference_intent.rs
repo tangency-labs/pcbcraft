@@ -729,7 +729,7 @@ fn branch_fingerprint(registry: &Registry, parent: Uuid) -> Option<String> {
 /// Bulk query for setup forms, hashing the same evidence in the same registry order once.
 fn branch_fingerprints(registry: &Registry) -> BTreeMap<Uuid, String> {
     let mut digests = BTreeMap::new();
-    for record in &registry.records {
+    for record in registry.records.iter() {
         for parent in record.lineage.iter().filter_map(|source| source.net) {
             digests.entry(parent).or_insert_with(|| BranchFingerprint::new(parent)).branch(record.id);
         }
