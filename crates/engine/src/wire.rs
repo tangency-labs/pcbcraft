@@ -396,6 +396,8 @@ fn bounds(points: impl IntoIterator<Item = Point>) -> Option<(Point, Point)> {
 impl Session {
     /// Commit one complete route, including its free points, as one revision and undo step.
     /// Interior wire targets split only on commit; overlaps heal in the same candidate.
+    /// Stationary pins lying on the new route connect to it, as a part placed on a wire does.
+    /// Two targets at one point without bends join directly (see `join_coincident`).
     /// All geometry and endpoint checks precede adoption, so a rejected draft changes nothing.
     pub(crate) fn draw_wire(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
@@ -412,10 +414,15 @@ impl Session {
         let [Some(from), Some(to)] = positions else {
             return Err(CommandError::NotFound("wire endpoint does not exist".to_owned()));
         };
+        let bends = parse_bends(&params["bends"]).ok_or_else(|| CommandError::InvalidParams("invalid wire bends".to_owned()))?;
+        if from == to && bends.is_empty() {
+            let candidate = Self::join_coincident(project, self.revision(), anchors, auto_heal(params))?;
+            self.change(candidate)?;
+            return Ok(());
+        }
         if from == to {
             return Err(CommandError::InvalidParams("a wire needs distinct endpoint positions".to_owned()));
         }
-        let bends = parse_bends(&params["bends"]).ok_or_else(|| CommandError::InvalidParams("invalid wire bends".to_owned()))?;
         let path: Vec<_> = std::iter::once(from).chain(bends.iter().copied()).chain(std::iter::once(to)).collect();
         if path.windows(2).any(|pair| pair[0] == pair[1] || (pair[0].x_nm != pair[1].x_nm && pair[0].y_nm != pair[1].y_nm)) {
             return Err(CommandError::InvalidParams("wire legs must be nonzero and horizontal or vertical".to_owned()));
@@ -429,9 +436,37 @@ impl Session {
             _ => [edit.resolve(anchors[0])?, edit.resolve(anchors[1])?],
         };
         edit.draw(endpoints, &path)?;
+        edit.connect_drawn_pins()?;
         let candidate = edit.finish(auto_heal(params))?;
         self.change(candidate)?;
         Ok(())
+    }
+
+    /// Join two targets at one point, the zero-length case of drawing a wire: two touching
+    /// pins gain a zero-length wire, and a pin or junction merges with a wire end or wire
+    /// point under it. Free points, labels and sheet pins still need a wire with distinct
+    /// endpoint positions, and targets already on one net are refused.
+    fn join_coincident(project: &Project, revision: u64, anchors: [Anchor; 2], auto_heal: bool) -> Result<Project, CommandError> {
+        if anchors.iter().any(|anchor| matches!(anchor, Anchor::Free(_))) {
+            return Err(CommandError::InvalidParams("a wire needs distinct endpoint positions".to_owned()));
+        }
+        let mut edit = heal::Edit::new(project, revision);
+        let ends = [edit.resolve(anchors[0])?, edit.resolve(anchors[1])?];
+        // Two pins may already share a net through a contact label or power name.
+        let pins = matches!(ends, [WireEndpoint::Terminal(_), WireEndpoint::Terminal(_)]);
+        if ends[0] == ends[1] || edit.joined(ends[0], ends[1]) || (pins && edit.named_joined(ends[0], ends[1])) {
+            return Err(CommandError::InvalidParams("these endpoints are already connected".to_owned()));
+        }
+        let at = edit.project.endpoint_position(ends[0]).ok_or_else(|| CommandError::NotFound("wire endpoint does not exist".to_owned()))?;
+        match ends {
+            [WireEndpoint::Terminal(_), WireEndpoint::Terminal(_)] => edit.link_pins(ends[0], ends[1], at)?,
+            [WireEndpoint::Junction(_), WireEndpoint::Junction(_) | WireEndpoint::Terminal(_)]
+            | [WireEndpoint::Terminal(_), WireEndpoint::Junction(_)] => {
+                edit.merge(ends[0], ends[1])?;
+            }
+            _ => return Err(CommandError::InvalidParams("a wire needs distinct endpoint positions".to_owned())),
+        }
+        edit.finish(auto_heal)
     }
 
     /// Slice one wire at a point on its drawn route into two wires joined by a new junction there.
@@ -701,6 +736,21 @@ mod tests {
         assert_eq!(session.inspect(), before);
     }
 
+    /// Add a straight free wire as an older file can hold it: running over a pin without the
+    /// contact that drawing it now makes.
+    fn legacy_wire(session: &mut Session, from: Value, to: Value) {
+        let [from, to] = [from, to].map(|point| serde_json::from_value::<Point>(point).unwrap());
+        let mut project = session.project().unwrap().clone();
+        let first = session.next_object_id().unwrap();
+        let sheet = project.sheet_mut();
+        Arc::make_mut(&mut sheet.junctions).extend([(first, from), (first + 1, to)]);
+        let endpoints = [WireEndpoint::Junction(first), WireEndpoint::Junction(first + 1)];
+        Arc::make_mut(&mut sheet.wires).push(Wire { ordinal: first + 2, endpoints, bends: Some(Vec::new()) });
+        sheet.connectivity = Arc::default();
+        project.numeric_id_high_water = Some(first + 2);
+        session.change(project).unwrap();
+    }
+
     /// Place a connector turned half a turn beside a resistor, as in a supply input.
     fn connector_and_resistor() -> Session {
         let mut session = empty();
@@ -767,8 +817,8 @@ mod tests {
     #[test]
     fn a_pin_boxed_in_by_another_net_is_refused() {
         let mut session = connector_and_resistor();
-        draw(&mut session, point(11, 0), point(13, 0), json!([]));
-        draw(&mut session, point(12, -1), point(12, 1), json!([]));
+        legacy_wire(&mut session, point(11, 0), point(13, 0));
+        legacy_wire(&mut session, point(12, -1), point(12, 1));
         let before = session.inspect();
         assert!(matches!(connect(&mut session, ("symbol-3", "1"), ("symbol-2", "1")), Err(CommandError::Unavailable(_))));
         assert_eq!(session.inspect(), before);
@@ -779,8 +829,8 @@ mod tests {
     #[test]
     fn a_wire_reaching_in_from_far_away_still_boxes_a_pin_in() {
         let mut session = connector_and_resistor();
-        draw(&mut session, point(11, 0), point(13, 0), json!([]));
-        draw(&mut session, point(12, -200), point(12, 200), json!([]));
+        legacy_wire(&mut session, point(11, 0), point(13, 0));
+        legacy_wire(&mut session, point(12, -200), point(12, 200));
         let before = session.inspect();
         assert!(matches!(connect(&mut session, ("symbol-3", "1"), ("symbol-2", "1")), Err(CommandError::Unavailable(_))));
         assert_eq!(session.inspect(), before);
@@ -1003,5 +1053,166 @@ mod tests {
             *bad.pointer_mut(path).unwrap() = value;
             assert!(persistence::decode(&serde_json::to_vec(&bad).unwrap()).is_err(), "{bad}");
         }
+    }
+
+    /// A wire drawn over a row of 40 pins on a sheet of 5,000 pins connects all of them within
+    /// the edit's comparison budget, however many other pins the sheet holds (#967).
+    #[test]
+    fn a_wire_over_a_long_row_of_pins_on_a_large_sheet_connects_them_all() {
+        let mut session = empty();
+        for index in 0..2_500_i64 {
+            let (column, row) = (index % 100, index / 100);
+            let at = json!({"definition":"resistor","x_nm":column * 4 * GRID_NM,"y_nm":row * 30 * GRID_NM,"rotation":90,"expected_revision":session.revision()});
+            session.apply(PLACE_SYMBOL, &at).unwrap_or_else(|error| panic!("symbol {index}: {error}"));
+        }
+        let project = session.snapshot().unwrap();
+        let pins: Vec<_> = project.symbols.iter().flat_map(|symbol| symbol.terminals().into_iter().zip(symbol.pins())).collect();
+        assert_eq!(pins.len(), 5_000);
+        let y = pins[0].1.y_nm;
+        let mut row: Vec<_> = pins.iter().filter(|(_, at)| at.y_nm == y).collect();
+        row.sort_by_key(|(_, at)| at.x_nm);
+        let row = &row[..40];
+        let from = json!({"x_nm":row[0].1.x_nm - GRID_NM,"y_nm":y});
+        let to = json!({"x_nm":row[39].1.x_nm + GRID_NM,"y_nm":y});
+        session.apply(DRAW_WIRE, &json!({"from":from,"to":to,"bends":[],"expected_revision":session.revision()})).unwrap();
+        let nets = &session.project().unwrap().connectivity().nets;
+        let joined = nets.iter().find(|net| net.contains(&row[0].0)).unwrap();
+        assert!(row.iter().all(|(pin, _)| joined.contains(pin)), "{} of 40 pins joined", joined.len());
+    }
+
+    /// A wire end joins a pin under it with a zero-length draw, but a net label at the same
+    /// point still needs a wire with distinct endpoint positions, as before (#967).
+    #[test]
+    fn a_coincident_wire_end_and_net_label_are_not_joined() {
+        let mut session = empty();
+        let label = json!({"name":"SIG","style":"local","x_nm":8 * GRID_NM,"y_nm":0,"expected_revision":session.revision()});
+        session.apply(crate::net_labels::ADD, &label).unwrap();
+        draw(&mut session, point(0, 0), point(8, 0), json!([]));
+        let project = session.snapshot().unwrap();
+        let end = project.wires().last().unwrap().endpoints()[1];
+        let label = WireEndpoint::NetLabel(project.net_labels()[0].id);
+        let before = session.inspect();
+        let joined = session.apply(DRAW_WIRE, &json!({"from":end.inspect(),"to":label.inspect(),"bends":[],"expected_revision":session.revision()}));
+        assert!(matches!(joined, Err(CommandError::InvalidParams(ref message)) if message.contains("distinct endpoint positions")), "{joined:?}");
+        assert_eq!(session.inspect(), before);
+    }
+
+    /// A route that crosses itself on a stationary pin is still drawn: the pin is not
+    /// attached at the ambiguous crossing, and the draw is not refused (#967).
+    #[test]
+    fn a_route_crossing_itself_on_a_pin_is_still_drawn() {
+        let mut session = empty();
+        session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+        let pin = session.snapshot().unwrap().symbols[0].pins()[0];
+        let at = |x: i64, y: i64| json!({"x_nm":pin.x_nm + x * GRID_NM,"y_nm":pin.y_nm + y * GRID_NM});
+        let route = json!({"from":at(-2, 0),"to":at(0, -4),"bends":[at(2, 0),at(2, 4),at(0, 4)],"expected_revision":session.revision()});
+        session.apply(DRAW_WIRE, &route).unwrap();
+    }
+
+    /// A route that crosses itself on one pin of a resistor and passes the other pin once
+    /// attaches only the single-hit pin, even when that pin splits the route first, so the
+    /// resistor is not shorted with healing off (#967).
+    #[test]
+    fn a_self_crossing_on_a_pin_after_an_earlier_split_does_not_short_the_part() {
+        let mut session = empty();
+        session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+        let symbol = session.snapshot().unwrap().symbols[0].clone();
+        let mut pins: Vec<_> = symbol.terminals().into_iter().zip(symbol.pins()).collect();
+        pins.sort_by_key(|(_, at)| at.x_nm);
+        let [(left, near), (right, pin)] = [pins[0], pins[1]];
+        assert_eq!((near.x_nm - pin.x_nm, near.y_nm - pin.y_nm), (-8 * GRID_NM, 0));
+        let at = |x: i64, y: i64| json!({"x_nm":pin.x_nm + x * GRID_NM,"y_nm":pin.y_nm + y * GRID_NM});
+        let bends = json!([at(2, 0), at(2, 4), at(-8, 4), at(-8, -4), at(0, -4)]);
+        let route = json!({"from":at(-2, 0),"to":at(0, 2),"bends":bends,"auto_heal":false,"expected_revision":session.revision()});
+        session.apply(DRAW_WIRE, &route).unwrap();
+        let nets = &session.project().unwrap().connectivity().nets;
+        assert!(nets.iter().any(|net| net.contains(&left)), "the single-hit pin attaches: {nets:?}");
+        assert!(!nets.iter().any(|net| net.contains(&left) && net.contains(&right)), "the resistor is shorted: {nets:?}");
+    }
+
+    /// Touching pins already on one net through a contact label are already connected: a
+    /// zero-length draw between them is refused and adds no wire (#967).
+    #[test]
+    fn touching_pins_joined_by_a_label_gain_no_wire() {
+        let mut session = empty();
+        session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+        let first = session.snapshot().unwrap().symbols[0].clone();
+        let mut pins: Vec<_> = first.terminals().into_iter().zip(first.pins()).collect();
+        pins.sort_by_key(|(_, at)| at.x_nm);
+        let span = pins[1].1.x_nm - pins[0].1.x_nm;
+        session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":span,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+        let at = pins[1].1;
+        let label = json!({"name":"SIG","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":session.revision()});
+        session.apply(crate::net_labels::ADD, &label).unwrap();
+        let project = session.snapshot().unwrap();
+        let touching: Vec<_> = project
+            .symbols
+            .iter()
+            .flat_map(|symbol| symbol.terminals().into_iter().zip(symbol.pins()))
+            .filter(|(_, pin)| *pin == at)
+            .map(|(terminal, _)| terminal)
+            .collect();
+        assert_eq!(touching.len(), 2);
+        let nets = &session.project().unwrap().connectivity().nets;
+        assert!(nets.iter().any(|net| net.contains(&touching[0]) && net.contains(&touching[1])), "the label joins them: {nets:?}");
+        let before = session.inspect();
+        let [a, b] = [touching[0], touching[1]].map(|terminal| WireEndpoint::Terminal(terminal).inspect());
+        let joined = session.apply(DRAW_WIRE, &json!({"from":a,"to":b,"bends":[],"expected_revision":session.revision()}));
+        assert!(matches!(joined, Err(CommandError::InvalidParams(ref message)) if message.contains("already connected")), "{joined:?}");
+        assert_eq!(session.inspect(), before);
+    }
+
+    /// A route drawn through two unjoined pins stacked at one point is refused like a wire
+    /// dropped there, instead of connecting one pin and silently skipping the other (#967).
+    #[test]
+    fn a_route_over_stacked_unjoined_pins_is_refused() {
+        let mut session = empty();
+        session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+        let first = session.snapshot().unwrap().symbols[0].clone();
+        let mut pins: Vec<_> = first.pins();
+        pins.sort_by_key(|at| at.x_nm);
+        let span = pins[1].x_nm - pins[0].x_nm;
+        session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":span,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+        let at = pins[1];
+        let before = session.inspect();
+        let ends = [-4, 4].map(|dy| json!({"x_nm":at.x_nm,"y_nm":at.y_nm + dy * GRID_NM}));
+        let drawn = session.apply(DRAW_WIRE, &json!({"from":ends[0],"to":ends[1],"bends":[],"expected_revision":session.revision()}));
+        assert!(matches!(drawn, Err(CommandError::InvalidParams(ref message)) if message.contains("coincident component pins")), "{drawn:?}");
+        assert_eq!(session.inspect(), before);
+    }
+
+    /// A straight wire through both pins of a resistor ends with the same wires and nets
+    /// whether the part or the wire came first: the span between the pins is cut, so the
+    /// resistor is not shorted (#967).
+    #[test]
+    fn a_wire_through_both_pins_of_a_part_matches_placing_the_part_on_the_wire() {
+        let place = |session: &mut Session| {
+            session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+        };
+        let wire = |session: &mut Session| {
+            let ends = [-12, 12].map(|x| json!({"x_nm":x * GRID_NM,"y_nm":0}));
+            session.apply(DRAW_WIRE, &json!({"from":ends[0],"to":ends[1],"bends":[],"expected_revision":session.revision()})).unwrap();
+        };
+        let outcome = |part_first: bool| {
+            let mut session = empty();
+            if part_first {
+                place(&mut session);
+                wire(&mut session);
+            } else {
+                wire(&mut session);
+                place(&mut session);
+            }
+            let project = session.snapshot().unwrap();
+            let symbol = project.symbols[0].clone();
+            let terminals = symbol.terminals();
+            let nets = &session.project().unwrap().connectivity().nets;
+            assert!(!nets.iter().any(|net| terminals.iter().all(|pin| net.contains(pin))), "shorted with part_first={part_first}: {nets:?}");
+            let mut routes: Vec<Vec<(i64, i64)>> =
+                project.wires().iter().map(|wire| project.wire_path(wire).iter().map(|at| (at.x_nm, at.y_nm)).collect()).collect();
+            routes.sort();
+            let attached: Vec<usize> = terminals.iter().map(|pin| project.wires().iter().filter(|w| w.terminals().contains(pin)).count()).collect();
+            (routes, attached)
+        };
+        assert_eq!(outcome(true), outcome(false));
     }
 }

@@ -6,6 +6,7 @@ use std::io::Cursor;
 mod command_api;
 #[cfg(not(target_arch = "wasm32"))]
 mod library_updates;
+mod pin_contacts;
 
 use pcbcraft_engine::{CONNECT_PINS, PLACE_RESISTOR, PLACE_SYMBOL, Session};
 use serde_json::{Value, json};
