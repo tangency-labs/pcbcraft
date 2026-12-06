@@ -1258,6 +1258,37 @@ fn delete_symbol_tooltip_names_the_refusal() {
     assert!(app.delete_item_refusal(DeleteTool::Symbol, true, true).unwrap().contains("Select a symbol"));
 }
 
+/// **Delete footprint** is enabled for a selected footprint and names why it is not for a
+/// part draft with a package using it or no selection. Its tooltips start with the tool's
+/// name and never repeat a Delete part or Delete symbol tooltip (#707).
+#[cfg(any(unix, windows))]
+#[test]
+#[allow(clippy::unwrap_used, clippy::panic)]
+fn delete_footprint_tooltip_names_the_refusal() {
+    let (_temp, mut app, key) = crate::native_sources::items::tests::footprint_fixture();
+    assert_eq!(app.delete_item_refusal(DeleteTool::Footprint, true, true), None);
+    assert!(app.delete_item_refusal(DeleteTool::Symbol, true, true).unwrap().contains("Select a symbol"));
+    for (idle, editable) in [(false, true), (true, false)] {
+        let footprint = app.delete_item_refusal(DeleteTool::Footprint, idle, editable).unwrap();
+        assert!(footprint.starts_with("Delete footprint"), "{footprint}");
+        for other in [DeleteTool::Part, DeleteTool::Symbol] {
+            assert_ne!(Some(footprint), app.delete_item_refusal(other, idle, editable));
+        }
+    }
+    let mut record = pcbcraft_engine::part_authoring::Record::new_part(None).unwrap();
+    let pcbcraft_engine::part_authoring::Record::Part(part) = &mut record else { panic!() };
+    let footprint = pcbcraft_engine::library::parts::Reference { library: key.library.clone(), id: key.id.clone(), revision: 1 };
+    part.packages.insert(
+        "default".into(),
+        pcbcraft_engine::library::parts::Package { name: "Default".into(), footprint, mapping: Default::default(), unconnected_pads: Vec::new() },
+    );
+    let draft = app.library_editors.open_part(record, false, None).unwrap();
+    assert!(app.delete_item_refusal(DeleteTool::Footprint, true, true).unwrap().contains("part drafts"));
+    app.library_editors.close_part(draft, true).unwrap();
+    app.views.active.library.as_mut().unwrap().selected = None;
+    assert!(app.delete_item_refusal(DeleteTool::Footprint, true, true).unwrap().contains("Select a footprint"));
+}
+
 /// The New and Item ribbon tools still open what they did before the tools were addressed by
 /// group and index (#707). Library and Export open native file dialogs and are left out.
 #[cfg(any(unix, windows))]

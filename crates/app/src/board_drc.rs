@@ -84,6 +84,8 @@ fn label(kind: Kind) -> &'static str {
         Kind::ViaDiameter => "Via diameter",
         Kind::ViaDrill => "Via drill",
         Kind::AnnularRing => "Annular ring",
+        Kind::HoleToHole => "Hole to hole",
+        Kind::HoleToCopper => "Hole to copper",
         Kind::Unconnected => "Unconnected",
         Kind::NoOutline => "No outline",
         Kind::AmbiguousOutline => "Ambiguous outline",
@@ -249,13 +251,19 @@ impl Drc {
                 let summary: Vec<_> = report.counts.iter().map(|(kind, count)| format!("{count} {}", label(*kind).to_lowercase())).collect();
                 ui.label(format!("{} issue{}: {}", report.total, if report.total == 1 { "" } else { "s" }, summary.join(", ")));
             }
-            ui.label(shell::dim(format!(
+            let mut rules = format!(
                 "Clearance {} · track ≥ {} · edge {} · ring ≥ {}",
                 units::label(report.rules.clearance_nm, unit),
                 units::label(report.rules.min_track_width_nm, unit),
                 units::label(report.rules.edge_clearance_nm, unit),
                 units::label(report.rules.min_annular_ring_nm, unit),
-            )));
+            );
+            for (name, value) in [("hole to hole", report.hole_spacing.hole_to_hole_nm), ("hole to copper", report.hole_spacing.hole_to_copper_nm)] {
+                if let Some(value) = value {
+                    rules.push_str(&format!(" · {name} ≥ {}", units::label(value, unit)));
+                }
+            }
+            ui.label(shell::dim(rules));
             egui::ScrollArea::vertical().id_salt("board_drc_list").max_height(320.).show(ui, |ui| {
                 for (index, violation) in report.violations.iter().enumerate() {
                     let text = format!("{} · {}", label(violation.kind), violation.message);
