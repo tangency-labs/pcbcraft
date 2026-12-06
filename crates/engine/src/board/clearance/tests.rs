@@ -176,7 +176,7 @@ fn sweep_and_probes_match_exhaustive_all_pairs_for_supported_shapes() {
         let width = if shape == PadShape::Circle { height } else { 1_000_001 };
         for (rotation, bottom) in [(0, false), (37, false), (90, true)] {
             for delta in [-1, 0, 1] {
-                let mut s = fixture(shape, width, height, p(0, (height + 60_001) / 2 + 20_000 + delta), 60_001);
+                let mut s = fixture(shape.clone(), width, height, p(0, (height + 60_001) / 2 + 20_000 + delta), 60_001);
                 pose(&mut s, rotation, bottom);
                 let layers = copper_layers(&s);
                 let at = p(0, -340_001);
@@ -467,5 +467,45 @@ fn exhaustive_findings_for_matches_filtered_exhaustive_pairs() {
             .filter(|d| (d.touches || d.clearance_violation) && (d.first.is_some_and(|i| selected.contains(&i)) || selected.contains(&d.second)))
             .collect();
         assert_eq!(q.exhaustive_findings_for(&subset).decisions, expected);
+    }
+}
+
+// A pad override wins over its footprint preference, while the board minimum remains a floor.
+#[test]
+fn authored_pad_clearance_reaches_exact_probe_and_broad_phase() {
+    use crate::board::{
+        definition::USER_ARTWORK_FORMAT,
+        pad_process::Process,
+        track::tests::{copper_layers, routed_fixture, view},
+    };
+    let fixture = routed_fixture();
+    let mut project = fixture.snapshot().unwrap().as_ref().clone();
+    let board = Arc::make_mut(&mut project.board);
+    for definition in board.definitions.values_mut() {
+        let definition = Arc::make_mut(definition);
+        definition.format = USER_ARTWORK_FORMAT.into();
+        definition.process = Some(Process { clearance_nm: Some(800_000), ..Process::default() });
+        definition.pads.iter_mut().find(|pad| pad.number == "1").unwrap().process = Some(Process { clearance_nm: Some(0), ..Process::default() });
+    }
+    let mut session = Session::default();
+    session.open_snapshot(Arc::new(project));
+    let target = view(&session).target;
+    let query = session.clearance_query(target, 200_000).unwrap();
+    assert_eq!(query.authority().clearance_nm(), 800_000);
+    let layer = copper_layers(&session)[0];
+
+    for (number, expected) in [("1", 200_000), ("2", 800_000)] {
+        let (index, pad) = query
+            .objects()
+            .iter()
+            .enumerate()
+            .find(|(_, object)| object.name.ends_with(&format!(":{number}")) && object.layers.contains(&layer))
+            .unwrap();
+        let probe = Point { x_nm: pad.at.x_nm, y_nm: pad.contour.bounds()[3] as i64 + 350_000 };
+        let probe = Contour::segment(probe, probe, 100_000).unwrap();
+        let probe = query.probe(&probe, &[layer], None).unwrap();
+        let hit = probe.decisions.iter().find(|hit| hit.second == index).unwrap();
+        assert_eq!(hit.clearance_nm, expected);
+        assert_eq!(hit.clearance_violation, expected == 800_000);
     }
 }

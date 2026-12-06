@@ -18,6 +18,19 @@ pub(super) struct Edit {
     focused: bool,
 }
 
+impl Edit {
+    /// The live target prefix `sheet_edit:<view>:<command>:<sheet|new>` of this form's controls.
+    fn scope(&self) -> String {
+        let sheet = self.sheet.map_or_else(|| "new".to_owned(), |sheet| sheet.id().to_string());
+        format!("sheet_edit:{}:{}:{sheet}", self.source.view().0, self.command)
+    }
+
+    /// The form's Cancel target, which `editor.inspect` reports as the dialog's dismiss.
+    pub(crate) fn dismiss_target(&self) -> String {
+        format!("{}:cancel", self.scope())
+    }
+}
+
 impl PcbApp {
     /// Open a lifecycle form only for a live source and known target. The captured address
     /// prevents a delayed rename/delete from applying after an edit, reopen or view change.
@@ -47,8 +60,7 @@ impl PcbApp {
     /// errors editable. Cancel is inert; stale forms close without changing project or history.
     pub(super) fn sheet_dialog(&mut self, ctx: &egui::Context, mut edit: Edit) {
         let deletion = edit.command == DELETE_SHEET;
-        let sheet = edit.sheet.map_or_else(|| "new".to_owned(), |sheet| sheet.id().to_string());
-        let scope = format!("sheet_edit:{}:{}:{sheet}", edit.source.view().0, edit.command);
+        let scope = edit.scope();
         let title = match edit.command {
             CREATE_SHEET => "New Sheet",
             RENAME_SHEET => "Rename Sheet",
@@ -75,7 +87,7 @@ impl PcbApp {
             ui.horizontal(|ui| {
                 submit |=
                     pcbcraft_chrome::controls::named_button(ui, true, if deletion { "Delete Sheet" } else { "OK" }, format!("{scope}:ok")).clicked();
-                cancel = pcbcraft_chrome::controls::named_button(ui, true, "Cancel", format!("{scope}:cancel")).clicked();
+                cancel = pcbcraft_chrome::controls::named_button(ui, true, "Cancel", edit.dismiss_target()).clicked();
             });
         });
         if submit {
