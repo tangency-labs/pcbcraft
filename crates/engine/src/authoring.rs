@@ -322,6 +322,11 @@ pub struct Item {
     allocation: Allocation,
     #[serde(deserialize_with = "unique_objects")]
     pub objects: BTreeMap<u64, Primitive>,
+    /// Set when an edit moved this symbol draft to format 8 from a format without shared
+    /// contacts. Later edits in this session keep refusing coincident pins; Undo restores the
+    /// earlier value with the earlier draft. Not saved: a reopened draft follows format 8.
+    #[serde(skip)]
+    refuses_shared_contacts: bool,
 }
 
 /// Persist allocation watermarks outside undo so save/reopen cannot reuse deleted object IDs
@@ -620,6 +625,7 @@ impl Item {
             reference_images: Vec::new(),
             allocation: Allocation { object: 3, revision: 1 },
             objects: BTreeMap::new(),
+            refuses_shared_contacts: false,
         };
         let point = |x_nm, y_nm| Point { x_nm, y_nm };
         if kind == Kind::Symbol {
@@ -1072,6 +1078,16 @@ impl Item {
             Kind::Footprint => MAX_FOOTPRINT_OBJECTS,
         }
     }
+
+    /// The object limit of the widest format an edit can move this draft to: the exact-symbol
+    /// limit for a symbol draft that [`Self::promote_symbol_format`] can widen, otherwise
+    /// [`Self::max_objects`]. Batch preflights use it so final validation picks the format.
+    pub(super) fn reachable_max_objects(&self) -> usize {
+        match (self.kind, self.format.as_str()) {
+            (Kind::Symbol, FORMAT | MULTI_UNIT_FORMAT | PIN_FUNCTION_FORMAT) => MAX_EXACT_SYMBOL_OBJECTS,
+            _ => self.max_objects(),
+        }
+    }
     /// Bound the editor envelope as well as the derived native geometry and electrical metadata.
     pub fn validate(&self) -> Result<(), String> {
         let all_objects: Vec<_> = self.objects.iter().chain(self.other_units.values().flat_map(|objects| objects.iter())).collect();
@@ -1152,11 +1168,12 @@ impl Item {
     /// accepts it, such as format 6 for a pin off the 1.27 mm grid or beyond 12.7 mm and format 8
     /// for geometry beyond 100 mm. `error` is the current format's refusal.
     ///
-    /// Promotion only widens pin and drawing reach: coincident pins that the current format
-    /// refuses stay refused, even when format 8 (which includes format 7's shared contacts) is
-    /// needed for the reach. Footprints,
-    /// drafts already in format 8 and drafts no wider format accepts keep their format and return
-    /// the refusal of the widest format tried, such as the 500 mm limit.
+    /// Promotion widens reach and the object limit, never adds shared contacts: a draft moved to
+    /// format 8 (which includes format 7's shared contacts) from format 5 or 6 is marked to keep
+    /// refusing coincident pins (see [`Self::check_promoted_contacts`]). A format-7 draft moves
+    /// to format 8 with its shared contacts. Footprints, drafts already in format 8 or 9 and
+    /// drafts no wider format accepts keep their format and return the refusal of the widest
+    /// format tried, such as the 500 mm limit.
     fn promote_symbol_format(&mut self, error: String) -> Result<(), String> {
         let wider: &[&str] = match (self.kind, self.format.as_str()) {
             (Kind::Symbol, FORMAT | MULTI_UNIT_FORMAT | PIN_FUNCTION_FORMAT) => &[EXACT_SYMBOL_FORMAT, WIDE_SYMBOL_FORMAT],
@@ -1169,16 +1186,24 @@ impl Item {
         for format in wider {
             self.format = (*format).into();
             match self.validate() {
-                Ok(()) if shared_contacts || *format != WIDE_SYMBOL_FORMAT => return Ok(()),
-                Ok(()) => match self.shared_pin_position() {
-                    None => return Ok(()),
-                    Some(number) => refusal = format!("pin {number} shares a position with another pin"),
-                },
+                Ok(()) => {
+                    self.refuses_shared_contacts |= !shared_contacts && *format == WIDE_SYMBOL_FORMAT;
+                    return Ok(());
+                }
                 Err(next) => refusal = next,
             }
         }
         self.format = original;
         Err(refusal)
+    }
+
+    /// Refuse coincident pins in a draft that promotion moved to format 8 from a format without
+    /// shared contacts; other drafts follow their format's validation.
+    fn check_promoted_contacts(&self) -> Result<(), String> {
+        match self.refuses_shared_contacts.then(|| self.shared_pin_position()).flatten() {
+            Some(number) => Err(format!("pin {number} shares a position with another pin")),
+            None => Ok(()),
+        }
     }
 
     /// The number of the first pin that shares its position with another pin in the same unit.
@@ -1468,7 +1493,7 @@ impl Session {
                             ball_grid_spec = Some((rows, columns));
                         } else {
                             let originals = operations::selected(&next, &objects)?;
-                            let limit = next.max_objects();
+                            let limit = next.reachable_max_objects();
                             let count = usize::from(columns) * usize::from(rows);
                             if columns == 0
                                 || rows == 0
@@ -1661,6 +1686,7 @@ impl Session {
                 next.revision = self.next_content_revision;
                 next.allocation = Allocation { object: cursor - 1, revision: self.next_content_revision };
                 next.validate().or_else(|error| next.promote_symbol_format(error))?;
+                next.check_promoted_contacts()?;
                 // Every action that adds courtyard artwork, changes a primitive into courtyard
                 // artwork, or changes a courtyard's stroke must satisfy the minimum courtyard
                 // stroke; geometry-only edits preserve a stroke that was valid when saved. Any
@@ -2175,6 +2201,30 @@ mod tests {
         assert_eq!(far.snapshot().format(), WIDE_SYMBOL_FORMAT);
         far.execute(far.revision(), Action::Undo).unwrap();
         assert_eq!(far.snapshot().format(), FORMAT);
+    }
+    /// A draft promoted to format 8 keeps refusing coincident pins in later edits, while a
+    /// format-7 draft moves to format 8 with its shared contacts and may add more.
+    #[test]
+    fn promoted_drafts_keep_refusing_shared_contacts() {
+        let far = Primitive::Rectangle { min: Point { x_nm: 0, y_nm: 0 }, max: Point { x_nm: 1_000_000, y_nm: 150_000_000 } };
+        let onto_pin_2 = Point { x_nm: 5_080_000, y_nm: 0 };
+        let mut s = Session::new(Item::new(Kind::Symbol).unwrap(), false).unwrap();
+        s.execute(0, Action::Replace { object: 2, primitive: far.clone() }).unwrap();
+        assert_eq!(s.snapshot().format(), WIDE_SYMBOL_FORMAT);
+        move_pin(&mut s, Point { x_nm: -7_620_000, y_nm: 0 }).unwrap();
+        let revision = s.revision();
+        assert!(move_pin(&mut s, onto_pin_2).unwrap_err().contains("shares a position"));
+        assert_eq!(s.revision(), revision);
+
+        let mut item = Item::new(Kind::Symbol).unwrap();
+        item.format = SHARED_CONTACT_FORMAT.into();
+        let mut s = Session::new(item, false).unwrap();
+        move_pin(&mut s, onto_pin_2).unwrap();
+        s.execute(s.revision(), Action::Replace { object: 2, primitive: far }).unwrap();
+        assert_eq!(s.snapshot().format(), WIDE_SYMBOL_FORMAT);
+        assert_eq!(s.snapshot().shared_pin_position().as_deref(), Some("2"));
+        move_pin(&mut s, Point { x_nm: -7_620_000, y_nm: 0 }).unwrap();
+        move_pin(&mut s, onto_pin_2).unwrap();
     }
     /// Standalone exports use existing schemas and cannot bypass an unrecorded source license.
     #[test]
