@@ -238,10 +238,10 @@ fn a_slot_connects_copper_through_the_stack() {
     assert_ne!(copper.pads[&key], copper.pads[&(key.0.clone(), "SH2".into())]);
 }
 
-/// Slotted footprints saved in the courtyard-height format keep their slot handling: the
-/// board clipboard still uses its slot envelope and fabrication still refuses the slots.
+/// Slotted footprints saved in the courtyard-height format keep their slot handling: placement
+/// inspection retains the slots and the board and schematic clipboards keep their slot envelopes.
 #[test]
-fn banded_slot_footprints_keep_slot_envelopes_and_the_fabrication_refusal() {
+fn banded_slot_footprints_keep_slot_envelopes() {
     use crate::board::definition::{Artwork, GraphicPurpose};
     use crate::library_graphics::{Fill, Geometry, Graphic};
     let mut editor = editor();

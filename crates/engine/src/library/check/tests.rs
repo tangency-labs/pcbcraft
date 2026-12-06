@@ -1165,7 +1165,14 @@ fn aggregate_report_lists_a_prefix_and_counts_the_rest() -> Result<(), Box<dyn s
     assert_eq!((&value["truncated"], &value["omitted"], &value["counts"]["error"]), (&json!(true), &json!(1), &json!(2)));
     assert_eq!(
         value["totals"],
-        json!({"pad.number.repeated":0,"package.terminal.unmapped":0,"package.pad.unaccounted":2,"package.pad.not_in_footprint":0,"package.pad.repeated":0})
+        json!({
+            "pad.number.repeated": 0,
+            "package.terminal.unmapped": 0,
+            "package.pad.unaccounted": 2,
+            "package.pad.not_in_footprint": 0,
+            "package.pad.repeated": 0,
+            "footprint.courtyard.missing": 0
+        })
     );
     assert!(serde_json::to_vec(&two)?.len() <= limit);
     Ok(())
@@ -1483,12 +1490,15 @@ fn check_override_required_floor() {
     let mut fixture = fixture();
     let capture = Capture::from_documents(&fixture.documents, &Catalog::default()).unwrap();
     let options = |severity: Severity| Options { severity: BTreeMap::from([("pad.number.repeated".to_owned(), severity)]), ..Options::default() };
-    assert!(RULES.iter().all(|rule| rule.required));
+    assert!(RULES.iter().filter(|rule| rule.id != RuleId::FootprintCourtyardMissing).all(|rule| rule.required));
+    assert!(RULES.iter().any(|rule| rule.id == RuleId::FootprintCourtyardMissing && !rule.required));
     assert!(check_with(&capture, &options(Severity::Warning), RULES).is_ok());
     assert_eq!(
         check_with(&capture, &options(Severity::Info), RULES).unwrap_err(),
         CheckError::BelowFloor { rule: "pad.number.repeated".into(), floor: Severity::Warning }
     );
+    let courtyard_info = Options { severity: BTreeMap::from([("footprint.courtyard.missing".to_owned(), Severity::Info)]), ..Options::default() };
+    assert!(check_with(&capture, &courtyard_info, RULES).is_ok());
     let optional = [Rule { required: false, ..RULES[0] }];
     assert!(check_with(&capture, &options(Severity::Info), &optional).is_ok());
     let params = json!({"documents":fixture.documents,"severity":{"pad.number.repeated":"info"}});
@@ -2193,4 +2203,166 @@ fn native_limit_long_identities_are_charged_once_per_part() {
 fn measure_native_limit_long_identity_packages() {
     let (documents, session) = long_identity_library();
     measure_native_library("long_identity_packages", &documents, session.libraries(), true);
+}
+
+/// A format-1 footprint with an explicit null height key is rejected by `library.check`,
+/// while a valid format-22 footprint with null height keys is accepted.
+#[test]
+fn historical_null_height_keys_are_rejected_by_library_check() {
+    let mut fixture = fixture();
+    let mut historical: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path]).unwrap();
+    historical["format"] = json!("pcbcraft-footprint/1");
+    historical["graphics"] = json!([{
+        "purpose": "courtyard",
+        "center": {"x_nm": 0, "y_nm": 0},
+        "width_nm": 2_000_000,
+        "height_nm": 2_000_000,
+        "rotation": 0,
+        "height_max_nm": null
+    }]);
+    let documents = edited(&fixture, |_| historical.to_string());
+    assert!(matches!(
+        Capture::from_documents(&documents, fixture.session.libraries()),
+        Err(CheckError::UnsupportedFormat { ref file, ref format }) if file == &fixture.footprint_path && format == "pcbcraft-footprint/1"
+    ));
+    let refused = fixture.session.execute(CHECK, &json!({"documents": documents})).unwrap_err();
+    assert!(matches!(refused, CommandError::InvalidParams(message) if message.contains("pcbcraft-footprint/1")));
+
+    historical["format"] = json!(crate::board::definition::CURRENT_FORMAT);
+    let current_docs = edited(&fixture, |_| historical.to_string());
+    let clean = fixture.session.execute(CHECK, &json!({"documents": current_docs})).unwrap();
+    assert_eq!(clean["findings"], json!([]));
+}
+
+/// Footprints with `courtyard_required: true`, pads, and no courtyard receive a nonblocking
+/// `footprint.courtyard.missing` warning in `library.check` for both transported documents and
+/// authoring drafts; footprints with a courtyard, without `courtyard_required`, or with no pads
+/// stay clean.
+#[test]
+fn missing_required_courtyard_is_reported_through_library_check() {
+    let mut fixture = fixture();
+    let base_documents = fixture.documents.clone();
+    let footprint_path = fixture.footprint_path.clone();
+    let make_doc = |required: bool, keep_pads: bool, courtyard: Option<&str>| {
+        let mut value: Value = serde_json::from_str(&base_documents[&footprint_path]).unwrap();
+        value["format"] = json!(crate::board::definition::CURRENT_FORMAT);
+        if required {
+            value["courtyard_required"] = json!(true);
+        }
+        if !keep_pads {
+            value["pads"] = json!([]);
+            value["non_plated_holes"] = json!([{"center": {"x_nm": 0, "y_nm": 0}, "diameter_nm": 1_000_000}]);
+        }
+        value["graphics"] = match courtyard {
+            Some("graphics") => json!([{
+                "purpose": "courtyard",
+                "center": {"x_nm": 0, "y_nm": 0},
+                "width_nm": 4_000_000,
+                "height_nm": 4_000_000,
+                "rotation": 0
+            }]),
+            _ => json!([]),
+        };
+        if courtyard == Some("artwork") {
+            value["artwork"] = json!([{
+                "purpose": "courtyard",
+                "graphic": {
+                    "geometry": {
+                        "type": "rectangle",
+                        "min": {"x_nm": -2_000_000, "y_nm": -2_000_000},
+                        "max": {"x_nm": 2_000_000, "y_nm": 2_000_000}
+                    },
+                    "stroke_nm": 50_000,
+                    "fill": "none"
+                }
+            }]);
+        }
+        let mut documents = base_documents.clone();
+        documents.insert(footprint_path.clone(), value.to_string());
+        documents
+    };
+
+    // Required, unique pads, no courtyard -> nonblocking warning finding.
+    let missing_docs = make_doc(true, true, None);
+    let report = fixture.session.execute(CHECK, &json!({"documents": missing_docs})).unwrap();
+    assert_eq!(report["blocks_publish"], json!(false));
+    assert_eq!(report["counts"], json!({"error": 0, "warning": 1, "info": 0}));
+    assert_eq!(report["totals"]["footprint.courtyard.missing"], json!(1));
+    let findings = report["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1, "{report}");
+    assert_eq!(findings[0]["rule"], json!("footprint.courtyard.missing"));
+    assert_eq!(findings[0]["severity"], json!("warning"));
+    assert_eq!(findings[0]["measured"], json!({"value": 0, "unit": "count"}));
+    assert_eq!(findings[0]["limit"], json!({"value": 1, "unit": "count", "comparator": "min"}));
+    assert_eq!(
+        findings[0]["subject"],
+        json!({
+            "kind": "footprint",
+            "footprint": fixture.footprint,
+            "source": {"kind": "document", "path": fixture.footprint_path}
+        })
+    );
+    assert_eq!(findings[0]["occurrences"], json!([]));
+
+    // Severity override to "info" is permitted (optional rule), and "error" sets blocks_publish.
+    let as_info = fixture.session.execute(CHECK, &json!({"documents": missing_docs, "severity": {"footprint.courtyard.missing": "info"}})).unwrap();
+    assert_eq!(as_info["findings"][0]["severity"], json!("info"));
+    assert_eq!(as_info["counts"], json!({"error": 0, "warning": 0, "info": 1}));
+    assert_eq!(as_info["blocks_publish"], json!(false));
+
+    let as_error = fixture.session.execute(CHECK, &json!({"documents": missing_docs, "severity": {"footprint.courtyard.missing": "error"}})).unwrap();
+    assert_eq!(as_error["findings"][0]["severity"], json!("error"));
+    assert_eq!(as_error["counts"], json!({"error": 1, "warning": 0, "info": 0}));
+    assert_eq!(as_error["blocks_publish"], json!(true));
+
+    // Clean cases: courtyard drawn (graphics or artwork), not required, or no pads.
+    for (label, docs) in [
+        ("courtyard rectangle", make_doc(true, true, Some("graphics"))),
+        ("courtyard artwork", make_doc(true, true, Some("artwork"))),
+        ("not required", make_doc(false, true, None)),
+        ("no pads", make_doc(true, false, None)),
+    ] {
+        let clean = fixture.session.execute(CHECK, &json!({"documents": docs})).unwrap();
+        assert_eq!(clean["findings"], json!([]), "{label}: {clean}");
+        assert_eq!(clean["blocks_publish"], json!(false), "{label}");
+    }
+
+    // Authoring draft checks carry courtyard_required and courtyard presence too.
+    let mut draft = (*fixture.footprint_editor.snapshot()).clone();
+    draft.objects.retain(|_, primitive| {
+        !matches!(primitive, Primitive::Outline { graphic } if graphic.purpose == crate::board::definition::GraphicPurpose::Courtyard)
+            && !matches!(primitive, Primitive::Artwork { artwork } if artwork.purpose == crate::board::definition::GraphicPurpose::Courtyard)
+    });
+    draft.courtyard_required = true;
+    draft.refresh_footprint_format();
+    let draft_report = fixture.session.execute(CHECK, &json!({"documents": {}, "item": draft})).unwrap();
+    assert_eq!(draft_report["blocks_publish"], json!(false));
+    assert_eq!(draft_report["counts"], json!({"error": 0, "warning": 1, "info": 0}));
+    assert_eq!(draft_report["findings"].as_array().unwrap().len(), 1);
+    assert_eq!(draft_report["findings"][0]["rule"], json!("footprint.courtyard.missing"));
+    assert_eq!(draft_report["findings"][0]["subject"]["source"], json!({"kind": "draft"}));
+
+    // Adding a courtyard outline to the draft makes it clean again and changes the capture digest.
+    let mut editor = crate::authoring::Session::new(draft, false).unwrap();
+    editor
+        .execute(
+            0,
+            Action::Insert {
+                primitive: Primitive::Outline {
+                    graphic: crate::board::definition::GraphicRect {
+                        purpose: crate::board::definition::GraphicPurpose::Courtyard,
+                        center: Point { x_nm: 0, y_nm: 0 },
+                        width_nm: 4_000_000,
+                        height_nm: 4_000_000,
+                        rotation: 0,
+                        height_min_nm: None,
+                        height_max_nm: None,
+                    },
+                },
+            },
+        )
+        .unwrap();
+    let clean_draft = fixture.session.execute(CHECK, &json!({"documents": {}, "item": editor.snapshot().as_ref()})).unwrap();
+    assert_eq!(clean_draft["findings"], json!([]));
+    assert_ne!(clean_draft["capture_digest"], draft_report["capture_digest"]);
 }

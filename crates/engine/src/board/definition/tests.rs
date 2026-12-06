@@ -259,6 +259,47 @@ fn courtyard_height_integral_json_numbers_normalize_to_canonical_integers() {
     assert_eq!(parsed_cleared.artwork[0].height_min_nm, None);
     assert_eq!(parsed_cleared.artwork[0].height_max_nm, None);
 
+    // Historical footprint formats must reject explicit null height keys on both graphics and
+    // artwork, because earlier readers rejected those unknown fields.
+    let historical_v1: Value = serde_json::from_str(include_str!("../../../../../libraries/basic-components/footprints/resistor-0402.json")).unwrap();
+    assert_eq!(historical_v1["format"], LEGACY_FORMAT);
+    let v1_rect = historical_v1["graphics"].as_array().unwrap().iter().position(|g| g["purpose"] == "courtyard").unwrap();
+    for format in [LEGACY_FORMAT, ASSEMBLY_LABEL_FORMAT] {
+        for field in ["height_min_nm", "height_max_nm"] {
+            let mut with_rect_null = historical_v1.clone();
+            with_rect_null["format"] = json!(format);
+            with_rect_null["graphics"][v1_rect][field] = Value::Null;
+            let err = read_saved(&serde_json::to_vec(&with_rect_null).unwrap()).unwrap_err();
+            assert!(err.contains(CURRENT_FORMAT), "{format} graphics.{field}: {err}");
+
+            let mut with_artwork_null = historical_v1.clone();
+            with_artwork_null["format"] = json!(format);
+            with_artwork_null["artwork"] = json!([banded(GraphicPurpose::Courtyard, 1_000_000, None, None)]);
+            with_artwork_null["artwork"][0][field] = Value::Null;
+            let err = read_saved(&serde_json::to_vec(&with_artwork_null).unwrap()).unwrap_err();
+            assert!(err.contains(CURRENT_FORMAT), "{format} artwork.{field}: {err}");
+        }
+    }
+
+    // Historical editable library item drafts also reject explicit null height keys, while
+    // format-13 footprint drafts retain null-clearing behavior.
+    let mut item_base = crate::authoring::Item::edit_footprint(&basic_components("resistor-0402").unwrap()).unwrap();
+    let item_v1: Value = serde_json::from_slice(&item_base.encode().unwrap()).unwrap();
+    let outline_key =
+        item_v1["objects"].as_object().unwrap().iter().find_map(|(key, value)| (value["type"] == "outline").then(|| key.clone())).unwrap();
+    for field in ["height_min_nm", "height_max_nm"] {
+        let mut legacy_item = item_v1.clone();
+        legacy_item["objects"][&outline_key]["graphic"][field] = Value::Null;
+        assert!(crate::authoring::Item::decode(&serde_json::to_vec(&legacy_item).unwrap()).is_err(), "legacy item {field}: null must fail");
+    }
+    item_base.courtyard_required = true;
+    item_base.refresh_footprint_format();
+    let mut v13_item: Value = serde_json::from_slice(&item_base.encode().unwrap()).unwrap();
+    v13_item["objects"][&outline_key]["graphic"]["height_min_nm"] = Value::Null;
+    v13_item["objects"][&outline_key]["graphic"]["height_max_nm"] = Value::Null;
+    let decoded_v13 = crate::authoring::Item::decode(&serde_json::to_vec(&v13_item).unwrap()).unwrap();
+    assert!(decoded_v13.courtyard_required);
+
     // Fractional, non-numeric, and out-of-range float inputs are refused on both artwork and rectangles.
     for target in ["artwork", "graphics"] {
         for (raw, expected_range) in

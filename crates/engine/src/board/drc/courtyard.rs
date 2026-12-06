@@ -38,20 +38,25 @@ const CONSERVATIVE: &str = "Footprint courtyard bounds overlap; unsupported cour
 pub(super) struct Courtyard {
     id: String,
     bottom: bool,
-    /// Bounds of every courtyard graphic: the pair candidate filter.
+    /// Bounds of every courtyard graphic: the pair candidate filter and rule-area anchor.
     bounds: Bounds,
-    /// Smallest band containing every courtyard graphic of this footprint, precomputed once
-    /// during capture so pair checks never re-fold polygon bands.
-    height: HeightBand,
-    /// Whether any courtyard graphic on this footprint recorded an explicit height bound.
+    /// Combined bounds of positive-thickness courtyard graphics for conservative overlap.
+    height_bounds: Option<Bounds>,
+    /// Smallest band containing every positive-thickness courtyard graphic of this footprint,
+    /// precomputed once during capture so pair checks never re-fold polygon bands. `None` when
+    /// every courtyard graphic has zero thickness.
+    height: Option<HeightBand>,
+    /// Whether any positive-thickness courtyard graphic on this footprint recorded an explicit height bound.
     height_explicit: bool,
     /// Supported graphics as simple polygons with positive orientation.
     polygons: Vec<Polygon>,
-    /// Combined bounds of graphics that cannot be decided exactly.
+    /// Combined bounds of graphics that cannot be decided exactly (for rule areas).
     unsupported: Option<Bounds>,
-    /// The smallest band containing every unsupported graphic's band.
-    unsupported_height: HeightBand,
-    /// Whether any unsupported courtyard graphic recorded an explicit height bound.
+    /// Combined bounds of positive-thickness unsupported graphics for conservative overlap.
+    unsupported_height_bounds: Option<Bounds>,
+    /// The smallest band containing every positive-thickness unsupported graphic's band.
+    unsupported_height: Option<HeightBand>,
+    /// Whether any positive-thickness unsupported courtyard graphic recorded an explicit height bound.
     unsupported_height_explicit: bool,
 }
 
@@ -61,24 +66,33 @@ impl Courtyard {
     pub(super) fn capture(footprint: &FootprintView) -> Option<Self> {
         let mut polygons = Vec::new();
         let mut unsupported = None;
+        let mut unsupported_height_bounds = None;
         let mut unsupported_height: Option<HeightBand> = None;
         let mut unsupported_height_explicit = false;
+        let mut height_bounds = None;
         let mut height: Option<HeightBand> = None;
         let mut height_explicit = false;
         for graphic in footprint.graphics.iter().filter(|graphic| graphic.purpose == GraphicPurpose::Courtyard) {
             match (graphic.exact && graphic.closed).then(|| Polygon::new(&graphic.points)).flatten() {
                 Some(polygon) => {
-                    height = Some(height.map_or(graphic.height, |band| band.union(graphic.height)));
-                    height_explicit |= graphic.height_explicit;
+                    if graphic.height.has_positive_thickness() {
+                        height_bounds = join(height_bounds, Some(polygon.bounds));
+                        height = Some(height.map_or(graphic.height, |band| band.union(graphic.height)));
+                        height_explicit |= graphic.height_explicit;
+                    }
                     polygons.push(Polygon { height: graphic.height, height_explicit: graphic.height_explicit, ..polygon });
                 }
                 None => {
                     if let Some(graphic_bounds) = bounds(&graphic.points) {
                         unsupported = join(unsupported, Some(graphic_bounds));
-                        unsupported_height = Some(unsupported_height.map_or(graphic.height, |band| band.union(graphic.height)));
-                        unsupported_height_explicit |= graphic.height_explicit;
-                        height = Some(height.map_or(graphic.height, |band| band.union(graphic.height)));
-                        height_explicit |= graphic.height_explicit;
+                        if graphic.height.has_positive_thickness() {
+                            unsupported_height_bounds = join(unsupported_height_bounds, Some(graphic_bounds));
+                            unsupported_height = Some(unsupported_height.map_or(graphic.height, |band| band.union(graphic.height)));
+                            unsupported_height_explicit |= graphic.height_explicit;
+                            height_bounds = join(height_bounds, Some(graphic_bounds));
+                            height = Some(height.map_or(graphic.height, |band| band.union(graphic.height)));
+                            height_explicit |= graphic.height_explicit;
+                        }
                     }
                 }
             }
@@ -88,11 +102,13 @@ impl Courtyard {
             id: footprint.id.clone(),
             bottom: footprint.bottom,
             bounds: all,
-            height: height.unwrap_or_default(),
+            height_bounds,
+            height,
             height_explicit,
             polygons,
             unsupported,
-            unsupported_height: unsupported_height.unwrap_or_default(),
+            unsupported_height_bounds,
+            unsupported_height,
             unsupported_height_explicit,
         })
     }
@@ -154,16 +170,23 @@ impl Courtyard {
             Some((at, a, b, explicit)) => (OVERLAP, at, (a, b), explicit),
             None => {
                 // Each branch keeps `self`'s band first, matching the order of the reported items,
-                // and reads precomputed footprint height bands without re-folding polygons.
-                let (a, b, heights, explicit) = self
-                    .unsupported
-                    .filter(|a| self.unsupported_height.meets(other.height) && bounds_overlap(*a, other.bounds))
-                    .map(|a| (a, other.bounds, (self.unsupported_height, other.height), self.unsupported_height_explicit || other.height_explicit))
-                    .or_else(|| {
-                        other.unsupported.filter(|b| other.unsupported_height.meets(self.height) && bounds_overlap(*b, self.bounds)).map(|b| {
-                            (b, self.bounds, (self.height, other.unsupported_height), self.height_explicit || other.unsupported_height_explicit)
-                        })
-                    })?;
+                // reads precomputed positive-thickness height bands without re-folding polygons,
+                // and skips sides whose outlines all have zero thickness.
+                let self_unsupported = self
+                    .unsupported_height_bounds
+                    .zip(self.unsupported_height)
+                    .zip(other.height_bounds.zip(other.height))
+                    .filter(|&((a, ah), (b, bh))| ah.meets(bh) && bounds_overlap(a, b))
+                    .map(|((a, ah), (b, bh))| (a, b, (ah, bh), self.unsupported_height_explicit || other.height_explicit));
+                let other_unsupported = || {
+                    other
+                        .unsupported_height_bounds
+                        .zip(other.unsupported_height)
+                        .zip(self.height_bounds.zip(self.height))
+                        .filter(|&((b, bh), (a, ah))| bh.meets(ah) && bounds_overlap(b, a))
+                        .map(|((b, bh), (a, ah))| (b, a, (ah, bh), self.height_explicit || other.unsupported_height_explicit))
+                };
+                let (a, b, heights, explicit) = self_unsupported.or_else(other_unsupported)?;
                 let at = Point { x_nm: (a[0].max(b[0]) + a[2].min(b[2])) / 2, y_nm: (a[1].max(b[1]) + a[3].min(b[3])) / 2 };
                 (CONSERVATIVE, at, heights, explicit)
             }

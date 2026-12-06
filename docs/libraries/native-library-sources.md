@@ -546,7 +546,7 @@ The result has `capture_digest`, the SHA-256 of the canonical capture, the
 number of findings of each rule that ran. A report with no findings, listed or
 omitted, is clean. Findings are sorted by rule and exact
 identity, independent of document or authored order. Each finding has `rule`, its `severity` in this run, a
-`subject` (`kind` is `pad`, `terminal` or `package_pad`, with its exact
+`subject` (`kind` is `footprint`, `pad`, `terminal` or `package_pad`, with its exact
 footprint or part reference and a `source` whose `kind` is `document` with its
 `path`, `draft` or `catalog`),
 the authored pad `occurrences` it involves (`index` and 1-based `ordinal`), the
@@ -559,18 +559,22 @@ the authored pad `occurrences` it involves (`index` and 1-based `ordinal`), the
 | `package.pad.unaccounted` | A package with a symbol has a footprint pad that is neither mapped nor listed as unconnected. |
 | `package.pad.not_in_footprint` | A package names a pad number its footprint does not have. |
 | `package.pad.repeated` | A package assigns the same pad number more than once. |
+| `footprint.courtyard.missing` | A footprint with `courtyard_required: true` and at least one pad draws no courtyard outline. |
 
 Every rule has a severity (`error`, `warning` or `info`), the stages it runs at
-(`edit`, `publish` and `place`) and whether it is required. The five rules above
-are required errors that run at every stage. The optional `stage` parameter
-(default `edit`) runs only the rules for that stage. `blocks_publish` is true
-when a finding is an error from a rule that also runs at `publish`.
+(`edit`, `publish` and `place`) and whether it is required. The first five rules
+above are required errors that run at every stage; `footprint.courtyard.missing`
+is a nonblocking warning (`required: false`) that runs at every stage. The
+optional `stage` parameter (default `edit`) runs only the rules for that stage.
+`blocks_publish` is true when a finding is an error from a rule that also runs at
+`publish`.
 
 The optional `severity` parameter maps rule IDs to a severity for this run, for
 example `{"package.pad.repeated": "warning"}`. Discovery lists each registered
 rule and its allowed override values. An unknown rule or `info` for a required
-rule returns `invalid_params`; all five current rules accept `error` or
-`warning`. Overrides change only the report, never the capture digest,
+rule returns `invalid_params`; the five required rules accept `error` or
+`warning`, and `footprint.courtyard.missing` accepts `error`, `warning` or
+`info`. Overrides change only the report, never the capture digest,
 loading or publication. Rules are registered by ID; user-written rules are not
 supported yet.
 

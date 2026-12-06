@@ -357,11 +357,13 @@ fn candidate_filtering_agrees_with_exhaustive_element_pairs() {
             id: format!("footprint-{id}"),
             bottom: false,
             bounds: all,
-            height: HeightBand::default(),
+            height_bounds: Some(all),
+            height: Some(HeightBand::default()),
             height_explicit: false,
             polygons,
             unsupported: None,
-            unsupported_height: HeightBand::default(),
+            unsupported_height_bounds: None,
+            unsupported_height: None,
             unsupported_height_explicit: false,
         }
     };
@@ -555,7 +557,7 @@ fn conservative_fallback_uses_precomputed_height_across_many_polygons() {
         assert_eq!(captured.len(), 2);
         let many_cy = if many_first { &captured[0] } else { &captured[1] };
         assert_eq!(many_cy.polygons.len(), 256);
-        assert_eq!(many_cy.height, HeightBand { min_nm: 0, max_nm: Some(4_000_000) });
+        assert_eq!(many_cy.height, Some(HeightBand { min_nm: 0, max_nm: Some(4_000_000) }));
         assert!(many_cy.height_explicit);
 
         let findings = courtyard_findings(&s);
@@ -574,7 +576,104 @@ fn conservative_fallback_uses_precomputed_height_across_many_polygons() {
     let mixed = definition("mixed-bands", Vec::new(), vec![exact, unsup]);
     let s = overlapping_in_plan(mixed, ring);
     let captured: Vec<_> = view(&s).footprints().filter_map(|fp| Courtyard::capture(&fp)).collect();
-    assert_eq!(captured[0].height, HeightBand { min_nm: 0, max_nm: Some(5_000_000) });
-    assert_eq!(captured[0].unsupported_height, HeightBand { min_nm: 3_000_000, max_nm: Some(5_000_000) });
+    assert_eq!(captured[0].height, Some(HeightBand { min_nm: 0, max_nm: Some(5_000_000) }));
+    assert_eq!(captured[0].unsupported_height, Some(HeightBand { min_nm: 3_000_000, max_nm: Some(5_000_000) }));
     assert!(captured[0].height_explicit && captured[0].unsupported_height_explicit);
+}
+
+/// Zero-thickness height bands (`min_nm == max_nm`) do not contribute to the conservative
+/// height unions or bounds, so flat unsupported or exact outlines never form a false overlap
+/// while still participating in plan-only rule-area checks.
+#[test]
+fn conservative_overlap_ignores_zero_thickness_height_bands() {
+    // Two flat unsupported rings at [1, 1] and [3, 3] mm must not fold into [1, 3] mm and
+    // conflict with [1.5, 2] mm (in either placement order) or an unbanded courtyard.
+    let flat_rings = banded_rings("flat-rings", &[(1_000_000, 1_000_000), (3_000_000, 3_000_000)]);
+    let middle = banded("middle", Some(1_500_000), Some(2_000_000));
+    let unbanded = banded("unbanded", None, None);
+
+    for (a, b) in [
+        (flat_rings.clone(), middle.clone()),
+        (middle.clone(), flat_rings.clone()),
+        (flat_rings.clone(), unbanded.clone()),
+        (unbanded.clone(), flat_rings.clone()),
+    ] {
+        let s = overlapping_in_plan(a, b);
+        assert!(bounds_overlap_now(&s));
+        assert!(courtyard_findings(&s).is_empty(), "flat unsupported rings should not overlap");
+    }
+
+    let s = overlapping_in_plan(flat_rings.clone(), middle.clone());
+    let captured: Vec<_> = view(&s).footprints().filter_map(|fp| Courtyard::capture(&fp)).collect();
+    assert_eq!(captured[0].height, None);
+    assert_eq!(captured[0].unsupported_height, None);
+    assert!(captured[0].unsupported.is_some(), "rule-area plan bounds still retained");
+
+    // One flat unsupported ring [1, 1] + one positive unsupported ring [3, 4] folds only [3, 4].
+    let flat_and_high = banded_rings("flat-and-high", &[(1_000_000, 1_000_000), (3_000_000, 4_000_000)]);
+    let s = overlapping_in_plan(flat_and_high, middle.clone());
+    assert!(courtyard_findings(&s).is_empty());
+
+    // Two flat exact rectangles [1, 1] and [3, 3] must not fold into whole-courtyard [1, 3]
+    // when compared against a positive unsupported ring [1.5, 2] (in either order).
+    let flat_rects = definition(
+        "flat-rects",
+        vec![
+            GraphicRect {
+                purpose: GraphicPurpose::Courtyard,
+                center: p(0, 0),
+                width_nm: 2_000_000,
+                height_nm: 2_000_000,
+                rotation: 0,
+                height_min_nm: Some(1_000_000),
+                height_max_nm: Some(1_000_000),
+            },
+            GraphicRect {
+                purpose: GraphicPurpose::Courtyard,
+                center: p(0, 0),
+                width_nm: 2_000_000,
+                height_nm: 2_000_000,
+                rotation: 0,
+                height_min_nm: Some(3_000_000),
+                height_max_nm: Some(3_000_000),
+            },
+        ],
+        Vec::new(),
+    );
+    let mid_ring = banded_rings("mid-ring", &[(1_500_000, 2_000_000)]);
+    for (a, b) in [(flat_rects.clone(), mid_ring.clone()), (mid_ring.clone(), flat_rects)] {
+        let s = overlapping_in_plan(a, b);
+        assert!(bounds_overlap_now(&s));
+        assert!(courtyard_findings(&s).is_empty(), "flat exact rectangles should not conservatively overlap");
+    }
+
+    // A flat unsupported circle overlapping in plan plus a disjoint positive unsupported circle
+    // must not combine the flat circle's bounds with the positive circle's height.
+    let mut flat_at_origin = courtyard_art(Geometry::Circle { center: p(0, 0), radius_nm: 1_000_000 });
+    flat_at_origin.height_min_nm = Some(1_000_000);
+    flat_at_origin.height_max_nm = Some(1_000_000);
+    let mut positive_far = courtyard_art(Geometry::Circle { center: p(10_000_000, 0), radius_nm: 1_000_000 });
+    positive_far.height_min_nm = Some(0);
+    positive_far.height_max_nm = Some(2_000_000);
+    let disjoint = definition("disjoint-flat-positive", Vec::new(), vec![flat_at_origin, positive_far]);
+    let s = overlapping_in_plan(disjoint, banded("at-origin", Some(0), Some(2_000_000)));
+    assert!(courtyard_findings(&s).is_empty());
+
+    // Plan-only footprint rule areas still check flat unsupported courtyard outlines.
+    let mut keepout_owner = unbanded;
+    keepout_owner.id = "keepout-owner".into();
+    keepout_owner.rule_areas.push(crate::board::footprint_rule_area::RuleArea {
+        id: "no-parts".into(),
+        name: Some("No parts".into()),
+        boundary: vec![p(-3_000_000, -3_000_000), p(3_000_000, -3_000_000), p(3_000_000, 3_000_000), p(-3_000_000, 3_000_000)],
+        holes: Vec::new(),
+        layers: vec![crate::board::padstack::CopperSelector::Mounting],
+        disallow: vec![Restriction::Footprints],
+    });
+    let s = overlapping_in_plan(flat_rings, keepout_owner);
+    let violations = view(&s).check_design(Rules::default()).violations;
+    assert!(
+        violations.iter().any(|v| v.kind == Kind::RuleArea && v.message.contains("Courtyard bounds overlap") && v.message.contains("No parts")),
+        "expected conservative rule-area finding for flat unsupported courtyard: {violations:#?}"
+    );
 }

@@ -334,6 +334,46 @@ impl Artwork {
     }
 }
 
+thread_local! {
+    /// Stack of active decode scopes tracking whether an explicit `height_min_nm: null` or
+    /// `height_max_nm: null` key appeared in JSON, so historical formats reject those unknown
+    /// keys even though [`optional_height_nm`] maps `null` to `None`.
+    static NULL_HEIGHT_KEYS: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Scoped tracker for explicit `null` courtyard height keys during JSON decoding.
+pub(crate) struct HeightKeyScope;
+
+impl HeightKeyScope {
+    /// Begin tracking explicit `null` height keys on the current thread until dropped.
+    pub(crate) fn enter() -> Self {
+        NULL_HEIGHT_KEYS.with(|stack| stack.borrow_mut().push(false));
+        Self
+    }
+
+    /// Whether any `height_min_nm: null` or `height_max_nm: null` key was decoded in this scope.
+    pub(crate) fn saw_null(&self) -> bool {
+        NULL_HEIGHT_KEYS.with(|stack| stack.borrow().last().copied().unwrap_or(false))
+    }
+}
+
+impl Drop for HeightKeyScope {
+    fn drop(&mut self) {
+        NULL_HEIGHT_KEYS.with(|stack| {
+            stack.borrow_mut().pop();
+        });
+    }
+}
+
+/// Record that the active decode scope saw an explicit `null` height key.
+fn mark_null_height_seen() {
+    NULL_HEIGHT_KEYS.with(|stack| {
+        if let Some(flag) = stack.borrow_mut().last_mut() {
+            *flag = true;
+        }
+    });
+}
+
 /// Accept `null`, JSON integers, and mathematically integral JSON numbers (such as
 /// `1000000.0` or `1e6`) to match JSON Schema Draft 2020-12 integer semantics while keeping
 /// canonical `i64` storage and integer-only serialization. Fractional and non-numeric values
@@ -352,10 +392,12 @@ where
         }
 
         fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            mark_null_height_seen();
             Ok(None)
         }
 
         fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            mark_null_height_seen();
             Ok(None)
         }
 
@@ -431,6 +473,11 @@ impl HeightBand {
     /// Whether the band is the default from the board surface up without limit.
     pub fn is_default(self) -> bool {
         self == Self::default()
+    }
+
+    /// Whether the band spans a positive height interval (`max_nm` is absent or strictly above `min_nm`).
+    pub fn has_positive_thickness(self) -> bool {
+        self.max_nm.is_none_or(|max| self.min_nm < max)
     }
 
     /// Two bands conflict when they share a height interval of positive thickness. Bands
@@ -1267,10 +1314,16 @@ impl FootprintDefinition {
     /// copper, plus optional assembly label settings. Format 22 is the current write format: format
     /// 21 plus optional courtyard height bands and courtyard requirements.
     pub(crate) fn validate_format(&self) -> Result<(), String> {
+        self.validate_format_with(false)
+    }
+
+    /// Like [`Self::validate_format`], also rejecting explicit `null` height keys in formats
+    /// older than [`CURRENT_FORMAT`].
+    pub(crate) fn validate_format_with(&self, null_height_present: bool) -> Result<(), String> {
         if !FORMATS.contains(&self.format.as_str()) {
             return Err(format!("unsupported footprint format {}", self.format));
         }
-        if self.has_height_content() && self.format != CURRENT_FORMAT {
+        if (self.has_height_content() || null_height_present) && self.format != CURRENT_FORMAT {
             return Err(format!("courtyard height bands and courtyard requirements require {CURRENT_FORMAT}"));
         }
         if self.assembly_label.is_some() && !matches!(self.format.as_str(), ASSEMBLY_LABEL_FORMAT | CURRENT_FORMAT) {
@@ -1345,24 +1398,24 @@ impl FootprintDefinition {
     /// Validate the schema, provenance, bounded geometry and distinct electrical pad identifiers.
     /// Land-less circular NPTH never takes part in the electrical pad checks.
     pub(crate) fn validate(&self) -> Result<(), String> {
-        self.validate_mode(false)
+        self.validate_mode(false, false)
     }
     /// A draft can temporarily have no pads, mechanical holes or artwork.
     pub(crate) fn validate_draft(&self) -> Result<(), String> {
-        self.validate_mode(true)
+        self.validate_mode(true, false)
     }
     /// Check shared constraints before accepting either an editable draft or a published package.
     /// Exceeding the pad or artwork limit is refused with a message that names the limit and the count.
     /// A format that does not match the authored features and a `pin_1` naming no pad are
     /// also refused with their own reasons.
-    fn validate_mode(&self, draft: bool) -> Result<(), String> {
+    fn validate_mode(&self, draft: bool, null_height_present: bool) -> Result<(), String> {
         if self.pads.len() > MAX_PADS {
             return Err(format!("a footprint has at most {MAX_PADS} pads, not {}", self.pads.len()));
         }
         if self.artwork.len() > MAX_ARTWORK {
             return Err(format!("a footprint has at most {MAX_ARTWORK} artwork objects, not {}", self.artwork.len()));
         }
-        self.validate_format()?;
+        self.validate_format_with(null_height_present)?;
         for artwork in &self.artwork {
             validate_courtyard_height(artwork.purpose, artwork.height_min_nm, artwork.height_max_nm)?;
         }
@@ -1450,8 +1503,9 @@ impl FootprintDefinition {
 
 /// Parse and validate a project copy without consulting built-in sources or upgrading its revision.
 pub(crate) fn read_saved(bytes: &[u8]) -> Result<Arc<FootprintDefinition>, String> {
+    let scope = HeightKeyScope::enter();
     let definition: FootprintDefinition = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-    definition.validate()?;
+    definition.validate_mode(false, scope.saw_null())?;
     Ok(Arc::new(definition))
 }
 

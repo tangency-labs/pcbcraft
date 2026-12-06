@@ -860,6 +860,11 @@ impl Item {
         }
     }
 
+    /// Whether the draft contains at least one courtyard outline or courtyard artwork primitive.
+    pub(crate) fn has_courtyard(&self) -> bool {
+        self.objects.values().any(courtyard::is_courtyard_primitive)
+    }
+
     /// Whether the draft records a courtyard height band or requires a courtyard; only
     /// [`COURTYARD_HEIGHT_ITEM_FORMAT`] carries these fields.
     fn has_courtyard_height_content(&self) -> bool {
@@ -1188,7 +1193,11 @@ impl Item {
         if bytes.len() > MAX_BYTES {
             return Err("Library item exceeds the 1 MiB limit.".into());
         }
+        let scope = footprint::HeightKeyScope::enter();
         let mut item: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        if scope.saw_null() && (item.kind != Kind::Footprint || item.format != COURTYARD_HEIGHT_ITEM_FORMAT) {
+            return Err("Invalid or oversized native library item.".into());
+        }
         if item.unit_order.is_empty() && !item.other_units.is_empty() {
             item.unit_order = std::iter::once(item.unit.clone()).chain(item.other_units.keys().cloned()).collect();
             item.unit_order.sort();
