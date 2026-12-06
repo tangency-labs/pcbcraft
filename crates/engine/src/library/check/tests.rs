@@ -574,6 +574,39 @@ fn padstack_footprint_formats_eight_and_nine_are_checked() -> Result<(), Box<dyn
     Ok(())
 }
 
+/// Footprint format 21 accepts optional assembly label settings and per-layer pad stacks;
+/// earlier footprint formats refuse `assembly_label`.
+#[test]
+fn transported_footprint_assembly_label_follows_native_format() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::board::definition::{LAYER_PADSTACK_FORMAT, ORIENTATION_FORMAT};
+
+    let mut fixture = fixture();
+    let catalog = Catalog::default();
+
+    let mut current: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path])?;
+    current["format"] = json!(CURRENT_FORMAT);
+    current["assembly_label"] = json!({"rotation": 90});
+    current["pads"][0]["pad_stack"] = json!({"mounting_mask":{"kind":"omitted"}});
+    let current_docs = edited(&fixture, |_| current.to_string());
+    assert_eq!(fixture.session.execute(CHECK, &json!({"documents":current_docs}))?["findings"], json!([]));
+
+    let mut v9 = current.clone();
+    v9["format"] = json!(LAYER_PADSTACK_FORMAT);
+    assert_eq!(
+        Capture::from_documents(&edited(&fixture, |_| v9.to_string()), &catalog),
+        Err(CheckError::UnsupportedFormat { file: fixture.footprint_path.clone(), format: LAYER_PADSTACK_FORMAT.into() })
+    );
+
+    let mut v7 = current;
+    v7["format"] = json!(ORIENTATION_FORMAT);
+    v7["pads"][0].as_object_mut().ok_or("expected pad 0 object")?.remove("pad_stack");
+    assert_eq!(
+        Capture::from_documents(&edited(&fixture, |_| v7.to_string()), &catalog),
+        Err(CheckError::UnsupportedFormat { file: fixture.footprint_path.clone(), format: ORIENTATION_FORMAT.into() })
+    );
+    Ok(())
+}
+
 /// The checker rejects invalid exact identities even when every pad is valid and distinct.
 #[test]
 fn rejects_invalid_transported_footprint_identity() -> Result<(), serde_json::Error> {
@@ -1174,7 +1207,7 @@ fn package_distinct_pad_limit_is_enforced_without_blocking_repeated_pads() {
 fn non_plated_holes_are_not_pad_occurrences() {
     let mut fixture = fixture();
     let editor = &mut fixture.footprint_editor;
-    let hole = CircularNpth { center: Point { x_nm: 0, y_nm: 3_000_000 }, diameter_nm: 1_000_000 };
+    let hole = CircularNpth { center: Point { x_nm: 0, y_nm: 3_000_000 }, diameter_nm: 1_000_000, machining: Vec::new() };
     editor.execute(editor.revision(), Action::Insert { primitive: Primitive::NonPlatedHole { hole } }).unwrap();
     let item = editor.snapshot();
     let manifest = fixture.documents["library.json"].clone();

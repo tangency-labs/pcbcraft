@@ -70,6 +70,8 @@ pub struct Schematic {
     pub sheets: Vec<SheetSymbol>,
     /// Free text on the sheet.
     pub texts: Vec<Text>,
+    /// Text boxes on the sheet.
+    pub text_boxes: Vec<TextBox>,
     /// Drawings on the sheet.
     pub graphics: Vec<Graphic>,
     /// What was left out that doesn't change connections (drawings, text, appearance), and how
@@ -123,6 +125,11 @@ pub struct LibSymbol {
     /// Whether the part joins pins that share a number (KiCad 10's
     /// `duplicate_pin_numbers_are_jumpers`), said by the symbol or any symbol up its chain.
     pub duplicate_pin_numbers_are_jumpers: bool,
+    /// Whether the symbol declares a De Morgan alternate body (KiCad 10's
+    /// `(body_styles demorgan)`), itself or any symbol up its chain. Its alternate body is drawn
+    /// by the units of style 2 in [`Self::units`]. A `body_styles` setting with any other value
+    /// isn't read: it is counted in [`Schematic::lost`] by its value.
+    pub de_morgan: bool,
 }
 
 impl LibSymbol {
@@ -291,6 +298,15 @@ pub struct Property {
     pub justify: Justify,
 }
 
+/// A text's vertical anchoring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VJustify {
+    Top,
+    #[default]
+    Center,
+    Bottom,
+}
+
 /// A text's horizontal anchoring.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Justify {
@@ -388,8 +404,18 @@ pub struct Text {
     /// The character height.
     pub size_nm: i64,
     pub justify: Justify,
+    pub vjustify: VJustify,
     /// Whether the text is hidden.
     pub hidden: bool,
+}
+
+/// A text box on a sheet: its text, anchored at the box's first corner and turned with it, and
+/// the box's size and inner margins, as left, top, right and bottom.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextBox {
+    pub text: Text,
+    pub size: Point,
+    pub margins_nm: [i64; 4],
 }
 
 /// A drawing on a sheet or in a symbol.
@@ -453,7 +479,8 @@ pub enum Fill {
 ///
 /// - refuse a result whose `lost` isn't empty;
 /// - refuse a placed symbol whose library symbol isn't in [`Schematic::lib_symbols`];
-/// - check each placed symbol's [`PlacedSymbol::body_style`], which the reader only reports;
+/// - check each placed symbol's [`PlacedSymbol::body_style`], which the reader only reports,
+///   and decide what to do with a declared De Morgan body ([`LibSymbol::de_morgan`]);
 /// - decide what to do with [`Schematic::sheets`], buses and a library symbol's jumper
 ///   settings, which the reader carries without acting on them.
 ///
@@ -507,6 +534,8 @@ struct RawLibSymbol {
     /// The symbol's own jumper pin groups, shared with every symbol that extends it.
     jumper_pin_groups: Arc<Vec<Vec<String>>>,
     duplicate_pin_numbers_are_jumpers: bool,
+    /// Whether the symbol itself says `(body_styles demorgan)`.
+    de_morgan: bool,
 }
 
 impl State {
@@ -574,7 +603,13 @@ impl State {
             "symbol" => self.placed_symbol(node)?,
             "sheet" => self.sheet(node)?,
             "symbol_instances" => self.legacy_instances(node),
-            "text_box" => self.schematic.notes.add("text box left out"),
+            "text_box" => match text_box(node) {
+                Some(text_box) => {
+                    self.count(1)?;
+                    self.schematic.text_boxes.push(text_box);
+                }
+                None => self.schematic.notes.add("text box that is blank or out of range left out"),
+            },
             "image" => self.schematic.notes.add("image left out"),
             "bus_alias" => self.schematic.notes.add("bus alias left out"),
             "netclass_flag" | "directive_label" => self.schematic.notes.add("net class directive left out"),
@@ -662,6 +697,14 @@ impl State {
                     self.schematic.notes.add("symbol drawing outside a unit left out")
                 }
                 Some("pin") => self.schematic.lost.add("pin outside a unit left out"),
+                // A De Morgan alternate body is read; any other list of body styles could give a
+                // placed part other pins, so it is named by its value.
+                Some("body_styles") if is_de_morgan(part) => {}
+                Some("body_styles") => {
+                    let value: Vec<&str> = part.args().iter().map(|arg| arg.word().unwrap_or("(…)")).collect();
+                    let value = if value.is_empty() { "body_styles".to_owned() } else { format!("body_styles {}", value.join(" ")) };
+                    self.schematic.lost.add(&format!("library symbol setting `{}` left out", short(&value)));
+                }
                 Some(other) => self.schematic.lost.add(&format!("library symbol setting `{}` left out", short(other))),
                 // The name and bare words such as `power`.
                 None if part.word().is_some() => {}
@@ -736,6 +779,7 @@ impl State {
             units: Arc::new(units),
             jumper_pin_groups: Arc::new(jumper_pin_groups),
             duplicate_pin_numbers_are_jumpers: node.all("duplicate_pin_numbers_are_jumpers").any(|n| n.text(0) == Some("yes")),
+            de_morgan: node.all("body_styles").any(is_de_morgan),
         })
     }
 
@@ -966,6 +1010,7 @@ impl State {
     /// A library symbol with its drawing taken from the end of its `extends` chain and its own
     /// fields kept. Jumper settings are gathered from every symbol on the chain: its jumper pin
     /// groups are all of theirs, and it joins duplicate pin numbers when any of them says so.
+    /// Likewise it has a De Morgan alternate body when any of them declares one.
     /// `None`, with a note, when the chain breaks or is longer than [`MAX_EXTENDS`]. Symbols
     /// extending one parent share its drawing and its jumper pin groups, so however many there
     /// are, each is held once: a derived symbol costs one pointer per symbol on its chain.
@@ -977,11 +1022,13 @@ impl State {
         // Pins joined inside the part anywhere up the chain stay joined.
         let mut jumper_pin_groups = Vec::new();
         let mut duplicate_pin_numbers_are_jumpers = false;
+        let mut de_morgan = false;
         for _ in 0..=MAX_EXTENDS {
             if !drawn.jumper_pin_groups.is_empty() {
                 jumper_pin_groups.push(Arc::clone(&drawn.jumper_pin_groups));
             }
             duplicate_pin_numbers_are_jumpers |= drawn.duplicate_pin_numbers_are_jumpers;
+            de_morgan |= drawn.de_morgan;
             let Some(parent) = &drawn.extends else {
                 let power = own.power || drawn.power;
                 return Some(LibSymbol {
@@ -996,6 +1043,7 @@ impl State {
                     units: Arc::clone(&drawn.units),
                     jumper_pin_groups,
                     duplicate_pin_numbers_are_jumpers,
+                    de_morgan,
                 });
             };
             // A parent is named by its full name, or by its entry name within the same library.
@@ -1065,6 +1113,13 @@ fn file_name(name: &str) -> String {
     rest.to_owned()
 }
 
+/// Whether a `body_styles` setting declares exactly a De Morgan alternate body:
+/// `(body_styles demorgan)`, the bare keyword with nothing else in the list. A quoted
+/// `"demorgan"` is a string, not the keyword, and does not count.
+fn is_de_morgan(node: &Node) -> bool {
+    matches!(node.args(), [Node::Atom(only)] if only == "demorgan")
+}
+
 /// At most the first 40 characters of a token, to name it in a note.
 fn short(token: &str) -> String {
     token.chars().take(40).collect()
@@ -1116,6 +1171,14 @@ fn justify(node: &Node) -> Justify {
     }
 }
 
+fn vjustify(node: &Node) -> VJustify {
+    match node.child("effects").and_then(|e| e.child("justify")) {
+        Some(j) if j.flag("top") => VJustify::Top,
+        Some(j) if j.flag("bottom") => VJustify::Bottom,
+        _ => VJustify::Center,
+    }
+}
+
 /// A drawing; `None` when a point or size is missing or out of range, or its point list holds
 /// anything but points.
 fn graphic(node: &Node, kind: &str) -> Option<Graphic> {
@@ -1144,11 +1207,15 @@ fn graphic(node: &Node, kind: &str) -> Option<Graphic> {
 /// published format says ("Symbol `text` ANGLEs are stored in tenth's of a degree. All other
 /// ANGLEs are stored in degrees.").
 fn text(node: &Node, in_symbol: bool) -> Option<Text> {
+    text_at(node, node.child("at")?, in_symbol)
+}
+
+/// [`text`] anchored at `at`, a node holding the anchor and an optional angle.
+fn text_at(node: &Node, at: &Node, in_symbol: bool) -> Option<Text> {
     let words = node.text(0)?;
     if words.trim().is_empty() {
         return None;
     }
-    let at = node.child("at")?;
     let raw = at.number(2).unwrap_or(0.0);
     let degrees = if in_symbol { raw / 10.0 } else { raw };
     Some(Text {
@@ -1157,6 +1224,31 @@ fn text(node: &Node, in_symbol: bool) -> Option<Text> {
         rotation_mdeg: millidegrees(degrees),
         size_nm: text_size(node),
         justify: justify(node),
+        vjustify: vjustify(node),
         hidden: hidden(node),
     })
+}
+
+/// A text box; `None` when it is blank or its corner, size or margins can't be read.
+fn text_box(node: &Node) -> Option<TextBox> {
+    let (text, size) = match node.child("at") {
+        Some(at) => (text_at(node, at, false)?, xy(node.child("size")?, 0)?),
+        // The legacy corner form, as in version 20231120: KiCad 10.0.6 upgrades
+        // `(start x1 y1) (end x2 y2)` to `(at x1 y1 0) (size x2-x1 y2-y1)`, signed.
+        None => {
+            let (text, end) = (text_at(node, node.child("start")?, false)?, xy(node.child("end")?, 0)?);
+            let size = Point { x_nm: end.x_nm - text.at.x_nm, y_nm: end.y_nm - text.at.y_nm };
+            (text, size)
+        }
+    };
+    let margins_nm = match node.child("margins") {
+        Some(margins) => [nm(margins.number(0)?)?, nm(margins.number(1)?)?, nm(margins.number(2)?)?, nm(margins.number(3)?)?],
+        // KiCad's default margin: half the border's stroke width as written (negative for no
+        // border) plus three quarters of the letter height (KiCad 10.0.6, measured as a black box).
+        None => {
+            let stroke = nm(node.child("stroke").and_then(|s| s.child("width")).and_then(|w| w.number(0)).unwrap_or(0.0))?;
+            [stroke / 2 + text.size_nm * 3 / 4; 4]
+        }
+    };
+    Some(TextBox { text, size, margins_nm })
 }

@@ -15,8 +15,15 @@ aggregate `checks` result reports whether the selected stage passed.
 | Code PR without `approved-for-ci` | Repository checks, formatting and quick native compile |
 | Code PR with `approved-for-ci` | Repository checks, formatting, affected-package Clippy and unit/integration tests, plus command-contract comparison |
 | PR changing Cargo manifests, Cargo.lock or deny.toml | Dependency license/source/ban checks in addition to its selected stage |
-| Main code push, merge group, nightly or manual workflow | Full native workspace suite, doctests and opt-in harness; Windows and macOS tests, browser packaging, WASI and dependency checks |
+| Main code push, merge group or manual CI run | Full native workspace suite, doctests and opt-in harness; Windows and macOS tests, browser packaging, WASI and dependency checks |
+| Manual CI run on `release` | Full CI on Blacksmith, with the native Windows presentation smoke test on a GitHub-hosted desktop |
+| Manual Release PCBcraft run | Blacksmith native workspace tests and packages in parallel; all must pass before a draft or publication and version tag |
 | Unrelated label change on an approved PR | Repository checks and reuse of an actual approved native pass for the identical head and merge commit; no new native build |
+
+Automatic PR triage labels run when GitHub requests PR CI. The triage workflow
+uses GitHub's API to match the open PR to the source branch and exact revision.
+It reads PR metadata without checking out contributor code or using CI
+artifacts. New and reopened issues trigger triage directly.
 
 Windows and macOS tests, browser packaging, WASI, doctests and the opt-in performance harness do
 not run on ordinary PR events, even after approval. Removing `approved-for-ci`
@@ -26,7 +33,7 @@ branch when a full run is needed before merge.
 
 A green PR result means its selected checks passed, not that every platform was
 qualified. PCBcraft currently has no merge queue or branch protection. Full
-coverage therefore runs after code lands on main and nightly, unless requested
+coverage therefore runs after code lands on main, unless requested
 manually beforehand. If a merge queue is enabled later, the existing merge-group
 trigger runs the full suite before its group lands. This policy reduces PR work;
 it does not establish a faster full cold build or enforce a GitHub merge rule.
@@ -86,10 +93,10 @@ release and ordinary development profiles are unchanged. Platforms have separate
 cache keys, and only main saves caches. Linux quick and native checks share a
 cache. The native, browser, and WASI jobs cache compiled dependencies and omit
 workspace crate outputs so more targets can fit in the repository's cache
-storage. The first run under a new key builds cold. The Linux and Windows test
-jobs have 45 and 75 minutes, respectively, to allow cold builds to finish and
-save a cache. The defaults are `ubuntu-latest`, `windows-latest` and
-`macos-latest`.
+storage. A cache miss requires a cold build. In full CI, the Linux, Windows and
+macOS test jobs each have 150 minutes for compilation, tests and cache upload.
+The affected-package Linux job on approved PRs has 45 minutes. The default
+runners are `ubuntu-latest`, `windows-latest` and `macos-latest`.
 `CI_RUNNER`, `CI_RUNNER_WINDOWS` and `CI_RUNNER_MACOS` select provisioned runners.
 Custom Windows builds must be x64 MSVC executables compatible with the presenting
 `windows-latest` desktop. `CI_BUILD_JOBS` defaults to four on Linux, and
@@ -111,9 +118,14 @@ stages, package consumers, label changes, unknown inputs, strict completion and
 exact-revision reuse. Actual full Windows desktop qualification requires a full
 hosted run; local Linux results do not establish it.
 
-[Desktop packages](desktop-builds-and-releases.md) are available from the manual
-preview workflow and as nightly artifacts after full CI passes on main.
-When all desktop packages succeed and the commit is still current, CI also
-updates the rolling Nightly prerelease.
-The manual **Prepare release** workflow builds the same native packages and
-creates the version tag and draft GitHub release.
+The [desktop builds guide](desktop-builds-and-releases.md) covers the manual
+preview workflow and the standalone Nightly workflow. Nightly builds and
+publishes desktop packages from `main` independently of the full CI suite.
+
+Versioned releases use the standalone **Release PCBcraft** workflow. It selects
+and pins the current `release` commit, tests the native workspace on all three
+Blacksmith platforms, builds the packages and stages or publishes only when all
+those jobs pass. Release branch pushes do not trigger a duplicate CI run, and CI
+does not stage releases or gate that workflow. The release tests do not run the
+desktop-only Windows window presentation smoke test. See
+[Releasing PCBcraft](../releasing.md) for versioning and publication.

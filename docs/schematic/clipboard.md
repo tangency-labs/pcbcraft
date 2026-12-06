@@ -234,14 +234,17 @@ Mixed Delete and Cut are one undo step and retain schematic components.
 Track/via lock flags survive Copy, Duplicate and Paste on the new object IDs.
 Existing source copper remains protected, and Cut/Delete refuse the whole
 selection if removing a locked track or via would be required. Without curved
-drawings, filled silkscreen polygons or higher-format pinned definitions, board fragments with locked copper use `pcbcraft-clipboard/3` unless they have explicit via
+drawings, standalone silkscreen text, filled silkscreen polygons or higher-format pinned definitions, board fragments with locked copper use `pcbcraft-clipboard/3` unless they have explicit via
 targets, which require `pcbcraft-clipboard/4` and can also carry copper locks.
-Without curved drawings or filled silkscreen polygons, a board fragment whose circuit embeds a rated schematic fragment uses the board
+Without curved drawings, standalone silkscreen text or filled silkscreen polygons, a board fragment whose circuit embeds a rated schematic fragment uses the board
 format `pcbcraft-clipboard/9`, or `/11` when it also carries plated slots.
 Both formats can carry the previously supported board content.
 Older readers do not support the newer envelopes. Via assignments are scoped to
 the source board; a foreign destination refuses the whole paste. See
 [via net assignments](../pcb/via-net-assignments.md).
+No board clipboard format carries [via protection](../pcb/via-protection.md):
+copies follow the destination's board default, and text that names one is refused.
+Cut refuses a via with its own protection rather than discard it.
 
 Placed-footprint flags are separate storage metadata. Copy, Cut and Duplicate
 refuse a selection containing an active footprint lock, and Paste refuses
@@ -297,7 +300,7 @@ connected named-net boundaries and related excluded native power annotations;
 it does not flatten sheets or carry unrelated components. Source and destination
 projects need no shared library installation. The same 8 MiB bound applies.
 Pinned footprint geometry and device supply ranges select the clipboard format
-below; the board column assumes no filled silkscreen polygons or curved drawings.
+below; the board column assumes no filled silkscreen polygons, standalone silkscreen text or curved drawings.
 
 | Copied features | Schematic | Board |
 | --- | --- | --- |
@@ -310,11 +313,12 @@ Paste restores the holes as part of the pinned footprint and the ratings as
 part of the pinned device definition.
 
 When copied board drawings carry circular-arc edges, the board envelope uses
-`pcbcraft-clipboard/13` and transforms arc centers with paste position and
-rotation. This override retains filled silkscreen polygons (which otherwise use
+`pcbcraft-clipboard/14` and transforms arc centers with paste position and
+rotation. This override retains standalone silkscreen text (which otherwise uses
+`pcbcraft-clipboard/13`), filled silkscreen polygons (which otherwise use
 `pcbcraft-clipboard/12`) and any of the pinned definitions above. Without
 curved drawings the existing board envelope choices still apply; schematic
-formats are unchanged. Older readers refuse `/13`.
+formats are unchanged. Older readers refuse `/14`.
 
 Ordinary PCB paste duplicates logical and physical objects together. It takes
 `text`, `x_nm`, `y_nm`, `board`, `expected_revision`, and a `schematic_targets`

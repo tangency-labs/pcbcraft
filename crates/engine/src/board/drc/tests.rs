@@ -1,4 +1,5 @@
 use super::*;
+use crate::board::setup::LayerPurpose;
 use crate::{
     ADD_DRAWING, ADD_TRACKS, ADD_VIA, SET_FOOTPRINT_TRANSFORM,
     board::track::tests::{copper_layers, route, routed_fixture, view},
@@ -44,6 +45,81 @@ fn an_unrouted_board_reports_outline_and_unconnected_items() {
     let report = check(&s);
     assert_eq!(count(&report, Kind::NoOutline), 0);
     assert_eq!(report.total, count(&report, Kind::Unconnected), "{report:#?}");
+}
+
+/// Each unrouted connection names its accepted net: `nets` holds the ratsnest net index, the
+/// display name and both endpoint terminals, and the message reads "Unrouted connection on net
+/// <name>". The resumable job reports the same findings.
+#[test]
+fn unconnected_findings_name_their_net() {
+    let mut s = routed_fixture();
+    outline(&mut s);
+    let ratsnest = view(&s).ratsnest().unwrap();
+    assert!(!ratsnest.lines.is_empty());
+    let project = s.project().unwrap();
+    let baseline = project.board.baseline.as_ref().unwrap();
+    let report = check(&s);
+    for line in &ratsnest.lines {
+        let items = vec![
+            format!("{}:{}", line.from.footprint, line.from.pad.number.as_str()),
+            format!("{}:{}", line.to.footprint, line.to.pad.number.as_str()),
+        ];
+        let finding = report.violations.iter().find(|v| v.kind == Kind::Unconnected && v.items == items).unwrap();
+        let name = baseline.net_name(line.net).unwrap();
+        assert!(!name.is_empty() && name != "Unresolved net", "{name}");
+        assert_eq!(finding.message, format!("Unrouted connection on net {name}"));
+        let mut terminals: Vec<_> = [&line.from, &line.to]
+            .iter()
+            .map(|end| TerminalKey { component: end.terminal.component, terminal: end.terminal.terminal.clone() })
+            .collect();
+        terminals.sort();
+        terminals.dedup();
+        assert_eq!(finding.nets, vec![ShortNet { net: line.net, name: name.clone(), terminals }]);
+        let shown = &json!(finding)["nets"][0];
+        assert_eq!((shown["net"].as_u64(), shown["name"].as_str()), (Some(line.net as u64), Some(name.as_str())));
+    }
+    assert_eq!(json!(job_report(&s)), json!(report));
+}
+
+/// An older baseline stores neither display names nor authored net names, so the name falls
+/// back to the net's lowest terminal ("R1.1"). Each net's name is resolved once per check, and
+/// the synchronous and resumable checks agree.
+#[test]
+fn unconnected_findings_name_legacy_nets_by_their_terminal() {
+    let mut s = routed_fixture();
+    outline(&mut s);
+    let mut legacy = s.snapshot().unwrap().as_ref().clone();
+    let board = std::sync::Arc::make_mut(&mut legacy.board);
+    let baseline = std::sync::Arc::make_mut(board.baseline.as_mut().unwrap());
+    for net in &mut baseline.nets {
+        net.display_name = None;
+        net.names.clear();
+    }
+    s.open_snapshot(std::sync::Arc::new(legacy));
+    let project = s.project().unwrap();
+    let baseline = project.board.baseline.as_ref().unwrap();
+    let ratsnest = view(&s).ratsnest().unwrap();
+    assert!(!ratsnest.lines.is_empty());
+    let report = check(&s);
+    for line in &ratsnest.lines {
+        let name = baseline.net_name(line.net).unwrap();
+        assert!(name.contains('.') && name != "Unresolved net", "terminal fallback, got {name}");
+        let finding = report
+            .violations
+            .iter()
+            .find(|v| {
+                v.kind == Kind::Unconnected
+                    && v.items
+                        == [
+                            format!("{}:{}", line.from.footprint, line.from.pad.number.as_str()),
+                            format!("{}:{}", line.to.footprint, line.to.pad.number.as_str()),
+                        ]
+            })
+            .unwrap();
+        assert_eq!(finding.message, format!("Unrouted connection on net {name}"));
+        assert_eq!(finding.nets[0].name, name);
+    }
+    assert_eq!(json!(job_report(&s)), json!(report));
 }
 
 /// A thin track through the 0.45 mm gap between two nets' lands is 0.175 mm from each, below a
@@ -990,4 +1066,125 @@ fn sharp_rectangular_pad_distinguishes_arc_tangency_from_interior_crossing() {
     assert_eq!(count(&zero_crossing, Kind::OutsideBoard), 0, "{zero_crossing:#?}");
     assert_eq!(count(&zero_crossing, Kind::EdgeClearance), 1, "{zero_crossing:#?}");
     assert_eq!(zero_crossing.violations[0].message, "Copper crosses the Board Outline");
+}
+
+/// Circular copper arcs are checked analytically against curved Board Outline edges (both sync
+/// `check_design` and resumable `design_check_job`): a mid-sweep approach with endpoints far from
+/// a circular cut-out respects exact clearance equality, 1 nm violation, exact tangency at zero
+/// edge clearance, 1 nm penetration as crossing, and cut-out containment naming the cut-out.
+#[test]
+fn circular_copper_arc_checked_against_curved_board_outline() {
+    use crate::persistence::{decode_documents, encode_documents};
+
+    let mut s = rounded_rectangle_board();
+    let outline_layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let copper_layer = copper_layers(&s)[0];
+    let board = view(&s).target.board;
+    let p = |x: i64, y: i64| json!({"x_nm":x,"y_nm":y});
+
+    // Circular cut-out centered at (20, 15) mm with radius 5 mm, drawn as two semicircles.
+    let cutout_points = [p(15_000_000, 15_000_000), p(25_000_000, 15_000_000)];
+    let cutout_arcs = [
+        json!({"edge":0,"center":p(20_000_000, 15_000_000),"direction":"clockwise"}),
+        json!({"edge":1,"center":p(20_000_000, 15_000_000),"direction":"clockwise"}),
+    ];
+    s.apply(ADD_DRAWING, &json!({"layer":outline_layer,"points":cutout_points,"arcs":cutout_arcs,"closed":true,"expected_revision":s.revision()}))
+        .unwrap();
+    let cutout_id = view(&s).drawings().into_iter().find(|d| d.points.len() == 2).unwrap().id.to_string();
+
+    let arc_id = Uuid::from_u128(0xA4C0_0001);
+    let arc_name = arc_id.to_string();
+    let set_left_semicircle = |s: &mut Session, cx: i64| {
+        // Left-facing CW semicircle (radius 3 mm, width 0.2 mm -> half-width 0.1 mm):
+        // endpoints at (cx, 18 mm) and (cx, 12 mm) stay > 3.5 mm from the cut-out, while the
+        // mid-sweep reaches (cx - 3 mm, 15 mm) facing the cut-out's (25, 15) mm arc.
+        s.apply(
+            crate::board::arc::SET_ARCS,
+            &json!({
+                "board": board,
+                "expected_revision": s.revision(),
+                "arcs": [{
+                    "id": arc_id,
+                    "layer": copper_layer,
+                    "width_nm": 200_000,
+                    "center": p(cx, 15_000_000),
+                    "start": p(cx, 18_000_000),
+                    "end": p(cx, 12_000_000),
+                    "direction": "clockwise"
+                }]
+            }),
+        )
+        .unwrap();
+    };
+
+    // Exact default edge clearance (0.300 mm): mid-sweep at x = 25.4 mm -> gap = 0.4 - 0.1 = 0.300 mm.
+    set_left_semicircle(&mut s, 28_400_000);
+    for report in [check(&s), job_report(&s)] {
+        assert_eq!(report.total, 0, "{report:#?}");
+    }
+    assert_eq!(s.execute(CHECK_DESIGN, &json!({"board":board})).unwrap()["design_check"], json!(job_report(&s)));
+
+    // Native round-trip preserves both circular copper arcs and curved drawings on pcbcraft-board/76.
+    assert_eq!(s.project().unwrap().board_write_format(), "pcbcraft-board/76");
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let board_path = crate::persistence::test_board_path(&saved);
+    let board_doc: serde_json::Value = serde_json::from_slice(&saved[&board_path]).unwrap();
+    assert_eq!(board_doc["format"], "pcbcraft-board/76");
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(encode_documents(reopened).unwrap(), saved);
+
+    // 1 nm below required clearance (gap = 299_999 nm): fails EdgeClearance, not crossing.
+    set_left_semicircle(&mut s, 28_399_999);
+    for report in [check(&s), job_report(&s)] {
+        assert_eq!(count(&report, Kind::OutsideBoard), 0, "{report:#?}");
+        assert_eq!(count(&report, Kind::EdgeClearance), 1, "{report:#?}");
+        assert_eq!(report.violations[0].items, vec![arc_name.clone()]);
+        assert_eq!(report.violations[0].message, "Copper is 0.300 mm from the board edge, below the 0.300 mm rule");
+    }
+
+    // Exact tangency (gap = 0 nm): passes at edge_clearance_nm = 0, fails clearance (not crossing) at 0.3 mm.
+    set_left_semicircle(&mut s, 28_100_000);
+    let zero_tangent = view(&s).check_design(Rules { edge_clearance_nm: 0, ..Rules::default() });
+    assert_eq!(zero_tangent.total, 0, "{zero_tangent:#?}");
+    for report in [check(&s), job_report(&s)] {
+        assert_eq!(count(&report, Kind::OutsideBoard), 0, "{report:#?}");
+        assert_eq!(count(&report, Kind::EdgeClearance), 1, "{report:#?}");
+        assert_eq!(report.violations[0].message, "Copper is 0.000 mm from the board edge, below the 0.300 mm rule");
+    }
+
+    // 1 nm penetration (gap = -1 nm) with both endpoints still on-board: crosses even at 0 clearance.
+    set_left_semicircle(&mut s, 28_099_999);
+    let zero_crossing = view(&s).check_design(Rules { edge_clearance_nm: 0, ..Rules::default() });
+    assert_eq!(count(&zero_crossing, Kind::OutsideBoard), 0, "{zero_crossing:#?}");
+    assert_eq!(count(&zero_crossing, Kind::EdgeClearance), 1, "{zero_crossing:#?}");
+    assert_eq!(zero_crossing.violations[0].message, "Copper crosses the Board Outline");
+    for report in [check(&s), job_report(&s)] {
+        assert_eq!(count(&report, Kind::EdgeClearance), 1, "{report:#?}");
+        assert_eq!(report.violations[0].message, "Copper crosses the Board Outline");
+    }
+
+    // Circular copper arc placed inside the circular cut-out: OutsideBoard citing the curved cut-out.
+    s.apply(
+        crate::board::arc::SET_ARCS,
+        &json!({
+            "board": board,
+            "expected_revision": s.revision(),
+            "arcs": [{
+                "id": arc_id,
+                "layer": copper_layer,
+                "width_nm": 200_000,
+                "center": p(20_000_000, 15_000_000),
+                "start": p(22_000_000, 15_000_000),
+                "end": p(20_000_000, 17_000_000),
+                "direction": "clockwise"
+            }]
+        }),
+    )
+    .unwrap();
+    for report in [check(&s), job_report(&s)] {
+        assert_eq!(count(&report, Kind::OutsideBoard), 1, "{report:#?}");
+        assert_eq!(report.violations[0].message, "Copper lies inside a board cut-out");
+        assert!(report.violations[0].items.contains(&arc_name), "{report:#?}");
+        assert!(report.violations[0].items.contains(&cutout_id), "{report:#?}");
+    }
 }

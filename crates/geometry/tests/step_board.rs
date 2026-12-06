@@ -95,7 +95,13 @@ mod board {
                 bodies: bodies
                     .iter()
                     .enumerate()
-                    .map(|(k, record)| ExportBody { name: format!("U{c}_{k}"), record, color: Some(grey.clone()), faces: Vec::new() })
+                    .map(|(k, record)| ExportBody {
+                        name: format!("U{c}_{k}"),
+                        record,
+                        color: Some(grey.clone()),
+                        faces: Vec::new(),
+                        layer: String::new(),
+                    })
                     .collect(),
                 children: Vec::new(),
             })

@@ -2,6 +2,16 @@
 
 PCBCraft's own code is MIT OR Apache-2.0. This file lists what came from elsewhere. Add to it in the same PR whenever you bring something in: source, revision, license, and what changed.
 
+## Blacksmith sponsorship banner
+
+The README uses the unmodified [Blacksmith sponsorship banner from SolidCraft](https://github.com/tangency-labs/solidcraft/blob/66951921a15d8b184251416b96c3262ae7c2c133/docs/sponsors/blacksmith-ci-powered.png).
+The banner is used to recognize PCBcraft's CI sponsorship. The Blacksmith logo
+and brand remain Blacksmith's.
+
+## Planar copper intersections
+
+PCBcraft uses the segment intersection and spatial index APIs of [Cavalier Contours 0.9.0](https://github.com/jbuckmccready/cavalier_contours) (MIT OR Apache-2.0) to intersect straight lines and circular arcs. PCBcraft owns the material classification, contour assembly and SolidCore fallback in its geometry adapter.
+
 ## Mouse drag navigation
 
 The optional middle-button drag zoom and right-button drag pan in
@@ -283,6 +293,22 @@ workspace tile and edge-anchored cards; SolidCraft's application panel runtime
 and saved workspace layouts are not imported. The toolkit revision was already a dependency, so this adds no
 package or third-party content.
 
+The canvas navigation bar in `crates/chrome/src/canvas_navigation.rs` (#773)
+follows SolidCraft's bottom navigation bar in `crates/ui-kit/src/nav_bar.rs` and
+its catalogue in `crates/ui-egui/src/navigation_slots.rs` at revision
+`de3c68956eebed3aa0ac0ba26e91492fa6adaea8` (MIT OR Apache-2.0, copyright (c)
+2026 SolidCraft contributors). It measures the bar with the pinned toolkit's
+`nav_bar_layout::measure` and draws its surface, buttons and More menu with the
+toolkit's navigation components. PCBcraft adapts the hover delay and placement
+from `crates/ui-kit/src/navigation_menu.rs` and uses the standard toolkit tooltip
+frame. The per-slot loop gives disabled buttons the proper input state. PCBcraft supplies its own four
+zoom slots and leaves out the customisable bar and its context menu. The
+`zoom_in`, `zoom_out` and `zoom_selection` masters in
+`crates/chrome/assets/navigation/` keep the magnifier of SolidCraft's
+`crates/look/icons/design/svg/flat/zoom.svg` at the same revision and add a
+plus, a minus or a filled square. The toolkit and look revision was already a
+dependency, so this adds no package.
+
 `crates/craft-agents/` recreates SolidCraft's agent chat core from
 `crates/ui-egui/src/agent_chat/` at `c553365a2197a689e749389a6fbf707a38df9b61`
 (MIT OR Apache-2.0, copyright (c) 2026 SolidCraft contributors) until SolidCraft
@@ -316,6 +342,18 @@ and [control protocol](https://github.com/tangency-labs/solidcraft/blob/ffc84dbe
 at `ffc84dbe2e35af7d2eae302d42953271ef7a72b7`, copyright (c) 2026 SolidCraft
 contributors, MIT OR Apache-2.0. The crate reuses PCBCraft's stdio framing
 and leaves token distribution, discovery, and command dispatch to its callers.
+
+The `ui.screenshot` queue in `crates/app/src/ui_automation/screenshot.rs` follows
+the timing of `Shots` in SolidCraft's
+[`crates/control-egui/src/screenshot.rs`](https://github.com/tangency-labs/solidcraft/blob/ec363a78f39eb341e27e6a25d32a25fc31c239c9/crates/control-egui/src/screenshot.rs)
+at `ec363a78f39eb341e27e6a25d32a25fc31c239c9`, copyright (c) 2026 SolidCraft
+contributors, MIT OR Apache-2.0: a frame is asked of the window no sooner than
+150 ms and three paints after the request, a view still moving is taken half a
+second later, and a request with no frame by its deadline is answered with why
+(eight seconds there, four here). PCBCraft captures the main editor window only,
+fixes the crop and model mapping from the same paint's geometry, crops, scales
+and encodes off the editor thread, and returns the PNG inline instead of saving
+it to a path.
 
 The desktop live MCP setup follows the explicit per-window connection and
 copyable configuration in PCBcraft Next's `docs/mcp.md` at the revision below.
@@ -1646,6 +1684,10 @@ was incorporated. Existing passive/LED/package notices remain with the pinned
 records. Project documents and archives are generated through shared native
 commands and production codecs; the tests independently state the intended nets.
 
+The revised SOT-23 body outline and sensor-node SOT-563 pin-one mark are original
+PCBcraft silkscreen drawings under MIT OR Apache-2.0. Both revisions retain the
+previous land geometry and its source notices.
+
 The ferrite bead redraw follows @travle1's further visual feedback. Its tilted
 rectangular outline and leads ending at the body follow the schematic convention
 shown in Texas Instruments SLUAAI2 (December 2021), Figure 1-5:
@@ -2010,6 +2052,10 @@ The board silkscreen converter uses the published [graphical polygon format](htt
 The regression geometry is original. The private project board was used locally
 to verify filled artwork on both faces.
 
+Board zone intent follows the published [KiCad zone format](https://dev-docs.kicad.org/en/file-formats/sexpr-intro/#zone).
+The regression fixture was independently authored. The project owner's private
+board is used for local import verification.
+
 ## Altium ASCII schematic test excerpt
 
 The 5-line `Advanced Schematic ascii` test excerpt in
@@ -2047,3 +2093,17 @@ WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
 OTHER DEALINGS IN THE SOFTWARE.
 ```
+
+
+## Desktop updates and Linux AppImage
+
+The in-app update workflow references the [SolidCraft update guide](https://github.com/tangency-labs/solidcraft/blob/ec363a78f39eb341e27e6a25d32a25fc31c239c9/docs/book/src/guide/updates.md)
+and [installer behavior](https://github.com/tangency-labs/solidcraft/blob/ec363a78f39eb341e27e6a25d32a25fc31c239c9/crates/ui-egui/src/update/install.rs),
+revision `ec363a78f39eb341e27e6a25d32a25fc31c239c9` (MIT OR Apache-2.0,
+SolidCraft contributors). PCBcraft implements the workflow independently
+against its own release assets and desktop shell.
+
+The Linux AppImage packager and runtime use [Backhand 0.25.5](https://github.com/wcampbell0x2a/backhand/tree/bf678c7f923799a57d972cf695daf69d8c6ddafb)
+(MIT OR Apache-2.0) for the SquashFS payload, with its LZ4 feature enabled.
+The AppImage includes the runtime and app dependency notices in
+`usr/share/doc/pcbcraft/THIRD-PARTY-LICENSES.txt`.

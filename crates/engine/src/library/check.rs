@@ -608,13 +608,16 @@ fn decode_part(path: &str, text: &str) -> Result<PartDefinition, CheckError> {
 
 /// Preserve native content errors for transported definitions and typed drafts, while keeping
 /// the unsupported-format error for versions the native validator does not recognize.
+/// Fixed parameter values are checked too, so a value the catalog loader would refuse (such
+/// as a quantity written `"1.0"`) is reported as malformed with its parameter and rule.
 fn validate_part_format(file: &str, part: &PartDefinition) -> Result<(), CheckError> {
     part.validate_format().map_err(|error| match error {
         PartFormatError::Incompatible(_) if PartDefinition::supported_format(&part.format).is_none() => {
             CheckError::UnsupportedFormat { file: file.into(), format: part.format.clone() }
         }
         PartFormatError::Incompatible(reason) | PartFormatError::InvalidContent(reason) => CheckError::Malformed { file: file.into(), reason },
-    })
+    })?;
+    part.validate_fixed_parameters().map_err(|reason| CheckError::Malformed { file: file.into(), reason })
 }
 
 /// Keep every pad in authored order and number its same-number occurrences.

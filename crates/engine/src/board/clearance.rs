@@ -1,14 +1,18 @@
 //! Immutable board copper queries. Candidate enumeration is conservative and independent of
 //! contact/separation predicates; the exhaustive path is a reference for later spatial indexes.
 use super::{
+    arc::geometry::ArcGeometry,
+    footprint_rule_area::{CopperKeepouts, Restriction},
     geometry::Contour,
+    pad_groups::{DirectPadTies, allows_direct_pad_tie},
     pair_index::{PairStep, PairWalk},
-    track::{Land, islands, lands, with_pad_contacts},
-    view::{BoardTarget, BoardView},
+    post_machining::NpthStack,
+    track::{Copper, Land, Via, islands, lands, lands_from_footprints, with_logical_pad_contacts},
+    view::{BoardTarget, BoardView, FootprintView},
 };
 use crate::{CommandError, Project, Session, schematic::Point};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, OnceLock, Weak},
 };
 use uuid::Uuid;
@@ -48,6 +52,7 @@ pub struct Authority {
     clearance_nm: i64,
     rules: super::rules::Effective,
     class_rules: Option<Arc<super::class_rules::Context>>,
+    route_keepouts: Arc<OnceLock<Result<CopperKeepouts, String>>>,
 }
 
 impl Authority {
@@ -76,6 +81,22 @@ impl Authority {
     /// The captured board, for engine consumers that need more of the same snapshot than copper.
     pub(crate) fn view(&self) -> Option<BoardView<'_>> {
         self.snapshot.board_view(self.target)
+    }
+    /// Prepare footprint routing restrictions once for each captured geometry authority.
+    fn route_keepouts(&self) -> Result<&CopperKeepouts, CommandError> {
+        self.route_keepouts
+            .get_or_init(|| self.view().ok_or_else(|| "The captured board is no longer available.".into()).and_then(CopperKeepouts::new))
+            .as_ref()
+            .map_err(|why| CommandError::Unavailable(why.clone()))
+    }
+    /// Return the first authored area the proposed copper would violate.
+    pub(super) fn restricted_area(&self, contour: &Contour, layers: &[Uuid], restriction: Restriction) -> Result<Option<String>, CommandError> {
+        self.route_keepouts()?
+            .matches(contour, layers, restriction, None)
+            .next()
+            .map(|result| result.map(|(_, name)| name.to_owned()))
+            .transpose()
+            .map_err(CommandError::Unavailable)
     }
     /// Reject another session, reopen, Undo/Redo, authored edits or explicit pour changes.
     /// Rule overrides are immutable inputs: a different override requires a new query.
@@ -159,6 +180,8 @@ pub struct Object {
     pub(crate) net: Option<String>,
     /// An opening is an obstacle but never a conductor or a member of any island.
     pub mechanical: bool,
+    /// Additional spacing requested by this pad's footprint or explicit pad process setting.
+    pub(crate) local_clearance_nm: i64,
 }
 
 /// Exact represented-contour decision after candidate enumeration. Contact is independent of
@@ -225,22 +248,27 @@ impl Session {
         if teardrop_projection {
             view.require_no_arcs().map_err(CommandError::Unavailable)?;
         } else {
-            view.require_linear_copper().map_err(CommandError::Unavailable)?;
+            view.require_no_teardrops().map_err(CommandError::Unavailable)?;
         }
         let rules = view.resolve_rules(overrides)?;
         let geometry = self.clearance_cache.try_lock().ok().and_then(|cache| {
             cache.as_ref().filter(|c| c.target == target && Weak::ptr_eq(&c.snapshot, &Arc::downgrade(&snapshot))).map(|c| c.geometry.clone())
         });
-        let geometry = geometry.unwrap_or_else(|| {
-            let geometry = Arc::new(BoardGeometry::new(view));
+        let geometry = if let Some(geometry) = geometry {
+            geometry
+        } else {
+            view.require_pad_group_drc_support().map_err(CommandError::Unavailable)?;
+            view.require_post_machining_support().map_err(CommandError::Unavailable)?;
+            let geometry = Arc::new(BoardGeometry::try_with_arcs(view).map_err(CommandError::Unavailable)?);
             if let Ok(mut cache) = self.clearance_cache.try_lock() {
                 *cache = Some(Cached { snapshot: Arc::downgrade(&snapshot), target, geometry: geometry.clone() });
             }
             geometry
-        });
+        };
         ClearanceQuery::from_geometry(
             &super::work::Source {
                 fill_authority: snapshot.fill_authority(),
+                fill_slot_stamp: None,
                 snapshot,
                 session: self.clearance_identity.clone(),
                 target,
@@ -255,14 +283,16 @@ impl Session {
 
 impl ClearanceQuery {
     /// Resolve policy over prepared contacts, preserving the source's session and board authority.
-    fn from_geometry(source: &super::work::Source, geometry: Arc<BoardGeometry>) -> Result<Self, CommandError> {
+    pub(super) fn from_geometry(source: &super::work::Source, geometry: Arc<BoardGeometry>) -> Result<Self, CommandError> {
         let view = source.snapshot.board_view(source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable".into()))?;
         let rules = source.effective.clone();
         let copper_layers = view.layers().into_iter().filter(|l| l.purpose == super::setup::LayerPurpose::Copper).map(|l| l.id).collect();
         let _ = geometry.index();
         let net_rules = super::class_rules::NetRules::new(view, rules.clone())?;
         let class_rules = net_rules.as_ref().map(|rules| rules.capture(view, &geometry)).transpose()?.map(Arc::new);
-        let clearance_nm = class_rules.as_ref().map_or(rules.values.clearance_nm, |context| context.max_clearance(rules.values.clearance_nm));
+        let clearance_nm = geometry.local_clearance_floor(
+            class_rules.as_ref().map_or(rules.values.clearance_nm, |context| context.max_clearance(rules.values.clearance_nm)),
+        );
         Ok(Self {
             authority: Authority {
                 snapshot: source.snapshot.clone(),
@@ -274,6 +304,7 @@ impl ClearanceQuery {
                 clearance_nm,
                 rules,
                 class_rules,
+                route_keepouts: Arc::new(OnceLock::new()),
             },
             geometry,
             trace_chains: std::sync::Mutex::new(super::track::chains::Cache::default()),
@@ -289,13 +320,27 @@ impl ClearanceQuery {
         let source = super::work::Source {
             snapshot: self.authority.snapshot.clone(),
             fill_authority: self.authority.fill_authority.clone(),
+            fill_slot_stamp: None,
             session: self.authority.session.clone(),
             target: self.authority.target,
             opening: self.authority.opening,
             revision: self.authority.revision,
             effective: self.authority.rules.clone(),
         };
-        Self::from_geometry(&source, Arc::new(BoardGeometry { items, lands: Vec::new(), members: Vec::new(), index: OnceLock::new() }))
+        let mut query = Self::from_geometry(
+            &source,
+            Arc::new(BoardGeometry {
+                items,
+                lands: Vec::new(),
+                members: Vec::new(),
+                fill_unknown_nodes: Vec::new(),
+                tie_clearance: self.geometry.tie_clearance.clone(),
+                tie_probe_source: false,
+                index: OnceLock::new(),
+            }),
+        )?;
+        query.authority.route_keepouts = self.authority.route_keepouts.clone();
+        Ok(query)
     }
 
     /// Share immutable inputs with a topology continuation without retaining the
@@ -333,17 +378,19 @@ impl ClearanceQuery {
     pub fn objects(&self) -> &[Object] {
         &self.geometry.items
     }
+    /// Whether this captured obstacle is an intentional footprint copper bridge.
+    pub(super) fn is_tie_bridge(&self, index: usize) -> bool {
+        self.geometry.is_tie_bridge(index)
+    }
+
     /// Evaluate conservative sweep candidates on shared layers. Same-island clearance stays
     /// suppressed, while contact between conflicting intended memberships remains observable.
     pub fn pairs(&self) -> Results {
-        let mut decisions: Vec<_> = if self.authority.class_rules.is_none() {
-            self.geometry.pairs(self.authority.clearance_nm).collect()
-        } else {
-            self.geometry
-                .candidate_pairs(self.authority.clearance_nm)
-                .filter_map(|(i, j)| self.geometry.evaluate(i, j, self.pair_clearance(i, j)))
-                .collect()
-        };
+        let mut decisions: Vec<_> = self
+            .geometry
+            .candidate_pairs(self.authority.clearance_nm)
+            .filter_map(|(i, j)| self.geometry.evaluate(i, j, self.pair_clearance(i, j)))
+            .collect();
         decisions.sort_by_key(|d| (d.first, d.second));
         Results { authority: self.authority.clone(), decisions, probe_rules: None }
     }
@@ -405,6 +452,17 @@ impl ClearanceQuery {
             crate::net_classes::pair_clearance(rules.clearance(left), rules.clearance(right))
         })
     }
+    /// Combine the probe's class rule with the addressed pad or copper obstacle's request.
+    pub(super) fn obstacle_clearance(&self, probe: &[usize], obstacle: &Object) -> i64 {
+        let spacing = self.geometry.tie_clearance.bridge_members(obstacle).unwrap_or(&obstacle.intended_nets);
+        self.membership_clearance(probe, spacing).max(obstacle.local_clearance_nm)
+    }
+
+    /// Bridge spacing memberships never enter a probe's contact-derived net union.
+    fn probe_contact_nets<'a>(&self, obstacle: &'a Object) -> &'a [usize] {
+        if self.geometry.tie_clearance.bridge_members(obstacle).is_some() { &[] } else { &obstacle.intended_nets }
+    }
+
     /// Enumerate conservative obstacle indices for a contour on explicit copper layers.
     /// Equality is retained so tangency participates in zero-clearance contact checks.
     pub fn candidates(&self, contour: &Contour, layers: &[Uuid]) -> Result<Vec<usize>, CommandError> {
@@ -446,7 +504,8 @@ impl ClearanceQuery {
         nets: &[usize],
         replaced: Option<usize>,
     ) -> Result<Results, CommandError> {
-        self.probe_membership_excluding(contour, layers, nets, |index| Some(index) == replaced)
+        let candidates = self.candidates(contour, layers)?.into_iter().filter(|i| Some(*i) != replaced).map(|i| (i, &self.objects()[i]));
+        self.evaluate_probe_with_source(contour, nets, replaced, candidates)
     }
 
     /// Remove absent originals before collecting contacted nets as well as before testing gaps.
@@ -479,23 +538,63 @@ impl ClearanceQuery {
         nets: &[usize],
         objects: impl Iterator<Item = (usize, &'a Object)>,
     ) -> Result<Results, CommandError> {
+        self.evaluate_probe_with_source(contour, nets, None, objects)
+    }
+
+    /// Source items carry proof only when they are from the immutable board projection.
+    fn evaluate_probe_with_source<'a>(
+        &self,
+        contour: &Contour,
+        nets: &[usize],
+        replaced: Option<usize>,
+        objects: impl Iterator<Item = (usize, &'a Object)>,
+    ) -> Result<Results, CommandError> {
         let gaps: Vec<_> = objects.map(|(i, object)| (i, object, contour.gap(&object.contour))).collect();
         let connected: Vec<_> = nets
             .iter()
             .copied()
-            .chain(gaps.iter().filter(|(_, _, gap)| *gap <= 0.).flat_map(|(_, object, _)| object.intended_nets.iter().copied()))
+            .chain(gaps.iter().filter(|(_, _, gap)| *gap <= 0.).flat_map(|(_, object, _)| self.probe_contact_nets(object).iter().copied()))
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
+        let policy = &self.geometry.tie_clearance;
+        let replaced_island = replaced.and_then(|index| policy.logical_island(index));
+        let incoming_pad = replaced.and_then(|index| self.objects().get(index)).filter(|item| item.kind == ObjectKind::Pad);
+        let bridge_net = self.bridge_probe_net(
+            &connected,
+            incoming_pad.map(|item| (item, true)),
+            gaps.iter().filter(|(_, _, gap)| *gap <= 0.).map(|(i, item, _)| {
+                let unchanged = self.objects().get(*i).is_some_and(|source| std::ptr::eq(source, *item));
+                let independent = item.kind == ObjectKind::Pad || replaced_island.is_none() || policy.logical_island(*i) != replaced_island;
+                (*item, unchanged && independent)
+            }),
+        );
         let decisions = gaps
             .into_iter()
             .map(|(index, item, gap)| {
-                let decision =
-                    decision(None, index, gap, &connected, &item.intended_nets, false, self.membership_clearance(&connected, &item.intended_nets));
+                let required = self.obstacle_clearance(&connected, item);
+                let gap = contour.clearance_gap(&item.contour, gap, required as f64);
+                let mut decision = decision(None, index, gap, &connected, self.probe_contact_nets(item), false, required);
+                let unchanged = self.geometry.tie_probe_source && self.objects().get(index).is_some_and(|source| std::ptr::eq(source, item));
+                policy.apply_probe(&mut decision, item, bridge_net, incoming_pad, unchanged);
                 if item.mechanical { decision.mechanical_clearance() } else { decision }
             })
             .collect();
         Ok(Results { authority: self.authority.clone(), decisions, probe_rules: self.probe_policy(&connected)? })
+    }
+
+    /// Resolve a bridge-contact exemption only from an independently proven singleton
+    /// membership. Displaced obstacles and stale copper cannot authenticate that net.
+    fn bridge_probe_net<'a>(
+        &self,
+        connected: &[usize],
+        incoming: Option<(&Object, bool)>,
+        contacts: impl Iterator<Item = (&'a Object, bool)>,
+    ) -> Option<usize> {
+        if !self.geometry.tie_probe_source || self.geometry.tie_clearance.bridges.is_empty() {
+            return None;
+        }
+        self.geometry.tie_clearance.probe_net(connected, incoming, contacts)
     }
 }
 
@@ -504,7 +603,265 @@ pub(super) struct BoardGeometry {
     pub(crate) items: Vec<Object>,
     pub(super) lands: Vec<Land>,
     pub(crate) members: Vec<Vec<usize>>,
+    fill_unknown_nodes: Vec<bool>,
+    tie_clearance: Arc<TieClearance>,
+    tie_probe_source: bool,
     index: OnceLock<Arc<index::Index>>,
+}
+
+/// Intentional pair exemptions stay separate from island and intended-net identities.
+#[derive(Default)]
+struct TieClearance {
+    pads: BTreeMap<String, (usize, Option<usize>)>,
+    bridges: BTreeMap<String, (usize, Vec<usize>)>,
+    resolved_routes: BTreeMap<String, usize>,
+    resolved_pads: BTreeMap<String, usize>,
+    logical_islands: Vec<usize>,
+}
+
+impl TieClearance {
+    /// Index into the merged contact graph, which can join several raw routed islands.
+    fn logical_island(&self, index: usize) -> Option<usize> {
+        self.logical_islands.get(index).copied()
+    }
+
+    /// Use member classes for spacing without assigning an electrical net to a bridge.
+    fn bridge_members(&self, object: &Object) -> Option<&[usize]> {
+        (object.kind == ObjectKind::Other && !object.mechanical).then_some(())?;
+        self.bridges.get(&object.name).map(|(_, members)| members.as_slice())
+    }
+
+    /// Lookup only proof captured from pad terminals and complete ordinary routed islands.
+    fn proves_net(&self, object: &Object, net: usize) -> bool {
+        let source = match object.kind {
+            ObjectKind::Pad => &self.resolved_pads,
+            ObjectKind::Track | ObjectKind::Via => &self.resolved_routes,
+            ObjectKind::Other => return false,
+        };
+        object.intended_nets.as_slice() == [net] && source.get(&object.name) == Some(&net)
+    }
+
+    /// An explicit unverified source or touched conductor invalidates the exemption, even
+    /// when another contact happens to use the same net. Bridges never provide proof.
+    fn probe_net<'a>(
+        &self,
+        connected: &[usize],
+        incoming: Option<(&Object, bool)>,
+        contacts: impl Iterator<Item = (&'a Object, bool)>,
+    ) -> Option<usize> {
+        let [net] = connected else { return None };
+        let mut proven = incoming.is_some_and(|(item, unchanged)| unchanged && self.proves_net(item, *net));
+        if incoming.is_some() && !proven {
+            return None;
+        }
+        for (item, unchanged) in contacts {
+            if item.mechanical || self.bridge_members(item).is_some() {
+                continue;
+            }
+            if !unchanged || !self.proves_net(item, *net) {
+                return None;
+            }
+            proven = true;
+        }
+        proven.then_some(*net)
+    }
+
+    /// Keep unauthorized bridge contacts actionable even with a zero spacing rule.
+    fn apply_probe(&self, decision: &mut Decision, item: &Object, net: Option<usize>, incoming_pad: Option<&Object>, unchanged: bool) {
+        if decision.touches
+            && self.bridge_members(item).is_some()
+            && let Some(bridge) = self.bridges.get(&item.name)
+        {
+            let approved = unchanged
+                && incoming_pad.map_or_else(|| net.is_some_and(|net| bridge.1.contains(&net)), |pad| self.approves_bridge_contact(bridge, pad));
+            decision.clearance_violation = !approved;
+        }
+    }
+
+    /// Preserve contact in query results while relaxing only its exact local pair policy.
+    /// Every unapproved touch of a bridge remains actionable at zero spacing.
+    fn apply(&self, decision: &mut Decision, a: &Object, b: &Object) {
+        if !decision.touches || a.mechanical || b.mechanical || (self.pads.is_empty() && self.bridges.is_empty()) {
+            return;
+        }
+        let a_bridge = self.bridges.get(&a.name);
+        let b_bridge = self.bridges.get(&b.name);
+        let approved = match (a_bridge, b_bridge) {
+            (None, None) => {
+                let member = |object: &Object| {
+                    let (group, net) = self.pads.get(&object.name).copied()?;
+                    Some((group, net?))
+                };
+                allows_direct_pad_tie(member(a), member(b))
+            }
+            (Some((group, _)), Some((other_group, _))) => group == other_group,
+            (Some(bridge), None) => self.approves_bridge_contact(bridge, b),
+            (None, Some(bridge)) => self.approves_bridge_contact(bridge, a),
+        };
+        if approved {
+            decision.clearance_violation = false;
+            decision.conflicting_nets = false;
+        } else if a_bridge.is_some() || b_bridge.is_some() {
+            decision.clearance_violation = true;
+        }
+    }
+
+    /// Check exact pad ownership or independent singleton routed intent. A foreign pad
+    /// does not become a member by sharing one of the approved nets.
+    fn approves_bridge_contact(&self, (group, member_nets): &(usize, Vec<usize>), other: &Object) -> bool {
+        match other.kind {
+            ObjectKind::Pad => self.pads.get(&other.name).is_some_and(|(pad_group, _)| pad_group == group),
+            ObjectKind::Track | ObjectKind::Via => {
+                matches!(other.intended_nets.as_slice(), [net] if self.resolved_routes.get(&other.name) == Some(net) && member_nets.contains(net))
+            }
+            ObjectKind::Other => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tie_clearance_tests {
+    use super::*;
+
+    #[test]
+    fn bridge_probe_checks_replacement_ownership_and_logical_overlay_contacts() {
+        use crate::board::track::tests::{copper_layers, routed_fixture, view};
+
+        let session = routed_fixture();
+        let layer = copper_layers(&session)[0];
+        let mut query = session.clearance_query(view(&session).target, 0).unwrap();
+        let circle = |x_nm, radius| {
+            let at = Point { x_nm, y_nm: 0 };
+            Contour::capsule(at, at, radius)
+        };
+        let object = |name: &str, kind, x_nm, island, nets: &[usize]| Object {
+            name: name.into(),
+            kind,
+            contour: circle(x_nm, 50_000.),
+            layers: vec![layer],
+            intended_nets: nets.into(),
+            at: Point { x_nm, y_nm: 0 },
+            island,
+            net: None,
+            mechanical: false,
+            local_clearance_nm: 0,
+        };
+        let items = vec![
+            object("route", ObjectKind::Track, 0, 0, &[0]),
+            object("pad", ObjectKind::Pad, 4_000_000, 1, &[0]),
+            object("foreign", ObjectKind::Pad, 2_000_000, 2, &[0]),
+            object("bridge", ObjectKind::Other, 160_000, 3, &[]),
+        ];
+        query.geometry = Arc::new(BoardGeometry {
+            items,
+            lands: Vec::new(),
+            members: Vec::new(),
+            fill_unknown_nodes: Vec::new(),
+            tie_clearance: Arc::new(TieClearance {
+                pads: [("foreign".into(), (8, Some(0)))].into(),
+                bridges: [("bridge".into(), (7, vec![0, 1]))].into(),
+                resolved_routes: [("route".into(), 0)].into(),
+                resolved_pads: [("pad".into(), 0), ("foreign".into(), 0)].into(),
+                logical_islands: vec![0, 0, 2],
+            }),
+            tie_probe_source: true,
+            index: OnceLock::new(),
+        });
+
+        let moved = circle(80_000, 110_000.);
+        for replaced in [0, 2] {
+            let result = query.probe(&moved, &[layer], Some(replaced)).unwrap();
+            let bridge = result.decisions.iter().find(|decision| decision.second == 3).unwrap();
+            assert!(bridge.touches && bridge.clearance_violation);
+        }
+
+        let mut overlay = query.overlay();
+        overlay.add(Uuid::from_u128(1), circle(6_000_000, 50_000.), vec![layer], None).unwrap();
+        let bridge_is_blocked = |overlay: &Overlay<'_>| {
+            let result = overlay.probe(&moved, &[layer], None).unwrap();
+            let bridge = result.decisions.iter().find(|decision| decision.obstacle == ObstacleId::Source(3)).unwrap();
+            assert!(bridge.touches);
+            bridge.clearance_violation
+        };
+        assert!(!bridge_is_blocked(&overlay));
+        overlay.add(Uuid::from_u128(2), circle(4_000_000, 50_000.), vec![layer], None).unwrap();
+        assert!(bridge_is_blocked(&overlay));
+    }
+
+    /// Every bridge exemption is local or independently resolved, including at zero clearance.
+    #[test]
+    fn bridge_clearance_requires_exact_ownership_or_resolved_member_copper() {
+        let policy = TieClearance {
+            pads: [
+                ("owner-a".into(), (1, Some(10))),
+                ("owner-b".into(), (1, Some(20))),
+                ("unresolved-owner".into(), (1, None)),
+                ("foreign-pad".into(), (2, Some(10))),
+            ]
+            .into(),
+            bridges: [("bridge".into(), (1, vec![10, 20])), ("other-bridge".into(), (2, vec![10, 20]))].into(),
+            resolved_routes: [("member-route".into(), 10), ("foreign-route".into(), 30)].into(),
+            resolved_pads: [("owner-a".into(), 10), ("owner-b".into(), 20)].into(),
+            logical_islands: Vec::new(),
+        };
+        let object = |name: &str, kind: ObjectKind, nets: &[usize]| {
+            let at = Point { x_nm: 0, y_nm: 0 };
+            Object {
+                name: name.into(),
+                kind,
+                contour: Contour::capsule(at, at, 1.),
+                layers: Vec::new(),
+                intended_nets: nets.into(),
+                at,
+                island: 0,
+                net: None,
+                mechanical: false,
+                local_clearance_nm: 0,
+            }
+        };
+        let bridge = object("bridge", ObjectKind::Other, &[]);
+        for (other, approved) in [
+            (object("owner-a", ObjectKind::Pad, &[10]), true),
+            (object("unresolved-owner", ObjectKind::Pad, &[]), true),
+            (object("member-route", ObjectKind::Track, &[10]), true),
+            (object("member-route", ObjectKind::Track, &[10, 20]), false),
+            (object("unresolved-via", ObjectKind::Via, &[10]), false),
+            (object("foreign-pad", ObjectKind::Pad, &[10]), false),
+            (object("foreign-route", ObjectKind::Track, &[30]), false),
+            (object("other-bridge", ObjectKind::Other, &[]), false),
+        ] {
+            let mut contact = decision(Some(0), 1, 0., &bridge.intended_nets, &other.intended_nets, false, 0);
+            policy.apply(&mut contact, &bridge, &other);
+            assert!(contact.touches);
+            assert_eq!(contact.clearance_violation, !approved, "{}", other.name);
+        }
+        let first = object("owner-a", ObjectKind::Pad, &[10]);
+        let second = object("owner-b", ObjectKind::Pad, &[20]);
+        let mut contact = decision(Some(0), 1, 0., &[10], &[20], false, 100);
+        policy.apply(&mut contact, &first, &second);
+        assert!(contact.touches && !contact.clearance_violation && !contact.conflicting_nets);
+        let mut close = decision(Some(0), 1, 10., &[10], &[20], false, 100);
+        policy.apply(&mut close, &first, &second);
+        assert!(!close.touches && close.clearance_violation);
+
+        let stale = object("unresolved-via", ObjectKind::Via, &[10]);
+        for (connected, incoming, contacts, unchanged_bridge, expected) in [
+            (&[10][..], Some((&first, true)), vec![(&bridge, true)], true, Some(10)),
+            (&[10], None, vec![(&first, true), (&bridge, true)], true, Some(10)),
+            (&[10], None, vec![(&bridge, true)], true, None),
+            (&[10], None, vec![(&first, false), (&bridge, true)], true, None),
+            (&[10], Some((&first, false)), vec![(&bridge, true)], true, None),
+            (&[10], Some((&first, true)), vec![(&stale, true), (&bridge, true)], true, None),
+            (&[10, 20], Some((&first, true)), vec![(&second, true), (&bridge, true)], true, None),
+            (&[10], Some((&first, true)), vec![(&bridge, false)], false, Some(10)),
+        ] {
+            let net = policy.probe_net(connected, incoming, contacts.into_iter());
+            assert_eq!(net, expected);
+            let mut probe = decision(None, 0, 0., connected, &[], false, 0);
+            policy.apply_probe(&mut probe, &bridge, net, None, unchanged_bridge);
+            assert_eq!(probe.clearance_violation, expected.is_none() || !unchanged_bridge);
+        }
+    }
 }
 
 // Used by the capacity regression to fail immediately if a doomed command starts
@@ -526,18 +883,119 @@ impl BoardGeometry {
         self.index.get().cloned().unwrap_or(index)
     }
     /// Resolve supported contours and the complete intended membership of every routed island.
-    /// Keep legacy clearance islands separate from direct-pad contact traversal used for shorts.
     pub(crate) fn new(view: BoardView<'_>) -> Self {
+        Self::from_linear_lands(view, || lands(view))
+    }
+
+    /// Keep legacy clearance islands separate from direct-pad contact traversal used for shorts.
+    fn from_linear_lands(view: BoardView<'_>, load_lands: impl FnOnce() -> Vec<Land>) -> Self {
         #[cfg(test)]
         assert!(!FORBID_SYNCHRONOUS_GEOMETRY.get(), "an over-capacity command started synchronous board geometry");
-        let lands = lands(view);
+        let lands = load_lands();
         let (copper, members) = islands(&lands, view.tracks(), view.vias());
         Self::from_islands(view, lands, copper, members)
     }
 
+    /// Prepare arcs once and retain the existing projection for boards containing straight copper.
+    pub(super) fn try_with_arcs(view: BoardView<'_>) -> Result<Self, String> {
+        if Self::uses_linear_projection(view) {
+            return Ok(Self::new(view));
+        }
+        Self::try_with_physical_islands(view).map(|(geometry, _, _)| geometry)
+    }
+
+    /// Keep the legacy straight-copper island semantics, but require the same post-machining
+    /// and material preflight on both paths. Observe each canonical placed footprint during
+    /// land projection without replacing the lands or suppressing its artwork errors.
+    pub(super) fn try_with_validated_lands<'a>(view: BoardView<'a>, observe: impl FnMut(&FootprintView<'a>)) -> Result<Self, String> {
+        let load_lands = || lands_from_footprints(view.footprints().inspect(observe));
+        if Self::uses_linear_projection(view) {
+            let lands = Self::load_validated_lands(view, load_lands)?;
+            return Ok(Self::from_linear_lands(view, || lands));
+        }
+        Self::physical_islands_from_lands(view, load_lands).map(|(geometry, _, _)| geometry)
+    }
+
+    /// Use the original straight-copper projection unless curved copper or authored analytic pad lands require the physical path.
+    fn uses_linear_projection(view: BoardView<'_>) -> bool {
+        view.arc_tracks().is_empty()
+            && !view.project().board.definitions.values().any(|definition| definition.pads.iter().any(|pad| pad.has_analytic_lands()))
+    }
+
+    /// Return shared clearance contours plus their original routed islands for fill to merge.
+    /// Copper indices address the unmerged members, while `Self::members` includes pad contacts.
+    pub(super) fn try_with_physical_islands(view: BoardView<'_>) -> Result<(Self, Copper, Vec<Vec<usize>>), String> {
+        Self::physical_islands_from_lands(view, || lands(view))
+    }
+
+    /// Reject unsupported machining and unresolved material before proving copper contacts.
+    fn load_validated_lands(view: BoardView<'_>, load_lands: impl FnOnce() -> Vec<Land>) -> Result<Vec<Land>, String> {
+        view.require_post_machining_support()?;
+        let lands = load_lands();
+        lands.iter().try_for_each(Land::validate_material)?;
+        Ok(lands)
+    }
+
+    /// Keep the checked land projection and prepared arc contours together with their physical islands.
+    fn physical_islands_from_lands(view: BoardView<'_>, load_lands: impl FnOnce() -> Vec<Land>) -> Result<(Self, Copper, Vec<Vec<usize>>), String> {
+        let lands = Self::load_validated_lands(view, load_lands)?;
+        let items = super::track::CopperItems { lands: &lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks() };
+        let arcs = items.arcs.iter().map(ArcGeometry::from_track).collect::<Result<Vec<_>, _>>()?;
+        let (copper, members) =
+            if arcs.is_empty() { islands(items.lands, items.tracks, items.vias) } else { super::track::islands_with_arc_geoms(items, &arcs) };
+        let merged = with_logical_pad_contacts(&lands, &copper, members.clone(), &DirectPadTies::capture(view));
+        let geometry = Self::project_contact_refs(view, lands, &copper, &members, merged, arcs);
+        Ok((geometry, copper, members))
+    }
+
+    /// Keep single-net inheritance conservative in fill on arc boards when a group has a stale via.
+    /// Pad intent and competing net-class requirements still remain visible.
+    pub(super) fn fill_intended_nets(&self, node: usize) -> &[usize] {
+        if self.fill_unknown_nodes.get(node) == Some(&true) { &[] } else { &self.items[node].intended_nets }
+    }
+
+    /// Use the strictest member spacing for a bridge while leaving its actual
+    /// electrical membership unknown to fill and connection inference.
+    pub(super) fn spacing_memberships(&self, node: usize) -> &[usize] {
+        let item = &self.items[node];
+        self.tie_clearance.bridges.get(&item.name).map_or(item.intended_nets.as_slice(), |(_, member_nets)| member_nets.as_slice())
+    }
+
+    pub(super) fn is_tie_bridge(&self, node: usize) -> bool {
+        self.items.get(node).is_some_and(|item| self.tie_clearance.bridges.contains_key(&item.name))
+    }
+
+    /// Whether this membership owns a pad in a geometrically proven placed tie.
+    /// This captures direct pad ties with no bridge artwork too. Each validated
+    /// bridge's member nets come from the same pad map, not the logical islands.
+    pub(super) fn participates_in_net_tie(&self, membership: usize) -> bool {
+        self.tie_clearance.pads.values().any(|&(_, net)| net == Some(membership))
+    }
+
+    /// Enumerate exact unauthorized bridge contacts independently of requested spacing.
+    /// Keys use authored object addresses, so a later snapshot can identify an existing pair.
+    pub(super) fn unauthorized_tie_contacts(&self) -> BTreeSet<(&str, &str)> {
+        if self.tie_clearance.bridges.is_empty() {
+            return BTreeSet::new();
+        }
+        let index = self.index();
+        let mut violations = BTreeSet::new();
+        for (i, bridge) in self.items.iter().enumerate().filter(|(i, _)| self.is_tie_bridge(*i)) {
+            for j in index.candidates(bridge.contour.bounds(), 0., &bridge.layers) {
+                if i == j || self.items[j].mechanical {
+                    continue;
+                }
+                if self.evaluate(i, j, 0).is_some_and(|hit| hit.touches && (hit.clearance_violation || hit.conflicting_nets)) {
+                    violations.insert((bridge.name.as_str(), self.items[j].name.as_str()));
+                }
+            }
+        }
+        violations
+    }
+
     /// Complete contour/membership projection from already evaluated legacy copper islands.
     pub(super) fn from_islands(view: BoardView<'_>, lands: Vec<Land>, copper: super::track::Copper, members: Vec<Vec<usize>>) -> Self {
-        let merged = with_pad_contacts(&lands, &copper, members.clone());
+        let merged = with_logical_pad_contacts(&lands, &copper, members.clone(), &DirectPadTies::capture(view));
         Self::from_contacts(view, lands, copper, members, merged)
     }
 
@@ -549,16 +1007,43 @@ impl BoardGeometry {
         members: Vec<Vec<usize>>,
         merged: Vec<Vec<usize>>,
     ) -> Self {
+        Self::project_contacts(view, lands, copper, members, merged, Vec::new())
+    }
+
+    /// Keep the contact builder's pad, track, via and arc node order in the prepared objects.
+    pub(super) fn project_contacts(
+        view: BoardView<'_>,
+        lands: Vec<Land>,
+        copper: super::track::Copper,
+        members: Vec<Vec<usize>>,
+        merged: Vec<Vec<usize>>,
+        arcs: Vec<ArcGeometry>,
+    ) -> Self {
+        Self::project_contact_refs(view, lands, &copper, &members, merged, arcs)
+    }
+
+    /// Project source contacts without transferring the routed roots needed by zone fill.
+    fn project_contact_refs(
+        view: BoardView<'_>,
+        lands: Vec<Land>,
+        copper: &Copper,
+        members: &[Vec<usize>],
+        merged: Vec<Vec<usize>>,
+        arcs: Vec<ArcGeometry>,
+    ) -> Self {
         let project = view.project();
         let intent = project.board_intent_memberships();
-        let intrinsic = super::via_nets::node_membership(project, &lands, view.tracks().len(), view.vias(), &intent);
+        let tracks = view.tracks();
+        let vias = view.vias();
+        let via_start = lands.len() + tracks.len();
+        let arc_start = via_start + vias.len();
+        let arc_tracks = &view.arc_tracks()[..arcs.len()];
+        let copper_items = super::track::CopperItems { lands: &lands, tracks, vias, arcs: arc_tracks };
+        let intrinsic = super::via_nets::node_membership_with_arcs(project, copper_items, &intent);
         let names: Vec<Option<String>> = members
             .iter()
             .map(|nodes| {
-                let unresolved = nodes
-                    .iter()
-                    .filter_map(|n| n.checked_sub(lands.len() + view.tracks().len()).and_then(|i| view.vias().get(i)))
-                    .any(|v| v.net_assignment.is_some_and(|a| project.via_net_state(a) != "active"));
+                let unresolved = has_unresolved_via(project, nodes, vias, via_start);
                 let nets: BTreeSet<_> = nodes.iter().filter_map(|n| intrinsic[*n]).collect();
                 if unresolved || nets.len() != 1 {
                     return None;
@@ -567,19 +1052,56 @@ impl BoardGeometry {
             })
             .collect();
         let members = merged;
-        let mut node_nets = vec![Vec::new(); lands.len() + view.tracks().len() + view.vias().len()];
-        for nodes in &members {
+        let ties = DirectPadTies::capture(view);
+        let mut tie_clearance = TieClearance::default();
+        if !ties.bridges.is_empty() {
+            tie_clearance.logical_islands.resize(intrinsic.len(), usize::MAX);
+        }
+        let mut resolved_routes = if ties.bridges.is_empty() { Vec::new() } else { vec![None; intrinsic.len() - lands.len()] };
+        let mut node_nets = vec![Vec::new(); intrinsic.len()];
+        let mut fill_unknown_nodes = Vec::new();
+        for (logical_island, nodes) in members.iter().enumerate() {
             let nets: Vec<_> = nodes.iter().filter_map(|node| intrinsic.get(*node).copied().flatten()).collect::<BTreeSet<_>>().into_iter().collect();
+            let fill_unknown = !arcs.is_empty() && nets.len() == 1 && has_unresolved_via(project, nodes, vias, via_start);
+            if !resolved_routes.is_empty()
+                && let [net] = nets.as_slice()
+                && !has_unresolved_via(project, nodes, vias, via_start)
+            {
+                for node in nodes.iter().filter_map(|node| node.checked_sub(lands.len())) {
+                    resolved_routes[node] = Some(*net);
+                }
+            }
+            if fill_unknown && fill_unknown_nodes.is_empty() {
+                fill_unknown_nodes.resize(intrinsic.len(), false);
+            }
             for &node in nodes {
+                if let Some(island) = tie_clearance.logical_islands.get_mut(node) {
+                    *island = logical_island;
+                }
                 node_nets[node] = nets.clone();
+                if fill_unknown && (node >= lands.len() || intrinsic[node].is_none()) {
+                    fill_unknown_nodes[node] = true;
+                }
             }
         }
         let mut items = Vec::new();
+        let pad_process = super::pad_process::projected(view, |process| process.clearance_nm.is_some());
         for (index, land) in lands.iter().enumerate() {
             let island = copper.pads[&land.key];
             let at = Point { x_nm: land.corners.iter().map(|p| p.x_nm).sum::<i64>() / 4, y_nm: land.corners.iter().map(|p| p.y_nm).sum::<i64>() / 4 };
+            let name = format!("{}:{}", land.key.0, land.key.1);
+            if let Some(member) = ties.owner(&land.key) {
+                tie_clearance.pads.insert(name.clone(), member);
+            }
+            if !ties.bridges.is_empty()
+                && let Some(net) = intrinsic[index]
+            {
+                tie_clearance.resolved_pads.insert(name.clone(), net);
+            }
+            let local_clearance_nm = pad_process.get(&name).and_then(|(process, _)| process.clearance_nm).unwrap_or(0);
             items.push(Object {
-                name: format!("{}:{}", land.key.0, land.key.1),
+                name,
+                local_clearance_nm,
                 kind: ObjectKind::Pad,
                 contour: land.contour(),
                 layers: land.layers.clone(),
@@ -601,6 +1123,7 @@ impl BoardGeometry {
                 intended_nets: node_nets[lands.len() + index].clone(),
                 net: names[island].clone(),
                 mechanical: false,
+                local_clearance_nm: 0,
                 at: Point { x_nm: track.start.x_nm / 2 + track.end.x_nm / 2, y_nm: track.start.y_nm / 2 + track.end.y_nm / 2 },
             });
         }
@@ -617,29 +1140,93 @@ impl BoardGeometry {
                 net: names[island].clone(),
                 at: via.at,
                 mechanical: false,
+                local_clearance_nm: 0,
+            });
+        }
+        for (index, (arc, geometry)) in arc_tracks.iter().zip(arcs).enumerate() {
+            let island = copper.arcs[&arc.id];
+            items.push(Object {
+                name: arc.id.to_string(),
+                kind: ObjectKind::Track,
+                contour: Contour::from_arc(geometry),
+                layers: vec![arc.layer],
+                island,
+                intended_nets: node_nets[arc_start + index].clone(),
+                net: names[island].clone(),
+                at: geometry.midpoint(),
+                mechanical: false,
+                local_clearance_nm: 0,
             });
         }
         // Preserve copper-node indexing for the shorts and rules consumers. Only boards with
         // relevant definitions need a second walk over placements; this does not build views.
-        if project.board.definitions.values().any(|definition| !definition.non_plated_holes.is_empty()) {
+        if project.board.definitions.values().any(|definition| !definition.non_plated_holes.is_empty() || !definition.mechanical_slots.is_empty()) {
+            let machining = std::cell::OnceCell::new();
             for footprint in project.board.footprints() {
                 let Some(definition) = project.board.definition_for(footprint) else { continue };
                 for (index, hole) in footprint.non_plated_holes(definition).enumerate() {
+                    let name = format!("footprint-{}:npth:{}", footprint.id, index + 1);
+                    let mut add_opening = |diameter: i64, layers: Vec<Uuid>, name| {
+                        items.push(Object {
+                            name,
+                            kind: ObjectKind::Other,
+                            contour: Contour::capsule(hole.center, hole.center, diameter as f64 / 2.),
+                            layers,
+                            island: usize::MAX,
+                            intended_nets: Vec::new(),
+                            net: None,
+                            at: hole.center,
+                            mechanical: true,
+                            local_clearance_nm: 0,
+                        });
+                    };
+                    if !hole.machining.is_empty()
+                        && let Ok(stack) = machining.get_or_init(|| NpthStack::capture(view))
+                    {
+                        for (diameter, layers) in stack.diameters(&hole, footprint.bottom) {
+                            add_opening(diameter, layers, format!("{name}:{diameter}"));
+                        }
+                    } else {
+                        add_opening(hole.diameter_nm, layers.clone(), name);
+                    }
+                }
+                for (index, (at, slot)) in footprint.mechanical_slots(definition).enumerate() {
                     items.push(Object {
-                        name: format!("footprint-{}:npth:{}", footprint.id, index + 1),
+                        name: format!("footprint-{}:np_slot:{}", footprint.id, index + 1),
                         kind: ObjectKind::Other,
-                        contour: Contour::capsule(hole.center, hole.center, hole.diameter_nm as f64 / 2.),
+                        contour: slot.contour(),
                         layers: layers.clone(),
                         island: usize::MAX,
                         intended_nets: Vec::new(),
                         net: None,
-                        at: hole.center,
+                        at,
                         mechanical: true,
+                        local_clearance_nm: 0,
                     });
                 }
             }
         }
-        Self { items, lands, members, index: OnceLock::new() }
+        for (object, net) in items[lands.len()..].iter().zip(resolved_routes) {
+            if let Some(net) = net {
+                tie_clearance.resolved_routes.insert(object.name.clone(), net);
+            }
+        }
+        for (index, bridge) in ties.bridges.into_iter().enumerate() {
+            tie_clearance.bridges.insert(bridge.name.clone(), (bridge.group, bridge.member_nets));
+            items.push(Object {
+                name: bridge.name,
+                kind: ObjectKind::Other,
+                at: bridge.points[0],
+                contour: Contour::polygon(bridge.points.into(), 0),
+                layers: vec![bridge.layer],
+                intended_nets: Vec::new(),
+                island: usize::MAX - 1 - index,
+                net: None,
+                mechanical: false,
+                local_clearance_nm: 0,
+            });
+        }
+        Self { items, lands, members, fill_unknown_nodes, tie_clearance: Arc::new(tie_clearance), tie_probe_source: true, index: OnceLock::new() }
     }
     /// Stream conservative shared-layer bound candidates independently of narrow-phase tests.
     /// Equality stays in the candidate set; neither names nor physical connectivity prune it.
@@ -670,14 +1257,35 @@ impl BoardGeometry {
             None
         })
     }
-    /// Evaluate candidates without retaining an all-pairs intermediate table.
-    fn pairs(&self, clearance_nm: i64) -> impl Iterator<Item = Decision> + '_ {
-        self.candidate_pairs(clearance_nm).filter_map(move |(i, j)| self.evaluate(i, j, clearance_nm))
+    /// Free at most `budget` objects, lands, islands or net-tie entries, returning the unused
+    /// budget, for a job that owns the geometry after its last query. What stays for the final
+    /// drop is one allocation per emptied list and the lazily built query index, which holds one
+    /// group per copper layer plus the spanning group.
+    pub(in crate::board) fn release(&mut self, mut budget: usize) -> usize {
+        while budget > 0 && (self.items.pop().is_some() || self.lands.pop().is_some() || self.members.pop().is_some()) {
+            budget -= 1;
+        }
+        if let Some(ties) = Arc::get_mut(&mut self.tie_clearance) {
+            while budget > 0
+                && (ties.pads.pop_first().is_some()
+                    || ties.bridges.pop_first().is_some()
+                    || ties.resolved_routes.pop_first().is_some()
+                    || ties.resolved_pads.pop_first().is_some())
+            {
+                budget -= 1;
+            }
+        }
+        budget
     }
+    /// Bound every pair search by the largest authored pad request or supplied class rule.
+    fn local_clearance_floor(&self, requested: i64) -> i64 {
+        self.items.iter().map(|item| item.local_clearance_nm).fold(requested, i64::max)
+    }
+
     /// Build a conservative clearance cursor using the greatest applicable rule. Public
     /// `pairs()` still returns its legacy AABB candidates, even when they do not violate.
     pub(super) fn clearance_walk(&self, clearance_nm: i64, context: Option<&super::class_rules::Context>) -> PairWalk {
-        let maximum = context.map_or(clearance_nm, |context| context.max_clearance(clearance_nm));
+        let maximum = self.local_clearance_floor(context.map_or(clearance_nm, |context| context.max_clearance(clearance_nm)));
         PairWalk::new(self.items.iter().map(|item| &item.contour), maximum)
     }
 
@@ -731,10 +1339,22 @@ impl BoardGeometry {
     pub(super) fn evaluate(&self, i: usize, j: usize, clearance_nm: i64) -> Option<Decision> {
         let (a, b) = (&self.items[i], &self.items[j]);
         (share_layers(&a.layers, &b.layers) && !(a.mechanical && b.mechanical)).then(|| {
-            let decision = decision(Some(i), j, a.contour.gap(&b.contour), &a.intended_nets, &b.intended_nets, a.island == b.island, clearance_nm);
+            let clearance_nm =
+                if a.mechanical || b.mechanical { clearance_nm } else { clearance_nm.max(a.local_clearance_nm).max(b.local_clearance_nm) };
+            let gap = a.contour.clearance_gap(&b.contour, a.contour.gap(&b.contour), clearance_nm as f64);
+            let mut decision = decision(Some(i), j, gap, &a.intended_nets, &b.intended_nets, a.island == b.island, clearance_nm);
+            self.tie_clearance.apply(&mut decision, a, b);
             if a.mechanical || b.mechanical { decision.mechanical_clearance() } else { decision }
         })
     }
+}
+
+/// Only the via index range can carry a stale authored via assignment.
+fn has_unresolved_via(project: &Project, nodes: &[usize], vias: &[Via], via_start: usize) -> bool {
+    nodes
+        .iter()
+        .filter_map(|node| node.checked_sub(via_start).and_then(|index| vias.get(index)))
+        .any(|via| via.net_assignment.is_some_and(|address| project.via_net_state(address) != "active"))
 }
 
 impl Decision {
