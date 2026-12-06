@@ -14,13 +14,19 @@ pub(super) fn profile_fixture() -> Session {
 }
 
 /// Match each fresh layer, dielectric and stack identity by its authored role in the setup.
+/// Initializing a created board preserves its existing Board Outline layer ID.
 fn new_setup(before: &Value, after: &Value) -> Value {
+    let outline = &before["project"]["boards"][0]["layers"][0]["id"];
     let setup = &after["project"]["board"]["setup"];
     let mut layers = setup["layers"].as_array().unwrap().iter().collect::<Vec<_>>();
     layers.sort_by_key(|layer| layer["name"].as_str().unwrap());
     let mut ids = FreshIds::new(before);
     for layer in layers {
-        ids.bind(&layer["id"]);
+        if layer["purpose"] == "outline" {
+            assert_eq!(&layer["id"], outline, "Board Outline layer ID must be preserved");
+        } else {
+            ids.bind(&layer["id"]);
+        }
     }
     ids.bind(&setup["stackup"]["id"]);
     for stratum in setup["stackup"]["strata"].as_array().unwrap() {
