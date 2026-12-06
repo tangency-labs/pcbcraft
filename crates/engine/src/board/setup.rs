@@ -850,13 +850,11 @@ impl Session {
         self.refuse_stale(SET_BOARD_SETUP, params)?;
         self.validate_project_command(SET_BOARD_SETUP, params)?;
         self.check_revision(params)?;
-        let project = self.open_project()?;
-        let (request, _) = SetupRequest::parse(project, params)?;
-        self.validate_board_setup_token(params, &request)?;
-        if let Some(project) = self.board_setup_candidate(project, &request)? {
-            let (project, highest) = self.prepare_change(project)?;
+        self.validate_board_setup_token(params)?;
+        if let Some(project) = self.board_setup_candidate(params)? {
+            let prepared = self.prepare_change(project)?;
             authorize()?;
-            self.publish_prepared_change(project, highest);
+            self.publish(prepared);
             self.report_committed(SET_BOARD_SETUP, params);
         } else if self.setup_preview.is_some() {
             authorize()?;
@@ -868,8 +866,10 @@ impl Session {
     /// Build the same candidate for Preview and Apply, checking setup-specific constraints.
     /// Preserve the stack identity and published material revisions. Reconcile reference intent
     /// in the same candidate as physical setup and silk; validate cross-project invariants before publication.
-    fn board_setup_candidate(&self, project: &crate::Project, request: &SetupRequest) -> Result<Option<crate::Project>, CommandError> {
-        let SetupRequest { setup, resolve_existing_footprints, silkscreen, reference_intent, review_reference_bindings } = request;
+    fn board_setup_candidate(&self, params: &Value) -> Result<Option<crate::Project>, CommandError> {
+        let project = self.open_project()?;
+        let (request, _) = SetupRequest::parse(project, params)?;
+        let SetupRequest { setup, resolve_existing_footprints, silkscreen, reference_intent, review_reference_bindings } = &request;
         let before = project.board.setup.as_ref().ok_or_else(|| CommandError::Unavailable("initialize board setup first".to_owned()))?;
         if before.stackup.id != setup.stackup.id {
             return Err(CommandError::InvalidParams("editing board setup must retain its stackup profile ID".to_owned()));
@@ -905,7 +905,7 @@ impl Session {
             }
             None
         };
-        let silk_changed = silkscreen.is_some_and(|settings| project.board.silkscreen.unwrap_or_default() != settings);
+        let silk_changed = silkscreen.is_some_and(|settings| project.board.silkscreen.unwrap_or_default() != *settings);
         if before != setup || silk_changed || revised_intent.is_some() {
             let mut project = project.clone();
             let board = Arc::make_mut(&mut project.board);

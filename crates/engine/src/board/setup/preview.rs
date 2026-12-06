@@ -155,7 +155,7 @@ impl Session {
         let target = snapshot.resolve_board(params.get("board").and_then(Value::as_str))?;
         let mut changes = changes(&snapshot, before, &request, pruned)?;
         let refusal = self
-            .board_setup_candidate(&snapshot, &request)
+            .board_setup_candidate(params)
             .and_then(|candidate| candidate.map(|project| self.prepare_change(project)).transpose())
             .err()
             .map(refusal);
@@ -182,10 +182,11 @@ impl Session {
 
     /// Check optional review authority before any adoption. The token freezes the canonical
     /// setup and any explicit replacements; it cannot authorize a different candidate.
-    pub(super) fn validate_board_setup_token(&self, params: &Value, request: &SetupRequest) -> Result<(), CommandError> {
+    pub(super) fn validate_board_setup_token(&self, params: &Value) -> Result<(), CommandError> {
         if params.get("plan_token").is_none() {
             return Ok(());
         }
+        let request = SetupRequest::parse(self.open_project()?, params)?.0;
         let token = token(params)?;
         let preview = self
             .setup_preview
