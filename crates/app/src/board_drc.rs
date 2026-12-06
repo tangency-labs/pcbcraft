@@ -576,15 +576,12 @@ mod tests {
     /// fall back to the whole footprint extent.
     #[test]
     fn board_finding_bounds_resolves_pads_openings_and_falls_back_cleanly() {
-        use pcbcraft_engine::board::{
-            definition::{CURRENT_FORMAT, CircularNpth},
-            slot::MechanicalSlot,
-        };
+        use pcbcraft_engine::board::{definition::CircularNpth, slot::MechanicalSlot};
         let mut session = Session::default();
         session.apply("project.new", &json!({"create_board":true})).unwrap();
         session.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
         let mut definition = (*session.libraries().footprint("basic-components", "resistor-0402", 4).unwrap()).clone();
-        definition.format = CURRENT_FORMAT.into();
+        definition.format = "pcbcraft-footprint/21".into();
         definition.library = "parts-demo".into();
         definition.id = "openings-wide".into();
         definition.revision = 1;

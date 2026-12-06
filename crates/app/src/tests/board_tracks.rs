@@ -2294,10 +2294,7 @@ fn drc_arc_track_finding_frames_arc_extent_without_selecting_arc() {
     h.get_all_by_label_contains("Track width ·").next().unwrap().click();
     h.run();
     let app = h.state();
-    assert!(app.views.active.board.selection.is_empty());
-    assert!(app.views.active.board.tracks.selected.is_empty());
-    assert!(app.views.active.board.zones.selected().is_empty());
-    assert!(app.views.active.board.drawing.selected().is_empty());
+    assert!(!crate::board_clipboard::any_selected(&app.views.active.board), "arc track is never added to editable selection");
     let camera = &app.views.active.camera;
     for point in [arc.start, midpoint, arc.end] {
         assert!(camera_shows(camera, point), "arc point {point:?} must be framed");
