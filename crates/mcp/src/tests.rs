@@ -3470,6 +3470,188 @@ fn merging_tracks_over_mcp_returns_the_diff() {
     assert_eq!(undone["project"]["boards"][0]["tracks"], before["project"]["boards"][0]["tracks"]);
 }
 
+/// Re-routing with `remove_loops` over MCP returns the loop-removal diff for both dry runs and
+/// applied edits, removes the old redundant segments in the same undo step, and restores them
+/// on one `edit.undo`.
+#[test]
+fn rerouting_with_loop_removal_over_mcp_returns_the_diff() {
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({"create_board":true})).unwrap();
+    setup.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":setup.revision()})).unwrap();
+    let board = setup.project().unwrap().board_target().unwrap();
+    let layer = setup
+        .project()
+        .unwrap()
+        .board_view(board)
+        .unwrap()
+        .layers()
+        .into_iter()
+        .find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper)
+        .unwrap()
+        .id;
+    let old_points = json!([{"x_nm":0,"y_nm":0},{"x_nm":0,"y_nm":5_000_000},{"x_nm":10_000_000,"y_nm":5_000_000},{"x_nm":10_000_000,"y_nm":0}]);
+    setup
+        .apply(
+            pcbcraft_engine::ADD_TRACKS,
+            &json!({"board":board.board,"layer":layer,"width_nm":250_000,"points":old_points,"expected_revision":setup.revision()}),
+        )
+        .unwrap();
+    let old_tracks: Vec<_> = setup.project().unwrap().board_view(board).unwrap().tracks().iter().map(|track| track.id).collect();
+    assert_eq!(old_tracks.len(), 3);
+    let mut server = Server::new(Box::new(Headless::with_project(setup.snapshot().unwrap())));
+    let before = body(&call(&mut server, "inspect_project", json!({})));
+    let new_points = json!([{"x_nm":0,"y_nm":0},{"x_nm":0,"y_nm":-5_000_000},{"x_nm":10_000_000,"y_nm":-5_000_000},{"x_nm":10_000_000,"y_nm":0}]);
+    let mut params = json!({
+        "board": board.board,
+        "layer": layer,
+        "width_nm": 250_000,
+        "points": new_points,
+        "remove_loops": true,
+        "dry_run": true,
+        "expected_revision": before["revision"],
+    });
+    let preview = call(&mut server, "execute", json!({"command":pcbcraft_engine::ADD_TRACKS,"params":params}));
+    assert_ne!(preview["isError"], true, "{preview}");
+    let preview = body(&preview);
+    assert_eq!(preview["revision"], before["revision"]);
+    assert_eq!(preview["loop_removal"]["dry_run"], true);
+    assert_eq!(preview["loop_removal"]["changed"], true);
+    assert_eq!(preview["loop_removal"]["removed_tracks"], json!(old_tracks));
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+
+    params["dry_run"] = json!(false);
+    let applied = call(&mut server, "execute", json!({"command":pcbcraft_engine::ADD_TRACKS,"params":params}));
+    assert_ne!(applied["isError"], true, "{applied}");
+    let applied = body(&applied);
+    assert_eq!(applied["loop_removal"]["dry_run"], false);
+    assert_eq!(applied["loop_removal"]["changed"], true);
+    assert_eq!(applied["loop_removal"]["removed_tracks"], json!(old_tracks));
+    let after = body(&call(&mut server, "inspect_project", json!({})));
+    assert_eq!(after["revision"], applied["revision"]);
+    assert_eq!(after["project"]["boards"][0]["tracks"].as_array().unwrap().len(), 3);
+
+    let undone = body(&call(&mut server, "execute", json!({"command":"edit.undo","params":{}})));
+    assert_eq!(undone["project"]["boards"][0]["tracks"], before["project"]["boards"][0]["tracks"]);
+}
+
+/// Re-routing mid-segment over MCP returns `split_tracks` and round-trips undo/redo in one step,
+/// and passing `remove_vias: false` keeps via-containing old loops and reports `kept_vias`.
+#[test]
+fn rerouting_mid_segment_split_and_remove_vias_over_mcp() {
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({"create_board":true})).unwrap();
+    setup.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":setup.revision()})).unwrap();
+    let board = setup.project().unwrap().board_target().unwrap();
+    let copper_layers: Vec<_> = setup
+        .project()
+        .unwrap()
+        .board_view(board)
+        .unwrap()
+        .layers()
+        .into_iter()
+        .filter(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper)
+        .map(|layer| layer.id)
+        .collect();
+    let front = copper_layers[0];
+
+    // 1) Mid-segment A -> B on a single straight segment.
+    setup
+        .apply(
+            pcbcraft_engine::ADD_TRACKS,
+            &json!({"board":board.board,"layer":front,"width_nm":250_000,"points":[{"x_nm":0,"y_nm":0},{"x_nm":20_000_000,"y_nm":0}],"expected_revision":setup.revision()}),
+        )
+        .unwrap();
+    let orig_id = setup.project().unwrap().board_view(board).unwrap().tracks()[0].id;
+    let mut server = Server::new(Box::new(Headless::with_project(setup.snapshot().unwrap())));
+    let before = body(&call(&mut server, "inspect_project", json!({})));
+    let applied = call(
+        &mut server,
+        "execute",
+        json!({
+            "command": pcbcraft_engine::ADD_TRACKS,
+            "params": {
+                "board": board.board,
+                "layer": front,
+                "width_nm": 250_000,
+                "points": [{"x_nm":4_000_000,"y_nm":0},{"x_nm":4_000_000,"y_nm":5_000_000},{"x_nm":16_000_000,"y_nm":5_000_000},{"x_nm":16_000_000,"y_nm":0}],
+                "remove_loops": true,
+                "expected_revision": before["revision"],
+            }
+        }),
+    );
+    assert_ne!(applied["isError"], true, "{applied}");
+    let applied = body(&applied);
+    assert_eq!(applied["loop_removal"]["changed"], true);
+    assert_eq!(applied["loop_removal"]["removed_tracks"], json!([orig_id]));
+    assert_eq!(applied["loop_removal"]["split_tracks"].as_array().unwrap().len(), 1);
+    assert_eq!(applied["loop_removal"]["split_tracks"][0]["original"], json!(orig_id));
+    assert_eq!(applied["loop_removal"]["split_tracks"][0]["kept_tracks"].as_array().unwrap().len(), 2);
+
+    let after = body(&call(&mut server, "inspect_project", json!({})));
+    assert_eq!(after["project"]["boards"][0]["tracks"].as_array().unwrap().len(), 5);
+    let undone = body(&call(&mut server, "execute", json!({"command":"edit.undo","params":{}})));
+    assert_eq!(undone["project"]["boards"][0]["tracks"], before["project"]["boards"][0]["tracks"]);
+    let redone = body(&call(&mut server, "execute", json!({"command":"edit.redo","params":{}})));
+    assert_eq!(redone["project"]["boards"][0]["tracks"], after["project"]["boards"][0]["tracks"]);
+
+    // 2) `remove_vias: false` keeps via-containing old loops and reports `kept_vias`.
+    let mut via_setup = Session::default();
+    via_setup.apply("project.new", &json!({"create_board":true})).unwrap();
+    via_setup.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":via_setup.revision()})).unwrap();
+    let vboard = via_setup.project().unwrap().board_target().unwrap();
+    let vlayers: Vec<_> = via_setup
+        .project()
+        .unwrap()
+        .board_view(vboard)
+        .unwrap()
+        .layers()
+        .into_iter()
+        .filter(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper)
+        .map(|layer| layer.id)
+        .collect();
+    let (vfront, vback) = (vlayers[0], vlayers[1]);
+    let mid_via = json!({"x_nm":5_000_000,"y_nm":5_000_000});
+    let end_via = json!({"x_nm":10_000_000,"y_nm":0});
+    via_setup
+        .apply(
+            pcbcraft_engine::ADD_TRACKS,
+            &json!({"board":vboard.board,"layer":vfront,"width_nm":250_000,"points":[{"x_nm":0,"y_nm":0},{"x_nm":0,"y_nm":5_000_000},mid_via],"expected_revision":via_setup.revision()}),
+        )
+        .unwrap();
+    via_setup.apply(pcbcraft_engine::ADD_VIA, &json!({"board":vboard.board,"at":mid_via,"expected_revision":via_setup.revision()})).unwrap();
+    let mid_via_id = via_setup.project().unwrap().board_view(vboard).unwrap().vias()[0].id;
+    via_setup.apply(pcbcraft_engine::ADD_VIA, &json!({"board":vboard.board,"at":end_via,"expected_revision":via_setup.revision()})).unwrap();
+    via_setup
+        .apply(
+            pcbcraft_engine::ADD_TRACKS,
+            &json!({"board":vboard.board,"layer":vback,"width_nm":250_000,"points":[mid_via,{"x_nm":10_000_000,"y_nm":5_000_000},end_via],"expected_revision":via_setup.revision()}),
+        )
+        .unwrap();
+    let mut via_server = Server::new(Box::new(Headless::with_project(via_setup.snapshot().unwrap())));
+    let vbefore = body(&call(&mut via_server, "inspect_project", json!({})));
+    let kept = call(
+        &mut via_server,
+        "execute",
+        json!({
+            "command": pcbcraft_engine::ADD_TRACKS,
+            "params": {
+                "board": vboard.board,
+                "layer": vfront,
+                "width_nm": 250_000,
+                "points": [{"x_nm":0,"y_nm":0},end_via],
+                "remove_loops": true,
+                "remove_vias": false,
+                "expected_revision": vbefore["revision"],
+            }
+        }),
+    );
+    assert_ne!(kept["isError"], true, "{kept}");
+    let kept = body(&kept);
+    assert_eq!(kept["loop_removal"]["changed"], false);
+    assert_eq!(kept["loop_removal"]["kept_vias"], json!([mid_via_id]));
+    assert_eq!(kept["loop_removal"]["removed_vias"], json!([]));
+}
+
 /// The largest merge report the engine accepts still fits the live editor's reply frame with
 /// its wrapper, so a merge is never published and then refused by the transport.
 #[test]
