@@ -1673,7 +1673,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         }
         if used.insert(path.clone()) {
             let value: serde_json::Value = parse(documents, &path)?;
-            refuse_newer_format(&path, value["format"].as_str().unwrap_or_default(), crate::library::SYMBOL_FORMAT_V9)?;
+            refuse_newer_format(&path, value["format"].as_str().unwrap_or_default(), crate::library::SYMBOL_FORMAT_V10)?;
             let definition = crate::library::read_saved_copy(value.clone()).map_err(|error| format!("{path}: {error}"))?;
             if definition.library != component.library
                 || definition.id != component.definition
@@ -4143,6 +4143,13 @@ fn record(bytes: &mut impl Write, first: &mut bool, value: &impl Serialize) -> R
 /// Serialize a small header field without introducing unstable object ordering.
 fn json(value: &impl Serialize) -> Result<String, String> {
     serde_json::to_string(value).map_err(|e| e.to_string())
+}
+
+/// Encode one standalone saved symbol document using the same canonical formatter as project save.
+pub(crate) fn encode_saved_symbol(definition: &crate::schematic::SymbolDefinition) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    saved_document(&mut bytes, definition)?;
+    Ok(bytes)
 }
 
 /// Reuse the saved-symbol field order while making each array separator independent of its

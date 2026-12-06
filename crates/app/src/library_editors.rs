@@ -26,7 +26,7 @@ use pcbcraft_chrome::{
 };
 use pcbcraft_engine::authoring::{Action, Item, Kind, Session};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 /// A bounded set of explicit authoring documents survives returning to the project workspace.
 #[derive(Debug, Default)]
@@ -53,13 +53,14 @@ pub(super) struct Editors {
 }
 /// Generated reference strokes in footprint coordinates, shared between frames.
 type ReferencePaths = std::sync::Arc<[Vec<pcbcraft_engine::schematic::Point>]>;
-/// Remembered project part instance when a footprint draft was forked from the layout.
+/// Remembered project part instance when a symbol or footprint draft was forked from the project.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LocalTarget {
     project: uuid::Uuid,
     part_instance: String,
     reference: String,
     return_view: crate::ViewId,
+    symbol_base: Option<Arc<pcbcraft_engine::schematic::SymbolDefinition>>,
 }
 #[derive(Debug)]
 struct Document {
@@ -841,7 +842,14 @@ impl PcbApp {
                     return Err("Select one symbol to edit a copy.".into());
                 }
                 let symbol = project.symbols().iter().find(|symbol| selected.contains(&symbol.id())).ok_or("Selected symbol no longer exists.")?;
-                (Item::from_symbol(&symbol.definition)?, None)
+                let target = LocalTarget {
+                    project: project.id(),
+                    part_instance: symbol.component_id(),
+                    reference: project.reference(symbol),
+                    return_view,
+                    symbol_base: Some(symbol.definition.clone()),
+                };
+                (Item::from_symbol(&symbol.definition)?, Some(target))
             }
             Kind::Footprint => {
                 let definition = self.selected_footprint_definition(&project)?;
@@ -853,6 +861,7 @@ impl PcbApp {
                         part_instance: footprint.component,
                         reference: footprint.reference.into_owned(),
                         return_view,
+                        symbol_base: None,
                     })
                 });
                 (Item::from_footprint(definition)?, target)
@@ -866,10 +875,12 @@ impl PcbApp {
         }
         self.place_library_document(&Context::default(), id, pcbcraft_chrome::workspace::Placement::Here)
     }
-    /// Apply a layout-forked footprint draft to its part instance in one project undo step and return to the layout.
-    pub(super) fn apply_local_footprint_document(&mut self, ctx: &Context, id: u64, expected_revision: Option<u64>) -> Result<(), String> {
+    /// Apply a project-forked draft to its part instance in one project undo step and return to its originating workspace.
+    /// Refuse a symbol draft if its target no longer uses the exact definition it was forked from.
+    pub(super) fn apply_local_document(&mut self, ctx: &Context, id: u64, expected_kind: Kind, expected_revision: Option<u64>) -> Result<(), String> {
+        let label = if expected_kind == Kind::Symbol { "symbol" } else { "footprint" };
         if !matches!(self.dialog, Dialog::None) {
-            return Err("Finish the active dialog before applying a local footprint variant.".into());
+            return Err(format!("Finish the active dialog before applying a local {label} variant."));
         }
         if self.library_editors.busy()
             || self.files.busy()
@@ -877,7 +888,7 @@ impl PcbApp {
             || self.library_sources.mutating()
             || self.library_sources.installing()
         {
-            return Err("Finish the active file or library operation before applying a local footprint variant.".into());
+            return Err(format!("Finish the active file or library operation before applying a local {label} variant."));
         }
         let doc = self.library_editors.documents.get(&id).ok_or("Unknown library document ID.")?;
         if doc.pending_any() {
@@ -888,13 +899,29 @@ impl PcbApp {
         {
             return Err("Library document changed; inspect its current revision before applying.".into());
         }
-        if doc.session.snapshot().kind != Kind::Footprint {
-            return Err("Only footprint documents can be applied to a part instance.".into());
+        if doc.session.snapshot().kind != expected_kind {
+            return Err(format!("Only {label} documents can be applied with this command."));
         }
-        let target = doc.local_target.clone().ok_or("Fork a footprint from the layout with Edit copy before applying a local variant.")?;
-        let project = self.session.project().ok_or("Open the original project before applying this local footprint variant.")?;
+        let target = doc.local_target.clone().ok_or_else(|| {
+            if expected_kind == Kind::Symbol {
+                "Fork a symbol from the schematic with Edit copy before applying a local variant.".to_owned()
+            } else {
+                "Fork a footprint from the layout with Edit copy before applying a local variant.".to_owned()
+            }
+        })?;
+        let project = self.session.project().ok_or_else(|| format!("Open the original project before applying this local {label} variant."))?;
         if project.id() != target.project {
-            return Err("Open the original project before applying this local footprint variant.".into());
+            return Err(format!("Open the original project before applying this local {label} variant."));
+        }
+        if expected_kind == Kind::Symbol {
+            let base = target.symbol_base.as_ref().ok_or("This draft has no original symbol definition; fork it again.")?;
+            let current =
+                project.components().find(|part| part.id() == target.part_instance).ok_or("The original part instance no longer exists.")?;
+            if &current.definition != base {
+                return Err(
+                    "The placed symbol definition changed after this fork. Use Edit copy on the current symbol and reapply your edits.".into()
+                );
+            }
         }
         let item = serde_json::to_value(doc.session.snapshot().as_ref()).map_err(|error| error.to_string())?;
         let params = json!({
@@ -902,16 +929,22 @@ impl PcbApp {
             "item": item,
             "expected_revision": self.session.revision(),
         });
-        let applied = self.session.execute(pcbcraft_engine::library::sources::APPLY_LOCAL_FOOTPRINT, &params).map_err(|error| error.to_string())?;
+        let command = if expected_kind == Kind::Symbol {
+            pcbcraft_engine::library::sources::APPLY_LOCAL_SYMBOL
+        } else {
+            pcbcraft_engine::library::sources::APPLY_LOCAL_FOOTPRINT
+        };
+        let applied = self.session.execute(command, &params).map_err(|error| error.to_string())?;
         let reference = applied["reference"].as_str().unwrap_or(&target.reference);
         let _ = self.library_editors.close(id, true);
         self.library_editors.notice = None;
+        let target_workspace = if expected_kind == Kind::Symbol { crate::Workspace::Schematic } else { crate::Workspace::Board };
         if let Some(host) = self.views.owner(target.return_view) {
             let previous = self.views.host;
             self.bind_editor_host(host);
             self.activate_editor(ctx, target.return_view);
             if self.views.active.id() == target.return_view {
-                self.views.active.switch(crate::Workspace::Board, &self.session);
+                self.views.active.switch(target_workspace, &self.session);
                 self.views.active.release_input();
             }
             if host == self.views.main {
@@ -925,7 +958,7 @@ impl PcbApp {
         self.views.sync(&self.session);
         self.sync_library_focus();
         self.sync_library_bindings();
-        self.message = Some(format!("Applied project-local footprint variant to {reference}."));
+        self.message = Some(format!("Applied project-local {label} variant to {reference}."));
         self.repaint_editors(ctx);
         Ok(())
     }
@@ -949,10 +982,14 @@ impl PcbApp {
         let available = active.and_then(|id| self.library_editors.documents.get(&id));
         let can_save = available.is_some_and(|doc| !doc.pending_any()) && !self.library_editors.busy();
         let can_apply_local = can_save
-            && self.session.available(pcbcraft_engine::library::sources::APPLY_LOCAL_FOOTPRINT)
-            && self.session.scope().admits(pcbcraft_engine::library::sources::APPLY_LOCAL_FOOTPRINT)
             && available.is_some_and(|doc| {
-                doc.session.snapshot().kind == Kind::Footprint
+                let command = if doc.session.snapshot().kind == Kind::Symbol {
+                    pcbcraft_engine::library::sources::APPLY_LOCAL_SYMBOL
+                } else {
+                    pcbcraft_engine::library::sources::APPLY_LOCAL_FOOTPRINT
+                };
+                self.session.available(command)
+                    && self.session.scope().admits(command)
                     && doc.local_target.as_ref().is_some_and(|target| self.session.project().is_some_and(|project| project.id() == target.project))
             });
         let can_undo = available.is_some_and(|doc| !doc.pending() && doc.session.can_undo());
@@ -1037,12 +1074,12 @@ impl PcbApp {
                             intents.borrow_mut().push(Intent::Remap);
                         }
                     }
-                    if self.library_editors.active_kind() == Some(Kind::Footprint)
-                        && pcbcraft_chrome::MenuItem::new("Apply to part instance")
-                            .named("definition_library:apply_local_footprint")
-                            .enabled(can_apply_local)
-                            .show(ui)
-                    {
+                    let apply_local_name = if self.library_editors.active_kind() == Some(Kind::Symbol) {
+                        "definition_library:apply_local_symbol"
+                    } else {
+                        "definition_library:apply_local_footprint"
+                    };
+                    if pcbcraft_chrome::MenuItem::new("Apply to part instance").named(apply_local_name).enabled(can_apply_local).show(ui) {
                         intents.borrow_mut().push(Intent::ApplyLocal);
                     }
                     if pcbcraft_chrome::MenuItem::new("Publish…").named("definition_library:publish").enabled(can_save && !IN_BROWSER).show(ui) {
@@ -1120,9 +1157,10 @@ impl PcbApp {
                 }
                 Intent::Open => self.open_library_picker(&ctx),
                 Intent::Publish => active.ok_or("No active library item.".into()).and_then(|id| self.begin_library_publish(id)),
-                Intent::ApplyLocal => {
-                    active.ok_or("No active library item.".into()).and_then(|id| self.apply_local_footprint_document(&ctx, id, None))
-                }
+                Intent::ApplyLocal => active.ok_or("No active library item.".into()).and_then(|id| {
+                    let kind = self.library_editors.documents.get(&id).ok_or("Unknown library document ID.")?.session.snapshot().kind;
+                    self.apply_local_document(&ctx, id, kind, None)
+                }),
                 Intent::Copy => active.ok_or("No active library item.".into()).and_then(|id| self.copy_library_document(&ctx, id)),
                 Intent::Remap => active.ok_or("No active library item.".into()).and_then(|id| self.begin_library_pin_remap(id)),
                 Intent::PinTable => active.ok_or("No active library item.".into()).and_then(|id| self.begin_library_pin_table(id)),
@@ -1231,14 +1269,15 @@ impl PcbApp {
         let mut layout_action = None;
         let id = self.library_editors.active?;
         let open_project = self.session.project().map(|project| project.id());
-        let apply_local_available = self.session.available(pcbcraft_engine::library::sources::APPLY_LOCAL_FOOTPRINT)
+        let apply_footprint_available = self.session.available(pcbcraft_engine::library::sources::APPLY_LOCAL_FOOTPRINT)
             && self.session.scope().admits(pcbcraft_engine::library::sources::APPLY_LOCAL_FOOTPRINT);
+        let apply_symbol_available = self.session.available(pcbcraft_engine::library::sources::APPLY_LOCAL_SYMBOL)
+            && self.session.scope().admits(pcbcraft_engine::library::sources::APPLY_LOCAL_SYMBOL);
         let doc = self.library_editors.documents.get_mut(&id)?;
         let kind = doc.session.snapshot().kind;
-        let can_apply_local = can_save
-            && apply_local_available
-            && kind == Kind::Footprint
-            && doc.local_target.as_ref().is_some_and(|target| open_project == Some(target.project));
+        let apply_local_available = if kind == Kind::Symbol { apply_symbol_available } else { apply_footprint_available };
+        let can_apply_local =
+            can_save && apply_local_available && doc.local_target.as_ref().is_some_and(|target| open_project == Some(target.project));
         let title = if kind == Kind::Symbol { "Symbol Editor" } else { "Footprint Editor" };
         let mut tab = doc.ribbon_tab;
         let mut file_action = None;
@@ -1263,14 +1302,12 @@ impl PcbApp {
                         (ToolIcon::Sheet, "Export", "Export native definition", can_save),
                         (ToolIcon::Sheet, "Pin table", "Review and edit the symbol's pins in a table", can_save && kind == Kind::Symbol),
                     ];
-                    if kind == Kind::Footprint {
-                        tools.push((
-                            ToolIcon::Shared("save"),
-                            "Apply to part instance",
-                            "Apply this project-local footprint variant to its part instance and return to the layout",
-                            can_apply_local,
-                        ));
-                    }
+                    let apply_description = if kind == Kind::Symbol {
+                        "Apply this project-local symbol variant to its part instance and return to the schematic"
+                    } else {
+                        "Apply this project-local footprint variant to its part instance and return to the layout"
+                    };
+                    tools.push((ToolIcon::Shared("save"), "Apply to part instance", apply_description, can_apply_local));
                     let tools: Vec<_> = tools
                         .into_iter()
                         .map(|(icon, label, description, enabled)| RibbonTool {
@@ -1322,7 +1359,7 @@ impl PcbApp {
                 2 => self.begin_library_publish(id).err(),
                 3 => self.copy_library_document(ui.ctx(), id).err(),
                 6 => self.begin_library_pin_list(id).err(),
-                7 => self.apply_local_footprint_document(ui.ctx(), id, None).err(),
+                7 => self.apply_local_document(ui.ctx(), id, kind, None).err(),
                 _ => self.library_editors.save(ui.ctx(), id, action == 5).err(),
             };
         }
@@ -1535,7 +1572,11 @@ impl PcbApp {
             "app.library_copy" => self.copy_library_document(ctx, document()?)?,
             "app.library_apply_local_footprint" => {
                 let revision = params.get("expected_revision").and_then(Value::as_u64).ok_or("A library document revision is required.")?;
-                self.apply_local_footprint_document(ctx, document()?, Some(revision))?;
+                self.apply_local_document(ctx, document()?, Kind::Footprint, Some(revision))?;
+            }
+            "app.library_apply_local_symbol" => {
+                let revision = params.get("expected_revision").and_then(Value::as_u64).ok_or("A library document revision is required.")?;
+                self.apply_local_document(ctx, document()?, Kind::Symbol, Some(revision))?;
             }
             _ => return Err("Unknown library command.".into()),
         }

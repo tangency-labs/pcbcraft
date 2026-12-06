@@ -341,6 +341,32 @@ pad test-point marks or board-local pad overrides, and placements whose pinned p
 with the current assignment or accepted baseline must be unlocked, cleared, or
 reconciled before previewing or applying a local variant.
 
+## Project-local symbol variants
+
+To customize one part instance's schematic symbol without changing any external
+library or sibling instances, select a placed symbol on the schematic and choose
+**Edit copy** to open it in the Symbol Editor. Edit the drawing, pin labels,
+and pin appearance without changing electrical behavior, electrical types,
+connection points or which terminals belong to each unit. Choose **Apply to
+part instance** in the Symbol Editor's Library menu or ribbon tab. If the target
+has changed to another definition, apply refuses the stale draft and leaves it
+open; start a fresh copy from the currently placed symbol. Live MCP can use
+`app.library_apply_local_symbol`; `library.preview_local_symbol` and
+`library.apply_local_symbol` also work in headless or live MCP.
+
+Applying a variant pins a fresh immutable symbol under `project-<project-uuid>`
+at revision `1` in saved symbol format 10, with its origin identity and revision
+recorded in `provenance.origin`. It updates the part instance and every placed unit in one
+project undo step, and returns to the schematic. For native part instances, an
+orderable manufacturer part selection must be cleared first; applying then
+derives a project-local generic part revision that preserves the category, fixed
+parameters, package footprints and terminal mappings while pointing the part's
+symbol reference to the local symbol. Both records appear under **Project-only**
+in the Library browser, survive offline folder and archive round trips, and
+cannot be published back to external `project-*` destinations. An independent
+**Edit copy** inside the Symbol Editor clears the local target so ordinary
+external publishing stays separate.
+
 ## Adopt non-geometric revisions
 
 With a project open, choose **Project → Updates** on the Parts Library ribbon, or

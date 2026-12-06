@@ -415,6 +415,29 @@
         "type": "object"
       }
     },
+    "library.apply_local_symbol": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "item": {
+            "type": "object"
+          },
+          "part_instance": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "part_instance",
+          "item",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
     "library.available_revisions": {
       "params": {
         "additionalProperties": false,
@@ -729,6 +752,28 @@
       }
     },
     "library.preview_local_footprint": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "item": {
+            "type": "object"
+          },
+          "part_instance": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "part_instance",
+          "item"
+        ],
+        "type": "object"
+      }
+    },
+    "library.preview_local_symbol": {
       "params": {
         "additionalProperties": false,
         "properties": {
@@ -19856,6 +19901,27 @@
       "scope": "window"
     },
     "app.library_apply_local_footprint": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "document": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "document",
+          "expected_revision"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "app.library_apply_local_symbol": {
       "params": {
         "additionalProperties": false,
         "properties": {

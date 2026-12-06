@@ -104,6 +104,11 @@ apply the variant and return to the layout. The engine commands
 apply respectively. Apply pins a project-local footprint (and a derived generic
 part for native parts after clearing any MPN selection) in one undoable edit
 without changing external libraries or sibling instances.
+Schematic **Edit copy** and Symbol Editor **Apply to part instance** can similarly
+pin a [project-only symbol variant](../libraries/native-library-sources.md#project-local-symbol-variants).
+The variant records its exact fork base in `provenance.origin`. Apply refuses a
+stale fork or changes to unit membership or electrical connections and leaves
+external libraries and sibling instances untouched.
 
 The symbol editor can declare [alternate pin functions](../libraries/symbol-schema.md#alternate-pin-functions)
 with an electrical type. A placed part's **Pin functions** tab and

@@ -237,6 +237,7 @@ impl SymbolDefinition {
     /// Native schema retained when pinning or exporting an unchanged definition.
     pub fn format(&self) -> &'static str {
         match self.format_version {
+            10 => crate::library::SYMBOL_FORMAT_V10,
             9 => crate::library::SYMBOL_FORMAT_V9,
             8 => crate::library::SYMBOL_FORMAT_V8,
             7 => crate::library::SYMBOL_FORMAT_V7,

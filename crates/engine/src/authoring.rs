@@ -18,6 +18,7 @@ use crate::{
     schematic::{ElectricalType, Point, Shape, SymbolDefinition, TextAlign},
 };
 pub use ball_grid::{JEDEC_SKIP_LETTERS, generate_identifiers, natural_cmp, natural_sort, row_label};
+pub(crate) use operations::legacy_pin;
 pub use operations::{next_number, number_in_use};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -765,7 +766,7 @@ impl Item {
             item.format = MULTI_UNIT_FORMAT.into();
         }
         match definition.format() {
-            library::SYMBOL_FORMAT_V9 => item.format = SOURCED_SYMBOL_FORMAT.into(),
+            library::SYMBOL_FORMAT_V9 | library::SYMBOL_FORMAT_V10 => item.format = SOURCED_SYMBOL_FORMAT.into(),
             library::SYMBOL_FORMAT_V8 => item.format = WIDE_SYMBOL_FORMAT.into(),
             library::SYMBOL_FORMAT_V7 => item.format = SHARED_CONTACT_FORMAT.into(),
             library::SYMBOL_FORMAT_V6 => item.format = EXACT_SYMBOL_FORMAT.into(),

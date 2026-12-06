@@ -2482,7 +2482,7 @@ fn definition_menus_separate_file_operations_from_library_actions() {
         for label in ["Preview pin table…", "Remap pins…"] {
             assert_eq!(h.query_by_label(label).is_some(), kind == Kind::Symbol, "{label}");
         }
-        assert_eq!(h.query_by_label("Apply to part instance").is_some(), kind == Kind::Footprint, "Apply to part instance");
+        assert!(h.query_by_label("Apply to part instance").is_some(), "Apply to part instance");
     }
 }
 
@@ -3177,6 +3177,289 @@ fn apply_local_footprint_clears_auxiliary_overlays_on_return_view() {
         assert!(returned.definition.is_none());
         assert!(!returned.auxiliary());
         assert!(returned.board.hidden_layers.contains(&hidden_layer));
+    }
+}
+
+/// Forking a placed symbol from the schematic remembers its part instance, applies the edited local
+/// variant back in one undoable step with origin and revision recorded, returns to the schematic,
+/// and leaves sibling instances untouched.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn fork_and_apply_local_symbol_returns_to_schematic_and_preserves_siblings() {
+    let mut app = PcbApp::default();
+    let ctx = Context::default();
+    app.run("project.new", &json!({"name":"Local symbol test","create_board":false}));
+    for x_nm in [0, 20_000_000] {
+        app.run(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":x_nm,"y_nm":0,"expected_revision":app.session.revision()}));
+    }
+    let symbols: Vec<_> = app.session.project().unwrap().symbols().iter().map(|s| (s.id(), s.component_id())).collect();
+    assert_eq!(symbols.len(), 2);
+    app.select(pcbcraft_engine::selection::Selection::one_symbol(symbols[0].0.clone()));
+    let view = app.views.active.id();
+    let project_rev_before = app.session.revision();
+
+    app.run_window_command(&ctx, "app.library_fork_selected", &json!({"kind":"symbol","view":view.0})).unwrap();
+    let doc_id = app.library_editors.active.unwrap();
+    assert!(app.library_editors.documents[&doc_id].local_target.is_some());
+
+    // Edit pin "1" name inside the Symbol Editor.
+    let (pin_obj, mut edited_pin) = app.library_editors.documents[&doc_id]
+        .session
+        .snapshot()
+        .objects
+        .iter()
+        .find_map(|(&id, primitive)| match primitive {
+            pcbcraft_engine::authoring::Primitive::Pin { number, .. } if number == "1" => Some((id, primitive.clone())),
+            _ => None,
+        })
+        .unwrap();
+    if let pcbcraft_engine::authoring::Primitive::Pin { name, .. } = &mut edited_pin {
+        *name = Some("IN".into());
+    }
+    let doc_rev = app.library_editors.documents[&doc_id].session.revision();
+    app.run_window_command(
+        &ctx,
+        "app.library_edit",
+        &json!({
+            "document": doc_id,
+            "expected_revision": doc_rev,
+            "action": Action::Replace { object: pin_obj, primitive: edited_pin },
+        }),
+    )
+    .unwrap();
+
+    // Independent Edit copy inside the Symbol Editor clears local_target so external publish stays separate.
+    app.run_window_command(&ctx, "app.library_copy", &json!({"document":doc_id})).unwrap();
+    let copy_id = app.library_editors.active.unwrap();
+    assert_ne!(copy_id, doc_id);
+    assert!(app.library_editors.documents[&copy_id].local_target.is_none());
+    let copy_err = app.run_window_command(&ctx, "app.library_apply_local_symbol", &json!({"document":copy_id,"expected_revision":0})).unwrap_err();
+    assert!(copy_err.contains("Fork a symbol from the schematic with Edit copy"), "{copy_err}");
+    app.run_window_command(&ctx, "app.library_close", &json!({"document":copy_id,"discard":true})).unwrap();
+
+    // Wrong command kind on a symbol document is refused.
+    let doc_rev = app.library_editors.documents[&doc_id].session.revision();
+    assert!(app.run_window_command(&ctx, "app.library_apply_local_footprint", &json!({"document":doc_id,"expected_revision":doc_rev})).is_err());
+
+    // Apply the schematic-forked document to its part instance; returns to the schematic.
+    app.run_window_command(&ctx, "app.library_apply_local_symbol", &json!({"document":doc_id,"expected_revision":doc_rev})).unwrap();
+    assert_eq!(app.session.revision(), project_rev_before + 1);
+    assert_eq!(app.views.active.workspace, crate::Workspace::Schematic);
+    assert!(app.views.active.definition.is_none());
+    assert!(!app.library_editors.documents.contains_key(&doc_id));
+
+    // Target instance received the project-local symbol with origin and revision; sibling retains the original.
+    let project = app.session.project().unwrap();
+    let first = project.symbols().iter().find(|s| s.component_id() == symbols[0].1).unwrap();
+    let second = project.symbols().iter().find(|s| s.component_id() == symbols[1].1).unwrap();
+    assert!(first.definition.library.starts_with("project-"));
+    assert_eq!(first.definition.revision(), 1);
+    assert_eq!(
+        first.definition.provenance.as_ref().and_then(|p| p.origin.as_ref()),
+        Some(&pcbcraft_engine::library::parts::Reference { library: "basic-components".into(), id: "resistor".into(), revision: 3 })
+    );
+    assert_eq!(second.definition.library, "basic-components");
+    assert_eq!(second.definition.id, "resistor");
+    assert_eq!(second.definition.revision(), 3);
+
+    // One project Undo restores the original symbol definition.
+    app.run("edit.undo", &json!({}));
+    let restored = app.session.project().unwrap().symbols().iter().find(|s| s.component_id() == symbols[0].1).unwrap();
+    assert_eq!(restored.definition.library, "basic-components");
+    assert_eq!(restored.definition.id, "resistor");
+    assert_eq!(restored.definition.revision(), 3);
+}
+
+/// A live project edit can replace a symbol without changing its unit or terminal IDs.
+/// An earlier editor fork must not overwrite that replacement or claim to originate from it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn stale_local_symbol_fork_keeps_the_replacement_and_its_origin() {
+    use pcbcraft_engine::library::sources::APPLY_LOCAL_SYMBOL;
+
+    let mut app = PcbApp::default();
+    let ctx = Context::default();
+    app.run("project.new", &json!({"name":"Stale symbol fork","create_board":false}));
+    app.run(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}));
+    let symbol = &app.session.project().unwrap().symbols()[0];
+    let part = symbol.component_id();
+    let original = symbol.definition.clone();
+    app.select(pcbcraft_engine::selection::Selection::one_symbol(symbol.id()));
+    let view = app.views.active.id();
+    app.run_window_command(&ctx, "app.library_fork_selected", &json!({"kind":"symbol","view":view.0})).unwrap();
+    let doc = app.library_editors.active.unwrap();
+    let doc_rev = app.library_editors.documents[&doc].session.revision();
+
+    let mut replacement = Item::from_symbol(&original).unwrap();
+    replacement.name = "New live definition".into();
+    app.session.execute(APPLY_LOCAL_SYMBOL, &json!({"part_instance":part,"item":replacement,"expected_revision":app.session.revision()})).unwrap();
+    let expected = app.session.project().unwrap().components().next().unwrap().definition.clone();
+    let expected_origin =
+        pcbcraft_engine::library::parts::Reference { library: original.library.clone(), id: original.id.clone(), revision: original.revision() };
+    assert_eq!(expected.provenance.as_ref().and_then(|record| record.origin.as_ref()), Some(&expected_origin));
+    let revision = app.session.revision();
+
+    let error = app.run_window_command(&ctx, "app.library_apply_local_symbol", &json!({"document":doc,"expected_revision":doc_rev})).unwrap_err();
+    assert!(error.to_string().contains("placed symbol definition changed after this fork"), "{error:?}");
+    assert_eq!(app.session.revision(), revision);
+    assert_eq!(app.session.project().unwrap().components().next().unwrap().definition, expected);
+    assert!(app.library_editors.documents.contains_key(&doc));
+}
+
+/// Renaming the part instance after forking a symbol from the schematic still reports
+/// the live reference in the desktop status notice when the local variant is applied.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn apply_local_symbol_notice_uses_live_reference_after_rename() {
+    let mut app = PcbApp::default();
+    let ctx = Context::default();
+    app.run("project.new", &json!({"name":"Local symbol rename test","create_board":false}));
+    app.run(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}));
+    let symbol_id = app.session.project().unwrap().symbols().last().unwrap().id();
+    app.select(pcbcraft_engine::selection::Selection::one_symbol(symbol_id.clone()));
+    let view = app.views.active.id();
+    app.run_window_command(&ctx, "app.library_fork_selected", &json!({"kind":"symbol","view":view.0})).unwrap();
+    let doc_id = app.library_editors.active.unwrap();
+    assert_eq!(app.library_editors.documents[&doc_id].local_target.as_ref().unwrap().reference, "R1");
+
+    app.run(
+        pcbcraft_engine::SET_SYMBOL_FIELDS,
+        &json!({
+            "symbol": symbol_id,
+            "reference": "R77",
+            "value": "4k7",
+            "expected_revision": app.session.revision(),
+        }),
+    );
+    let doc_rev = app.library_editors.documents[&doc_id].session.revision();
+    app.run_window_command(&ctx, "app.library_apply_local_symbol", &json!({"document":doc_id,"expected_revision":doc_rev})).unwrap();
+    assert_eq!(app.message.as_deref(), Some("Applied project-local symbol variant to R77."));
+}
+
+/// Applying a schematic-forked symbol variant clears auxiliary overlays and Home on the return
+/// view and preserves the caller's bound host when returning to a detached schematic window.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn apply_local_symbol_clears_overlays_and_restores_detached_host() {
+    let mut app = PcbApp::default();
+    let ctx = Context::default();
+    app.run("project.new", &json!({"name":"Detached local symbol test","create_board":true}));
+    app.run(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}));
+    let symbol_id = app.session.project().unwrap().symbols().last().unwrap().id();
+
+    let main_host = app.views.main;
+    let main_view = app.views.active.id();
+    app.properties_open = true;
+    app.ribbon_tab = 1;
+
+    let detached_view = app.views.open_beside(main_view).unwrap();
+    app.run_window_command(&ctx, "view.detach", &json!({"view":detached_view.0})).unwrap();
+    let detached_host = app.views.owner(detached_view).unwrap();
+    assert_ne!(detached_host, main_host);
+    app.views.view_mut(detached_view).unwrap().schematic.selection = pcbcraft_engine::selection::Selection::one_symbol(symbol_id);
+
+    app.run_window_command(&ctx, "app.library_fork_selected", &json!({"kind":"symbol","view":detached_view.0})).unwrap();
+    let doc_id = app.views.view(detached_view).unwrap().definition.unwrap();
+    assert_eq!(app.views.host, main_host);
+
+    // Open Manufacturing overlay on the detached return view before applying the local symbol.
+    app.bind_editor_host(detached_host);
+    app.activate_editor(&ctx, detached_view);
+    app.place_manufacturing(&ctx, pcbcraft_chrome::workspace::Placement::Here).unwrap();
+    assert!(app.views.view(detached_view).unwrap().manufacturing.is_some());
+    app.bind_editor_host(main_host);
+
+    let doc_rev = app.library_editors.documents[&doc_id].session.revision();
+    ctx.set_embed_viewports(false);
+    let mut apply_result = None;
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        ui.ctx().show_viewport_deferred(crate::editor_windows::viewport(detached_host), egui::ViewportBuilder::default(), |_, _| {});
+        apply_result =
+            Some(app.run_window_command(ui.ctx(), "app.library_apply_local_symbol", &json!({"document":doc_id,"expected_revision":doc_rev})));
+    });
+    output.textures_delta.clear();
+    apply_result.unwrap().unwrap();
+
+    assert_eq!(app.views.host, main_host);
+    assert_eq!(app.views.active.id(), main_view);
+    assert!(app.properties_open);
+    assert_eq!(app.ribbon_tab, 1);
+    let returned = app.views.view(detached_view).unwrap();
+    assert_eq!(returned.workspace, crate::Workspace::Schematic);
+    assert!(returned.manufacturing.is_none());
+    assert!(returned.definition.is_none());
+    assert!(!returned.auxiliary());
+    assert!(
+        output
+            .viewport_output
+            .get(&crate::editor_windows::viewport(detached_host))
+            .is_some_and(|vp| vp.commands.contains(&egui::ViewportCommand::Focus)),
+        "expected Focus viewport command for detached host"
+    );
+}
+
+/// Read-only sessions disable Apply to part instance in both the Library menu and ribbon for
+/// forked symbol and footprint drafts.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn apply_local_action_is_disabled_in_read_only_session() {
+    use egui_kittest::kittest::NodeT;
+
+    for kind in [Kind::Symbol, Kind::Footprint] {
+        let mut app = PcbApp::default();
+        let ctx = Context::default();
+        app.run("project.new", &json!({"name":"Read-only local variant","create_board":true}));
+        app.run(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}));
+        let (component, symbol_id) = {
+            let project = app.session.project().unwrap();
+            (project.components().last().unwrap().id(), project.symbols().last().unwrap().id())
+        };
+        if kind == Kind::Footprint {
+            app.run(
+                pcbcraft_engine::ASSIGN_FOOTPRINT,
+                &json!({
+                    "component": component,
+                    "library": "basic-components",
+                    "definition": "resistor-0603",
+                    "definition_revision": 4,
+                    "mapping": {"1": "1", "2": "2"},
+                    "expected_revision": app.session.revision(),
+                }),
+            );
+            app.run(pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}));
+            let view = app.views.active.id();
+            app.run_window_command(&ctx, "view.set_workspace", &json!({"view":view.0,"workspace":"board"})).unwrap();
+            let view = app.views.active.id();
+            let fp_id = {
+                let project = app.session.project().unwrap();
+                let target = project.board_target().unwrap();
+                project.board_view(target).unwrap().footprints().next().unwrap().id
+            };
+            app.run_window_command(&ctx, "view.select_footprints", &json!({"view":view.0,"footprints":[fp_id]})).unwrap();
+            app.run_window_command(&ctx, "app.library_fork_selected", &json!({"kind":"footprint","view":view.0})).unwrap();
+        } else {
+            let view = app.views.active.id();
+            app.select(pcbcraft_engine::selection::Selection::one_symbol(symbol_id));
+            app.run_window_command(&ctx, "app.library_fork_selected", &json!({"kind":"symbol","view":view.0})).unwrap();
+        }
+        let snapshot = app.session.snapshot().unwrap();
+        let mut read_only = pcbcraft_engine::Session::with_scope(pcbcraft_engine::SessionScope::ReadOnly);
+        read_only.open_snapshot(snapshot);
+        app.session = read_only;
+        app.views.sync(&app.session);
+
+        let doc_id = app.library_editors.active.unwrap();
+        app.library_editors.documents.get_mut(&doc_id).unwrap().ribbon_tab = 1;
+        let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+        h.run();
+        let ribbon_item = h.get_by_label("Apply to part instance");
+        assert!(ribbon_item.accesskit_node().is_disabled(), "{kind:?} ribbon Apply to part instance must be disabled in ReadOnly");
+        h.state_mut().library_editors.documents.get_mut(&doc_id).unwrap().ribbon_tab = 0;
+        h.run();
+        h.get_by_role_and_label(egui::Role::Button, "Library").click();
+        h.run();
+        let menu_item = h.get_by_label("Apply to part instance");
+        assert!(menu_item.accesskit_node().is_disabled(), "{kind:?} menu Apply to part instance must be disabled in ReadOnly");
     }
 }
 

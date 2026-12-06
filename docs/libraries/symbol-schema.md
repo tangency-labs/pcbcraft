@@ -19,7 +19,10 @@ The machine-readable schemas describe canonical standalone library files:
 | `pcbcraft-symbol/8` | [Version 8](../schemas/symbol-v8.schema.json) | Pin positions, pin lead ends and drawings up to 500 mm from the origin |
 | `pcbcraft-symbol/9` | [Version 9](../schemas/symbol-v9.schema.json) | An optional `source` provenance record, as footprints and parts carry |
 
-[The dispatcher](../schemas/symbol.schema.json) accepts these versions. All schemas
+[The standalone dispatcher](../schemas/symbol.schema.json) accepts these versions.
+A separate [version 10 schema](../schemas/symbol-v10.schema.json) describes saved
+project-only variants carrying `provenance.origin`. It is not a publication
+format. All schemas
 use JSON Schema Draft 2020-12 and registered URNs; validation needs no network
 retrieval. Their common vocabulary is in
 [library-common-v1.schema.json](../schemas/library-common-v1.schema.json).
@@ -51,7 +54,7 @@ Version 1 refuses electrical behavior/default fields, and versions 1–2 refuse
 The [symbol guide](symbol-library.md) defines the existing geometry, pin
 appearance, defaults and power behavior. A unit can contain at most 441 pins on
 the 1.27 mm grid. Formats 1–3 have one unit and therefore accept at most 441
-terminals. Formats 4–9 allow up to 1,024 logical terminals across multiple units.
+terminals. Formats 4–10 allow up to 1,024 logical terminals across multiple units.
 
 In version 6, the wire end of each pin is an exact integer nanometer coordinate
 within ±100 mm of the symbol origin on each axis. A unit may have no pins,
@@ -106,6 +109,11 @@ the draft to `pcbcraft-library-item/12` and exports version 9, an explicit
 `null` removes it while keeping version 9, and omitting the field leaves it
 unchanged. A new revision that changes the record is a structural change for
 project symbol updates, like a change of library attribution.
+
+Saved project-only version 10 retains version 9 geometry and optional `source`
+provenance, and requires `provenance.origin`. An independent copy made for
+standalone publication uses version 9 without the project-only provenance
+envelope.
 
 A placed part instance also owns `designator_locked`, independently of its
 symbol definition and unit drawings. All placed units share that flag; unit
