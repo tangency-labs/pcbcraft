@@ -21,6 +21,7 @@ pub mod diff;
 pub mod drawing;
 pub mod drc;
 pub mod fabrication;
+pub mod fabrication_profile;
 pub mod fill;
 pub mod footprint_assets;
 pub(crate) mod footprint_delta;

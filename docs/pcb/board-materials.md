@@ -42,7 +42,9 @@ Saving a material only stages it in the form. Apply commits the entire board dra
 and Cancel discards it.
 No electrical value, supplier property or manufacturing qualification is inferred.
 Impedance calculations and manufacturing-profile/rule editors remain follow-up work.
-Portable manufacturer/process profiles are a separate planned resource; see
+Portable manufacturer/process profiles are a separate resource: the
+[fabrication profile document and codec](../formats/fabrication-profiles.md) exist, while
+attaching, adopting and pinning a profile on a board remain planned; see
 [project settings and fabrication profiles](../design/pcb-representation.md#project-settings-and-fabrication-profiles)
 for their import, pinning and update contract.
 
