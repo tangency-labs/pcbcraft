@@ -1782,7 +1782,9 @@ impl Session {
 }
 
 /// Track and via identities created by `pcb.add_tracks` or `pcb.add_via`, in creation order.
-/// Route segments follow the given path and layer-change vias follow their vertices.
+/// Route segments follow the given path and layer-change vias follow their vertices. Extra
+/// legs that submitted `replacements` split from shoved tracks are not route segments and are
+/// not listed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CreatedCopper {
     command: &'static str,
