@@ -155,10 +155,10 @@ fn brief(command: &Value) -> Value {
 }
 
 /// Mark a descriptor the session refuses with `"allowed": false`, the answer `execute` gives
-/// as `out_of_scope`, using the engine's own admission check. Admitted commands stay unchanged,
+/// as `out_of_scope`, using the backend's admission check. Admitted commands stay unchanged,
 /// as does every command when the backend attests no scope, as a live editor does not.
-fn mark_refused(command: &mut Value, scope: Option<SessionScope>) {
-    let refused = scope.zip(command["id"].as_str()).is_some_and(|(scope, id)| !scope.admits(id));
+fn mark_refused(command: &mut Value, backend: &dyn Backend) {
+    let refused = command["id"].as_str().is_some_and(|id| !backend.admits_command(id));
     if refused {
         command["allowed"] = Value::Bool(false);
     }
@@ -188,7 +188,7 @@ fn describe_command(backend: &mut dyn Backend, id: &str) -> Result<Value, Failur
         Some(command) => Ok(match backend.scope() {
             Some(scope) => {
                 let mut command = command.clone();
-                mark_refused(&mut command, Some(scope));
+                mark_refused(&mut command, backend);
                 let about = json!({"scope":scope.as_str()});
                 json!({
                     "content": [{"type":"text","text":command.to_string()}, {"type":"text","text":about.to_string()}],
@@ -217,17 +217,17 @@ fn screenshot(mut result: Value, warnings: Vec<Value>) -> Value {
     json!({"content": [{"type": "image", "data": data, "mimeType": mime}, {"type": "text", "text": result.to_string()}], "structuredContent": result})
 }
 
-/// Run `execute` on the backend. A screenshot becomes image content. Otherwise the first text
-/// part is the command's result. A warned success appends `{"warnings": [...]}` as a second
-/// text part and returns `{"result": ..., "warnings": [...]}` as the structured result, so a
-/// client that reads only `structuredContent` still sees the result (#860); a success without
-/// warnings is text only. A failure is a coded tool error.
+/// Run `execute` on the backend. A screenshot or headless 3D snapshot becomes image content.
+/// Otherwise the first text part is the command's result. A warned success appends
+/// `{"warnings": [...]}` as a second text part and returns `{"result": ..., "warnings": [...]}`
+/// as the structured result, so a client that reads only `structuredContent` still sees the
+/// result (#860); a success without warnings is text only. A failure is a coded tool error.
 fn execute(backend: &mut dyn Backend, args: &Value) -> Value {
     let mut request = json!({"command": args["command"], "params": args["params"], "inspect": args["inspect"]});
     if let Some(version) = args.get("version") {
         request["version"] = version.clone();
     }
-    let picture = args["command"] == "ui.screenshot";
+    let picture = matches!(args["command"].as_str(), Some("ui.screenshot" | "pcb.render_snapshot"));
     match backend.execute(request) {
         Ok((result, warnings)) if picture => screenshot(result, warnings),
         Ok((result, warnings)) if warnings.is_empty() => text(&result),
@@ -261,7 +261,7 @@ pub fn call_tool(backend: &mut dyn Backend, name: &str, args: &Value) -> Value {
                         .filter(keeps)
                         .map(|command| {
                             let mut command = if detail { command.clone() } else { brief(command) };
-                            mark_refused(&mut command, scope);
+                            mark_refused(&mut command, backend);
                             command
                         })
                         .filter(|command| !allowed_only || command["allowed"] != false)

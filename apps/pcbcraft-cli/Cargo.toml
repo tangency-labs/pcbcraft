@@ -11,7 +11,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-pcbcraft-board-3d = { path = "../../crates/board-3d" }
+pcbcraft-app = { workspace = true }
 pcbcraft-engine = { workspace = true }
 pcbcraft-mcp = { workspace = true }
 pcbcraft-storage = { workspace = true }

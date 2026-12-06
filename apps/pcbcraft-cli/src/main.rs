@@ -1,5 +1,6 @@
-//! PCBCraft without a window. `pcbcraft-cli mcp` serves MCP on stdin and stdout;
-//! `pcbcraft-cli snapshot` writes a PNG of a named 3D view.
+//! PCBCraft without a window. `pcbcraft-cli mcp` serves MCP on stdin and stdout (including
+//! headless 3D board snapshots via `pcb.render_snapshot`); `pcbcraft-cli snapshot` writes a PNG
+//! of a named 3D view.
 
 use std::{
     ffi::OsString,
@@ -9,11 +10,22 @@ use std::{
     process::ExitCode,
 };
 
-use pcbcraft_engine::{SessionScope, persistence::OLDEST_READABLE_PROJECT_FORMAT};
-use pcbcraft_mcp::{
-    Backend, Headless, Server,
-    live::{Remote, TOKEN_ENV},
+use pcbcraft_app::board_snapshot::{
+    self, DEFAULT_SIZE as SNAPSHOT_SIZE, MAX_SIDE, StandardView, Thickness, check_size, parse_view, render_board, view_name,
 };
+use pcbcraft_engine::{
+    SessionScope,
+    command_api::{self, COMMAND_API_VERSION},
+    error_codes::ErrorCode,
+    persistence::OLDEST_READABLE_PROJECT_FORMAT,
+};
+use pcbcraft_mcp::{
+    Backend, Failure, Headless, Server,
+    live::{Remote, TOKEN_ENV, check_reply_size},
+};
+use serde_json::{Value, json};
+
+const RENDER_SNAPSHOT_COMMAND: &str = "pcb.render_snapshot";
 
 const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FOLDER]
        pcbcraft-cli mcp --connect PORT [--token-file FILE] [--wait SECONDS]
@@ -32,7 +44,7 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         Also import footprints, routed copper, and the outline from the matching .kicad_pcb file.
        pcbcraft-cli snapshot PROJECT VIEW OUTPUT.png [--size WIDTHxHEIGHT]
                         Write a PNG of the board in a named 3D view: top, bottom, front, back,
-                        left, right or iso. The project is read without a lock and never changed.
+                        left, right, iso or isometric. The project is read without a lock and never changed.
                         Use a new output path outside the input project folder, if any.
                         The default size is 800x600.
        pcbcraft-cli --help, -h
@@ -81,7 +93,7 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             };
             let project = path.map(|path| load_project(path, scope)).transpose();
-            project.and_then(|project| serve(Box::new(Headless::with_scope(scope, project))))
+            project.and_then(|project| serve(Box::new(CliHeadless::new(Headless::with_scope(scope, project)))))
         }
         [flag] if flag == "--help" || flag == "-h" => {
             println!("{}", usage());
@@ -102,6 +114,163 @@ fn main() -> ExitCode {
             eprintln!("pcbcraft-cli: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Headless MCP backend that augments `Headless` with the read-only software 3D snapshot command
+/// (`pcb.render_snapshot`), keeping live `ui.screenshot` semantics untouched.
+struct CliHeadless {
+    inner: Headless,
+}
+
+impl CliHeadless {
+    fn new(inner: Headless) -> Self {
+        Self { inner }
+    }
+
+    fn render_snapshot_descriptor() -> Value {
+        json!({
+            "id": RENDER_SNAPSHOT_COMMAND,
+            "title": "Render 3D Board Snapshot",
+            "summary": "Render a deterministic headless 3D PNG snapshot of a board from a named view using the shared software rasterizer. Read-only; never changes the project.",
+            "params": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["view"],
+                "properties": {
+                    "view": {
+                        "type": "string",
+                        "enum": ["top", "bottom", "front", "back", "left", "right", "iso", "isometric"],
+                        "description": "Named camera orientation matching StandardView"
+                    },
+                    "board": {
+                        "type": "string",
+                        "description": "Board UUID when the project has multiple boards; defaults to the sole board"
+                    },
+                    "width": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_SIDE,
+                        "default": SNAPSHOT_SIZE[0],
+                        "description": "Snapshot width in pixels"
+                    },
+                    "height": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_SIDE,
+                        "default": SNAPSHOT_SIZE[1],
+                        "description": "Snapshot height in pixels"
+                    }
+                }
+            }
+        })
+    }
+
+    fn execute_render_snapshot(&self, request: &Value) -> Result<Value, Failure> {
+        if let Some(version) = request.get("version").filter(|version| !version.is_null()) {
+            command_api::check_version(RENDER_SNAPSHOT_COMMAND, version, COMMAND_API_VERSION).map_err(Failure::from)?;
+        }
+        let invalid = |message: String| Failure::new(ErrorCode::InvalidParams, message);
+        let params = match request.get("params") {
+            Some(Value::Object(map)) => map,
+            _ => return Err(invalid("`pcb.render_snapshot` requires a parameter object with `view`".into())),
+        };
+        for key in params.keys() {
+            if !matches!(key.as_str(), "view" | "board" | "width" | "height") {
+                return Err(invalid(format!("unknown parameter `{key}` for `{RENDER_SNAPSHOT_COMMAND}`")));
+            }
+        }
+        let view_str = params.get("view").and_then(Value::as_str).ok_or_else(|| invalid("missing or invalid `view`".into()))?;
+        let view = parse_view(view_str).ok_or_else(|| {
+            invalid(format!("unknown view `{view_str}`; expected top, bottom, front, back, left, right, iso or isometric"))
+        })?;
+        let parse_side = |key: &str, default: u32| -> Result<u32, Failure> {
+            match params.get(key) {
+                None | Some(Value::Null) => Ok(default),
+                Some(value) => value
+                    .as_u64()
+                    .and_then(|side| u32::try_from(side).ok())
+                    .ok_or_else(|| invalid(format!("`{key}` must be an integer between 1 and {MAX_SIDE}"))),
+            }
+        };
+        let size = [parse_side("width", SNAPSHOT_SIZE[0])?, parse_side("height", SNAPSHOT_SIZE[1])?];
+        check_size(size).map_err(invalid)?;
+
+        let project = self.inner.project().ok_or_else(|| Failure::new(ErrorCode::Unavailable, "no project is open"))?;
+        let target = match params.get("board") {
+            None | Some(Value::Null) => project.resolve_board(None).map_err(Failure::from)?,
+            Some(value) => {
+                let id = value.as_str().ok_or_else(|| invalid("`board` must be a board UUID string".into()))?;
+                project.resolve_board(Some(id)).map_err(Failure::from)?
+            }
+        };
+        let board = project
+            .board_view(target)
+            .ok_or_else(|| Failure::new(ErrorCode::NotFound, "the addressed board is unavailable"))?;
+        let snapshot = render_board(board, view, size).map_err(|message| Failure::new(ErrorCode::Unavailable, message))?;
+        let png_base64 = snapshot.image.to_png_base64().map_err(|message| Failure::new(ErrorCode::Unavailable, message))?;
+        let reply = json!({
+            "view": view_name(view),
+            "board": target.board,
+            "width": snapshot.image.width(),
+            "height": snapshot.image.height(),
+            "thickness_nm": snapshot.thickness.nm(),
+            "nominal_thickness": snapshot.thickness == Thickness::NominalFallback,
+            "mime_type": "image/png",
+            "png_base64": png_base64,
+        });
+        check_reply_size(&reply).map_err(|_| {
+            Failure::new(
+                ErrorCode::CapExceeded,
+                format!("The {}×{} snapshot exceeds the MCP reply limit; ask for a smaller size", size[0], size[1]),
+            )
+        })?;
+        Ok(reply)
+    }
+
+    fn append_descriptor(mut commands: Value) -> Value {
+        if let Some(list) = commands.as_array_mut() {
+            list.push(Self::render_snapshot_descriptor());
+        }
+        commands
+    }
+}
+
+impl Backend for CliHeadless {
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, Failure> {
+        match method {
+            "engine.commands" => self.inner.call(method, params).map(Self::append_descriptor),
+            "engine.execute" if params["command"] == RENDER_SNAPSHOT_COMMAND => self.execute_render_snapshot(&params),
+            _ => self.inner.call(method, params),
+        }
+    }
+
+    fn has_live_editor(&self) -> bool {
+        self.inner.has_live_editor()
+    }
+
+    fn scope(&self) -> Option<SessionScope> {
+        self.inner.scope()
+    }
+
+    fn admits_command(&self, id: &str) -> bool {
+        id == RENDER_SNAPSHOT_COMMAND || self.inner.admits_command(id)
+    }
+
+    fn describe(&self) -> String {
+        self.inner.describe()
+    }
+
+    fn command_catalog(&mut self) -> Result<(Value, Value), Failure> {
+        let (commands, metadata) = self.inner.command_catalog()?;
+        Ok((Self::append_descriptor(commands), metadata))
+    }
+
+    fn execute(&mut self, request: Value) -> Result<(Value, Vec<Value>), Failure> {
+        if request["command"] == RENDER_SNAPSHOT_COMMAND {
+            return self.execute_render_snapshot(&request).map(|reply| (reply, Vec::new()));
+        }
+        self.inner.execute(request)
     }
 }
 
@@ -174,12 +343,9 @@ fn connect_editor(port: &std::ffi::OsStr, token_file: Option<&Path>) -> Result<R
     }
 }
 
-/// The default snapshot size in pixels.
-const SNAPSHOT_SIZE: [u32; 2] = [800, 600];
-
 /// The named view and an optional `--size WIDTHxHEIGHT`; `None` for anything else.
-fn snapshot_options(view: &std::ffi::OsStr, options: &[OsString]) -> Option<(pcbcraft_board_3d::NamedView, [u32; 2])> {
-    let view = pcbcraft_board_3d::NamedView::from_name(view.to_str()?)?;
+fn snapshot_options(view: &std::ffi::OsStr, options: &[OsString]) -> Option<(StandardView, [u32; 2])> {
+    let view = parse_view(view.to_str()?)?;
     match options {
         [] => Some((view, SNAPSHOT_SIZE)),
         [flag, size] if flag == "--size" => {
@@ -192,8 +358,8 @@ fn snapshot_options(view: &std::ffi::OsStr, options: &[OsString]) -> Option<(pcb
 
 /// Render the project's board from a no-lock preview and create a new output file without
 /// changing the archive or adding files to the input's split project folder.
-fn write_snapshot(project: &Path, view: pcbcraft_board_3d::NamedView, size: [u32; 2], output: &Path) -> Result<(), String> {
-    pcbcraft_board_3d::render::check_size(size).map_err(|error| error.to_string())?;
+fn write_snapshot(project: &Path, view: StandardView, size: [u32; 2], output: &Path) -> Result<(), String> {
+    check_size(size)?;
     if pcbcraft_storage::output_filename(output).is_none() {
         return Err("snapshot output must have an ordinary filename".to_owned());
     }
@@ -206,8 +372,8 @@ fn write_snapshot(project: &Path, view: pcbcraft_board_3d::NamedView, size: [u32
         .map_err(|error| format!("could not select {}: {error}", output.display()))?;
     let target = opened.board_target().ok_or("the project has no addressed board")?;
     let board = opened.board_view(target).ok_or("the project has no addressed board")?;
-    let scene = pcbcraft_board_3d::Scene::board(board).map_err(|error| error.to_string())?;
-    let png = pcbcraft_board_3d::snapshot(&scene, view, size).and_then(|image| image.to_png()).map_err(|error| error.to_string())?;
+    let snapshot = render_board(board, view, size)?;
+    let png = snapshot.image.to_png()?;
     let mut file = match destination {
         Some(bound) => bound.create_new(),
         None => fs::File::create_new(output),
@@ -217,8 +383,8 @@ fn write_snapshot(project: &Path, view: pcbcraft_board_3d::NamedView, size: [u32
         _ => format!("could not create {}: {error}", output.display()),
     })?;
     file.write_all(&png).map_err(|error| format!("could not write {}: {error}", output.display()))?;
-    let nominal = if scene.thickness() == pcbcraft_board_3d::Thickness::NominalFallback { " (thickness nominal)" } else { "" };
-    println!("{} view written to {}{nominal}", view.name(), output.display());
+    let nominal = if snapshot.thickness == Thickness::NominalFallback { " (thickness nominal)" } else { "" };
+    println!("{} view written to {}{nominal}", board_snapshot::view_slug(view), output.display());
     Ok(())
 }
 
@@ -254,9 +420,9 @@ mod tests {
     /// A snapshot takes a named view and an optional size, and refuses anything else.
     #[test]
     fn snapshot_takes_a_named_view_and_an_optional_size() {
-        use pcbcraft_board_3d::NamedView;
-        assert_eq!(snapshot_options("iso".as_ref(), &[]), Some((NamedView::Iso, SNAPSHOT_SIZE)));
-        assert_eq!(snapshot_options("top".as_ref(), &options(&["--size", "320x200"])), Some((NamedView::Top, [320, 200])));
+        assert_eq!(snapshot_options("iso".as_ref(), &[]), Some((StandardView::Iso, SNAPSHOT_SIZE)));
+        assert_eq!(snapshot_options("isometric".as_ref(), &[]), Some((StandardView::Iso, SNAPSHOT_SIZE)));
+        assert_eq!(snapshot_options("top".as_ref(), &options(&["--size", "320x200"])), Some((StandardView::Top, [320, 200])));
         let bad: [(&str, &[&str]); 6] =
             [("Top", &[]), ("section", &[]), ("top", &["--size"]), ("top", &["--size", "320"]), ("top", &["--size", "ax2"]), ("top", &["-s", "2x2"])];
         for (view, flags) in bad {

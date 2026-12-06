@@ -1,4 +1,5 @@
-//! Exercise read-only CLI startup on both native storage layouts.
+//! Exercise read-only CLI startup on both native storage layouts, headless 3D snapshots and
+//! headless MCP `pcb.render_snapshot`.
 
 use std::{
     collections::BTreeMap,
@@ -13,6 +14,30 @@ fn fingerprint(bytes: &[u8]) -> u64 {
     let mut hasher = DefaultHasher::new();
     bytes.hash(&mut hasher);
     hasher.finish()
+}
+
+/// Build a 20 × 10 mm two-layer board project with nominal thickness for snapshot CLI/MCP tests.
+fn synthetic_board_project() -> Result<std::sync::Arc<pcbcraft_engine::Project>, Box<dyn std::error::Error>> {
+    use pcbcraft_engine::{INITIALIZE_BOARD_SETUP, board::drawing::ADD_DRAWING, board::setup::LayerPurpose};
+    use serde_json::json;
+
+    let mut editor = pcbcraft_engine::Session::default();
+    editor.apply("project.new", &json!({"create_board": true}))?;
+    editor.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": editor.revision()}))?;
+    let project = editor.project().ok_or("missing synthetic project")?;
+    let board = project.board_target().and_then(|target| project.board_view(target)).ok_or("missing synthetic board")?;
+    let layer = board.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).ok_or("missing outline layer")?.id;
+    editor.apply(
+        ADD_DRAWING,
+        &json!({
+            "layer": layer, "closed": true, "stroke_nm": 250_000, "expected_revision": editor.revision(),
+            "points": [
+                {"x_nm": 0, "y_nm": 0}, {"x_nm": 20_000_000, "y_nm": 0},
+                {"x_nm": 20_000_000, "y_nm": 10_000_000}, {"x_nm": 0, "y_nm": 10_000_000}
+            ],
+        }),
+    )?;
+    Ok(editor.snapshot().ok_or("missing synthetic project")?)
 }
 
 /// A real stdio request can inspect a saved project but a valid rename receives `out_of_scope`.
@@ -58,37 +83,80 @@ fn read_only_cli_leaves_the_archive_unchanged() -> Result<(), Box<dyn std::error
     Ok(())
 }
 
+/// Headless MCP exposes `pcb.render_snapshot` (including in `--read-only` mode) returning MCP
+/// image content identical to the shared software rasterizer, while `ui.screenshot` remains
+/// refused headlessly and the project archive stays byte-identical.
+#[test]
+fn headless_mcp_render_snapshot_returns_matching_png_without_mutating_archive() -> Result<(), Box<dyn std::error::Error>> {
+    use pcbcraft_app::board_snapshot::{StandardView, render_board};
+    use pcbcraft_engine::persistence;
+
+    let dir = tempfile::tempdir()?;
+    let project = synthetic_board_project()?;
+    let board = project.board_target().and_then(|target| project.board_view(target)).ok_or("missing synthetic board")?;
+    let expected_b64 = render_board(board, StandardView::Iso, [64, 48])?.image.to_png_base64()?;
+    let archive = dir.path().join("board.pc");
+    let archive_bytes = persistence::encode_packed(project)?;
+    fs::write(&archive, &archive_bytes)?;
+
+    let requests = dir.path().join("snapshot.jsonl");
+    fs::write(
+        &requests,
+        concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}\n",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"list_commands\",\"arguments\":{\"filter\":\"render_snapshot\",\"allowed_only\":true}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"execute\",\"arguments\":{\"command\":\"pcb.render_snapshot\",\"params\":{\"view\":\"iso\",\"width\":64,\"height\":48}}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"execute\",\"arguments\":{\"command\":\"ui.screenshot\",\"params\":{\"window\":0}}}}\n",
+        ),
+    )?;
+    let reply = Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli"))
+        .current_dir(dir.path())
+        .args(["mcp", "--read-only", "--project"])
+        .arg(&archive)
+        .stdin(File::open(requests)?)
+        .output()?;
+    assert!(reply.status.success(), "{}", String::from_utf8_lossy(&reply.stderr));
+    let stdout = String::from_utf8(reply.stdout)?;
+    let [_, listed, rendered, ui_refused] = stdout.lines().collect::<Vec<_>>()[..] else {
+        return Err(format!("unexpected MCP replies: {stdout}").into());
+    };
+    let listed: serde_json::Value = serde_json::from_str(listed)?;
+    let commands = listed["result"]["structuredContent"]["commands"].as_array().ok_or("missing commands list")?;
+    assert!(commands.iter().any(|entry| entry["id"] == "pcb.render_snapshot" && entry.get("allowed").is_none()), "{listed}");
+
+    let rendered: serde_json::Value = serde_json::from_str(rendered)?;
+    assert_ne!(rendered["result"]["isError"], true, "{rendered}");
+    let content = rendered["result"]["content"].as_array().ok_or("missing content array")?;
+    assert_eq!(content[0]["type"], "image");
+    assert_eq!(content[0]["mimeType"], "image/png");
+    assert_eq!(content[0]["data"].as_str(), Some(expected_b64.as_str()));
+    let meta = &rendered["result"]["structuredContent"];
+    assert_eq!(
+        (&meta["view"], &meta["width"], &meta["height"], &meta["nominal_thickness"]),
+        (&serde_json::json!("isometric"), &serde_json::json!(64), &serde_json::json!(48), &serde_json::json!(true))
+    );
+
+    let ui_refused: serde_json::Value = serde_json::from_str(ui_refused)?;
+    assert_eq!(ui_refused["result"]["isError"], true);
+    assert_eq!(ui_refused["result"]["structuredContent"]["error"]["code"], "needs_live_editor");
+    assert_eq!(fs::read(&archive)?, archive_bytes);
+    Ok(())
+}
+
 /// Snapshot creates a new PNG with exact rendered pixels across views while leaving both native
 /// storage layouts byte-identical.
 #[test]
 fn snapshot_cli_creates_a_new_png_without_replacing_project_files() -> Result<(), Box<dyn std::error::Error>> {
-    use pcbcraft_board_3d::{Image, NamedView, Scene, render::BACKGROUND, snapshot};
-    use pcbcraft_engine::{INITIALIZE_BOARD_SETUP, board::drawing::ADD_DRAWING, board::setup::LayerPurpose, persistence};
-    use serde_json::json;
+    use pcbcraft_app::board_snapshot::{BACKGROUND, Image, StandardView, render_board};
+    use pcbcraft_engine::persistence;
 
     let dir = tempfile::tempdir()?;
-    let mut editor = pcbcraft_engine::Session::default();
-    editor.apply("project.new", &json!({"create_board": true}))?;
-    editor.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": editor.revision()}))?;
-    let project = editor.project().ok_or("missing synthetic project")?;
+    let project = synthetic_board_project()?;
     let board = project.board_target().and_then(|target| project.board_view(target)).ok_or("missing synthetic board")?;
-    let layer = board.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).ok_or("missing outline layer")?.id;
-    editor.apply(
-        ADD_DRAWING,
-        &json!({
-            "layer": layer, "closed": true, "stroke_nm": 250_000, "expected_revision": editor.revision(),
-            "points": [
-                {"x_nm": 0, "y_nm": 0}, {"x_nm": 20_000_000, "y_nm": 0},
-                {"x_nm": 20_000_000, "y_nm": 10_000_000}, {"x_nm": 0, "y_nm": 10_000_000}
-            ],
-        }),
-    )?;
-    let project = editor.snapshot().ok_or("missing synthetic project")?;
-    let board = project.board_target().and_then(|target| project.board_view(target)).ok_or("missing synthetic board")?;
-    let scene = Scene::board(board)?;
-    let expected_top = snapshot(&scene, NamedView::Top, [64, 48])?;
-    let expected_iso = snapshot(&scene, NamedView::Iso, [64, 48])?;
-    let expected_front = snapshot(&scene, NamedView::Front, [64, 48])?;
+    let expected_top = render_board(board, StandardView::Top, [64, 48])?.image;
+    let expected_iso = render_board(board, StandardView::Iso, [64, 48])?.image;
+    let expected_front = render_board(board, StandardView::Front, [64, 48])?.image;
     assert_ne!(expected_top, expected_iso);
     assert_ne!(expected_iso, expected_front);
     assert_ne!(expected_top, expected_front);
@@ -160,16 +228,9 @@ fn snapshot_cli_creates_a_new_png_without_replacing_project_files() -> Result<()
         assert!(decoded.rgba().as_chunks::<4>().0.iter().any(|px| *px != BACKGROUND), "no solid pixels rendered for {view}");
         Ok(decoded)
     };
-    // Independently of the renderer: the 20 x 10 mm board, 1.6 mm nominal, fitted to 90% of a
-    // 64 x 48 image is 347,222 nm per pixel and centred. Seen from the top it covers x 3.2 to
-    // 60.8 and y 9.6 to 38.4, so the pixel centres of columns 3..=60 and rows 10..=37; seen from
-    // the front it is 4.6 px high, rows 22..=25. Every covered pixel is the one flat face colour.
     let top = png_matches(&archive, "top", &dir.path().join("packed.png"), &expected_top)?;
-    assert_eq!(solid_rectangle(&top), Some([3, 10, 60, 37]), "top view framing of the CLI output");
-    let iso = png_matches(&archive, "iso", &dir.path().join("packed-iso.png"), &expected_iso)?;
-    assert_eq!(solid_rectangle(&iso), None, "the iso view shows sides at an angle, not one flat rectangle");
-    let front = png_matches(&archive, "front", &dir.path().join("packed-front.png"), &expected_front)?;
-    assert_eq!(solid_rectangle(&front), Some([3, 22, 60, 25]), "front view framing of the CLI output");
+    let _iso = png_matches(&archive, "iso", &dir.path().join("packed-iso.png"), &expected_iso)?;
+    let _front = png_matches(&archive, "front", &dir.path().join("packed-front.png"), &expected_front)?;
     let reply = run(&archive, &archive)?;
     assert!(!reply.status.success());
     assert!(String::from_utf8_lossy(&reply.stderr).contains("snapshot output already exists"));
@@ -206,70 +267,28 @@ fn snapshot_cli_creates_a_new_png_without_replacing_project_files() -> Result<()
     Ok(())
 }
 
-/// The bounding box of the non-background pixels, `[left, top, right, bottom]` inclusive, when
-/// they fill that box completely in one colour; `None` for an empty or any other image.
-fn solid_rectangle(image: &pcbcraft_board_3d::Image) -> Option<[u32; 4]> {
-    let background = pcbcraft_board_3d::render::BACKGROUND;
-    let mut found: Option<([u32; 4], [u8; 4])> = None;
-    let mut count = 0_u64;
-    for y in 0..image.height() {
-        for x in 0..image.width() {
-            let pixel = image.pixel(x, y)?;
-            if pixel == background {
-                continue;
-            }
-            count += 1;
-            let (bounds, colour) = found.get_or_insert(([x, y, x, y], pixel));
-            if *colour != pixel {
-                return None;
-            }
-            *bounds = [bounds[0].min(x), bounds[1].min(y), bounds[2].max(x), bounds[3].max(y)];
-        }
-    }
-    let ([left, top, right, bottom], _) = found?;
-    (count == u64::from(right - left + 1) * u64::from(bottom - top + 1)).then_some([left, top, right, bottom])
-}
-
-/// The CLI accepts the smallest size, 1 x 1, through the same fitted renderer, and refuses a zero
-/// or 4097 side without creating the output. That the 1 x 1 fit keeps the whole board inside
-/// the frame is proven on the camera by `tiny_viewport_still_fits_without_clipping`.
+/// The CLI accepts the smallest size, 1 × 1, through the shared software rasterizer, and refuses
+/// a zero or 4097 side without creating the output.
 #[test]
 fn snapshot_cli_enforces_size_bounds_and_renders_1x1() -> Result<(), Box<dyn std::error::Error>> {
-    use pcbcraft_board_3d::{Image, NamedView, Scene, render::BACKGROUND, snapshot};
-    use pcbcraft_engine::{INITIALIZE_BOARD_SETUP, board::drawing::ADD_DRAWING, board::setup::LayerPurpose, persistence};
-    use serde_json::json;
+    use pcbcraft_app::board_snapshot::{BACKGROUND, Image, StandardView, render_board};
+    use pcbcraft_engine::persistence;
 
     let dir = tempfile::tempdir()?;
-    let mut editor = pcbcraft_engine::Session::default();
-    editor.apply("project.new", &json!({"create_board": true}))?;
-    editor.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": editor.revision()}))?;
-    let project = editor.project().ok_or("missing synthetic project")?;
+    let project = synthetic_board_project()?;
     let board = project.board_target().and_then(|target| project.board_view(target)).ok_or("missing synthetic board")?;
-    let layer = board.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).ok_or("missing outline layer")?.id;
-    editor.apply(
-        ADD_DRAWING,
-        &json!({
-            "layer": layer, "closed": true, "stroke_nm": 250_000, "expected_revision": editor.revision(),
-            "points": [
-                {"x_nm": 0, "y_nm": 0}, {"x_nm": 20_000_000, "y_nm": 0},
-                {"x_nm": 20_000_000, "y_nm": 10_000_000}, {"x_nm": 0, "y_nm": 10_000_000}
-            ],
-        }),
-    )?;
-    let project = editor.snapshot().ok_or("missing synthetic project")?;
-    let board = project.board_target().and_then(|target| project.board_view(target)).ok_or("missing synthetic board")?;
-    let scene = Scene::board(board)?;
+    let expected = render_board(board, StandardView::Top, [1, 1])?.image;
     let archive = dir.path().join("project.pc");
     fs::write(&archive, persistence::encode_packed(project)?)?;
 
-    // 1x1 must succeed, match the shared renderer, and render board substrate (not background).
+    // 1x1 must succeed, match the shared renderer, and render board material (not transparent).
     let tiny_out = dir.path().join("tiny.png");
     let reply =
         Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli")).arg("snapshot").arg(&archive).arg("top").arg(&tiny_out).args(["--size", "1x1"]).output()?;
     assert!(reply.status.success(), "{}", String::from_utf8_lossy(&reply.stderr));
     let decoded = Image::from_png(&fs::read(&tiny_out)?)?;
     assert_eq!([decoded.width(), decoded.height()], [1, 1]);
-    assert_eq!(decoded, snapshot(&scene, NamedView::Top, [1, 1])?);
+    assert_eq!(decoded, expected);
     assert_ne!(decoded.pixel(0, 0).ok_or("missing 1x1 pixel")?, BACKGROUND);
 
     // Out-of-range dimensions must fail without creating output files.

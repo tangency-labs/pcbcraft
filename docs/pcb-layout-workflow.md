@@ -151,10 +151,13 @@ PCB Layout to watch outline and hole changes as you edit or undo. The left
 
 [![The 3D renderer showing the LED flasher with the Browser on the left and Layers and Visibility filters below the compass.](book/images/board-3d.png)](book/images/board-3d.png)
 
-Drag to orbit, middle-drag to pan, and scroll to zoom. Use the compass to look
-along a board axis or return to the isometric view. **Fit** frames the board in
-the current orientation, above the navigation bar at the bottom of the view,
-whose **Zoom out**, **Zoom in** and **Fit** buttons act on this view only.
+Drag to orbit, middle-drag to pan, and scroll to zoom. Use the compass or the
+number keys (`1` Top, `2` Bottom, `3` Front, `4` Back, `5` Left, `6` Right, `0`
+Isometric) to look along a board axis or return to the isometric view. **Fit**
+(`F`) frames the board in the current orientation, above the navigation bar at
+the bottom of the view, whose **Zoom out**, **Zoom in** and **Fit** buttons act
+on this view only. See [3D board views and headless snapshots](pcb/board-3d-view.md)
+for CLI and headless MCP snapshot usage.
 
 **Ray tracing** toggles live GPU path tracing. Orbit, pan, zoom and Fit work
 in both modes. The raster preview follows the camera during navigation.

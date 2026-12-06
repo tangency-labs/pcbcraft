@@ -215,17 +215,16 @@
 
 ### Available
 
-- [`pcbcraft-board-3d`](../pcb/board-3d-view.md) provides a renderer-neutral substrate solid scene,
-  orthographic camera (orbit, pan, zoom and seven named views: `top`, `bottom`, `front`, `back`,
-  `left`, `right`, `iso`) and deterministic software PNG renderer.
-- `pcbcraft-cli snapshot` opens a project read-only without a lock and writes a deterministic PNG
-  of a named view; undeclared board thickness is labelled nominal.
+- The desktop 3D render workspace supports named-view and fit keyboard shortcuts (`1`–`6` for
+  `top`, `bottom`, `front`, `back`, `left`, `right`; `0` for `isometric`; `F` for `fit`) matching
+  `StandardView`.
+- `pcbcraft-cli snapshot` and headless MCP `pcb.render_snapshot` reuse the shared 3D render
+  workspace scene and CPU software rasterizer to produce deterministic PNG snapshots of named views
+  without a window or lock; undeclared board thickness is labelled nominal.
 
 ### Remaining scope
 
-- In `pcbcraft-board-3d` and `pcbcraft-cli snapshot`: part bodies, copper, silkscreen and mask
-  layers (the desktop 3D render workspace handles interactive viewport rendering separately),
-  picking, measuring and sectioning, live MCP view commands, and CLI STEP export
+- Part bodies, picking, measuring and sectioning, and CLI STEP export
   (`pcbcraft-board-solid` already provides library STEP assembly export)
   ([#86](https://github.com/tangency-labs/pcbcraft/issues/86)).
 
