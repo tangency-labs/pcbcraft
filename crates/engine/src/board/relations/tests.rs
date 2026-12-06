@@ -1797,6 +1797,10 @@ fn a_eco_compat_exact_base_command_contracts() {
                     assert_eq!(item.remove(field), Some(json!({})), "{field}");
                 }
             }
+            board::track::ADD_TRACKS => {
+                assert!(props.remove("remove_loops").is_some());
+                assert!(props.remove("dry_run").is_some());
+            }
             _ => {}
         }
         assert_eq!(prior, &now, "native command contract drift: {name}");

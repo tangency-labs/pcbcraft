@@ -197,6 +197,21 @@ that holds a relation's footprint is shorted, the merge is refused with
 lost reference would be refused with `remap_required` or `would_lose` and
 `details.rows`.
 
+`pcb.add_tracks` also accepts optional `remove_loops` and `dry_run` booleans.
+When `remove_loops` is true, routing a new path that closes a cycle with existing
+copper on the same island removes the redundant old segments (and redundant
+internal vias) in the same undo step while keeping pad connectivity and copper
+outside the cycle unchanged. A ring that already had two old paths before the
+route keeps both and is not listed as kept. Old paths wider than the new route are kept and
+listed in `kept_narrower`. Locked copper and vias with an explicit net assignment
+or a test-point mark protect the old path and are listed in `kept_locked`.
+When `remove_loops` or `dry_run` is true, the response is `revision` plus
+`loop_removal` (`board`, `added_tracks`, `added_vias`, `removed_tracks`,
+`removed_vias`, `kept_narrower`, `kept_locked`, `changed`, `dry_run`). With
+`dry_run` true, revision and history stay unchanged. `remove_loops` and `dry_run`
+are refused with `replacements` or `via_moves`, because loop removal would treat
+the copper the same command displaces as old copper.
+
 `pcb.add_via` places one standalone through via from `at`, with optional `via_diameter_nm` and
 `via_drill_nm`, in one undo step, refusing a second via at the same position, a pad
 that would join two nets, or a via inside a footprint rule area that forbids vias. `pcb.move_tracks` moves `tracks` and/or `vias` by `dx_nm` and

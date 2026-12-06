@@ -76,6 +76,10 @@
   rotations, flips and alignments carry attached track ends and refuse new shorts.
 - Modify › Merge Tracks and `pcb.merge_tracks` merge collinear and stacked duplicate segments with
   free shared ends in one undo step.
+- Loop removal after re-route in the same undo step: `pcb.add_tracks` with `remove_loops` and
+  optional `dry_run` keeps and reports wider old paths, paths with locked copper, and paths
+  with internal vias that have an explicit net assignment or a test-point mark. The flags
+  cannot be used with `replacements` or `via_moves`.
 - Inspect › DRC and `pcb.check_design` check shorts (including direct pad and via-mediated contact),
   clearance to resolved pad contours, width, annular ring, unrouted connections, board edges and
   courtyard overlap. Findings appear in the results card, canvas and status.
