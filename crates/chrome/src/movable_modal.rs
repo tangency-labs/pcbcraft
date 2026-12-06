@@ -91,7 +91,9 @@ pub(crate) fn show<T>(ctx: &Context, id: Id, frame: Frame, content: impl FnOnce(
                 let (before, offset) = layout(viewport, size, placement.offset);
                 // Registered before the content, so the header's own controls stay on top of it.
                 let band = Rect::from_min_size(before.min, vec2(size.x, kit::header_height().min(size.y)));
-                let title = ui.interact(band, key.with("title"), Sense::drag());
+                // Not focusable: the band and the outside strips are pointer targets only, so
+                // Tab never stops on an invisible widget and they add no focus nodes.
+                let title = ui.interact(band, key.with("title"), Sense::DRAG);
                 if ui.input(|input| input.pointer.primary_pressed()) {
                     let layer = ui.layer_id();
                     placement.blocked = ctx.viewport(|state| {
@@ -121,7 +123,7 @@ pub(crate) fn show<T>(ctx: &Context, id: Id, frame: Frame, content: impl FnOnce(
         let bounds = viewport.union(card);
         ui.expand_to_include_rect(bounds);
         for (index, strip) in outside_strips(bounds, card).enumerate() {
-            let response = ui.interact(strip, key.with(("outside", index)), Sense::click());
+            let response = ui.interact(strip, key.with(("outside", index)), Sense::CLICK);
             if response.clicked() {
                 outside_click = Some(response);
             }
@@ -185,6 +187,7 @@ mod tests {
     /// What one pass of the test dialog reports.
     struct Pass {
         field: Rect,
+        field_id: Id,
         card: Rect,
         close: Option<egui::Pos2>,
         action: crate::catalog::FormAction,
@@ -194,19 +197,21 @@ mod tests {
     fn pass(ctx: &Context, size: Vec2, events: Vec<egui::Event>) -> Pass {
         let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)), events, ..Default::default() };
         let mut field = Rect::NOTHING;
+        let mut field_id = Id::NULL;
         let mut action = None;
         let mut close = None;
         let mut output = ctx.run_ui(input, |ui| {
             crate::begin_frame();
             let mut text = String::from("value");
             action = Some(crate::catalog::property_form(ui.ctx(), "movable_modal_test", "Movable", 360.0, "OK", |ui| {
-                field = ui.text_edit_singleline(&mut text).rect;
+                let response = ui.text_edit_singleline(&mut text);
+                (field, field_id) = (response.rect, response.id);
             }));
             close = solidcraft_ui_registry::handle_at("dialog:close");
         });
         output.textures_delta.clear();
         let card = card_rect(ctx, Id::unique("movable_modal_test")).unwrap_or(Rect::NOTHING);
-        Pass { field, card, close, action: action.expect("dialog shown") }
+        Pass { field, field_id, card, close, action: action.expect("dialog shown") }
     }
 
     /// Press at `from`, move to `to` in steps and release there.
@@ -267,5 +272,29 @@ mod tests {
         // The dialog sits at the bottom-right; a click up and to its left lands outside the card.
         let outside = click(&ctx, vec2(600.0, 500.0), pos2(narrow.card.left() - 40.0, narrow.card.top() - 40.0).max(pos2(2.0, 2.0)));
         assert!(outside.action.close, "a click beside the moved dialog dismisses it");
+    }
+
+    /// Tab moves through the dialog's own controls only: the title band and the click strips
+    /// around the card take pointer input but never keyboard focus.
+    #[test]
+    fn tab_never_focuses_the_title_band_or_outside_strips() {
+        crate::install_text();
+        let ctx = Context::default();
+        let size = vec2(1000.0, 700.0);
+        for _ in 0..3 {
+            pass(&ctx, size, Vec::new());
+        }
+        let key = Id::unique("movable_modal_test").with("movable_modal");
+        let hidden: Vec<Id> = std::iter::once(key.with("title")).chain((0..4_usize).map(|index| key.with(("outside", index)))).collect();
+        let tab = || egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        let mut visited = Vec::new();
+        let mut field_id = Id::NULL;
+        for _ in 0..12 {
+            field_id = pass(&ctx, size, vec![tab()]).field_id;
+            pass(&ctx, size, Vec::new());
+            visited.extend(ctx.memory(|memory| memory.focused()));
+        }
+        assert!(visited.contains(&field_id), "Tab reaches the dialog's field: {visited:?}");
+        assert!(visited.iter().all(|id| !hidden.contains(id)), "Tab stopped on an invisible dialog target: {visited:?}");
     }
 }
