@@ -76,6 +76,7 @@ pcbcraft-storage = { workspace = true }
 rustix = { version = "=1.1.6", features = ["fs"] }
 
 [dev-dependencies]
+pcbcraft-engine = { workspace = true, features = ["copper-test-diagnostics"] }
 winit = { version = "=0.30.13", default-features = false, features = ["wayland", "rwh_06"] }
 egui_kittest = { workspace = true, features = ["eframe"] }
 
