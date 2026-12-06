@@ -707,7 +707,10 @@ mod tests {
             .filter_map(|clipped| match &clipped.shape {
                 egui::Shape::LineSegment { stroke, .. } => Some(stroke.color),
                 egui::Shape::Rect(rect) => Some(rect.stroke.color),
-                egui::Shape::Path(path) => Some(path.stroke.color),
+                egui::Shape::Path(path) => match path.stroke.color {
+                    egui::epaint::ColorMode::Solid(color) => Some(color),
+                    egui::epaint::ColorMode::UV(_) => None,
+                },
                 _ => None,
             })
             .collect();
