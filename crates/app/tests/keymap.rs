@@ -43,13 +43,14 @@ fn new_harness(app: PcbApp) -> Harness<'static, PcbApp> {
 }
 
 fn enter_new_schematic(h: &mut Harness<'_, PcbApp>) {
+    click(h, "Home");
     click(h, "New Schematic");
     h.get_by_label("Schematic canvas");
 }
 
 fn enter_new_board(h: &mut Harness<'_, PcbApp>) {
+    click(h, "Home");
     click(h, "New PCB");
-    // New PCB creates a board directly or lands in the PCB workspace; ensure the canvas is active.
     h.get_by_label("PCB canvas");
 }
 
