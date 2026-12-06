@@ -12,6 +12,8 @@ use crate::{
     },
 };
 
+mod changes;
+pub use changes::{WireChanges, WirePiece, WireSplit, wire_changes};
 pub mod cleanup;
 mod heal;
 pub use heal::normalized_path;
