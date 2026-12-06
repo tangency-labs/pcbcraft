@@ -721,6 +721,7 @@ fn pours_leave_drills_and_other_layers_unchanged() {
 /// SHA-256 of every output of `plain_board()` exported by upstream main af0c6376, before pours,
 /// updated for #613: silkscreen strokes are written as continuous polylines. That drops repeated
 /// moves from `Silkscreen_Top.gbr` but draws the same 261 strokes with the same apertures.
+/// The baseline files declare generator version 0.1.0.
 const MAIN_PLAIN_BOARD_SHA256: &str = "40104b0884b2824f419b97a57d4a20b23db7478e8d4d68657f2012a04eb7e63b";
 
 /// The standard routed fixture with its rectangular outline and no zones or tracks.
@@ -730,14 +731,19 @@ fn plain_board() -> Session {
     s
 }
 
-/// A board without zones exports byte for byte as upstream main did.
+/// A board without zones exports the same names and bytes after normalizing the generator version.
 #[test]
 fn boards_without_zones_export_exactly_as_before() {
+    let version = env!("CARGO_PKG_VERSION");
+    let gerber_version = format!("%TF.GenerationSoftware,PCBcraft,PCBcraft,{version}*%\n");
+    let drill_version = format!("; #@! TF.GenerationSoftware,PCBcraft,PCBcraft,{version}\n");
     let mut hasher = Sha256::new();
     for output in view(&plain_board()).fabrication_outputs().unwrap() {
+        let contents = output.contents.replacen(&gerber_version, "%TF.GenerationSoftware,PCBcraft,PCBcraft,0.1.0*%\n", 1);
+        let contents = contents.replacen(&drill_version, "; #@! TF.GenerationSoftware,PCBcraft,PCBcraft,0.1.0\n", 1);
         hasher.update(output.name.as_bytes());
         hasher.update([0]);
-        hasher.update(output.contents.as_bytes());
+        hasher.update(contents.as_bytes());
         hasher.update([0]);
     }
     assert_eq!(format!("{:x}", hasher.finalize()), MAIN_PLAIN_BOARD_SHA256);
