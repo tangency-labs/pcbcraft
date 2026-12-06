@@ -110,10 +110,11 @@ It returns the board address, source revision and matched native object UUIDs
 without changing selection, saved bytes, revision or undo. A track or circular
 arc occupies one copper layer; a through via matches each copper layer and
 appears at most once per result. After parsing and binding, a board with via
-teardrops or unsupported circular copper or compound pad geometry returns a
-geometry error instead of partial matches. The result has no paging or order
-guarantee. `Matches::is_current` rejects results from another session, an older
-revision or a replaced snapshot; a match is not authorization to edit.
+teardrops returns `Error::UnsupportedTeardrops`, while unsupported circular
+copper or compound pad geometry returns `Error::UnsupportedGeometry`, instead
+of partial matches. The result has no paging or order guarantee.
+`Matches::is_current` rejects results from another session, an older revision
+or a replaced snapshot; a match is not authorization to edit.
 
 Boolean expressions, `kind`, `layer` and `net` are supported. Values are
 case-sensitive. Layer names resolve to layer UUIDs. Net names and aliases resolve
