@@ -6465,6 +6465,57 @@
         "type": "object"
       }
     },
+    "pcb.edit_outline_corners": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "corners": {
+            "items": {
+              "maximum": 2047,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "maxItems": 2048,
+            "minItems": 1,
+            "type": "array",
+            "uniqueItems": true
+          },
+          "drawing": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "size_nm": {
+            "maximum": 987300000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "style": {
+            "enum": [
+              "chamfer"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "drawing",
+          "style",
+          "size_nm"
+        ],
+        "type": "object"
+      }
+    },
     "pcb.edit_relation": {
       "params": {
         "additionalProperties": false,
@@ -6971,57 +7022,6 @@
           "expected_revision",
           "id",
           "edit"
-        ],
-        "type": "object"
-      }
-    },
-    "pcb.edit_outline_corners": {
-      "params": {
-        "additionalProperties": false,
-        "properties": {
-          "board": {
-            "format": "uuid",
-            "type": "string"
-          },
-          "corners": {
-            "items": {
-              "maximum": 2047,
-              "minimum": 0,
-              "type": "integer"
-            },
-            "maxItems": 2048,
-            "minItems": 1,
-            "type": "array",
-            "uniqueItems": true
-          },
-          "drawing": {
-            "format": "uuid",
-            "type": "string"
-          },
-          "dry_run": {
-            "type": "boolean"
-          },
-          "expected_revision": {
-            "minimum": 0,
-            "type": "integer"
-          },
-          "size_nm": {
-            "maximum": 987300000,
-            "minimum": 1,
-            "type": "integer"
-          },
-          "style": {
-            "enum": [
-              "chamfer"
-            ],
-            "type": "string"
-          }
-        },
-        "required": [
-          "expected_revision",
-          "drawing",
-          "style",
-          "size_nm"
         ],
         "type": "object"
       }
