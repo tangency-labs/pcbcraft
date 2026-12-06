@@ -310,6 +310,42 @@ fn center_alignment_is_idempotent_across_zero() {
     }
 }
 
+/// For an asymmetric land, Align Left uses the stroked copper edge.
+#[test]
+fn selection_alignment_uses_polygon_copper_extent() {
+    use crate::board::{
+        definition::PadShape,
+        track::tests::{routed_fixture, view},
+    };
+    let session = routed_fixture();
+    let board = view(&session);
+    let mut footprint = board.footprints().next().unwrap();
+    footprint.graphics.clear();
+    footprint.pads.truncate(1);
+    let pad = &mut footprint.pads[0];
+    let center = pad.center;
+    let at = |x, y| Point { x_nm: center.x_nm + x, y_nm: center.y_nm + y };
+    pad.copper = Some([at(-3_050_000, -1_050_000), at(3_050_000, -1_050_000), at(3_050_000, 1_050_000), at(-3_050_000, 1_050_000)]);
+    pad.shape =
+        PadShape::Polygon { points: [at(-1_000_000, -1_000_000), at(3_000_000, -1_000_000), at(-1_000_000, 1_000_000)].into(), stroke_nm: 100_000 };
+    let polygon = super::bounds(&footprint);
+    assert_eq!(polygon[0], center.x_nm - 1_050_000);
+    let other = [center.x_nm + 500_000, polygon[1], center.x_nm + 1_000_000, polygon[3]];
+    assert_eq!(super::alignment(AlignMode::Left, &[polygon, other], None).unwrap(), vec![(0, 0), (-1_550_000, 0)]);
+
+    // An explicit layer polygon can be offset from the physical pad origin.
+    let pad = &mut footprint.pads[0];
+    let mut land = pad.default_copper_land().unwrap();
+    land.shape = land.shape.map_polygon(|p| Point { x_nm: p.x_nm + 2_000_000, ..p });
+    pad.shape = PadShape::Rectangle;
+    pad.copper = None;
+    let mut stack = crate::board::view::ResolvedPadStack::default();
+    stack.copper.push((uuid::Uuid::nil(), Some(land)));
+    pad.stack = Some(Box::new(stack));
+    assert_eq!(super::bounds(&footprint)[0], center.x_nm + 950_000);
+    assert_eq!(super::contour_bounds(&footprint)[0], center.x_nm + 950_000);
+}
+
 /// An offset odd-diameter opening extends the alignment edge, not just the displayed outline.
 #[test]
 fn alignment_uses_the_outer_edge_of_a_non_plated_hole() {
@@ -322,7 +358,7 @@ fn alignment_uses_the_outer_edge_of_a_non_plated_hole() {
     let mut footprint = board.footprints().next().unwrap();
     let plain = super::bounds(&footprint);
     let center = Point { x_nm: plain[2] + 1_000_000, y_nm: footprint.position.y_nm };
-    footprint.non_plated_holes.push(CircularNpth { center, diameter_nm: 600_001 });
+    footprint.non_plated_holes.push(CircularNpth { center, diameter_nm: 600_001, machining: Vec::new() });
     let mechanical = super::bounds(&footprint);
     assert_eq!(mechanical[2], center.x_nm + 300_001);
     assert_eq!(super::alignment(AlignMode::Right, &[plain, mechanical], None).unwrap(), vec![(1_300_001, 0), (0, 0)]);
@@ -342,7 +378,7 @@ fn reference_bounds_of_a_bare_non_plated_hole_contain_the_opening() {
     footprint.pads.clear();
     footprint.graphics.clear();
     let center = Point { x_nm: footprint.position.x_nm + 2_000_000, y_nm: footprint.position.y_nm - 1_000_000 };
-    footprint.non_plated_holes.push(CircularNpth { center, diameter_nm: 3_200_001 });
+    footprint.non_plated_holes.push(CircularNpth { center, diameter_nm: 3_200_001, machining: Vec::new() });
     let r = 1_600_001;
     assert_eq!(super::contour_bounds(&footprint), [center.x_nm - r, center.y_nm - r, center.x_nm + r, center.y_nm + r]);
 }
@@ -920,6 +956,112 @@ fn footprint_transforms_carry_attached_track_ends() {
         .to_string();
     assert!(error.contains("would connect nets"), "{error}");
     assert_eq!(s.revision(), revision, "the refused move changes nothing");
+}
+
+/// MCP's footprint-move results name each dragged track with its committed ends, through both the
+/// inspecting and the inspection-free answers, and Undo still restores the original copper.
+#[test]
+fn footprint_moves_report_the_tracks_they_drag() {
+    use crate::board::track::tests::{copper_layers, route, routed_fixture, view};
+    let mut s = routed_fixture();
+    let front = copper_layers(&s)[0];
+    let board = json!(s.project().unwrap().board_target().unwrap().board);
+    let line = view(&s).ratsnest().unwrap().lines[0].clone();
+    let (pad, owner) = (line.from.position, line.from.footprint.clone());
+    let number = view(&s).footprints().find(|f| f.id == owner).unwrap().pads.into_iter().find(|p| p.center == pad).unwrap().number;
+    let free = Point { x_nm: pad.x_nm, y_nm: pad.y_nm.max(line.to.position.y_nm) + 2_000_000 };
+    route(&mut s, front, &[pad, free]).unwrap();
+    let stub = view(&s).tracks()[0].id;
+    let committed = |s: &Session| view(s).tracks().iter().find(|t| t.id == stub).unwrap().inspect();
+    let placed = |s: &Session| view(s).footprints().find(|f| f.id == owner).map(|f| (f.position, f.rotation)).unwrap();
+    let pad_center =
+        |s: &Session| view(s).footprints().find(|f| f.id == owner).unwrap().pads.into_iter().find(|p| p.number == number).unwrap().center;
+    let shifted = |p: Point, dx: i64, dy: i64| Point { x_nm: p.x_nm + dx, y_nm: p.y_nm + dy };
+    let original = committed(&s);
+    let revision = s.revision();
+
+    // A move answers the inspection plus the dragged stub, exactly as committed.
+    let (origin, rotation) = placed(&s);
+    let to = shifted(origin, 1_000_000, 1_000_000);
+    let moved = s
+        .execute(
+            SET_FOOTPRINT_TRANSFORM,
+            &json!({"footprint":owner,"x_nm":to.x_nm,"y_nm":to.y_nm,"rotation":rotation,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+    assert!(moved["project"].is_object(), "the default answer keeps the project inspection");
+    assert_eq!(moved["dragged_tracks"], json!({"board":board,"count":1,"truncated":false,"tracks":[committed(&s)]}));
+    let track = &moved["dragged_tracks"]["tracks"][0];
+    assert_eq!((track["id"].clone(), track["layer"].clone()), (json!(stub), json!(front)));
+    assert_eq!((track["start"].clone(), track["end"].clone()), (json!(shifted(pad, 1_000_000, 1_000_000)), json!(free)));
+
+    // Alignment shares the carry pass and its report.
+    let other = view(&s).footprints().find(|f| f.id != owner).unwrap().id.clone();
+    let aligned = s
+        .execute_without_inspection(super::ALIGN_FOOTPRINTS, &json!({"footprints":[owner, other],"mode":"top","expected_revision":s.revision()}))
+        .unwrap();
+    assert_eq!(aligned["dragged_tracks"]["tracks"], json!([committed(&s)]));
+    assert_eq!(aligned["dragged_tracks"]["tracks"][0]["start"], json!(shifted(pad, 1_000_000, 0)));
+
+    // A half turn moves the pad, and the inspection-free answer carries only the revision and report.
+    let (origin, rotation) = placed(&s);
+    let turned = s
+        .execute_without_inspection(
+            SET_FOOTPRINT_TRANSFORM,
+            &json!({"footprint":owner,"x_nm":origin.x_nm,"y_nm":origin.y_nm,"rotation":(rotation + 180) % 360,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+    assert_eq!(turned, json!({"revision":revision + 3,"dragged_tracks":{"board":board,"count":1,"truncated":false,"tracks":[committed(&s)]}}));
+    assert_eq!(
+        (turned["dragged_tracks"]["tracks"][0]["start"].clone(), turned["dragged_tracks"]["tracks"][0]["end"].clone()),
+        (json!(pad_center(&s)), json!(free))
+    );
+
+    for _ in 0..3 {
+        s.apply("edit.undo", &json!({})).unwrap();
+    }
+    assert_eq!(committed(&s), original, "Undo restores the dragged copper");
+}
+
+/// A move with no track end on its pads, and a repeated transform, report an empty list.
+#[test]
+fn footprint_moves_without_attached_tracks_report_none() {
+    use crate::board::track::tests::{routed_fixture, view};
+    let mut s = routed_fixture();
+    let board = json!(s.project().unwrap().board_target().unwrap().board);
+    let (id, at, rotation) = view(&s).footprints().next().map(|f| (f.id.clone(), f.position, f.rotation)).unwrap();
+    let none = json!({"board":board,"count":0,"truncated":false,"tracks":[]});
+    let revision = s.revision();
+    let params = json!({"footprint":id,"x_nm":at.x_nm,"y_nm":at.y_nm + 3_000_000,"rotation":rotation,"expected_revision":revision});
+    let moved = s.execute(SET_FOOTPRINT_TRANSFORM, &params).unwrap();
+    assert_eq!(moved["dragged_tracks"], none);
+    assert_eq!(s.revision(), revision + 1);
+    let mut repeat = params.clone();
+    repeat["expected_revision"] = json!(s.revision());
+    let repeated = s.execute_without_inspection(SET_FOOTPRINT_TRANSFORM, &repeat).unwrap();
+    assert_eq!(repeated, json!({"revision":revision + 1,"dragged_tracks":none}), "an unchanged transform is no edit");
+}
+
+/// The report lists at most the documented number of tracks and still counts every one.
+#[test]
+fn dragged_track_reports_are_bounded() {
+    use crate::board::track::{DraggedTracks, MAX_REPORTED_DRAGGED_TRACKS, Track};
+    let track = |n: u128| Track {
+        id: uuid::Uuid::from_u128(n + 1),
+        locked: false,
+        layer: uuid::Uuid::from_u128(1 << 64),
+        width_nm: 250_000,
+        start: Point { x_nm: 0, y_nm: n as i64 },
+        end: Point { x_nm: 1_000_000, y_nm: n as i64 },
+    };
+    let all = MAX_REPORTED_DRAGGED_TRACKS + 1;
+    let dragged = DraggedTracks { board: None, tracks: (0..all as u128).map(track).collect() };
+    let report = dragged.report();
+    assert_eq!((report["count"].clone(), report["truncated"].clone()), (json!(all), json!(true)));
+    assert_eq!(report["tracks"].as_array().unwrap().len(), MAX_REPORTED_DRAGGED_TRACKS);
+    assert_eq!(report["tracks"][0], track(0).inspect());
+    let exact = DraggedTracks { tracks: dragged.tracks[..MAX_REPORTED_DRAGGED_TRACKS].to_vec(), ..dragged };
+    assert_eq!(exact.report()["truncated"], false);
 }
 
 /// Flipping a plated pad mirrors an off-center track end on the same layer and leaves its far end fixed.

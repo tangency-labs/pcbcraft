@@ -34,13 +34,13 @@ def command(*args, capture=False, env=None):
     return subprocess.run(args, cwd=ROOT, check=True, text=True, capture_output=capture, env=env).stdout
 
 
-def native_dependencies(target):
+def native_dependencies(target, programs=PROGRAMS):
     """Select the desktop and CLI dependency closure from the locked platform metadata."""
     metadata = json.loads(command("cargo", "metadata", "--locked", "--format-version", "1", "--filter-platform", target, capture=True))
     packages = {package["id"]: package for package in metadata["packages"]}
     nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
     workspace = set(metadata["workspace_members"])
-    pending = [key for key in workspace if packages[key]["name"] in PROGRAMS]
+    pending = [key for key in workspace if packages[key]["name"] in programs]
     seen = set()
     while pending:
         key = pending.pop()
@@ -51,12 +51,12 @@ def native_dependencies(target):
     return sorted((packages[key] for key in seen - workspace), key=lambda p: (p["name"], p["version"], p["id"]))
 
 
-def dependency_notices(target):
+def dependency_notices(target, programs=PROGRAMS):
     """Collect license texts and notices as shipped by the resolved dependency packages."""
     inventory = []
     notices = {}
     missing = []
-    for package in native_dependencies(target):
+    for package in native_dependencies(target, programs):
         name = f"{package['name']} {package['version']}"
         declared = package.get("license")
         inventory.append(f"{name} ({declared or 'license file'})")
@@ -133,6 +133,37 @@ def package_linux(artifacts, resources, portable, version):
                 "--packager", packager, "--target", destination, env=env)
 
 
+def package_appimage(work, artifacts, resources, portable, packager, version):
+    """Build the AppImage and smoke-test its extracted CLI through the shipped launcher."""
+    appdir = work / "PCBcraft.AppDir"
+    binaries = appdir / "usr" / "bin"
+    binaries.mkdir(parents=True)
+    for program in PROGRAMS:
+        shutil.copy2(portable / program, binaries / program)
+    notices = appdir / "usr" / "share" / "doc" / "pcbcraft"
+    shutil.copytree(resources, notices)
+    (notices / "THIRD-PARTY-LICENSES.txt").write_text(
+        dependency_notices(TARGETS["linux-x86_64"], (*PROGRAMS, "pcbcraft-appimage")), encoding="utf-8",
+    )
+    shutil.copy2(ROOT / "packaging/linux/io.tangencylabs.pcbcraft.desktop", appdir)
+    shutil.copy2(ROOT / "packaging/linux/AppRun", appdir / "AppRun")
+    (appdir / "AppRun").chmod(0o755)
+    image = artifacts / f"{portable.name}.AppImage"
+    command(packager, "pack", appdir, image)
+    env = dict(os.environ, TMPDIR=str(work))
+    actual = command(image, "--cli", "--version", env=env, capture=True).strip()
+    if actual != f"pcbcraft-cli {version}":
+        raise ValueError(f"Expected AppImage CLI version {version}, got {actual}")
+    subprocess.run(
+        [image, "--cli", "mcp", "--read-only", "--project", ROOT / "examples/sensor-node.pc"],
+        cwd=work,
+        env=env,
+        input=b"",
+        timeout=90,
+        check=True,
+    )
+
+
 def package(platform, bin_dir, output):
     """Publish complete artifacts and checksums only after packaging and CLI smoke checks."""
     target = TARGETS[platform]
@@ -176,6 +207,7 @@ def package(platform, bin_dir, output):
             shutil.make_archive(str(artifacts / stem), archive_format, work, stem)
             if platform == "linux-x86_64":
                 package_linux(artifacts, resources, portable, version)
+                package_appimage(work, artifacts, resources, portable, bin_dir / "pcbcraft-appimage", version)
 
         checksums = []
         for path in sorted(artifacts.iterdir()):

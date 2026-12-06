@@ -198,14 +198,22 @@ impl PcbApp {
         let current = self.views.view(edit.source.view()).is_some_and(|v| v.accepts(edit.source, &self.session));
         let value = edit.values();
         let valid = edit.builtin || value.is_ok();
-        let action = pcbcraft_chrome::catalog::settings_form_width(ctx, "Board Rules", 800., "Apply", current && valid, |ui| {
-            egui::ScrollArea::vertical().id_salt("board_rules_fields").auto_shrink([false, false]).show(ui, |ui| {
-                pcbcraft_chrome::workspace::describe_scroll_viewport(ui);
-                form::body(ui, |ui| {
-                    edit.show(ui, current);
+        let action = pcbcraft_chrome::catalog::settings_form_width(
+            ctx,
+            crate::dialog_target!("board_rules"),
+            "Board Rules",
+            800.,
+            "Apply",
+            current && valid,
+            |ui| {
+                egui::ScrollArea::vertical().id_salt("board_rules_fields").auto_shrink([false, false]).show(ui, |ui| {
+                    pcbcraft_chrome::workspace::describe_scroll_viewport(ui);
+                    form::body(ui, |ui| {
+                        edit.show(ui, current);
+                    });
                 });
-            });
-        });
+            },
+        );
         if action.close {
             return;
         }

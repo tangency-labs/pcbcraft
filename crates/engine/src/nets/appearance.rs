@@ -187,8 +187,7 @@ impl Session {
         }
         let (mut candidate, id) = original.with_promoted_net(&target)?;
         let mut registry = (*candidate.net_registry).clone();
-        let record = registry
-            .records
+        let record = std::sync::Arc::make_mut(&mut registry.records)
             .iter_mut()
             .find(|record| record.id == id)
             .ok_or_else(|| CommandError::InvalidParams("Missing appearance identity.".into()))?;
