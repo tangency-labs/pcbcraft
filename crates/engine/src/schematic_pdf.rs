@@ -194,7 +194,7 @@ impl Drawing {
     }
 
     /// Text as [`Self::text`], printed in paper white when `knockout` is set (lettering on a
-    /// Solid fill) and back in black ink afterwards. Without `knockout` the output is unchanged.
+    /// Solid fill) and back in the prior ink afterwards. Without `knockout` the output is unchanged.
     fn knockout_text(&mut self, knockout: bool, at: Point, height: i64, degrees: u16, align: TextAlign, text: &str) -> Result<(), PdfError> {
         if knockout {
             self.pdf.lettering_white(true);

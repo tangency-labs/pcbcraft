@@ -80,12 +80,11 @@ impl Page {
         });
     }
 
-    /// Switch the colour of the lettering glyphs between paper white (`true`, for lettering on
-    /// a Solid fill) and the black ink. Viewers paint the uncoloured Type 3 glyphs with either
-    /// the fill or the stroke colour, so both are set. Callers switch back to black right after
-    /// the lettering, so later paths keep the black ink.
+    /// Scope paper-white ink around lettering glyphs on a Solid fill, restoring the prior
+    /// stroking and nonstroking ink afterwards. Viewers paint uncoloured Type 3 glyphs with
+    /// either the fill or the stroke colour, so both are set inside the saved state.
     pub(super) fn lettering_white(&mut self, white: bool) {
-        self.ink.push_str(if white { "1 g 1 G\n" } else { "0 g 0 G\n" });
+        self.ink.push_str(if white { "q\n1 g 1 G\n" } else { "Q\n" });
     }
 
     /// Save the graphics state and clip later output to the rectangle between two corners, in

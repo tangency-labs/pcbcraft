@@ -849,6 +849,8 @@ fn sheet_text_is_drawn_at_its_anchor_height_and_rotation() {
 /// The extracted text of the one page an export of a single sheet writes.
 fn objects_text(bytes: &[u8]) -> String {
     extract(&objects(bytes), 3)
+}
+
 /// Follow page font references to self-contained Type 3 subsets. Each code has an embedded
 /// drawing program and a Unicode mapping, with no need for a reader's installed fonts.
 fn embedded_fonts(objects: &[&str], page: usize) -> Vec<usize> {
@@ -952,10 +954,12 @@ fn lettering_on_a_solid_fill_prints_white() {
     let clips: Vec<_> = ink.split("re W n\n").collect();
     assert_eq!(clips.len(), 4, "paper, Solid rectangle, and covering Background clips: {ink}");
     let base = clips[1];
-    assert!(base.find("1 g B 0 g").unwrap() < base.find("BT\n").unwrap(), "lettering follows the fills: {ink}");
+    assert!(base.find("B\nQ\n").unwrap() < base.find("BT\n").unwrap(), "lettering follows the fills: {ink}");
     assert!(!base.contains("1 g 1 G"), "{ink}");
-    assert!(clips[2].starts_with("1 g 1 G\nBT\n"), "white lettering inside Solid: {ink}");
+    assert!(clips[2].starts_with("q\n1 g 1 G\nBT\n"), "white lettering inside Solid: {ink}");
     assert!(clips[3].starts_with("BT\n"), "black lettering across the covering Background: {ink}");
+}
+
 /// Both entry points stay monochrome by default. Colour adds only print-ink selections to
 /// the command-built drawing; extracted content and drawing coordinates must stay identical.
 #[test]
@@ -996,4 +1000,37 @@ fn paper_fill_does_not_leak_into_the_next_object() {
     assert!(content.contains("1.00000 0.00000 0.00000 RG\n1.00000 0.00000 0.00000 rg\nq\n1 g\n1.00000 w\n"));
     assert!(content.contains("h\nB\nQ\nBT\n"));
     assert_eq!(extract(&objects, 3).trim_end(), "After");
+}
+
+/// White knockout lettering over a Solid fill scopes its paper-white ink so colour print
+/// mode restores the active symbol ink rather than leaking black into later text or paths.
+#[test]
+fn white_knockout_lettering_preserves_color_ink() {
+    use crate::{library_graphics::Geometry, schematic::Shape};
+    let (session, target) = fixture();
+    let sheet = session.project().unwrap().for_sheet(target).unwrap();
+    let symbol = sheet.symbols()[0].clone();
+    let point = |x_nm, y_nm| Point { x_nm, y_nm };
+    let text = |x_nm, label: &str| {
+        Shape::Graphic(Graphic {
+            geometry: Geometry::Text { at: point(x_nm, 0), text: label.into(), height_nm: 1_270_000, rotation: 0, align: TextAlign::Middle },
+            stroke_nm: 120_000,
+            fill: Fill::None,
+        })
+    };
+    let solid = Shape::Graphic(Graphic {
+        geometry: Geometry::Circle { center: point(0, 0), radius_nm: 2_540_000 },
+        stroke_nm: 100_000,
+        fill: Fill::Solid,
+    });
+    let mut page = Drawing::new(sheet.page().unwrap());
+    page.pdf.set_ink(SYMBOL_INK);
+    draw_shapes(&mut page, &symbol, vec![solid, text(0, "IN"), text(5_080_000, "OUT")], &mut [0; 2]).unwrap();
+    let ink = page.pdf.ink();
+    assert!(ink.contains("q\n1 g 1 G\nBT\n"), "{ink}");
+    assert!(ink.contains("ET\nQ\nBT\n"), "{ink}");
+    assert!(!ink.contains("0 g 0 G"), "{ink}");
+    let data = page.pdf.finish().unwrap();
+    let objects = objects(&data);
+    assert_eq!(extract(&objects, 3).trim_end(), "IN\nOUT");
 }
