@@ -207,6 +207,18 @@ impl Assistant {
         self.panel_rect = None;
     }
 
+    /// Receive backend events and retire expired approvals without dispatching editor work.
+    /// Logic-only passes also use this when the native window does not paint.
+    pub(super) fn poll_chat_events(&mut self, ctx: &Context) {
+        if !self.settings.show_features {
+            return;
+        }
+        self.chat.poll(self.mode(), self.settings.agents.auto_approve_bridge);
+        if let Some(due) = self.chat.next_expiry() {
+            ctx.request_repaint_after(due);
+        }
+    }
+
     /// Advance the agent and render the conversation. Home passes no workspace and suspends its
     /// view. Held tool calls the person answers are handed to the editor through
     /// [`Self::take_answers`]; the conversation itself never edits the session.
@@ -220,10 +232,7 @@ impl Assistant {
             self.ensure_detection(ctx);
         }
         self.poll_jobs();
-        self.chat.poll(self.mode(), self.settings.agents.auto_approve_bridge);
-        if let Some(due) = self.chat.next_expiry() {
-            ctx.request_repaint_after(due);
-        }
+        self.poll_chat_events(ctx);
         self.restore_model();
         if self.connect_on_first_frame && self.detection.is_some() {
             self.connect_on_first_frame = false;
