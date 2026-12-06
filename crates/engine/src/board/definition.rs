@@ -1175,10 +1175,8 @@ impl FootprintDefinition {
                 && self.reference_images.is_empty()
                 && (self.layer_artwork.is_empty()
                     && !self.fields.iter().any(|field| field.visible && field.layer.is_some())
-                    && (!matches!(
-                        self.format.as_str(),
-                        CURRENT_FORMAT | USER_ARTWORK_FORMAT | WINDOWED_PASTE_FORMAT | COURTYARD_HEIGHT_FORMAT
-                    ) || (self.artwork.is_empty() && self.silkscreen.is_empty()))))
+                    && (!matches!(self.format.as_str(), CURRENT_FORMAT | USER_ARTWORK_FORMAT | WINDOWED_PASTE_FORMAT | COURTYARD_HEIGHT_FORMAT)
+                        || (self.artwork.is_empty() && self.silkscreen.is_empty()))))
             || numbers.len() != self.pads.len()
             || self.pads.iter().any(|p| crate::schematic::PinNumber::new(&p.number).is_none())
             || self.artwork.iter().any(|a| a.graphic.fill != crate::library_graphics::Fill::None || a.graphic.validate(MAX_OFFSET_NM).is_err())
