@@ -6230,6 +6230,7 @@ impl Session {
                 &RelationInput::default(),
                 contacts,
                 false,
+                false,
             )?)?;
         }
         Self::check_snapshot_size(source.map(Arc::as_ref), &project, outer)?;
@@ -6273,8 +6274,9 @@ impl Session {
         project: &mut Project,
         revision: u64,
         input: &board::relations::RelationInput,
+        allow_unchanged_arcs: bool,
     ) -> Result<board::relations::Disclosure, CommandError> {
-        Self::finalize_relations_with_contacts(previous, project, revision, input, None, false)
+        Self::finalize_relations_with_contacts(previous, project, revision, input, None, allow_unchanged_arcs, false)
     }
 
     /// Finalize relation verification, locked-track checks, and arc/teardrop guards on a
@@ -6286,6 +6288,7 @@ impl Session {
         revision: u64,
         input: &board::relations::RelationInput,
         contacts: Option<board::relations::islands::Contacts<'_>>,
+        allow_unchanged_arcs: bool,
         allow_regeneration: bool,
     ) -> Result<board::relations::Disclosure, CommandError> {
         use board::relations;
@@ -6299,11 +6302,17 @@ impl Session {
             && let Some(previous) = previous
         {
             board::track::protect_locked(previous, project)?;
-            if !previous.board.arcs.is_empty() && previous.board.arcs == project.board.arcs && previous.board != project.board {
+            if !allow_unchanged_arcs
+                && !previous.board.arcs.is_empty()
+                && !Arc::ptr_eq(&previous.board, &project.board)
+                && previous.board.arcs == project.board.arcs
+                && previous.board != project.board
+            {
                 return Err(relations::reason("arc_board", board::arc::UNSUPPORTED, Value::Null));
             }
             if !allow_regeneration
                 && !previous.board.teardrops.is_empty()
+                && !Arc::ptr_eq(&previous.board, &project.board)
                 && previous.board.teardrops == project.board.teardrops
                 && previous.board != project.board
             {
@@ -6525,7 +6534,7 @@ impl Session {
         let outer = self.relation_stage == RelationStage::Outer;
         let had_relations = previous.is_some_and(|p| p.board.relations.is_some());
         let disclosure = if outer {
-            Self::finalize_relations(previous, &mut project, (self.revision + 1).max(highest), input)?
+            Self::finalize_relations(previous, &mut project, (self.revision + 1).max(highest), input, allow_unchanged_arcs)?
         } else {
             relations::Disclosure::default()
         };
