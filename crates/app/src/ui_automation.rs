@@ -273,6 +273,17 @@ impl Snapshot {
 }
 
 impl Automation {
+    /// Return the latest painted named UI targets for `host` in tests, bypassing external MCP
+    /// busy-state refusals so menu disabled-state assertions can inspect painted controls while
+    /// a file operation is in flight.
+    #[cfg(test)]
+    pub(crate) fn test_targets(&self, host: HostId) -> Vec<(String, bool, Pos2)> {
+        self.snapshots
+            .get(&host)
+            .map(|snapshot| snapshot.targets.iter().map(|t| (t.name.clone(), t.enabled, t.rect.center())).collect())
+            .unwrap_or_default()
+    }
+
     /// Attach the originating endpoint only to a newly accepted job; inspection cannot reassign it.
     pub(super) fn authorize(&mut self, owner: Owner) {
         if let Some(job) = &mut self.job {

@@ -164,31 +164,17 @@ fn wait_for_block_job(harness: &mut Harness<'_, PcbApp>) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while harness.state().reusable_block_files.job_busy() {
         assert!(Instant::now() < deadline, "off-thread GUI BlockJob did not complete within 5s");
+        harness.step();
         std::thread::sleep(Duration::from_millis(2));
-        harness.run();
     }
+    harness.run();
 }
 
-/// Query published named UI handles for the main editor window.
+/// Read the latest painted named UI handles for the main editor window directly from the
+/// automation observer snapshot (works even while an active block file op blocks external MCP).
 fn ui_handles(harness: &mut Harness<'_, PcbApp>) -> Vec<(String, bool, egui::Pos2)> {
-    let ctx = harness.ctx.clone();
-    let window = harness.state().views.main.0;
-    let result = pcbcraft_mcp::live::call_editor(
-        &mut crate::live_control::LiveEditor { app: harness.state_mut(), ctx: &ctx },
-        &json!({"method":"engine.execute","params":{"command":"ui.handles","params":{"window":window}}}),
-    )
-    .expect("ui.handles must succeed");
-    result["handles"]
-        .as_array()
-        .expect("handles array")
-        .iter()
-        .map(|entry| {
-            let name = entry["name"].as_str().unwrap().to_owned();
-            let enabled = entry["enabled"].as_bool().unwrap_or(true);
-            let center = egui::pos2(entry["x"].as_f64().unwrap() as f32, entry["y"].as_f64().unwrap() as f32);
-            (name, enabled, center)
-        })
-        .collect()
+    let host = harness.state().views.main;
+    harness.state().automation.test_targets(host)
 }
 
 /// Click a visible, enabled UI handle with the requested pointer button.
@@ -264,11 +250,14 @@ fn call_live_socket(harness: &mut Harness<'_, PcbApp>, request: Value) -> Value 
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         match rx.try_recv() {
-            Ok(Ok(reply)) => return reply,
+            Ok(Ok(reply)) => {
+                harness.run();
+                return reply;
+            }
             Ok(Err(error)) => panic!("live socket request failed: {error}"),
             Err(mpsc::TryRecvError::Empty) => {
                 assert!(Instant::now() < deadline, "live socket request timed out");
-                harness.run();
+                harness.step();
                 std::thread::sleep(Duration::from_millis(2));
             }
             Err(mpsc::TryRecvError::Disconnected) => panic!("live test client thread disconnected"),
