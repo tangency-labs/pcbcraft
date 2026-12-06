@@ -84,7 +84,7 @@ row per part: its reference, value, Base population and the choice of the select
 variant (`Fitted`, `Not fitted` or `Base`). Type a name and choose **Create
 variant** or **Rename variant**, or **Delete variant**. Select rows (Shift and
 Ctrl/Command select several) and choose **Mark fitted**, **Mark not fitted** or
-**Follow Base**. Each of these is one undo step.
+**Follow Base**. Each of these that changes the project is one undo step.
 
 When the board has variants, **BOM** first asks which build to export, with Base
 chosen. In a variant export, a part the variant does not fit is handled as a
@@ -128,6 +128,8 @@ read-only sessions may run it, and `inspect: false` keeps the result.
 | `pcb.delete_variant` | Deletes `variant` |
 | `pcb.inspect_variants` | Lists the board's variants with their choices, each part's reference and the `stale` choices for deleted parts |
 
-The four edits take `expected_revision` and are one undo step each.
+The four edits take `expected_revision`. Each edit that changes the project is one undo
+step; renaming a variant to its own name, or setting the choices it already has, changes
+nothing and adds no step.
 `pcb.inspect_variants` is a read command. A choice can only be set for a part that
 exists; a stale one can only be cleared with `null`.
