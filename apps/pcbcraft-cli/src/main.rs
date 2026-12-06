@@ -230,11 +230,9 @@ fn headless(scope: SessionScope, source: Option<&Path>, opened: Option<Opened>) 
         Some(Opened { project, saved }) => (Some(project), saved),
         None => (None, None),
     };
-    Headless::with_scope(scope, project)
-        .with_save(Save::new(move |project| save_in_place(&mut saved, project)))
-        .with_save_as(SaveAs::new(move |project, destination, encoding| {
-            save_copy(project, &destination, encoding, source_folder.as_deref().map(Protected::SourceFolder))
-        }))
+    Headless::with_scope(scope, project).with_save(Save::new(move |project| save_in_place(&mut saved, project))).with_save_as(SaveAs::new(
+        move |project, destination, encoding| save_copy(project, &destination, encoding, source_folder.as_deref().map(Protected::SourceFolder)),
+    ))
 }
 
 /// A `file.save_as` writer for recovery edit sessions (`mcp --recovery` and `recovery accept`).
