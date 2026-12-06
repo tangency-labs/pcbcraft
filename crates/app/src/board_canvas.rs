@@ -2315,6 +2315,7 @@ mod tests {
                     &[],
                     &[],
                     pcbcraft_chrome::units::Unit::Mm,
+                    None,
                 );
                 projected = hole_circle(&opening, &camera, rect);
             });
@@ -2401,6 +2402,7 @@ mod tests {
                     &[],
                     &[],
                     pcbcraft_chrome::units::Unit::Mm,
+                    None,
                 );
                 center = camera.screen(opening, rect);
             });
@@ -2539,6 +2541,7 @@ mod tests {
                 &[],
                 &[],
                 pcbcraft_chrome::units::Unit::Mm,
+                None,
             );
             let moved = |point: Point| {
                 let (x, y) = rotate(point.x_nm, point.y_nm, 1);
