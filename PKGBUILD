@@ -1,7 +1,7 @@
 # Local build from this checkout (see Makefile: `make pkg`).
-# Test builds report the workspace version and Git revision, e.g. 0.1.1+g1aed2920.
+# Test builds report the workspace version and Git revision, e.g. 0.2.0+g1aed2920.
 pkgname=pcbcraft
-pkgver=0.1.1
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Electronics design that feels like KiCad, built for people and agents to work on the same board"
 arch=('x86_64' 'aarch64')

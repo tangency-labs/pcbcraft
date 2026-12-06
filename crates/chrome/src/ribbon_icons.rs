@@ -8,14 +8,20 @@ use std::hash::{Hash, Hasher};
 /// The shared ribbon reserves an icon slot while PCBcraft paints its qualified command glyph.
 pub(crate) const HOST_PAINTED: &str = "pcbcraft-host-painted";
 
-/// Extend the shared icon set with an empty, explicitly registered host-painted slot. The
-/// pinned ribbon always draws an icon; registering this slot avoids its unknown-icon marker.
+/// Extend the shared icon set with an empty, explicitly registered host-painted slot and the
+/// canvas navigation bar's zoom masters (`assets/navigation`). The pinned ribbon always draws an
+/// icon; registering the empty slot avoids its unknown-icon marker.
 pub(crate) fn install() {
     use solidcraft_ui_kit::icons::{IconExtension, IconSet};
     static ICONS: IconSet = IconSet::extended(
         solidcraft_look::icons::DATA,
         IconExtension {
-            masters: &[(HOST_PAINTED, "flat", "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\"></svg>")],
+            masters: &[
+                (HOST_PAINTED, "flat", "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\"></svg>"),
+                ("zoom_in", "flat", include_str!("../assets/navigation/zoom_in.svg")),
+                ("zoom_out", "flat", include_str!("../assets/navigation/zoom_out.svg")),
+                ("zoom_selection", "flat", include_str!("../assets/navigation/zoom_selection.svg")),
+            ],
             ..IconExtension::NONE
         },
     );

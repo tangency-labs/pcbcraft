@@ -276,6 +276,9 @@ pub(super) struct ViewHost {
     pub(super) rects: Vec<(ViewId, Rect)>,
     /// Focused workspace cards from the previous frame, in host coordinates.
     pub(super) workspace_cards: Vec<Rect>,
+    /// Navigation bars of workspace panes from the previous frame, in host coordinates. A press
+    /// on one leaves pane focus alone, as it does on a project pane's bar.
+    pub(super) navigation_bars: Vec<Rect>,
     /// Window-edge 3D cards can cover a neighboring pane before it is painted.
     pub(super) render_window_cards: Option<(ViewId, [Rect; 3])>,
 }
@@ -291,6 +294,7 @@ impl ViewHost {
             keep_copied_cameras_on_reopen: false,
             rects: Vec::new(),
             workspace_cards: Vec::new(),
+            navigation_bars: Vec::new(),
             render_window_cards: None,
         }
     }

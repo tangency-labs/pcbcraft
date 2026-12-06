@@ -2,13 +2,13 @@
   "format": "pcbcraft-footprint/1",
   "library": "sensor-demo",
   "id": "sot563",
-  "revision": 1,
+  "revision": 2,
   "name": "SOT-563 (DRL), 6 pins",
   "license": "MIT OR Apache-2.0",
   "source": {
     "kind": "original",
     "reference": "https://www.ti.com/lit/ds/symlink/tmp102.pdf",
-    "locator": "SBOS397I (June 2024), p. 3 and DRL0006A drawing 4223266/F (November 2024), pp. 30–31; 0.50 mm pitch, 1.48 mm row centers, 0.67 x 0.30 mm recommended lands with 0.05 mm radius; original courtyard, silk and reference lettering"
+    "locator": "SBOS397I (June 2024), p. 3 and DRL0006A drawing 4223266/F (November 2024), pp. 30–31; 0.50 mm pitch, 1.48 mm row centers, 0.67 x 0.30 mm recommended lands with 0.05 mm radius; original courtyard, silk and reference lettering; revision 2 directs the pin-one mark away from the solder-mask opening"
   },
   "pads": [
     {
@@ -147,7 +147,7 @@
         },
         {
           "x_nm": -350000,
-          "y_nm": -800000
+          "y_nm": -1200000
         }
       ],
       "closed": false

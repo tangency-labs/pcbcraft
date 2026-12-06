@@ -180,7 +180,7 @@ fn duplicate_references_and_incompatible_footprints_are_refused_unchanged() {
     h.get_by_label_contains("basic-components / resistor-0402").click();
     h.run();
     click(&mut h, "Preview change to 1 selected");
-    h.get_by_label_contains("Map every terminal and pad exactly once.");
+    h.get_by_label_contains("Package must");
     assert!(h.query_by_label("Apply").is_none());
     assert_eq!(h.state().session.revision(), revision);
     assert_eq!(bytes(&h), before);

@@ -51,6 +51,40 @@ impl Default for Filters {
 }
 
 impl Filters {
+    /// Every category on, to find what a gesture reached before a view's filters applied.
+    pub(super) const ALL: Self = Self {
+        symbols: true,
+        pins: true,
+        pads: true,
+        wires: true,
+        sheets: true,
+        labels: true,
+        no_connects: true,
+        text: true,
+        footprints: true,
+        tracks: true,
+        vias: true,
+        graphics: true,
+        zones: true,
+        include_locked: true,
+    };
+
+    /// Status-bar text after a click or box reached objects only through the filter rows keyed
+    /// in `excluded`. Names them in card order, or says every filter is off; `None` when the
+    /// gesture reached nothing these filters exclude.
+    pub(super) fn excluded_hint<'a>(self, workspace: Workspace, excluded: impl IntoIterator<Item = &'a str>) -> Option<String> {
+        let excluded: BTreeSet<&str> = excluded.into_iter().collect();
+        if excluded.is_empty() {
+            return None;
+        }
+        let rows = self.rows(workspace);
+        if rows.iter().filter(|row| row.enabled).all(|row| !row.checked) {
+            return Some("Every selection filter is off".into());
+        }
+        let names: Vec<String> = rows.iter().filter(|row| excluded.contains(row.key)).map(|row| row.label.to_lowercase()).collect();
+        Some(format!("Selection filters exclude {}", names.join(", ")))
+    }
+
     /// Local/global annotations follow Labels; native power instances follow Symbols normally.
     pub(super) fn allows_net_label(self, _style: pcbcraft_engine::net_labels::Style) -> bool {
         self.labels
@@ -232,6 +266,14 @@ impl PcbApp {
             view.filters_collapsed = collapsed;
         }
         Ok(())
+    }
+
+    /// Turn every supported category of a view's filters on, as the card's Reset does.
+    pub(super) fn reset_selection_filters(&mut self, id: ViewId) -> Result<(), String> {
+        let view = self.views.view(id).ok_or("The addressed view closed")?;
+        let params =
+            view.filters.rows(view.workspace).into_iter().filter(|row| row.enabled).map(|row| (row.key.to_owned(), Value::Bool(true))).collect();
+        self.set_selection_filters(id, &Value::Object(params))
     }
 
     /// Draw the focused view's filters below Properties and dispatch changes through the same

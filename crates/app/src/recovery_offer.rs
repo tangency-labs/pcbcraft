@@ -69,6 +69,11 @@ impl Startup {
         startup
     }
 
+    /// The control that closes or backs out of the recovery dialog without discarding or writing.
+    pub(crate) fn dismiss_target(&self) -> &'static str {
+        if self.confirm.is_some() { "startup_recovery:confirm_back" } else { "startup_recovery:keep" }
+    }
+
     /// Dispatch the shared recovery IDs from the native desktop only. List takes an optional
     /// project UUID; recover and discard take an entry ID. No live command catalog calls here.
     fn dispatch(&mut self, ctx: &egui::Context, command: &str, argument: Option<&str>, revision: u64) -> Result<(), String> {

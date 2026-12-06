@@ -7,4 +7,5 @@ footprint. The reference stays fixed, even if it is locked or also listed in
 `footprints`. A locked footprint other than the reference is named and the whole
 edit is refused. This option does not apply to distribution or set pitch.
 Attached track ends follow the moving footprints under the same placement
-checks, in one undo step.
+checks, in one undo step. The result lists those tracks in
+[`dragged_tracks`](../automation/board-commands.md#footprint-moves-and-dragged-tracks).

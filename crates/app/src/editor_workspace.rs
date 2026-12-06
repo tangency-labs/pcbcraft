@@ -172,6 +172,7 @@ impl EditorViews {
                     keep_copied_cameras_on_reopen: false,
                     rects: Vec::new(),
                     workspace_cards: Vec::new(),
+                    navigation_bars: Vec::new(),
                     render_window_cards: None,
                 },
             );
@@ -1392,8 +1393,10 @@ impl PcbApp {
         shapes
     }
 
-    /// Route explicit selection through the coordinator with the current follow policy.
+    /// Route explicit selection through the coordinator with the current follow policy. A new
+    /// selection replaces the excluded-objects hint of an earlier click.
     pub(super) fn select(&mut self, selection: Selection) {
+        self.views.active.schematic.filter_hint = None;
         self.views.active.schematic.selected_leg = None;
         self.views.active.schematic.whole_wire_drag = false;
         self.views.select(selection, &self.session, self.preferences.selection_follow);
@@ -1464,6 +1467,28 @@ impl PcbApp {
         ctx.request_repaint();
     }
 
+    /// Whether the panes' navigation bars are blocked: Home, a pending project action, a dialog
+    /// or the modal Parts browser owns input. A dialog drawn only in another window leaves this
+    /// one enabled, so the bars check it here as the project canvases do.
+    pub(super) fn navigation_blocked(&self) -> bool {
+        self.home || self.project_action_pending() || !matches!(self.dialog, Dialog::None) || self.parts.is_modal()
+    }
+
+    /// Note a workspace pane's navigation bar so a press on it next frame leaves focus alone.
+    pub(super) fn note_navigation_bar(&mut self, bar: Rect) {
+        if let Some(host) = self.views.hosts.get_mut(&self.views.host)
+            && bar.is_positive()
+        {
+            host.navigation_bars.push(bar);
+        }
+    }
+
+    /// The name a pane's navigation bar gives its canvas: `surface`, numbered by the pane while
+    /// the window is split or another pane has focus, so each bar's buttons stay distinct.
+    pub(super) fn canvas_name(&self, id: ViewId, surface: &str) -> String {
+        if self.views.is_split() || self.views.active.id() != id { format!("{surface} {}", id.0 + 1) } else { surface.to_owned() }
+    }
+
     /// Route focus without moving cameras or editing the document. Release text search and
     /// browser drag ownership when a pane takes over; dialog input remains with its owner.
     /// Focus preserves the addressed pane's project or definition binding.
@@ -1527,7 +1552,7 @@ impl PcbApp {
             && let Some((id, _)) = host.rects.iter().find(|(_, rect)| rect.contains(pointer))
         {
             let foreground = ctx.layer_id_at(pointer).is_some_and(|layer| layer.order != egui::Order::Background);
-            let workspace_card = foreground && host.workspace_cards.iter().any(|rect| rect.contains(pointer));
+            let workspace_card = foreground && host.workspace_cards.iter().chain(&host.navigation_bars).any(|rect| rect.contains(pointer));
             if workspace_card || (foreground || navigating) && !self.views.view(*id).is_some_and(|view| view.auxiliary()) {
                 return;
             }
@@ -1648,11 +1673,17 @@ impl PcbApp {
                 crate::board_drc::Action::None => {}
             }
             covered.push(self.views.active.board.drc.rect);
+            if self.views.active.board.voltage_drop.open {
+                // Keep the trial next to the board without covering Width, Layers or DRC.
+                let trial_area = workspace::catalog::uncovered(area, &covered);
+                covered.push(self.voltage_drop_card(ui, trial_area, self.views.active.id()));
+            }
         }
         let mut previous_render_cards = None;
         if let Some(host) = self.views.hosts.get_mut(&self.views.host) {
             previous_render_cards = host.render_window_cards.take();
             host.workspace_cards.clear();
+            host.navigation_bars.clear();
             if project_focus {
                 host.workspace_cards.extend(covered.iter().copied().filter(Rect::is_positive));
             }
@@ -1709,11 +1740,11 @@ impl PcbApp {
                 ui.set_clip_rect(ui.clip_rect().intersect(ui.available_rect_before_wrap()));
                 #[cfg(not(target_arch = "wasm32"))]
                 if self.views.view(id).is_some_and(|view| view.render.is_some()) {
-                    self.render_pane(ui, id, (!focused_pane).then_some(area));
+                    self.render_pane(ui, id, (!focused_pane).then_some(area), &covered);
                     return;
                 }
                 if self.views.view(id).is_some_and(|view| view.manufacturing.is_some()) {
-                    self.manufacturing_pane(ui, id);
+                    self.manufacturing_pane(ui, id, &covered);
                     return;
                 }
                 if self.views.view(id).is_some_and(|view| view.library.is_some()) {
@@ -1721,7 +1752,7 @@ impl PcbApp {
                     return;
                 }
                 if self.views.view(id).is_some_and(|view| view.definition.is_some()) {
-                    self.library_pane(ui, id);
+                    self.library_pane(ui, id, &covered);
                     return;
                 }
                 if self.views.view(id).is_some_and(EditorView::unavailable) {
@@ -1733,6 +1764,14 @@ impl PcbApp {
                     return;
                 }
                 let canvas = ui.available_rect_before_wrap();
+                // A sheet or board gets the navigation bar, centred clear of the floating cards. It
+                // counts as a card itself, so Fit and Zoom to selection frame above it.
+                let navigation = self
+                    .views
+                    .view(id)
+                    .is_some_and(|view| view.workspace == Workspace::Schematic || view.board.target.is_some())
+                    .then(|| pcbcraft_chrome::canvas_navigation::layout(workspace::catalog::uncovered(canvas, &covered), true));
+                let covered = [covered.as_slice(), &[navigation.as_ref().map_or(Rect::NOTHING, |bar| bar.rect)]].concat();
                 let uncovered = workspace::catalog::uncovered(canvas, &covered);
                 if let Some(view) = self.views.view_mut(id) {
                     view.canvas_cards = covered.iter().map(|card| card.intersect(canvas)).filter(|card| card.is_positive()).collect();
@@ -1826,6 +1865,15 @@ impl PcbApp {
                             }
                         });
                     });
+                }
+                if let Some(bar) = &navigation
+                    && let Some(view) = self.views.view(id)
+                {
+                    let sheet = view.workspace == Workspace::Schematic;
+                    let name = self.canvas_name(id, if sheet { "Schematic canvas" } else { "PCB canvas" });
+                    if let Some(command) = pane_navigation(ui, self.navigation_blocked(), id, bar, &name, view.any_selected(), sheet) {
+                        self.navigate_view(ui.ctx(), id, command);
+                    }
                 }
                 // The boardless introduction supplies its own context and occupies the canvas;
                 // an overlaid breadcrumb would collide with its scrollable content in short panes.
@@ -1928,6 +1976,25 @@ impl PcbApp {
         }
         pick.map(|pick| (source, pick))
     }
+}
+
+/// Draw pane `id`'s navigation bar named after `canvas`, inert while `blocked`, and return the
+/// command clicked. Its controls are published as `canvas_navigation:{id}:{slot}`.
+pub(crate) fn pane_navigation(
+    ui: &mut Ui,
+    blocked: bool,
+    id: ViewId,
+    bar: &pcbcraft_chrome::canvas_navigation::BarLayout,
+    canvas: &str,
+    selection: bool,
+    sheet: bool,
+) -> Option<pcbcraft_chrome::canvas_navigation::Command> {
+    let mut host = ui.new_child(egui::UiBuilder::new());
+    if blocked {
+        host.disable();
+    }
+    let salt = ui.scope_id().with(("canvas_navigation", id));
+    pcbcraft_chrome::canvas_navigation::show(&host, salt, &format!("canvas_navigation:{}", id.0), bar, canvas, selection, sheet)
 }
 
 #[cfg(test)]
