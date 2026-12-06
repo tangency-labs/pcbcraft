@@ -200,8 +200,23 @@ fn load_project(path: &Path, scope: SessionScope) -> Result<std::sync::Arc<pcbcr
 /// Read-only sessions keep the writer only so that they refuse the command as out of scope.
 fn headless(scope: SessionScope, source: Option<&Path>, project: Option<Arc<Project>>) -> Headless {
     let source_folder = source.and_then(project_folder);
-    Headless::with_scope(scope, project)
-        .with_save_as(SaveAs::new(move |project, destination, encoding| save_copy(project, &destination, encoding, source_folder.as_deref())))
+    Headless::with_scope(scope, project).with_save_as(SaveAs::new(move |project, destination, encoding| {
+        save_copy(project, &destination, encoding, source_folder.as_deref().map(Protected::SourceFolder))
+    }))
+}
+
+/// A `file.save_as` writer for recovery edit sessions (`mcp --recovery` and `recovery accept`).
+/// Writes only a new copy outside the recovery store without altering or cleaning up any entry.
+pub(crate) fn recovery_save_as(recovery_dir: PathBuf) -> SaveAs {
+    SaveAs::new(move |project, destination, encoding| save_copy(project, &destination, encoding, Some(Protected::RecoveryFolder(&recovery_dir))))
+}
+
+/// A folder that `file.save_as` must not write into or collide with.
+enum Protected<'a> {
+    /// The canonical folder an ordinary `--project` session opened from (always exists).
+    SourceFolder(&'a Path),
+    /// The local recovery store folder, which may be relative or not exist yet.
+    RecoveryFolder(&'a Path),
 }
 
 /// The canonical folder an opened native project lives in: the folder itself, or the parent of
@@ -233,13 +248,36 @@ fn nearest_existing_ancestor(path: &Path) -> Option<PathBuf> {
     path.ancestors().skip(1).find(|ancestor| std::fs::symlink_metadata(ancestor).is_ok()).and_then(|ancestor| std::fs::canonicalize(ancestor).ok())
 }
 
+/// Resolve `path` by canonicalizing its closest existing prefix (itself or an ancestor) and
+/// appending any remaining components lexically, so a possibly nonexistent recovery folder can
+/// be compared against an absolute `file.save_as` destination.
+fn resolve_path(path: &Path) -> Option<PathBuf> {
+    let absolute = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().ok()?.join(path) };
+    let (existing, mut resolved) =
+        absolute.ancestors().find_map(|ancestor| std::fs::canonicalize(ancestor).ok().map(|canonical| (ancestor, canonical)))?;
+    let suffix = absolute.strip_prefix(existing).ok()?;
+    for component in suffix.components() {
+        match component {
+            std::path::Component::Normal(part) => resolved.push(part),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !resolved.pop() {
+                    return None;
+                }
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    Some(resolved)
+}
+
 /// Write a headless session's snapshot as a new project for `file.save_as`, through the storage
-/// creation path `import-kicad` uses. An existing destination, or one inside the opened project
-/// folder `source_folder` (even under folders that don't exist yet), is refused with
-/// `invalid_params` and nothing is written. Any other
+/// creation path `import-kicad` uses. An existing destination, one inside the opened project
+/// folder (even under folders that don't exist yet), or one that overlaps a recovery session's
+/// store folder is refused with `invalid_params` and nothing is written. Any other
 /// failure, such as a missing parent folder or a destination created meanwhile, is `unavailable`;
 /// storage never replaces an existing file or folder.
-fn save_copy(project: Arc<Project>, destination: &Path, encoding: Encoding, source_folder: Option<&Path>) -> Result<(), Failure> {
+fn save_copy(project: Arc<Project>, destination: &Path, encoding: Encoding, protected: Option<Protected<'_>>) -> Result<(), Failure> {
     let shown = destination.display();
     let invalid = |message: String| Failure::new(ErrorCode::InvalidParams, message);
     match std::fs::symlink_metadata(destination) {
@@ -249,10 +287,28 @@ fn save_copy(project: Arc<Project>, destination: &Path, encoding: Encoding, sour
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(Failure::new(ErrorCode::Unavailable, format!("could not check {shown}: {error}"))),
     }
-    if let Some(folder) = source_folder
-        && nearest_existing_ancestor(destination).is_some_and(|ancestor| ancestor.starts_with(folder))
-    {
-        return Err(invalid(format!("{shown} is inside the opened project folder; choose a destination outside it.")));
+    match protected {
+        Some(Protected::SourceFolder(folder)) => {
+            if nearest_existing_ancestor(destination).is_some_and(|ancestor| ancestor.starts_with(folder)) {
+                return Err(invalid(format!("{shown} is inside the opened project folder; choose a destination outside it.")));
+            }
+        }
+        Some(Protected::RecoveryFolder(recovery_dir)) => {
+            if let Some(dir) = resolve_path(recovery_dir)
+                && let Some(dest) = resolve_path(destination)
+            {
+                if dest == dir {
+                    return Err(invalid(format!("{shown} is the recovery folder; choose a destination outside it.")));
+                }
+                if dest.starts_with(&dir) {
+                    return Err(invalid(format!("{shown} is inside the recovery folder; choose a destination outside it.")));
+                }
+                if dir.starts_with(&dest) {
+                    return Err(invalid(format!("{shown} contains the recovery folder; choose a destination outside it.")));
+                }
+            }
+        }
+        None => {}
     }
     pcbcraft_storage::conversion::create(project, destination, encoding)
         .map_err(|error| Failure::new(ErrorCode::Unavailable, format!("could not save {shown}: {error}")))
@@ -474,6 +530,30 @@ mod tests {
         assert_eq!(refused["structuredContent"]["error"]["details"], serde_json::json!({"command": "file.save_as", "scope": "read_only"}));
         assert!(!root.join("copy").exists());
         assert_eq!(files(&root), before);
+    }
+
+    /// Recovery `file.save_as` refuses destinations at, inside, or enclosing the recovery store
+    /// folder (even when the folder does not exist yet), while allowing siblings outside it.
+    #[test]
+    fn recovery_save_as_refuses_recovery_folder_overlap_and_allows_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let entry = source_project(&root);
+        let project = load_project(&entry, SessionScope::Edit).unwrap();
+
+        let store = root.join("nested").join("recovery");
+        let mut session = Headless::with_project(project).with_save_as(recovery_save_as(store.clone()));
+
+        assert_eq!(error_code(&save_as(&mut session, &store, "folder")), "invalid_params");
+        assert_eq!(error_code(&save_as(&mut session, &store.join("copy"), "folder")), "invalid_params");
+        assert_eq!(error_code(&save_as(&mut session, &store.join("sub").join("copy"), "archive")), "invalid_params");
+        assert_eq!(error_code(&save_as(&mut session, &root.join("nested"), "folder")), "invalid_params");
+        assert!(!root.join("nested").exists(), "refused saves write nothing");
+
+        let sibling = root.join("recovery-copy");
+        let written = save_as(&mut session, &sibling, "folder");
+        assert_ne!(written["isError"], true, "{written}");
+        assert!(sibling.join(ENTRY_POINT).is_file());
     }
 
     /// Connect takes a token file and a wait once each.

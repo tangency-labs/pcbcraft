@@ -28,7 +28,8 @@ impl Workspace {
     /// Resolve the same per-user store used at desktop startup.
     pub(super) fn new() -> Result<Self, String> {
         let dir = recovery::default_dir().ok_or("No recovery folder is configured; set PCBCRAFT_RECOVERY_DIR.")?;
-        Ok(Self { dir, headless: Headless::default(), _source: None })
+        let headless = Headless::default().with_save_as(crate::recovery_save_as(dir.clone()));
+        Ok(Self { dir, headless, _source: None })
     }
 
     /// List metadata without opening a saved project or decoding a recovery snapshot.
@@ -45,7 +46,7 @@ impl Workspace {
         }
         let (claim, recovered) = offer::recover(&self.dir, id)?;
         let partial = !matches!(recovered.stop, None | Some(Stop::OtherSnapshot));
-        self.headless = Headless::with_project(recovered.project);
+        self.headless = Headless::with_project(recovered.project).with_save_as(crate::recovery_save_as(self.dir.clone()));
         self._source = Some(claim);
         Ok(Opened { partial, commands_replayed: recovered.commands.len() })
     }
@@ -130,7 +131,7 @@ impl Backend for Workspace {
 
     /// Distinguish explicit local recovery access from normal headless or live MCP.
     fn describe(&self) -> String {
-        "a headless recovery session with access to the local recovery folder, not a live editor".into()
+        "a headless recovery session with access to the local recovery folder, not a live editor; file.save_as writes a new project copy".into()
     }
 }
 

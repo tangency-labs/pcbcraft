@@ -391,7 +391,12 @@ combined with `--read-only` or `--project`.
 could only recover part of the journal. By default it includes the recovered
 session inspection. Pass `inspect: false` to get the revision and recovery
 metadata without inspecting the project. A claimed entry cannot be discarded
-while its recovered session is running. Ordinary headless and connected MCP
-sessions do not expose the store. See the [storage and failure rules][recovery].
+while its recovered session is running. Both `pcbcraft-cli recovery accept` and
+`pcbcraft-cli mcp --recovery` support `file.save_as` to write a new project
+folder or `.pc` archive copy; saving a copy never alters or deletes the source
+recovery entry, and refuses existing destinations, relative paths, and
+destinations at, inside, or containing the recovery folder. Ordinary headless
+and connected MCP sessions do not expose the store. See the
+[storage and failure rules][recovery].
 
 [recovery]: ../formats/native-project-storage.md#opening-abandoned-work

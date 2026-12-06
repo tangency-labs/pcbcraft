@@ -234,3 +234,105 @@ fn recovery_usage_errors_exit_with_code_two() {
         assert!(output.stdout.is_empty(), "{args:?}");
     }
 }
+
+/// Both `mcp --recovery` (before and after `project.recover`) and `recovery accept` offer
+/// `file.save_as`, write new copies outside the recovery store, refuse destinations inside the
+/// recovery store or over existing files, and leave the claimed recovery entry untouched.
+#[test]
+fn recovery_sessions_write_save_as_copies_without_modifying_recovery_store() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    let store = root.join("recovery");
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name":"Before crash"})).unwrap();
+    let saved = session.snapshot().unwrap();
+    let id = new_entry_id(&saved);
+    let recorder = Arc::new(JournalRecorder::start(store.clone(), id.clone()).unwrap());
+    session.observe_edits(Some(recorder.clone()));
+    session.apply("project.rename", &json!({"name":"Recovered name"})).unwrap();
+    recorder.sync().unwrap();
+    session.observe_edits(None);
+    Arc::into_inner(recorder).unwrap().finish().unwrap();
+
+    let pc_before = std::fs::read(store.join(format!("{id}.pc"))).unwrap();
+    let journal_before = std::fs::read(store.join(format!("{id}.journal"))).unwrap();
+
+    // `mcp --recovery` lists `file.save_as` and can save a fresh session before any `accept`.
+    let fresh_copy = root.join("fresh-copy");
+    let fresh = exchange(
+        &store,
+        &["mcp", "--recovery"],
+        [
+            call("list_commands", json!({"filter":"file.save"})),
+            call("execute", json!({"command":"project.new", "params":{"name":"Fresh in recovery"}, "inspect":false})),
+            call("execute", json!({"command":"file.save_as", "params":{"path":fresh_copy, "format":"folder"}})),
+            call("execute", json!({"command":"file.save_as", "params":{"path":store.join("inside-fresh"), "format":"folder"}})),
+        ],
+    );
+    assert!(fresh.status.success(), "{}", String::from_utf8_lossy(&fresh.stderr));
+    let replies: Vec<Value> = String::from_utf8(fresh.stdout).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(replies.len(), 4);
+    let listed: Value = serde_json::from_str(replies[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(listed.as_array().unwrap().iter().any(|command| command["id"] == "file.save_as"), "{listed}");
+    assert!(replies[2]["result"]["isError"].is_null(), "{}", replies[2]);
+    assert_eq!(pcbcraft_storage::open(&fresh_copy).unwrap().name, "Fresh in recovery");
+    assert_eq!(replies[3]["result"]["structuredContent"]["error"]["code"], "invalid_params");
+    assert!(!store.join("inside-fresh").exists());
+
+    // After `project.recover` replaces the headless session, `file.save_as` still works and
+    // keeps refusing destinations inside the recovery store or over existing paths.
+    let folder_copy = root.join("recovered-folder");
+    let archive_copy = root.join("recovered-archive.pc");
+    let existing = root.join("already-here");
+    std::fs::create_dir(&existing).unwrap();
+    let recovered = exchange(
+        &store,
+        &["mcp", "--recovery"],
+        [
+            call("execute", json!({"command":"project.recover", "params":{"id":id}, "inspect":false})),
+            call("execute", json!({"command":"project.rename", "params":{"name":"Edited recovery"}, "inspect":false})),
+            call("execute", json!({"command":"file.save_as", "params":{"path":folder_copy, "format":"folder"}})),
+            call("execute", json!({"command":"file.save_as", "params":{"path":root.join("recovered-archive"), "format":"archive"}})),
+            call("execute", json!({"command":"file.save_as", "params":{"path":store.join("blocked-copy"), "format":"folder"}})),
+            call("execute", json!({"command":"file.save_as", "params":{"path":store.join("missing").join("nested"), "format":"archive"}})),
+            call("execute", json!({"command":"file.save_as", "params":{"path":existing, "format":"folder"}})),
+        ],
+    );
+    assert!(recovered.status.success(), "{}", String::from_utf8_lossy(&recovered.stderr));
+    let replies: Vec<Value> = String::from_utf8(recovered.stdout).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(replies.len(), 7);
+    assert!(replies[2]["result"]["isError"].is_null(), "{}", replies[2]);
+    assert!(replies[3]["result"]["isError"].is_null(), "{}", replies[3]);
+    for refused in &replies[4..] {
+        assert_eq!(refused["result"]["isError"], true, "{refused}");
+        assert_eq!(refused["result"]["structuredContent"]["error"]["code"], "invalid_params", "{refused}");
+    }
+    assert_eq!(pcbcraft_storage::open(&folder_copy).unwrap().name, "Edited recovery");
+    assert_eq!(pcbcraft_storage::open(&archive_copy).unwrap().name, "Edited recovery");
+    assert!(!store.join("blocked-copy").exists());
+    assert!(!store.join("missing").exists());
+
+    // `recovery accept` also exposes `file.save_as` after replacing the headless session.
+    let accept_copy = root.join("accepted-copy.pc");
+    let accepted = exchange(
+        &store,
+        &["recovery", "accept", &id],
+        [
+            call("execute", json!({"command":"project.rename", "params":{"name":"Accepted edit"}, "inspect":false})),
+            call("execute", json!({"command":"file.save_as", "params":{"path":accept_copy, "format":"archive"}})),
+            call("execute", json!({"command":"file.save_as", "params":{"path":store.join("in-store.pc"), "format":"archive"}})),
+        ],
+    );
+    assert!(accepted.status.success(), "{}", String::from_utf8_lossy(&accepted.stderr));
+    let replies: Vec<Value> = String::from_utf8(accepted.stdout).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(replies.len(), 3);
+    assert!(replies[1]["result"]["isError"].is_null(), "{}", replies[1]);
+    assert_eq!(replies[2]["result"]["structuredContent"]["error"]["code"], "invalid_params", "{}", replies[2]);
+    assert_eq!(pcbcraft_storage::open(&accept_copy).unwrap().name, "Accepted edit");
+    assert!(!store.join("in-store.pc").exists());
+
+    // None of the explicit copies altered or cleaned up the original recovery entry.
+    assert_eq!(std::fs::read(store.join(format!("{id}.pc"))).unwrap(), pc_before);
+    assert_eq!(std::fs::read(store.join(format!("{id}.journal"))).unwrap(), journal_before);
+    assert_eq!(pcbcraft_storage::recovery::offer::list(&store, None).unwrap()[0].id, id);
+}
