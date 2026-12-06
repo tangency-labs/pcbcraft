@@ -895,6 +895,9 @@ fn preferences_change_the_palette_and_the_scale_and_the_about_box_opens() {
     harness.run();
     assert_eq!(harness.state().preferences().theme, ThemeChoice::Light);
     assert_eq!(harness.ctx.global_style().visuals.panel_fill, Tokens::light().panel);
+    // The theme browser sits above the scale, so it may be below the fold.
+    harness.get_by_label("125%").scroll_to_me();
+    harness.run();
     harness.get_by_label("125%").click();
     harness.run();
     assert_eq!(harness.state().preferences().scale_percent, 125);
@@ -936,6 +939,8 @@ fn preferences_scale_applies_after_release_or_numeric_confirmation() {
     let mut h = harness();
     click(&mut h, "Preferences");
     let role = egui::accesskit::Role::Slider;
+    h.get_by_role_and_label(role, "Interface scale").scroll_to_me();
+    h.run();
     let rect = h.get_by_role_and_label(role, "Interface scale").rect();
     let press = rect.center();
     let end = press + egui::vec2(rect.width() * 0.1, 0.0);
@@ -961,6 +966,8 @@ fn preferences_scale_applies_after_release_or_numeric_confirmation() {
     assert_eq!(h.ctx.zoom_factor(), 1.0);
 
     click(&mut h, "Preferences");
+    h.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Interface scale").scroll_to_me();
+    h.run();
     h.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Interface scale").click();
     h.run();
     h.key_press_modifiers(Modifiers::COMMAND, Key::A);
@@ -1001,8 +1008,8 @@ fn preferences_cancel_restores_and_apply_keeps() {
     assert_eq!(harness.state().preferences().theme, ThemeChoice::Dark);
 }
 
-/// The shared segments fall back to a named dropdown when the setting column is too narrow.
-/// Choosing from that dropdown updates the same draft and Cancel restores the original theme.
+/// In a narrow window the theme cards and the import button stay inside the window and can be
+/// clicked. Choosing a card updates the same draft and Cancel restores the original theme.
 #[test]
 fn narrow_preferences_keep_theme_choices_available() {
     let mut h = harness();
@@ -1010,8 +1017,13 @@ fn narrow_preferences_keep_theme_choices_available() {
     h.run();
     h.key_press_modifiers(Modifiers::COMMAND, Key::Comma);
     h.run();
-    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Theme").click();
-    h.run();
+    for label in ["System", "Dark", "Light", "Import theme file…"] {
+        let button = egui::accesskit::Role::Button;
+        h.get_by_role_and_label(button, label).scroll_to_me();
+        h.run();
+        let rect = h.get_by_role_and_label(button, label).rect();
+        assert!(rect.width() > 0.0 && rect.left() >= 0.0 && rect.right() <= 340.0, "{label} at {rect:?}");
+    }
     click(&mut h, "Light");
     assert_eq!(h.state().preferences().theme, ThemeChoice::Light);
     click(&mut h, "Cancel");

@@ -21026,6 +21026,23 @@
             ],
             "type": "string"
           },
+          "theme_file": {
+            "oneOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "theme_import": {
+            "maxLength": 262144,
+            "minLength": 1,
+            "type": "string"
+          },
           "units": {
             "enum": [
               "mil",
