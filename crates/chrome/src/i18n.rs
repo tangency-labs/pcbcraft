@@ -11,8 +11,10 @@ pub const SYSTEM: &str = solidcraft_ui_text::SYSTEM;
 pub const ENGLISH: &str = "en";
 /// Hebrew catalog identifier (`עברית`, right-to-left).
 pub const HEBREW: &str = "he";
+/// Brazilian Portuguese catalog identifier (`Português do Brasil`).
+pub const PORTUGUESE: &str = "pt-BR";
 
-/// Saved interface language preference (`system`, `en`, or `he`).
+/// Saved interface language preference (`system`, `en`, `he`, or `pt-BR`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LanguageChoice {
     /// Follow the operating system or browser locale.
@@ -22,15 +24,18 @@ pub enum LanguageChoice {
     English,
     /// Force Hebrew (`he`, normalized from legacy `iw` tags on load).
     Hebrew,
+    /// Force Brazilian Portuguese (`pt-BR`).
+    Portuguese,
 }
 
 impl LanguageChoice {
-    /// Return the stable serialized tag (`"system"`, `"en"`, or `"he"`).
+    /// Return the stable serialized tag (`"system"`, `"en"`, `"he"`, or `"pt-BR"`).
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::System => SYSTEM,
             Self::English => ENGLISH,
             Self::Hebrew => HEBREW,
+            Self::Portuguese => PORTUGUESE,
         }
     }
 }
@@ -51,7 +56,7 @@ impl<'de> Deserialize<'de> for LanguageChoice {
     }
 }
 
-/// Map a serialized language tag (`"system"`, `"en"`, `"he"`, `"iw-IL"`, etc.) to [`LanguageChoice`].
+/// Map a serialized language tag (`"system"`, `"en"`, `"he"`, `"pt-BR"`, `"iw-IL"`, etc.) to [`LanguageChoice`].
 fn parse_language_choice(raw: &str) -> LanguageChoice {
     let trimmed = raw.trim();
     if trimmed.eq_ignore_ascii_case(SYSTEM) {
@@ -61,6 +66,7 @@ fn parse_language_choice(raw: &str) -> LanguageChoice {
     match normalized.split('-').next().unwrap_or_default() {
         ENGLISH => LanguageChoice::English,
         HEBREW => LanguageChoice::Hebrew,
+        "pt" => LanguageChoice::Portuguese,
         _ => LanguageChoice::System,
     }
 }
@@ -117,6 +123,7 @@ pub fn resolve_preference(choice: LanguageChoice) -> &'static str {
         LanguageChoice::English => ENGLISH,
         _ if !hebrew_font_available() => ENGLISH,
         LanguageChoice::Hebrew => HEBREW,
+        LanguageChoice::Portuguese => PORTUGUESE,
         LanguageChoice::System => resolve_system_language(),
     }
 }
@@ -173,7 +180,11 @@ pub fn language_options(current: LanguageChoice) -> Vec<(LanguageChoice, String)
 
 /// Build Preferences language options for `current` given whether Hebrew fonts are available.
 fn language_options_with(current: LanguageChoice, hebrew_available: bool) -> Vec<(LanguageChoice, String)> {
-    let mut options = vec![(LanguageChoice::System, "System".into()), (LanguageChoice::English, "English".into())];
+    let mut options = vec![
+        (LanguageChoice::System, "System".into()),
+        (LanguageChoice::English, "English".into()),
+        (LanguageChoice::Portuguese, "Português do Brasil".into()),
+    ];
     if hebrew_available {
         options.push((LanguageChoice::Hebrew, solidcraft_ui_text::Locale::for_language(HEBREW).display_name().into_owned()));
     } else if current == LanguageChoice::Hebrew {
@@ -282,17 +293,56 @@ mod tests {
         assert_eq!(de("system"), Ok(LanguageChoice::System));
         assert_eq!(de("x-he"), Ok(LanguageChoice::System));
         assert_eq!(de("fr-FR"), Ok(LanguageChoice::System));
+        assert_eq!(de("pt-BR"), Ok(LanguageChoice::Portuguese));
+        assert_eq!(de("pt"), Ok(LanguageChoice::Portuguese));
 
         let unavailable = language_options_with(LanguageChoice::Hebrew, false);
-        assert_eq!(unavailable.len(), 3);
+        // System, English, Portuguese, Hebrew (unavailable)
+        assert_eq!(unavailable.len(), 4);
         assert_eq!(unavailable[0].0, LanguageChoice::System);
         assert_eq!(unavailable[1].0, LanguageChoice::English);
-        assert_eq!(unavailable[2].0, LanguageChoice::Hebrew);
-        assert_eq!(unavailable[2].1, "Hebrew (font unavailable)");
+        assert_eq!(unavailable[2].0, LanguageChoice::Portuguese);
+        assert_eq!(unavailable[3].0, LanguageChoice::Hebrew);
+        assert_eq!(unavailable[3].1, "Hebrew (font unavailable)");
 
         let available = language_options_with(LanguageChoice::System, true);
-        assert_eq!(available.len(), 3);
-        assert_eq!(available[2].0, LanguageChoice::Hebrew);
-        assert!(!available[2].1.is_empty());
+        assert_eq!(available.len(), 4);
+        assert_eq!(available[2].0, LanguageChoice::Portuguese);
+        assert_eq!(available[2].1, "Português do Brasil");
+        assert_eq!(available[3].0, LanguageChoice::Hebrew);
+        assert!(!available[3].1.is_empty());
+    }
+
+    #[test]
+    fn portuguese_catalog_covers_all_english_keys_and_placeholders() {
+        static EN_CAT: solidcraft_ui_text::Catalog = solidcraft_ui_text::Catalog::new("en", "English", include_str!("../assets/shared-ui/en.json"));
+        static PT_CAT: solidcraft_ui_text::Catalog =
+            solidcraft_ui_text::Catalog::new("pt-BR", "Português do Brasil", include_str!("../assets/shared-ui/pt-BR.json"));
+
+        let en = EN_CAT.messages();
+        let pt = PT_CAT.messages();
+        assert!(!en.is_empty());
+
+        let missing: Vec<&String> = en.keys().filter(|k| !pt.contains_key(k.as_str())).collect();
+        assert!(missing.is_empty(), "missing Portuguese translations in shared-ui/pt-BR.json: {missing:?}");
+
+        for (key, en_val) in en {
+            let pt_val = pt.get(key).expect("checked above");
+            assert!(!pt_val.trim().is_empty(), "{key} has empty Portuguese translation");
+            assert_eq!(placeholder_names(en_val), placeholder_names(pt_val), "placeholder mismatch for {key}");
+            if !matches!(
+                key.as_str(),
+                "X" | "Y"
+                    | "Z"
+                    | "color.hex"
+                    | "color.hex_hint"
+                    | "ui.colour_vision_deutan"
+                    | "ui.colour_vision_protan"
+                    | "ui.colour_vision_tritan"
+                    | "ui.viewport_status_summary_more"
+            ) {
+                assert_ne!(en_val, pt_val, "{key} was left untranslated in shared-ui/pt-BR.json");
+            }
+        }
     }
 }
