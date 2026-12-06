@@ -13,6 +13,7 @@ pub mod automation;
 pub mod board;
 pub mod canvas_navigation;
 pub mod canvas_scheme;
+pub mod canvas_scheme_picker;
 pub mod canvas_text;
 pub mod canvas_warning;
 pub mod catalog;

@@ -632,3 +632,20 @@ fn ribbon_layer_color_edits_the_active_mask_and_resets_to_green() {
     assert_eq!(appearance(&h, &front), green);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
+
+/// Choosing another canvas colour scheme repaints the copper lands on every layer at once, and
+/// following the interface again puts the classic colours back.
+#[test]
+fn canvas_schemes_repaint_copper_lands() {
+    use pcbcraft_chrome::canvas_scheme;
+    let mut h = board();
+    let (classic, realistic) = (canvas_scheme::classic().clone(), canvas_scheme::find("realistic", &[]).unwrap().clone());
+    assert_ne!(classic.copper_front, realistic.copper_front);
+    assert_eq!((lands(&h, classic.copper_front), lands(&h, realistic.copper_front)), (4, 0));
+    h.state_mut().preferences.select_canvas_scheme("realistic").unwrap();
+    h.run();
+    assert_eq!((lands(&h, classic.copper_front), lands(&h, realistic.copper_front)), (0, 4));
+    h.state_mut().preferences.select_canvas_scheme(canvas_scheme::FOLLOW).unwrap();
+    h.run();
+    assert_eq!((lands(&h, classic.copper_front), lands(&h, realistic.copper_front)), (4, 0));
+}

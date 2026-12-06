@@ -108,6 +108,33 @@ pub(super) fn harness<'a>() -> Harness<'a, PcbApp> {
     harness
 }
 
+/// Every fill and stroke colour of the shapes a frame painted, including nested shapes, mesh
+/// vertices and text, for checking which palette really reached the screen.
+pub(crate) fn painted_colors(output: &egui::FullOutput) -> Vec<egui::Color32> {
+    fn walk(shape: &egui::Shape, out: &mut Vec<egui::Color32>) {
+        let solid = |color: &egui::epaint::ColorMode| match color {
+            egui::epaint::ColorMode::Solid(color) => Some(*color),
+            egui::epaint::ColorMode::UV(_) => None,
+        };
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, out)),
+            egui::Shape::Rect(rect) => out.extend([rect.fill, rect.stroke.color]),
+            egui::Shape::Circle(circle) => out.extend([circle.fill, circle.stroke.color]),
+            egui::Shape::Ellipse(ellipse) => out.extend([ellipse.fill, ellipse.stroke.color]),
+            egui::Shape::LineSegment { stroke, .. } => out.push(stroke.color),
+            egui::Shape::Path(path) => out.extend([Some(path.fill), solid(&path.stroke.color)].into_iter().flatten()),
+            egui::Shape::Mesh(mesh) => out.extend(mesh.vertices.iter().map(|vertex| vertex.color)),
+            egui::Shape::Text(text) => out.extend([Some(text.fallback_color), text.override_text_color].into_iter().flatten()),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for clipped in &output.shapes {
+        walk(&clipped.shape, &mut out);
+    }
+    out
+}
+
 /// Exercise the same constructor used by both launchers, with no saved application settings.
 pub(super) fn startup_harness<'a>() -> Harness<'a, PcbApp> {
     let mut harness = Harness::builder().with_max_steps(64).with_size(egui::vec2(1000.0, 700.0)).build_eframe(|cc| PcbApp::new(cc));
