@@ -74,14 +74,18 @@ pub(crate) enum Action {
         source: pcbcraft_engine::board::correspondence::Source,
         modifiers: egui::Modifiers,
     },
+    /// Select a symbol or net wire on a sheet; `zoom` frames it instead of only centering it.
     Schematic {
         sheet: SheetTarget,
         pick: Pick,
+        zoom: bool,
     },
+    /// Select a footprint on a board; `zoom` frames it instead of only centering it.
     Footprint {
         board: BoardTarget,
         id: String,
         at: Point,
+        zoom: bool,
     },
     ManageSheet {
         command: &'static str,
@@ -127,6 +131,17 @@ impl Action {
             Self::Footprint { board, .. } => Some(DocumentTarget::Board(*board)),
             Self::CloseProject | Self::ManageSheet { .. } | Self::SetPage { .. } | Self::SetTemplate { .. } | Self::UpdatePcb => None,
         }
+    }
+
+    /// The same object pick framed by Zoom to Selection, or `None` for rows that select no
+    /// symbol, net or footprint.
+    fn zoomed(&self) -> Option<Self> {
+        let mut action = self.clone();
+        match &mut action {
+            Self::Schematic { zoom, .. } | Self::Footprint { zoom, .. } => *zoom = true,
+            _ => return None,
+        }
+        Some(action)
     }
 }
 
@@ -455,7 +470,11 @@ impl ProjectBrowser {
                                     widget,
                                     &row,
                                     format!("{kind}:{}:{id}", sheet.id()),
-                                    Action::Schematic { sheet, pick: Pick { id: id.clone(), wire: matches!(node, Node::Nets(_)), at: *at } },
+                                    Action::Schematic {
+                                        sheet,
+                                        pick: Pick { id: id.clone(), wire: matches!(node, Node::Nets(_)), at: *at },
+                                        zoom: false,
+                                    },
                                 );
 
                                 if filters.pins
@@ -535,7 +554,7 @@ impl ProjectBrowser {
                             ui.make_persistent_id((node, id)),
                             &row,
                             format!("footprint:{}:{id}", board.target.board),
-                            Action::Footprint { board: board.target, id: id.clone(), at: *at },
+                            Action::Footprint { board: board.target, id: id.clone(), at: *at, zoom: false },
                         );
                         if filters.pads
                             && let Some(number) = id.strip_prefix("footprint-").and_then(|id| id.parse::<u64>().ok())
@@ -666,14 +685,24 @@ impl Tree<'_> {
     }
 
     /// Select objects on ordinary clicks only in their workspace; explicit opens retain the
-    /// existing revision-checked navigation, selection and centering path.
+    /// existing revision-checked navigation, selection and centering path. In their workspace,
+    /// a double click or the context menu's Zoom to Selection selects and frames the object.
     fn item(&mut self, ui: &mut Ui, id: egui::Id, row: &TreeRow<'_>, key: String, action: Action) {
         let handle = format!("browser:{}:{key}", self.view.0);
         let response = workspace::named_tree_row(ui, id, row, handle.clone());
+        let zoomed = action.zoomed().filter(|_| self.same_workspace(&action));
         pcbcraft_chrome::menu::context(&response.response, |ui| {
-            self.open_menu(ui, &format!("{handle}:menu"), &action);
+            let menu = format!("{handle}:menu");
+            self.open_menu(ui, &menu, &action);
+            if let Some(zoomed) = &zoomed
+                && MenuItem::new("Zoom to Selection").named(&format!("{menu}:zoom_to_selection")).show(ui)
+            {
+                self.picked = Some(zoomed.clone());
+            }
         });
-        if response.clicked && self.same_workspace(&action) {
+        if let Some(zoomed) = zoomed.filter(|_| response.response.double_clicked()) {
+            self.picked = Some(zoomed);
+        } else if response.clicked && self.same_workspace(&action) {
             self.picked = Some(action);
         }
     }

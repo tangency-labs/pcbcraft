@@ -34,7 +34,11 @@ pub enum RuleId {
     ZoneNetResolution,
     ZonePadConnectivity,
     ZoneFillCompletion,
+    ZoneFabricationExport,
     OutlineNesting,
+    SilkscreenPadClearance,
+    SilkscreenClearanceSupport,
+    RuleAreaRestriction,
 }
 
 impl RuleId {
@@ -124,7 +128,11 @@ impl Violation {
             Kind::ZoneNetUnavailable => RuleId::ZoneNetResolution,
             Kind::ZoneDisconnected => RuleId::ZonePadConnectivity,
             Kind::ZoneFillUnavailable => RuleId::ZoneFillCompletion,
+            Kind::ZoneFabrication => RuleId::ZoneFabricationExport,
             Kind::AmbiguousOutline => RuleId::OutlineNesting,
+            Kind::SilkscreenClearance => RuleId::SilkscreenPadClearance,
+            Kind::SilkscreenUnavailable => RuleId::SilkscreenClearanceSupport,
+            Kind::RuleArea => RuleId::RuleAreaRestriction,
         };
         Self {
             kind,
@@ -150,6 +158,12 @@ impl Violation {
             unit: Unit::Nanometres,
             comparator: if rule.property().is_some_and(Property::is_maximum) { Comparator::Max } else { Comparator::Min },
         });
+        self
+    }
+
+    /// Attach intended net memberships to a short or unconnected finding.
+    pub(super) fn with_nets(mut self, nets: Vec<super::ShortNet>) -> Self {
+        self.nets = nets;
         self
     }
 

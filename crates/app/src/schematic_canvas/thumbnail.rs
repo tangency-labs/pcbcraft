@@ -131,7 +131,6 @@ impl Thumbnail {
     /// Fit saved geometry and paper in the card using the resolved personal appearance, like
     /// the canvas. Canvas labels follow
     /// the existing zoom threshold; library strokes, rotations and wire corners use the same data.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn paint(&self, painter: &Painter, rect: Rect, appearance: pcbcraft_chrome::paper::Appearance) {
         self.paint_frame(painter, rect, appearance, self.bounds, &[], false);
     }

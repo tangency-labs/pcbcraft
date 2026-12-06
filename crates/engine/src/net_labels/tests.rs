@@ -166,7 +166,7 @@ fn invalid_edits_and_documents_are_atomic() {
         (json!({"name":" GND"}), "net name must contain"),
         (json!({"name":"GND\n"}), "net name must contain"),
         (json!({"rotation":45}), "`rotation` must be 0, 90, 180 or 270 degrees"),
-        (json!({"style":"unknown"}), "`style` must be local or global"),
+        (json!({"style":"unknown"}), "`style` must be local, global or bus"),
         (json!({"id":uuid::Uuid::from_u128(9999)}), "no schematic object has UUID"),
         (json!({"expected_revision":0}), "project changed"),
     ] {

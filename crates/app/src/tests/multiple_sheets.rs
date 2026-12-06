@@ -178,7 +178,7 @@ fn different_sheets_in_split_panes_keep_edits_and_net_inspection_local() {
     assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(power)));
     assert_eq!(h.state().views.view(first).unwrap().camera.saved_state(), before);
     assert!(h.state().views.view(first).unwrap().schematic.selection.is_empty());
-    click(&mut h, "Toggle Net Inspector");
+    toggle_net_inspector(&mut h);
     h.get_by_label("R2.1");
     h.get_by_label("R2.2");
     assert!(h.query_by_label("R1.1").is_none());

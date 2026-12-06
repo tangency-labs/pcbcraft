@@ -374,7 +374,7 @@ fn annotation_apply_token_renames_only_parts_reviewed_on_its_sheet() {
     let reviewed = session.execute(PREVIEW, &json!({"sheet":second})).unwrap();
     let rows = reviewed["annotation_preview"]["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["symbol"], c);
+    assert_eq!(rows[0]["symbol"], uuid(&session, &c));
     assert_eq!(rows[0]["proposed"], "C1");
     assert_eq!(reviewed["revision"], revision);
     assert!(matches!(session.execute(APPLY, &json!({"token":reviewed["revision"]})), Err(CommandError::InvalidParams(_))));

@@ -478,18 +478,33 @@ fn mapping_label(package: Option<&Package>) -> String {
     )
 }
 
-/// Project typed changes into navigable report rows without creating another mutable plan.
-/// Connection rows address their participating part instances, not a guessed live net ID.
+/// Project typed changes and blockers into navigable report rows on the captured plan.
+/// Each override conflict names the specific placed pad to reset.
 fn report_entries(preview: &BoardUpdatePreview<'_>) -> Vec<ReportRow> {
     let mut rows = Vec::new();
-    for Blocker::MissingPackage { component } in &preview.changes.blockers {
-        let label = component_label(preview, *component);
-        rows.push(ReportRow::new(
-            form::Kind::Error,
-            format!("{label}: no footprint assigned."),
-            [*component],
-            Some((*component, format!("Assign footprint to {label}"))),
-        ));
+    for blocker in &preview.changes.blockers {
+        match blocker {
+            Blocker::MissingPackage { component } => {
+                let label = component_label(preview, *component);
+                rows.push(ReportRow::new(
+                    form::Kind::Error,
+                    format!("{label}: no footprint assigned."),
+                    [*component],
+                    Some((*component, format!("Assign footprint to {label}"))),
+                ));
+            }
+            Blocker::PadOverrideConflict { component, footprint, pads } => {
+                let label = component_label(preview, *component);
+                rows.extend(pads.iter().map(|pad| {
+                    ReportRow::new(
+                        form::Kind::Error,
+                        format!("Reset the board-local override on {label} (footprint-{footprint}) pad {pad} in Pad Properties."),
+                        [*component],
+                        None,
+                    )
+                }));
+            }
+        }
     }
     for change in &preview.changes.components {
         let (id, verb) = match change {

@@ -508,7 +508,7 @@ fn panels_stay_put_and_tabs_name_the_sheet_in_both_views() {
     click(&mut h, "Toggle Browser");
     click(&mut h, "Open Parts Catalog");
     click(&mut h, "Cancel");
-    click(&mut h, "Toggle Net Inspector");
+    toggle_net_inspector(&mut h);
     let panel_rects = (h.state().browser.rect(), h.state().parts.rect(), h.state().net_inspector.rect);
     let canvases = [canvas(&h, 0), canvas(&h, 1)];
     let origin = Point { x_nm: 0, y_nm: 0 };

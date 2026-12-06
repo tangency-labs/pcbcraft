@@ -1,7 +1,7 @@
 //! The live editor's MCP adapter. Document commands run on the editor's own session, sharing
 //! its undo history; window commands run through the editor's own handlers.
 
-use std::{io, time::Duration};
+use std::{io, path::Path, time::Duration};
 
 use craft_control::loopback::{Connection, Token};
 use pcbcraft_engine::{
@@ -20,11 +20,13 @@ use crate::{
 pub const TOKEN_ENV: &str = "PCBCRAFT_CONTROL_TOKEN";
 /// The longest reply wait [`Remote::with_wait`] allows.
 pub const MAX_WAIT: Duration = Duration::from_secs(900);
-/// Files bigger than this are not token files.
-const MAX_TOKEN_FILE: u64 = 4096;
+/// Bound credential file reads before parsing.
+const MAX_CREDENTIAL_FILE: u64 = 4096;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 const VERSIONED_EXECUTE: &str = "engine.execute_versioned";
+
+pub mod setup_upload;
 
 /// Existing live JSON success-frame bound, including the result wrapper and excluding LF.
 /// Hosts may preflight the same transport contract before publishing transient review authority.
@@ -53,6 +55,19 @@ pub fn check_package_completion_reply_size_limit(request: &Value, report: &Value
             "Package completion preview exceeds the 16 MiB live reply limit; no edit was applied. Run with sheet scope or in a headless session."
         };
         Failure::new(ErrorCode::CapExceeded, message)
+    })
+}
+
+/// Refuse a `pcb.inspect_zone_fill` reply whose complete frame, the status report with its
+/// diagnostics plus any requested geometry, the `{"result":...}` envelope and deprecation
+/// warnings, would exceed `max_bytes`. The query changed nothing, so the caller can retry with
+/// a lower `max_points` or a narrower `zones` or `region` selection.
+fn check_zone_fill_reply_size(request: &Value, reply: &Value, max_bytes: usize) -> Result<(), Failure> {
+    check_execute_reply_size(request, reply, max_bytes).map_err(|_| {
+        Failure::new(
+            ErrorCode::CapExceeded,
+            "The zone fill inspection exceeds the 16 MiB live reply limit. Lower `max_points`, or narrow the query with `zones` or `region`.",
+        )
     })
 }
 
@@ -110,15 +125,24 @@ impl Remote {
 
     /// Read the credential from a token file the editor wrote (the in-app chat's bridge), so it
     /// never passes through the agent that starts this server.
-    pub fn from_token_file(port: u16, path: &std::path::Path) -> Result<Self, String> {
-        use std::io::Read;
-        let unreadable = |error: std::io::Error| format!("could not read the token file {}: {error}", path.display());
-        let mut text = String::new();
-        std::fs::File::open(path).and_then(|file| file.take(MAX_TOKEN_FILE + 1).read_to_string(&mut text)).map_err(unreadable)?;
-        if text.len() as u64 > MAX_TOKEN_FILE {
-            return Err(format!("{} is too large to be a token file", path.display()));
+    pub fn from_token_file(port: u16, path: &Path) -> Result<Self, String> {
+        Self::new(port, read_credential_file(path, "token")?.trim())
+    }
+
+    /// Read a desktop launch's port and credential together. Invalid descriptor
+    /// errors deliberately omit input content, which may include the credential.
+    pub fn from_connection_file(path: &Path) -> Result<Self, String> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Descriptor<'a> {
+            port: u16,
+            token: &'a str,
         }
-        Self::new(port, text.trim())
+
+        let text = read_credential_file(path, "connection")?;
+        let bad_file = || format!("invalid editor connection file {}", path.display());
+        let descriptor: Descriptor<'_> = serde_json::from_str(&text).map_err(|_| bad_file())?;
+        Self::new(descriptor.port, descriptor.token).map_err(|_| bad_file())
     }
 
     /// Wait up to `seconds` (at least the default five, at most [`MAX_WAIT`]) for each reply, for
@@ -136,9 +160,16 @@ impl Remote {
         // method instead, so a pinned edit never runs without a version check.
         let method = if method == "engine.execute" && !params["version"].is_null() { VERSIONED_EXECUTE } else { method };
         let request = json!({"method": method, "params": params});
-        let mut peer = Connection::connect(self.port, &self.token, request, self.wait).map_err(|error| {
+        let (first, upload) = match setup_upload::payload(&request, self.token.secret().len())? {
+            Some((header, bytes)) => (header, Some(bytes)),
+            None => (request, None),
+        };
+        let mut peer = Connection::connect(self.port, &self.token, first, self.wait).map_err(|error| {
             Failure::new(ErrorCode::ConnectionFailed, format!("Could not send request to the PCBCraft editor on port {}: {error}", self.port))
         })?;
+        if let Some(bytes) = upload {
+            setup_upload::send_body(&mut peer, &bytes)?;
+        }
         const LOST_REPLY: &str = "No reply from the PCBCraft editor. Check the connection and inspect the project before retrying an edit.";
         let reply = peer
             .receive(MAX_REPLY_BYTES)
@@ -150,6 +181,18 @@ impl Remote {
             _ => Err(Failure::new(ErrorCode::NoReply, "Invalid reply from the PCBCraft editor")),
         }
     }
+}
+
+fn read_credential_file(path: &Path, kind: &str) -> Result<String, String> {
+    use std::io::Read;
+
+    let unreadable = |error: io::Error| format!("could not read the {kind} file {}: {error}", path.display());
+    let mut text = String::new();
+    std::fs::File::open(path).and_then(|file| file.take(MAX_CREDENTIAL_FILE + 1).read_to_string(&mut text)).map_err(unreadable)?;
+    if text.len() as u64 > MAX_CREDENTIAL_FILE {
+        return Err(format!("{} is too large to be a {kind} file", path.display()));
+    }
+    Ok(text)
 }
 
 impl Backend for Remote {
@@ -221,6 +264,12 @@ pub trait Editor {
     /// Consulted before document and presentation commands. UI input uses the host's separate
     /// automation lifecycle so it can operate ordinary modal controls and focused fields.
     fn refusal(&self, command: &str) -> Option<String>;
+    /// The refusal as a failure, so an editor can add machine-readable `details` (what holds the
+    /// editor, say). Live dispatch consults this; the default wraps [`Editor::refusal`] as
+    /// `unavailable` with no details. An override must refuse exactly when `refusal` does.
+    fn refusal_failure(&self, command: &str) -> Option<Failure> {
+        self.refusal(command).map(|reason| Failure::new(ErrorCode::Unavailable, reason))
+    }
     /// The window commands this editor offers, described like engine commands.
     fn window_commands(&self) -> Vec<Value>;
     /// The editor's windows, views, panels and settings, without project data.
@@ -301,9 +350,9 @@ pub fn call_editor(editor: &mut dyn Editor, request: &Value) -> Result<Value, Fa
     call_editor_with_package_commit(editor, request, || Ok(()))
 }
 
-/// Dispatch through the same live policy, letting the host authorize effectful package completion
-/// and bulk component edits after preparation and reply-size validation. Previews and no-ops
-/// do not invoke the supplied authorization.
+/// Dispatch through the same live policy, letting the host authorize effectful package completion,
+/// bulk component edits and compact Board Setup Apply after preparation. Previews and no-ops do
+/// not invoke the supplied authorization.
 pub fn call_editor_with_package_commit(
     editor: &mut dyn Editor,
     request: &Value,
@@ -357,8 +406,8 @@ fn dispatch_editor(
             if pcbcraft_engine::headless_only(id) {
                 return Err(headless_only_refusal(id));
             }
-            if let Some(reason) = editor.refusal(id) {
-                return Err(Failure::new(ErrorCode::Unavailable, reason));
+            if let Some(failure) = editor.refusal_failure(id) {
+                return Err(failure);
             }
             if matches!(id, pcbcraft_engine::UNFILL_ZONES | pcbcraft_engine::REFILL_ZONES) {
                 check_deferred_version(id, params)?;
@@ -397,6 +446,27 @@ fn dispatch_editor(
                     Ok(())
                 });
             }
+            if id == pcbcraft_engine::PREVIEW_BOARD_SETUP {
+                check_deferred_version(id, params)?;
+                return editor.session().preview_board_setup_with_commit(&params["params"], authorize);
+            }
+            if id == pcbcraft_engine::SET_BOARD_SETUP {
+                check_deferred_version(id, params)?;
+                let session = editor.session();
+                let revision = session.apply_board_setup_with_commit(&params["params"], authorize)?;
+                return Ok(if params["inspect"] == false { json!({"revision": revision}) } else { session.inspect() });
+            }
+            if params["inspect"].as_bool() != Some(false) && pcbcraft_engine::reports_dragged_tracks(id, &params["params"]) {
+                check_deferred_version(id, params)?;
+                return editor.session().execute_footprint_move_with_reply_check(id, &params["params"], |reply| {
+                    check_execute_reply_size(request, reply, reply_limit).map_err(|_| {
+                        Failure::new(
+                            ErrorCode::CapExceeded,
+                            "The footprint move's reply, the project inspection with `dragged_tracks`, exceeds the 16 MiB live reply limit; no edit was applied. Retry with `inspect: false`.",
+                        )
+                    })
+                });
+            }
             if !is_window_command(id) {
                 let result = call_session(editor.session(), method, params)?;
                 if matches!(id, "edit.undo" | "edit.redo") {
@@ -410,6 +480,9 @@ fn dispatch_editor(
                         ErrorCode::CapExceeded,
                         format!("The {what} preview exceeds the 16 MiB live reply limit; no edit was applied."),
                     ));
+                }
+                if id == pcbcraft_engine::board::fill::INSPECT_FILL {
+                    check_zone_fill_reply_size(request, &result, reply_limit)?;
                 }
                 return match id {
                     pcbcraft_engine::netlist::EXPORT_BOARD_NETLIST => board_netlist_reply(result),
@@ -539,6 +612,26 @@ mod reply_size_tests {
         assert_eq!(editor.0.inspect(), before);
     }
 
+    /// The live editor offers the symbol definition read and answers it with the definition,
+    /// even with inspection suppressed, without touching the project or its history.
+    #[test]
+    fn live_editor_reads_a_symbol_definition_without_editing() {
+        let mut editor = TestEditor(Session::default());
+        editor.0.apply("project.new", &json!({})).unwrap();
+        let snapshot = editor.0.snapshot().unwrap();
+        let revision = editor.0.revision();
+        let command = pcbcraft_engine::library::sources::READ_SYMBOL;
+        let list = call_editor(&mut editor, &json!({"method":"engine.commands"})).unwrap();
+        assert!(list.as_array().unwrap().iter().any(|entry| entry["id"] == command));
+        let params = json!({"library":"basic-components","definition":"inductor","definition_revision":2});
+        let request = json!({"method":"engine.execute","params":{"command":command,"inspect":false,"params":params}});
+        let reply = call_editor(&mut editor, &request).unwrap();
+        assert_eq!(reply["source"], "library");
+        assert_eq!(reply["definition"]["units"][0]["pins"][0]["orientation"], "down");
+        assert!(Arc::ptr_eq(&snapshot, &editor.0.snapshot().unwrap()));
+        assert_eq!(editor.0.revision(), revision);
+    }
+
     /// Match the actual frame reader's success-wrapper budget, accepting the last JSON byte
     /// and refusing the next. UTF-8 characters and JSON escapes count as their encoded bytes.
     #[test]
@@ -618,6 +711,111 @@ mod reply_size_tests {
         assert_eq!(editor.0.revision(), revision + 1);
         editor.0.apply("edit.undo", &Value::Null).unwrap();
         assert!(Arc::ptr_eq(&before, &editor.0.snapshot().unwrap()));
+    }
+
+    /// A footprint move whose complete reply, inspection plus `dragged_tracks`, would not fit the
+    /// live frame is refused before publication: project, revision and Undo/Redo stay as they
+    /// were. The same move fits at exactly its size, and `inspect: false` still answers.
+    #[test]
+    fn footprint_move_reply_limit_refuses_before_commit() {
+        use pcbcraft_engine::{PLACE_FOOTPRINT, PLACE_RESISTOR, SET_FOOTPRINT_TRANSFORM};
+
+        let mut editor = TestEditor(Session::default());
+        editor.0.execute("project.new", &json!({"create_board":true})).unwrap();
+        let placed = editor.0.execute(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":editor.0.revision()})).unwrap();
+        let symbol = placed["project"]["schematic"]["symbols"][0]["id"].clone();
+        let placed = editor
+            .0
+            .execute(
+                PLACE_FOOTPRINT,
+                &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"2","2":"1"},"x_nm":0,"y_nm":0,"expected_revision":editor.0.revision()}),
+            )
+            .unwrap();
+        let footprint = placed["project"]["board"]["footprints"][0]["id"].clone();
+        let request = |x_nm: i64, revision: u64, inspect: bool| {
+            json!({"method":"engine.execute","params":{"command":SET_FOOTPRINT_TRANSFORM,"inspect":inspect,"params":{
+                "footprint":footprint,"x_nm":x_nm,"y_nm":0,"rotation":0,"expected_revision":revision}}})
+        };
+        let first = request(1_000_000, editor.0.revision(), true);
+        let moved = call_editor(&mut editor, &first).unwrap();
+        assert!(moved["project"].is_object() && moved["dragged_tracks"].is_object(), "{moved}");
+        let size = serde_json::to_vec(&success_reply(&first, moved)).unwrap().len();
+        // Undo leaves a Redo step, so a refusal must also keep Redo available.
+        editor.0.apply("edit.undo", &Value::Null).unwrap();
+        let before = editor.0.snapshot().unwrap();
+        let inspection = editor.0.inspect();
+        assert_eq!(inspection["can_redo"], true);
+
+        let retry = request(1_000_000, editor.0.revision(), true);
+        let error = call_editor_with_commit_limit(&mut editor, &retry, size - 1, || Ok(())).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::CapExceeded.as_str());
+        assert!(error.message().contains("`inspect: false`"), "{error}");
+        assert!(Arc::ptr_eq(&before, &editor.0.snapshot().unwrap()));
+        assert_eq!(editor.0.inspect(), inspection);
+
+        let applied = call_editor_with_commit_limit(&mut editor, &retry, size, || Ok(())).unwrap();
+        assert_eq!(serde_json::to_vec(&success_reply(&retry, applied.clone())).unwrap().len(), size);
+        assert_eq!(applied["revision"], inspection["revision"].as_u64().unwrap() + 1);
+        assert_eq!(applied["can_redo"], false);
+
+        let bare = request(2_000_000, editor.0.revision(), false);
+        let answered = call_editor_with_commit_limit(&mut editor, &bare, size - 1, || Ok(())).unwrap();
+        assert_eq!(answered["revision"], applied["revision"].as_u64().unwrap() + 1);
+        assert!(answered["dragged_tracks"].is_object() && answered.get("project").is_none(), "{answered}");
+    }
+
+    /// A zone fill inspection is checked as the complete live frame, its status diagnostics and
+    /// geometry included: one byte under the reply's size it is refused with `cap_exceeded` and
+    /// guidance, at its exact size it answers, and the refusal leaves the project untouched.
+    #[test]
+    fn zone_fill_inspection_reply_limit_covers_the_complete_reply() {
+        use pcbcraft_engine::{
+            ADD_DRAWING, CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_RESISTOR, REFILL_ZONES,
+            board::{fill::INSPECT_FILL, setup::LayerPurpose, zones},
+        };
+
+        let mut editor = TestEditor(Session::default());
+        let apply = |session: &mut Session, command: &str, mut params: Value| {
+            if command != "project.new" {
+                params["expected_revision"] = json!(session.revision());
+            }
+            session.apply(command, &params).unwrap();
+        };
+        apply(&mut editor.0, "project.new", json!({"create_board":true}));
+        for x in [0, 25_400_000] {
+            apply(&mut editor.0, PLACE_RESISTOR, json!({"x_nm":x,"y_nm":0}));
+        }
+        apply(&mut editor.0, CONNECT_PINS, json!({"from":{"symbol":"symbol-2","terminal":"1"},"to":{"symbol":"symbol-3","terminal":"1"}}));
+        apply(&mut editor.0, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+        let snapshot = editor.0.snapshot().unwrap();
+        let nets = snapshot.inspect_net_registry().unwrap();
+        let layers = snapshot.boards().next().unwrap().setup().unwrap().layers().to_vec();
+        let copper = layers.iter().find(|layer| layer.purpose == LayerPurpose::Copper).unwrap().id;
+        let outline = layers.iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+        let points = json!([{"x_nm":-10_000_000,"y_nm":-10_000_000},{"x_nm":40_000_000,"y_nm":-10_000_000},{"x_nm":40_000_000,"y_nm":10_000_000},{"x_nm":-10_000_000,"y_nm":10_000_000}]);
+        apply(&mut editor.0, ADD_DRAWING, json!({"layer":outline,"points":points,"closed":true}));
+        apply(&mut editor.0, zones::ADD_ZONE, json!({"layer":copper,"target":{"kind":"derived","anchor":nets["nets"][0]["anchor"]},"points":points}));
+        let poured = editor.0.execute(REFILL_ZONES, &json!({})).unwrap();
+        assert_eq!(poured["zone_fill"]["result"]["state"], "ready", "{poured}");
+
+        for params in [json!({}), json!({"geometry":true})] {
+            let request = json!({"method":"engine.execute","params":{"command":INSPECT_FILL,"params":params}});
+            let reply = call_editor(&mut editor, &request).unwrap();
+            assert!(reply["zone_fill"]["result"]["zones"].is_array(), "{reply}");
+            assert_eq!(reply["zone_fill"]["result"].get("geometry").is_some(), params["geometry"] == true, "{reply}");
+            let size = serde_json::to_vec(&success_reply(&request, reply.clone())).unwrap().len();
+            let before = editor.0.snapshot().unwrap();
+            let revision = editor.0.revision();
+
+            let error = call_editor_with_commit_limit(&mut editor, &request, size - 1, || panic!("a query requested commit authority")).unwrap_err();
+            assert_eq!(error.code(), ErrorCode::CapExceeded.as_str(), "{params}");
+            assert!(error.message().contains("`max_points`") && error.message().contains("`region`"), "{error}");
+            assert!(Arc::ptr_eq(&before, &editor.0.snapshot().unwrap()));
+            assert_eq!(editor.0.revision(), revision);
+
+            let answered = call_editor_with_commit_limit(&mut editor, &request, size, || panic!("a query requested commit authority")).unwrap();
+            assert_eq!(answered, reply, "{params}");
+        }
     }
 
     /// Package completion enforces the exact live frame cap before publication and on dry runs,

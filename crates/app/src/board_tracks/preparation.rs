@@ -6,7 +6,7 @@ use crate::{
 };
 use pcbcraft_engine::{
     Session,
-    board::track::preparation::{CopperEditJob, CopperPreparation, PreparedCopperEdit},
+    board::track::preparation::{CopperEditJob, CopperPreparation, PreparedCopperEdit, ShoveCursor, ShoveLanding, StopCursor, StopLanding},
 };
 use serde_json::Value;
 
@@ -17,6 +17,12 @@ struct Key {
     params: Value,
     layer: Option<String>,
     sizes: (i64, i64, i64),
+    cursor: Option<RequestCursor>,
+}
+#[derive(Clone, PartialEq)]
+enum RequestCursor {
+    Shove(ShoveCursor),
+    Stop(StopCursor),
 }
 struct Wanted {
     key: Key,
@@ -53,7 +59,35 @@ impl Preparation {
     /// Coalesce previews but refuse changes while a final edit awaits publication. Promoting
     /// the same preview reuses validation, or retries a scheduling failure on explicit commit.
     pub(super) fn request(&mut self, edit: Command, layer: Option<String>, sizes: (i64, i64, i64), commit: bool) -> Result<(), &'static str> {
-        let key = Key { source: edit.source, command: edit.id, params: edit.params, layer, sizes };
+        // The canvas promotes the ready shove using its original command payload. Keep the
+        // cursor that validated that payload, including a possible clamped landing.
+        let cursor = self
+            .wanted
+            .as_ref()
+            .filter(|wanted| {
+                commit
+                    && matches!(wanted.key.cursor, Some(RequestCursor::Shove(_)))
+                    && wanted.key.source == edit.source
+                    && wanted.key.command == edit.id
+                    && wanted.key.params == edit.params
+                    && wanted.key.layer == layer
+                    && wanted.key.sizes == sizes
+            })
+            .and_then(|wanted| wanted.key.cursor.clone());
+        self.request_copper(edit, layer, sizes, commit, cursor)
+    }
+
+    /// A matching request can be promoted in place. Any new input invalidates old work before
+    /// the next poll, including a changed cursor whose serialized reshape command is identical.
+    fn request_copper(
+        &mut self,
+        edit: Command,
+        layer: Option<String>,
+        sizes: (i64, i64, i64),
+        commit: bool,
+        cursor: Option<RequestCursor>,
+    ) -> Result<(), &'static str> {
+        let key = Key { source: edit.source, command: edit.id, params: edit.params, layer, sizes, cursor };
         if let Some(wanted) = &mut self.wanted
             && wanted.key == key
         {
@@ -70,13 +104,49 @@ impl Preparation {
         }
         self.generation = self.generation.wrapping_add(1);
         self.queue.cancel();
-        self.ready = self.ready.take().filter(|ready| ready.key == key);
+        self.ready = None;
         self.wanted = Some(Wanted { key, generation: self.generation, commit });
         self.notice = None;
         self.collisions.clear();
         self.failed = false;
         self.retryable_failure = false;
         Ok(())
+    }
+    /// Keep the cursor geometry with its generation so boundary refinement can finish on the copper worker.
+    pub(super) fn request_shove(&mut self, edit: Command, layer: Option<String>, sizes: (i64, i64, i64), cursor: ShoveCursor) {
+        let _ = self.request_copper(edit, layer, sizes, false, Some(RequestCursor::Shove(cursor)));
+    }
+    /// Validate a Stop sweep under one generation, with its target in the request key.
+    pub(super) fn request_stop(&mut self, edit: Command, layer: Option<String>, sizes: (i64, i64, i64), cursor: StopCursor) {
+        let _ = self.request_copper(edit, layer, sizes, false, Some(RequestCursor::Stop(cursor)));
+    }
+    /// Return the captured endpoint only while its request still matches the control sizes.
+    pub(super) fn stop_target(&self, sizes: (i64, i64, i64)) -> Option<(i64, i64)> {
+        let wanted = self.wanted.as_ref().filter(|wanted| wanted.key.sizes == sizes)?;
+        match &wanted.key.cursor {
+            Some(RequestCursor::Stop(cursor)) => Some(cursor.target),
+            _ => None,
+        }
+    }
+    /// The verified landing can differ from the requested endpoint when copper blocks the sweep.
+    pub(super) fn stop_landing(&self) -> Option<&StopLanding> {
+        self.ready.as_ref()?.edit.stop_landing()
+    }
+    /// Promote a completed Stop sweep without preparing its landing a second time.
+    pub(super) fn promote_stop(&mut self) {
+        if self.stop_landing().is_some()
+            && let Some(wanted) = &mut self.wanted
+        {
+            wanted.commit = true;
+        }
+    }
+    /// Check whether the current request remains authorized after a ribbon size change.
+    pub(super) fn requested_with_sizes(&self, sizes: (i64, i64, i64)) -> bool {
+        self.wanted.as_ref().is_some_and(|wanted| wanted.key.sizes == sizes)
+    }
+    /// A clamped preview belongs to the same validated edit that is promoted on release.
+    pub(super) fn shove_landing(&self) -> Option<&ShoveLanding> {
+        self.ready.as_ref()?.edit.shove_landing()
     }
     /// Revoke publication immediately; worker cancellation remains cooperative and never joins.
     pub(super) fn cancel(&mut self) {
@@ -104,6 +174,10 @@ impl Preparation {
     pub(super) fn ready(&self) -> bool {
         self.ready.is_some() && self.wanted.is_some()
     }
+    /// Identifies a completed preview so the canvas can adopt its copper once.
+    pub(super) fn ready_generation(&self) -> Option<u64> {
+        self.ready().then_some(self.generation)
+    }
     /// The current proposed geometry failed validation and cannot be placed.
     pub(super) fn refusal(&self) -> Option<&str> {
         self.notice.as_deref().filter(|_| self.failed)
@@ -116,6 +190,9 @@ impl Preparation {
     pub(super) fn status(&self) -> Option<String> {
         if let Some(notice) = &self.notice {
             return Some(notice.clone());
+        }
+        if self.ready() && !self.collisions.is_empty() {
+            return Some("Copper collisions in preview".into());
         }
         self.wanted.as_ref().map(|_| {
             self.queue
@@ -161,7 +238,10 @@ impl Preparation {
                     })
                 });
                 match result {
-                    Ok(Some(edit)) => self.ready = Some(Ready { key: wanted.key.clone(), edit }),
+                    Ok(Some(edit)) => {
+                        self.collisions.clone_from(edit.drag_clearance_collisions());
+                        self.ready = Some(Ready { key: wanted.key.clone(), edit });
+                    }
                     Ok(None) => {}
                     Err(error) => {
                         let commit = wanted.commit;
@@ -205,14 +285,17 @@ impl Preparation {
                 }
                 let context = self.context.as_ref().ok_or("route source unavailable")?;
                 let wanted = self.wanted.as_ref().ok_or("route request canceled")?;
-                let job = if wanted.key.command == pcbcraft_engine::ADD_TRACKS {
-                    session.prepare_interactive_route_with(context, &wanted.key.params)
-                } else {
-                    // Editor-chosen net targets are serialized with their permanent UUIDs.
-                    let params = session.project().map_or(std::borrow::Cow::Borrowed(&wanted.key.params), |project| {
-                        project.editor_command_params(wanted.key.command, &wanted.key.params)
-                    });
-                    session.prepare_copper_edit_with(context, wanted.key.command, params.as_ref())
+                let job = match &wanted.key.cursor {
+                    Some(RequestCursor::Shove(cursor)) => session.prepare_shove_cursor_with(context, &wanted.key.params, cursor.clone()),
+                    Some(RequestCursor::Stop(cursor)) => session.prepare_stop_cursor_with(context, cursor.clone()),
+                    None if wanted.key.command == pcbcraft_engine::ADD_TRACKS => session.prepare_interactive_route_with(context, &wanted.key.params),
+                    None => {
+                        // Editor-chosen net targets are serialized with their permanent UUIDs.
+                        let params = session.project().map_or(std::borrow::Cow::Borrowed(&wanted.key.params), |project| {
+                            project.editor_command_params(wanted.key.command, &wanted.key.params)
+                        });
+                        session.prepare_copper_edit_with(context, wanted.key.command, params.as_ref())
+                    }
                 }
                 .map_err(|e| e.to_string())?;
                 Ok::<_, String>(Request { id: wanted.generation, job })
@@ -346,7 +429,7 @@ impl PcbApp {
                     self.session.commit_copper_edit(edit).map_err(|e| e.to_string())
                 });
                 tracks.committed = None;
-                tracks.committed_ends.clear();
+                tracks.committed_paths.clear();
                 tracks.committed_move = None;
                 match result {
                     Ok(_) => {
@@ -507,6 +590,105 @@ mod tests {
         assert_eq!(s.revision(), revision + 1);
         assert_eq!(s.project().unwrap().board_view(view.board.target.unwrap()).unwrap().tracks()[0].end.x_nm, 99_000_000);
     }
+
+    /// Changing only the Stop endpoint invalidates a queued farther hover. The closer
+    /// release promotes its prepared landing without a second trip through the worker.
+    #[test]
+    fn stop_release_revokes_the_farther_hover_generation() {
+        let (mut s, mut view, layer) = fixture();
+        let pickup = Point { x_nm: 500_000, y_nm: 0 };
+        let add = command(&s, &view, &layer, 1_000_000);
+        s.apply(add.id, &add.params).unwrap();
+        view.bind_opened_project(&s);
+        view.switch(Workspace::Board, &s);
+        let board = view.board.target.unwrap();
+        let board_view = s.project().unwrap().board_view(board).unwrap();
+        let track = board_view.tracks()[0].id;
+        let geometry = Arc::new(pcbcraft_engine::board::movement::TrackDrag::capture(board_view, &BTreeSet::from([track]), track).unwrap());
+        let mut p = Preparation::default();
+        let sizes = (250_000, 600_000, 300_000);
+        let edit =
+            || Command::new(view.input(&s).unwrap(), pcbcraft_engine::RESHAPE_TRACKS, json!({"board":board.board,"expected_revision":s.revision()}));
+        let hover = StopCursor { geometry, pickup, target: (0, 125_000), previous_clear: (0, 0) };
+        p.request_stop(edit(), Some(layer.clone()), sizes, hover.clone());
+        assert!(poll(&mut p, &s, &view, &layer).is_none());
+        let old_generation = p.generation;
+        p.request_stop(edit(), Some(layer.clone()), sizes, StopCursor { target: (0, 50_000), ..hover });
+        assert_ne!(p.generation, old_generation);
+        for _ in 0..30 {
+            assert!(poll(&mut p, &s, &view, &layer).is_none());
+            if p.ready() {
+                break;
+            }
+        }
+        assert_eq!(p.stop_landing().unwrap().offset, (0, 50_000));
+        let completions = p.queue.completed;
+        p.promote_stop();
+        let (_, edit) = poll(&mut p, &s, &view, &layer).unwrap().unwrap();
+        assert_eq!(p.queue.completed, completions);
+        s.commit_copper_edit(edit).unwrap();
+        assert_eq!(s.project().unwrap().board_view(board).unwrap().tracks()[0].start.y_nm, 50_000);
+    }
+
+    /// Both cursor offsets influence a clamped shove even when the anchored path is identical.
+    #[test]
+    fn shove_cursor_changes_replace_running_and_ready_work_for_identical_paths() {
+        let (mut s, mut view, layer) = fixture();
+        let start = Point { x_nm: 0, y_nm: 0 };
+        let end = Point { x_nm: 0, y_nm: 5_080_000 };
+        s.apply(pcbcraft_engine::ADD_TRACKS, &json!({"layer":layer,"width_nm":250_000,"points":[start,end],"expected_revision":s.revision()}))
+            .unwrap();
+        for at in [start, end] {
+            s.apply(pcbcraft_engine::ADD_VIA, &json!({"at":at,"expected_revision":s.revision()})).unwrap();
+        }
+        view.bind_opened_project(&s);
+        view.switch(Workspace::Board, &s);
+        let board = view.board.target.unwrap();
+        let board_view = s.project().unwrap().board_view(board).unwrap();
+        let track = board_view.tracks()[0].id;
+        let geometry = Arc::new(pcbcraft_engine::board::movement::TrackDrag::capture(board_view, &BTreeSet::from([track]), track).unwrap());
+        let pickup = Point { x_nm: 0, y_nm: 2_540_000 };
+        let mut cursor = ShoveCursor { geometry, pickup, slide: false, target: (1_270_000, 0), previous_clear: (0, 0), pixel_nm: 25_000 };
+        let paths = cursor.geometry.paths_at(cursor.target, cursor.slide, pickup).unwrap();
+        let points = &paths[0].points;
+        let reshape = || {
+            Command::new(
+                view.input(&s).unwrap(),
+                pcbcraft_engine::RESHAPE_TRACKS,
+                json!({"board":board.board,"tracks":[{"track":track,"start":points[0],"end":points[points.len()-1],"bends":points[1..points.len()-1]}],"mode":"shove","expected_revision":s.revision()}),
+            )
+        };
+        let mut p = Preparation::default();
+        let sizes = (250_000, 600_000, 300_000);
+        p.request_shove(reshape(), Some(layer.clone()), sizes, cursor.clone());
+        assert!(poll(&mut p, &s, &view, &layer).is_none());
+        assert!(p.queue.busy());
+        let first = p.generation;
+
+        cursor.target.1 = 300_000;
+        assert_eq!(cursor.geometry.paths_at(cursor.target, cursor.slide, pickup).unwrap(), paths);
+        p.request_shove(reshape(), Some(layer.clone()), sizes, cursor.clone());
+        assert_ne!(p.generation, first, "the changed target supersedes the running job");
+        for _ in 0..80 {
+            assert!(poll(&mut p, &s, &view, &layer).is_none());
+        }
+        let ready = p.ready_generation().unwrap();
+        p.request_shove(reshape(), Some(layer.clone()), sizes, cursor.clone());
+        assert_eq!(p.ready_generation(), Some(ready), "the same cursor reuses ready work");
+
+        cursor.previous_clear = (635_000, 0);
+        p.request_shove(reshape(), Some(layer.clone()), sizes, cursor);
+        assert!(p.ready_generation().is_none(), "the changed clear bound supersedes the ready edit");
+        assert_ne!(p.generation, ready);
+        for _ in 0..80 {
+            assert!(poll(&mut p, &s, &view, &layer).is_none());
+        }
+        let ready = p.ready_generation().unwrap();
+        p.request(reshape(), Some(layer.clone()), sizes, true).unwrap();
+        assert_eq!(p.ready_generation(), Some(ready), "release promotes the current shove cursor");
+        assert!(poll(&mut p, &s, &view, &layer).unwrap().is_ok());
+    }
+
     /// Escape, focus loss, a different view, local width/layer changes and an intervening MCP edit
     /// revoke publication, including work already complete on the worker.
     #[test]

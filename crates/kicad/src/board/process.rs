@@ -47,3 +47,54 @@ fn length(node: &Node<'_>, field: &'static str) -> Result<Option<i64>, &'static 
 fn ratio(node: &Node<'_>, field: &'static str) -> Result<Option<f64>, &'static str> {
     optional_word(node, field)?.map(|word| word.parse::<f64>().ok().filter(|value| value.is_finite()).ok_or(field)).transpose()
 }
+
+/// Source-local copper and thermal policy, with absence inheriting the enclosing setting.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PadProcess {
+    pub clearance_nm: Option<i64>,
+    pub connection: Option<u8>,
+    pub gap_nm: Option<i64>,
+    pub spoke_width_nm: Option<i64>,
+    pub spoke_angle_mdeg: Option<u32>,
+}
+
+impl PadProcess {
+    /// Decode the documented footprint and pad tokens and their current aliases.
+    pub(super) fn local(node: &Node<'_>) -> Result<Self, &'static str> {
+        let old_connection = optional_word(node, "zone_connect")?;
+        let new_connection = optional_word(node, "zone_connection")?;
+        if old_connection.is_some() && new_connection.is_some() {
+            return Err("zone connection (written twice)");
+        }
+        let connection = match old_connection.or(new_connection) {
+            None | Some("-1") => None,
+            Some("0") => Some(0),
+            Some("1") => Some(1),
+            Some("2") => Some(2),
+            Some("3") => Some(3),
+            _ => return Err("zone connection"),
+        };
+        let legacy_width = length(node, "thermal_width")?;
+        let width = length(node, "thermal_bridge_width")?;
+        if legacy_width.is_some() && width.is_some() {
+            return Err("thermal spoke width (written twice)");
+        }
+        let dimension = |value: Option<i64>| match value {
+            Some(1..=100_000_000) => Ok(value),
+            None | Some(0) => Ok(None),
+            _ => Err("thermal dimensions must be non-negative and at most 100 mm"),
+        };
+        let clearance_nm = match length(node, "clearance")? {
+            value @ (None | Some(0..=100_000_000)) => value,
+            _ => return Err("clearance must be non-negative and at most 100 mm"),
+        };
+        let spoke_angle_mdeg = ratio(node, "thermal_bridge_angle")?.map(|angle| crate::millidegrees(angle) as u32);
+        Ok(Self {
+            clearance_nm,
+            connection,
+            gap_nm: dimension(length(node, "thermal_gap")?)?,
+            spoke_width_nm: dimension(width.or(legacy_width))?,
+            spoke_angle_mdeg,
+        })
+    }
+}

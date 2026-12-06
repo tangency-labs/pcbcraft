@@ -89,6 +89,15 @@ pub(crate) struct Draft {
 }
 
 impl Draft {
+    /// The control that closes the dialog without staging, which `editor.inspect` reports as
+    /// its dismiss: `pin_table:<document>:cancel`, or `pin_table:<document>:discard` while the
+    /// discard question replaces the footer. Both are disabled while a file loads.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn dismiss_target(&self) -> String {
+        let action = if self.discard_prompt == DiscardPrompt::Hidden { "cancel" } else { "discard" };
+        format!("pin_table:{}:{action}", self.document)
+    }
+
     /// Start a pin-table preview draft bound to one open symbol document revision, restoring any
     /// previously staged source text and mapping so staging stays visible and editable.
     pub(super) fn new(document: u64, revision: u64, staged: Option<&StagedPinTable>) -> Self {

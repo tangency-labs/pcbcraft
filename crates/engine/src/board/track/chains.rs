@@ -118,6 +118,7 @@ pub(crate) async fn capture(query: &ClearanceQuery) -> Result<Arc<Chains>, Comma
 
 /// Resolve only unambiguous endpoint joins. Pad/via/lock contacts, width/layer/net
 /// transitions, branch junctions and overlapping returns cannot become flexible degree-two bends.
+/// Keep contact indices through validation so separate layers of a pad stay distinct.
 async fn build(query: ClearanceQuery) -> Result<Chains, CommandError> {
     let view = query.authority().view().ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
     let mut work = Work::default();
@@ -167,6 +168,7 @@ async fn build(query: ClearanceQuery) -> Result<Chains, CommandError> {
     }
     let mut owner: Vec<_> = (0..query.objects().len()).collect();
     let mut units = BTreeMap::new();
+    let mut contact_nodes = Vec::new();
     let mut seen = BTreeSet::<usize>::new();
     for &source in tracks.keys() {
         if seen.contains(&source) {
@@ -205,20 +207,19 @@ async fn build(query: ClearanceQuery) -> Result<Chains, CommandError> {
                 for (i, _) in &members {
                     owner[*i] = root;
                 }
-                if let Some(chain) = contacts(&query, &tracks, members).await? {
+                if let Some((chain, nodes)) = contacts(&query, &tracks, members).await? {
                     units.insert(root, chain);
+                    contact_nodes.push((root, nodes));
                 }
             }
         }
     }
     let mut touching = BTreeSet::new();
-    for (&root, chain) in &units {
-        for name in &chain.contacts {
+    for (root, nodes) in contact_nodes {
+        for index in nodes {
             work.tick().await;
-            if let Some(&index) = names.get(name.as_str()) {
-                let other = owner[index];
-                touching.insert((root.min(other), root.max(other)));
-            }
+            let other = owner[index];
+            touching.insert((root.min(other), root.max(other)));
         }
     }
     let mut neighbors = BTreeMap::<usize, BTreeSet<usize>>::new();
@@ -299,12 +300,18 @@ async fn split_at_junctions(
         .collect())
 }
 
-/// Keep contact stations fixed and retain ordinary bends as soft hints. Unrepresentable
-/// chains stay as fixed copper in the planner and cannot be replaced by a caller.
-async fn contacts(query: &ClearanceQuery, tracks: &BTreeMap<usize, Track>, members: Vec<(usize, bool)>) -> Result<Option<Chain>, CommandError> {
+/// Keep contact stations fixed and retain ordinary bends as soft hints. Return exact
+/// contact indices for validation and keep the display addresses for the shove planner.
+/// Unrepresentable chains stay as fixed copper.
+async fn contacts(
+    query: &ClearanceQuery,
+    tracks: &BTreeMap<usize, Track>,
+    members: Vec<(usize, bool)>,
+) -> Result<Option<(Chain, BTreeSet<usize>)>, CommandError> {
     let mut work = Work::default();
     let own: BTreeSet<_> = members.iter().map(|p| p.0).collect();
     let mut contacts = own.iter().map(|i| query.objects()[*i].name.clone()).collect::<BTreeSet<_>>();
+    let mut contact_nodes = own.clone();
     let mut anchors = Vec::new();
     let mut protected_spans = Vec::new();
     let mut protected = 2;
@@ -317,12 +324,12 @@ async fn contacts(query: &ClearanceQuery, tracks: &BTreeMap<usize, Track>, membe
         anchors.push(Anchor { order: (position + 1) as f64, point: b, protected: position + 1 == members.len() });
         let (dx, dy) = ((b.x_nm - a.x_nm) as f64, (b.y_nm - a.y_nm) as f64);
         let span = dx * dx + dy * dy;
-        for other in query.candidates(&object.contour, &object.layers)? {
+        for candidate in query.candidates(&object.contour, &object.layers)? {
             work.tick().await;
-            if own.contains(&other) {
+            if own.contains(&candidate) {
                 continue;
             }
-            let other = &query.objects()[other];
+            let other = &query.objects()[candidate];
             if !object.contour.touches(&other.contour) {
                 continue;
             }
@@ -330,6 +337,7 @@ async fn contacts(query: &ClearanceQuery, tracks: &BTreeMap<usize, Track>, membe
             if protected > MAX_CONTACTS {
                 return Ok(None);
             }
+            contact_nodes.insert(candidate);
             contacts.insert(other.name.clone());
             let on_source = |t: f64| (t, Point { x_nm: (a.x_nm as f64 + t * dx).round() as i64, y_nm: (a.y_nm as f64 + t * dy).round() as i64 });
             let touches = |(_, p): &(f64, Point)| other.contour.touches(&Contour::capsule(*p, *p, object.contour.radius));
@@ -386,7 +394,7 @@ async fn contacts(query: &ClearanceQuery, tracks: &BTreeMap<usize, Track>, membe
     }
     anchors.sort_by(|a, b| a.order.total_cmp(&b.order).then(b.protected.cmp(&a.protected)));
     anchors.dedup_by(|a, b| a.point == b.point);
-    Ok(Some(Chain { members, anchors, contacts, protected_spans }))
+    Ok(Some((Chain { members, anchors, contacts, protected_spans }, contact_nodes)))
 }
 
 /// Use a touching lattice station when available. If the contact falls between two stations,
@@ -451,6 +459,48 @@ impl Chains {
     /// Contiguous source members are already checked as one stroke.
     pub fn same_run(&self, a: usize, b: usize) -> bool {
         self.owner[a] == self.owner[b]
+    }
+
+    /// Close legs on the same forward-going bend have overlapping clearance
+    /// envelopes. Follow the ordered source run through each proposed stroke
+    /// so a folded return or a separate branch still needs clearance.
+    pub(super) fn same_corner<'a>(&self, a: usize, b: usize, path: impl Fn(usize) -> Option<([Point; 2], &'a [Point])>) -> bool {
+        if !self.same_run(a, b) {
+            return false;
+        }
+        let Some(chain) = self.units.get(&self.owner[a]) else { return false };
+        let position = |i| chain.members.iter().position(|m| m.0 == i);
+        let (Some(from), Some(to)) = (position(a), position(b)) else { return false };
+        let mut cone: Option<Cone> = None;
+        let mut previous = None;
+        let mut legs = 0;
+        for &(member, reverse) in &chain.members[from.min(to)..=from.max(to)] {
+            let Some((mut ends, bends)) = path(member) else { return false };
+            if reverse {
+                ends.reverse();
+            }
+            if previous.is_some_and(|end| end != ends[0]) {
+                return false;
+            }
+            legs += bends.len() + 1;
+            if legs >= MAX_POINTS {
+                return false;
+            }
+            let mut start = ends[0];
+            for end in (0..bends.len()).map(|i| bends[if reverse { bends.len() - 1 - i } else { i }]).chain(std::iter::once(ends[1])) {
+                if let Some(cone) = &mut cone {
+                    cone.extend(start, end);
+                    if !cone.corner {
+                        return false;
+                    }
+                } else {
+                    cone = Some(Cone::new(start, end));
+                }
+                start = end;
+            }
+            previous = Some(ends[1]);
+        }
+        true
     }
 
     /// Same trace or an existing external trace contact. Internal candidate geometry
@@ -661,7 +711,9 @@ impl Validation {
         Self {
             future: Box::pin(async move {
                 let chains = capture(&query).await?;
-                chains.validate_paths(&query, &replacements, merge).await?;
+                if !replacements.is_empty() {
+                    chains.validate_paths(&query, &replacements, merge).await?;
+                }
                 Ok(chains)
             }),
         }

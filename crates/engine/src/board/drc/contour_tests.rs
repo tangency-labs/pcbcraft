@@ -1,5 +1,6 @@
 //! Original command-built boards exercise the resolved production pad geometry.
 use super::*;
+use crate::board::setup::LayerPurpose;
 use crate::board::track::lands;
 use crate::{
     ADD_TRACKS, ADD_VIA, ASSIGN_FOOTPRINT, INITIALIZE_BOARD_SETUP, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR, SET_FOOTPRINT_TRANSFORM,

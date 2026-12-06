@@ -36,6 +36,7 @@ pcbcraft-engine = { workspace = true }
 pcbcraft-geometry = { path = "../geometry" }
 eframe = { workspace = true }
 egui = { workspace = true }
+image = { version = "=0.25.10", default-features = false, features = ["png"] }
 log = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -43,11 +44,15 @@ uuid = { version = "=1.29.0", features = ["serde"] }
 sha2 = { version = "=0.10.9", optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+semver = "=1.0.28"
+sha2 = "=0.10.9"
 pcbcraft-board-solid = { path = "../board-solid" }
 solidcraft-geom = { workspace = true }
 solidcraft-gpu = { workspace = true }
 solidcraft-render = { workspace = true }
-image = { version = "=0.25.10", default-features = false, features = ["hdr", "png"] }
+image = { version = "=0.25.10", default-features = false, features = ["hdr"] }
+# `ui.screenshot` returns its PNG inline in the live JSON reply.
+base64 = "=0.22.1"
 solidcraft-viewport = { workspace = true }
 solidcraft-viewport-egui = { workspace = true }
 solidcraft-viewport-gpu = { workspace = true }

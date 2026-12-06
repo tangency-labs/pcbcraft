@@ -178,3 +178,77 @@ fn every_schematic_command_discovers_its_sheet_parameter() {
         assert_eq!(command.to_json()["params"]["properties"]["sheet"]["format"], "uuid");
     }
 }
+
+/// Without `sheet`, connecting pins in a multi-sheet project targets the sheet holding both
+/// symbols; terminals on different sheets are refused without a change, an explicit sheet still
+/// works, and other sheet-scoped commands still require `sheet`.
+#[test]
+fn connect_pins_infers_the_sheet_holding_both_symbols() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let main = s.project().unwrap().sheet_target();
+    apply(&mut s, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+    apply(&mut s, CREATE_SHEET, json!({"name":"Power"}));
+    let power = s.project().unwrap().sheets().nth(1).unwrap().target;
+    for (x, y) in [(0, 0), (20_000_000, 0), (0, 40_000_000), (20_000_000, 40_000_000)] {
+        apply(&mut s, PLACE_RESISTOR, json!({"sheet":power.id(),"x_nm":x,"y_nm":y}));
+    }
+    let on_main = s.project().unwrap().for_sheet(main).unwrap().symbols()[0].id();
+    let on_power: Vec<_> = s.project().unwrap().for_sheet(power).unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
+    let pins = |from: &str, to: &str| json!({"from":{"symbol":from,"terminal":"2"},"to":{"symbol":to,"terminal":"1"}});
+
+    apply(&mut s, CONNECT_PINS, pins(&on_power[0], &on_power[1]));
+    let project = s.project().unwrap();
+    assert_eq!(project.for_sheet(power).unwrap().wires().len(), 1);
+    assert!(project.for_sheet(main).unwrap().wires().is_empty());
+
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    let mut refused = |params: Value| {
+        let mut params = params;
+        params["expected_revision"] = json!(revision);
+        let error = s.apply(CONNECT_PINS, &params).unwrap_err();
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+        assert_eq!(s.revision(), revision);
+        match error {
+            CommandError::InvalidParams(message) => message,
+            other => panic!("expected invalid_params, got {other:?}"),
+        }
+    };
+    let message = refused(pins(&on_main, &on_power[2]));
+    assert!(message.contains(&on_main) && message.contains(&on_power[2]) && message.contains("Main") && message.contains("Power"), "{message}");
+    let message = refused(pins(&on_power[2], "symbol-999999"));
+    assert!(message.contains("symbol-999999") && message.contains("not on any sheet"), "{message}");
+    // An explicit sheet is still authoritative, so it cannot reach the other sheet's symbol.
+    let mut mismatched = pins(&on_main, &on_power[2]);
+    mismatched["sheet"] = json!(power.id());
+    refused(mismatched);
+
+    let mut explicit = pins(&on_power[2], &on_power[3]);
+    explicit["sheet"] = json!(power.id());
+    apply(&mut s, CONNECT_PINS, explicit);
+    assert_eq!(s.project().unwrap().for_sheet(power).unwrap().wires().len(), 2);
+
+    // The inference is specific to this command.
+    let revision = s.revision();
+    let moved = s.apply(MOVE_SYMBOL, &json!({"symbol":on_power[0],"x_nm":0,"y_nm":1_000_000,"expected_revision":revision}));
+    assert!(matches!(moved, Err(CommandError::InvalidParams(message)) if message == "sheet is required when a project has multiple sheets"));
+}
+
+/// A symbol found on more than one sheet leaves an omitted sheet ambiguous; the existing
+/// refusal is kept rather than picking one of them.
+#[test]
+fn inferred_connection_sheet_refuses_a_symbol_on_several_sheets() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    apply(&mut s, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+    apply(&mut s, PLACE_RESISTOR, json!({"x_nm":20_000_000,"y_nm":0}));
+    let mut project = s.project().unwrap().clone();
+    let symbols = Arc::clone(&project.sheets[0].symbols);
+    let ends = json!({"from":{"symbol":symbols[0].id(),"terminal":"2"},"to":{"symbol":symbols[1].id(),"terminal":"1"}});
+    let mut copy = SchematicSheet::empty(uuid::Uuid::from_u128(7), "Copy".into());
+    copy.symbols = symbols;
+    Arc::make_mut(&mut project.sheets).push(copy);
+    let error = project.sheet_for_terminals(&ends, ["from", "to"]).unwrap_err();
+    assert!(matches!(error, CommandError::InvalidParams(message) if message == "sheet is required when a project has multiple sheets"));
+}

@@ -203,7 +203,7 @@ impl PcbApp {
         let next = if let Some(part) = open_orderable {
             Record::new_orderable(self.session.libraries(), part).and_then(|record| self.library_editors.open_part(record, false, None)).map(Some)
         } else if let Some(record) = edit_orderable {
-            self.library_editors.open_part(record, true, None).map(Some)
+            self.edit_orderable_document(record).map(Some)
         } else {
             Ok(None)
         };

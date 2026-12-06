@@ -1028,7 +1028,11 @@ fn reshape_shove_limit_is_compatible_with_plain_reshape() {
     let params = old["params"].as_object_mut().unwrap();
     params.remove("if");
     params.remove("then");
-    params.get_mut("properties").unwrap().as_object_mut().unwrap().remove("mode");
+    params.remove("allOf");
+    let properties = params.get_mut("properties").unwrap().as_object_mut().unwrap();
+    for field in ["mode", "allow_copper_collisions", "allow_clearance_violations"] {
+        properties.remove(field);
+    }
     let changes = compare(crate::RESHAPE_TRACKS, &old, &current);
     assert!(!changes.is_empty() && changes.iter().all(|change| !change.breaking), "{changes:?}");
 

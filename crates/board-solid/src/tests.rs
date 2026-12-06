@@ -6,7 +6,7 @@ use pcbcraft_engine::{
     ASSIGN_FOOTPRINT, INITIALIZE_BOARD_SETUP, INITIALIZE_UPDATE_BASELINE, PLACE_ASSIGNED_FOOTPRINT, PLACE_FOOTPRINT, PLACE_SYMBOL, SET_BOARD_SETUP,
     SET_FOOTPRINT_TRANSFORM, Session,
     authoring::{Action, Item, Kind, Primitive},
-    board::{definition::CircularNpth, drawing::ADD_DRAWING},
+    board::{definition::CircularNpth, drawing::ADD_DRAWING, setup::LayerPurpose},
     library::{LIBRARY_FORMAT, sources::LOAD},
     schematic::Point,
 };
@@ -52,6 +52,129 @@ fn draw(session: &mut Session, points: &[[i64; 2]], closed: bool) {
 
 fn add_rectangle(session: &mut Session) {
     draw(session, &[[5_000_000, -3_000_000], [55_000_000, -3_000_000], [55_000_000, 27_000_000], [5_000_000, 27_000_000]], true);
+}
+
+#[test]
+fn footprint_cutout_moves_the_substrate_opening() {
+    use pcbcraft_engine::kicad_import;
+    let schematic = "(kicad_sch (version 20231120) (lib_symbols))";
+    let source = r#"(kicad_pcb (version 20260206)
+        (gr_rect (start 0 0) (end 60 60) (layer "Edge.Cuts"))
+        (footprint "Original:Cutout" (layer "F.Cu") (at 15 20) (attr board_only) (property "Reference" "H9")
+            (fp_rect (start 2 3) (end 6 8) (layer "Edge.Cuts"))))"#;
+    let project = kicad_import::board::import(kicad_import::import(schematic, "Cutout mesh").unwrap(), source).unwrap().project;
+    let mut session = Session::default();
+    session.open_snapshot(project);
+    let old = [19_000_101, 25_000_501];
+    let new = [39_000_101, 35_000_501];
+    let mesh = display_board(view(&session), 10_000).unwrap().0;
+    assert_eq!(vertical_hits(&mesh, old), [false; 2]);
+    assert_eq!(vertical_hits(&mesh, new), [true; 2]);
+    let id = view(&session).footprints().next().unwrap().id;
+    apply(&mut session, SET_FOOTPRINT_TRANSFORM, json!({"footprint":id,"x_nm":35_000_000,"y_nm":30_000_000,"side":"front","rotation":0}));
+    let mesh = display_board(view(&session), 10_000).unwrap().0;
+    assert_eq!(vertical_hits(&mesh, old), [true; 2]);
+    assert_eq!(vertical_hits(&mesh, new), [false; 2]);
+}
+
+#[test]
+fn machined_pad_recesses_follow_the_footprint_and_keep_the_pilot_open() {
+    use pcbcraft_engine::kicad_import;
+
+    let schematic = "(kicad_sch (version 20231120) (lib_symbols))";
+    let source = r#"(kicad_pcb (version 20260206)
+        (gr_rect (start 0 0) (end 30 30) (layer "Edge.Cuts"))
+        (footprint "Original:Machined" (layer "B.Cu") (at 10 10) (attr board_only) (property "Reference" "H1")
+          (pad "1" thru_hole circle (at 0 0) (size 2 2) (drill 0.8) (layers "*.Cu" "*.Mask")
+            (front_post_machining counterbore (size 1.6) (depth 0.3)))
+          (pad "2" thru_hole circle (at 3 0) (size 2 2) (drill 0.8) (layers "*.Cu" "*.Mask")
+            (back_post_machining countersink (size 1.6) (angle 90)))
+          (pad "" np_thru_hole circle (at 6 0) (size 0.8 0.8) (drill 0.8) (layers "*.Cu" "*.Mask")
+            (back_post_machining counterbore (size 1.6) (depth 0.25)))))"#;
+    let project = kicad_import::board::import(kicad_import::import(schematic, "Machined mesh").unwrap(), source).unwrap().project;
+    let mut session = Session::default();
+    session.open_snapshot(project);
+    let board = view(&session);
+    let result = display_board(board, 5_000);
+    if cfg!(all(target_arch = "wasm32", not(feature = "wasm-kernel"))) {
+        assert_eq!(result.unwrap_err().code(), ErrorCode::KernelUnavailable);
+        return;
+    }
+    let (mesh, thickness) = result.unwrap();
+    let z = thickness.nm();
+    let footprint = board.footprints().next().unwrap();
+    let mounting_hole = board1_xy(footprint.non_plated_holes[0].center);
+    let [bore, sink] = [&footprint.pads[0], &footprint.pads[1]].map(|pad| board1_xy(pad.center));
+    let offset = |[x, y]: [i64; 2], dx| [x + dx, y + 1_230];
+    assert_eq!(surface_hits(&mesh, offset(bore, 0), z), [false, false]);
+    assert_eq!(surface_hits(&mesh, offset(sink, 0), z), [false, false]);
+    assert_eq!(surface_hits(&mesh, offset(bore, 650_000), z), [true, false]);
+    assert_eq!(surface_hits(&mesh, offset(sink, 650_000), z), [false, true]);
+    assert_eq!(surface_hits(&mesh, offset(bore, 900_000), z), [true, true]);
+    assert_eq!(surface_hits(&mesh, offset(sink, 900_000), z), [true, true]);
+    assert!(mesh.positions_nm.iter().any(|point| point[2] == -300_000));
+    assert!(mesh.positions_nm.iter().any(|point| point[2] == -z + 400_000));
+    assert_eq!(surface_hits(&mesh, offset(mounting_hole, 0), z), [false, false]);
+    assert_eq!(surface_hits(&mesh, offset(mounting_hole, 650_000), z), [false, true]);
+    let solid = BoardSolid::build(board).unwrap();
+    let step = String::from_utf8(write_step("Machined board", &[solid.body]).unwrap()).unwrap();
+    assert!(step.contains("CONICAL_SURFACE"));
+
+    let id = footprint.id;
+    apply(&mut session, SET_FOOTPRINT_TRANSFORM, json!({"footprint":id,"x_nm":10_000_000,"y_nm":10_000_000,"side":"front","rotation":0}));
+    let board = view(&session);
+    let footprint = board.footprints().next().unwrap();
+    let mounting_hole = board1_xy(footprint.non_plated_holes[0].center);
+    let [bore, sink] = [&footprint.pads[0], &footprint.pads[1]].map(|pad| board1_xy(pad.center));
+    let mesh = display_board(board, 5_000).unwrap().0;
+    assert_eq!(surface_hits(&mesh, offset(bore, 650_000), z), [false, true]);
+    assert_eq!(surface_hits(&mesh, offset(sink, 650_000), z), [true, false]);
+    assert_eq!(surface_hits(&mesh, offset(mounting_hole, 650_000), z), [true, false]);
+}
+
+fn surface_hits(mesh: &substrate::BoardMesh, point: [i64; 2], thickness: i64) -> [bool; 2] {
+    [-thickness, 0].map(|height| {
+        mesh.triangles.iter().any(|triangle| {
+            let [a, b, c] = triangle.map(|index| mesh.positions_nm[index as usize]);
+            if [a[2], b[2], c[2]] != [height; 3] {
+                return false;
+            }
+            let edge = |u: [i64; 3], v: [i64; 3], [x, y]: [i64; 2]| {
+                i128::from(v[0] - u[0]) * i128::from(y - u[1]) - i128::from(v[1] - u[1]) * i128::from(x - u[0])
+            };
+            let winding = edge(a, b, [c[0], c[1]]).signum();
+            winding != 0 && [edge(a, b, point), edge(b, c, point), edge(c, a, point)].into_iter().all(|d| d * winding >= 0)
+        })
+    })
+}
+
+#[test]
+fn substrate_uses_finished_through_slot_dimensions() {
+    use pcbcraft_engine::kicad_import;
+    let schematic = "(kicad_sch (version 20231120) (lib_symbols))";
+    for pad in [
+        r#"(pad "" np_thru_hole oval (at 0 0) (size 4 2) (drill oval 4 2) (layers "*.Cu" "*.Mask"))"#,
+        r#"(pad "1" thru_hole oval (at 0 0) (size 5 3) (drill oval 4 2) (layers "*.Cu" "*.Mask"))"#,
+    ] {
+        let source = format!(
+            r#"(kicad_pcb (version 20260206)
+            (gr_rect (start 0 0) (end 30 30) (layer "Edge.Cuts"))
+            (footprint "Original:Slot" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "H1")
+              {pad}))"#
+        );
+        let project = kicad_import::board::import(kicad_import::import(schematic, "Slot mesh").unwrap(), &source).unwrap().project;
+        let board = project.boards().next().unwrap();
+        let result = display_board(board, 10_000);
+        if cfg!(all(target_arch = "wasm32", not(feature = "wasm-kernel"))) {
+            assert_eq!(result.unwrap_err().code(), ErrorCode::KernelUnavailable);
+            continue;
+        }
+        let mesh = result.unwrap().0;
+        assert_eq!(vertical_hits(&mesh, [8_200_000, 10_000_123]), [false; 2]);
+        assert_eq!(vertical_hits(&mesh, [11_800_000, 10_000_123]), [false; 2]);
+        assert_eq!(vertical_hits(&mesh, [10_000_123, 11_200_000]), [true; 2]);
+        assert_eq!(vertical_hits(&mesh, [12_200_000, 10_000_123]), [true; 2]);
+    }
 }
 
 /// The command-built 50 × 30 mm test board, deliberately away from board zero, with a 3 mm via.
@@ -138,7 +261,7 @@ fn board_solid_uses_finished_thickness_and_rotated_pad_drill_centres() {
 #[test]
 fn cuts_footprint_non_plated_holes_at_their_finished_diameter() {
     let mut editor = pcbcraft_engine::authoring::Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
-    let hole = CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000 };
+    let hole = CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() };
     editor.execute(editor.revision(), Action::Insert { primitive: Primitive::NonPlatedHole { hole } }).unwrap();
     let item = editor.snapshot();
     let definition = item.footprint().unwrap();

@@ -1,7 +1,10 @@
 //! Original command-built boards cover the checker output independently of message formatting.
 use super::*;
 use crate::{
-    board::track::tests::{copper_layers, routed_fixture, view},
+    board::{
+        setup::LayerPurpose,
+        track::tests::{copper_layers, routed_fixture, view},
+    },
     net_classes,
     nets::{Anchor, AnchorKind},
 };
@@ -205,7 +208,90 @@ fn zone_and_outline_reports() -> Vec<Report> {
     let finding = ambiguous.violations.iter().find(|finding| finding.kind == Kind::AmbiguousOutline).unwrap();
     assert_eq!(finding.items, drawings.iter().map(Uuid::to_string).collect::<Vec<_>>());
     assert_eq!((finding.rule_id, finding.measured, finding.required), (RuleId::OutlineNesting, None, None));
-    vec![stricter, unfilled, disconnected, unavailable, ambiguous]
+
+    let mut sliver = routed_fixture();
+    super::tests::outline(&mut sliver);
+    let front = copper_layers(&sliver)[0];
+    let clearance = view(&sliver).effective_rules().values.clearance_nm + crate::board::fill::CLEARANCE_RESERVE_NM;
+    let width = 250_000_i64;
+    let x1 = 4_000_000_i64;
+    let x2 = x1 + width + 2 * clearance + 500;
+    for x in [x1, x2] {
+        apply(&mut sliver, crate::ADD_TRACKS, json!({"layer":front,"width_nm":width,"points":[{"x_nm":x,"y_nm":0},{"x_nm":x,"y_nm":10_000_000}]}));
+    }
+    let line = view(&sliver).ratsnest().unwrap().lines[0].clone();
+    let pad = format!("{}:{}", line.from.footprint, line.from.pad.number.as_str());
+    let target = view(&sliver).net_class_target_for_copper(&pad).unwrap().unwrap();
+    let points = [[-5_000_000, -5_000_000], [25_000_000, -5_000_000], [25_000_000, 35_000_000], [-5_000_000, 35_000_000]]
+        .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    apply(&mut sliver, ADD_ZONE, json!({"layer":front,"target":target,"points":points}));
+    sliver.execute(crate::board::fill::REFILL_ZONES, &json!({})).unwrap();
+    let fabrication = report(&mut sliver, json!({}));
+    let finding = fabrication.violations.iter().find(|finding| finding.kind == Kind::ZoneFabrication).unwrap();
+    assert_eq!((finding.rule_id, finding.measured, finding.required), (RuleId::ZoneFabricationExport, None, None));
+
+    let mut silk = routed_fixture();
+    super::tests::outline(&mut silk);
+    let front_silk = view(&silk)
+        .layers()
+        .into_iter()
+        .find(|layer| layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(crate::board::setup::Side::Front))
+        .unwrap()
+        .id;
+    let pad_center = view(&silk).footprints().next().unwrap().pads[0].center;
+    apply(
+        &mut silk,
+        crate::ADD_DRAWING,
+        json!({"layer":front_silk,"points":[pad_center,Point { x_nm: pad_center.x_nm + 500_000, y_nm: pad_center.y_nm }],"closed":false,"stroke_nm":100_000}),
+    );
+    let silk_clearance = report(&mut silk, json!({}));
+    let finding = silk_clearance.violations.iter().find(|finding| finding.kind == Kind::SilkscreenClearance).unwrap();
+    assert_eq!(finding.rule_id, RuleId::SilkscreenPadClearance);
+    assert!(finding.measured.is_some() && finding.required.is_some());
+    assert!(finding.rule_source.baseline.is_none());
+
+    let mut silk_no_setup = routed_fixture();
+    let mut reopened = silk_no_setup.project().unwrap().clone();
+    Arc::make_mut(&mut reopened.board).setup = None;
+    silk_no_setup.open_snapshot(Arc::new(reopened));
+    let silk_unavailable = report(&mut silk_no_setup, json!({}));
+    let finding = silk_unavailable.violations.iter().find(|finding| finding.kind == Kind::SilkscreenUnavailable).unwrap();
+    assert_eq!((finding.rule_id, finding.measured, finding.required), (RuleId::SilkscreenClearanceSupport, None, None));
+
+    let mut restricted = routed_fixture();
+    super::tests::outline(&mut restricted);
+    let front = copper_layers(&restricted)[0];
+    apply(
+        &mut restricted,
+        crate::ADD_TRACKS,
+        json!({"layer":front,"width_nm":250_000,"points":[{"x_nm":0,"y_nm":25_000_000},{"x_nm":2_000_000,"y_nm":25_000_000}]}),
+    );
+    let mut reopened = restricted.project().unwrap().clone();
+    let placement = reopened.board.footprints[0].clone();
+    let (ox, oy) = (placement.x_nm, placement.y_nm);
+    let key = placement.key().unwrap();
+    let definition = Arc::make_mut(Arc::make_mut(&mut reopened.board).definitions.get_mut(&key).unwrap());
+    definition.rule_areas.push(crate::board::footprint_rule_area::RuleArea {
+        id: "keepout-1".into(),
+        name: Some("Track exclusion".into()),
+        boundary: [
+            Point { x_nm: -ox - 1_000_000, y_nm: 24_000_000 - oy },
+            Point { x_nm: 3_000_000 - ox, y_nm: 24_000_000 - oy },
+            Point { x_nm: 3_000_000 - ox, y_nm: 26_000_000 - oy },
+            Point { x_nm: -ox - 1_000_000, y_nm: 26_000_000 - oy },
+        ]
+        .into(),
+        holes: Vec::new(),
+        layers: vec![crate::board::padstack::CopperSelector::Mounting],
+        disallow: vec![crate::board::footprint_rule_area::Restriction::Tracks],
+    });
+    definition.format = crate::board::definition::CURRENT_FORMAT.into();
+    restricted.open_snapshot(Arc::new(reopened));
+    let rule_area = report(&mut restricted, json!({}));
+    let finding = rule_area.violations.iter().find(|finding| finding.kind == Kind::RuleArea).unwrap();
+    assert_eq!((finding.rule_id, finding.measured, finding.required), (RuleId::RuleAreaRestriction, None, None));
+
+    vec![stricter, unfilled, disconnected, unavailable, ambiguous, fabrication, silk_clearance, silk_unavailable, rule_area]
 }
 
 /// Commands construct the fixtures; unavailable class policy and conflicting via geometry are
@@ -305,6 +391,7 @@ mod draft2020_12 {
         "maxProperties",
         "items",
         "minItems",
+        "maxItems",
         "uniqueItems",
         "oneOf",
     ];
@@ -349,7 +436,7 @@ mod draft2020_12 {
                 "format" => assert_eq!(value.as_str(), Some("uuid"), "unsupported format: {value}"),
                 "type" => assert!(matches!(value.as_str(), Some("object" | "string" | "array" | "integer")), "unsupported type: {value}"),
                 "minimum" | "maximum" => assert!(as_i128(value).is_some(), "{key} must be integer"),
-                "minItems" | "maxProperties" => assert!(value.as_u64().is_some(), "{key} must be non-negative integer"),
+                "minItems" | "maxItems" | "maxProperties" => assert!(value.as_u64().is_some(), "{key} must be non-negative integer"),
                 "uniqueItems" => assert!(value.is_boolean(), "uniqueItems must be boolean"),
                 "required" => {
                     for item in value.as_array().expect("required must be array") {
@@ -358,7 +445,7 @@ mod draft2020_12 {
                 }
                 "enum" => assert!(!value.as_array().expect("enum must be array").is_empty()),
                 "$schema" | "$id" | "title" | "const" => {}
-                _ => unreachable!(),
+                other => panic!("unsupported schema keyword: {other}"),
             }
         }
     }
@@ -486,6 +573,11 @@ mod draft2020_12 {
             {
                 return Err(format!("{path}: array length {} < minItems {min_items}", array.len()));
             }
+            if let Some(max_items) = obj.get("maxItems").and_then(Value::as_u64)
+                && (array.len() as u64) > max_items
+            {
+                return Err(format!("{path}: array length {} > maxItems {max_items}", array.len()));
+            }
             if obj.get("uniqueItems").and_then(Value::as_bool) == Some(true) {
                 for (i, left) in array.iter().enumerate() {
                     for right in &array[i + 1..] {
@@ -536,7 +628,11 @@ fn finding_fixtures_cover_the_current_kind_inventory() {
             Kind::ZoneNetUnavailable,
             Kind::ZoneDisconnected,
             Kind::ZoneFillUnavailable,
+            Kind::ZoneFabrication,
             Kind::AmbiguousOutline,
+            Kind::SilkscreenClearance,
+            Kind::SilkscreenUnavailable,
+            Kind::RuleArea,
         ])
     );
 }
@@ -642,12 +738,12 @@ fn finding_arc_track_emits_typed_width_and_clearance_metadata() {
         direction: Direction::Counterclockwise,
     };
     let arc_id = arc.id.to_string();
-    apply(&mut session, SET_ARCS, json!({"board":board,"arcs":[arc]}));
     apply(
         &mut session,
         crate::ADD_TRACKS,
         json!({"layer":layer,"width_nm":200_000,"points":[{"x_nm":12_300_000,"y_nm":24_500_000},{"x_nm":12_300_000,"y_nm":25_500_000}]}),
     );
+    apply(&mut session, SET_ARCS, json!({"board":board,"arcs":[arc]}));
     let track_id = view(&session).tracks()[0].id.to_string();
     let checked = report(&mut session, json!({"min_track_width_nm":200_000,"clearance_nm":200_000}));
     let width = checked
@@ -764,7 +860,7 @@ fn finding_metadata_preserves_operands_and_policy_provenance() {
     let mut baselines = BTreeSet::new();
     for report in reports {
         for finding in &report.violations {
-            let numeric = match finding.kind {
+            let has_rule_property = match finding.kind {
                 Kind::Clearance | Kind::TrackWidth | Kind::ViaDiameter | Kind::ViaDrill | Kind::AnnularRing | Kind::EdgeClearance => true,
                 Kind::NetClassConflict
                 | Kind::ViaNetUnresolved
@@ -778,14 +874,19 @@ fn finding_metadata_preserves_operands_and_policy_provenance() {
                 | Kind::ZoneNetUnavailable
                 | Kind::ZoneDisconnected
                 | Kind::ZoneFillUnavailable
-                | Kind::AmbiguousOutline => false,
+                | Kind::ZoneFabrication
+                | Kind::AmbiguousOutline
+                | Kind::SilkscreenClearance
+                | Kind::SilkscreenUnavailable
+                | Kind::RuleArea => false,
             };
+            let numeric = has_rule_property || finding.kind == Kind::SilkscreenClearance;
             // Fill clearance and board-edge region tests report the request bound without a distance.
             let fill_bound = finding.bound_basis == Some(BoundBasis::ZoneRegion);
             assert_eq!(finding.schema, FindingSchema::V1);
             assert_eq!(finding.measured.is_some(), numeric && !fill_bound);
             assert_eq!(finding.required.is_some(), numeric);
-            assert_eq!(finding.rule_id.property().is_some(), numeric);
+            assert_eq!(finding.rule_id.property().is_some(), has_rule_property);
             let mut policies: Vec<_> = finding.items.iter().filter_map(|item| report.class_rules.as_ref()?.objects.get(item).copied()).collect();
             policies.sort_unstable();
             policies.dedup();
@@ -806,6 +907,10 @@ fn finding_metadata_preserves_operands_and_policy_provenance() {
                 }
             } else {
                 assert!(finding.rule_source.baseline.is_none());
+                if finding.kind == Kind::SilkscreenClearance {
+                    assert_eq!(finding.measured.unwrap().unit, Unit::Nanometres);
+                    assert_eq!(finding.required.unwrap().comparator, Comparator::Min);
+                }
             }
         }
     }

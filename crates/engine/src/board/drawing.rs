@@ -77,7 +77,7 @@ pub(crate) struct Drawings {
 }
 
 /// Derive only compatibility/presentation identities, never identities for newly authored items.
-fn compatibility_id(board: Uuid, domain: &[u8]) -> Uuid {
+pub(super) fn compatibility_id(board: Uuid, domain: &[u8]) -> Uuid {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     hash.update(domain);
@@ -124,6 +124,7 @@ impl BoardView<'_> {
             .drawings()
             .into_iter()
             .filter(|drawing| layers.iter().any(|layer| layer.id == drawing.layer && layer.purpose == LayerPurpose::Outline))
+            .chain(self.footprint_outline().filter(|drawing| !drawing.closed))
             .flat_map(|drawing| drawing.points)
             .collect();
         let first = *points.first()?;

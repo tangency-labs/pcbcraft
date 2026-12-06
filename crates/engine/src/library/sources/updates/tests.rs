@@ -668,7 +668,7 @@ fn adoption_of_one_instance_keeps_the_other_on_its_original_revision() {
     let revisions = |project: &Project| project.components().map(|component| component.definition.revision()).collect::<Vec<_>>();
     assert_eq!(revisions(&session.snapshot().unwrap()), [2, 1]);
     let report = session.execute(AVAILABLE_REVISIONS, &json!({})).unwrap();
-    assert_eq!(report["outdated_instances"], json!([ids[1]]));
+    assert_eq!(report["outdated_instances"], json!([instance_uuids(session.project().unwrap())[1]]));
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();
     let mut reopened = Session::default();
     reopened.open_snapshot(decode_documents(&saved).unwrap());
@@ -688,8 +688,9 @@ fn adoption_refuses_a_generic_part_whose_dependencies_change() {
     session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
     let before = session.snapshot().unwrap();
     let instance = before.components().next().unwrap().id();
+    let instance_uuid = instance_uuids(&before)[0];
     let report = session.execute(AVAILABLE_REVISIONS, &json!({})).unwrap();
-    assert_eq!(report["outdated_instances"], json!([instance]));
+    assert_eq!(report["outdated_instances"], json!([instance_uuid]));
     let error = session.execute(PREVIEW_ADOPTION, &json!({"instances":[instance],"expected_revision":session.revision()})).unwrap_err();
     assert!(error.to_string().contains("changes part semantics or exact dependencies"), "{error}");
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
@@ -743,8 +744,9 @@ fn adoption_refuses_an_instance_with_a_manufacturer_selection() {
     let instance = before.components().next().unwrap();
     assert!(instance.part.as_ref().unwrap().manufacturer.is_some());
     let instance = instance.id();
+    let instance_uuid = instance_uuids(&before)[0];
     let report = session.execute(AVAILABLE_REVISIONS, &json!({})).unwrap();
-    assert_eq!(report["outdated_instances"], json!([instance]));
+    assert_eq!(report["outdated_instances"], json!([instance_uuid]));
     let error = session.execute(PREVIEW_ADOPTION, &json!({"instances":[instance],"expected_revision":session.revision()})).unwrap_err();
     assert!(error.to_string().contains("orderable selection names the old exact generic part revision"), "{error}");
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));

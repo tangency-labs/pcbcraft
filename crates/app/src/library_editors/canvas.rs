@@ -193,7 +193,7 @@ fn points(primitive: &Primitive) -> Vec<Point> {
         ],
         Primitive::Polyline { points } => points.clone(),
         Primitive::Pad { pad } => {
-            let mut points = mounting_land(pad).map_or_else(|| vec![pad.center], |land| land.corners.to_vec());
+            let mut points = mounting_land(pad).map_or_else(|| vec![pad.center], |land| land.bounds_points().to_vec());
             if let Some(diameter) = pad.drill_nm {
                 let radius = (diameter + 1) / 2;
                 points.extend([-radius, radius].map(|delta| Point { x_nm: pad.center.x_nm + delta, y_nm: pad.center.y_nm + delta }));
@@ -759,12 +759,38 @@ impl Document {
         Some((paths, trimmed))
     }
 
+    /// Preview every footprint's assembly label with a sample designator, at its default or custom
+    /// position, rotation and size, with the stroke width it uses.
+    fn assembly_label_preview(&mut self, item: &Item) -> Option<(std::sync::Arc<[Vec<Point>]>, i64)> {
+        if item.kind != Kind::Footprint {
+            return None;
+        }
+        let revision = self.session.revision();
+        if let Some((cached, paths, stroke)) = &self.assembly_label_preview
+            && *cached == revision
+        {
+            return Some((paths.clone(), *stroke));
+        }
+        let definition = item.draft_footprint().ok()?;
+        let stroke = definition.assembly_label().size.stroke_width_nm;
+        let paths: std::sync::Arc<[_]> = definition.assembly_label_paths("REF").into();
+        self.assembly_label_preview = Some((revision, paths.clone(), stroke));
+        Some((paths, stroke))
+    }
+
     /// Navigate and edit the focused pane through revision-checked transactions. Directional
     /// boxes, modifier selection, clipboard placement and repeated drawing share stable IDs.
     /// The grid is painted with `grid`'s opacity and style in the colour of [`grid_ink`].
     pub(super) fn canvas(&mut self, ui: &mut Ui, area: Rect, covered: [Rect; 2], navigation: Navigation, grid: (u8, grid::Style), active: bool) {
         let item = self.session.snapshot();
         let reference = self.reference_preview(&item).map(|(paths, _)| paths);
+        let revision = self.session.revision();
+        if self.user_artwork_paths.as_ref().is_none_or(|(cached, _)| *cached != revision) {
+            let paths =
+                pcbcraft_engine::board::user_artwork::paths(&item.layer_artwork, &item.fields, None, |_| true).map(|(_, path)| path).collect();
+            self.user_artwork_paths = Some((revision, paths));
+        }
+        let assembly_label = self.assembly_label_preview(&item);
         let t = Tokens::get();
         // The bar counts as a card: pointer input and Fit stay clear of it. A drawing has no Zoom
         // to selection, so the bar steps the zoom and fits.
@@ -790,10 +816,26 @@ impl Document {
         self.camera.set_uncovered(area, workspace::catalog::uncovered(area, &covered));
         let labelled = item.kind == Kind::Symbol && self.show_pin_types;
         let labels = item.objects.values().filter(|_| labelled).flat_map(|primitive| pin_type_label_extent(ui, primitive)).flatten();
-        let extents = item.objects.values().flat_map(points).chain(reference.iter().flat_map(|paths| paths.iter().flatten().copied())).chain(labels);
+        let extents = item
+            .objects
+            .values()
+            .flat_map(points)
+            .chain(reference.iter().chain(assembly_label.iter().map(|(paths, _)| paths)).flat_map(|paths| paths.iter().flatten().copied()))
+            .chain(labels)
+            .chain(self.user_artwork_paths.iter().flat_map(|(_, paths)| paths).flat_map(|path| path.points.iter().copied()));
+        let extents = extents.chain(item.outline_cutouts.iter().chain(&item.outline_segments).flatten().copied());
+        let extents = extents.chain(item.rule_areas.iter().flat_map(|rule| rule.rings()).flatten().copied());
+        let extents = extents.chain(item.mechanical_slots.iter().filter_map(|slot| slot.resolve(slot.center, 0, false)).flat_map(|slot| {
+            let r = (slot.width_nm() + 1) / 2;
+            slot.cap_centres()
+                .into_iter()
+                .flat_map(move |p| [Point { x_nm: p.x_nm - r, y_nm: p.y_nm - r }, Point { x_nm: p.x_nm + r, y_nm: p.y_nm + r }])
+        }));
+        let extents = extents.chain(self.reference_images.extents(&item));
         self.camera.navigate_definition(&response, area, extents, over, navigation);
         let painter = ui.ctx().layer_painter(egui::LayerId::background()).with_clip_rect(area);
         painter.rect_filled(area, 0, if item.kind == Kind::Symbol { t.canvas } else { t.board_canvas });
+        self.reference_images.paint(&item, &painter, &self.camera, area);
         let origin = self.camera.screen(Point { x_nm: 0, y_nm: 0 }, area);
         if let Some(color) = grid::color(grid_ink(item.kind), grid.0) {
             grid::paint_style(&painter, area, origin, self.camera.snap_step(), color, grid.1);
@@ -1292,6 +1334,31 @@ impl Document {
             .chain(preview.iter().filter(|_| resized_in_place.is_none()).map(|primitive| (None, primitive, true)))
             .collect();
         paint_shown_primitives(&painter, &shown, &self.camera, area);
+        let scale = self.camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
+        for path in self.user_artwork_paths.iter().flat_map(|(_, paths)| paths) {
+            let points: Vec<_> = path.points.iter().map(|&point| self.camera.screen(point, area)).collect();
+            board::GraphicDrawing::paint_physical(
+                &painter,
+                &points,
+                &path.triangles,
+                path.closed,
+                path.stroke_nm as f32 * scale,
+                Tokens::get().text_dim,
+            );
+        }
+        for slot in item.mechanical_slots.iter().filter_map(|slot| slot.resolve(slot.center, 0, false)) {
+            let ends = slot.cap_centres().map(|point| self.camera.screen(point, area));
+            board::non_plated_slot(&painter, ends, slot.width_nm() as f32 * scale / 2., false);
+        }
+        let outlines = item.outline_cutouts.iter().map(|ring| (ring, true)).chain(item.outline_segments.iter().map(|line| (line, false)));
+        for (points, closed) in outlines {
+            let points = points.iter().map(|&point| self.camera.screen(point, area)).collect();
+            board::drawing(&painter, points, closed, None, false, false, Tokens::get().board_ink);
+        }
+        for ring in item.rule_areas.iter().flat_map(|rule| rule.rings()) {
+            let points = ring.iter().map(|&point| self.camera.screen(point, area)).collect();
+            board::drawing(&painter, points, true, None, false, false, Tokens::get().route_collision.gamma_multiply(0.65));
+        }
         if item.kind == Kind::Symbol && self.show_pin_types {
             paint_pin_type_labels(&painter, &shown, &self.camera, area);
         }
@@ -1345,6 +1412,7 @@ impl Document {
             let graphics: Vec<_> = paths
                 .iter()
                 .map(|path| board::GraphicDrawing {
+                    triangles: Vec::new(),
                     color: None,
                     points: path.iter().map(|point| self.camera.screen(*point, area)).collect(),
                     style: board::GraphicStyle::Silkscreen,
@@ -1355,7 +1423,14 @@ impl Document {
                 .collect();
             board::footprint(&painter, &[], &graphics, "", origin, board::copper_color(Some(true)), false, false, false, egui::Vec2::ZERO);
         }
-        // Keep both stationary and dragged resize handles above the artwork and reference.
+        if let Some((paths, stroke_width_nm)) = &assembly_label {
+            let width = *stroke_width_nm as f32 / pcbcraft_engine::schematic::GRID_NM as f32 * self.camera.unit_step();
+            let stroke = egui::Stroke::new(width, pcbcraft_chrome::board::graphic_color(pcbcraft_chrome::board::GraphicStyle::Fabrication));
+            for path in paths.iter() {
+                painter.add(egui::Shape::line(path.iter().map(|point| self.camera.screen(*point, area)).collect(), stroke));
+            }
+        }
+        // Keep both stationary and dragged resize handles above the artwork, reference and assembly label.
         let resize_handles = if resized_in_place.is_some() {
             preview.first()
         } else if self.selection.len() == 1 && matches!(self.tool, Tool::Select) {
@@ -1401,7 +1476,7 @@ fn graphic_object(points: Vec<Point>, closed: bool, kind: Kind, purpose: Graphic
 /// remains inside the engine.
 fn primitive(item: &Item, kind: Place, start: Point, end: Point) -> Result<Primitive, String> {
     if kind == Place::NonPlatedHole {
-        return Ok(Primitive::NonPlatedHole { hole: foot::CircularNpth { center: end, diameter_nm: 1_000_000 } });
+        return Ok(Primitive::NonPlatedHole { hole: foot::CircularNpth { center: end, diameter_nm: 1_000_000, machining: Vec::new() } });
     }
     // Seed "0": the allocator tries 1, 2, 3, ... and skips numbers of every unit.
     let number = pcbcraft_engine::authoring::next_number(item, "0")?;
@@ -1428,8 +1503,10 @@ fn primitive(item: &Item, kind: Place, start: Point, end: Point) -> Result<Primi
                 corner_radius_nm: 0,
                 drill_nm: None,
                 plated_slot: None,
+                machining: Vec::new(),
                 opposite_copper: None,
                 pad_stack: None,
+                process: None,
             },
         },
         Place::Arc | Place::Polyline | Place::PolygonPad | Place::NonPlatedHole | Place::Courtyard => {
@@ -1595,6 +1672,7 @@ fn paint(
                     copper: land.as_ref().map(|land| land.corners.map(at)),
                     contour: crate::board_canvas::pad_ink(
                         land.as_ref().map_or(&pad.shape, |land| &land.shape),
+                        land.as_ref().and_then(|land| land.analytic_material()),
                         land.as_ref().map_or(pad.corner_radius_nm, |land| land.corner_radius_nm),
                         scale,
                         at,
@@ -1621,6 +1699,7 @@ fn paint(
             painter,
             &[],
             &[board::GraphicDrawing {
+                triangles: Vec::new(),
                 color: None,
                 points: corners(graphic.center, graphic.width_nm, graphic.height_nm, graphic.rotation).to_vec(),
                 style: match graphic.purpose {
@@ -1644,6 +1723,7 @@ fn paint(
             painter,
             &[],
             &[board::GraphicDrawing {
+                triangles: Vec::new(),
                 color: None,
                 points: path.points.iter().map(|p| at(*p)).collect(),
                 style: board::GraphicStyle::Silkscreen,
@@ -1718,11 +1798,17 @@ fn hit(primitive: &Primitive, camera: &crate::canvas_camera::Camera, area: Rect,
         Primitive::Pad { pad } => {
             let drill = pad.drill_nm.unwrap_or(0) as f32 * scale / 2.;
             let near_drill = pointer.distance(at(pad.center)) <= drill.max(authoring::PICK_PADDING);
-            let on_land = pad.mounting_land().and_then(|land| {
-                let center = land.place(pad.center, &|point| point)?.center;
-                Some(rectangle(center, land.geometry.width_nm, land.geometry.height_nm, land.geometry.rotation, true))
+            let on_land = pad.mounting_land().is_some_and(|source| {
+                let Some(land) = source.place(pad.center, &|point| point) else { return false };
+                if let Some(material) = land.analytic_material() {
+                    let offset = (pointer - at(land.center)) / scale;
+                    let point = [land.center.x_nm as f64 + f64::from(offset.x), land.center.y_nm as f64 + f64::from(offset.y)];
+                    let padding_nm = f64::from(authoring::PAD_PICK_PADDING / scale);
+                    return material.signed_point_margin_nm(point).is_ok_and(|margin| margin.is_some_and(|distance| distance <= padding_nm));
+                }
+                rectangle(land.center, land.size_nm.0, land.size_nm.1, source.geometry.rotation, true)
             });
-            near_drill || on_land.unwrap_or(false)
+            near_drill || on_land
         }
         Primitive::NonPlatedHole { hole } => pointer.distance(at(hole.center)) <= (hole.diameter_nm as f32 * scale / 2.).max(authoring::PICK_PADDING),
         Primitive::Outline { graphic } => rectangle(graphic.center, graphic.width_nm, graphic.height_nm, graphic.rotation, false),
@@ -2337,6 +2423,29 @@ mod tests {
         let Primitive::Pin { number, .. } = &primitive else { panic!("pin expected") };
         assert_eq!(number, "514");
         doc.execute(doc.session.revision(), Action::Insert { primitive }).unwrap();
+    }
+    /// The assembly label preview stays on the canvas while a footprint draft has no pads or
+    /// holes, centred on its fabrication body.
+    #[test]
+    fn assembly_label_preview_shows_for_a_draft_without_pads() {
+        let mut editors = super::super::Editors::default();
+        let id = editors.open(Item::new(Kind::Footprint).unwrap(), false).unwrap();
+        let doc = editors.documents.get_mut(&id).unwrap();
+        doc.execute(0, Action::Delete { objects: vec![1, 2, 3] }).unwrap();
+        let body = pcbcraft_engine::board::definition::GraphicRect {
+            purpose: pcbcraft_engine::board::definition::GraphicPurpose::Fabrication,
+            center: Point { x_nm: 4_000_000, y_nm: 0 },
+            width_nm: 1_600_000,
+            height_nm: 800_000,
+            rotation: 0,
+        };
+        doc.execute(1, Action::Insert { primitive: Primitive::Outline { graphic: body } }).unwrap();
+        let item = doc.session.snapshot();
+        assert!(item.footprint().is_err());
+        let (paths, stroke) = doc.assembly_label_preview(&item).unwrap();
+        assert_eq!(stroke, pcbcraft_engine::board::definition::AssemblyLabel::DEFAULT_SIZE.stroke_width_nm);
+        let xs = || paths.iter().flatten().map(|point| point.x_nm);
+        assert!(((xs().min().unwrap() + xs().max().unwrap()) / 2 - 4_000_000).abs() <= 1, "the label is centred on the body");
     }
     /// Selecting a drawing cannot turn the Text tool into a rectangle repetition tool.
     #[test]

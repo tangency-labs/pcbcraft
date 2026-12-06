@@ -2,7 +2,7 @@
 
 `pcb.check_design` and the incremental checker return the same read-only report.
 Each listed violation includes its `kind`, `message`, `at`, `items` and, for
-shorts, `nets`. The `schema: "finding/1"`, `rule_id`, `rule_source`, `measured`
+shorts (and unconnected findings with a known net), `nets`. The `schema: "finding/1"`, `rule_id`, `rule_source`, `measured`
 and `required` fields describe the current board checks without parsing message
 text. The output-only [JSON Schema](../schemas/drc-finding-v1.schema.json) describes
 this metadata subset. It is not a project file format or the complete future
@@ -37,12 +37,14 @@ a successful fallback to board defaults.
 | `via_drill` | `min_via_drill_nm` or `max_via_drill_nm` | Authored drill; violated bound |
 | `annular_ring` | `min_annular_ring_nm` | Existing integer via ring calculation, or floored plated-slot/pad ring; effective minimum |
 | `edge_clearance` | `edge_clearance_nm` | Signed contour-to-edge gap; effective minimum (zone fill: minimum only) |
+| `silkscreen_clearance` | `silkscreen_pad_clearance` | Signed ink-to-mask-opening gap; board silkscreen pad clearance minimum |
 | `short` | `intended_net_isolation` | Absent |
 | `unconnected` | `routed_connection` | Absent |
 | `no_outline` | `closed_outline` | Absent |
 | `outside_board` | `copper_inside_outline` | Absent |
 | `ambiguous_outline` | `outline_nesting` | Absent |
 | `courtyard_overlap` | `courtyard_separation` | Absent |
+| `rule_area` | `rule_area_restriction` | Absent |
 | `net_class_conflict` | `net_class_consistency` | Absent |
 | `via_net_unresolved` | `via_net_resolution` | Absent |
 | `unsupported_net_classes` | `net_class_capture` | Absent |
@@ -50,6 +52,8 @@ a successful fallback to board defaults.
 | `zone_net_unavailable` | `zone_net_resolution` | Absent |
 | `zone_disconnected` | `zone_pad_connectivity` | Absent |
 | `zone_fill_unavailable` | `zone_fill_completion` | Absent |
+| `zone_fabrication` | `zone_fabrication_export` | Absent |
+| `silkscreen_unavailable` | `silkscreen_clearance_support` | Absent |
 
 Zone fill reports clearance and board-edge problems from exact region tests that
 run only when a request asks for more than the fill already guaranteed. These
@@ -69,11 +73,12 @@ the same finding if an arc track fails geometry construction. It lists the arc
 and teardrop UUIDs and has no rule source. The command and incremental job still
 refuse teardrop boards before starting a check.
 
-Short findings include the existing `nets` memberships, including an empty
-`terminals` array for a membership supplied only by explicit via intent. Copper
-items still identify the involved vias. A `via_net_unresolved` finding reports
-retired, missing, foreign or ambiguous assignment intent through its existing
-message; it has no numeric operands. See [explicit via nets](via-net-assignments.md).
+Short findings include the existing `nets` memberships (at least two nets),
+including an empty `terminals` array for a membership supplied only by explicit
+via intent. Unconnected findings include the single intended net in `nets` when
+resolved. Copper items still identify the involved vias. A `via_net_unresolved`
+finding reports retired, missing, foreign or ambiguous assignment intent through
+its existing message; it has no numeric operands. See [explicit via nets](via-net-assignments.md).
 
 ## Quantities
 

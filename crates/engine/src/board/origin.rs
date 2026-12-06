@@ -145,6 +145,12 @@ impl Frame {
         [x - self.origin.x_nm as f64, self.origin.y_nm as f64 - y]
     }
 
+    /// Express an analytic output point, in fractional nanometres, in board coordinates: the
+    /// inverse of [`Self::to_output_nm`], used to locate a refused output feature on the board.
+    pub fn to_board_nm(self, [x, y]: [f64; 2]) -> [f64; 2] {
+        [x + self.origin.x_nm as f64, self.origin.y_nm as f64 - y]
+    }
+
     /// Express a footprint placement in output terms. Top-side placements keep the output X
     /// and the board rotation under both conventions; `convention` decides how bottom-side rows
     /// are written.

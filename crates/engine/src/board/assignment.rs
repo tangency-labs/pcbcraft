@@ -91,34 +91,48 @@ impl Assignment {
     }
 
     /// Resolve the component and its exact definition before accepting an offline record.
-    pub(crate) fn valid(&self, project: &Project) -> bool {
-        let footprint = self.footprint(1, Point { x_nm: 0, y_nm: 0 });
-        let logical = project.components.get(&self.component).map_or_else(
-            || project.board.baseline.as_ref().is_some_and(|baseline| baseline.validate_assignment(self)),
-            |component| {
-                project.assignment_definition(&self.key()).is_some_and(|definition| {
-                    crate::library::parts::mapping::validate(&self.mapping, &self.unconnected_pads, &component.definition, definition).is_ok()
-                })
-            },
-        );
-        let part_matches = project.components.get(&self.component).and_then(|part| part.part.as_ref()).is_none_or(|selection| {
-            selection.package.as_ref().and_then(|id| selection.resolved.definition.packages.get(id)).is_some_and(|package| {
-                self.key() == (package.footprint.library.clone(), package.footprint.id.clone(), package.footprint.revision)
-                    && self.mapping.iter().map(|(terminal, pads)| (terminal.clone(), pads.pads().to_vec())).collect::<BTreeMap<_, _>>()
-                        == package.mapping
-                    && self.unconnected_pads == package.unconnected_pads
-            })
-        });
-        footprint.valid()
-            && part_matches
-            && logical
-            && (project.board.baseline.is_some()
-                || project
-                    .board
-                    .by_component
-                    .get(&self.component)
-                    .and_then(|i| project.board.footprints().get(*i))
-                    .is_none_or(|f| f.key() == Some(self.key()) && f.mapping.as_ref() == Some(&self.mapping)))
+    /// Checks run in order and the first failure is returned as a user-facing message: an
+    /// out-of-range identity, an incomplete or ambiguous terminal/pad map (naming the offending
+    /// IDs), a choice that differs from a native part's selected package, and finally a change
+    /// to a placed package before the board has an accepted update baseline.
+    pub(crate) fn check(&self, project: &Project) -> Result<(), String> {
+        if !self.footprint(1, Point { x_nm: 0, y_nm: 0 }).valid() {
+            return Err("Footprint identity, revision or mapping size is out of range.".into());
+        }
+        let component = project.components.get(&self.component);
+        match component {
+            Some(component) => {
+                let definition = project
+                    .assignment_definition(&self.key())
+                    .ok_or_else(|| "The footprint definition is not pinned in this project.".to_string())?;
+                crate::library::parts::mapping::validate(&self.mapping, &self.unconnected_pads, &component.definition, definition)?;
+            }
+            None if project.board.baseline.as_ref().is_some_and(|baseline| baseline.validate_assignment(self)) => {}
+            None => return Err("Unknown component for this footprint assignment.".into()),
+        }
+        if let Some(selection) = component.and_then(|part| part.part.as_ref()) {
+            let package = selection.package.as_ref().and_then(|id| selection.resolved.definition.packages.get(id).map(|package| (id, package)));
+            let Some((id, package)) = package else {
+                return Err("This native part has no selected package variant; choose one with part.set_selection.".into());
+            };
+            let matches = self.key() == (package.footprint.library.clone(), package.footprint.id.clone(), package.footprint.revision)
+                && self.mapping.iter().map(|(terminal, pads)| (terminal.clone(), pads.pads().to_vec())).collect::<BTreeMap<_, _>>()
+                    == package.mapping
+                && self.unconnected_pads == package.unconnected_pads;
+            if !matches {
+                let footprint = &package.footprint;
+                return Err(format!(
+                    "This component is a native part whose selected package `{id}` fixes footprint {}/{} r{} and its terminal map. \
+                     Choose another package variant with part.set_selection, or use a part revision that declares this footprint and mapping.",
+                    footprint.library, footprint.id, footprint.revision
+                ));
+            }
+        }
+        let placed = project.board.by_component.get(&self.component).and_then(|i| project.board.footprints().get(*i));
+        if project.board.baseline.is_none() && placed.is_some_and(|f| f.key() != Some(self.key()) || f.mapping.as_ref() != Some(&self.mapping)) {
+            return Err("Changing a placed package or mapping requires a reviewed board update.".into());
+        }
+        Ok(())
     }
 
     /// Whether this board-eligible choice differs from an initialized board's accepted package.
@@ -349,19 +363,13 @@ impl Session {
             return Err(CommandError::InvalidParams("Footprint conflicts with the project's pinned content at the same identity/revision.".into()));
         }
         let mut next = project.clone();
+        self.libraries.pin_reference_images(&mut next, &definition).map_err(CommandError::InvalidParams)?;
         if project.board_target().is_some() {
             Arc::make_mut(&mut next.board).definitions.insert(key, definition);
         } else {
             Arc::make_mut(&mut next.schematic_packages).definitions.insert(key, definition);
         }
-        if !assignment.valid(&next) {
-            let message = if next.board.baseline.is_none() && next.board.by_component.contains_key(&component) {
-                "Changing a placed package or mapping requires a reviewed board update."
-            } else {
-                "Map every terminal and pad exactly once."
-            };
-            return Err(CommandError::InvalidParams(message.into()));
-        }
+        assignment.check(&next).map_err(CommandError::InvalidParams)?;
         if next.package_assignments().get(&component) == Some(&assignment)
             || (!next.package_assignments().contains_key(&component)
                 && next
@@ -370,6 +378,10 @@ impl Session {
                     .iter()
                     .any(|f| f.component == component && f.key() == Some(assignment.key()) && f.mapping.as_ref() == Some(&assignment.mapping)))
         {
+            if !Arc::ptr_eq(&next.asset_payloads, &project.asset_payloads) {
+                crate::persistence::encode_documents(Arc::new(next.clone())).map_err(CommandError::InvalidParams)?;
+                self.change(next)?;
+            }
             return Ok(());
         }
         if next.board_target().is_some() {
