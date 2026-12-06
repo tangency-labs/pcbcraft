@@ -68,6 +68,8 @@ The reply's `placement_report` holds:
 - `longest_airwires`: the longest airwires with their net and both pads (footprint,
   reference, pad number and position).
 - `missing_endpoints`: terminals left out because they are unplaced or unmapped.
+- `version` (1), `board`, the `limit` applied and `footprint_filter`: the requested
+  `footprints` IDs as given, or `null` for the whole board.
 
 Each list has `rows` and `omitted`. `limit` (1 to 1000, default 20) sets the rows per
 list. `footprints` limits the report to airwires with an end on those placements, and
