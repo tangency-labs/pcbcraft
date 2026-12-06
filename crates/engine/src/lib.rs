@@ -245,6 +245,7 @@ enum ParamKind {
     TrackPath,
     PreviousRoute,
     TrackWidth,
+    TrackSegmentWidths,
     TrackId,
     TrackIds,
     LayerChanges,
@@ -527,6 +528,9 @@ impl ParamKind {
             Self::ViaDiameter => json!({"type":"integer","minimum":board::track::MIN_VIA_DRILL_NM + 1,"maximum":board::track::MAX_VIA_DIAMETER_NM}),
             Self::ViaDrill => json!({"type":"integer","minimum":board::track::MIN_VIA_DRILL_NM,"maximum":board::track::MAX_VIA_DIAMETER_NM - 1}),
             Self::TrackWidth => json!({"type":"integer","minimum":board::track::MIN_WIDTH_NM,"maximum":board::track::MAX_WIDTH_NM}),
+            Self::TrackSegmentWidths => {
+                json!({"type":"array","minItems":1,"maxItems":board::track::MAX_PATH_POINTS - 1,"items":Self::TrackWidth.schema()})
+            }
             Self::TrackIds => {
                 json!({"type":"array","minItems":1,"maxItems":board::track::MAX_TRACKS,"uniqueItems":true,"items":{"type":"string","format":"uuid"}})
             }
@@ -855,6 +859,14 @@ impl ParamKind {
                 Ok(())
             }
             Self::TrackWidth if value.as_i64().is_some_and(|n| (board::track::MIN_WIDTH_NM..=board::track::MAX_WIDTH_NM).contains(&n)) => Ok(()),
+            Self::TrackSegmentWidths
+                if value.as_array().is_some_and(|values| {
+                    (1..board::track::MAX_PATH_POINTS).contains(&values.len())
+                        && values.iter().all(|width| board::track::segment_width(width).is_some())
+                }) =>
+            {
+                Ok(())
+            }
             Self::TrackIds
                 if value.as_array().is_some_and(|ids| {
                     (1..=board::track::MAX_TRACKS).contains(&ids.len())
@@ -1052,6 +1064,7 @@ impl ParamKind {
             Self::TrackPath => Err("must contain 2–256 bounded vertices"),
             Self::PreviousRoute => Err("must contain at most 256 bounded vertices"),
             Self::TrackWidth => Err("must be a track width from 10000 to 10000000 nanometers"),
+            Self::TrackSegmentWidths => Err("must contain 1–255 track widths from 10000 to 10000000 nanometers"),
             Self::TrackIds if value.as_array().is_some_and(|ids| ids.len() > board::track::MAX_TRACKS) => Err("must list at most 65536 IDs"),
             Self::TrackIds => Err("must contain unique non-nil track UUIDs"),
             Self::DrawingPoints => Err("must contain 1–2048 bounded vertices"),
@@ -1276,6 +1289,10 @@ impl Command {
             })));
             schema["if"] = json!({"required":["mode"]});
             schema["then"] = json!({"properties":{"tracks":{"maxItems":board::track::MAX_PATH_POINTS}}});
+        }
+        if self.id == ADD_TRACKS {
+            schema["if"] = json!({"required":["segment_widths_nm"]});
+            schema["then"] = board::track::segment_width_arity_schema();
         }
         schema
     }
@@ -2790,6 +2807,12 @@ const CATALOG: &[Command] = &[
                 required: true,
                 summary: "Ordered path vertices in integer nanometers; each neighbor pair becomes one segment",
                 kind: ParamKind::TrackPath,
+            },
+            Param {
+                name: "segment_widths_nm",
+                required: false,
+                summary: "Exactly one width per consecutive point pair when present, overriding the uniform width",
+                kind: ParamKind::TrackSegmentWidths,
             },
             Param {
                 name: "merge_same_net",

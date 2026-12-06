@@ -47,9 +47,39 @@ that joins distinct nets on different legs.
 
 Fewer than two points mean there is nothing to add. Reached or blocked points
 feed `pcb.add_tracks` (or its preparation job) with the same `layer` and
-`width_nm`; that command revalidates them, refuses a stale revision and adds the
-whole route in one undo step. The solver adds no saved data and needs no format
-change.
+`width_nm`; the edit checks its input and publication guards, refuses a stale
+revision when supplied, and adds the whole route in one undo step. The solver
+adds no saved data and needs no format change.
+
+A straight walkaround approach through a gap between two opposing pads can use
+one narrower middle leg rather than detour, after checking the route head and
+reusing any still-legal `previous` path. Both shoulders keep the requested
+width up to the last legal whole-nanometre point at each end. The middle uses
+an applicable minimum width (the largest of the board minimum, `MIN_WIDTH_NM`,
+and the minimum of the net class contacted by the route or its joined fixed
+prefix) only if all three new legs pass the ordinary width, clearance,
+connectivity and board-edge checks together, and each joined fixed-prefix
+segment meets the resulting minimum width and same-layer chain spacing with
+those legs. This attempt does not check fixed-prefix copper against obstacles
+or the board edge. The attempt is capped at one eighth of the remaining
+probe budget (at most 128 probes) and is skipped when its worst-case probes do
+not fit that allowance, leaving at least seven eighths of the remaining budget
+for ordinary walkaround if it fails. If those checks fail, walkaround tries its
+usual detour; it never reduces clearance. This does not apply to bent
+approaches, single obstacles, area rules or shove.
+
+A narrowed result reports `narrowed: {"index": 1, "width_nm": 200000}` (example).
+`index` addresses the leg from `points[index]` to `points[index + 1]`. To commit,
+pass the returned points and one `segment_widths_nm` value per point pair to
+`pcb.add_tracks`, using the reported narrower width at that index and the plan's
+`width_nm` elsewhere. This optional array overrides the uniform width and
+requires the revision used for the plan as `expected_revision`. The planner
+certifies clearance for its reported geometry on the captured board; a matching
+revision guards against edits to that board, but does not prove submitted points
+and widths came from the planner. An ordinary `pcb.add_tracks` edit without
+replacements checks path and layer validity, dimension limits, and shorts. It
+does not rerun the solver's ordinary-track clearance/edge checks; run DRC to
+check independently submitted copper. Displacement edits have separate checks.
 
 If the first approach stops before a legal target, the planner makes one bounded
 attempt from the target back toward the head. It retains the original pickup’s
@@ -78,8 +108,8 @@ copper under the blocked cursor or automatically finish on it. Explicit finishin
 still works, and via placement keeps its separate target validation. A fully
 validated partial walkaround path also certifies its visible endpoint when no
 closer approach succeeds. Invalid starts and canceled, stale or incomplete results
-do not grant placement authority; full command preparation still checks board
-edges, width and clearance.
+do not grant placement authority. Normal preparation checks the edit and its
+widths; the planner supplies walkaround clearance and edge certification.
 
 While routing, a primary-button release can fix a vertex even if pointer movement
 exceeded the canvas's ordinary click tolerance. The release position and modifiers
@@ -93,7 +123,10 @@ plan. Its work is bounded by a probe budget (default 4,096, at most 65,536 exact
 probes; a leg already confirmed costs nothing), at most 24 blocking obstacles per
 walk, eight returns to an earlier obstacle's other side, six merges per hull and
 256 points. `probes` reports the work charged and
-never exceeds the budget. A caller passing `previous`, the last plan of the same
+never exceeds the budget. Index traversal and exact candidate checks for the
+straight gap attempt can suspend within a probe. The native worker and browser
+frame queue keep the pending search private and can discard it when superseded.
+A caller passing `previous`, the last plan of the same
 gesture, keeps that plan unchanged while it is still legal and has the same
 ends; otherwise the walk prefers the previous side of the head-to-target line
 unless the other side is more than 10% shorter, so nearly equivalent routes do
@@ -135,8 +168,13 @@ through vias, publishes through the existing prepared `pcb.add_tracks` transacti
 with one undo entry. Escape, focus/view release, hidden or changed active layers,
 size changes, shared edits and project replacement revoke pending adoption.
 
-Validation extends the fixed vertices with the current eligible plan and checks a
-pending via at the last adopted point. Returning to the fixed head can produce a
+The canvas draws a narrowed leg at its planned width and reports that width in
+the route status. Backspace removes the generated split vertices together with
+the clicked vertex that introduced them. Editor requests in every mode, including
+walkaround, now pass the gesture's adopted segments and vias as `fixed` copper,
+each segment at its captured width, so a continuation is planned against an
+earlier narrowed leg. Validation extends the fixed vertices
+with the current eligible plan and checks a pending via at the last adopted point. Returning to the fixed head can produce a
 one-point plan while an older, longer preview remains visible; that preview is
 display-only and does not determine the validated path or via location.
 

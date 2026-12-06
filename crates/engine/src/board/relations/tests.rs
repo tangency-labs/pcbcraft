@@ -1752,7 +1752,8 @@ fn a_net_eco_local_split_short_and_disconnected_control() {
 }
 
 /// Compare the complete retained v1 base and require the only changes to existing engine
-/// contracts to be optional ECO inputs. The fixture is the exact main snapshot at `076617f63e8d`.
+/// contracts to be optional ECO inputs and the additive `segment_widths_nm` guard on
+/// `pcb.add_tracks`. The fixture is the exact main snapshot at `076617f63e8d`.
 #[test]
 fn a_eco_compat_exact_base_command_contracts() {
     use sha2::{Digest, Sha256};
@@ -1778,14 +1779,20 @@ fn a_eco_compat_exact_base_command_contracts() {
     assert_eq!(base["command_api_version"], current["command_api_version"]);
     for (name, prior) in base["commands"].as_object().unwrap() {
         let mut now = current["commands"][name].clone();
-        let props = now["params"]["properties"].as_object_mut().unwrap();
+        let params = now["params"].as_object_mut().unwrap();
         match name.as_str() {
             update::PREVIEW_UPDATE => {
-                assert!(props.remove("remap_choices").is_some());
+                assert!(params["properties"].as_object_mut().unwrap().remove("remap_choices").is_some());
             }
             update::APPLY_UPDATE => {
+                let props = params["properties"].as_object_mut().unwrap();
                 assert!(props.remove("accept_loss").is_some());
                 assert!(props.remove("confirm_remaps").is_some());
+            }
+            crate::ADD_TRACKS => {
+                assert!(params["properties"].as_object_mut().unwrap().remove("segment_widths_nm").is_some());
+                assert!(params.remove("if").is_some());
+                assert!(params.remove("then").is_some());
             }
             _ => {}
         }

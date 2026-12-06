@@ -97,6 +97,13 @@ pub enum Outcome {
     Stale,
 }
 
+/// One narrowed leg. Its index addresses the leg from `points[index]` to `points[index + 1]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct NarrowedLeg {
+    pub index: usize,
+    pub width_nm: i64,
+}
+
 /// A planned route. Consecutive points are distinct; fewer than two points mean nothing to add.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Plan {
@@ -117,6 +124,9 @@ pub struct Plan {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shove: Option<ShoveStats>,
     pub points: Vec<Point>,
+    /// The local exception to the requested width; omitted on uniform routes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub narrowed: Option<NarrowedLeg>,
     pub outcome: Outcome,
     /// Query address of the copper that stopped a blocked route, absent for the board edge.
     pub blocker: Option<String>,
@@ -129,6 +139,11 @@ pub struct Plan {
 
 /// Check a continuation against the contiguous fixed stroke on its layer, using each leg's width.
 async fn legal_incoming(request: &Request, points: &[Point], clearance_nm: i64) -> bool {
+    legal_incoming_with_width(request, points, clearance_nm, None).await
+}
+
+/// Check both fixed and incoming copper with actual widths at the involved legs.
+async fn legal_incoming_with_width(request: &Request, points: &[Point], clearance_nm: i64, narrowed: Option<NarrowedLeg>) -> bool {
     if points.len() < 2 {
         return true;
     }
@@ -146,8 +161,12 @@ async fn legal_incoming(request: &Request, points: &[Point], clearance_nm: i64) 
     }
     prefix.reverse();
     widths.reverse();
+    let fixed = widths.len();
     prefix.extend_from_slice(points);
     widths.resize(prefix.len() - 1, request.width_nm);
+    if let Some(leg) = narrowed {
+        widths[fixed + leg.index] = leg.width_nm;
+    }
     super::track::chains::legal_stroke_with_spacing(&prefix, |a, b| (widths[a] + widths[b]) as f64 / 2. + clearance_nm as f64).await
 }
 
@@ -202,6 +221,7 @@ impl Session {
                 replacements: Vec::new(),
                 shove: None,
                 points: Vec::new(),
+                narrowed: None,
                 outcome: Outcome::Stale,
                 blocker: None,
                 collisions: Default::default(),
@@ -246,6 +266,7 @@ impl Session {
                 replacements: Vec::new(),
                 shove: None,
                 points: Vec::new(),
+                narrowed: None,
                 outcome: Outcome::Stale,
                 blocker: None,
                 collisions: Default::default(),
@@ -262,6 +283,9 @@ impl Session {
         }});
         if let Some(point) = plan.adjusted_target {
             result["route_plan"]["adjusted_target"] = json!(point);
+        }
+        if let Some(leg) = plan.narrowed {
+            result["route_plan"]["narrowed"] = json!(leg);
         }
         Ok(result)
     }
