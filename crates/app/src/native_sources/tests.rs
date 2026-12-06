@@ -574,7 +574,7 @@ fn a_refresh_that_would_overflow_the_saved_list_is_refused_before_installing() {
     let generation = session.libraries().generation();
     let (send, receive) = mpsc::channel();
     let previous_status = manager.statuses.insert("folder".into(), "Loading…".into());
-    manager.job = Some(Job { installing: false, picked: None, source: "folder".into(), previous_status, generation, receive });
+    manager.job = Some(Job { installing: false, picked: None, empty: None, source: "folder".into(), previous_status, generation, receive });
     let mut moved = documents();
     let mut symbol: serde_json::Value = serde_json::from_str(&moved["symbols/resistor.json"]).unwrap();
     symbol["name"] = json!("Moved resistor");
