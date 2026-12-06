@@ -15,9 +15,14 @@ fn native_grab_id(ctx: &egui::Context) -> Id {
 }
 
 /// Hand ownership to the OS and remember that its grab may consume the pointer release.
+/// The OS owns the held button from here on, and a compositor can end the grab without the
+/// client ever seeing the release or the pointer leave (#816), so egui's button state is
+/// cleared now rather than left looking held. A release that does arrive later finds no
+/// press and makes no click.
 fn begin_native_grab(ctx: &egui::Context, command: ViewportCommand) {
     ctx.send_viewport_cmd(command);
     ctx.stop_dragging();
+    ctx.input_mut(|input| input.pointer = egui::PointerState::default());
     let id = native_grab_id(ctx);
     ctx.data_mut(|data| data.insert_temp(id, true));
 }
