@@ -242,11 +242,8 @@ impl PcbApp {
                             Err(error) => self.recovery.report_list_failure(error),
                         }
                         if self.recovery.auto_offer == AutoOffer::Scanning {
-                            self.recovery.auto_offer = if !self.recovery.entries.is_empty() || self.recovery.error.is_some() {
-                                AutoOffer::Ready
-                            } else {
-                                AutoOffer::Done
-                            };
+                            self.recovery.auto_offer =
+                                if !self.recovery.entries.is_empty() || self.recovery.error.is_some() { AutoOffer::Ready } else { AutoOffer::Done };
                         }
                     }
                 },
