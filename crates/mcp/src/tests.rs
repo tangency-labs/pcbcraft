@@ -3076,8 +3076,15 @@ fn fabrication_neutral_net_names_succeeds_and_discovery_schema_forbids_recipe_co
 
     let mut server = Server::new(Box::new(Headless::with_project(setup.snapshot().unwrap())));
     let described = body(&call(&mut server, "describe_command", json!({"command":pcbcraft_engine::EXPORT_FABRICATION})));
-    assert_eq!(described["params"]["if"], json!({"properties":{"neutral_net_names":{"const":true}},"required":["neutral_net_names"]}));
-    assert_eq!(described["params"]["then"], json!({"properties":{"recipe":false}}));
+    assert_eq!(described["params"]["if"], json!({"required":["recipe"]}));
+    assert_eq!(described["params"]["then"], json!({"properties":{"configuration":{"type":"null"}}}));
+    assert_eq!(
+        described["params"]["allOf"],
+        json!([{
+            "if": {"properties": {"neutral_net_names": {"const": true}}, "required": ["neutral_net_names"]},
+            "then": {"properties": {"recipe": false}}
+        }])
+    );
 
     let before = body(&call(&mut server, "inspect_project", json!({})));
     let design_resp = call(
