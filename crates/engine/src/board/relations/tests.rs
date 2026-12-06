@@ -1890,6 +1890,15 @@ fn a_eco_compat_exact_base_command_contracts() {
             board::clipboard::COPY | board::clipboard::CUT | board::clipboard::DELETE | board::movement::MOVE_ITEMS => {
                 assert!(props["items"]["properties"].as_object_mut().unwrap().remove("arcs").is_some());
             }
+            // Optional drill-spacing inputs (#906); every other rule field is unchanged.
+            crate::board::drc::CHECK_DESIGN => {
+                for field in ["hole_to_hole_nm", "hole_to_copper_nm"] {
+                    assert!(props.remove(field).is_some(), "{field}");
+                }
+            }
+            crate::board::rules::SET_RULES => {
+                assert!(props.remove("hole_spacing").is_some());
+            }
             board::arc::SET_ARCS => {
                 // Inspection-only arc fields are accepted and ignored on replacement (#925). The
                 // list is spelled out so a new field in the implementation still shows as drift,
