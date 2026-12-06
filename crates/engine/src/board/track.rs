@@ -209,6 +209,9 @@ pub struct Via {
     /// Lock intent travels with this via through native save and clipboard copies.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub locked: bool,
+    /// Authored fabrication protection; omission follows the board default. An explicit null is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "super::via_protection::stored")]
+    pub protection: Option<super::via_protection::ViaProtection>,
     pub at: Point,
     pub diameter_nm: i64,
     pub drill_nm: i64,
@@ -1874,7 +1877,16 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
                 layer = change.layer;
                 let id = crate::fresh_id()?;
                 added.insert(id);
-                vias.push(Via { id, net_assignment: None, locked: false, at: pair[0], diameter_nm, drill_nm, test_points: Default::default() });
+                vias.push(Via {
+                    id,
+                    net_assignment: None,
+                    locked: false,
+                    protection: None,
+                    at: pair[0],
+                    diameter_nm,
+                    drill_nm,
+                    test_points: Default::default(),
+                });
             }
             let id = crate::fresh_id()?;
             added.insert(id);
@@ -1884,7 +1896,16 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
         if let Some(change) = changes.next() {
             let id = crate::fresh_id()?;
             added.insert(id);
-            vias.push(Via { id, net_assignment: None, locked: false, at: points[change.at], diameter_nm, drill_nm, test_points: Default::default() });
+            vias.push(Via {
+                id,
+                net_assignment: None,
+                locked: false,
+                protection: None,
+                at: points[change.at],
+                diameter_nm,
+                drill_nm,
+                test_points: Default::default(),
+            });
         }
     } else if let Some(at) = via_at {
         let id = crate::fresh_id()?;
@@ -1899,6 +1920,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
             id,
             net_assignment: promoted.as_ref().map(|(_, a)| *a),
             locked: false,
+            protection: None,
             at,
             diameter_nm,
             drill_nm,
