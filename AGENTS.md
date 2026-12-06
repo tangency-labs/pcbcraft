@@ -10,11 +10,12 @@ the relevant guide or the map when a new document needs a reading path.
 
 ## Changelog and release notes
 
-Leave `CHANGELOG.md` out of routine feature, fix, and documentation PRs. Put
-user-visible changes in the PR description, with links to the affected guides
-when helpful. Edit `CHANGELOG.md` only when a maintainer explicitly requests
-changelog maintenance or release preparation. Keep each published release's
-notes tied to its tag and record later changes under `Unreleased`.
+Leave `CHANGELOG.md` out of routine feature, fix, and documentation PRs. Summarize
+significant changes in the PR description, including internal changes that
+affect compatibility, tooling, or maintenance. Edit `CHANGELOG.md` only when a
+maintainer explicitly requests changelog maintenance or release preparation.
+Keep each published release's notes tied to its tag and record later changes
+under `Unreleased`.
 
 ## Claiming issues
 
