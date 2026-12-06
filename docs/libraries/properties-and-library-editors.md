@@ -308,8 +308,8 @@ coordinates in millimetres. The header shows the pin count, the number range and
 numbers that repeat within one unit; a number shown in several units is one shared
 terminal, not a duplicate. A click on a value edits it in place with the field or
 dropdown of the Properties panel. Headers sort the rows, **Unit** narrows them, the
-**Add pin** row adds a pin that continues the unit's last pin, and each row's bin
-deletes it. An added pin whose number another unit already shows joins that terminal
+**Add pin** row adds a pin that continues the unit's last pin and edits its first
+cell, and each row's bin deletes it. An added pin whose number another unit already shows joins that terminal
 and takes its name and type. A sorted table stays sorted when a pin is added or an
 edit in the sorted column ends. A pin without a native lead shows an empty length
 and keeps no lead unless a length is entered; its style and orientation are
@@ -324,8 +324,10 @@ without a lead.
 a pin to that row's unit, as **Add pin** does, and edits its first cell. With one
 unit, editing starts at **Number**. With several units, a pin added in the table
 starts at **Unit**, a dropdown of the symbol's units; an existing pin's unit is
-read-only, so its row starts at **Number**. **Escape** restores only the cell being
-edited and leaves the table open.
+read-only, so its row starts at **Number**. When **Unit** narrows the table to one
+unit and an added pin picks another, the filter switches to the picked unit so the
+pin stays in view. **Escape** restores only the cell being edited and leaves the
+table open.
 A dropdown cell opens its list as it is entered; typing the first letters of an
 option picks it, **Up** and **Down** step through the options, and **Tab** or
 **Enter** keep the picked option and move on. These keys stay in the table: they do

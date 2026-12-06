@@ -124,6 +124,7 @@ fn pin_table_adds_a_pin_below_the_last_one_facing_the_same_way() {
     assert_eq!((added.number.as_str(), added.unit.as_str()), ("3", last.unit.as_str()));
     assert_eq!((added.x.as_str(), added.orientation, added.length.as_str()), (last.x.as_str(), last.orientation, last.length.as_str()));
     assert_eq!(added.y, "2.54");
+    assert_eq!(draft.editing, Some((added.key, 1)), "Add pin edits the added pin's Number");
 }
 
 /// The duplicate check counts a number twice only within one unit, and CSV quotes commas.
@@ -547,6 +548,44 @@ fn pin_table_multi_unit_entry_starts_at_unit() {
     assert_eq!(draft.rows.last().unwrap().unit, "unit-b", "typed letters pick the unit");
     draft.cell_key(CellKey::Next);
     assert_eq!(draft.editing, Some((added, 1)), "Tab moves on to Number");
+}
+
+/// Under a unit filter, an added pin that picks another unit switches the filter to that unit,
+/// so the edited row and Tab stay on shown rows; Escape on the Unit cell switches it back. Add
+/// pin under a filter edits the added pin's Unit.
+#[test]
+fn pin_table_unit_filter_follows_an_added_pin_unit() {
+    let (mut app, id) = open_table();
+    take_draft(&mut app);
+    let revision = app.library_editors.documents[&id].session.revision();
+    app.library_editors.edit(id, revision, Action::AddUnit { unit: "unit-b".into() }).unwrap();
+    app.begin_library_pin_list(id).unwrap();
+    let mut draft = take_draft(&mut app);
+    let first = draft.rows[0].unit.clone();
+    let first_filter = draft.units.iter().position(|unit| *unit == first);
+    let b_filter = draft.units.iter().position(|unit| unit == "unit-b");
+    draft.unit_filter = first_filter;
+    let last = *draft.shown_keys().last().unwrap();
+    draft.begin_edit(last, 2);
+    assert!(draft.cell_key(CellKey::NextRow), "Enter on the last row adds a pin");
+    let added = draft.rows.last().unwrap().key;
+    assert_eq!(draft.editing, Some((added, 0)));
+    draft.type_to_select("unit-b", 0, 0.0);
+    assert_eq!(draft.unit_filter, b_filter, "the filter follows the picked unit");
+    assert!(draft.shown_keys().contains(&added), "the edited pin stays shown");
+    draft.cell_key(CellKey::Cancel);
+    assert_eq!(draft.rows.last().unwrap().unit, first, "Escape restores the unit");
+    assert_eq!(draft.unit_filter, first_filter, "and the filter follows it back");
+    assert!(draft.shown_keys().contains(&added));
+    draft.begin_edit(added, 0);
+    draft.type_to_select("unit-b", 0, 0.0);
+    draft.cell_key(CellKey::Next);
+    assert_eq!(draft.editing, Some((added, 1)), "Tab moves on to the shown pin's Number");
+    draft.end_edit();
+    draft.add_row();
+    let added = draft.rows.last().unwrap();
+    assert_eq!(added.unit, "unit-b", "Add pin uses the filtered unit");
+    assert_eq!(draft.editing, Some((added.key, 0)), "Add pin edits the added pin's Unit");
 }
 
 /// CSV export follows the unit filter and the displayed order.

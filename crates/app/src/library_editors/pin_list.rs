@@ -330,11 +330,16 @@ impl Draft {
     /// and lead length, one pin pitch below the lowest pin on that X, comparing X as a length so
     /// `0` and `0.0` are one column. An empty unit starts at the origin with the default lead.
     ///
-    /// When the highest number has no successor, no row is added and the draft keeps an error that
-    /// asks for the number to be corrected.
+    /// The added pin's first editable cell starts editing, as after Enter on the last row: Unit
+    /// with several units, Number otherwise.
+    ///
+    /// When the highest number has no successor, no row is added, no edit starts and the draft
+    /// keeps an error that asks for the number to be corrected.
     fn add_row(&mut self) {
         let unit = self.unit_filter.and_then(|index| self.units.get(index)).unwrap_or(&self.active_unit).clone();
-        self.add_row_to(unit);
+        if let Some(key) = self.add_row_to(unit) {
+            self.begin_row(key);
+        }
     }
 
     /// The number after the highest numeric pin number, or `None` with the draft's error set when
@@ -560,6 +565,7 @@ impl Draft {
                 if let (Some(before), Some(row)) = (self.before.take(), self.rows.iter_mut().find(|row| row.key == key)) {
                     row.restore(column, &before);
                 }
+                self.follow_unit_of(key);
                 self.end_edit();
                 return leaves_sorted;
             }
@@ -660,7 +666,20 @@ impl Draft {
             && let Some(name) = unit_labels.get(unit)
         {
             row.unit = (*name).to_owned();
+            self.follow_unit_of(key);
         }
+    }
+
+    /// Point an active unit filter at row `key`'s unit when the filter hides that row, so a pin
+    /// whose Unit cell picks another unit stays shown and the keyboard keeps moving through the
+    /// rows of its unit. Returns whether the filter changed; does nothing for an unknown row, a
+    /// shown row or while all units are shown.
+    fn follow_unit_of(&mut self, key: u64) -> bool {
+        let Some(unit) = self.rows.iter().find(|row| row.key == key).filter(|row| !self.shows(row)).map(|row| row.unit.clone()) else {
+            return false;
+        };
+        self.unit_filter = self.units.iter().position(|name| *name == unit);
+        true
     }
 
     /// Read the table's keys for the edited cell from this frame's input and apply them, before the
@@ -1002,6 +1021,8 @@ impl PcbApp {
         if draft.keyboard(ctx) {
             draft.resort();
         }
+        // A Unit cell picked with the mouse moves the unit filter after the table is drawn.
+        let unit_cell = draft.editing.filter(|&(_, column)| column == 0).map(|(key, _)| key);
         let form = pcbcraft_chrome::catalog::property_form_enabled(ctx, HANDLE, "Pin table", DIALOG_WIDTH, "OK", true, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(format!("Pins: {count}"));
@@ -1103,6 +1124,9 @@ impl PcbApp {
         let ok = form.primary;
         if form.close {
             return;
+        }
+        if unit_cell.is_some_and(|key| draft.follow_unit_of(key)) {
+            ctx.request_repaint();
         }
         if added {
             draft.add_row();
