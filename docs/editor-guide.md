@@ -340,7 +340,7 @@ connection is refused while the mark remains. Q/Capture clears the previous
 selection and highlights. These edits support Undo/Redo and travel with copied
 parts and wires. Normal marks use dedicated blue theme ink; conflicts remain red.
 
-**Analyze → Electrical menu → No-connect check** lists intentional no-connects,
+**Analyze → ERC** runs the electrical rules check and lists intentional no-connects,
 unmarked unconnected pins and open wire ends, plus connected, missing or
 type-changed marker targets. Use **Show** to navigate to a target. Error ink
 identifies conflicting intent. A marker suppresses only its own unconnected-pin
@@ -348,8 +348,11 @@ or dangling-end warning; it never removes wires, changes the netlist or clears
 physical DRC violations. New wires and endpoint attachments at an X are blocked,
 including with **W**; remove the mark first. Hovering or quickly clicking near
 an X does not start a wire. Older saved conflicts remain visible in the check.
-This focused check does not implement the remaining type-conflict and power-driver
-ERC rules. See the [identity and storage contract](schematic/no-connect-markers.md).
+The check is a snapshot of one revision: after a project edit, or an Undo or Redo of one, the
+dialog hides its rows and says the schematic changed until you choose **Run again**.
+MCP reads the same report. The no-connect rule is the only ERC rule so far; it
+does not implement type-conflict or power-driver checks.
+See the [identity and storage contract](schematic/no-connect-markers.md).
 
 ### Wires
 
@@ -1015,7 +1018,14 @@ contact and via-mediated connections, even with a zero clearance rule. A board w
 reviewed connectivity uses its accepted terminal membership; pending schematic edits
 do not change that intent until accepted. Clearance remains a separate check, so
 direct pad contact can produce both a short and a clearance finding. Click a finding
-to center the view on its marker; the
+to select its objects in the view that owns the card and frame them with the Zoom to
+selection margin and zoom limit. Pads select their footprints. A finding without
+bounded objects, such as a missing outline, centers its marker instead. Split and
+detached views of the same board keep their cameras; schematic views still reveal the
+linked parts. Selection uses the ordinary path, so Properties follows it; it keeps only
+the objects the view's selection filters allow, while framing covers them all. It never
+changes the project, its revision or Undo history. Each row is a live target named
+`board_drc:{view}:finding:{index}`. The
 status bar shows the result, and an edit marks it out of date until **Run again**.
 The card shows stage progress and **Cancel check** while work is pending. Pan and
 zoom remain usable. **Esc** cancels unfinished work when the canvas owns keyboard

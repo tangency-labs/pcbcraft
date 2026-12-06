@@ -3,7 +3,10 @@ use crate::{
     PcbApp,
     editor_view::{BoardState, ViewId, Workspace},
 };
-use pcbcraft_engine::{board::view::BoardView, selection::Selection};
+use pcbcraft_engine::{
+    board::{clipboard::BoardSelection, view::BoardView},
+    selection::Selection,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -139,6 +142,43 @@ impl Filters {
             state.reference = Default::default();
         }
         self.retain_unlocked_copper(board, &mut state.tracks.selected);
+    }
+
+    /// Drop board edit targets whose category, or locked state, these filters exclude, as clicks
+    /// and box selection do. Returns the excluded filter rows' keys for [`Self::excluded_hint`],
+    /// empty when nothing was dropped. Callers keep their own framing and inspection highlight.
+    pub(super) fn retain_board(self, board: BoardView<'_>, selection: &mut BoardSelection) -> Vec<&'static str> {
+        let mut excluded = Vec::new();
+        let mut category = |allowed: bool, empty: bool, key: &'static str| {
+            let drop = !allowed && !empty;
+            if drop {
+                excluded.push(key);
+            }
+            drop
+        };
+        if category(self.footprints, selection.footprints.is_empty(), "footprints") {
+            selection.footprints.clear();
+        }
+        if category(self.tracks, selection.tracks.is_empty(), "tracks") {
+            selection.tracks.clear();
+        }
+        if category(self.vias, selection.vias.is_empty(), "vias") {
+            selection.vias.clear();
+        }
+        if category(self.zones, selection.zones.is_empty(), "zones") {
+            selection.zones.clear();
+        }
+        if category(self.graphics, selection.drawings.is_empty(), "graphics") {
+            selection.drawings.clear();
+        }
+        let before = selection.footprints.len() + selection.tracks.len() + selection.vias.len();
+        self.retain_unlocked_footprints(board, &mut selection.footprints);
+        self.retain_unlocked_copper(board, &mut selection.tracks);
+        self.retain_unlocked_copper(board, &mut selection.vias);
+        if selection.footprints.len() + selection.tracks.len() + selection.vias.len() < before {
+            excluded.push("include_locked");
+        }
+        excluded
     }
 
     /// Drop locked tracks and vias from a mixed copper selection.
