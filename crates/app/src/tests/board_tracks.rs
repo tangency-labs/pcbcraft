@@ -2069,6 +2069,7 @@ fn split_group_secondary_case_in(case: &str, mixed: bool) {
         }
         h.step();
         assert_eq!(h.state().views.active.id(), owner, "no focus transfer ({case})");
+        assert!(h.state().views.view(owner).unwrap().board.movement.held_source().is_none(), "owner drag released ({case})");
         assert_eq!(h.state().session.revision(), revision, "no edit ({case})");
         assert_eq!(footprint_poses(&h), before);
         return;
@@ -2125,7 +2126,7 @@ fn split_group_secondary_case_in(case: &str, mixed: bool) {
         h.event(button(pan_start, PointerButton::Secondary, true));
         h.step();
         assert_eq!(h.state().views.active.id(), owner, "Secondary press alone keeps focus ({case})");
-        assert!(h.state().views.view(owner).unwrap().board.movement.active(), "Secondary press alone keeps the drag held ({case})");
+        assert!(h.state().views.view(owner).unwrap().board.movement.held_source().is_some(), "Secondary press alone keeps the drag held ({case})");
     }
     if coalesced {
         h.hover_at(pan_start + egui::vec2(20., 12.));
@@ -2339,7 +2340,7 @@ fn split_group_drag_routed_schematic_context_menus_do_not_hijack_stale_items() {
             button(symbol_pos, PointerButton::Secondary, false),
         ]);
         for frame in 1..=2 {
-            h.run();
+            h.step();
             assert!(h.query_by_label("Disconnect and Move").is_some(), "symbol menu persists on frame {frame} after {item_label}");
             assert!(h.query_by_label(item_label).is_none(), "stale {item_label} hijacked symbol menu on frame {frame}");
             #[cfg(not(target_arch = "wasm32"))]
@@ -2384,7 +2385,7 @@ fn split_group_drag_routed_secondary_click_opens_schematic_item_menus() {
             button(*item_pos, PointerButton::Secondary, false),
         ]);
         for frame in 1..=2 {
-            h.run();
+            h.step();
             assert!(h.query_by_label(item_label).is_some(), "routed click opens {item_label} on frame {frame}");
             #[cfg(not(target_arch = "wasm32"))]
             assert!(

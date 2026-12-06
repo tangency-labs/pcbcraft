@@ -138,11 +138,13 @@ pub fn context<R>(response: &Response, add: impl FnOnce(&mut Ui) -> R) -> Option
     context_with_click(response, None, add)
 }
 
-/// Draw the normal context menu, optionally opening it with an explicitly routed pointer click.
+/// Draw the normal context menu, optionally opening it with an explicitly routed pointer click
+/// in `response.layer_id`'s local coordinates.
 pub fn context_with_click<R>(response: &Response, routed: Option<egui::Pos2>, add: impl FnOnce(&mut Ui) -> R) -> Option<egui::InnerResponse<R>> {
     let popup = egui::Popup::context_menu(response);
     let anchor = response.id.with("routed_context_anchor");
     if let Some(pos) = routed {
+        let pos = response.ctx.layer_transform_to_global(response.layer_id).map_or(pos, |transform| transform * pos);
         response.ctx.data_mut(|d| d.insert_temp(anchor, pos));
     } else if response.secondary_clicked() || !response.context_menu_opened() {
         response.ctx.data_mut(|d| d.remove::<egui::Pos2>(anchor));
@@ -385,6 +387,53 @@ mod tests {
             assert_eq!(text, ["Save Project (Ctrl+S)"], "enabled={enabled}, parent_enabled={parent_enabled}");
             let target = crate::automation::targets(&ctx).into_iter().find(|target| target.name == "button:Save Project");
             assert_eq!(target.map(|target| target.enabled), Some(enabled && parent_enabled));
+        }
+    }
+
+    /// Routed context menus convert layer-local click coordinates to global popup coordinates.
+    #[test]
+    fn context_with_click_converts_routed_anchor_to_global_coordinates() {
+        let local_pos = egui::pos2(30.0, 40.0);
+        let offset = vec2(120.0, 80.0);
+        let run_case = |transform: Option<egui::emath::TSTransform>| {
+            let ctx = egui::Context::default();
+            crate::install(&ctx);
+            let mut origins = Vec::new();
+            for (frame, routed) in [(0, Some(local_pos)), (1, None)] {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 300.0))),
+                    time: Some(f64::from(frame) * 0.1),
+                    focused: true,
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(200.0, 200.0));
+                        let response = ui.allocate_rect(rect, Sense::click());
+                        if let Some(transform) = transform {
+                            ui.ctx().set_transform_layer(response.layer_id, transform);
+                        }
+                        if let Some(shown) = context_with_click(&response, routed, |ui| MenuItem::new("Inspect").show(ui)) {
+                            origins.push(shown.response.rect.min);
+                        }
+                    });
+                });
+                output.textures_delta.clear();
+            }
+            origins
+        };
+        let identity = run_case(None);
+        let transformed = run_case(Some(egui::emath::TSTransform::from_translation(offset)));
+        assert_eq!(identity.len(), 2, "identity routed menu opens and stays open");
+        assert_eq!(transformed.len(), 2, "transformed routed menu opens and stays open");
+        for frame in 0..2 {
+            assert!(identity[frame].distance(local_pos) <= 8.0, "identity frame {frame} near local click: {:?}", identity[frame]);
+            assert!(
+                ((transformed[frame] - identity[frame]) - offset).length() < 0.01,
+                "transformed frame {frame} shifted by layer transform: identity={:?}, transformed={:?}",
+                identity[frame],
+                transformed[frame],
+            );
         }
     }
 }
