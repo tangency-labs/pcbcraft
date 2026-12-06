@@ -260,6 +260,7 @@ enum ParamKind {
     BoardSide,
     RuleLength,
     BoardRules,
+    HoleSpacing,
     PlacementOrigin,
     TestPointTarget,
     PlacedPadProperties,
@@ -494,6 +495,7 @@ impl ParamKind {
             Self::FootprintPitch => json!({"type":"integer","minimum":1,"maximum":board::transform::MAX_FOOTPRINT_PITCH_NM}),
             Self::BoardSide => json!({"type":"string","enum":["front","back"]}),
             Self::BoardRules => board::rules::schema(),
+            Self::HoleSpacing => board::rules::hole_spacing_schema(),
             Self::PlacementOrigin => board::origin::schema(),
             Self::TestPointTarget => board::test_points::target_schema(),
             Self::PlacedPadProperties => {
@@ -983,6 +985,8 @@ impl ParamKind {
                 .ok_or("must identify a class by non-nil UUID"),
             Self::BoardRules if value.is_null() || serde_json::from_value::<board::rules::Values>(value.clone()).is_ok() => Ok(()),
             Self::BoardRules => Err("must contain complete board rule values or null to reset"),
+            Self::HoleSpacing if serde_json::from_value::<board::rules::HoleSpacing>(value.clone()).is_ok_and(|s| s.validate().is_ok()) => Ok(()),
+            Self::HoleSpacing => Err("must be an object of optional hole_to_hole_nm and hole_to_copper_nm lengths"),
             Self::PlacementOrigin if board::origin::parse(value).is_ok() => Ok(()),
             Self::PlacementOrigin => Err("must be a board_zero, outline_lower_left or in-range point origin, or null to reset"),
             Self::PlacedPadProperties if board::padstack::valid_properties(value) => Ok(()),
@@ -3054,6 +3058,12 @@ const CATALOG: &[Command] = &[
                 summary: "Complete board default values, or null to remove authored defaults",
                 kind: ParamKind::BoardRules,
             },
+            Param {
+                name: "hole_spacing",
+                required: false,
+                summary: "Optional drill-spacing minimums hole_to_hole_nm and hole_to_copper_nm; an omitted field is unchecked. Omit the parameter to keep the saved ones",
+                kind: ParamKind::HoleSpacing,
+            },
         ],
     },
     Command {
@@ -3360,7 +3370,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: CHECK_DESIGN,
         title: "Check Design Rules",
-        summary: "Check the board for clearance, track width, annular ring, unrouted connections, board outline and courtyard problems. Edits nothing; execute returns the report.",
+        summary: "Check the board for clearance, track width, annular ring, optional hole spacing, unrouted connections, board outline and courtyard problems. Edits nothing; execute returns the report.",
         params: &[
             BOARD,
             Param {
@@ -3409,6 +3419,18 @@ const CATALOG: &[Command] = &[
                 name: "max_via_drill_nm",
                 required: false,
                 summary: "Request-local via limit; cannot weaken saved hard limits",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "hole_to_hole_nm",
+                required: false,
+                summary: "Request-local minimum drill edge to drill edge distance; unchecked unless given here or saved, and cannot weaken a saved value",
+                kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "hole_to_copper_nm",
+                required: false,
+                summary: "Request-local minimum drill edge to other-net copper distance on every copper layer; unchecked unless given here or saved, and cannot weaken a saved value",
                 kind: ParamKind::RuleLength,
             },
         ],
