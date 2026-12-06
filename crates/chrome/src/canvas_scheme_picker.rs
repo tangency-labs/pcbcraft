@@ -1,9 +1,13 @@
-//! Preferences › PCB colors: the shared toolkit's theme browser, composed for canvas colour
-//! schemes. The cards are Follow interface theme, then the built-in schemes, then the person's
-//! saved and imported schemes. The app owns the saved choice and schemes; this module only draws
-//! them and reports what was asked for.
+//! Preferences › Appearance › PCB color scheme: the shared toolkit's theme browser and picture
+//! cards, composed for canvas colour schemes. The cards are Follow interface theme, then the
+//! built-in schemes, then the person's saved and imported schemes, each pictured as a small board
+//! drawn in that scheme. The app owns the saved choice and schemes; this module only draws them
+//! and reports what was asked for.
+//!
+//! The toolkit's `theme_card` only pictures an interface ([`kit::ThemeSample`]: sidebar, toolbar
+//! and model), so the cards use its `picture_card` with [`paint_sample`] as the figure.
 
-use egui::Ui;
+use egui::{Painter, Rect, Stroke, Ui, pos2, vec2};
 use solidcraft_ui_kit as kit;
 
 use crate::canvas_scheme::{self, CanvasScheme};
@@ -29,7 +33,7 @@ pub struct Choice {
     /// Whether the card's scheme is meant for a dark canvas.
     pub dark: bool,
     /// The scheme the card's picture is drawn from.
-    sample: kit::ThemeSample,
+    scheme: CanvasScheme,
 }
 
 /// What the person asked for this frame.
@@ -43,25 +47,38 @@ pub enum Action {
     Remove(String),
 }
 
-/// A card picture from the scheme's colours: the canvas, copper on both sides and inner,
-/// silkscreen, grid, pads and the board outline.
-fn sample(scheme: &CanvasScheme) -> kit::ThemeSample {
-    kit::ThemeSample {
-        slots: [
-            scheme.background,
-            scheme.copper_back,
-            scheme.silkscreen.front,
-            scheme.copper_front,
-            scheme.background,
-            scheme.background,
-            scheme.grid,
-            scheme.through_hole_pad,
-            scheme.outline,
-            scheme.inner(0),
-            scheme.copper_back,
-            scheme.outline,
-        ],
+/// Paint a small board in `scheme` filling `rect`, with corners rounded by `radius`: the canvas
+/// with grid dots, the board edge, a back and a front copper track, an inner track, a
+/// through-hole pad with its hole, a via, and a silkscreen part outline.
+pub fn paint_sample(p: &Painter, rect: Rect, scheme: &CanvasScheme, radius: f32) {
+    p.rect_filled(rect, radius, scheme.background);
+    let unit = rect.height() / 12.0;
+    let at = |x: f32, y: f32| pos2(rect.left() + x * rect.width(), rect.top() + y * rect.height());
+    let step = unit * 1.5;
+    let dot = (unit * 0.12).max(0.6);
+    let mut y = rect.top() + step / 2.0;
+    while y < rect.bottom() {
+        let mut x = rect.left() + step / 2.0;
+        while x < rect.right() {
+            p.circle_filled(pos2(x, y), dot, scheme.grid);
+            x += step;
+        }
+        y += step;
     }
+    let edge = Rect::from_min_max(at(0.1, 0.14), at(0.9, 0.86));
+    p.rect_stroke(edge, unit * 0.6, Stroke::new((unit * 0.25).max(1.0), scheme.outline), egui::StrokeKind::Middle);
+    let track = |points: &[egui::Pos2], color| p.add(egui::Shape::line(points.to_vec(), Stroke::new(unit * 0.55, color)));
+    track(&[at(0.2, 0.7), at(0.5, 0.7), at(0.62, 0.55), at(0.8, 0.55)], scheme.copper_back);
+    track(&[at(0.2, 0.42), at(0.36, 0.42), at(0.48, 0.28), at(0.72, 0.28)], scheme.copper_front);
+    track(&[at(0.24, 0.8), at(0.8, 0.8)], scheme.inner(0));
+    let pad = at(0.72, 0.28);
+    p.circle_filled(pad, unit * 1.2, scheme.through_hole_pad);
+    p.circle_filled(pad, unit * 0.5, scheme.plated_hole);
+    let via = at(0.8, 0.55);
+    p.circle_filled(via, unit * 0.7, scheme.via);
+    p.circle_filled(via, unit * 0.3, scheme.plated_hole);
+    let part = Rect::from_center_size(at(0.27, 0.42), vec2(unit * 2.6, unit * 2.0));
+    p.rect_stroke(part, 0.0, Stroke::new((unit * 0.2).max(1.0), scheme.silkscreen.front), egui::StrokeKind::Middle);
 }
 
 /// Every scheme on offer, in browser order: Follow interface theme, the built-in schemes, then
@@ -72,7 +89,7 @@ pub fn choices(custom: &[CanvasScheme], dark: bool) -> Vec<Choice> {
         name: scheme.name.clone(),
         source,
         dark: scheme.dark,
-        sample: sample(scheme),
+        scheme: scheme.clone(),
     };
     let followed = canvas_scheme::follow(dark);
     let mut all = vec![Choice {
@@ -80,7 +97,7 @@ pub fn choices(custom: &[CanvasScheme], dark: bool) -> Vec<Choice> {
         name: "Follow interface theme".into(),
         source: Source::Follow,
         dark: followed.dark,
-        sample: sample(followed),
+        scheme: followed.clone(),
     }];
     all.extend(canvas_scheme::builtin().iter().map(|scheme| card(scheme, Source::BuiltIn)));
     all.extend(custom.iter().map(|scheme| card(scheme, Source::Saved)));
@@ -129,21 +146,25 @@ pub fn show(ui: &mut Ui, choices: &[Choice], selected: &str) -> Option<Action> {
             Source::BuiltIn => "Built in",
             Source::Saved => "Saved",
         };
-        let response = kit::theme_card(
+        let radius = (f32::from(t.radius_lg) - 2.0).max(0.0);
+        let response = kit::picture_card(
             ui,
-            &kit::ThemeCard {
-                name: &choice.name,
-                note,
-                options: None,
-                sample: choice.sample,
+            &kit::Card {
+                label: &choice.name,
+                sub: Some(note),
                 selected: choice.id == selected,
-                dark: choice.dark,
-                high: false,
-                day: false,
-                night: false,
+                enabled: true,
+                options: None,
+                check: false,
+                aspect: 124.0 / 76.0,
+                figure: &|p, r| paint_sample(p, r, &choice.scheme, radius),
             },
             width,
         );
+        // The interface theme cards on the same page share names such as Dark and Light, so the
+        // accessible name says these are PCB colours.
+        let selected_card = choice.id == selected;
+        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected_card, format!("{} PCB colors", choice.name)));
         let handle = format!("preferences:canvas_scheme:{}", choice.id);
         crate::automation::publish(ui, &response, handle.clone());
         if response.clicked() {
@@ -171,10 +192,46 @@ mod tests {
         let mine = canvas_scheme::classic().renamed("Mine").unwrap();
         let all = choices(std::slice::from_ref(&mine), false);
         assert_eq!(all[0].id, canvas_scheme::FOLLOW);
-        assert_eq!(all[0].sample, sample(canvas_scheme::light()));
+        assert_eq!(all[0].scheme, *canvas_scheme::light());
         assert!(!all[0].dark);
         assert_eq!(all.len(), 2 + canvas_scheme::builtin().len());
         assert_eq!((all.last().unwrap().id.as_str(), all.last().unwrap().source), ("mine", Source::Saved));
         assert!(all[1..all.len() - 1].iter().all(|c| c.source == Source::BuiltIn));
+    }
+
+    /// A card's picture is the scheme's own board: its background, grid, copper on both sides,
+    /// pad, hole, silkscreen and edge are all painted.
+    #[test]
+    fn the_card_picture_paints_the_scheme() {
+        let ctx = egui::Context::default();
+        let scheme = canvas_scheme::find("realistic", &[]).unwrap();
+        let mut colors = Vec::new();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            paint_sample(ui.painter(), Rect::from_min_size(pos2(0.0, 0.0), vec2(124.0, 76.0)), scheme, 4.0);
+        });
+        output.textures_delta.clear();
+        for clipped in &output.shapes {
+            match &clipped.shape {
+                egui::Shape::Rect(r) => colors.extend([r.fill, r.stroke.color]),
+                egui::Shape::Circle(c) => colors.push(c.fill),
+                egui::Shape::Path(path) => colors.extend(match path.stroke.color {
+                    egui::epaint::ColorMode::Solid(c) => Some(c),
+                    _ => None,
+                }),
+                _ => {}
+            }
+        }
+        for color in [
+            scheme.background,
+            scheme.grid,
+            scheme.outline,
+            scheme.copper_front,
+            scheme.copper_back,
+            scheme.through_hole_pad,
+            scheme.plated_hole,
+            scheme.silkscreen.front,
+        ] {
+            assert!(colors.contains(&color), "{color:?} painted");
+        }
     }
 }

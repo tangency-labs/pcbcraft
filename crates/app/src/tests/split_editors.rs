@@ -752,9 +752,9 @@ fn view_settings_support_cancel_apply_defaults_and_search() {
     click(&mut h, "Cancel");
     assert_eq!(h.state().preferences.selection_follow, SelectionFollow::Both);
     click(&mut h, "Preferences");
-    h.get_by_role(egui::accesskit::Role::TextInput).click();
+    h.query_all_by_role(egui::accesskit::Role::TextInput).next().unwrap().click();
     h.run();
-    h.get_by_role(egui::accesskit::Role::TextInput).type_text("follow");
+    h.query_all_by_role(egui::accesskit::Role::TextInput).next().unwrap().type_text("follow");
     h.run();
     h.get_by_label("Follow selection mode");
     h.key_press(Key::Enter);

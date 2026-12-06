@@ -2863,7 +2863,7 @@ fn named_theme_cards_choose_a_theme_and_follow_cancel_and_apply() {
 }
 
 /// A canvas colour scheme repaints the board canvas at once, whether chosen with
-/// `app.set_preferences` or with a named click on its card in Preferences › PCB colors. Cancel
+/// `app.set_preferences` or with a named click on its card in Preferences › Appearance. Cancel
 /// puts the previous choice back, Follow returns to the interface's scheme, and none of it is a
 /// project edit.
 #[test]
@@ -2886,9 +2886,27 @@ fn canvas_schemes_repaint_the_board_from_mcp_and_their_cards() {
     assert_eq!(crate::window_commands::inspect_editor(h.state())["preferences"]["canvas_scheme"], "realistic");
     assert!(shows(&h, &realistic, &classic), "the board repaints in the realistic scheme");
 
+    // The scheme cards lead Appearance › Canvas, below the interface theme: scroll the page from
+    // beside the theme toolbar until they show.
+    let reveal = |h: &mut Harness<'_, PcbApp>, name: &str| {
+        if command(h, "ui.at", json!({"window":0,"handle":name})).is_ok() {
+            return;
+        }
+        let at = command(h, "ui.at", json!({"window":0,"handle":"preferences:theme_import"})).unwrap();
+        let (x, y) = (at["x"].as_f64().unwrap() - 200.0, at["y"].as_f64().unwrap());
+        for _ in 0..20 {
+            if command(h, "ui.at", json!({"window":0,"handle":name})).is_ok() {
+                return;
+            }
+            command(h, "ui.scroll", json!({"window":0,"target":{"x":x,"y":y},"delta_x":0,"delta_y":-120})).unwrap();
+            assert_eq!(finish(h)["state"], "completed");
+            h.run();
+        }
+        panic!("{name} never came into view");
+    };
     h.state_mut().dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::new(h.state().preferences.clone()));
     h.run();
-    click_handle(&mut h, "preferences:page:PCB colors");
+    reveal(&mut h, "preferences:canvas_scheme:dark");
     let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"preferences:canvas_scheme"})).unwrap();
     let names: Vec<_> = handles["handles"].as_array().unwrap().iter().filter_map(|entry| entry["name"].as_str()).collect();
     for expected in [
@@ -2914,7 +2932,7 @@ fn canvas_schemes_repaint_the_board_from_mcp_and_their_cards() {
 
     h.state_mut().dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::new(h.state().preferences.clone()));
     h.run();
-    click_handle(&mut h, "preferences:page:PCB colors");
+    reveal(&mut h, "preferences:canvas_scheme:follow");
     click_handle(&mut h, "preferences:canvas_scheme:follow");
     click_handle(&mut h, "preferences:ok");
     assert_eq!(h.state().preferences.canvas_scheme, None);

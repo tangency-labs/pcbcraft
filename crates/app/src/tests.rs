@@ -1214,9 +1214,9 @@ fn schematic_cleanup_preferences_share_the_menu_setting() {
     assert!(h.state().preferences.auto_heal_wires);
 
     click(&mut h, "Preferences");
-    h.get_by_role(egui::accesskit::Role::TextInput).click();
+    h.query_all_by_role(egui::accesskit::Role::TextInput).next().unwrap().click();
     h.run();
-    h.get_by_role(egui::accesskit::Role::TextInput).type_text("smart routing");
+    h.query_all_by_role(egui::accesskit::Role::TextInput).next().unwrap().type_text("smart routing");
     h.run();
     h.run();
     assert_eq!(h.get_by_role(egui::accesskit::Role::CheckBox).accesskit_node().label().as_deref(), Some("Auto-heal wires"));
@@ -1276,10 +1276,10 @@ fn preferences_search_filters_rows_across_pages() {
     let mut harness = harness();
     click(&mut harness, "Preferences");
     let search = |harness: &mut Harness<'_, PcbApp>, text: &str| {
-        harness.get_by_role(egui::accesskit::Role::TextInput).click();
+        harness.query_all_by_role(egui::accesskit::Role::TextInput).next().unwrap().click();
         harness.run();
         harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
-        harness.get_by_role(egui::accesskit::Role::TextInput).type_text(text);
+        harness.query_all_by_role(egui::accesskit::Role::TextInput).next().unwrap().type_text(text);
         harness.run();
         harness.run();
     };
@@ -1338,9 +1338,9 @@ fn grid_opacity_preference_steps_resets_and_cancels() {
     assert_eq!(harness.state().preferences().grid_opacity_percent, 40);
 
     click(&mut harness, "Preferences");
-    harness.get_by_role(egui::accesskit::Role::TextInput).click();
+    harness.query_all_by_role(egui::accesskit::Role::TextInput).next().unwrap().click();
     harness.run();
-    harness.get_by_role(egui::accesskit::Role::TextInput).type_text("grid");
+    harness.query_all_by_role(egui::accesskit::Role::TextInput).next().unwrap().type_text("grid");
     harness.run();
     harness.run();
     harness.get_by_role_and_label(egui::accesskit::Role::Slider, "Grid opacity");

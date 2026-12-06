@@ -546,7 +546,7 @@ pub struct PcbApp {
     applied: Option<(bool, Option<pcbcraft_chrome::theme::ThemeFile>, f32)>,
     /// The theme file picker Preferences › Appearance opened, until it reports.
     theme_import: theme_import::ThemeImport,
-    /// The colour scheme file dialog Preferences › PCB colors opened, until it reports.
+    /// The colour scheme file dialog Preferences › Appearance opened, until it reports.
     canvas_scheme_files: canvas_scheme_files::SchemeFiles,
     /// Recovery snapshots of unsaved work and the opt-in timed save to the project.
     #[cfg(not(target_arch = "wasm32"))]

@@ -1,4 +1,4 @@
-//! Canvas colour scheme files for Preferences › PCB colors. One app-owned slot: the file picker
+//! Canvas colour scheme files for Preferences › Appearance. One app-owned slot: the file picker
 //! and the bounded read or the write run off the editor loop. An import hands back only the
 //! file's text, which the app reads through [`pcbcraft_chrome::canvas_scheme::parse`]; an export
 //! carries the text it writes, captured when it was asked for. Each request carries the

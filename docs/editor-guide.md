@@ -177,8 +177,8 @@ to use that theme again, import its file again.
 
 A theme changes the interface: panels, text, accents, fields, the Home page and
 dialogs. The schematic and stackup material colours keep PCBCraft's own, picked
-by the theme's light or dark base. PCB canvas colours have their own page,
-described below.
+by the theme's light or dark base. PCB canvas colours have their own section on
+the same page, described under [PCB colour scheme](#pcb-colour-scheme).
 Agents choose a theme with `app.set_preferences` `theme_file` (an ID from
 `inspect_editor` `preferences.themes`), import one with `theme_import`, or click
 the live targets `preferences:theme:<id>` and `preferences:theme_import`.
@@ -245,31 +245,33 @@ Search finds any setting; changes show at once, and **Cancel** puts them back. T
 open with its history while Home is shown. See [VISION.md](../VISION.md) for the
 project's direction.
 
-### PCB colors
+### PCB colour scheme
 
-**Preferences → PCB colors** chooses the colour scheme of the PCB canvas, the
-footprint editor and board thumbnails: background, grid, copper on each layer,
-silkscreen, solder mask, paste, fabrication, courtyard, board outline, user
-layers, pads, vias, holes, airwires, selection and route clearance markers. The
-first card, **Follow interface theme**, uses **Classic** with a dark interface
-and **Light** with a light one. The built-in schemes are Classic, Dark, Light,
-Realistic and Colour-blind safe. Net colours and colours you set on one layer
-in the Appearance panel take precedence over the scheme; the 3D view and the
-fabrication review keep their own colours.
+**Color scheme**, the first row of the **Canvas** section in **Preferences →
+Appearance**, chooses the colour scheme of the PCB canvas, the footprint editor
+and board thumbnails: background, grid, copper on each layer, silkscreen, solder
+mask, paste, fabrication, courtyard, board outline, user layers, pads, vias,
+holes, airwires, selection and route clearance markers. Each card pictures a
+small board in its colours. The first card, **Follow interface theme**, uses
+**Classic** with a dark interface and **Light** with a light one. The built-in
+schemes are Classic, Dark, Light, Realistic and Colour-blind safe. Net colours
+and colours you set on one layer in the board's Appearance panel take precedence
+over the scheme; the 3D view and the fabrication review keep their own colours.
 
-To make your own scheme, choose the closest one, type a name under **Save as**
-and press **Save**. A saved scheme shows a colour row for each item, so you can
-change any of them; **Add inner color** gives the next inner copper layer its
-own colour. Inner layers past the last colour repeat the list. **Export…**
-writes the chosen scheme to a `pcbcraft-canvas-scheme/1` JSON file, and **Import
-color scheme…** reads one (at most 64 KiB). Items missing from a file take the
-colours of its light or dark base. A file with unknown items or invalid colours
-is refused with the reason. A file whose picker finishes after you close that
-Preferences window is kept but not used. Saved and imported schemes are kept
-with your preferences; one whose name differs from a kept scheme never replaces
-it, even if the names look alike. Right-click a saved card and choose **Remove**
-to drop it. **Cancel** undoes colour edits and the choice of scheme, but keeps
-new saves and imports; removing is not undone.
+To make your own scheme, choose the closest one, then under **PCB colors** in
+the same section type a name in **Save as** and press **Save**. A saved scheme
+lists a colour for each item there, so you can change any of them; **Add inner
+color** gives the next inner copper layer its own colour. Inner layers past the
+last colour repeat the list. **Export…** writes the chosen scheme to a
+`pcbcraft-canvas-scheme/1` JSON file, and **Import color scheme…** reads one (at
+most 64 KiB). Items missing from a file take the colours of its light or dark
+base. A file with unknown items or invalid colours is refused with the reason. A
+file whose picker finishes after you close that Preferences window is kept but
+not used. Saved and imported schemes are kept with your preferences; one whose
+name differs from a kept scheme never replaces it, even if the names look alike.
+Right-click a saved card and choose **Remove** to drop it. **Cancel** undoes
+colour edits and the choice of scheme, but keeps new saves and imports; removing
+is not undone.
 
 Agents use `app.set_preferences`: `canvas_scheme` takes an ID from
 `inspect_editor` `preferences.canvas_schemes` or `follow`;

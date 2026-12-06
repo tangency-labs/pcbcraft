@@ -640,7 +640,7 @@ pub(crate) struct PreferencesWindow {
     pub(crate) return_to_catalog: bool,
     /// The theme picker asked to import a theme file; the app opens its picker and clears this.
     pub(crate) import_theme: bool,
-    /// The PCB colors page asked to import or export a colour scheme file; the app opens its
+    /// Appearance asked to import or export a colour scheme file; the app opens its
     /// picker and clears this.
     pub(crate) scheme_file: Option<SchemeFile>,
     /// The name typed for saving the scheme in use, and why the last save was refused.
@@ -651,7 +651,7 @@ pub(crate) struct PreferencesWindow {
     session: u64,
 }
 
-/// A colour scheme file the PCB colors page asked for.
+/// A colour scheme file Appearance asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SchemeFile {
     Import,
@@ -670,29 +670,27 @@ pub(crate) enum Outcome {
 }
 
 const APPEARANCE: usize = 0;
-/// Colour schemes for the PCB canvas and the footprint editor.
-const PCB_COLORS: usize = 1;
-const NAVIGATION: usize = 2;
-const VIEWS: usize = 3;
-const SCHEMATIC: usize = 4;
-const LIBRARIES: usize = 5;
-const SHORTCUTS: usize = 6;
+const NAVIGATION: usize = 1;
+const VIEWS: usize = 2;
+const SCHEMATIC: usize = 3;
+const LIBRARIES: usize = 4;
+const SHORTCUTS: usize = 5;
 /// Recovery snapshots and timed saves to the project folder. Desktop only: the browser keeps
 /// no recovery store and saves by download.
 #[cfg(not(target_arch = "wasm32"))]
-const SAVING: usize = 7;
+const SAVING: usize = 6;
 /// The AI page follows Shortcuts and Saving, as SolidCraft's Assistant page does. Desktop only.
 #[cfg(not(target_arch = "wasm32"))]
-const AI: usize = 8;
+const AI: usize = 7;
 #[cfg(not(target_arch = "wasm32"))]
-const UPDATES: usize = 9;
+const UPDATES: usize = 8;
 
 /// The settings a page draws, and the shortcut list the read-only Shortcuts page shows.
 pub(crate) struct PageData<'a> {
     pub preferences: &'a mut Preferences,
     /// Set when the theme picker's Import button asks the app to open its file picker.
     import_theme: bool,
-    /// Set when the PCB colors page asks the app to import or export a colour scheme file.
+    /// Set when Appearance asks the app to import or export a colour scheme file.
     scheme_file: Option<SchemeFile>,
     scheme_name: &'a mut String,
     scheme_error: &'a mut Option<String>,
@@ -773,7 +771,6 @@ impl PreferencesWindow {
         #[cfg_attr(target_arch = "wasm32", expect(unused_mut))]
         let mut pages: Vec<Page<PageData<'_>>> = vec![
             Page { icon: MenuIcon::Appearance, label: "Appearance", draw: appearance },
-            Page { icon: MenuIcon::Appearance, label: "PCB colors", draw: pcb_colors },
             Page { icon: MenuIcon::Navigation, label: "Navigation", draw: navigation },
             Page { icon: MenuIcon::Settings, label: "Views", draw: views },
             Page { icon: MenuIcon::Settings, label: "Schematic", draw: schematic },
@@ -793,8 +790,7 @@ impl PreferencesWindow {
         #[cfg(target_arch = "wasm32")]
         let native_page_defaults = false;
         // Search results span pages, so there is no single page whose defaults to restore.
-        let defaults_enabled = (matches!(self.state.page, APPEARANCE | PCB_COLORS | NAVIGATION | VIEWS | SCHEMATIC | LIBRARIES)
-            || native_page_defaults)
+        let defaults_enabled = (matches!(self.state.page, APPEARANCE | NAVIGATION | VIEWS | SCHEMATIC | LIBRARIES) || native_page_defaults)
             && !settings::searching(&self.state.query);
         #[cfg(not(target_arch = "wasm32"))]
         let saving_dirty = self.saving.is_some_and(|draft| draft != (preferences.autosave_minutes, preferences.save_to_project_minutes));
@@ -932,9 +928,9 @@ fn restore_page_defaults(preferences: &mut Preferences, page: usize) {
             preferences.units = defaults.units;
             preferences.panel_style = defaults.panel_style;
             preferences.panel_placement = defaults.panel_placement;
+            // Saved canvas schemes stay; only the choice goes back to following the interface.
+            preferences.canvas_scheme = defaults.canvas_scheme;
         }
-        // Saved schemes stay; only the choice goes back to following the interface.
-        PCB_COLORS => preferences.canvas_scheme = defaults.canvas_scheme,
         NAVIGATION => preferences.navigation = defaults.navigation,
         VIEWS => preferences.selection_follow = defaults.selection_follow,
         SCHEMATIC => preferences.auto_heal_wires = defaults.auto_heal_wires,
@@ -1020,7 +1016,7 @@ fn paper_color(ui: &mut Ui, name: &str, saved: &mut Option<[u8; 3]>, theme_color
 /// Theme, scale, panel style, grid display, schematic paper/canvas colours and units.
 /// The PCB style reflects effective visibility; choosing dots or lines restores a hidden grid.
 fn appearance(ui: &mut Ui, data: &mut PageData<'_>) {
-    settings::heading(ui, "Appearance", "How PCBCraft looks. Cancel restores your previous settings.");
+    settings::heading(ui, "Appearance", "How PCBCraft looks.");
     let preferences = &mut *data.preferences;
     settings::section(ui, "Theme", |ui| {
         let picked = settings::wide_row(ui, "Theme", &["palette", "color", "colour", "import", "contrast", "system"], |ui| {
@@ -1043,9 +1039,10 @@ fn appearance(ui: &mut Ui, data: &mut PageData<'_>) {
         }
         settings::hint(
             ui,
-            "Themes change the interface. The schematic and material colours keep PCBCraft's own, following the theme's light or dark base. PCB colors sets the board canvas colours.",
+            "Themes change the interface. The schematic and material colours keep PCBCraft's own, following the theme's light or dark base.",
         );
     });
+    let preferences = &mut *data.preferences;
     settings::section(ui, "Schematic canvas", |ui| {
         settings::row_with_keywords(ui, "Paper background", &["sheet", "shade", "uniform", "color", "colour"], |ui| {
             settings::segmented(
@@ -1100,6 +1097,8 @@ fn appearance(ui: &mut Ui, data: &mut PageData<'_>) {
         });
     });
     settings::section(ui, "Canvas", |ui| {
+        canvas_scheme_row(ui, data);
+        let preferences = &mut *data.preferences;
         settings::row_with_keywords(ui, "PCB grid", &["board", "layout", "grid", "dots", "lines", "hide"], |ui| {
             let mut style = if preferences.grid_visible(true) { preferences.board_grid_style } else { grid::Style::Off };
             if settings::segmented(ui, &mut style, &[(grid::Style::Off, "Off"), (grid::Style::Dots, "Dots"), (grid::Style::Lines, "Lines")]) {
@@ -1117,7 +1116,9 @@ fn appearance(ui: &mut Ui, data: &mut PageData<'_>) {
             settings::segmented(ui, &mut preferences.units, &[(Unit::Mil, "mil"), (Unit::Mm, "mm")]);
         });
         settings::hint(ui, "Coordinates and the grid show in this unit, and numbers typed without one use it. Stored geometry never changes.");
+        canvas_scheme_colors(ui, data);
     });
+    let preferences = &mut *data.preferences;
     settings::section(ui, "Language", |ui| {
         let options = i18n::language_options(preferences.language);
         let refs: Vec<(LanguageChoice, &str)> = options.iter().map(|(choice, label)| (*choice, label.as_str())).collect();
@@ -1128,102 +1129,108 @@ fn appearance(ui: &mut Ui, data: &mut PageData<'_>) {
     });
 }
 
-/// The canvas colour scheme cards, saving the scheme in use under a name, export, and the colours
-/// of a saved scheme. Built-in schemes are read-only; saving one makes an editable copy.
-fn pcb_colors(ui: &mut Ui, data: &mut PageData<'_>) {
-    settings::heading(ui, "PCB colors", "Colors for the PCB canvas and the footprint editor. Cancel restores your previous settings.");
+/// Appearance › Canvas's "Color scheme" row: the PCB canvas colour scheme cards and the import
+/// button. Choosing or removing a card changes the preferences at once; Import asks the app for
+/// its file picker.
+fn canvas_scheme_row(ui: &mut Ui, data: &mut PageData<'_>) {
     let dark = pcbcraft_chrome::theme::is_dark();
     let preferences = &mut *data.preferences;
-    settings::section(ui, "Color scheme", |ui| {
-        let picked = settings::wide_row(ui, "Color scheme", &["canvas", "layer", "copper", "palette", "colour", "import", "board"], |ui| {
-            let choices = canvas_scheme_picker::choices(&preferences.custom_canvas_schemes, dark);
-            canvas_scheme_picker::show(ui, &choices, preferences.canvas_scheme_id())
-        });
-        let result = match picked.flatten() {
-            Some(canvas_scheme_picker::Action::Choose(id)) => preferences.select_canvas_scheme(&id),
-            Some(canvas_scheme_picker::Action::Remove(id)) => preferences.remove_canvas_scheme(&id),
-            Some(canvas_scheme_picker::Action::Import) => {
-                data.scheme_file = Some(SchemeFile::Import);
-                Ok(())
-            }
-            None => Ok(()),
-        };
-        if let Err(e) = result {
-            log::warn!("preferences: {e}");
+    let keywords = ["pcb colors", "pcb colours", "scheme", "color", "colour", "canvas", "layer", "copper", "palette", "import", "board"];
+    let picked = settings::wide_row(ui, "Color scheme", &keywords, |ui| {
+        let choices = canvas_scheme_picker::choices(&preferences.custom_canvas_schemes, dark);
+        canvas_scheme_picker::show(ui, &choices, preferences.canvas_scheme_id())
+    });
+    let result = match picked.flatten() {
+        Some(canvas_scheme_picker::Action::Choose(id)) => preferences.select_canvas_scheme(&id),
+        Some(canvas_scheme_picker::Action::Remove(id)) => preferences.remove_canvas_scheme(&id),
+        Some(canvas_scheme_picker::Action::Import) => {
+            data.scheme_file = Some(SchemeFile::Import);
+            Ok(())
         }
-        settings::hint(
-            ui,
-            "Colors for each copper layer by its place in the stack, each technical layer by side, holes, selection and checks. A color you set on one board's layer still wins over the scheme.",
-        );
-        settings::row_with_keywords(ui, "Save as", &["save", "copy", "name", "scheme"], |ui| {
-            ui.horizontal(|ui| {
-                let field = pcbcraft_chrome::controls::text(ui, data.scheme_name);
-                pcbcraft_chrome::automation::publish(ui, &field, "preferences:canvas_scheme_name");
-                let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let named = !data.scheme_name.trim().is_empty();
-                if pcbcraft_chrome::controls::form_button(ui, named, "Save", "preferences:canvas_scheme_save").clicked() || enter && named {
-                    match preferences.save_canvas_scheme(data.scheme_name, dark) {
-                        Ok(_) => {
-                            data.scheme_name.clear();
-                            *data.scheme_error = None;
-                        }
-                        Err(e) => *data.scheme_error = Some(e),
+        None => Ok(()),
+    };
+    if let Err(e) = result {
+        log::warn!("preferences: {e}");
+    }
+    settings::hint(
+        ui,
+        "Colors for the PCB canvas, the footprint editor and board thumbnails. A color set on one board's layer wins over the scheme.",
+    );
+}
+
+/// Appearance › Canvas's "PCB colors" group: saving the scheme in use under a name, export, and
+/// the colours of a saved scheme. Built-in schemes are read-only; saving one makes an editable
+/// copy. A save error is shown under the field until the next save.
+fn canvas_scheme_colors(ui: &mut Ui, data: &mut PageData<'_>) {
+    let dark = pcbcraft_chrome::theme::is_dark();
+    let preferences = &mut *data.preferences;
+    settings::subheading(ui, "PCB colors");
+    let keywords = ["pcb colors", "pcb colours", "scheme", "save", "copy", "name", "export", "color", "colour"];
+    settings::row_with_keywords(ui, "Save as", &keywords, |ui| {
+        ui.horizontal(|ui| {
+            let field = pcbcraft_chrome::controls::text(ui, data.scheme_name);
+            pcbcraft_chrome::automation::publish(ui, &field, "preferences:canvas_scheme_name");
+            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let named = !data.scheme_name.trim().is_empty();
+            if pcbcraft_chrome::controls::form_button(ui, named, "Save", "preferences:canvas_scheme_save").clicked() || enter && named {
+                match preferences.save_canvas_scheme(data.scheme_name, dark) {
+                    Ok(_) => {
+                        data.scheme_name.clear();
+                        *data.scheme_error = None;
                     }
+                    Err(e) => *data.scheme_error = Some(e),
                 }
-                if pcbcraft_chrome::controls::form_button(ui, true, "Export…", "preferences:canvas_scheme_export").clicked() {
-                    data.scheme_file = Some(SchemeFile::Export);
-                }
-            });
+            }
+            if pcbcraft_chrome::controls::form_button(ui, true, "Export…", "preferences:canvas_scheme_export").clicked() {
+                data.scheme_file = Some(SchemeFile::Export);
+            }
         });
-        if let Some(error) = data.scheme_error.as_deref() {
-            ui.colored_label(pcbcraft_chrome::Tokens::get().error, error);
-        }
-        settings::hint(ui, "Save keeps a copy of the scheme in use under a new name, so its colors can be changed. Export writes it to a file.");
     });
-    settings::section(ui, "Colors", |ui| {
-        if !preferences.canvas_scheme_editable() {
-            settings::hint(ui, "Built-in schemes can't be changed. Save a copy under a new name to change its colors.");
-            return;
-        }
-        let scheme = preferences.resolved_canvas_scheme(dark).clone();
-        let mut changes = Vec::new();
-        let mut edit = |ui: &mut Ui, key: String, label: &str, color: egui::Color32| {
-            settings::row_with_keywords(ui, label, &["color", "colour", "layer"], |ui| {
-                let [r, g, b, _] = color.to_array();
-                let mut rgb = [r, g, b];
-                if settings::named_color(ui, label, &mut rgb, &format!("preferences:canvas_color:{key}")).changed() {
-                    changes.push((key, egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2])));
-                }
-            });
-        };
-        for item in canvas_scheme::ITEMS.iter().filter(|item| item.group == "Canvas") {
-            edit(ui, item.key.to_owned(), item.label, (item.get)(&scheme));
-        }
-        for item in canvas_scheme::ITEMS.iter().filter(|item| item.group == "Copper") {
-            edit(ui, item.key.to_owned(), item.label, (item.get)(&scheme));
-        }
-        for (index, color) in scheme.copper_inner.iter().enumerate() {
-            edit(ui, format!("{}.{}", canvas_scheme::INNER_KEY, index + 1), &format!("Inner {} copper", index + 1), *color);
-        }
-        let inner = scheme.copper_inner.len();
-        let more = inner < canvas_scheme::MAX_INNER;
-        let add_inner = settings::row_with_keywords(ui, "More inner layers", &["inner", "copper", "layer", "add"], |ui| {
-            pcbcraft_chrome::controls::form_button(ui, more, "Add inner color", "preferences:canvas_scheme_add_inner").clicked() && more
-        }) == Some(true);
-        for item in canvas_scheme::ITEMS.iter().filter(|item| item.group != "Canvas" && item.group != "Copper") {
-            edit(ui, item.key.to_owned(), item.label, (item.get)(&scheme));
-        }
-        settings::hint(ui, "Inner layers past the last inner color repeat the list from Inner 1.");
-        if add_inner {
-            // The new row starts as the colour that layer already shows, so nothing repaints.
-            changes.push((format!("{}.{}", canvas_scheme::INNER_KEY, inner + 1), scheme.inner(inner)));
-        }
-        if !changes.is_empty()
-            && let Err(e) = preferences.set_canvas_scheme_colors(&changes)
-        {
-            log::warn!("preferences: {e}");
-        }
-    });
+    if let Some(error) = data.scheme_error.as_deref() {
+        ui.colored_label(pcbcraft_chrome::Tokens::get().error, error);
+    }
+    if !preferences.canvas_scheme_editable() {
+        settings::hint(ui, "Save keeps a copy of the scheme in use under a new name, whose colors can then be changed. Export writes it to a file.");
+        return;
+    }
+    let scheme = preferences.resolved_canvas_scheme(dark).clone();
+    let mut changes = Vec::new();
+    let mut edit = |ui: &mut Ui, key: String, label: &str, color: egui::Color32| {
+        settings::row_with_keywords(ui, label, &["pcb colors", "scheme", "color", "colour", "layer"], |ui| {
+            let [r, g, b, _] = color.to_array();
+            let mut rgb = [r, g, b];
+            if settings::named_color(ui, label, &mut rgb, &format!("preferences:canvas_color:{key}")).changed() {
+                changes.push((key, egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2])));
+            }
+        });
+    };
+    for item in canvas_scheme::ITEMS.iter().filter(|item| item.group == "Canvas") {
+        edit(ui, item.key.to_owned(), item.label, (item.get)(&scheme));
+    }
+    for item in canvas_scheme::ITEMS.iter().filter(|item| item.group == "Copper") {
+        edit(ui, item.key.to_owned(), item.label, (item.get)(&scheme));
+    }
+    for (index, color) in scheme.copper_inner.iter().enumerate() {
+        edit(ui, format!("{}.{}", canvas_scheme::INNER_KEY, index + 1), &format!("Inner {} copper", index + 1), *color);
+    }
+    let inner = scheme.copper_inner.len();
+    let more = inner < canvas_scheme::MAX_INNER;
+    let add_inner = settings::row_with_keywords(ui, "More inner layers", &["pcb colors", "inner", "copper", "layer", "add"], |ui| {
+        pcbcraft_chrome::controls::form_button(ui, more, "Add inner color", "preferences:canvas_scheme_add_inner").clicked() && more
+    }) == Some(true);
+    for item in canvas_scheme::ITEMS.iter().filter(|item| item.group != "Canvas" && item.group != "Copper") {
+        edit(ui, item.key.to_owned(), item.label, (item.get)(&scheme));
+    }
+    settings::hint(ui, "Inner layers past the last inner color repeat the list from Inner 1.");
+    if add_inner {
+        // The new row starts as the colour that layer already shows, so nothing repaints.
+        changes.push((format!("{}.{}", canvas_scheme::INNER_KEY, inner + 1), scheme.inner(inner)));
+    }
+    if !changes.is_empty()
+        && let Err(e) = preferences.set_canvas_scheme_colors(&changes)
+    {
+        log::warn!("preferences: {e}");
+    }
 }
 
 /// Preview the percentage in the slider during a pointer drag and apply it on release.
@@ -1931,7 +1938,7 @@ mod tests {
         assert_eq!(preferences.canvas_scheme_id(), canvas_scheme::FOLLOW);
 
         preferences.select_canvas_scheme("mine").unwrap();
-        restore_page_defaults(&mut preferences, PCB_COLORS);
+        restore_page_defaults(&mut preferences, APPEARANCE);
         assert_eq!((preferences.canvas_scheme_id(), preferences.custom_canvas_schemes.len()), (canvas_scheme::FOLLOW, 1));
     }
 }
