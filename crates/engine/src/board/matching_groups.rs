@@ -226,7 +226,9 @@ fn valid_name(name: &str) -> bool {
 
 /// Check one group's own rules against the registry. Retired and ambiguous members stay valid,
 /// as they do in differential pairs; [`check_added_members`] limits new members to current nets.
-/// The members must already be sorted, so duplicates are adjacent.
+/// The members must already be sorted, so duplicates are adjacent. Membership is looked up by
+/// binary search in the registry's canonical UUID order, so Save's validation of the largest
+/// supported board stays cheap in one step; historical identities count as registered.
 fn check_group(group: &MatchingGroup, registry: &Registry) -> Result<(), Refusal> {
     if !valid_name(&group.name) {
         return Err(Refusal::InvalidName);
@@ -240,7 +242,7 @@ fn check_group(group: &MatchingGroup, registry: &Registry) -> Result<(), Refusal
     if group.members.windows(2).any(|pair| pair[0] == pair[1]) {
         return Err(Refusal::DuplicateMember);
     }
-    if group.members.iter().any(|member| registry.record(member.net()).is_none()) {
+    if group.members.iter().any(|member| !registry.has_canonical_record(member.net())) {
         return Err(Refusal::UnknownNet);
     }
     if group.reference.is_some_and(|reference| !group.members.contains(&reference)) {
