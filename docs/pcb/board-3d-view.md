@@ -55,9 +55,11 @@ again before creating the PNG. Windows pins the destination ancestors against
 concurrent renames. On Unix, POSIX cannot prevent another process from moving an
 open directory across creation, so snapshot verifies the open destination's
 ancestry and path before creation, immediately after creation (before writing),
-and after writing, rolling back the created file by device/inode identity on a
-detected move (cleanup is best effort; a leaf replaced meanwhile is kept and
-reported). Each side may be 1 to 4096 pixels; the default is 800 × 600.
+and after writing. If a write or post-create location check fails after the
+output file has been created, snapshot leaves the entry in place rather than
+unlinking it by name (avoiding a check-to-removal race that could delete a
+replacement file placed by another process) and reports the cleanup limitation
+in the error. Each side may be 1 to 4096 pixels; the default is 800 × 600.
 
 In headless MCP (`pcbcraft-cli mcp`, including `--read-only`), the read-only
 `pcb.render_snapshot` command takes `view` plus optional `board`, `width` and

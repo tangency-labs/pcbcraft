@@ -27,8 +27,10 @@ thread_local! {
     /// Test seam: while set on this thread, [`Directory::identity`] fails as an unreadable
     /// identity would.
     pub(crate) static DENY_IDENTITY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Test seam for [`ExternalOutput::write_new`]: tests may interleave filesystem changes at
-    /// `before_create` (after the pre-check, before creation) and `after_write`.
+    /// Test seam for [`ExternalOutput::write_new`]: tests may interleave filesystem changes or
+    /// inject failures at `before_create` (after the pre-check, before creation), `before_write`
+    /// (after creation and post-create location check, before writing), and `after_write` (Unix
+    /// only, after writing and before the final location check).
     static OUTPUT_CHECKPOINT: std::cell::RefCell<Option<OutputCheckpoint>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -366,11 +368,6 @@ impl Directory {
     /// Remove a leaf entry rather than following it. Missing entries are already removed.
     pub(super) fn remove_file(&self, name: &str) -> io::Result<()> {
         component(name)?;
-        self.remove_file_component(OsStr::new(name))
-    }
-
-    /// `name` must have already been validated as one ordinary native filename.
-    fn remove_file_component(&self, name: &OsStr) -> io::Result<()> {
         #[cfg(unix)]
         let removed = rustix::fs::unlinkat(self.file.as_ref(), name, AtFlags::empty()).map_err(io::Error::from);
         #[cfg(not(unix))]
@@ -491,27 +488,13 @@ impl ExternalOutput {
         Ok(())
     }
 
-    /// Remove the file this call created only while the entry still holds `created_id`.
-    /// Keeping the created file descriptor open across the `statat` check and `unlinkat` pins
-    /// its `(st_dev, st_ino)` so a concurrent unlink+create cannot reuse the inode.
-    #[cfg(unix)]
-    fn rollback_created(&self, created_id: &str, _pinned: &File) -> io::Result<()> {
-        match entry_identity_component(&self.parent, &self.name) {
-            Ok(current) if current == created_id => self.parent.remove_file_component(&self.name),
-            Ok(_) => Err(io::Error::other("created snapshot output was replaced before rollback; left in place")),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
-        }
-    }
-
-    #[cfg(unix)]
-    fn rollback_and_report(&self, error: io::Error, created_id: &str, file: File) -> io::Error {
-        let result = match self.rollback_created(created_id, &file) {
-            Ok(()) => error,
-            Err(rollback_error) => io::Error::other(format!("{error}; cleanup failed ({rollback_error})")),
-        };
+    /// Neither POSIX `unlinkat` nor safe `std::fs::remove_file` can conditionally remove a
+    /// directory entry only when it still refers to `file`. Close our handle without unlinking
+    /// by name so a concurrent replacement placed by another process is never deleted, and report
+    /// the cleanup limitation to the caller.
+    fn left_in_place(error: io::Error, file: File) -> io::Error {
         drop(file);
-        result
+        io::Error::new(error.kind(), format!("{error}; created snapshot output could not be safely removed and was left in place"))
     }
 
     /// Verify the directory selection is still outside the excluded project folder, create the
@@ -520,44 +503,41 @@ impl ExternalOutput {
     /// On Windows, open directory handles without `FILE_SHARE_DELETE` pin the entire ancestor
     /// chain against concurrent renames. On Unix, POSIX cannot stop another process from moving
     /// an open directory across `openat`, so location and exclusion are verified before creation,
-    /// immediately after creation (before writing bytes), and after writing; if a concurrent move
-    /// violates the exclusion or changes the path, the created file descriptor stays open across
-    /// verification and rollback (pinning its device/inode against reuse) so the entry is unlinked
-    /// only while its identity still matches (best effort), and an error is returned.
+    /// immediately after creation (before writing bytes), and after writing.
+    ///
+    /// If a failure occurs after the output entry is created (a write failure on any platform, or
+    /// a post-create or post-write location check failure on Unix), the created entry is left in
+    /// place rather than removed by name and the returned error reports that cleanup limitation:
+    /// neither POSIX `unlinkat` nor safe `std::fs::remove_file` can conditionally remove a path
+    /// only when it still refers to the file this call created, so unlinking by name could delete
+    /// a replacement placed by another process.
     pub fn write_new(self, bytes: &[u8]) -> io::Result<()> {
         self.verify_location()?;
         #[cfg(test)]
         output_checkpoint("before_create")?;
         let mut file = self.parent.create_component(&self.name)?;
         #[cfg(unix)]
-        let created_id = file_identity(&file)?;
-        #[cfg(unix)]
         if let Err(error) = self.verify_location() {
-            return Err(self.rollback_and_report(error, &created_id, file));
+            return Err(Self::left_in_place(error, file));
         }
+        #[cfg(test)]
+        let write_result = output_checkpoint("before_write").and_then(|()| io::Write::write_all(&mut file, bytes));
+        #[cfg(not(test))]
         let write_result = io::Write::write_all(&mut file, bytes);
-        #[cfg(not(unix))]
-        drop(file);
         if let Err(error) = write_result {
-            #[cfg(unix)]
-            return Err(self.rollback_and_report(error, &created_id, file));
-            #[cfg(not(unix))]
-            {
-                let _ = self.parent.remove_file_component(&self.name);
-                return Err(error);
-            }
+            return Err(Self::left_in_place(error, file));
         }
         #[cfg(unix)]
         {
             #[cfg(test)]
             if let Err(error) = output_checkpoint("after_write") {
-                return Err(self.rollback_and_report(error, &created_id, file));
+                return Err(Self::left_in_place(error, file));
             }
             if let Err(error) = self.verify_location() {
-                return Err(self.rollback_and_report(error, &created_id, file));
+                return Err(Self::left_in_place(error, file));
             }
-            drop(file);
         }
+        drop(file);
         Ok(())
     }
 }
@@ -583,11 +563,6 @@ fn ordinary_filename(name: &OsStr) -> bool {
 /// returning, so a later removal is not blocked by this handle.
 pub(super) fn entry_identity(parent: &Directory, name: &str) -> io::Result<String> {
     component(name)?;
-    entry_identity_component(parent, OsStr::new(name))
-}
-
-/// `name` must have already been validated as one ordinary native filename.
-fn entry_identity_component(parent: &Directory, name: &OsStr) -> io::Result<String> {
     #[cfg(unix)]
     {
         let stat = rustix::fs::statat(parent.file.as_ref(), name, AtFlags::SYMLINK_NOFOLLOW)?;
@@ -699,10 +674,8 @@ mod tests {
         assert_eq!(directory.read("board.json", 100).unwrap().unwrap(), b"replacement");
     }
 
-    #[cfg(unix)]
     struct OutputHookGuard;
 
-    #[cfg(unix)]
     impl OutputHookGuard {
         fn set(hook: impl FnMut(&str) -> io::Result<()> + 'static) -> Self {
             OUTPUT_CHECKPOINT.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
@@ -710,19 +683,18 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     impl Drop for OutputHookGuard {
         fn drop(&mut self) {
             OUTPUT_CHECKPOINT.with(|slot| *slot.borrow_mut() = None);
         }
     }
 
-    /// Moving the output directory inside the excluded project folder after `bind`, between the
-    /// pre-check and `openat`, or after writing fails closed and leaves no created file inside the
-    /// project.
+    /// Moving the output directory inside the excluded project folder fails closed: a move
+    /// before creation creates nothing; a move during creation or writing does not unlink by
+    /// name (avoiding a replacement race) and reports that the created entry was left in place.
     #[cfg(unix)]
     #[test]
-    fn external_output_moved_into_project_after_check_rolls_back() {
+    fn external_output_moved_into_project_fails_closed_without_racy_unlink() {
         for phase in ["after_bind", "before_create", "after_write"] {
             let dir = tempfile::tempdir().unwrap();
             let project = dir.path().join("project");
@@ -743,17 +715,70 @@ mod tests {
                 Ok(())
             });
             let error = bound.write_new(b"png-bytes").unwrap_err();
-            assert!(error.to_string().contains("outside the input project folder"), "{phase}: {error}");
-            assert!(!moved.join("image.png").exists(), "{phase}: created file leaked into project");
-            assert!(std::fs::read_dir(&moved).unwrap().next().is_none(), "{phase}: moved dir must be empty");
+            let message = error.to_string();
+            assert!(message.contains("outside the input project folder"), "{phase}: {message}");
+            if phase == "after_bind" {
+                assert!(!message.contains("left in place"), "{phase}: {message}");
+                assert!(!moved.join("image.png").exists(), "{phase}: created file leaked into project");
+                assert!(std::fs::read_dir(&moved).unwrap().next().is_none(), "{phase}: moved dir must be empty");
+            } else {
+                assert!(message.contains("left in place"), "{phase}: {message}");
+                assert!(moved.join("image.png").exists(), "{phase}: entry should be left in place");
+                if phase == "before_create" {
+                    assert!(std::fs::read(moved.join("image.png")).unwrap().is_empty(), "{phase}: bytes must not be written");
+                }
+            }
         }
     }
 
-    /// If another process replaces the created file before rollback runs, rollback keeps the
-    /// replacement rather than unlinking another process's file and reports the cleanup failure.
+    /// If another process replaces the created file before a post-create failure returns, the
+    /// replacement is never unlinked by name and the error reports the cleanup limitation.
     #[cfg(unix)]
     #[test]
-    fn external_output_rollback_keeps_replaced_leaf() {
+    fn external_output_post_create_failure_keeps_replaced_leaf() {
+        for phase in ["before_write", "after_write"] {
+            let dir = tempfile::tempdir().unwrap();
+            let project = dir.path().join("project");
+            let export = dir.path().join("export");
+            std::fs::create_dir(&project).unwrap();
+            std::fs::create_dir(&export).unwrap();
+            let preview = PreviewFolder::open(&project).unwrap();
+            let bound = ExternalOutput::bind(&export.join("image.png"), &preview).unwrap();
+            let moved = project.join("export");
+            let (from, to) = (export.clone(), moved.clone());
+            let _guard = OutputHookGuard::set(move |step| {
+                if step == phase {
+                    if phase == "after_write" {
+                        std::fs::rename(&from, &to)?;
+                        std::fs::remove_file(to.join("image.png"))?;
+                        std::fs::write(to.join("image.png"), b"other-process")?;
+                    } else {
+                        std::fs::remove_file(from.join("image.png"))?;
+                        std::fs::write(from.join("image.png"), b"other-process")?;
+                        return Err(io::Error::new(io::ErrorKind::BrokenPipe, "simulated write failure"));
+                    }
+                }
+                Ok(())
+            });
+            let error = bound.write_new(b"png-bytes").unwrap_err();
+            let message = error.to_string();
+            assert!(message.contains("left in place"), "{phase}: {message}");
+            if phase == "after_write" {
+                assert!(message.contains("outside the input project folder"), "{phase}: {message}");
+                assert_eq!(std::fs::read(moved.join("image.png")).unwrap(), b"other-process");
+            } else {
+                assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+                assert!(message.contains("simulated write failure"), "{phase}: {message}");
+                assert_eq!(std::fs::read(export.join("image.png")).unwrap(), b"other-process");
+            }
+        }
+    }
+
+    /// On any platform, a write failure after exclusive creation leaves the created entry in
+    /// place rather than removing the path by name, reports the cleanup limitation, and a second
+    /// call still refuses the existing path via exclusive creation.
+    #[test]
+    fn external_output_write_failure_leaves_entry_and_preserves_exclusive_create() {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("project");
         let export = dir.path().join("export");
@@ -761,21 +786,25 @@ mod tests {
         std::fs::create_dir(&export).unwrap();
         let preview = PreviewFolder::open(&project).unwrap();
         let bound = ExternalOutput::bind(&export.join("image.png"), &preview).unwrap();
-        let moved = project.join("export");
-        let (from, to) = (export.clone(), moved.clone());
-        let _guard = OutputHookGuard::set(move |step| {
-            if step == "after_write" {
-                std::fs::rename(&from, &to)?;
-                std::fs::remove_file(to.join("image.png"))?;
-                std::fs::write(to.join("image.png"), b"other-process")?;
+        let _guard = OutputHookGuard::set(|step| {
+            if step == "before_write" {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "simulated write failure"));
             }
             Ok(())
         });
         let error = bound.write_new(b"png-bytes").unwrap_err();
+        drop(_guard);
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
         let message = error.to_string();
-        assert!(message.contains("outside the input project folder"), "{message}");
-        assert!(message.contains("cleanup failed"), "{message}");
-        assert_eq!(std::fs::read(moved.join("image.png")).unwrap(), b"other-process");
+        assert!(message.contains("simulated write failure"), "{message}");
+        assert!(message.contains("left in place"), "{message}");
+        assert!(export.join("image.png").exists());
+        assert!(std::fs::read(export.join("image.png")).unwrap().is_empty());
+
+        let second = ExternalOutput::bind(&export.join("image.png"), &preview).unwrap();
+        let exists = second.write_new(b"second-bytes").unwrap_err();
+        assert_eq!(exists.kind(), io::ErrorKind::AlreadyExists);
+        assert!(std::fs::read(export.join("image.png")).unwrap().is_empty());
     }
 
     /// A directory's identity is stable across opens and spellings and differs between
