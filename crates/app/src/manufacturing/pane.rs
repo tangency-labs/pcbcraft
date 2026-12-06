@@ -1,7 +1,7 @@
 use super::{PcbApp, ViewId};
 use crate::preferences::Navigation;
 use egui::{Color32, Painter, Pos2, Rect, RichText, Sense, Shape, Stroke, Ui, pos2, vec2};
-use pcbcraft_chrome::{Tokens, board, controls};
+use pcbcraft_chrome::{Tokens, board, canvas_navigation, controls};
 use pcbcraft_engine::{
     board::fabrication::review::{Finding, LayerRole, Mark},
     schematic::Point,
@@ -9,8 +9,10 @@ use pcbcraft_engine::{
 
 impl PcbApp {
     /// Render only inside this pane. The review never reads the editable board for geometry.
-    pub(crate) fn manufacturing_pane(&mut self, ui: &mut Ui, id: ViewId) {
+    /// The navigation bar keeps clear of `covered`, what the window floats over the pane.
+    pub(crate) fn manufacturing_pane(&mut self, ui: &mut Ui, id: ViewId, covered: &[Rect]) {
         let navigation = self.preferences.navigation;
+        let (name, blocked) = (self.canvas_name(id, "Fabrication canvas"), self.navigation_blocked());
         let Some(state) = self.views.view_mut(id).and_then(|view| view.manufacturing.as_mut()) else { return };
         let tokens = Tokens::get();
         let reading = self.manufacturing_files.reading(id, &state.binding);
@@ -41,6 +43,9 @@ impl PcbApp {
                     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                         ui.add(egui::Label::new(RichText::new(&opened.name).strong()).truncate()).on_hover_text(&opened.name);
                         ui.label(format!("PCBcraft {} · SHA-256 verified", opened.package.generator_version));
+                        if opened.package.selected_outputs {
+                            ui.label("Selected outputs");
+                        }
                         ui.label("Source revision unavailable");
                         if reading {
                             ui.label("Opening fabrication ZIP…");
@@ -51,7 +56,11 @@ impl PcbApp {
                         ui.separator();
                         ui.label(RichText::new("Preflight").strong());
                         if opened.package.findings.is_empty() {
-                            ui.label("Required files present. No open outline ends detected.");
+                            ui.label(if opened.package.selected_outputs {
+                                "Included files passed preflight."
+                            } else {
+                                "Required files present. No open outline ends detected."
+                            });
                         }
                         for finding in &opened.package.findings {
                             if let Finding::OpenOutline { endpoints, first } = finding {
@@ -96,12 +105,21 @@ impl PcbApp {
             state.camera.center_on(view_point(point));
             state.highlighted = Some(point);
         }
+        // The artwork has no selection to frame, so the bar steps the zoom and fits; Fit frames
+        // above it.
+        let bar = canvas_navigation::layout(pcbcraft_chrome::workspace::catalog::uncovered(canvas, covered), false);
         ui.scope_builder(egui::UiBuilder::new().id_salt("manufacturing_canvas").max_rect(canvas), |ui| {
             ui.set_clip_rect(ui.clip_rect().intersect(canvas));
+            state.camera.set_uncovered(canvas, pcbcraft_chrome::workspace::catalog::uncovered(canvas, &[bar.rect]));
             let (_, response) = ui.allocate_exact_size(canvas.size(), Sense::click_and_drag());
             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::GenericContainer, ui.is_enabled(), "Fabrication canvas"));
             paint(ui, response, state, navigation);
+            if let Some(command) = crate::editor_workspace::pane_navigation(ui, blocked, id, &bar, &name, false, false) {
+                state.camera.navigate_bar(command);
+                ui.ctx().request_repaint();
+            }
         });
+        self.note_navigation_bar(bar.rect);
     }
 }
 
@@ -163,7 +181,17 @@ fn paint_mark(p: &Painter, mark: &Mark, screen: impl Fn(Point) -> Pos2, scale: f
             p.rect_filled(Rect::from_center_size(screen(*center), vec2(*w as f32, *h as f32) * scale), 0, color);
         }
         Mark::Polygon(vertices) => {
-            p.add(Shape::convex_polygon(vertices.iter().copied().map(screen).collect(), color, Stroke::NONE));
+            // An unfeathered mesh, as the board canvas draws pours: regions arrive split into
+            // adjacent convex pieces, and feathered edges would show seams between them and
+            // spikes at the sharp corners of thin pieces.
+            let mut mesh = egui::Mesh::default();
+            for &vertex in vertices.iter() {
+                mesh.colored_vertex(screen(vertex), color);
+            }
+            for index in 2..mesh.vertices.len() as u32 {
+                mesh.add_triangle(0, index - 1, index);
+            }
+            p.add(Shape::mesh(mesh));
         }
     }
 }
@@ -182,8 +210,12 @@ fn layer_color(role: LayerRole, tokens: Tokens) -> Color32 {
         LayerRole::BottomMask => Color32::from_rgb(61, 148, 179),
         LayerRole::TopPaste => Color32::from_rgb(175, 183, 191),
         LayerRole::BottomPaste => Color32::from_rgb(157, 139, 178),
+        LayerRole::TopAdhesive => tokens.icon_active_2,
+        LayerRole::BottomAdhesive => tokens.icon_active_2,
         LayerRole::TopSilkscreen => tokens.board_silkscreen,
         LayerRole::BottomSilkscreen => Color32::from_rgb(215, 169, 115),
+        LayerRole::TopAssembly => Color32::from_rgb(222, 84, 172),
+        LayerRole::BottomAssembly => Color32::from_rgb(150, 104, 226),
         LayerRole::Profile => tokens.board_ink,
         LayerRole::PlatedDrill => Color32::from_rgb(255, 197, 102),
         LayerRole::NonPlatedDrill => Color32::from_rgb(133, 221, 255),

@@ -1,6 +1,6 @@
 //! The Git working format: an entry point and independently editable documents.
 
-use super::part_group_storage::{CompactMemberships, StoredInstances};
+use super::part_group_storage::{CompactMemberships, CompactPartInstance, StoredInstances};
 use super::*;
 
 /// The fixed, plain-text entry point inside a project folder.
@@ -61,6 +61,8 @@ const PART_GROUP_PROJECT_FORMAT: &str = "pcbcraft-project/24";
 const ASSEMBLY_PROFILE_PROJECT_FORMAT: &str = "pcbcraft-project/36";
 const COMPACT_PART_GROUP_PROJECT_FORMAT: &str = "pcbcraft-project/39";
 const PAIR_PROJECT_FORMAT: &str = "pcbcraft-project/45";
+/// Optional project-owned lifecycle assessments; only the current project format carries them.
+const LIFECYCLE_PATH: &str = "library/lifecycle.json";
 // Read-only recipe envelopes from earlier builds.
 const OUTPUT_RECIPE_PROJECT_FORMAT: &str = "pcbcraft-project/47";
 const RECIPE_LOCK_PROJECT_FORMAT: &str = "pcbcraft-project/57";
@@ -116,6 +118,19 @@ const UNMARKED_BOARD_FORMAT: &str = "pcbcraft-board/42";
 const MARKED_BOARD_FORMAT: &str = "pcbcraft-board/43";
 /// Current board write format: the format 43 vocabulary plus the explicit zone island-removal policy.
 pub const CURRENT_BOARD_FORMAT: &str = "pcbcraft-board/59";
+/// Sparse individual pad properties require a reader that understands board overrides.
+pub(crate) const PAD_OVERRIDE_BOARD_FORMAT: &str = "pcbcraft-board/60";
+/// Board-only placements use a local reference instead of a schematic owner.
+pub(crate) const BOARD_ONLY_FORMAT: &str = "pcbcraft-board/61";
+/// Closed silkscreen paths can carry an authored fill.
+pub(crate) const FILLED_DRAWING_BOARD_FORMAT: &str = "pcbcraft-board/62";
+pub(crate) const ZONE_HOLES_BOARD_FORMAT: &str = "pcbcraft-board/63";
+pub(crate) const LOCAL_NETS_BOARD_FORMAT: &str = "pcbcraft-board/66";
+/// Format 66 vocabulary plus separate paste openings in a board-local pad override. Written
+/// only when such an override exists, so boards without one keep their earlier format.
+pub(crate) const WINDOWED_PASTE_BOARD_FORMAT: &str = "pcbcraft-board/67";
+pub(crate) const POUR_KEEPOUT_BOARD_FORMAT: &str = "pcbcraft-board/64";
+pub(crate) const BOARD_TEXT_FORMAT: &str = "pcbcraft-board/65";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
 const STACK_BOARD_FORMAT: &str = "pcbcraft-board/23";
 const REPORT_BOARD_FORMAT: &str = "pcbcraft-board/25";
@@ -140,6 +155,44 @@ const STROKED_BOARD_FORMAT: &str = "pcbcraft-board/16";
 
 /// Relative portable paths and exact document bytes; folders carry no hash manifest.
 pub type Documents = BTreeMap<String, Vec<u8>>;
+
+/// Read a native JSON document's format tag without deserializing its authored data.
+pub fn document_format(bytes: &[u8]) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Header {
+        format: String,
+    }
+    serde_json::from_slice::<Header>(bytes).ok().map(|header| header.format)
+}
+
+/// Whether a decoded baseline already has the same managed headers the native writer would emit.
+/// Use during Open or on a file worker, not during rendering: this inspects the stored documents
+/// and the subset of authored records that choose the write format. Layout and package upgrades
+/// are the caller's responsibility.
+pub fn has_current_write_formats(documents: &Documents, snapshot: &Project) -> bool {
+    let has_format = |path: &str, expected: &str| documents.get(path).and_then(|bytes| document_format(bytes)).as_deref() == Some(expected);
+    has_format(ENTRY_POINT, CURRENT_PROJECT_FORMAT)
+        && snapshot.board_document_path().is_none_or(|path| {
+            let format = board_write_format(&snapshot.board, || {
+                let mut placements = BoardPlacementFormat::default();
+                for footprint in snapshot.board.footprints() {
+                    placements.observe(footprint);
+                }
+                placements
+            });
+            has_format(&path, format)
+        })
+        && snapshot.instances_document_path().is_none_or(|path| has_format(&path, CURRENT_INSTANCES_FORMAT))
+        && snapshot.sheets.iter().all(|sheet| {
+            let format = sheet_write_format(sheet.labels.iter().any(|label| label.parent_pin.is_some()));
+            has_format(&format!("sheets/{}.json", sheet.sheet_id), format)
+        })
+}
+
+/// Select the sheet writer generation from the presence of an authored parent-pin position.
+fn sheet_write_format(has_parent_pin: bool) -> &'static str {
+    if has_parent_pin { SHEET_PIN_FORMAT } else { CURRENT_SHEET_FORMAT }
+}
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -361,6 +414,8 @@ struct SheetDocument {
     page: Option<crate::sheets::page::Record>,
     #[serde(default, deserialize_with = "present")]
     parameters: Option<crate::parameters::Parameters>,
+    #[serde(default, deserialize_with = "present")]
+    texts: Option<Vec<crate::sheet_text::Text>>,
 }
 
 /// Persisted provenance for a leg drawn by a retained named-contact pose. The exact wire
@@ -386,11 +441,15 @@ impl From<&crate::wire::GeneratedLeg> for GeneratedLegRecord<'static> {
 struct BoardDocument {
     format: String,
     #[serde(default, deserialize_with = "present")]
+    local_nets: Option<Vec<crate::board::local_nets::Row>>,
+    #[serde(default, deserialize_with = "present")]
     arcs: Option<Vec<crate::board::arc::ArcTrack>>,
     #[serde(default, deserialize_with = "present")]
     teardrops: Option<Vec<crate::board::teardrop::Record>>,
     #[serde(default, deserialize_with = "present")]
     zones: Option<Vec<Box<serde_json::value::RawValue>>>,
+    #[serde(default, deserialize_with = "present")]
+    pour_keepouts: Option<Vec<crate::board::zones::PourKeepout>>,
     #[serde(default, deserialize_with = "present")]
     rules: Option<crate::board::rules::Settings>,
     #[serde(default, deserialize_with = "present")]
@@ -420,7 +479,11 @@ struct BoardDocument {
 
 /// Accept only paths owned by this format. Pinned item identities must match their files on decode.
 pub fn is_document_path(path: &str) -> bool {
-    if path == ENTRY_POINT || path == "board.json" || layout::is_board_path(path) || layout::is_instances_path(path) {
+    if matches!(path, ENTRY_POINT | "board.json" | LIFECYCLE_PATH)
+        || layout::is_board_path(path)
+        || layout::is_instances_path(path)
+        || super::assets::is_asset_path(path)
+    {
         return true;
     }
     let pieces: Vec<_> = path.split('/').collect();
@@ -471,6 +534,8 @@ pub fn is_document_path(path: &str) -> bool {
 /// The older recipe envelopes stay readable and require recipes: project/47 follows project/36
 /// without requiring profiles, project/57 follows project/51, and project/60 follows project/56
 /// with optional designator locks.
+/// Only the current project header accepts optional lifecycle assessments in
+/// `library/lifecycle.json`; older headers refuse that document.
 /// Board format 24 requires explicit via intent and accepts optional extended stack fields
 /// and assembly profile adoptions. Earlier headers refuse via intent.
 /// Board format 25 requires a thermal/insulation material report and accepts assigned vias,
@@ -480,6 +545,13 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let mut project: ProjectDocument = parse_versioned(documents, ENTRY_POINT)?;
     let mut compact_part_groups = project.format == COMPACT_PART_GROUP_PROJECT_FORMAT;
     let current_format = project.format == CURRENT_PROJECT_FORMAT;
+    let lifecycle = match documents.get(LIFECYCLE_PATH) {
+        Some(bytes) if current_format => {
+            crate::library::sources::lifecycle::Assessments::decode(bytes).map_err(|error| format!("{LIFECYCLE_PATH}: {error}"))?
+        }
+        Some(_) => return Err(format!("{LIFECYCLE_PATH} requires {CURRENT_PROJECT_FORMAT}.")),
+        None => Default::default(),
+    };
     let legacy_appearance = project.format == LEGACY_APPEARANCE_PROJECT_FORMAT;
     let pre_intent = project.format == PRE_INTENT_PROJECT_FORMAT;
     let supports_appearance = current_format || pre_intent || legacy_appearance;
@@ -731,6 +803,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let mut sheet_ids = BTreeSet::from([project.id]);
     let mut sheet_names = BTreeSet::new();
     let mut used = BTreeSet::from([ENTRY_POINT.to_owned()]);
+    if !lifecycle.is_empty() {
+        used.insert(LIFECYCLE_PATH.to_owned());
+    }
     let instance_records = if occurrences {
         match (project_instances_path(&documents[ENTRY_POINT])?, project.schematic_instances.clone()) {
             (Some(path), None) => {
@@ -858,6 +933,10 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         if explicit_pins != has_pin_positions {
             return Err(format!("{}: explicit parent pin positions require sheet format 11, and format 11 requires a position", reference.file));
         }
+        // Notes are an optional record of the current formats; the writer omits an empty one.
+        if sheet.texts.as_ref().is_some_and(|texts| !current || texts.is_empty()) {
+            return Err(format!("{}: text notes require sheet format 10 or 11 and at least one note", reference.file));
+        }
         match (sheet.format.as_str(), sheet.labels.is_some(), sheet.subsheets.is_some(), sheet.net_labels.is_some()) {
             (SHEET_FORMAT, false, false, false)
             | (HIERARCHY_FORMAT, true, true, false)
@@ -964,6 +1043,12 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         for block in metadata.subsheets.iter() {
             validate_id(&mut hierarchy_ids, block.id)?;
         }
+        let mut texts = sheet.texts.take().unwrap_or_default();
+        texts.sort_by_key(|text| text.id);
+        for text in &texts {
+            validate_id(&mut hierarchy_ids, text.id)?;
+        }
+        metadata.texts = Arc::new(texts);
         hierarchy_sheets.push(metadata);
         parsed_sheets.push(sheet);
     }
@@ -979,15 +1064,18 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         schematic_packages: Arc::default(),
         board: Arc::default(),
         named_graph: Arc::default(),
+        asset_payloads: Arc::default(),
         board_graphics: Arc::default(),
         board_fill: Arc::default(),
         upgraded_from: None,
         layout: None,
         circuit_use: None,
         net_registry: Arc::default(),
+        net_records_proof: Default::default(),
         net_classes: Arc::default(),
         parameters: Arc::default(),
         assembly_profiles: Arc::default(),
+        lifecycle: Arc::default(),
         output_recipes: Arc::default(),
         part_groups: Arc::default(),
         part_group_memberships: Arc::default(),
@@ -995,6 +1083,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     };
     metadata.validate_hierarchy()?;
     metadata.validate_net_labels()?;
+    metadata.validate_texts()?;
     for sheet in metadata.sheets() {
         let projection = metadata.for_sheet(sheet.target).ok_or("missing sheet")?;
         anchors.extend(projection.hierarchy_endpoints().map(|(end, _)| end));
@@ -1065,7 +1154,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     } else {
         BoardDocument {
             format: BOARD_FORMAT.into(),
+            local_nets: None,
             zones: None,
+            pour_keepouts: None,
             rules: None,
             placement_origin: None,
             assembly_profiles: None,
@@ -1086,7 +1177,48 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 
     // Current boards use one record vocabulary. The older headers still require or forbid
     // particular records, while all versions share the record and geometry validators.
-    let has_island_policy = board.format == CURRENT_BOARD_FORMAT;
+    let windowed_paste = board.format == WINDOWED_PASTE_BOARD_FORMAT;
+    if windowed_paste
+        != board.footprints.iter().any(|footprint| footprint.pad_overrides.values().any(crate::board::definition::RectPad::has_paste_openings))
+    {
+        return Err("board.json: separate paste openings in a pad override require board format 67, and format 67 requires one".into());
+    }
+    let supports_local_nets = windowed_paste || board.format == LOCAL_NETS_BOARD_FORMAT;
+    let has_local_nets = board.local_nets.as_ref().is_some_and(|rows| !rows.is_empty());
+    if (board.format == LOCAL_NETS_BOARD_FORMAT && !has_local_nets)
+        || (!supports_local_nets && has_local_nets)
+        || board.local_nets.as_ref().is_some_and(Vec::is_empty)
+    {
+        return Err("board.json: a local net table requires board format 66 or later, and format 66 requires a nonempty local net table".into());
+    }
+    let supports_text = supports_local_nets || board.format == BOARD_TEXT_FORMAT;
+    if !supports_local_nets
+        && supports_text != board.graphics.as_ref().is_some_and(|graphics| graphics.items.iter().any(|drawing| drawing.text.is_some()))
+    {
+        return Err("board.json: text requires board format 65, and format 65 requires a text drawing".into());
+    }
+    let supports_pour_keepouts = supports_text || board.format == POUR_KEEPOUT_BOARD_FORMAT;
+    if (!supports_pour_keepouts && board.pour_keepouts.is_some())
+        || (board.format == POUR_KEEPOUT_BOARD_FORMAT && board.pour_keepouts.is_none())
+        || board.pour_keepouts.as_ref().is_some_and(Vec::is_empty)
+    {
+        return Err("board.json: a nonempty pour_keepouts array requires board format 64 or later, and format 64 requires a pour keepout".into());
+    }
+    let supports_zone_holes = supports_pour_keepouts || board.format == ZONE_HOLES_BOARD_FORMAT;
+    let supports_filled = supports_zone_holes || board.format == FILLED_DRAWING_BOARD_FORMAT;
+    let has_filled = board.graphics.as_ref().is_some_and(|graphics| graphics.items.iter().any(|item| item.filled));
+    if (has_filled && !supports_filled) || (board.format == FILLED_DRAWING_BOARD_FORMAT && !has_filled) {
+        return Err("board.json: filled drawings require format 62, and format 62 requires a filled drawing".into());
+    }
+    let supports_board_only = supports_filled || board.format == BOARD_ONLY_FORMAT;
+    if !supports_board_only && board.footprints.iter().any(|footprint| footprint.board_reference.is_some()) {
+        return Err("board.json: board-only footprints require board format 61".into());
+    }
+    let supports_pad_overrides = supports_board_only || board.format == PAD_OVERRIDE_BOARD_FORMAT;
+    if !supports_pad_overrides && board.footprints.iter().any(|footprint| !footprint.pad_overrides.is_empty()) {
+        return Err("board.json: pad overrides require board format 60".into());
+    }
+    let has_island_policy = board.format == CURRENT_BOARD_FORMAT || supports_pad_overrides;
     let supports_test_points = has_island_policy || board.format == MARKED_BOARD_FORMAT;
     let current = supports_test_points || board.format == UNMARKED_BOARD_FORMAT;
     let grouped = board.format == GROUP_BOARD_FORMAT;
@@ -1398,8 +1530,35 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         }
     }
     let setup = match (board.format.as_str(), board.setup) {
-        (CURRENT_BOARD_FORMAT | MARKED_BOARD_FORMAT | UNMARKED_BOARD_FORMAT | GROUP_BOARD_FORMAT, Some(value)) => Some(decode_setup(&value, false)?),
-        (CURRENT_BOARD_FORMAT | MARKED_BOARD_FORMAT | UNMARKED_BOARD_FORMAT, None) => None,
+        (
+            WINDOWED_PASTE_BOARD_FORMAT
+            | LOCAL_NETS_BOARD_FORMAT
+            | BOARD_TEXT_FORMAT
+            | POUR_KEEPOUT_BOARD_FORMAT
+            | ZONE_HOLES_BOARD_FORMAT
+            | FILLED_DRAWING_BOARD_FORMAT
+            | BOARD_ONLY_FORMAT
+            | PAD_OVERRIDE_BOARD_FORMAT
+            | CURRENT_BOARD_FORMAT
+            | MARKED_BOARD_FORMAT
+            | UNMARKED_BOARD_FORMAT
+            | GROUP_BOARD_FORMAT,
+            Some(value),
+        ) => Some(decode_setup(&value, false)?),
+        (
+            WINDOWED_PASTE_BOARD_FORMAT
+            | LOCAL_NETS_BOARD_FORMAT
+            | BOARD_TEXT_FORMAT
+            | POUR_KEEPOUT_BOARD_FORMAT
+            | ZONE_HOLES_BOARD_FORMAT
+            | FILLED_DRAWING_BOARD_FORMAT
+            | BOARD_ONLY_FORMAT
+            | PAD_OVERRIDE_BOARD_FORMAT
+            | CURRENT_BOARD_FORMAT
+            | MARKED_BOARD_FORMAT
+            | UNMARKED_BOARD_FORMAT,
+            None,
+        ) => None,
         (
             ARC_BOARD_FORMAT
             | LOCKED_FOOTPRINT_BOARD_FORMAT
@@ -1485,7 +1644,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         }
         if used.insert(path.clone()) {
             let value: serde_json::Value = parse(documents, &path)?;
-            refuse_newer_format(&path, value["format"].as_str().unwrap_or_default(), crate::library::SYMBOL_FORMAT_V7)?;
+            refuse_newer_format(&path, value["format"].as_str().unwrap_or_default(), crate::library::SYMBOL_FORMAT_V8)?;
             let definition = crate::library::read_saved_copy(value.clone()).map_err(|error| format!("{path}: {error}"))?;
             if definition.library != component.library
                 || definition.id != component.definition
@@ -1518,7 +1677,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             if used.insert(path.clone()) {
                 let bytes = documents.get(&path).ok_or_else(|| format!("{path}: missing pinned footprint"))?;
                 let definition = crate::board::definition::read_saved(bytes).or_else(|error| {
-                    refuse_newer_tag(&path, bytes, crate::board::definition::CURRENT_FORMAT)?;
+                    refuse_newer_tag(&path, bytes, crate::board::definition::WINDOWED_PASTE_FORMAT)?;
                     Err(format!("{path}: {error}"))
                 })?;
                 if definition.key() != key {
@@ -1564,7 +1723,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     {
         return Err("Project format 19 requires nonempty bounded no-connect intent.".into());
     }
-    if let Some(path) = documents.keys().find(|path| !used.contains(*path)) {
+    if let Some(path) = documents.keys().find(|path| !super::assets::is_asset_path(path) && !used.contains(*path)) {
         return Err(format!("{path}: unexpected or unused project document"));
     }
     let previous_format = project.format == PREVIOUS_PROJECT_FORMAT;
@@ -1588,8 +1747,34 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         Arc::make_mut(&mut project_data.schematic_packages).definitions = std::mem::take(&mut Arc::make_mut(&mut project_data.board).definitions);
     }
     project_data.numeric_id_high_water = numeric_id_high_water;
+    let payloads: super::assets::Payloads = documents
+        .iter()
+        .filter(|(path, _)| super::assets::is_asset_path(path))
+        .map(|(path, bytes)| (path.clone(), Arc::from(bytes.as_slice())))
+        .collect();
+    if !payloads.is_empty() && !current_format {
+        return Err(format!("project assets require {CURRENT_PROJECT_FORMAT}."));
+    }
+    for definition in project_data.board.definitions.values().chain(project_data.schematic_packages.definitions.values()) {
+        super::assets::check_references(definition, &payloads)?;
+    }
+    let mut checked_parts = BTreeSet::new();
+    for selection in selections.values() {
+        if checked_parts.insert(selection.resolved.definition.reference()) {
+            for definition in selection.resolved.footprints.values() {
+                super::assets::check_references(definition, &payloads)?;
+            }
+        }
+    }
+    project_data.asset_payloads = Arc::new(payloads);
+    project_data.lifecycle = Arc::new(lifecycle);
     project_data.layout = storage_layout;
     project_data.prefer_compact_part_groups = compact_part_groups;
+    let wires_by_id: BTreeMap<u64, &Wire> = if layouts.iter().any(|(_, _, _, _, generated, _)| !generated.is_empty()) {
+        project_data.wires.iter().map(|wire| (wire.ordinal(), wire)).collect()
+    } else {
+        BTreeMap::new()
+    };
     let sheets = layouts
         .into_iter()
         .map(|(reference, symbols, junctions, wires, generated, ends)| {
@@ -1598,7 +1783,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
                 .filter_map(|record| {
                     let GeneratedLegRecord { wire: wire_id, end, other, bends } = record;
                     let bends = bends?;
-                    let wire = project_data.wires.iter().find(|wire| wire.ordinal() == wire_id)?;
+                    let wire = wires_by_id.get(&wire_id).copied()?;
                     if !wires.contains(&wire_id) || wire.bends() != Some(bends.as_slice()) {
                         return None;
                     }
@@ -1626,6 +1811,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
                 no_connect_ends: Arc::new(ends.into_iter().collect()),
                 page: hierarchy_sheets.iter().find(|s| s.sheet_id == reference.id).ok_or("missing hierarchy sheet")?.page,
                 parameters: hierarchy_sheets.iter().find(|s| s.sheet_id == reference.id).ok_or("missing hierarchy sheet")?.parameters.clone(),
+                texts: hierarchy_sheets.iter().find(|s| s.sheet_id == reference.id).ok_or("missing hierarchy sheet")?.texts.clone(),
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -1659,14 +1845,16 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     Arc::make_mut(&mut project_data.board).placement_origin = board.placement_origin;
     Arc::make_mut(&mut project_data.board).assembly_profiles = board.assembly_profiles.unwrap_or_default();
     Arc::make_mut(&mut project_data.board).outline = board.outline;
+    Arc::make_mut(&mut project_data.board).pad_override_format = board.format == PAD_OVERRIDE_BOARD_FORMAT
+        || (supports_board_only && project_data.board.footprints().iter().any(|footprint| !footprint.pad_overrides.is_empty()));
     for assignment in board.assignments.into_iter().flatten() {
-        if !assignment.valid(project_data) || project_data.board.assignments.contains_key(&assignment.component) {
+        if assignment.check(project_data).is_err() || project_data.board.assignments.contains_key(&assignment.component) {
             return Err("board.json: duplicate, unresolved or incompatible footprint assignment".into());
         }
         Arc::make_mut(&mut project_data.board).assignments.insert(assignment.component, assignment);
     }
     for assignment in footprint_choices.into_iter().flatten() {
-        if !assignment.valid(project_data) || project_data.schematic_packages.assignments.contains_key(&assignment.component) {
+        if assignment.check(project_data).is_err() || project_data.schematic_packages.assignments.contains_key(&assignment.component) {
             return Err("project.json: duplicate, unresolved or incompatible footprint choice".into());
         }
         Arc::make_mut(&mut project_data.schematic_packages).assignments.insert(assignment.component, assignment);
@@ -1687,6 +1875,10 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     crate::board::arc::validate(project_data, &arcs).map_err(|error| format!("board.json: {error}"))?;
     arcs.sort_by_key(|arc| arc.id);
     Arc::make_mut(&mut project_data.board).arcs = arcs;
+    if let Some(rows) = board.local_nets {
+        let nets = crate::board::local_nets::LocalNets::from_rows(rows, &project_data.board).map_err(|error| format!("board.json: {error}"))?;
+        Arc::make_mut(&mut project_data.board).local_nets = Arc::new(nets);
+    }
     let mut teardrops = board.teardrops.unwrap_or_default();
     teardrops.sort_by_key(|record| record.id);
     Arc::make_mut(&mut project_data.board).teardrops = teardrops;
@@ -1715,9 +1907,22 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             class.authored_intent.validate_split_baselines(None, &project_data.net_registry.records)?;
         }
     }
-    let mut zones = board.zones.unwrap_or_default().iter().map(|zone| decode_zone(zone, has_island_policy)).collect::<Result<Vec<_>, _>>()?;
+    let mut zones = board
+        .zones
+        .unwrap_or_default()
+        .iter()
+        .map(|zone| decode_zone(zone, has_island_policy, supports_zone_holes))
+        .collect::<Result<Vec<_>, _>>()?;
+    if board.format == ZONE_HOLES_BOARD_FORMAT && zones.iter().all(|zone| zone.holes.is_empty()) {
+        return Err("board.json: board format 63 requires an authored zone hole".into());
+    }
     zones.sort_by_key(|zone| zone.id);
-    Arc::make_mut(&mut project_data.board).zones = zones;
+    let board_data = Arc::make_mut(&mut project_data.board);
+    board_data.zones = zones;
+    board_data.pour_keepouts = board.pour_keepouts.unwrap_or_default();
+    crate::board::zones::validate_pour_keepouts(project_data).map_err(|e| format!("board.json: {e}"))?;
+    crate::board::padstack::validate_board(&project_data.board).map_err(|e| format!("board.json: {e}"))?;
+    crate::board::footprint_rule_area::validate_board(&project_data.board).map_err(|e| format!("board.json: {e}"))?;
     crate::board::zones::validate(project_data).map_err(|e| format!("board.json: {e}"))?;
     validate_watermark(&project)?;
     Ok(project)
@@ -1725,9 +1930,11 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
 
 /// Check the stored field's presence before decoding the shared command/model record,
 /// whose default intentionally accepts omitted options from older boards and commands.
-fn decode_zone(raw: &serde_json::value::RawValue, has_island_policy: bool) -> Result<crate::board::zones::Zone, String> {
+fn decode_zone(raw: &serde_json::value::RawValue, has_island_policy: bool, supports_zone_holes: bool) -> Result<crate::board::zones::Zone, String> {
     #[derive(Deserialize)]
     struct ZonePolicy {
+        #[serde(default, deserialize_with = "present")]
+        holes: Option<Vec<serde_json::Value>>,
         options: Policy,
     }
     #[derive(Deserialize)]
@@ -1736,6 +1943,9 @@ fn decode_zone(raw: &serde_json::value::RawValue, has_island_policy: bool) -> Re
         remove_unconnected_islands: Option<bool>,
     }
     let policy: ZonePolicy = serde_json::from_str(raw.get()).map_err(|error| format!("board.json: {error}"))?;
+    if policy.holes.as_ref().is_some_and(|holes| !supports_zone_holes || holes.is_empty()) {
+        return Err("board.json: zone holes require board format 63 and must be omitted when empty".into());
+    }
     if has_island_policy != policy.options.remove_unconnected_islands.is_some() {
         return Err(format!(
             "board.json: remove_unconnected_islands is required in {CURRENT_BOARD_FORMAT} zone options and forbidden in earlier formats"
@@ -1786,12 +1996,21 @@ pub(super) fn check_documents(documents: &Documents) -> Result<(), String> {
         return Err("project exceeds the document count or total size limit".to_owned());
     }
     for (path, bytes) in documents {
-        if !is_document_path(path) {
-            return Err(format!("{path}: unexpected project path"));
-        }
-        if bytes.len() > MAX_DOCUMENT_BYTES {
-            return Err(format!("{path}: document exceeds its size limit"));
-        }
+        check_document_entry(path, bytes)?;
+    }
+    Ok(())
+}
+
+/// Apply the same native path and per-file limit when reading or finishing a document.
+fn check_document_entry(path: &str, bytes: &[u8]) -> Result<(), String> {
+    if super::assets::is_asset_path(path) {
+        return super::assets::check_payload(path, bytes);
+    }
+    if !is_document_path(path) {
+        return Err(format!("{path}: unexpected project path"));
+    }
+    if bytes.len() > MAX_DOCUMENT_BYTES {
+        return Err(format!("{path}: document exceeds its size limit"));
     }
     Ok(())
 }
@@ -1841,7 +2060,7 @@ impl Versioned for SheetDocument {
 }
 
 impl Versioned for BoardDocument {
-    const NEWEST: &'static str = CURRENT_BOARD_FORMAT;
+    const NEWEST: &'static str = WINDOWED_PASTE_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -1905,6 +2124,72 @@ pub fn encode_documents(project: Arc<Project>) -> Result<Documents, String> {
     }
 }
 
+/// Native capacity available to pair rows in one already encodable folder representation.
+/// Changing whether there are pairs changes the native headers and requires a fresh probe.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PairDocumentBudget {
+    pub(crate) has_pairs: bool,
+    pub(crate) pair_rows: usize,
+}
+
+/// Additional bytes around a compact JSON row in the native folder writer.
+pub(crate) fn document_row_framing_bytes(first: bool) -> usize {
+    RECORD_INDENT.len() + RECORD_END.len() + if first { 0 } else { RECORD_SEPARATOR.len() }
+}
+
+/// Reuse the ordinary folder writer and its compact-membership fallback incrementally.
+/// The encoded documents are temporary and never enter project history or the session cache.
+pub(crate) struct PairDocumentProbe {
+    home: String,
+    has_pairs: bool,
+    row_bytes: usize,
+    encoder: DocumentsEncoder,
+    finished: Option<(PairDocumentBudget, Documents)>,
+}
+
+impl PairDocumentProbe {
+    /// Retain an exact pair-only candidate after the registry row and compact size checks.
+    pub(crate) fn new(project: Arc<Project>, row_bytes: usize) -> Self {
+        let home = project.instances_document_path().unwrap_or_else(|| ENTRY_POINT.into());
+        let has_pairs = project.net_registry.has_pairs();
+        let mut encoder = DocumentsEncoder::new(project);
+        encoder.pair_capacity_only = true;
+        Self { home, has_pairs, row_bytes, encoder, finished: None }
+    }
+
+    /// Completed native writer units, including work in a discarded legacy envelope.
+    pub(crate) fn work_done(&self) -> usize {
+        self.encoder.work_done
+    }
+
+    /// Count headroom after the native writer completes and release temporary document buffers
+    /// piecemeal, rather than dropping the entire project's output in a single successful poll.
+    pub(crate) fn step(&mut self, records: usize) -> Result<Option<PairDocumentBudget>, crate::CommandError> {
+        if let Some((budget, documents)) = &mut self.finished {
+            for _ in 0..records {
+                self.encoder.work_done += 1;
+                if documents.pop_first().is_none() {
+                    return Ok(Some(*budget));
+                }
+            }
+            return Ok(None);
+        }
+        match self.encoder.step(records) {
+            Ok(None) => Ok(None),
+            Ok(Some(documents)) => {
+                let bytes = documents.get(&self.home).ok_or_else(|| crate::CommandError::InvalidParams("Missing encoded pair document.".into()))?;
+                let file_headroom = MAX_DOCUMENT_BYTES - bytes.len();
+                let folder_headroom = MAX_DOCUMENTS_BYTES - self.encoder.folder_bytes;
+                let budget = PairDocumentBudget { has_pairs: self.has_pairs, pair_rows: self.row_bytes + file_headroom.min(folder_headroom) };
+                self.finished = Some((budget, documents));
+                Ok(None)
+            }
+            Err(error) if self.encoder.size_limit_exceeded => Err(crate::CommandError::CapExceeded(error)),
+            Err(error) => Err(crate::CommandError::InvalidParams(error)),
+        }
+    }
+}
+
 /// Build historical test input from a current encoding and the requested legacy header.
 /// Only fields that the source snapshot has not adopted are removed. Tests that supply
 /// a mismatched feature/header combination still exercise the real reader's refusals.
@@ -1947,12 +2232,25 @@ enum InstanceTail {
     CompactMemberships,
 }
 
+/// Facts selected before opening the native project header; scan their owning rows once.
+#[derive(Default)]
+struct ProjectHeaderFacts {
+    part_validation: crate::part_instances::storage::PartValidation,
+    has_bindings: bool,
+    has_numbers: bool,
+    missing_numbers: bool,
+    marker_count: usize,
+}
+
 /// Incremental split-document writer. Each step bounds work by editable records so browser
 /// downloads can yield between frames, without constructing a legacy monolithic document.
 pub struct DocumentsEncoder {
     project: Arc<Project>,
     documents: Documents,
     bytes: Vec<u8>,
+    work_done: usize,
+    folder_bytes: usize,
+    document_cursor: Option<String>,
     phase: u8,
     sheet_cursor: usize,
     cursor: u64,
@@ -1960,12 +2258,26 @@ pub struct DocumentsEncoder {
     definitions: BTreeMap<(String, String, u32), Arc<crate::schematic::SymbolDefinition>>,
     footprint_definitions: BTreeMap<crate::board::definition::Key, Arc<crate::board::definition::FootprintDefinition>>,
     instance_records: Option<crate::instances::Instances>,
-    compact_memberships: Option<CompactMemberships>,
+    membership_catalog_ids: BTreeSet<uuid::Uuid>,
+    membership_groups: BTreeSet<uuid::Uuid>,
+    membership_dictionary: Vec<uuid::Uuid>,
+    membership_index: usize,
     use_compact_memberships: bool,
     size_limit_exceeded: bool,
     defer_instance_validation: bool,
-    generated_legs: Vec<GeneratedLegRecord<'static>>,
-    test_point_pad: Option<String>,
+    pair_capacity_only: bool,
+    header: ProjectHeaderFacts,
+    sheet_has_parent_pin: bool,
+    sheet_wire_index: BTreeMap<u64, usize>,
+    live_generated_legs: Vec<usize>,
+    board_checks: BoardChecks,
+    baseline_encoding: crate::board::update::BaselineEncoding,
+    net_record_encoding: crate::nets::RecordEncoding,
+    registry_validation: crate::nets::RegistryValidation,
+    dependency_encoding: crate::part_instances::storage::DependencyEncoding,
+    profile_validation: crate::board::assembly_profile::CatalogValidation,
+    profile_encoding: crate::board::assembly_profile::CatalogEncoding,
+    board_rows: BoardRows,
 }
 
 /// Identical shared pins are reusable, but one immutable address cannot discard a different body.
@@ -1975,7 +2287,7 @@ fn collect_definition<T: PartialEq>(
     definition: &Arc<T>,
     kind: &str,
 ) -> Result<(), String> {
-    if definitions.get(&key).is_some_and(|existing| existing != definition) {
+    if definitions.get(&key).is_some_and(|existing| !Arc::ptr_eq(existing, definition) && existing != definition) {
         return Err(format!("Conflicting pinned {kind} {}/{}.r{} during save", key.0, key.1, key.2));
     }
     definitions.insert(key, definition.clone());
@@ -1990,19 +2302,36 @@ impl DocumentsEncoder {
             project,
             documents: Documents::new(),
             bytes: Vec::new(),
-            phase: 0,
+            work_done: 0,
+            folder_bytes: 0,
+            document_cursor: None,
+            phase: 26,
             sheet_cursor: 0,
             cursor: 0,
             first: true,
             definitions: BTreeMap::new(),
             footprint_definitions: BTreeMap::new(),
             instance_records: None,
-            compact_memberships: None,
+            membership_catalog_ids: BTreeSet::new(),
+            membership_groups: BTreeSet::new(),
+            membership_dictionary: Vec::new(),
+            membership_index: 0,
             use_compact_memberships,
             size_limit_exceeded: false,
             defer_instance_validation: false,
-            generated_legs: Vec::new(),
-            test_point_pad: None,
+            pair_capacity_only: false,
+            header: ProjectHeaderFacts::default(),
+            sheet_has_parent_pin: false,
+            sheet_wire_index: BTreeMap::new(),
+            live_generated_legs: Vec::new(),
+            board_checks: BoardChecks::default(),
+            baseline_encoding: crate::board::update::BaselineEncoding::default(),
+            net_record_encoding: crate::nets::RecordEncoding::default(),
+            registry_validation: crate::nets::RegistryValidation::default(),
+            dependency_encoding: crate::part_instances::storage::DependencyEncoding::default(),
+            profile_validation: crate::board::assembly_profile::CatalogValidation::default(),
+            profile_encoding: crate::board::assembly_profile::CatalogEncoding::default(),
+            board_rows: BoardRows::default(),
         }
     }
 
@@ -2013,19 +2342,23 @@ impl DocumentsEncoder {
         Self { defer_instance_validation: true, ..Self::new(project) }
     }
 
-    /// Write at most `records` records or phase transitions. The board-header transition also
-    /// writes its bounded setup (at most 64 material revisions, 128 layers, 127 strata and
-    /// 256 nested prepreg plies) and an enabled baseline within its 16 MiB bound.
-    /// Net and pair records each consume one record budget in their shared instance home.
+    /// Advance at most `records` row, nested-row or phase-transition units. The board header
+    /// includes its independently bounded stackup; large accepted nets and history lists yield
+    /// between their members rather than counting their entire collection as a single unit.
     /// An expanded membership home that exceeds a byte limit restarts once using
     /// compact membership records. Only disposable encoding state changes; no project edit or Save refusal is
     /// introduced. Legacy layout metadata is adopted on the save snapshot before writing.
     pub fn step(&mut self, records: usize) -> Result<Option<Documents>, String> {
-        match self.step_records(records) {
+        match self.step_records(records, MAX_DOCUMENT_BYTES) {
             Err(_) if self.size_limit_exceeded && !self.use_compact_memberships && !self.project.part_group_memberships.is_empty() => {
                 let project = self.project.clone();
                 let defer_instance_validation = self.defer_instance_validation;
-                *self = Self { defer_instance_validation, ..Self::new(project) };
+                let pair_capacity_only = self.pair_capacity_only;
+                let work_done = self.work_done;
+                *self = Self::new(project);
+                self.work_done = work_done;
+                self.defer_instance_validation = defer_instance_validation;
+                self.pair_capacity_only = pair_capacity_only;
                 self.use_compact_memberships = true;
                 Ok(None)
             }
@@ -2033,10 +2366,128 @@ impl DocumentsEncoder {
         }
     }
 
-    /// Advance the current representation within the caller's incremental record budget.
-    fn step_records(&mut self, records: usize) -> Result<Option<Documents>, String> {
+    /// Number of grouped rows checked before writing the first component.
+    #[cfg(test)]
+    pub(crate) fn grouped_rows_checked(&self) -> Option<usize> {
+        (self.phase == 21).then_some(self.cursor as usize)
+    }
+
+    /// Progress of bounded generated-leg matching while phases 23..=25 run on a sheet:
+    /// `(phase, cursor, wires_indexed, live_legs_matched)`.
+    #[cfg(test)]
+    pub(crate) fn generated_leg_scan_progress(&self) -> Option<(u8, usize, usize, usize)> {
+        matches!(self.phase, 23..=25).then_some((self.phase, self.cursor as usize, self.sheet_wire_index.len(), self.live_generated_legs.len()))
+    }
+
+    /// Current net-registry validation stage while phase 39 validates records and meters bytes.
+    #[cfg(test)]
+    pub(crate) fn registry_validation_stage(&self) -> Option<&'static str> {
+        (self.phase == 39).then(|| self.registry_validation.stage())
+    }
+
+    /// Cumulative `(tracks, vias)` emitted, retained after the board-row phase and Save completion.
+    #[cfg(test)]
+    pub(crate) fn board_copper_progress(&self) -> (usize, usize) {
+        let board = &self.project.board;
+        match self.board_rows.phase {
+            0..=5 => (0, 0),
+            6 => (self.board_rows.index.saturating_sub(1), 0),
+            7 => (board.tracks.len(), self.board_rows.index.saturating_sub(1)),
+            _ => (board.tracks.len(), board.vias.len()),
+        }
+    }
+
+    /// Number of free text notes emitted while streaming the optional sheet `texts` array.
+    #[cfg(test)]
+    pub(crate) fn sheet_text_progress(&self) -> Option<usize> {
+        (self.phase == SHEET_TEXTS).then_some(self.cursor as usize)
+    }
+
+    /// Whether phase 31 is mid-way through checking pinned footprint definitions for pad stacks.
+    #[cfg(test)]
+    pub(crate) fn checking_board_definitions(&self) -> bool {
+        self.phase == 31 && self.board_checks.phase == 7 && self.board_checks.definition_cursor.is_some()
+    }
+
+    /// Number of board footprints checked for pad stacks and write-format selection in phase 31.
+    #[cfg(test)]
+    pub(crate) fn board_footprint_checks_progress(&self) -> Option<usize> {
+        (self.phase == 31 && self.board_checks.phase == 8).then_some(self.board_checks.index)
+    }
+
+    /// Advance within the caller's record budget, checking the active buffer against the document byte limit.
+    fn step_records(&mut self, records: usize, document_byte_limit: usize) -> Result<Option<Documents>, String> {
         for _ in 0..records {
+            self.work_done += 1;
             match self.phase {
+                26 => {
+                    let p = &self.project;
+                    if let Some((&id, part)) = p.components.range((std::ops::Bound::Excluded(self.cursor), std::ops::Bound::Unbounded)).next() {
+                        self.header.part_validation.row(p, part)?;
+                        if !crate::no_connect::valid_terminal_markers(part) {
+                            return Err("No-connect intent exceeds its terminal or project limits.".into());
+                        }
+                        self.header.marker_count += part.no_connects.len();
+                        if self.header.marker_count > crate::no_connect::MAX_MARKERS {
+                            return Err("No-connect intent exceeds its terminal or project limits.".into());
+                        }
+                        self.cursor = id;
+                    } else {
+                        // Package choices add no header fact; continue with the registry scan.
+                        self.next();
+                        self.phase = 28;
+                    }
+                }
+                28 => {
+                    if let Some(row) = self.project.net_registry.records.get(self.cursor as usize) {
+                        self.header.has_bindings |= !row.class_bindings.is_empty();
+                        self.header.has_numbers |= row.generated_number.is_some();
+                        self.header.missing_numbers |= row.generated_number.is_none();
+                        self.cursor += 1;
+                    } else {
+                        self.next();
+                    }
+                }
+                29 => {
+                    if let Some(sheet) = self.project.sheets.get(self.sheet_cursor) {
+                        if let Some(&id) = sheet.no_connect_ends.range((std::ops::Bound::Excluded(self.cursor), std::ops::Bound::Unbounded)).next() {
+                            self.header.marker_count += 1;
+                            if self.header.marker_count > crate::no_connect::MAX_MARKERS || !sheet.junctions.contains_key(&id) {
+                                return Err("No-connect intent exceeds its terminal or project limits.".into());
+                            }
+                            self.cursor = id;
+                        } else {
+                            self.sheet_cursor += 1;
+                            self.cursor = 0;
+                        }
+                    } else {
+                        self.sheet_cursor = 0;
+                        self.phase = 36;
+                    }
+                }
+                36 => {
+                    let p = &self.project;
+                    if self.profile_validation.step(&p.assembly_profiles, &p.board.assembly_profiles)? {
+                        if !self.pair_capacity_only
+                            && !self.defer_instance_validation
+                            && p.has_sheet_occurrences()
+                            && !p.net_registry.records.is_empty()
+                        {
+                            let records = p.occurrence_instances();
+                            Project::clone(p).install_sheet_instances(records.clone())?;
+                            self.instance_records = Some(records);
+                            self.phase = 39;
+                        } else {
+                            self.phase = 0;
+                        }
+                    }
+                }
+                39 => {
+                    let p = &self.project;
+                    if self.registry_validation.step(&p.net_registry, p)? {
+                        self.phase = 0;
+                    }
+                }
                 0 => {
                     if self.project.layout.is_none() || self.project.numeric_id_high_water.is_none() {
                         let root = self.project.layout_root().unwrap_or(".");
@@ -2046,45 +2497,38 @@ impl DocumentsEncoder {
                         self.project = Arc::new(self.project.with_sheet_occurrences()?);
                     }
                     let p = &self.project;
-                    p.validate_no_connects()?;
-                    crate::part_instances::storage::validate_project(p)?;
-                    let records = p.sheet_instances();
-                    if !self.defer_instance_validation {
-                        Project::clone(p).install_sheet_instances(records.clone())?;
+                    if self.instance_records.is_none() {
+                        let records = p.occurrence_instances();
+                        if !self.defer_instance_validation {
+                            Project::clone(p).install_sheet_instances(records.clone())?;
+                        }
+                        self.instance_records = Some(records);
+                        if self.pair_capacity_only {
+                            // The pair job already checked its relationship rows and registry size in batches.
+                            // The immutable records proof replaces a second topology/intent validation.
+                            p.net_registry.require_records_proof(p)?;
+                        } else if !self.defer_instance_validation && (!p.net_registry.records.is_empty() || p.net_registry.has_pairs()) {
+                            // Validate a registry adopted by this save in metered steps; phase 39 returns here.
+                            self.phase = 39;
+                            continue;
+                        }
                     }
-                    self.instance_records = Some(records);
-                    if self.use_compact_memberships {
-                        self.compact_memberships = Some(CompactMemberships::from_memberships(&p.part_group_memberships)?);
-                    }
-                    let sheets = p
-                        .sheets
-                        .iter()
-                        .map(|sheet| SheetReference {
-                            id: sheet.sheet_id,
-                            name: sheet.sheet_name.clone(),
-                            file: format!("sheets/{}.json", sheet.sheet_id),
-                        })
-                        .collect::<Vec<_>>();
                     if !p.schematic_packages.assignments.is_empty() && p.board_target().is_some() {
                         return Err("Schematic package choices require a project without a board.".into());
                     }
                     p.net_classes.validate()?;
                     let has_classes = !p.net_classes.definitions.is_empty();
-                    if p.net_registry.has_class_bindings() && !has_classes {
+                    if self.header.has_bindings && !has_classes {
                         return Err("Net class assignments require their class catalog.".into());
                     }
                     p.part_groups.validate()?;
                     let has_part_groups = !p.part_groups.groups.is_empty();
-                    if !p.part_group_memberships.is_empty() {
-                        if !has_part_groups {
-                            return Err("Part-group memberships require their group catalog.".into());
-                        }
-                        p.validate_part_group_memberships(p.part_group_memberships.iter())?;
+                    if !p.part_group_memberships.is_empty() && !has_part_groups {
+                        return Err("Part-group memberships require their group catalog.".into());
                     }
-                    if p.net_registry.has_generated_numbers() && p.net_registry.records.iter().any(|record| record.generated_number.is_none()) {
+                    if self.header.has_numbers && self.header.missing_numbers {
                         return Err("Numbered net registries require a number on every record.".into());
                     }
-                    p.assembly_profiles.validate(&p.board.assembly_profiles)?;
                     let has_profiles = !p.assembly_profiles.is_empty();
                     let recipes = p.output_recipes();
                     crate::board::output_recipe::validate_recipes(recipes, p.board_target().map(|target| target.board))?;
@@ -2102,6 +2546,9 @@ impl DocumentsEncoder {
                             })
                         })
                         .collect::<Result<Vec<_>, String>>()?;
+                    if !p.lifecycle.is_empty() {
+                        self.documents.insert(LIFECYCLE_PATH.into(), p.lifecycle.encode()?);
+                    }
                     write!(self.bytes, "{{\n  \"format\": \"{CURRENT_PROJECT_FORMAT}\",\n  \"id\": \"{}\",\n  \"name\": {},\n", p.id, json(&p.name)?)
                         .map_err(|e| e.to_string())?;
                     let high_water = p.numeric_id_high_water.ok_or("missing numeric ID watermark")?;
@@ -2128,8 +2575,30 @@ impl DocumentsEncoder {
                         self.bytes.extend_from_slice(b"    ]\n  },\n");
                     }
                     if has_profiles {
-                        writeln!(self.bytes, "  \"assembly_profiles\": {},", json(p.assembly_profiles.as_ref())?).map_err(|e| e.to_string())?;
+                        self.bytes.extend_from_slice(b"  \"assembly_profiles\": ");
+                        self.phase = 37;
+                    } else {
+                        self.phase = 38;
                     }
+                }
+                37 => {
+                    if self.profile_encoding.step(&mut self.bytes, &self.project.assembly_profiles)? {
+                        self.bytes.extend_from_slice(b",\n");
+                        self.phase = 38;
+                    }
+                }
+                38 => {
+                    let p = &self.project;
+                    let sheets = p
+                        .sheets
+                        .iter()
+                        .map(|sheet| SheetReference {
+                            id: sheet.sheet_id,
+                            name: sheet.sheet_name.clone(),
+                            file: format!("sheets/{}.json", sheet.sheet_id),
+                        })
+                        .collect::<Vec<_>>();
+                    let recipes = p.output_recipes();
                     if !recipes.is_empty() {
                         self.bytes.extend_from_slice(b"  \"output_recipes\": [\n");
                         let mut first = true;
@@ -2140,7 +2609,43 @@ impl DocumentsEncoder {
                     }
                     write_parameters(&mut self.bytes, &p.parameters)?;
                     write!(self.bytes, "  \"sheets\": {},\n  \"components\": [\n", json(&sheets)?).map_err(|e| e.to_string())?;
-                    self.next();
+                    if p.part_group_memberships.is_empty() {
+                        self.phase = 1;
+                    } else {
+                        self.membership_catalog_ids = p.part_groups.groups.iter().map(|group| group.id).collect();
+                        self.phase = 21;
+                    }
+                }
+                21 => {
+                    // Memberships internally hold canonical nonempty sorted sets per key. Check
+                    // their relationships and expansion limit without materializing the flat list.
+                    let p = &self.project;
+                    if let Some((part_instance, groups)) = p.part_group_memberships.grouped_row(self.cursor as usize) {
+                        self.membership_index += groups.len();
+                        if self.membership_index > crate::part_groups::MAX_MEMBERSHIPS
+                            || groups.is_empty()
+                            || groups.windows(2).any(|pair| pair[0] >= pair[1])
+                            || self
+                                .cursor
+                                .checked_sub(1)
+                                .and_then(|previous| p.part_group_memberships.grouped_row(previous as usize))
+                                .is_some_and(|(previous, _)| previous >= part_instance)
+                        {
+                            return Err("Part-group memberships must be bounded, unique and sorted by part instance and group.".into());
+                        }
+                        if !p.has_part_instance(part_instance) || groups.iter().any(|group| !self.membership_catalog_ids.contains(group)) {
+                            return Err("Part-group memberships must name existing part instances and groups.".into());
+                        }
+                        if self.use_compact_memberships {
+                            self.membership_groups.extend(groups.iter().copied());
+                        }
+                        self.cursor += 1;
+                    } else {
+                        self.membership_dictionary = std::mem::take(&mut self.membership_groups).into_iter().collect();
+                        self.cursor = 0;
+                        self.membership_index = 0;
+                        self.phase = 1;
+                    }
                 }
                 1 => {
                     if let Some((&id, c)) = self.project.components.range((std::ops::Bound::Excluded(self.cursor), std::ops::Bound::Unbounded)).next()
@@ -2163,8 +2668,8 @@ impl DocumentsEncoder {
                                 designator_locked: c.designator_locked.then_some(true),
                             },
                         )?;
-                        if let Some(part) = &c.part {
-                            crate::part_instances::storage::collect(part, &mut self.documents)?;
+                        if c.part.is_some() {
+                            self.phase = 35;
                         }
                         collect_definition(
                             &mut self.definitions,
@@ -2182,6 +2687,13 @@ impl DocumentsEncoder {
                             self.first = true;
                             self.phase = 14;
                         }
+                    }
+                }
+                35 => {
+                    let part =
+                        self.project.components.get(&self.cursor).and_then(|component| component.part.as_ref()).ok_or("missing part during save")?;
+                    if self.dependency_encoding.step(part, &mut self.documents)? {
+                        self.phase = 1;
                     }
                 }
                 14 => {
@@ -2204,12 +2716,12 @@ impl DocumentsEncoder {
                         record(&mut self.bytes, &mut self.first, occurrence)?;
                         self.cursor += 1;
                     } else {
-                        if records.net_registry.is_some() {
+                        if !self.project.net_registry.records.is_empty() {
                             self.bytes.extend_from_slice(b"  ],\n  \"net_registry\": {\n    \"records\": [\n");
                             self.cursor = 0;
                             self.first = true;
                             self.phase = 16;
-                        } else if records.part_group_memberships.is_some() {
+                        } else if !self.project.part_group_memberships.is_empty() {
                             self.start_part_group_memberships(b"  ],\n")?;
                         } else {
                             self.finish_instance_document(InstanceTail::Occurrences)?;
@@ -2217,11 +2729,15 @@ impl DocumentsEncoder {
                     }
                 }
                 16 => {
-                    let registry =
-                        self.instance_records.as_ref().and_then(|records| records.net_registry.as_ref()).ok_or("Missing registry encoding state.")?;
+                    let registry = &self.project.net_registry;
                     if let Some(net) = registry.records.get(self.cursor as usize) {
-                        record(&mut self.bytes, &mut self.first, net)?;
-                        self.cursor += 1;
+                        if self.net_record_encoding.at_start() {
+                            start_record(&mut self.bytes, &mut self.first)?;
+                        }
+                        if self.net_record_encoding.step(&mut self.bytes, net)? {
+                            self.bytes.write_all(RECORD_END).map_err(|e| e.to_string())?;
+                            self.cursor += 1;
+                        }
                     } else if registry.has_pairs() {
                         self.bytes.extend_from_slice(b"    ],\n    \"pairs\": [\n");
                         self.cursor = 0;
@@ -2232,8 +2748,7 @@ impl DocumentsEncoder {
                     }
                 }
                 20 => {
-                    let registry =
-                        self.instance_records.as_ref().and_then(|records| records.net_registry.as_ref()).ok_or("Missing pair encoding state.")?;
+                    let registry = &self.project.net_registry;
                     if let Some(pair) = registry.pairs.get(self.cursor as usize) {
                         record(&mut self.bytes, &mut self.first, pair)?;
                         self.cursor += 1;
@@ -2242,25 +2757,63 @@ impl DocumentsEncoder {
                     }
                 }
                 19 if self.use_compact_memberships => {
-                    let memberships = self.compact_memberships.as_ref().ok_or("Missing compact part-group membership encoding state.")?;
-                    if let Some(row) = memberships.part_instances.get(self.cursor as usize) {
-                        record(&mut self.bytes, &mut self.first, row)?;
+                    if let Some((part_instance, groups)) = self.project.part_group_memberships.grouped_row(self.cursor as usize) {
+                        let row = CompactPartInstance::from_groups(part_instance, groups, &self.membership_dictionary)?;
+                        record(&mut self.bytes, &mut self.first, &row)?;
                         self.cursor += 1;
                     } else {
                         self.finish_instance_document(InstanceTail::CompactMemberships)?;
                     }
                 }
                 19 => {
-                    let memberships = self
-                        .instance_records
-                        .as_ref()
-                        .and_then(|records| records.part_group_memberships.as_ref())
-                        .ok_or("Missing part-group membership encoding state.")?;
-                    if let Some(membership) = memberships.get(self.cursor as usize) {
-                        record(&mut self.bytes, &mut self.first, membership)?;
-                        self.cursor += 1;
+                    if let Some((part_instance, groups)) = self.project.part_group_memberships.grouped_row(self.cursor as usize) {
+                        let membership = crate::part_groups::Membership { part_instance, group: groups[self.membership_index] };
+                        record(&mut self.bytes, &mut self.first, &membership)?;
+                        self.membership_index += 1;
+                        if self.membership_index == groups.len() {
+                            self.membership_index = 0;
+                            self.cursor += 1;
+                        }
                     } else {
                         self.finish_instance_document(InstanceTail::Memberships)?;
+                    }
+                }
+                40 => {
+                    if let Some(label) = self.project.sheets[self.sheet_cursor].labels.get(self.cursor as usize) {
+                        if label.parent_pin.is_some() {
+                            self.sheet_has_parent_pin = true;
+                            self.prepare_sheet_routes()?;
+                        } else {
+                            self.cursor += 1;
+                        }
+                    } else {
+                        self.prepare_sheet_routes()?;
+                    }
+                }
+                23 => {
+                    let sheet = &self.project.sheets[self.sheet_cursor];
+                    if let Some(wire) = sheet.wires.get(self.cursor as usize) {
+                        self.sheet_wire_index.insert(wire.ordinal, self.cursor as usize);
+                        self.cursor += 1;
+                    } else {
+                        self.cursor = 0;
+                        self.phase = 24;
+                    }
+                }
+                24 => {
+                    let sheet = &self.project.sheets[self.sheet_cursor];
+                    if let Some(leg) = sheet.generated_legs.get(self.cursor as usize) {
+                        if self.sheet_wire_index.get(&leg.wire).is_some_and(|&index| sheet.wires.get(index).is_some_and(|wire| leg.matches(wire))) {
+                            self.live_generated_legs.push(self.cursor as usize);
+                        }
+                        self.cursor += 1;
+                    } else {
+                        self.phase = 25;
+                    }
+                }
+                25 => {
+                    if self.sheet_wire_index.pop_first().is_none() {
+                        self.write_sheet_header()?;
                     }
                 }
                 12 => {
@@ -2337,17 +2890,7 @@ impl DocumentsEncoder {
                         )?;
                         self.cursor += 1;
                     } else {
-                        let generated = {
-                            let sheet = &self.project.sheets[self.sheet_cursor];
-                            sheet
-                                .generated_legs
-                                .iter()
-                                .filter(|leg| sheet.wires.iter().any(|wire| leg.matches(wire)))
-                                .map(GeneratedLegRecord::from)
-                                .collect::<Vec<_>>()
-                        };
-                        self.generated_legs = generated;
-                        if self.generated_legs.is_empty() {
+                        if self.live_generated_legs.is_empty() {
                             self.finish_sheet_routes()?;
                         } else {
                             self.bytes.extend_from_slice(b"  ],\n  \"generated_legs\": [\n");
@@ -2358,8 +2901,11 @@ impl DocumentsEncoder {
                     }
                 }
                 17 => {
-                    if let Some(leg) = self.generated_legs.get(self.cursor as usize) {
-                        record(&mut self.bytes, &mut self.first, leg)?;
+                    if let Some(&index) = self.live_generated_legs.get(self.cursor as usize)
+                        && let Some(leg) = self.project.sheets[self.sheet_cursor].generated_legs.get(index)
+                    {
+                        let leg = GeneratedLegRecord::from(leg);
+                        record(&mut self.bytes, &mut self.first, &leg)?;
                         self.cursor += 1;
                     } else {
                         self.finish_sheet_routes()?;
@@ -2374,29 +2920,47 @@ impl DocumentsEncoder {
                         record(&mut self.bytes, &mut self.first, &id)?;
                         self.cursor = id;
                     } else {
+                        self.finish_sheet_texts()?;
+                    }
+                }
+                SHEET_TEXTS => {
+                    if let Some(text) = self.project.sheets[self.sheet_cursor].texts.get(self.cursor as usize) {
+                        record(&mut self.bytes, &mut self.first, text)?;
+                        self.cursor += 1;
+                    } else {
                         self.finish_sheet()?;
                     }
                 }
-                BOARD_TRACKS => {
-                    if let Some(track) = self.project.board.tracks.get(self.cursor as usize) {
-                        record(&mut self.bytes, &mut self.first, track)?;
-                        self.cursor += 1;
-                    } else {
-                        self.bytes.extend_from_slice(BOARD_ARRAY_END);
-                        self.start_board_list_after_tracks();
+                31 => {
+                    if self.board_checks.step(&self.project)? {
+                        let format = board_write_format(&self.project.board, || self.board_checks.placement_format);
+                        board_metadata_header(&mut self.bytes, &self.project, format)?;
+                        if self.project.board.baseline.is_some() {
+                            self.bytes.write_all(b"  \"baseline\": ").map_err(|error| error.to_string())?;
+                        }
+                        self.phase = 34;
                     }
                 }
-                BOARD_VIAS => {
-                    if let Some(via) = self.project.board.vias.get(self.cursor as usize) {
-                        record(&mut self.bytes, &mut self.first, via)?;
-                        self.cursor += 1;
-                    } else {
-                        self.bytes.extend_from_slice(BOARD_ARRAY_END);
-                        self.start_board_list_after_vias();
+                34 => {
+                    let baseline = &self.project.board.baseline;
+                    let complete = match baseline {
+                        Some(baseline) => self.baseline_encoding.step(baseline, &mut self.bytes, true)?,
+                        None => true,
+                    };
+                    if complete {
+                        if baseline.is_some() {
+                            self.bytes.write_all(b",\n").map_err(|error| error.to_string())?;
+                        }
+                        board_metadata_tail(&mut self.bytes, &self.project)?;
+                        self.phase = 30;
+                    }
+                    // The embedded bytes count against the board limit even before the baseline is complete.
+                }
+                30 => {
+                    if self.board_rows.step(&mut self.bytes, &self.project.board)? {
+                        self.phase = 7;
                     }
                 }
-                BOARD_PAD_TEST_POINTS => self.step_pad_test_points()?,
-                BOARD_VIA_TEST_POINTS => self.step_via_test_points()?,
                 7 => {
                     if let Some((&id, assignment)) =
                         self.project.board.assignments.range((std::ops::Bound::Excluded(self.cursor), std::ops::Bound::Unbounded)).next()
@@ -2455,21 +3019,58 @@ impl DocumentsEncoder {
                 }
                 11 => {
                     if let Some(((library, id, revision), definition)) = self.footprint_definitions.pop_first() {
+                        super::assets::check_references(&definition, &self.project.asset_payloads)?;
                         crate::part_instances::storage::insert(
                             &mut self.documents,
                             format!("library/footprints/{library}/{id}.r{revision}.json"),
                             crate::board::definition::write_saved(&definition)?,
                         )?;
                     } else {
-                        self.size_limit_exceeded = self.documents.values().map(Vec::len).sum::<usize>() > MAX_DOCUMENTS_BYTES;
-                        check_documents(&self.documents)?;
+                        self.document_cursor = None;
+                        self.phase = ASSET_PAYLOADS;
+                    }
+                }
+                ASSET_PAYLOADS => {
+                    let assets = &self.project.asset_payloads;
+                    let next = self.document_cursor.as_ref().map_or_else(
+                        || assets.first_key_value(),
+                        |path| assets.range((std::ops::Bound::Excluded(path.clone()), std::ops::Bound::Unbounded)).next(),
+                    );
+                    if let Some((path, bytes)) = next {
+                        self.documents.insert(path.clone(), bytes.to_vec());
+                        self.document_cursor = Some(path.clone());
+                    } else {
+                        self.document_cursor = None;
+                        self.phase = 32;
+                    }
+                }
+                32 | 33 => {
+                    let next = self.document_cursor.as_ref().map_or_else(
+                        || self.documents.first_key_value(),
+                        |path| self.documents.range((std::ops::Bound::Excluded(path.clone()), std::ops::Bound::Unbounded)).next(),
+                    );
+                    if let Some((path, bytes)) = next {
+                        if self.phase == 32 {
+                            self.folder_bytes += bytes.len();
+                        } else {
+                            check_document_entry(path, bytes)?;
+                        }
+                        self.document_cursor = Some(path.clone());
+                    } else if self.phase == 32 {
+                        self.size_limit_exceeded = self.folder_bytes > MAX_DOCUMENTS_BYTES;
+                        if self.size_limit_exceeded || self.documents.len() > MAX_DOCUMENTS {
+                            return Err("project exceeds the document count or total size limit".into());
+                        }
+                        self.document_cursor = None;
+                        self.phase = 33;
+                    } else {
                         self.phase = 13;
                         return Ok(Some(std::mem::take(&mut self.documents)));
                     }
                 }
                 _ => return Err("document encoding is already complete".to_owned()),
             }
-            if self.bytes.len() > MAX_DOCUMENT_BYTES {
+            if self.bytes.len() > document_byte_limit {
                 self.size_limit_exceeded = true;
                 return Err("encoded document exceeds its size limit".to_owned());
             }
@@ -2499,15 +3100,13 @@ impl DocumentsEncoder {
             return Ok(());
         }
         self.finish_document(ENTRY_POINT.to_owned())?;
-        self.next();
-        sheet_header(&mut self.bytes, &self.project.sheets[self.sheet_cursor])?;
-        self.phase = 12;
+        self.start_sheet()?;
         Ok(())
     }
 
     /// Close the net registry after its last list and advance to memberships or the next document.
     fn finish_registry(&mut self) -> Result<(), String> {
-        if self.instance_records.as_ref().is_some_and(|records| records.part_group_memberships.is_some()) {
+        if !self.project.part_group_memberships.is_empty() {
             self.start_part_group_memberships(b"    ]\n  },\n")
         } else {
             self.finish_instance_document(InstanceTail::Registry)
@@ -2518,11 +3117,10 @@ impl DocumentsEncoder {
     fn start_part_group_memberships(&mut self, close: &[u8]) -> Result<(), String> {
         self.bytes.extend_from_slice(close);
         if self.use_compact_memberships {
-            let memberships = self.compact_memberships.as_ref().ok_or("Missing compact part-group membership encoding state.")?;
             write!(
                 self.bytes,
                 "  \"compact_part_group_memberships\": {{\n    \"groups\": {},\n    \"part_instances\": [\n",
-                json(&memberships.groups())?
+                json(&self.membership_dictionary)?
             )
             .map_err(|error| error.to_string())?;
         } else {
@@ -2554,9 +3152,7 @@ impl DocumentsEncoder {
             return Err("Encoded instance document exceeds its size limit.".into());
         }
         self.documents.insert(path.unwrap_or_else(|| ENTRY_POINT.into()), std::mem::take(&mut self.bytes));
-        self.next();
-        sheet_header(&mut self.bytes, &self.project.sheets[self.sheet_cursor])?;
-        self.phase = 12;
+        self.start_sheet()?;
         Ok(())
     }
 
@@ -2566,17 +3162,11 @@ impl DocumentsEncoder {
         self.finish_document(format!("sheets/{}.json", self.project.sheets[self.sheet_cursor].sheet_id))?;
         self.sheet_cursor += 1;
         if self.sheet_cursor < self.project.sheets.len() {
+            self.start_sheet()?;
+        } else if self.project.board_target().is_some() {
+            self.phase = 31;
             self.cursor = 0;
             self.first = true;
-            sheet_header(&mut self.bytes, &self.project.sheets[self.sheet_cursor])?;
-            self.phase = 12;
-        } else if self.project.board_target().is_some() {
-            board_header(&mut self.bytes, &self.project)?;
-            if self.project.board.tracks.is_empty() {
-                self.start_board_list_after_tracks();
-            } else {
-                self.start_board_list(BOARD_TRACKS, BOARD_TRACKS_START);
-            }
         } else {
             self.phase = 9;
             self.cursor = 0;
@@ -2585,11 +3175,46 @@ impl DocumentsEncoder {
         Ok(())
     }
 
+    /// Reset per-sheet facts, then check at most one hierarchical label per step for an
+    /// explicit parent-pin position. A sheet without hierarchical labels uses the base format.
+    fn start_sheet(&mut self) -> Result<(), String> {
+        self.cursor = 0;
+        self.first = true;
+        self.live_generated_legs.clear();
+        self.sheet_has_parent_pin = false;
+        if self.project.sheets[self.sheet_cursor].labels.is_empty() {
+            self.prepare_sheet_routes()
+        } else {
+            self.phase = 40;
+            Ok(())
+        }
+    }
+
+    /// After selecting the header format, meter live generated-leg matching if needed.
+    fn prepare_sheet_routes(&mut self) -> Result<(), String> {
+        self.cursor = 0;
+        if self.project.sheets[self.sheet_cursor].generated_legs.is_empty() {
+            self.write_sheet_header()
+        } else {
+            self.phase = 23;
+            Ok(())
+        }
+    }
+
+    /// Write the current sheet header and continue with its net labels.
+    fn write_sheet_header(&mut self) -> Result<(), String> {
+        self.cursor = 0;
+        let format = sheet_write_format(self.sheet_has_parent_pin);
+        sheet_header(&mut self.bytes, &self.project.sheets[self.sheet_cursor], format)?;
+        self.phase = 12;
+        Ok(())
+    }
+
     /// Append endpoint intent after wires and optional generated-leg records.
     /// Records remain incremental, with the ordinary sheet close shared by all formats.
     fn finish_sheet_routes(&mut self) -> Result<(), String> {
         if self.project.sheets[self.sheet_cursor].no_connect_ends.is_empty() {
-            return self.finish_sheet();
+            return self.finish_sheet_texts();
         }
         self.bytes.extend_from_slice(b"  ],\n  \"no_connect_ends\": [\n");
         self.cursor = 0;
@@ -2598,73 +3223,18 @@ impl DocumentsEncoder {
         Ok(())
     }
 
-    /// Start vias when present, otherwise continue past routed copper.
-    fn start_board_list_after_tracks(&mut self) {
-        if self.project.board.vias.is_empty() {
-            self.start_board_list_after_vias();
-        } else {
-            self.start_board_list(BOARD_VIAS, BOARD_VIAS_START);
+    /// Append free text notes last, only on sheets that have them, so a sheet without notes
+    /// keeps its exact bytes.
+    fn finish_sheet_texts(&mut self) -> Result<(), String> {
+        if self.project.sheets[self.sheet_cursor].texts.is_empty() {
+            return self.finish_sheet();
         }
-    }
-
-    /// Test-point marks follow routed copper and precede placements.
-    fn start_board_list_after_vias(&mut self) {
-        if self.project.board.has_test_points() {
-            self.start_board_list(BOARD_PAD_TEST_POINTS, BOARD_TEST_POINTS_START);
-        } else {
-            self.start_board_placements();
-        }
-    }
-
-    /// Open a board array and reset the incremental record cursor and separator.
-    fn start_board_list(&mut self, phase: u8, start: &[u8]) {
-        self.bytes.extend_from_slice(start);
-        self.phase = phase;
+        self.bytes.extend_from_slice(b"  ],\n  \"texts\": [\n");
         self.cursor = 0;
         self.first = true;
-    }
-
-    /// Emit at most one mark or advance one placement; a sparse board cannot skip a whole run
-    /// of unmarked placements inside one budget step.
-    fn step_pad_test_points(&mut self) -> Result<(), String> {
-        use std::ops::Bound::{Excluded, Unbounded};
-        let Some(footprint) = self.project.board.footprints().get(self.cursor as usize) else {
-            self.phase = BOARD_VIA_TEST_POINTS;
-            self.cursor = 0;
-            return Ok(());
-        };
-        let after = self.test_point_pad.as_deref().map_or(Unbounded, Excluded);
-        if let Some((pad, &flags)) = footprint.test_points.range::<str, _>((after, Unbounded)).next() {
-            let mark = crate::board::test_points::Record::pad(footprint.id, pad.clone(), flags);
-            record(&mut self.bytes, &mut self.first, &mark)?;
-            self.test_point_pad = Some(pad.clone());
-        } else {
-            self.cursor += 1;
-            self.test_point_pad = None;
-        }
+        self.phase = SHEET_TEXTS;
         Ok(())
     }
-
-    /// Visit one via per budget step after the pads, retaining UUID order and the array separator.
-    fn step_via_test_points(&mut self) -> Result<(), String> {
-        if let Some(via) = self.project.board.vias.get(self.cursor as usize) {
-            if !via.test_points.is_empty() {
-                let mark = crate::board::test_points::Record::via(via.id, via.test_points);
-                record(&mut self.bytes, &mut self.first, &mark)?;
-            }
-            self.cursor += 1;
-        } else {
-            self.bytes.extend_from_slice(BOARD_ARRAY_END);
-            self.start_board_placements();
-        }
-        Ok(())
-    }
-
-    /// Continue into the ordinary assignment and footprint phases after the optional marks.
-    fn start_board_placements(&mut self) {
-        self.start_board_list(7, board_placements_header(&self.project));
-    }
-
     /// Advance to the next list and reset its ordering cursor and separator state.
     fn next(&mut self) {
         self.phase += 1;
@@ -2684,14 +3254,8 @@ impl DocumentsEncoder {
     }
 }
 
-const BOARD_PAD_TEST_POINTS: u8 = 21;
-const BOARD_VIA_TEST_POINTS: u8 = 22;
-const BOARD_TRACKS: u8 = 23;
-const BOARD_VIAS: u8 = 24;
-const BOARD_TRACKS_START: &[u8] = b"  \"tracks\": [\n";
-const BOARD_VIAS_START: &[u8] = b"  \"vias\": [\n";
-const BOARD_TEST_POINTS_START: &[u8] = b"  \"test_points\": [\n";
-const BOARD_ARRAY_END: &[u8] = b"  ],\n";
+const SHEET_TEXTS: u8 = 41;
+const ASSET_PAYLOADS: u8 = 42;
 const BOARD_FOOTPRINTS_AFTER_ASSIGNMENTS: &[u8] = b"  ],\n  \"footprints\": [\n";
 const DOCUMENT_END: &[u8] = b"  ]\n}\n";
 
@@ -2715,120 +3279,391 @@ impl Write for BoardByteCounter {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static BOARD_RECORD_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Return and reset the current test thread's serialized board-record count.
+#[cfg(test)]
+pub(crate) fn take_board_record_writes() -> usize {
+    BOARD_RECORD_WRITES.with(|count| count.replace(0))
+}
+
+const SIZE_ZONES: u8 = 0;
+const SIZE_CHECKS: u8 = 1;
+const SIZE_HEADER: u8 = 2;
+const SIZE_BASELINE: u8 = 3;
+const SIZE_TAIL: u8 = 4;
+const SIZE_ROWS: u8 = 5;
+const SIZE_ASSIGNMENTS: u8 = 6;
+const SIZE_FOOTPRINTS: u8 = 7;
+const SIZE_DONE: u8 = 8;
+
+/// Resumable native board document size check matching the Save writer byte-for-byte.
+///
+/// It drives the Save writer's own step machines under a budget. One unit is one zone-edge batch
+/// ([`crate::board::zones::ZoneValidationSteps`]), one [`BoardChecks`] step, one
+/// [`BoardHeaderSteps`] step (the opening, one setup material, layer, stratum or layer group, or
+/// the setup closer), one [`crate::board::update::BaselineEncoding`] step, the metadata tail, one
+/// [`BoardRows`] step, or one assignment or footprint record. No unit serializes more than one
+/// board record. Dropping the check at any point cancels it cleanly.
+pub(crate) struct BoardSizeCheck {
+    bytes: BoardByteCounter,
+    phase: u8,
+    zones: crate::board::zones::ZoneValidationSteps,
+    checks: BoardChecks,
+    checks_steps: usize,
+    header: BoardHeaderSteps,
+    format: Option<&'static str>,
+    baseline: crate::board::update::BaselineEncoding,
+    baseline_steps: usize,
+    rows: BoardRows,
+    rows_steps: usize,
+    cursor: usize,
+    last_assignment: Option<u64>,
+    first: bool,
+    completed: usize,
+    /// Zone-validation units of the checked board, counted at the first poll. The check is stepped
+    /// and polled against one project, so later polls reuse it instead of walking every zone.
+    zone_units: std::sync::OnceLock<usize>,
+}
+
+impl BoardSizeCheck {
+    /// Start counting native board bytes. Zones are validated first in bounded edge batches, so
+    /// [`BoardChecks`] skips its whole-zone rows; callers that already validated and derived every
+    /// teardrop may also skip that per-intent derivation.
+    pub(crate) fn new(validate_teardrops: bool) -> Self {
+        Self {
+            bytes: BoardByteCounter::default(),
+            phase: SIZE_ZONES,
+            zones: crate::board::zones::ZoneValidationSteps::new(),
+            checks: BoardChecks { skip_zone_rows: true, skip_teardrops: !validate_teardrops, ..BoardChecks::default() },
+            checks_steps: 0,
+            header: BoardHeaderSteps::default(),
+            format: None,
+            baseline: crate::board::update::BaselineEncoding::default(),
+            baseline_steps: 0,
+            rows: BoardRows::default(),
+            rows_steps: 0,
+            cursor: 0,
+            last_assignment: None,
+            first: true,
+            completed: 0,
+            zone_units: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Native board bytes counted so far; equals the saved board document once `step` returns true.
+    #[cfg(test)]
+    pub(crate) fn byte_count(&self) -> usize {
+        self.bytes.0
+    }
+
+    /// Monotonic `(completed, total)` work count. Sections are counted from list lengths, except
+    /// the [`BoardChecks`] identity-set and pad-stack definition releases, the accepted baseline
+    /// and the test-point scan in [`BoardRows`]: these start from lower bounds and grow while they
+    /// are stepped, so `total` never decreases and equals `completed` once the check is done. No
+    /// poll scans a baseline, and only the first poll walks the zones (at most
+    /// [`crate::board::zones::MAX_ZONES`] zones and their hole rings); every other term is a list length.
+    pub(crate) fn progress(&self, project: &Project) -> (usize, usize) {
+        if self.phase == SIZE_DONE {
+            return (self.completed, self.completed);
+        }
+        let board = &project.board;
+        let checks = if self.phase > SIZE_CHECKS {
+            self.checks_steps
+        } else {
+            self.checks.steps_lower_bound(project).max(self.checks_steps.saturating_add(1))
+        };
+        let baseline = match &board.baseline {
+            None => 0,
+            Some(_) if self.phase > SIZE_BASELINE => self.baseline_steps,
+            Some(baseline) => baseline_steps_lower_bound(baseline).max(self.baseline_steps.saturating_add(1)),
+        };
+        let rows = if self.phase > SIZE_ROWS { self.rows_steps } else { BoardRows::steps_lower_bound(board).max(self.rows_steps.saturating_add(1)) };
+        let zones = *self.zone_units.get_or_init(|| crate::board::zones::ZoneValidationSteps::total(project));
+        let total = zones
+            .saturating_add(checks)
+            .saturating_add(BoardHeaderSteps::steps(project))
+            .saturating_add(baseline)
+            .saturating_add(1)
+            .saturating_add(rows)
+            .saturating_add(board.assignments.len())
+            .saturating_add(board.footprints().len());
+        (self.completed.min(total), total)
+    }
+
+    /// Count one finished unit against the caller's budget.
+    fn unit(&mut self, budget: &mut usize) {
+        *budget -= 1;
+        self.completed = self.completed.saturating_add(1);
+    }
+
+    /// Advance at most `budget` units. Returns `Ok(true)` once the closing bytes fit; a call
+    /// that returns `Ok(false)` has used its whole budget.
+    pub(crate) fn step(&mut self, project: &Project, mut budget: usize) -> Result<bool, String> {
+        let board = &project.board;
+        loop {
+            match self.phase {
+                SIZE_ZONES => {
+                    let before = budget;
+                    let done = self.zones.step(project, &mut budget)?;
+                    self.completed = self.completed.saturating_add(before - budget);
+                    if !done {
+                        return Ok(false);
+                    }
+                    self.phase = SIZE_CHECKS;
+                }
+                SIZE_DONE => return Ok(true),
+                _ if budget == 0 => return Ok(false),
+                SIZE_CHECKS => {
+                    let done = self.checks.step(project)?;
+                    self.checks_steps = self.checks_steps.saturating_add(1);
+                    self.unit(&mut budget);
+                    if done {
+                        self.phase = SIZE_HEADER;
+                    }
+                }
+                SIZE_HEADER => {
+                    let format = *self.format.get_or_insert_with(|| board_write_format(board, || self.checks.placement_format));
+                    let done = self.header.step(&mut self.bytes, project, format)?;
+                    self.unit(&mut budget);
+                    if done {
+                        self.phase = SIZE_BASELINE;
+                    }
+                }
+                SIZE_BASELINE => {
+                    let Some(baseline) = &board.baseline else {
+                        self.phase = SIZE_TAIL;
+                        continue;
+                    };
+                    if self.baseline_steps == 0 {
+                        self.bytes.write_all(b"  \"baseline\": ").map_err(|error| error.to_string())?;
+                    }
+                    let done = self.baseline.step(baseline, &mut self.bytes, true)?;
+                    self.baseline_steps = self.baseline_steps.saturating_add(1);
+                    self.unit(&mut budget);
+                    if done {
+                        self.bytes.write_all(b",\n").map_err(|error| error.to_string())?;
+                        self.phase = SIZE_TAIL;
+                    }
+                }
+                SIZE_TAIL => {
+                    if !board.assembly_profiles.is_empty() {
+                        project.assembly_profiles.validate(&board.assembly_profiles)?;
+                    }
+                    board_metadata_tail(&mut self.bytes, project)?;
+                    self.unit(&mut budget);
+                    self.phase = SIZE_ROWS;
+                }
+                SIZE_ROWS => {
+                    let done = self.rows.step(&mut self.bytes, board)?;
+                    self.rows_steps = self.rows_steps.saturating_add(1);
+                    self.unit(&mut budget);
+                    if done {
+                        self.phase = SIZE_ASSIGNMENTS;
+                    }
+                }
+                SIZE_ASSIGNMENTS => {
+                    let next = match self.last_assignment {
+                        Some(last) => board.assignments.range((std::ops::Bound::Excluded(last), std::ops::Bound::Unbounded)).next(),
+                        None => board.assignments.iter().next(),
+                    };
+                    if let Some((&key, assignment)) = next {
+                        record(&mut self.bytes, &mut self.first, assignment)?;
+                        self.last_assignment = Some(key);
+                        self.unit(&mut budget);
+                    } else {
+                        if !board.assignments.is_empty() {
+                            self.bytes.write_all(BOARD_FOOTPRINTS_AFTER_ASSIGNMENTS).map_err(|error| error.to_string())?;
+                        }
+                        self.first = true;
+                        self.phase = SIZE_FOOTPRINTS;
+                    }
+                }
+                SIZE_FOOTPRINTS => {
+                    if let Some(footprint) = board.footprints().get(self.cursor) {
+                        record(&mut self.bytes, &mut self.first, footprint)?;
+                        self.cursor += 1;
+                        self.unit(&mut budget);
+                    } else {
+                        self.bytes.write_all(DOCUMENT_END).map_err(|error| error.to_string())?;
+                        self.phase = SIZE_DONE;
+                        return Ok(true);
+                    }
+                }
+                _ => return Err("invalid board size check phase".into()),
+            }
+        }
+    }
+}
+
+/// Lower bound on [`crate::board::update::BaselineEncoding`] steps for `baseline`, from its
+/// component and net counts alone. Validation takes at least one step per component, nine per net
+/// (ordering, header, one terminal and its end, the names end, the name release, the membership
+/// terminal and its end, and one released membership) and five phase ends; emission takes one step
+/// per component, four per net (opening, one terminal, the terminals end and the names end) and
+/// three ends.
+fn baseline_steps_lower_bound(baseline: &crate::board::update::Baseline) -> usize {
+    8usize.saturating_add(baseline.components.len().saturating_mul(2)).saturating_add(baseline.nets.len().saturating_mul(13))
+}
+
 /// Check the native board document before adopting an edited board with copper, package maps
 /// or test-point marks. Use the native writer's header, record framing, serialized fields and closing bytes.
 pub(crate) fn check_board_document_size(project: &Project) -> Result<(), String> {
-    let mut bytes = BoardByteCounter::default();
-    board_header(&mut bytes, project)?;
-    count_board_array(&mut bytes, BOARD_TRACKS_START, &project.board.tracks)?;
-    count_board_array(&mut bytes, BOARD_VIAS_START, &project.board.vias)?;
-    if project.board.has_test_points() {
-        let mut first = true;
-        bytes.write_all(BOARD_TEST_POINTS_START).map_err(|error| error.to_string())?;
-        use crate::board::test_points::Record;
-        for footprint in project.board.footprints() {
-            for (pad, &flags) in &footprint.test_points {
-                record(&mut bytes, &mut first, &Record::pad(footprint.id, pad.clone(), flags))?;
-            }
-        }
-        for via in project.board.vias.iter().filter(|via| !via.test_points.is_empty()) {
-            record(&mut bytes, &mut first, &Record::via(via.id, via.test_points))?;
-        }
-        bytes.write_all(BOARD_ARRAY_END).map_err(|error| error.to_string())?;
-    }
-    bytes.write_all(board_placements_header(project)).map_err(|error| error.to_string())?;
-    let mut first = true;
-    for assignment in project.board.assignments.values() {
-        record(&mut bytes, &mut first, assignment)?;
-    }
-    if !project.board.assignments.is_empty() {
-        bytes.write_all(BOARD_FOOTPRINTS_AFTER_ASSIGNMENTS).map_err(|error| error.to_string())?;
-        first = true;
-    }
-    for footprint in project.board.footprints() {
-        record(&mut bytes, &mut first, footprint)?;
-    }
-    bytes.write_all(DOCUMENT_END).map_err(|error| error.to_string())
-}
-
-/// Count an optional routed-copper list with the same framing and record writer as Save.
-fn count_board_array(bytes: &mut BoardByteCounter, start: &[u8], records: &[impl Serialize]) -> Result<(), String> {
-    if !records.is_empty() {
-        bytes.write_all(start).map_err(|error| error.to_string())?;
-        let mut first = true;
-        for item in records {
-            record(bytes, &mut first, item)?;
-        }
-        bytes.write_all(BOARD_ARRAY_END).map_err(|error| error.to_string())?;
-    }
+    let mut check = BoardSizeCheck::new(true);
+    while !check.step(project, usize::MAX)? {}
     Ok(())
 }
 
-/// Open the next canonical array, shared by Save and the board size check.
-fn board_placements_header(project: &Project) -> &'static [u8] {
-    if project.board.assignments.is_empty() { b"  \"footprints\": [\n" } else { b"  \"assignments\": [\n" }
+/// Emit the selected header for folder saves and packed saves in one call. The board size check
+/// steps the same [`BoardHeaderSteps`] one unit at a time, so both count identical bytes.
+fn board_metadata_header(bytes: &mut impl Write, project: &Project, format: &str) -> Result<(), String> {
+    let mut header = BoardHeaderSteps::default();
+    while !header.step(bytes, project, format)? {}
+    Ok(())
 }
 
-/// Emit the same current header for folder saves, packed saves and board size preflight.
-/// Optional authored records are omitted when absent.
-fn board_header(bytes: &mut impl Write, project: &Project) -> Result<(), String> {
-    crate::board::zones::validate(project)?;
-    crate::board::arc::validate(project, &project.board.arcs)?;
-    crate::board::teardrop::validate(project)?;
+const HEADER_OPEN: u8 = 0;
+const HEADER_MATERIALS: u8 = 1;
+const HEADER_LAYERS: u8 = 2;
+const HEADER_STRATA: u8 = 3;
+const HEADER_GROUPS: u8 = 4;
+const HEADER_CLOSE: u8 = 5;
+const HEADER_DONE: u8 = 6;
+
+/// Resumable board metadata header. Zone, arc, teardrop, pad-stack and write-format checks ran in
+/// the preceding metered passes; optional records are omitted when absent. One step writes the
+/// format line and setup opener, one setup material, layer, stratum or layer group record (with
+/// the list delimiters that follow it), or the stackup thickness fields and setup closer. A board
+/// without a setup writes its whole header in the opening step.
+#[derive(Default)]
+struct BoardHeaderSteps {
+    phase: u8,
+    index: usize,
+}
+
+impl BoardHeaderSteps {
+    /// Exact steps for `project`'s header, computed from list lengths.
+    fn steps(project: &Project) -> usize {
+        project.board.setup.as_ref().map_or(1, |setup| {
+            let stackup = setup.stackup();
+            2usize
+                .saturating_add(setup.materials().len())
+                .saturating_add(setup.layers().len())
+                .saturating_add(stackup.strata.len())
+                .saturating_add(stackup.layer_groups.len())
+        })
+    }
+
+    /// Write the next record of the current list, unless this step already wrote one.
+    fn row<T: Serialize>(&mut self, bytes: &mut impl Write, items: &[T], wrote: &mut bool) -> Result<Option<bool>, String> {
+        if self.index >= items.len() {
+            return Ok(None);
+        }
+        if *wrote {
+            return Ok(Some(false));
+        }
+        record(bytes, &mut (self.index == 0), &items[self.index])?;
+        self.index += 1;
+        *wrote = true;
+        Ok(Some(true))
+    }
+
+    fn enter(&mut self, phase: u8) {
+        self.phase = phase;
+        self.index = 0;
+    }
+
+    /// Advance by one header unit. Returns true once the header is complete.
+    fn step(&mut self, bytes: &mut impl Write, project: &Project, format: &str) -> Result<bool, String> {
+        let io = |error: std::io::Error| error.to_string();
+        let board = &project.board;
+        let mut wrote = false;
+        loop {
+            if self.phase == HEADER_OPEN {
+                write!(bytes, "{{\n  \"format\": \"{format}\",\n").map_err(io)?;
+                let Some(setup) = &board.setup else {
+                    self.enter(HEADER_DONE);
+                    return Ok(true);
+                };
+                bytes.write_all(b"  \"setup\": {\n").map_err(io)?;
+                if setup.materials().is_empty() {
+                    bytes.write_all(b"    \"layers\": [\n").map_err(io)?;
+                    self.enter(HEADER_LAYERS);
+                } else {
+                    bytes.write_all(b"    \"materials\": [\n").map_err(io)?;
+                    self.enter(HEADER_MATERIALS);
+                }
+                return Ok(false);
+            }
+            let setup = board.setup.as_ref().ok_or("board setup changed during the header count")?;
+            let stackup = setup.stackup();
+            match self.phase {
+                HEADER_MATERIALS => match self.row(bytes, setup.materials(), &mut wrote)? {
+                    Some(true) => {}
+                    Some(false) => return Ok(false),
+                    None => {
+                        bytes.write_all(b"    ],\n    \"layers\": [\n").map_err(io)?;
+                        self.enter(HEADER_LAYERS);
+                    }
+                },
+                HEADER_LAYERS => match self.row(bytes, setup.layers(), &mut wrote)? {
+                    Some(true) => {}
+                    Some(false) => return Ok(false),
+                    None => {
+                        write!(bytes, "    ],\n    \"stackup\": {{\n      \"id\": \"{}\",\n      \"strata\": [\n", stackup.id).map_err(io)?;
+                        self.enter(HEADER_STRATA);
+                    }
+                },
+                HEADER_STRATA => match self.row(bytes, &stackup.strata, &mut wrote)? {
+                    Some(true) => {}
+                    Some(false) => return Ok(false),
+                    None => {
+                        bytes.write_all(b"      ]").map_err(io)?;
+                        if stackup.layer_groups.is_empty() {
+                            self.enter(HEADER_CLOSE);
+                        } else {
+                            bytes.write_all(b",\n      \"layer_groups\": [\n").map_err(io)?;
+                            self.enter(HEADER_GROUPS);
+                        }
+                    }
+                },
+                HEADER_GROUPS => match self.row(bytes, &stackup.layer_groups, &mut wrote)? {
+                    Some(true) => {}
+                    Some(false) => return Ok(false),
+                    None => {
+                        bytes.write_all(b"      ]").map_err(io)?;
+                        self.enter(HEADER_CLOSE);
+                    }
+                },
+                HEADER_CLOSE => {
+                    if wrote {
+                        return Ok(false);
+                    }
+                    for (field, value) in [
+                        ("finished_thickness_nm", stackup.finished_thickness_nm),
+                        ("finished_thickness_tolerance_nm", stackup.finished_thickness_tolerance_nm),
+                        ("declared_minimum_thickness_nm", stackup.declared_minimum_thickness_nm),
+                    ] {
+                        if let Some(value) = value {
+                            write!(bytes, ",\n      \"{field}\": {value}").map_err(io)?;
+                        }
+                    }
+                    bytes.write_all(b"\n    }\n  },\n").map_err(io)?;
+                    self.enter(HEADER_DONE);
+                    return Ok(true);
+                }
+                _ => return Err("invalid board header phase".into()),
+            }
+        }
+    }
+}
+
+/// Emit the optional board fields after accepted history and before the streamed arrays.
+fn board_metadata_tail(bytes: &mut impl Write, project: &Project) -> Result<(), String> {
     let board = &project.board;
-    write!(bytes, "{{\n  \"format\": \"{CURRENT_BOARD_FORMAT}\",\n").map_err(|error| error.to_string())?;
-    if let Some(setup) = &board.setup {
-        bytes.write_all(b"  \"setup\": {\n").map_err(|error| error.to_string())?;
-        if !setup.materials().is_empty() {
-            bytes.write_all(b"    \"materials\": [\n").map_err(|error| error.to_string())?;
-            let mut first = true;
-            for material in setup.materials() {
-                record(bytes, &mut first, material)?;
-            }
-            bytes.write_all(b"    ],\n").map_err(|error| error.to_string())?;
-        }
-        bytes.write_all(b"    \"layers\": [\n").map_err(|error| error.to_string())?;
-        let mut first = true;
-        for layer in setup.layers() {
-            record(bytes, &mut first, layer)?;
-        }
-        write!(bytes, "    ],\n    \"stackup\": {{\n      \"id\": \"{}\",\n      \"strata\": [\n", setup.stackup().id).map_err(|e| e.to_string())?;
-        first = true;
-        for stratum in &setup.stackup().strata {
-            record(bytes, &mut first, stratum)?;
-        }
-        bytes.write_all(b"      ]").map_err(|error| error.to_string())?;
-        let stackup = setup.stackup();
-        if !stackup.layer_groups.is_empty() {
-            bytes.write_all(b",\n      \"layer_groups\": [\n").map_err(|error| error.to_string())?;
-            let mut first = true;
-            for group in &stackup.layer_groups {
-                record(bytes, &mut first, group)?;
-            }
-            bytes.write_all(b"      ]").map_err(|error| error.to_string())?;
-        }
-        for (field, value) in [
-            ("finished_thickness_nm", stackup.finished_thickness_nm),
-            ("finished_thickness_tolerance_nm", stackup.finished_thickness_tolerance_nm),
-            ("declared_minimum_thickness_nm", stackup.declared_minimum_thickness_nm),
-        ] {
-            if let Some(value) = value {
-                write!(bytes, ",\n      \"{field}\": {value}").map_err(|e| e.to_string())?;
-            }
-        }
-        bytes.write_all(b"\n    }\n  },\n").map_err(|error| error.to_string())?;
-    }
-    if let Some(baseline) = &board.baseline {
-        let encoded = baseline.encode()?;
-        bytes.write_all(b"  \"baseline\": ").map_err(|error| error.to_string())?;
-        for (index, line) in encoded.split(|byte| *byte == b'\n').enumerate() {
-            if index != 0 {
-                bytes.write_all(b"\n  ").map_err(|error| error.to_string())?;
-            }
-            bytes.write_all(line).map_err(|error| error.to_string())?;
-        }
-        bytes.write_all(b",\n").map_err(|error| error.to_string())?;
-    }
     if let Some(rules) = &board.rules {
         rules.validate()?;
         writeln!(bytes, "  \"rules\": {},", serde_json::to_string(rules).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
@@ -2838,7 +3673,6 @@ fn board_header(bytes: &mut impl Write, project: &Project) -> Result<(), String>
         writeln!(bytes, "  \"placement_origin\": {},", serde_json::to_string(origin).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     }
     if !board.assembly_profiles.is_empty() {
-        project.assembly_profiles.validate(&board.assembly_profiles)?;
         writeln!(bytes, "  \"assembly_profiles\": {},", json(&board.assembly_profiles)?).map_err(|e| e.to_string())?;
     }
     if let Some(settings) = &board.silkscreen {
@@ -2847,55 +3681,396 @@ fn board_header(bytes: &mut impl Write, project: &Project) -> Result<(), String>
     if let Some(outline) = &board.outline {
         writeln!(bytes, "  \"outline\": {},", serde_json::to_string(outline).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     }
-    if let Some(graphics) = &board.drawings {
-        bytes.write_all(b"  \"graphics\": {\n    \"layers\": [\n").map_err(|error| error.to_string())?;
-        let mut first = true;
-        for layer in &graphics.layers {
-            record(bytes, &mut first, layer)?;
-        }
-        bytes.write_all(b"    ],\n    \"items\": [\n").map_err(|error| error.to_string())?;
-        first = true;
-        for item in &graphics.items {
-            record(bytes, &mut first, item)?;
-        }
-        bytes.write_all(b"    ]\n  },\n").map_err(|error| error.to_string())?;
-    }
-    if !board.zones.is_empty() {
-        bytes.write_all(b"  \"zones\": [\n").map_err(|error| error.to_string())?;
-        let mut first = true;
-        for zone in &board.zones {
-            record(bytes, &mut first, zone)?;
-        }
-        bytes.write_all(b"  ],\n").map_err(|error| error.to_string())?;
-    }
-    if !board.arcs.is_empty() {
-        bytes.write_all(b"  \"arcs\": [\n").map_err(|error| error.to_string())?;
-        let mut first = true;
-        for arc in &board.arcs {
-            record(bytes, &mut first, arc)?;
-        }
-        bytes.write_all(b"  ],\n").map_err(|error| error.to_string())?;
-    }
-    if !board.teardrops.is_empty() {
-        bytes.write_all(b"  \"teardrops\": [\n").map_err(|error| error.to_string())?;
-        let mut first = true;
-        for intent in &board.teardrops {
-            record(bytes, &mut first, intent)?;
-        }
-        bytes.write_all(b"  ],\n").map_err(|error| error.to_string())?;
-    }
     Ok(())
 }
 
+/// Check zone, arc, teardrop, pad-stack and write-format facts before the header without visiting
+/// all board records in one encoder step.
+#[derive(Default)]
+struct BoardChecks {
+    phase: u8,
+    index: usize,
+    zones: crate::board::zones::ZoneValidation,
+    keepouts: crate::board::zones::PourKeepoutSteps,
+    copper_ids: BTreeSet<uuid::Uuid>,
+    teardrop_sites: BTreeSet<(uuid::Uuid, uuid::Uuid)>,
+    /// The board size check validated every zone in bounded edge batches already.
+    skip_zone_rows: bool,
+    /// The caller already validated and derived every teardrop intent.
+    skip_teardrops: bool,
+    copper_order: Option<Vec<uuid::Uuid>>,
+    definition_cursor: Option<crate::board::definition::Key>,
+    padstack_definitions: BTreeSet<crate::board::definition::Key>,
+    placement_format: BoardPlacementFormat,
+}
+
+/// Board write features gathered one footprint at a time by the incremental validator.
+#[derive(Clone, Copy, Default)]
+struct BoardPlacementFormat {
+    has_board_only: bool,
+    has_pad_overrides: bool,
+    /// Whether a board-local pad override carries separate paste openings (board format 67).
+    has_windowed_overrides: bool,
+}
+
+impl BoardPlacementFormat {
+    /// Record the placement fields that require a newer board header.
+    fn observe(&mut self, footprint: &Footprint) {
+        self.has_board_only |= footprint.board_reference.is_some();
+        self.has_pad_overrides |= !footprint.pad_overrides.is_empty();
+        self.has_windowed_overrides |= footprint.pad_overrides.values().any(crate::board::definition::RectPad::has_paste_openings);
+    }
+}
+
+/// Select the native writer's generation, newest first, so a board without the records a
+/// header needs keeps its earlier format and bytes. A windowed pad override needs the newest
+/// header, so placement facts are always read; metered writers supply them from their existing
+/// footprint pass.
+fn board_write_format(board: &Board, placement_format: impl FnOnce() -> BoardPlacementFormat) -> &'static str {
+    let placements = placement_format();
+    if placements.has_windowed_overrides {
+        WINDOWED_PASTE_BOARD_FORMAT
+    } else if !board.local_nets.is_empty() {
+        LOCAL_NETS_BOARD_FORMAT
+    } else if board.drawings.as_ref().is_some_and(|graphics| graphics.items.iter().any(|drawing| drawing.text.is_some())) {
+        BOARD_TEXT_FORMAT
+    } else if !board.pour_keepouts.is_empty() {
+        POUR_KEEPOUT_BOARD_FORMAT
+    } else if board.zones.iter().any(|zone| !zone.holes.is_empty()) {
+        ZONE_HOLES_BOARD_FORMAT
+    } else if board.drawings.as_ref().is_some_and(|graphics| graphics.items.iter().any(|item| item.filled)) {
+        FILLED_DRAWING_BOARD_FORMAT
+    } else if placements.has_board_only {
+        BOARD_ONLY_FORMAT
+    } else if board.pad_override_format || placements.has_pad_overrides {
+        PAD_OVERRIDE_BOARD_FORMAT
+    } else {
+        CURRENT_BOARD_FORMAT
+    }
+}
+
+impl BoardChecks {
+    /// Whether the arc or teardrop checks need the board's copper identities.
+    fn needs_copper_ids(&self, board: &crate::board::Board) -> bool {
+        !board.arcs.is_empty() || (!self.skip_teardrops && !board.teardrops.is_empty())
+    }
+
+    /// Lower bound on this pass's steps from list lengths alone. The identity-set release counts
+    /// one step here and takes one more per collected identity and teardrop site; when any pinned
+    /// definition carries pad stacks, the closing pad-stack set release adds one step per such
+    /// definition plus its end step.
+    fn steps_lower_bound(&self, project: &Project) -> usize {
+        let board = &project.board;
+        let zones = if self.skip_zone_rows { 0 } else { board.zones.len() };
+        let definitions = board.definitions.len();
+        let footprints = board.footprints().len();
+        if !self.needs_copper_ids(board) {
+            return 4usize.saturating_add(zones).saturating_add(definitions).saturating_add(footprints);
+        }
+        let teardrops = if self.skip_teardrops { 0 } else { board.teardrops.len() };
+        9usize
+            .saturating_add(zones)
+            .saturating_add(board.tracks.len())
+            .saturating_add(board.vias.len())
+            .saturating_add(board.arcs.len())
+            .saturating_add(teardrops)
+            .saturating_add(definitions)
+            .saturating_add(footprints)
+    }
+
+    /// Check one pour-keepout edge batch or topology, check one board row, or release one membership entry.
+    fn step(&mut self, project: &Project) -> Result<bool, String> {
+        let board = &project.board;
+        match self.phase {
+            0 => {
+                self.zones.check_count(project)?;
+                if !self.keepouts.step(project)? {
+                    return Ok(false);
+                }
+                self.copper_order = board.setup.as_ref().map(crate::board::padstack::copper_order);
+                self.advance();
+            }
+            1 => {
+                if let Some(zone) = board.zones.get(self.index).filter(|_| !self.skip_zone_rows) {
+                    self.zones.row(project, zone)?;
+                    self.index += 1;
+                } else {
+                    if board.arcs.len() > crate::board::arc::MAX_ARCS {
+                        return Err(format!("a board can hold at most {} circular arcs", crate::board::arc::MAX_ARCS));
+                    }
+                    self.advance();
+                    if !self.needs_copper_ids(board) {
+                        // Only arc and teardrop checks use copper identities; do not spend one
+                        // encoder record per track and via collecting none.
+                        self.phase = 7;
+                    }
+                }
+            }
+            2 => {
+                if let Some(track) = board.tracks.get(self.index) {
+                    if self.needs_copper_ids(board) {
+                        self.copper_ids.insert(track.id);
+                    }
+                    self.index += 1;
+                } else {
+                    self.advance();
+                }
+            }
+            3 => {
+                if let Some(via) = board.vias.get(self.index) {
+                    if self.needs_copper_ids(board) {
+                        self.copper_ids.insert(via.id);
+                    }
+                    self.index += 1;
+                } else {
+                    self.advance();
+                }
+            }
+            4 => {
+                if let Some(arc) = board.arcs.get(self.index) {
+                    crate::board::arc::validate_row(project, arc, &mut self.copper_ids)?;
+                    self.index += 1;
+                } else {
+                    self.advance();
+                }
+            }
+            5 => {
+                if let Some(intent) = board.teardrops.get(self.index).filter(|_| !self.skip_teardrops) {
+                    if self.index == 0 {
+                        if board.teardrops.len() > crate::board::teardrop::edit::MAX_INTENTS {
+                            return Err("too many or non-unique teardrop identities".into());
+                        }
+                        if !board.arcs.is_empty() {
+                            return Err("teardrop checking does not support boards with circular copper arcs".into());
+                        }
+                    } else if board.teardrops.get(self.index - 1).is_none_or(|previous| previous.id >= intent.id) {
+                        return Err("too many or non-unique teardrop identities".into());
+                    }
+                    let view = project.board_target().and_then(|target| project.board_view(target)).ok_or("teardrops require a physical board")?;
+                    if view.setup().is_none() {
+                        return Err("teardrops require a copper board setup".into());
+                    }
+                    if self.copper_ids.contains(&intent.id) || !self.teardrop_sites.insert((intent.via, intent.track)) {
+                        return Err("duplicate teardrop attachment or copper identity".into());
+                    }
+                    intent.on(view.target).derive(view).map_err(|error| format!("invalid teardrop {}: {error:?}", intent.id))?;
+                    self.index += 1;
+                } else {
+                    self.advance();
+                }
+            }
+            6 => {
+                if self.copper_ids.pop_first().is_none() && self.teardrop_sites.pop_first().is_none() {
+                    self.advance();
+                }
+            }
+            7 => {
+                let next = self.definition_cursor.as_ref().map_or_else(
+                    || board.definitions.first_key_value(),
+                    |key| board.definitions.range((std::ops::Bound::Excluded(key), std::ops::Bound::Unbounded)).next(),
+                );
+                if let Some((key, definition)) = next {
+                    if definition.has_padstacks() {
+                        self.padstack_definitions.insert(key.clone());
+                    }
+                    self.definition_cursor = Some(key.clone());
+                } else {
+                    self.definition_cursor = None;
+                    self.advance();
+                }
+            }
+            8 => {
+                if let Some(footprint) = board.footprints().get(self.index) {
+                    let has_padstacks =
+                        !self.padstack_definitions.is_empty() && footprint.key().is_some_and(|key| self.padstack_definitions.contains(&key));
+                    crate::board::padstack::validate_footprint(board, footprint, self.copper_order.as_deref(), has_padstacks)?;
+                    crate::board::footprint_rule_area::validate_placement(board, footprint, self.copper_order.as_deref().unwrap_or_default())?;
+                    self.placement_format.observe(footprint);
+                    self.index += 1;
+                } else if self.padstack_definitions.is_empty() {
+                    return Ok(true);
+                } else {
+                    self.advance();
+                }
+            }
+            9 => {
+                if self.padstack_definitions.pop_first().is_none() {
+                    return Ok(true);
+                }
+            }
+            _ => return Err("Unexpected board check phase.".into()),
+        }
+        Ok(false)
+    }
+
+    fn advance(&mut self) {
+        self.phase += 1;
+        self.index = 0;
+    }
+}
+
+/// The native drawing and copper arrays are used both by Save and by the board byte meter.
+#[derive(Default)]
+struct BoardRows {
+    phase: u8,
+    index: usize,
+    test_point_pad: Option<String>,
+    wrote_test_point: bool,
+}
+
+impl BoardRows {
+    /// Lower bound on this pass's steps from list lengths alone: one per graphics layer and item,
+    /// zone, pour keepout, arc, teardrop, track, footprint, via and local-net row plus the delimiters. Each
+    /// test-point mark on a footprint pad adds one more step, found only while stepping.
+    fn steps_lower_bound(board: &crate::board::Board) -> usize {
+        let list = |len: usize| if len == 0 { 1 } else { len.saturating_add(2) };
+        let graphics = board.drawings.as_ref().map_or(0, |graphics| graphics.layers.len().saturating_add(graphics.items.len()).saturating_add(2));
+        1usize
+            .saturating_add(graphics)
+            .saturating_add(list(board.zones.len()))
+            .saturating_add(list(board.pour_keepouts.len()))
+            .saturating_add(list(board.arcs.len()))
+            .saturating_add(list(board.teardrops.len()))
+            .saturating_add(list(board.tracks.len()))
+            .saturating_add(list(board.vias.len()))
+            .saturating_add(board.footprints().len().saturating_add(1))
+            .saturating_add(board.vias.len().saturating_add(1))
+            .saturating_add(list(board.local_nets.rows().len()))
+            .saturating_add(1)
+    }
+
+    /// Advance by a single item or delimiter, maintaining the original field order.
+    fn step(&mut self, bytes: &mut impl Write, board: &crate::board::Board) -> Result<bool, String> {
+        match self.phase {
+            0 => {
+                if board.drawings.is_some() {
+                    bytes.write_all(b"  \"graphics\": {\n    \"layers\": [\n").map_err(|error| error.to_string())?;
+                    self.phase = 1;
+                } else {
+                    self.phase = 3;
+                }
+            }
+            1 => {
+                let graphics = board.drawings.as_ref().ok_or("Missing board graphics during encoding.")?;
+                if self.row(bytes, &graphics.layers)? {
+                    bytes.write_all(b"    ],\n    \"items\": [\n").map_err(|error| error.to_string())?;
+                    self.advance();
+                }
+            }
+            2 => {
+                let graphics = board.drawings.as_ref().ok_or("Missing board graphics during encoding.")?;
+                if self.row(bytes, &graphics.items)? {
+                    bytes.write_all(b"    ]\n  },\n").map_err(|error| error.to_string())?;
+                    self.advance();
+                }
+            }
+            3 => self.optional_rows(bytes, b"  \"zones\": [\n", &board.zones)?,
+            4 => self.optional_rows(bytes, b"  \"arcs\": [\n", &board.arcs)?,
+            5 => self.optional_rows(bytes, b"  \"teardrops\": [\n", &board.teardrops)?,
+            6 => self.optional_rows(bytes, b"  \"tracks\": [\n", &board.tracks)?,
+            7 => self.optional_rows(bytes, b"  \"vias\": [\n", &board.vias)?,
+            8 => {
+                use std::ops::Bound::{Excluded, Unbounded};
+                if let Some(footprint) = board.footprints().get(self.index) {
+                    let after = self.test_point_pad.as_deref().map_or(Unbounded, Excluded);
+                    if let Some((pad, &flags)) = footprint.test_points.range::<str, _>((after, Unbounded)).next() {
+                        self.test_point(bytes, crate::board::test_points::Record::pad(footprint.id, pad.clone(), flags))?;
+                        self.test_point_pad = Some(pad.clone());
+                    } else {
+                        self.index += 1;
+                        self.test_point_pad = None;
+                    }
+                } else {
+                    self.advance();
+                }
+            }
+            9 => {
+                if let Some(via) = board.vias.get(self.index) {
+                    if !via.test_points.is_empty() {
+                        self.test_point(bytes, crate::board::test_points::Record::via(via.id, via.test_points))?;
+                    }
+                    self.index += 1;
+                } else {
+                    if self.wrote_test_point {
+                        bytes.write_all(b"  ],\n").map_err(|error| error.to_string())?;
+                    }
+                    self.advance();
+                }
+            }
+            10 => self.optional_rows(bytes, b"  \"pour_keepouts\": [\n", &board.pour_keepouts)?,
+            11 => self.optional_rows(bytes, b"  \"local_nets\": [\n", board.local_nets.rows())?,
+            12 => {
+                let open: &[u8] = if board.assignments.is_empty() { b"  \"footprints\": [\n" } else { b"  \"assignments\": [\n" };
+                bytes.write_all(open).map_err(|error| error.to_string())?;
+                return Ok(true);
+            }
+            _ => return Err("Unexpected board array phase.".into()),
+        }
+        Ok(false)
+    }
+
+    /// Open the optional array only at the first mark; even unmarked placements are visited one per step.
+    fn test_point(&mut self, bytes: &mut impl Write, mark: crate::board::test_points::Record) -> Result<(), String> {
+        let mut first = !self.wrote_test_point;
+        if first {
+            bytes.write_all(b"  \"test_points\": [\n").map_err(|error| error.to_string())?;
+        }
+        record(bytes, &mut first, &mark)?;
+        self.wrote_test_point = true;
+        Ok(())
+    }
+
+    /// A row in an always-present list; report when its closing delimiter is next.
+    fn row<T: Serialize>(&mut self, bytes: &mut impl Write, values: &[T]) -> Result<bool, String> {
+        let Some(row) = values.get(self.index) else { return Ok(true) };
+        record(bytes, &mut (self.index == 0), row)?;
+        self.index += 1;
+        Ok(false)
+    }
+
+    /// An optional list adds its native opening delimiter before doing any item work.
+    fn optional_rows<T: Serialize>(&mut self, bytes: &mut impl Write, prefix: &[u8], values: &[T]) -> Result<(), String> {
+        if values.is_empty() {
+            self.advance();
+        } else if self.index == 0 {
+            bytes.write_all(prefix).map_err(|error| error.to_string())?;
+            self.index = 1;
+        } else if let Some(row) = values.get(self.index - 1) {
+            record(bytes, &mut (self.index == 1), row)?;
+            self.index += 1;
+        } else {
+            bytes.write_all(b"  ],\n").map_err(|error| error.to_string())?;
+            self.advance();
+        }
+        Ok(())
+    }
+
+    fn advance(&mut self) {
+        self.phase += 1;
+        self.index = 0;
+    }
+}
+
+const RECORD_INDENT: &[u8] = b"    ";
+const RECORD_END: &[u8] = b"\n";
+const RECORD_SEPARATOR: &[u8] = b"\n    ,\n";
+
 /// Keep commas on their own lines so adding a record never rewrites the previous record.
-fn record(bytes: &mut impl Write, first: &mut bool, value: &impl Serialize) -> Result<(), String> {
+fn start_record(bytes: &mut impl Write, first: &mut bool) -> Result<(), String> {
     if !*first {
-        bytes.write_all(b"\n    ,\n").map_err(|error| error.to_string())?;
+        bytes.write_all(RECORD_SEPARATOR).map_err(|error| error.to_string())?;
     }
     *first = false;
-    bytes.write_all(b"    ").map_err(|error| error.to_string())?;
+    bytes.write_all(RECORD_INDENT).map_err(|error| error.to_string())
+}
+
+/// Emit one compact native row between the standard indentation and newline.
+fn record(bytes: &mut impl Write, first: &mut bool, value: &impl Serialize) -> Result<(), String> {
+    #[cfg(test)]
+    BOARD_RECORD_WRITES.with(|count| count.set(count.get().saturating_add(1)));
+    start_record(bytes, first)?;
     serde_json::to_writer(&mut *bytes, value).map_err(|e| e.to_string())?;
-    bytes.write_all(b"\n").map_err(|error| error.to_string())
+    bytes.write_all(RECORD_END).map_err(|error| error.to_string())
 }
 
 /// Serialize a small header field without introducing unstable object ordering.
@@ -2923,14 +4098,6 @@ fn saved_document(bytes: &mut Vec<u8>, definition: &crate::schematic::SymbolDefi
     Ok(())
 }
 
-/// Write the bounded sheet header and return its first incremental record phase. Flat
-/// sheets retain version 1 and bypass hierarchy lists; named anchors add a bounded phase
-/// before those lists in version 3. Explicit field appearance uses version 4, net-name
-/// appearance version 5, mirrored placements version 6, and live generated contact-leg
-/// provenance version 7; wire-end intent uses version 8. Paper uses version 9, a superset of 8
-/// whose generated-leg and wire-end arrays are optional. Every sheet with paper is version 9;
-/// only a sheet decoded from an older version and not yet adopted keeps its earlier version.
-/// Versions 4 through 9 retain all three hierarchy/named arrays, including when empty.
 /// Write a nonempty parameter list as a top-level field, one parameter per line so a changed
 /// value changes one line. An empty list writes nothing.
 fn write_parameters(bytes: &mut Vec<u8>, parameters: &crate::parameters::Parameters) -> Result<(), String> {
@@ -2946,9 +4113,9 @@ fn write_parameters(bytes: &mut Vec<u8>, parameters: &crate::parameters::Paramet
     Ok(())
 }
 
-/// Begin a sheet in the current format, retaining any authored paper and its parameters.
-fn sheet_header(bytes: &mut Vec<u8>, sheet: &crate::sheets::SchematicSheet) -> Result<(), String> {
-    let format = if sheet.labels.iter().any(|label| label.parent_pin.is_some()) { SHEET_PIN_FORMAT } else { CURRENT_SHEET_FORMAT };
+/// Begin a sheet in the selected format, retaining any authored paper and its parameters.
+/// Bus labels use the existing `net_labels` array.
+fn sheet_header(bytes: &mut Vec<u8>, sheet: &crate::sheets::SchematicSheet, format: &str) -> Result<(), String> {
     write!(bytes, "{{\n  \"format\": \"{format}\",\n  \"id\": \"{}\",\n", sheet.sheet_id).map_err(|e| e.to_string())?;
     if let Some(page) = sheet.page {
         writeln!(bytes, "  \"page\": {},", json(&page.record())?).map_err(|e| e.to_string())?;
@@ -2958,4 +4125,742 @@ fn sheet_header(bytes: &mut Vec<u8>, sheet: &crate::sheets::SchematicSheet) -> R
     }
     bytes.extend_from_slice(b"  \"net_labels\": [\n");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DocumentsEncoder;
+    use crate::{Session, board::update::INITIALIZE_BASELINE};
+    use serde_json::json;
+
+    /// The first embedded write counts against the board limit before phase 34 finishes.
+    #[test]
+    fn incomplete_baseline_step_checks_board_document_size() {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        session.apply(INITIALIZE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
+        let snapshot = session.snapshot().unwrap();
+        assert!(snapshot.board.baseline.is_some());
+
+        let at_baseline = || {
+            let mut encoder = DocumentsEncoder::new(snapshot.clone());
+            for _ in 0..128 {
+                assert!(encoder.step(1).unwrap().is_none());
+                if encoder.phase == 34 {
+                    break;
+                }
+            }
+            assert_eq!(encoder.phase, 34);
+            encoder
+        };
+        let mut reference = at_baseline();
+        let mut fits = at_baseline();
+        let mut too_large = at_baseline();
+        let board_header_len = reference.bytes.len();
+        let checked = (0..32).any(|_| {
+            assert!(reference.step(1).unwrap().is_none());
+            assert_eq!(reference.phase, 34, "the baseline must still be incomplete");
+            let written = reference.bytes.len();
+            assert!(fits.step_records(1, written).unwrap().is_none());
+            assert_eq!(fits.bytes, reference.bytes);
+            if written == board_header_len {
+                assert!(too_large.step_records(1, written).unwrap().is_none());
+                return false;
+            }
+            assert_eq!(too_large.step_records(1, written - 1).unwrap_err(), "encoded document exceeds its size limit");
+            assert!(too_large.size_limit_exceeded);
+            assert_eq!(too_large.phase, 34);
+            true
+        });
+        assert!(checked, "the empty baseline must start emitting within the step bound");
+    }
+
+    use super::{BoardHeaderSteps, BoardSizeCheck, HEADER_GROUPS, SIZE_BASELINE, SIZE_HEADER, baseline_steps_lower_bound, take_board_record_writes};
+    use super::{ENTRY_POINT, Point, Project, board_metadata_header, check_board_document_size, encode_documents, project_board_path};
+    use crate::board::track::tests::{copper_layers, routed_fixture, view};
+    use crate::board::update::{Baseline, FORMAT as BASELINE_FORMAT, NetState, PartInstanceState, SourceCapture, TerminalKey};
+    use crate::board::zones::{
+        ADD_ZONE, MAX_POINTS, MAX_ZONES, ZONE_VALIDATION_EDGES_PER_UNIT, ZoneValidationSteps, take_zone_edges_stepped, validate as validate_zones,
+    };
+    use std::{collections::BTreeMap, sync::Arc};
+    use uuid::Uuid;
+
+    /// Assert one budget-1 poll: `completed` counts the steps taken, and `total` is a monotonic
+    /// lower bound that never exceeds the finished total.
+    fn assert_progress(progress: (usize, usize), steps: usize, previous_total: &mut usize, final_total: usize) {
+        let (completed, total) = progress;
+        assert_eq!(completed, steps);
+        assert!(completed <= total, "{completed} > {total}");
+        assert!(total >= *previous_total, "total fell from {previous_total} to {total}");
+        assert!(total <= final_total, "{total} > {final_total}");
+        *previous_total = total;
+    }
+
+    /// Polling [`BoardSizeCheck::progress`] across every step of a large baseline, including the
+    /// very first poll, starts from a lower bound computed from list lengths alone and refines it
+    /// as the baseline is stepped, keeping `(completed, total)` monotonic and exact at completion.
+    #[test]
+    fn board_size_check_progress_caches_baseline_total_across_polls() {
+        const COMPONENT_COUNT: usize = 512;
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board": true})).unwrap();
+        let mut project = (*session.snapshot().unwrap()).clone();
+        let target = project.boards().next().unwrap().target;
+
+        let mut components = BTreeMap::new();
+        for id in 1..=(COMPONENT_COUNT as u64) {
+            components.insert(
+                id,
+                PartInstanceState {
+                    library: "starter".into(),
+                    definition: "resistor".into(),
+                    revision: 1,
+                    reference: format!("R{id}"),
+                    value: "10k".into(),
+                    primary_quantity: None,
+                    terminals: vec!["1".into(), "2".into()],
+                    package: None,
+                },
+            );
+        }
+        let mut nets = Vec::with_capacity(COMPONENT_COUNT + 1);
+        nets.push(NetState {
+            display_name: None,
+            terminals: (1..=(COMPONENT_COUNT as u64)).map(|component| TerminalKey { component, terminal: "1".into() }).collect(),
+            names: vec!["WIDE_BUS".into()],
+            origin: None,
+        });
+        for id in 1..=(COMPONENT_COUNT as u64) {
+            nets.push(NetState {
+                display_name: None,
+                terminals: vec![TerminalKey { component: id, terminal: "2".into() }],
+                names: vec![format!("NET_{id}")],
+                origin: None,
+            });
+        }
+        let baseline = Baseline {
+            format: BASELINE_FORMAT.into(),
+            project: target.project,
+            board: target.board,
+            source: SourceCapture { capture_id: Uuid::from_u128(1), content_digest: "0".repeat(64) },
+            components,
+            nets,
+        };
+        let baseline_floor = baseline_steps_lower_bound(&baseline);
+        assert_eq!(baseline_floor, 8 + 2 * COMPONENT_COUNT + 13 * (COMPONENT_COUNT + 1));
+        Arc::make_mut(&mut project.board).baseline = Some(Arc::new(baseline));
+        let saved_documents = encode_documents(Arc::new(project.clone())).unwrap();
+        let saved_board_len = saved_documents[&project_board_path(&saved_documents[ENTRY_POINT]).unwrap().unwrap()].len();
+        check_board_document_size(&project).unwrap();
+
+        let mut whole = BoardSizeCheck::new(true);
+        assert!(whole.step(&project, usize::MAX).unwrap());
+        let (final_total, _) = whole.progress(&project);
+        assert_eq!(whole.progress(&project), (final_total, final_total));
+        assert_eq!(whole.byte_count(), saved_board_len);
+
+        let mut check = BoardSizeCheck::new(true);
+        let (completed, initial_total) = check.progress(&project);
+        assert_eq!(completed, 0);
+        assert!(initial_total >= baseline_floor);
+        assert!(initial_total <= final_total);
+
+        let mut previous_total = initial_total;
+        let mut steps = 0usize;
+        let mut baseline_steps = 0usize;
+        loop {
+            let in_baseline = check.phase == SIZE_BASELINE;
+            let done = check.step(&project, 1).unwrap();
+            baseline_steps += usize::from(in_baseline);
+            if done {
+                break;
+            }
+            steps += 1;
+            assert_progress(check.progress(&project), steps, &mut previous_total, final_total);
+        }
+        assert_eq!(check.progress(&project), (final_total, final_total));
+        assert_eq!(steps, final_total);
+        assert!(baseline_steps >= baseline_floor);
+        assert_eq!(check.byte_count(), saved_board_len);
+    }
+
+    /// Both marks count toward the same native byte limit even when checked a unit at a time.
+    #[test]
+    fn board_size_check_counts_test_points_in_save_order() {
+        let mut session = routed_fixture();
+        session
+            .apply(
+                crate::ADD_VIA,
+                &json!({"at":{"x_nm":0,"y_nm":20_000_000},"via_diameter_nm":600_000,"via_drill_nm":300_000,
+                    "expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let board = view(&session).target.board;
+        let pad = json!({"kind":"pad","footprint":view(&session).footprints().next().unwrap().id,"pad":"1"});
+        let via = json!({"kind":"via","via":view(&session).vias()[0].id});
+        for target in [pad, via] {
+            session
+                .apply(
+                    crate::board::test_points::SET_TEST_POINT,
+                    &json!({"board":board,"target":target,"purpose":"assembly","sides":"top","expected_revision":session.revision()}),
+                )
+                .unwrap();
+        }
+        let project = session.snapshot().unwrap();
+        let documents = encode_documents(project.clone()).unwrap();
+        let saved = &documents[&project_board_path(&documents[ENTRY_POINT]).unwrap().unwrap()];
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(saved).unwrap()["test_points"].as_array().unwrap().len(), 2);
+        let mut check = BoardSizeCheck::new(true);
+        let (_, initial_total) = check.progress(&project);
+        loop {
+            take_board_record_writes();
+            let done = check.step(&project, 1).unwrap();
+            assert!(take_board_record_writes() <= 1);
+            if done {
+                break;
+            }
+        }
+        let (completed, total) = check.progress(&project);
+        assert_eq!(completed, total);
+        // The pad mark is found only while stepping; the via mark rides on the via's own unit.
+        if project.board.baseline.is_none() {
+            assert_eq!(total, initial_total + 1);
+        } else {
+            assert!(total > initial_total);
+        }
+        assert_eq!(check.byte_count(), saved.len());
+    }
+
+    /// The rows estimate counts the local-net list, so writing it does not grow the progress total:
+    /// a board without test-point marks takes exactly the estimated steps, with and without rows.
+    #[test]
+    fn board_rows_estimate_counts_local_net_rows() {
+        use super::BoardRows;
+        use crate::board::local_nets::{LocalNets, Row};
+
+        /// Write the rows into a scratch buffer and count every step, the last one included.
+        fn steps(board: &crate::board::Board) -> usize {
+            let mut rows = BoardRows::default();
+            let mut sink = Vec::<u8>::new();
+            let mut count = 1usize;
+            while !rows.step(&mut sink, board).unwrap() {
+                count += 1;
+            }
+            count
+        }
+
+        let plain = routed_fixture().snapshot().unwrap();
+        let mut named = (*plain).clone();
+        let rows = vec![Row::Net { id: 1, name: "LOCAL_A".into() }, Row::Net { id: 2, name: "LOCAL_B".into() }];
+        let nets = LocalNets::from_rows(rows, &named.board).unwrap();
+        Arc::make_mut(&mut named.board).local_nets = Arc::new(nets);
+        assert_eq!(named.board.local_nets.rows().len(), 2);
+        assert_eq!(steps(&plain.board), BoardRows::steps_lower_bound(&plain.board));
+        assert_eq!(steps(&named.board), BoardRows::steps_lower_bound(&named.board));
+        // An empty list is one step; two rows are an opening, two rows and a closing step.
+        assert_eq!(BoardRows::steps_lower_bound(&named.board), BoardRows::steps_lower_bound(&plain.board) + 3);
+    }
+
+    /// Build a strictly convex `count`-vertex polygon in nanometres for zone validation tests.
+    fn regular_polygon(count: usize, offset_x_nm: i64) -> Vec<Point> {
+        const RADIUS_NM: f64 = 5_000_000.0;
+        (0..count)
+            .map(|index| {
+                let angle = 2.0 * std::f64::consts::PI * (index as f64) / (count as f64);
+                Point { x_nm: offset_x_nm + (RADIUS_NM * angle.cos()).round() as i64, y_nm: (RADIUS_NM * angle.sin()).round() as i64 }
+            })
+            .collect()
+    }
+
+    /// Step `BoardSizeCheck` one unit at a time until it returns an error, asserting every
+    /// intermediate step stays within the per-unit zone-edge budget.
+    fn drain_budget_one_error(project: &Project) -> String {
+        let mut check = BoardSizeCheck::new(true);
+        let limit = check.progress(project).1.saturating_add(4);
+        let _ = take_zone_edges_stepped();
+        for _ in 0..=limit {
+            match check.step(project, 1) {
+                Ok(true) => panic!("expected zone validation error, but BoardSizeCheck completed"),
+                Ok(false) => {
+                    assert!(take_zone_edges_stepped() <= ZONE_VALIDATION_EDGES_PER_UNIT);
+                }
+                Err(error) => return error,
+            }
+        }
+        panic!("BoardSizeCheck did not terminate");
+    }
+
+    /// A board at the maximum total-vertex budget (32 zones x 256 vertices = 8,192 points)
+    /// validates zones in bounded edge batches, cancels cleanly mid-validation, matches saved
+    /// board bytes, and preserves exact limit, duplicate-ID, option, and outline errors.
+    #[test]
+    fn board_size_check_validates_zones_in_bounded_cancellable_batches() {
+        const ZONES: usize = 32;
+        let mut session = routed_fixture();
+        let board = view(&session).target.board;
+        let copper_layer = copper_layers(&session)[0];
+        let nets = session.project().unwrap().inspect_net_registry().unwrap();
+        let square = [
+            Point { x_nm: 0, y_nm: 0 },
+            Point { x_nm: 10_000_000, y_nm: 0 },
+            Point { x_nm: 10_000_000, y_nm: 10_000_000 },
+            Point { x_nm: 0, y_nm: 10_000_000 },
+        ];
+        session
+            .apply(
+                ADD_ZONE,
+                &json!({
+                    "board": board,
+                    "layer": copper_layer,
+                    "target": { "kind": "derived", "anchor": nets["nets"][0]["anchor"] },
+                    "points": square,
+                    "expected_revision": session.revision(),
+                }),
+            )
+            .unwrap();
+
+        let mut base = session.project().unwrap().clone();
+        let template = base.board.zones[0].clone();
+        Arc::make_mut(&mut base.board).zones = (0..ZONES)
+            .map(|index| {
+                let mut zone = template.clone();
+                zone.id = Uuid::from_u128(0x70_0000 + index as u128);
+                zone.points = regular_polygon(MAX_POINTS, (index as i64) * 12_000_000);
+                zone
+            })
+            .collect();
+        let project = Arc::new(base);
+
+        let expected_zone_units = ZONES * MAX_POINTS.div_ceil(ZONE_VALIDATION_EDGES_PER_UNIT);
+        assert_eq!(ZoneValidationSteps::total(&project), expected_zone_units);
+
+        let documents = encode_documents(project.clone()).unwrap();
+        let saved_board = documents[&project_board_path(&documents[ENTRY_POINT]).unwrap().unwrap()].len();
+        let mut whole = BoardSizeCheck::new(true);
+        assert!(whole.step(&project, usize::MAX).unwrap());
+        assert_eq!(whole.byte_count(), saved_board);
+        let (whole_completed, total) = whole.progress(&project);
+        assert_eq!(whole_completed, total);
+
+        // Budget-0 does no work; budget-1 validates at most ZONE_VALIDATION_EDGES_PER_UNIT edges
+        // per step and counts the exact saved board bytes.
+        let mut single = BoardSizeCheck::new(true);
+        let _ = take_zone_edges_stepped();
+        assert!(!single.step(&project, 0).unwrap());
+        assert_eq!(take_zone_edges_stepped(), 0);
+        let (completed, initial_total) = single.progress(&project);
+        assert_eq!(completed, 0);
+        assert!(initial_total <= total);
+
+        let mut steps = 0usize;
+        let mut previous_total = initial_total;
+        let mut total_zone_edges = 0usize;
+        while !single.step(&project, 1).unwrap() {
+            let edges = take_zone_edges_stepped();
+            assert!(edges <= ZONE_VALIDATION_EDGES_PER_UNIT);
+            steps += 1;
+            if steps <= expected_zone_units {
+                assert!(edges > 0);
+            } else {
+                assert_eq!(edges, 0);
+            }
+            total_zone_edges += edges;
+            assert_progress(single.progress(&project), steps, &mut previous_total, total);
+        }
+        assert_eq!(take_zone_edges_stepped(), 0);
+        assert_eq!(total_zone_edges, ZONES * MAX_POINTS);
+        assert_eq!(single.progress(&project), (total, total));
+        assert_eq!(single.byte_count(), saved_board);
+
+        // Dropping mid-validation (mid-first-zone and mid-board) cancels cleanly before any header
+        // bytes are written, and resuming from those boundaries still matches the saved board.
+        for pause_at in [3usize, expected_zone_units / 2] {
+            let mut canceled = BoardSizeCheck::new(true);
+            let mut previous_total = 0usize;
+            let _ = take_zone_edges_stepped();
+            for expected in 1..=pause_at {
+                assert!(!canceled.step(&project, 1).unwrap());
+                assert!(take_zone_edges_stepped() <= ZONE_VALIDATION_EDGES_PER_UNIT);
+                assert_progress(canceled.progress(&project), expected, &mut previous_total, total);
+            }
+            assert_eq!(canceled.byte_count(), 0);
+            drop(canceled);
+
+            let mut resumed = BoardSizeCheck::new(true);
+            for _ in 0..pause_at {
+                assert!(!resumed.step(&project, 1).unwrap());
+            }
+            assert_eq!(resumed.byte_count(), 0);
+            assert_eq!(resumed.progress(&project).0, pause_at);
+            assert!(resumed.step(&project, usize::MAX).unwrap());
+            assert_eq!(resumed.progress(&project), (total, total));
+            assert_eq!(resumed.byte_count(), saved_board);
+        }
+        assert_eq!(encode_documents(project.clone()).unwrap(), documents);
+
+        // Board-wide point limit (8,196 > 8,192).
+        let mut over_points = (*project).clone();
+        let mut extra = template.clone();
+        extra.id = Uuid::from_u128(0x70_ffff);
+        Arc::make_mut(&mut over_points.board).zones.push(extra);
+        let expected = validate_zones(&over_points).unwrap_err();
+        assert_eq!(expected, "Zone resource limit exceeded.");
+        assert_eq!(drain_budget_one_error(&over_points), expected);
+
+        // Board-wide zone count limit (257 > MAX_ZONES).
+        let mut over_zones = (*project).clone();
+        Arc::make_mut(&mut over_zones.board).zones = (0..=MAX_ZONES)
+            .map(|index| {
+                let mut zone = template.clone();
+                zone.id = Uuid::from_u128(0x71_0000 + index as u128);
+                zone
+            })
+            .collect();
+        let expected = validate_zones(&over_zones).unwrap_err();
+        assert_eq!(expected, "Zone resource limit exceeded.");
+        assert_eq!(drain_budget_one_error(&over_zones), expected);
+
+        // Duplicate zone ID across separate validation batches.
+        let mut dup_id = (*project).clone();
+        let first_id = dup_id.board.zones[0].id;
+        Arc::make_mut(&mut dup_id.board).zones[ZONES - 1].id = first_id;
+        let expected = validate_zones(&dup_id).unwrap_err();
+        assert_eq!(expected, "Zone has a duplicate/nil identity or unregistered net.");
+        assert_eq!(drain_budget_one_error(&dup_id), expected);
+
+        // Invalid zone options.
+        let mut bad_options = (*project).clone();
+        Arc::make_mut(&mut bad_options.board).zones[ZONES / 2].options.priority = 1001;
+        let expected = validate_zones(&bad_options).unwrap_err();
+        assert_eq!(drain_budget_one_error(&bad_options), expected);
+
+        // Self-intersecting outline detected in a later edge batch (edge_cursor >= 32).
+        let mut self_intersect = (*project).clone();
+        Arc::make_mut(&mut self_intersect.board).zones[20].points.swap(40, 41);
+        let expected = validate_zones(&self_intersect).unwrap_err();
+        assert_eq!(expected, "Zone outlines cannot intersect or touch themselves.");
+        assert_eq!(drain_budget_one_error(&self_intersect), expected);
+
+        // Zero-area collinear outline.
+        let mut zero_area = (*project).clone();
+        Arc::make_mut(&mut zero_area.board).zones[10].points =
+            vec![Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 1_000_000, y_nm: 0 }, Point { x_nm: 2_000_000, y_nm: 0 }];
+        let expected = validate_zones(&zero_area).unwrap_err();
+        assert_eq!(expected, "A zone must enclose a nonzero area.");
+        assert_eq!(drain_budget_one_error(&zero_area), expected);
+
+        // Too-few-vertices outline.
+        let mut too_few = (*project).clone();
+        Arc::make_mut(&mut too_few.board).zones[5].points.truncate(2);
+        let expected = validate_zones(&too_few).unwrap_err();
+        assert_eq!(expected, "A zone needs 3–256 distinct bounded vertices; closure is implicit.");
+        assert_eq!(drain_budget_one_error(&too_few), expected);
+
+        // Authored zone holes (board format 63): exterior and hole rings step in 32-edge batches,
+        // topology runs in its own unit, cancellation before topology writes zero bytes, counted
+        // bytes match Save, and every hole-related error matches `validate_zones`.
+        let hole_a: Vec<Point> = (0..64)
+            .map(|index| {
+                let angle = 2.0 * std::f64::consts::PI * (index as f64) / 64.0;
+                Point { x_nm: 3_000_000 + (1_000_000.0 * angle.cos()).round() as i64, y_nm: 5_000_000 + (1_000_000.0 * angle.sin()).round() as i64 }
+            })
+            .collect();
+        let hole_b = vec![
+            Point { x_nm: 6_000_000, y_nm: 2_000_000 },
+            Point { x_nm: 8_000_000, y_nm: 2_000_000 },
+            Point { x_nm: 8_000_000, y_nm: 8_000_000 },
+            Point { x_nm: 6_000_000, y_nm: 8_000_000 },
+        ];
+        let mut holed = (*project).clone();
+        let mut holed_zone = template.clone();
+        holed_zone.id = Uuid::from_u128(0x72_0001);
+        holed_zone.points = square.to_vec();
+        holed_zone.holes = vec![hole_a.clone(), hole_b.clone()];
+        Arc::make_mut(&mut holed.board).zones = vec![holed_zone];
+        let holed = Arc::new(holed);
+        let holed_zone_units = 1 + 64usize.div_ceil(ZONE_VALIDATION_EDGES_PER_UNIT) + 1 + 1;
+        assert_eq!(ZoneValidationSteps::total(&holed), holed_zone_units);
+
+        let holed_docs = encode_documents(holed.clone()).unwrap();
+        let holed_board_json = &holed_docs[&project_board_path(&holed_docs[ENTRY_POINT]).unwrap().unwrap()];
+        let header: serde_json::Value = serde_json::from_slice(holed_board_json).unwrap();
+        assert_eq!(header["format"], super::ZONE_HOLES_BOARD_FORMAT);
+        let mut holed_step = BoardSizeCheck::new(true);
+        let _ = take_zone_edges_stepped();
+        let mut holed_edges = 0usize;
+        let mut holed_steps = 0usize;
+        let mut holed_prev_total = holed_step.progress(&holed).1;
+        while !holed_step.step(&holed, 1).unwrap() {
+            let edges = take_zone_edges_stepped();
+            assert!(edges <= ZONE_VALIDATION_EDGES_PER_UNIT);
+            holed_edges += edges;
+            holed_steps += 1;
+            let (done, cur_total) = holed_step.progress(&holed);
+            assert_eq!(done, holed_steps);
+            assert!(cur_total >= holed_prev_total);
+            holed_prev_total = cur_total;
+        }
+        assert_eq!(holed_edges, square.len() + hole_a.len() + hole_b.len());
+        assert_eq!(holed_step.byte_count(), holed_board_json.len());
+
+        // A keepout alongside the holed zone promotes the board header and adds a row.
+        let mut with_keepout = (*holed).clone();
+        Arc::make_mut(&mut with_keepout.board).pour_keepouts.push(crate::board::zones::PourKeepout {
+            name: "No pour".into(),
+            layers: vec![copper_layer],
+            points: square.to_vec(),
+            holes: Vec::new(),
+        });
+        let with_keepout = Arc::new(with_keepout);
+        assert_eq!(super::BoardRows::steps_lower_bound(&with_keepout.board), super::BoardRows::steps_lower_bound(&holed.board) + 2);
+        let docs = encode_documents(with_keepout.clone()).unwrap();
+        let saved = &docs[&project_board_path(&docs[ENTRY_POINT]).unwrap().unwrap()];
+        let header: serde_json::Value = serde_json::from_slice(saved).unwrap();
+        assert_eq!(header["format"], super::POUR_KEEPOUT_BOARD_FORMAT);
+        let mut check = BoardSizeCheck::new(true);
+        while !check.step(&with_keepout, 1).unwrap() {}
+        assert_eq!(check.byte_count(), saved.len());
+
+        let mut holed_cancel = BoardSizeCheck::new(true);
+        for _ in 0..(holed_zone_units - 1) {
+            assert!(!holed_cancel.step(&holed, 1).unwrap());
+        }
+        assert_eq!(holed_cancel.byte_count(), 0);
+        drop(holed_cancel);
+
+        // Hole vertices pushing board-wide vertex count past MAX_TOTAL_POINTS (114 * 72 = 8,208 >
+        // 8,192 while exterior vertices alone are only 456).
+        let mut hole_over_total = (*holed).clone();
+        let holed_template = hole_over_total.board.zones[0].clone();
+        Arc::make_mut(&mut hole_over_total.board).zones = (0..114)
+            .map(|index| {
+                let mut zone = holed_template.clone();
+                zone.id = Uuid::from_u128(0x73_0000 + index as u128);
+                zone
+            })
+            .collect();
+        let expected = validate_zones(&hole_over_total).unwrap_err();
+        assert_eq!(expected, "Zone resource limit exceeded.");
+        assert_eq!(drain_budget_one_error(&hole_over_total), expected);
+
+        // Exterior + hole vertices exceeding MAX_POINTS (258 > 256).
+        let mut hole_over_zone = (*holed).clone();
+        Arc::make_mut(&mut hole_over_zone.board).zones[0].points = regular_polygon(254, 0);
+        Arc::make_mut(&mut hole_over_zone.board).zones[0].holes = vec![vec![
+            Point { x_nm: -1_000_000, y_nm: -1_000_000 },
+            Point { x_nm: 1_000_000, y_nm: -1_000_000 },
+            Point { x_nm: 1_000_000, y_nm: 1_000_000 },
+            Point { x_nm: -1_000_000, y_nm: 1_000_000 },
+        ]];
+        let expected = validate_zones(&hole_over_zone).unwrap_err();
+        assert_eq!(expected, "A zone's exterior and holes may contain up to 256 vertices in total.");
+        assert_eq!(drain_budget_one_error(&hole_over_zone), expected);
+
+        // Hole outside exterior.
+        let mut hole_outside = (*holed).clone();
+        Arc::make_mut(&mut hole_outside.board).zones[0].holes = vec![vec![
+            Point { x_nm: 12_000_000, y_nm: 2_000_000 },
+            Point { x_nm: 14_000_000, y_nm: 2_000_000 },
+            Point { x_nm: 14_000_000, y_nm: 4_000_000 },
+            Point { x_nm: 12_000_000, y_nm: 4_000_000 },
+        ]];
+        let expected = validate_zones(&hole_outside).unwrap_err();
+        assert_eq!(expected, "Zone holes must be strictly inside the exterior.");
+        assert_eq!(drain_budget_one_error(&hole_outside), expected);
+
+        // Nested holes.
+        let mut hole_nested = (*holed).clone();
+        Arc::make_mut(&mut hole_nested.board).zones[0].holes = vec![
+            hole_b.clone(),
+            vec![
+                Point { x_nm: 6_500_000, y_nm: 3_000_000 },
+                Point { x_nm: 7_500_000, y_nm: 3_000_000 },
+                Point { x_nm: 7_500_000, y_nm: 7_000_000 },
+                Point { x_nm: 6_500_000, y_nm: 7_000_000 },
+            ],
+        ];
+        let expected = validate_zones(&hole_nested).unwrap_err();
+        assert_eq!(expected, "Zone holes must be separate and cannot enclose one another.");
+        assert_eq!(drain_budget_one_error(&hole_nested), expected);
+
+        // Self-intersecting hole detected in a later edge batch (edge_cursor >= 32).
+        let mut hole_self_intersect = (*holed).clone();
+        Arc::make_mut(&mut hole_self_intersect.board).zones[0].holes[0].swap(40, 41);
+        let expected = validate_zones(&hole_self_intersect).unwrap_err();
+        assert_eq!(expected, "Zone outlines cannot intersect or touch themselves.");
+        assert_eq!(drain_budget_one_error(&hole_self_intersect), expected);
+    }
+
+    /// Several named layer groups are size-checked one group record per unit: `step(1)` yields
+    /// between groups, progress counts each of them, the stepped header and the whole size check
+    /// match Save byte-for-byte, and a byte cap inside the group list is refused exactly as Save
+    /// refuses it. The copper job's cancellation inside the groups is
+    /// `board::teardrop::tests::regeneration::board_size_check_layer_groups_cancel_without_publishing`.
+    #[test]
+    fn board_size_check_steps_layer_groups_one_record_per_unit() {
+        const GROUPS: usize = 5;
+        let mut session = routed_fixture();
+        let setup = session.project().unwrap().board_setup().unwrap().clone();
+        let copper: Vec<_> = setup.copper_stack().map(|facts| facts.layer).collect();
+        let mut grouped = json!(setup);
+        grouped["stackup"]["layer_groups"] = serde_json::Value::Array(
+            (0..GROUPS).map(|index| json!({"id":crate::fresh_id().unwrap(),"name":format!("Probe group {index}"),"layers":copper})).collect(),
+        );
+        session.apply(crate::SET_BOARD_SETUP, &json!({"setup":grouped,"expected_revision":session.revision()})).unwrap();
+        let project = session.snapshot().unwrap();
+        let stackup = project.board.setup.as_ref().unwrap().stackup();
+        assert_eq!(stackup.layer_groups.len(), GROUPS);
+        let group_ids: Vec<String> = stackup.layer_groups.iter().map(|group| serde_json::to_value(group).unwrap()["id"].to_string()).collect();
+
+        // The stepped header writes one record per step and pauses between consecutive groups.
+        let mut whole_header = Vec::new();
+        board_metadata_header(&mut whole_header, &project, super::CURRENT_BOARD_FORMAT).unwrap();
+        let mut header = BoardHeaderSteps::default();
+        let mut stepped = Vec::new();
+        let mut header_steps = 0usize;
+        let mut group_steps = 0usize;
+        loop {
+            let _ = take_board_record_writes();
+            let done = header.step(&mut stepped, &project, super::CURRENT_BOARD_FORMAT).unwrap();
+            let record_writes = take_board_record_writes();
+            assert!(record_writes <= 1);
+            header_steps += 1;
+            // Entering the group phase need not emit a group, and the last group can exit it.
+            let written = std::str::from_utf8(&stepped).unwrap();
+            let present = group_ids.iter().filter(|id| written.contains(id.as_str())).count();
+            if present != group_steps {
+                group_steps += 1;
+                assert_eq!(present, group_steps, "each group step adds exactly one group record");
+                assert_eq!(record_writes, 1, "a group record counts toward the step budget");
+            }
+            if done {
+                break;
+            }
+        }
+        assert_eq!(group_steps, GROUPS);
+        assert_eq!(header_steps, BoardHeaderSteps::steps(&project));
+        assert_eq!(stepped, whole_header);
+
+        // The size check spends one budget unit per group and counts them in its progress.
+        let documents = encode_documents(project.clone()).unwrap();
+        let saved = &documents[&project_board_path(&documents[ENTRY_POINT]).unwrap().unwrap()];
+        let mut whole = BoardSizeCheck::new(true);
+        assert!(whole.step(&project, usize::MAX).unwrap());
+        let (total, _) = whole.progress(&project);
+        assert_eq!(whole.byte_count(), saved.len());
+
+        let mut check = BoardSizeCheck::new(true);
+        let mut steps = 0usize;
+        let mut previous_total = 0usize;
+        let mut size_header_steps = 0usize;
+        loop {
+            let in_header = check.phase == SIZE_HEADER;
+            let _ = take_board_record_writes();
+            let done = check.step(&project, 1).unwrap();
+            assert!(take_board_record_writes() <= 1);
+            if done {
+                break;
+            }
+            steps += 1;
+            size_header_steps += usize::from(in_header);
+            assert_progress(check.progress(&project), steps, &mut previous_total, total);
+        }
+        assert_eq!(size_header_steps, BoardHeaderSteps::steps(&project));
+        assert_eq!(check.progress(&project), (total, total));
+        assert_eq!(check.byte_count(), saved.len());
+
+        // A byte cap that falls inside the group list is refused at the same byte as Save.
+        let text = std::str::from_utf8(&whole_header).unwrap();
+        let mut group_offsets: Vec<usize> = group_ids.iter().map(|id| text.find(id.as_str()).unwrap()).collect();
+        group_offsets.sort_unstable();
+        // Allow every byte before the second group's identity.
+        let allowed = group_offsets[1];
+        let mut capped = super::BoardByteCounter(super::MAX_DOCUMENT_BYTES - allowed);
+        let mut header = BoardHeaderSteps::default();
+        let error = loop {
+            match header.step(&mut capped, &project, super::CURRENT_BOARD_FORMAT) {
+                Ok(true) => panic!("the capped header must not finish"),
+                Ok(false) => {}
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(header.phase, HEADER_GROUPS, "the cap falls inside the group list");
+        assert_eq!(header.index, 1, "exactly the first group record fit");
+        let mut capped_whole = super::BoardByteCounter(super::MAX_DOCUMENT_BYTES - allowed);
+        assert_eq!(board_metadata_header(&mut capped_whole, &project, super::CURRENT_BOARD_FORMAT).unwrap_err(), error);
+        assert!(error.contains("16 MiB"), "{error}");
+    }
+
+    /// In the copper job's size check (not only the Save codec), a saved baseline with many net
+    /// names and many distinct terminals is validated, released and encoded one item per budget
+    /// unit: no unit writes more than one baseline item, the name and seen-terminal releases each
+    /// take at least one unit per entry, and bytes match Save. The copper job's cancellation
+    /// inside this baseline is
+    /// `board::teardrop::tests::regeneration::board_size_check_baseline_names_cancel_without_publishing`.
+    #[test]
+    fn board_size_check_releases_baseline_names_and_seen_terminals_one_per_unit() {
+        const PARTS: u64 = 256;
+        const NAMES: usize = 512;
+        let session = routed_fixture();
+        let mut project = (*session.snapshot().unwrap()).clone();
+        let target = project.boards().next().unwrap().target;
+        let part = PartInstanceState {
+            library: "starter".into(),
+            definition: "resistor".into(),
+            revision: 1,
+            reference: "R1".into(),
+            value: "10k".into(),
+            primary_quantity: None,
+            terminals: vec!["1".into()],
+            package: None,
+        };
+        let baseline = Baseline {
+            format: BASELINE_FORMAT.into(),
+            project: target.project,
+            board: target.board,
+            source: SourceCapture { capture_id: Uuid::from_u128(9), content_digest: "a".repeat(64) },
+            components: (1..=PARTS).map(|id| (id, PartInstanceState { reference: format!("R{id}"), ..part.clone() })).collect(),
+            nets: vec![NetState {
+                display_name: None,
+                terminals: (1..=PARTS).map(|component| TerminalKey { component, terminal: "1".into() }).collect(),
+                names: (0..NAMES).map(|index| format!("SIG_{index:04}")).collect(),
+                origin: None,
+            }],
+        };
+        Arc::make_mut(&mut project.board).baseline = Some(Arc::new(baseline));
+        let project = Arc::new(project);
+        let documents = encode_documents(project.clone()).unwrap();
+        let saved = &documents[&project_board_path(&documents[ENTRY_POINT]).unwrap().unwrap()];
+
+        // Budget-1 stepping inside the baseline: silent validation and release units write no
+        // bytes; an emission unit writes one component, net opening, name or terminal, far less
+        // than the whole name list or terminal list.
+        const UNIT_BYTES: usize = 512;
+        assert!(NAMES * br#","SIG_0000""#.len() > 8 * UNIT_BYTES);
+        assert!(PARTS as usize * br#",{"component":1,"terminal":"1"}"#.len() > 8 * UNIT_BYTES);
+        let mut check = BoardSizeCheck::new(true);
+        let mut silent_units = 0usize;
+        let mut baseline_units = 0usize;
+        loop {
+            let in_baseline = check.phase == SIZE_BASELINE && check.baseline_steps > 0;
+            let before = check.byte_count();
+            let _ = take_board_record_writes();
+            let done = check.step(&project, 1).unwrap();
+            assert!(take_board_record_writes() <= 1);
+            if in_baseline && check.phase == SIZE_BASELINE {
+                baseline_units += 1;
+                let written = check.byte_count() - before;
+                silent_units += usize::from(written == 0);
+                assert!(written <= UNIT_BYTES, "one baseline unit wrote {written} bytes");
+            }
+            if done {
+                break;
+            }
+        }
+        assert_eq!(check.byte_count(), saved.len());
+        // Name validation, name release, terminal validation, seen insert and seen release are
+        // silent, so at least two units per name and three per terminal write nothing.
+        assert!(silent_units >= 2 * NAMES + 3 * PARTS as usize, "{silent_units} silent units");
+        assert!(baseline_units >= 3 * NAMES + 4 * PARTS as usize);
+    }
 }

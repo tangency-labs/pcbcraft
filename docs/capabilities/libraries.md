@@ -48,6 +48,8 @@
 - Browser folder/bundle reads with names retained for reopening.
 - Symbol/footprint/part/category/manufacturer search with file/conflict diagnostics, exact part
   resolution and canonical quantity normalization.
+- [3D model records](../design/3d-model-records.md) load from `models/` and appear in search
+  and the library list; parts cannot bind them yet and no geometry is read.
 - Native part placement and typed requirements.
 - External footprint assignment.
 - Complete project pinning and offline reopen after source relocation/removal.
@@ -100,8 +102,11 @@ with an electrical type. A placed part's **Pin functions** tab and
 the netlist's terminal metadata and the focused no-connect check use that choice;
 wire endpoints and net membership do not change.
 
-Symbol **Library → Preview pin table…** (and the Library ribbon **Pin table** action)
-and read-only `library.preview_pin_table` parse, column-map and validate CSV/TSV pin
+Symbol **Library → Pin table…** (and the Library ribbon **Pin table** action) edits
+the existing pins of every unit in one table and applies changed, added and deleted
+pins as one undo step; changed numbers go to the pin remap review. See
+[Edit pins in a table](../libraries/properties-and-library-editors.md#edit-pins-in-a-table).
+Symbol **Library → Preview pin table…** and read-only `library.preview_pin_table` parse, column-map and validate CSV/TSV pin
 tables (up to 256 KiB, 4096 rows, 1024 pins, 32 units) with per-row findings and
 grid-aligned unit body estimates. Staging keeps the validated plan in memory with the
 open symbol, without creating pins, altering symbol history or writing to disk; it is
@@ -141,12 +146,34 @@ on one placed instance. It does not check standalone circular track ends or edit
 the project. A separate [reviewed Apply command](../libraries/native-library-sources.md#apply-a-reviewed-footprint-revision)
 requires a complete pad map, pins the exact replacement and leaves copper in
 place. Undo restores the old package in one step.
+The shared read-only `library.check` command reports repeated footprint pad
+numbers and incomplete or inconsistent package maps in transported library
+documents, a footprint draft or a part draft. Each finding names its rule, exact
+subject, authored pad occurrences, measured count, limit and basis. On desktop,
+**Check library** in the Parts Library checks the selected native folder on a
+worker. Automation uses headless MCP, including read-only sessions and
+`inspect: false`; the command is not offered through live editor MCP. The check
+changes nothing and does not relax loading or publication; see
+[check library items](../libraries/native-library-sources.md#check-library-items).
 
 Parts Library Preview and `library.where_used` list actual instances of an exact
 native item revision in the open project, separating footprint assignments from
 physical placements and showing whether a newer loaded revision exists. See
 [where-used](../libraries/native-library-sources.md#find-where-a-revision-is-used) for the
 read-only result and its limits.
+
+`library.read_symbol` returns one symbol definition's pins (number, name,
+electrical type, position, orientation and length), drawings and default field
+placement in nanometres. It reads a loaded library record, or the definition
+pinned in the open project for a placed symbol, including imported symbols. It
+changes nothing and works in headless, read-only and live MCP sessions; see
+[reading a symbol definition](../libraries/native-library-sources.md#reading-a-symbol-definition).
+
+[Lifecycle assertions](../libraries/native-library-sources.md#lifecycle-assertions) are separate
+publisher records. With the publishing source loaded, projects can preview, adopt
+and undo an exact assessment through shared commands; inspecting an adopted
+assessment works offline. There is no lifecycle-specific
+editor, finding or placement gate.
 
 Generic-part authoring supports independently optional symbols and footprints in
 `pcbcraft-part/2`, or `pcbcraft-part/5` when the definition carries a

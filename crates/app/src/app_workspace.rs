@@ -44,8 +44,8 @@ impl PcbApp {
     }
 
     /// GUI and live MCP switch through this boundary. Entering an authoring workspace resumes
-    /// its last document, creating one only on first entry. Rejected navigation retains focus.
-    /// Both document kinds use the same view/window lifecycle without sharing edit histories.
+    /// its last document, creating one only on first entry. Successful navigation clears an old
+    /// library notice. Refused navigation retains the notice and focus.
     pub(super) fn enter_workspace(&mut self, ctx: &egui::Context, key: &str, placement: Placement) -> Result<(), String> {
         if !matches!(self.dialog, Dialog::None) || self.files.busy() || self.project_action_pending() {
             return Err("Finish the current project operation before switching workspaces.".into());
@@ -77,6 +77,7 @@ impl PcbApp {
             }
             _ => return Err("Unknown workspace.".into()),
         }
+        self.library_editors.notice = None;
         ctx.request_repaint();
         Ok(())
     }

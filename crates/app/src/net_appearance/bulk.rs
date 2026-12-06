@@ -1,7 +1,7 @@
 //! Inline batch fields keep mixed values until a deliberate set or clear action.
 
-use super::width_field;
-use pcbcraft_chrome::{MenuItem, controls, properties, settings, shell, theme::Tokens};
+use super::{draft_actions, width_field};
+use pcbcraft_chrome::{MenuItem, automation, controls, properties, settings, shell, theme::Tokens};
 use pcbcraft_engine::{
     net_classes::Catalog,
     nets::{ClassTarget, DEFAULT_WIDTH_CP, PropertyValues},
@@ -42,21 +42,22 @@ impl<T: Copy + PartialEq> Field<T> {
     }
 
     /// Show the aggregate status and the available changes for this individual channel.
-    fn choose(&mut self, ui: &mut egui::Ui, label: &str) {
-        let options = [(Mode::Keep, "Leave as is"), (Mode::Set, "Set for all"), (Mode::Clear, "Theme default")];
+    fn choose(&mut self, ui: &mut egui::Ui, label: &str, handle: &str) {
+        let options = [(Mode::Keep, "keep", "Leave as is"), (Mode::Set, "set", "Set for all"), (Mode::Clear, "clear", "Theme default")];
         let current = match self.mode {
             Mode::Keep if self.mixed => "Mixed",
             Mode::Keep => "Leave as is",
             Mode::Set => "Set for all",
             Mode::Clear => "Theme default",
         };
-        controls::Choice::from_id_salt(label).selected_text(current).width(105.0).show_ui(ui, |ui| {
-            for (mode, name) in options {
-                if MenuItem::new(name).choice(mode == self.mode).show(ui) {
+        let response = controls::Choice::from_id_salt(label).selected_text(current).width(105.0).show_ui(ui, |ui| {
+            for (mode, key, name) in options {
+                if MenuItem::new(name).named(&format!("{handle}:{key}")).choice(mode == self.mode).show(ui) {
                     self.mode = mode;
                 }
             }
         });
+        automation::publish(ui, &response.response, handle);
     }
 }
 
@@ -86,20 +87,22 @@ impl Edit {
     }
 
     /// Show the class chooser without making global rule definition changes.
-    fn class_fields(&mut self, ui: &mut egui::Ui) {
+    fn class_fields(&mut self, ui: &mut egui::Ui, handle: &str) {
         let Some((class, label, count)) = self.classes.get(self.class_index) else { return };
         let (class, count) = (*class, *count);
         ui.separator();
         properties::field(ui, "Net class", |ui| {
-            controls::Choice::from_id_salt("bulk_net_class").selected_text(label.as_str()).width(ui.available_width()).show_ui(ui, |ui| {
-                egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-                    for (i, (_, name, _)) in self.classes.iter().enumerate() {
-                        if MenuItem::new(name).choice(i == self.class_index).show(ui) {
-                            self.class_index = i;
+            let response =
+                controls::Choice::from_id_salt("bulk_net_class").selected_text(label.as_str()).width(ui.available_width()).show_ui(ui, |ui| {
+                    egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                        for (i, (id, name, _)) in self.classes.iter().enumerate() {
+                            if MenuItem::new(name).named(&format!("{handle}:class:{id}")).choice(i == self.class_index).show(ui) {
+                                self.class_index = i;
+                            }
                         }
-                    }
+                    });
                 });
-            });
+            automation::publish(ui, &response.response, format!("{handle}:class"));
         });
         ui.label(shell::dim(match self.pending_classes.get(&class) {
             Some(true) => "Assign to all on Apply".to_owned(),
@@ -107,14 +110,14 @@ impl Edit {
             None => format!("Assigned on {count} of {} selected nets", self.targets.len()),
         }));
         ui.horizontal(|ui| {
-            if controls::button(ui, "Assign class").clicked() {
+            if controls::named_button(ui, true, "Assign class", format!("{handle}:class:{class}:assign")).clicked() {
                 if count == self.targets.len() {
                     self.pending_classes.remove(&class);
                 } else {
                     self.pending_classes.insert(class, true);
                 }
             }
-            if controls::button(ui, "Remove class").clicked() {
+            if controls::named_button(ui, true, "Remove class", format!("{handle}:class:{class}:remove")).clicked() {
                 if count == 0 {
                     self.pending_classes.remove(&class);
                 } else {
@@ -157,26 +160,26 @@ impl Edit {
     }
 
     /// Show the bulk draft and submit all changes through one shared command.
-    pub(super) fn show(&mut self, ui: &mut egui::Ui) -> Option<Value> {
+    pub(super) fn show(&mut self, ui: &mut egui::Ui, handle: &str) -> Option<Value> {
         ui.separator();
         ui.label(format!("{} nets selected", self.targets.len()));
         properties::field(ui, "Wire color", |ui| {
-            self.color.choose(ui, "bulk_wire_color");
+            self.color.choose(ui, "bulk_wire_color", &format!("{handle}:color:mode"));
             if self.color.mode == Mode::Set {
-                settings::color(ui, "Wire color", &mut self.color.value);
+                settings::named_color(ui, "Wire color", &mut self.color.value, &format!("{handle}:color:value"));
             }
         });
         properties::field(ui, "Wire width", |ui| {
-            self.width.choose(ui, "bulk_wire_width");
+            self.width.choose(ui, "bulk_wire_width", &format!("{handle}:width:mode"));
             if self.width.mode == Mode::Set {
-                width_field(ui, &mut self.width.value);
+                let response = width_field(ui, &mut self.width.value);
+                automation::publish(ui, &response, format!("{handle}:width:value"));
             }
         });
-        self.class_fields(ui);
+        self.class_fields(ui, handle);
         let changed = self.color.mode != Mode::Keep || self.width.mode != Mode::Keep || !self.pending_classes.is_empty();
         if changed {
-            let (apply, reset) =
-                ui.horizontal(|ui| (controls::button(ui, "Apply changes").clicked(), controls::button(ui, "Reset changes").clicked())).inner;
+            let (apply, reset) = ui.horizontal(|ui| draft_actions(ui, handle)).inner;
             if apply {
                 return Some(self.changes());
             }

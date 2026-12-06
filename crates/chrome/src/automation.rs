@@ -42,6 +42,15 @@ pub fn begin(ctx: &Context, enabled: bool) {
     });
 }
 
+/// Draw a background surface whose controls are represented by an active modal.
+pub fn without_targets<R>(ctx: &Context, draw: impl FnOnce() -> R) -> R {
+    let key = collection_key(ctx);
+    let saved = ctx.data_mut(|data| std::mem::take(data.get_temp_mut_or_default::<Option<Vec<Target>>>(key)));
+    let result = draw();
+    ctx.data_mut(|data| data.insert_temp(key, saved));
+    result
+}
+
 /// Publish an explicit interaction name through the shared registry. Invisible sizing passes
 /// and fully clipped controls have no target; duplicates are retained for ambiguity checks.
 pub fn publish(ui: &Ui, response: &Response, name: impl Into<String>) {
@@ -68,15 +77,23 @@ pub fn publish_enabled(ui: &Ui, response: &Response, name: impl Into<String>, en
 /// Name a host-owned canvas region without adding a widget or changing its input routing.
 pub fn region(ui: &Ui, name: impl Into<String>, rect: Rect, enabled: bool) {
     let rect = rect.intersect(ui.clip_rect());
-    if ui.is_sizing_pass() || !ui.is_visible() || !rect.is_positive() {
+    if ui.is_sizing_pass() || !ui.is_visible() {
+        return;
+    }
+    layer_region(ui.ctx(), ui.layer_id(), name, rect, enabled && ui.is_enabled());
+}
+
+/// Publish a clipped region from a shared popup whose layout is owned by the toolkit.
+pub(crate) fn layer_region(ctx: &Context, layer: LayerId, name: impl Into<String>, rect: Rect, enabled: bool) {
+    if !rect.is_positive() {
         return;
     }
     let name = name.into();
-    let key = collection_key(ui.ctx());
-    ui.ctx().data_mut(|data| {
+    let key = collection_key(ctx);
+    ctx.data_mut(|data| {
         if let Some(targets) = data.get_temp_mut_or_default::<Option<Vec<Target>>>(key) {
             solidcraft_ui_registry::publish_target(&name, rect);
-            targets.push(Target { name, rect, enabled: enabled && ui.is_enabled(), layer: ui.layer_id() });
+            targets.push(Target { name, rect, enabled, layer });
         }
     });
 }

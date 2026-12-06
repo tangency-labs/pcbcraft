@@ -57,7 +57,7 @@ impl TryFrom<Value> for Anchor {
 
 impl Anchor {
     /// A fixed point must lie inside the board coordinate range.
-    fn validate(self) -> Result<(), String> {
+    pub(super) fn validate(self) -> Result<(), String> {
         match self {
             Self::Point { x_nm, y_nm } if !crate::wire::valid_point(&Point { x_nm, y_nm }) => {
                 Err("The placement origin must lie inside the board coordinate range.".into())
@@ -89,7 +89,7 @@ impl Origin {
     }
 }
 
-/// Whether the origin was authored on the board or is the built-in default.
+/// Where the origin was selected for the output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Source {
@@ -97,6 +97,8 @@ pub enum Source {
     Builtin,
     /// The board's saved origin, qualified by its UUID.
     Board { origin: Uuid },
+    /// An explicit origin chosen for one fabrication run.
+    OutputSetup,
 }
 
 /// The origin an output used: what it is attached to, where that is, and the axis convention.
@@ -135,6 +137,12 @@ impl Frame {
     /// coordinate range, so the difference cannot overflow.
     pub fn to_output(self, point: Point) -> Point {
         Point { x_nm: point.x_nm - self.origin.x_nm, y_nm: self.origin.y_nm - point.y_nm }
+    }
+
+    /// Express an analytic board point, in fractional nanometres, in output coordinates without
+    /// rounding: the same shift and Y flip as [`Self::to_output`].
+    pub fn to_output_nm(self, [x, y]: [f64; 2]) -> [f64; 2] {
+        [x - self.origin.x_nm as f64, self.origin.y_nm as f64 - y]
     }
 
     /// Express a footprint placement in output terms. Top-side placements keep the output X
@@ -193,6 +201,11 @@ impl<'a> BoardView<'a> {
         let (anchor, source) = self
             .authored_placement_origin()
             .map_or((Anchor::BoardZero, Source::Builtin), |origin| (origin.anchor, Source::Board { origin: origin.id }));
+        self.resolve_output_origin(anchor, source)
+    }
+
+    /// Resolve a board-relative output anchor with the supplied provenance.
+    pub(super) fn resolve_output_origin(self, anchor: Anchor, source: Source) -> Result<Resolved, String> {
         let at = match anchor {
             Anchor::BoardZero => Point { x_nm: 0, y_nm: 0 },
             Anchor::Point { x_nm, y_nm } => Point { x_nm, y_nm },

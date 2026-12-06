@@ -271,15 +271,32 @@ pub(super) struct ViewHost {
     pub(super) focused: ViewId,
     pub(super) parked: Vec<ViewId>,
     pub(super) collapsed: Option<Layout>,
+    /// The first reopen of a copied collapsed split uses the cameras already forked for it.
+    pub(super) keep_copied_cameras_on_reopen: bool,
     pub(super) rects: Vec<(ViewId, Rect)>,
-    /// Shared project cards from the previous frame, in host coordinates.
-    pub(super) project_cards: Vec<Rect>,
+    /// Focused workspace cards from the previous frame, in host coordinates.
+    pub(super) workspace_cards: Vec<Rect>,
+    /// Navigation bars of workspace panes from the previous frame, in host coordinates. A press
+    /// on one leaves pane focus alone, as it does on a project pane's bar.
+    pub(super) navigation_bars: Vec<Rect>,
+    /// Window-edge 3D cards can cover a neighboring pane before it is painted.
+    pub(super) render_window_cards: Option<(ViewId, [Rect; 3])>,
 }
 
 impl ViewHost {
     /// Start a host with one visible view and no cached pane geometry.
     pub(super) fn new(id: ViewId) -> Self {
-        Self { layout: Layout::View(id), focused: id, parked: Vec::new(), collapsed: None, rects: Vec::new(), project_cards: Vec::new() }
+        Self {
+            layout: Layout::View(id),
+            focused: id,
+            parked: Vec::new(),
+            collapsed: None,
+            keep_copied_cameras_on_reopen: false,
+            rects: Vec::new(),
+            workspace_cards: Vec::new(),
+            navigation_bars: Vec::new(),
+            render_window_cards: None,
+        }
     }
 
     /// Whether this host currently displays more than one pane.

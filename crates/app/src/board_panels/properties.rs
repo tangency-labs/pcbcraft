@@ -2,7 +2,7 @@
 //! length and rotation fields they share. Each returns at most one command for the caller.
 use super::{layer_name, property};
 use egui::Ui;
-use pcbcraft_chrome::units;
+use pcbcraft_chrome::{automation, units};
 
 /// Edit one footprint's X, Y, rotation and side in place. Each field submits the full transform
 /// through `pcb.set_footprint_transform` once, on release or confirmation, keeping the other
@@ -16,27 +16,34 @@ pub(super) fn footprint_transform(
     revision: u64,
 ) -> Option<(&'static str, serde_json::Value)> {
     let limit = pcbcraft_engine::schematic::MAX_CENTER_NM;
+    let handle = format!("footprint_transform:{}:{}", view.0, footprint.id);
     let (mut x, mut y, mut rotation, mut bottom) = (footprint.position.x_nm, footprint.position.y_nm, footprint.rotation, footprint.bottom);
     let mut changed = false;
     ui.label("X");
-    if let Some(value) = committed_length(ui, ("Footprint X", (view, &footprint.id)), x, -limit..=limit, unit, revision, false) {
+    if let Some(value) =
+        committed_length(ui, ("Footprint X", (view, &footprint.id), Some(&format!("{handle}:x"))), x, -limit..=limit, unit, revision, false)
+    {
         (x, changed) = (value, true);
     }
     ui.end_row();
     ui.label("Y");
-    if let Some(value) = committed_length(ui, ("Footprint Y", (view, &footprint.id)), y, -limit..=limit, unit, revision, false) {
+    if let Some(value) =
+        committed_length(ui, ("Footprint Y", (view, &footprint.id), Some(&format!("{handle}:y"))), y, -limit..=limit, unit, revision, false)
+    {
         (y, changed) = (value, true);
     }
     ui.end_row();
     ui.label("Rotation");
-    if let Some(value) = committed_degrees(ui, ("Footprint rotation", &footprint.id), rotation) {
+    if let Some(value) = committed_degrees(ui, ("Footprint rotation", &footprint.id), rotation, &format!("{handle}:rotation")) {
         (rotation, changed) = (value, true);
     }
     ui.end_row();
     ui.label("Side");
     ui.horizontal(|ui| {
-        for (label, value) in [("Top", false), ("Bottom", true)] {
-            if ui.selectable_label(bottom == value, label).clicked() && bottom != value {
+        for (key, label, value) in [("top", "Top", false), ("bottom", "Bottom", true)] {
+            let response = ui.selectable_label(bottom == value, label);
+            automation::publish(ui, &response, format!("{handle}:side:{key}"));
+            if response.clicked() && bottom != value {
                 (bottom, changed) = (value, true);
             }
         }
@@ -52,11 +59,12 @@ pub(super) fn footprint_transform(
 
 /// A whole-degree rotation field, 0 through 359 with wrap-around, that keeps its draft while
 /// dragged or typed into and returns once on release or confirmation, only when it changed.
-fn committed_degrees(ui: &mut Ui, salt: (&str, impl std::hash::Hash + std::fmt::Debug), model: u16) -> Option<u16> {
+fn committed_degrees(ui: &mut Ui, salt: (&str, impl std::hash::Hash + std::fmt::Debug), model: u16, handle: &str) -> Option<u16> {
     let id = ui.scope_id().with(&salt);
     let mut value = ui.data(|data| data.get_temp::<i64>(id)).unwrap_or(i64::from(model));
     let response = ui.add(egui::DragValue::new(&mut value).speed(1.0).suffix("°"));
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::SpinButton, true, salt.0));
+    automation::publish(ui, &response, handle);
     let commit = response.drag_stopped() || (response.changed() && !response.dragged());
     if response.dragged() || response.has_focus() {
         ui.data_mut(|data| data.insert_temp(id, value));
@@ -94,6 +102,8 @@ pub(super) fn copper_properties(
     let vias: Vec<_> = target.vias().iter().filter(|via| selected.contains(&via.id)).collect();
     // The whole selection: a draft typed for some tracks never applies to a grown selection.
     let salt = (view, selected);
+    let selection = egui::Id::unique((target.target, selected)).value();
+    let handle = format!("copper_properties:{}:{selection:016x}", view.0);
     let mut edit = None;
     property(ui, "Selected tracks", &tracks.len().to_string());
     property(ui, "Selected vias", &vias.len().to_string());
@@ -109,10 +119,13 @@ pub(super) fn copper_properties(
     let original_lock = lock;
     ui.label("Lock");
     let response = pcbcraft_chrome::controls::Choice::from_id_salt(("copper_lock", salt)).selected_text(lock).show_ui(ui, |ui| {
-        ui.selectable_value(&mut lock, "Unlocked", "Unlocked");
-        ui.selectable_value(&mut lock, "Locked", "Locked");
+        for (key, label) in [("unlocked", "Unlocked"), ("locked", "Locked")] {
+            let option = ui.selectable_value(&mut lock, label, label);
+            automation::publish(ui, &option, format!("{handle}:lock:{key}"));
+        }
     });
     response.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), "Copper lock"));
+    automation::publish(ui, &response.response, format!("{handle}:lock"));
     ui.end_row();
     if lock != original_lock {
         let mut params = serde_json::json!({"locked":lock == "Locked"});
@@ -136,7 +149,15 @@ pub(super) fn copper_properties(
         let mixed = tracks.iter().any(|track| track.width_nm != first.width_nm);
         if let Some(width) = ui
             .add_enabled_ui(!any_locked, |ui| {
-                committed_length(ui, ("Selected track width", salt), first.width_nm, MIN_WIDTH_NM..=MAX_WIDTH_NM, unit, revision, mixed)
+                committed_length(
+                    ui,
+                    ("Selected track width", salt, Some(&format!("{handle}:width"))),
+                    first.width_nm,
+                    MIN_WIDTH_NM..=MAX_WIDTH_NM,
+                    unit,
+                    revision,
+                    mixed,
+                )
             })
             .inner
         {
@@ -161,7 +182,9 @@ pub(super) fn copper_properties(
             "Automatic".to_owned()
         };
         ui.label("Net");
-        if ui.add_enabled_ui(!any_locked, |ui| crate::board_net_choice::trigger(ui, "Via net", &current)).inner.clicked() {
+        let net = ui.add_enabled_ui(!any_locked, |ui| crate::board_net_choice::trigger(ui, "Via net", &current)).inner;
+        automation::publish(ui, &net, format!("{handle}:via_net"));
+        if net.clicked() {
             // Focus loss may have committed Width earlier in this frame. Publish that edit
             // first; a subsequent click opens the chooser against its resulting revision.
             return Some(match edit {
@@ -184,7 +207,15 @@ pub(super) fn copper_properties(
             .add_enabled_ui(!any_locked, |ui| {
                 // The pad must stay larger than the drill; a smaller pad is refused rather than
                 // silently shrinking the drill, matching the drill field's own limit.
-                committed_length(ui, ("Selected via pad", salt), first.diameter_nm, first.drill_nm + 1..=MAX_VIA_DIAMETER_NM, unit, revision, false)
+                committed_length(
+                    ui,
+                    ("Selected via pad", salt, Some(&format!("{handle}:via_pad"))),
+                    first.diameter_nm,
+                    first.drill_nm + 1..=MAX_VIA_DIAMETER_NM,
+                    unit,
+                    revision,
+                    false,
+                )
             })
             .inner
         {
@@ -194,7 +225,15 @@ pub(super) fn copper_properties(
         ui.label("Via drill");
         if let Some(drill) = ui
             .add_enabled_ui(!any_locked, |ui| {
-                committed_length(ui, ("Selected via drill", salt), first.drill_nm, MIN_VIA_DRILL_NM..=first.diameter_nm - 1, unit, revision, false)
+                committed_length(
+                    ui,
+                    ("Selected via drill", salt, Some(&format!("{handle}:via_drill"))),
+                    first.drill_nm,
+                    MIN_VIA_DRILL_NM..=first.diameter_nm - 1,
+                    unit,
+                    revision,
+                    false,
+                )
             })
             .inner
         {
@@ -230,14 +269,15 @@ struct LengthDraft {
 /// equal to it; untouched text still submits nothing. The salt's name is the accessible label.
 fn committed_length(
     ui: &mut Ui,
-    salt: (&str, impl std::hash::Hash + std::fmt::Debug),
+    field: (&str, impl std::hash::Hash + std::fmt::Debug, Option<&str>),
     model_nm: i64,
     range: std::ops::RangeInclusive<i64>,
     unit: units::Unit,
     revision: u64,
     mixed: bool,
 ) -> Option<i64> {
-    let id = ui.scope_id().with(&salt);
+    let (label, salt, handle) = field;
+    let id = ui.scope_id().with((label, salt));
     let shown = units::edit_label(model_nm, unit);
     let pass = ui.ctx().cumulative_pass_nr();
     let fresh = || LengthDraft { text: shown.clone(), model_nm, unit, revision, pass, edited: false, error: None };
@@ -248,7 +288,10 @@ fn committed_length(
     draft.pass = pass;
     let mut committed = None;
     ui.vertical(|ui| {
-        let response = pcbcraft_chrome::controls::text(ui, &mut draft.text).accessible_name(salt.0);
+        let response = pcbcraft_chrome::controls::text(ui, &mut draft.text).accessible_name(label);
+        if let Some(handle) = handle {
+            pcbcraft_chrome::automation::publish(ui, &response, handle);
+        }
         if response.gained_focus() {
             // Like the spin fields this replaces, focusing selects the value so typing overwrites it.
             let mut state = egui::TextEdit::load_state(ui.ctx(), response.id).unwrap_or_default();
@@ -297,16 +340,11 @@ fn committed_length(
 }
 
 /// Zone dimensions reuse the same unit-aware, revision-bound commit policy as copper widths.
-pub(crate) fn zone_length(
-    ui: &mut Ui,
-    salt: (&str, impl std::hash::Hash + std::fmt::Debug),
-    value: i64,
-    unit: units::Unit,
-    revision: u64,
-) -> Option<i64> {
+pub(crate) fn zone_length(ui: &mut Ui, field: (&str, uuid::Uuid, &str), value: i64, unit: units::Unit, revision: u64) -> Option<i64> {
+    let (label, zone, handle) = field;
     committed_length(
         ui,
-        salt,
+        (label, zone, Some(handle)),
         value,
         pcbcraft_engine::board::track::MIN_WIDTH_NM..=pcbcraft_engine::board::track::MAX_WIDTH_NM,
         unit,

@@ -81,6 +81,10 @@ pub struct Tokens {
     pub canvas: Color32,
     pub canvas_ink: Color32,
     pub canvas_grid: Color32,
+    /// Fill of symbol bodies drawn with Background fill, in the Symbol Editor and the schematic:
+    /// a pale warm tint distinct from the canvas and the paper, so a body reads as a body.
+    /// Print output uses opaque white instead.
+    pub symbol_body: Color32,
     /// Optional shaded-paper fill: white in light and darker than the canvas in dark.
     /// Uniform presentation uses the resolved canvas colour instead.
     pub schematic_paper: Color32,
@@ -228,6 +232,7 @@ impl Tokens {
             canvas: Color32::from_rgb(240, 243, 247),
             canvas_ink: Color32::from_rgb(110, 116, 128),
             canvas_grid: Color32::from_rgb(135, 148, 166),
+            symbol_body: Color32::from_rgb(255, 250, 208),
             schematic_paper: Color32::WHITE,
             schematic_wire: Color32::from_rgb(20, 112, 75),
             schematic_no_connect: Color32::from_rgb(30, 90, 190),
@@ -343,6 +348,7 @@ impl Tokens {
         t.canvas = Color32::from_rgb(46, 52, 64);
         t.canvas_ink = Color32::from_rgb(148, 155, 168);
         t.canvas_grid = Color32::from_rgb(85, 93, 108);
+        t.symbol_body = Color32::from_rgb(80, 74, 52);
         t.schematic_paper = Color32::from_rgb(32, 36, 45);
         t.schematic_wire = Color32::from_rgb(111, 210, 160);
         t.schematic_no_connect = Color32::from_rgb(110, 175, 255);
@@ -501,6 +507,17 @@ mod tests {
             assert!(contrast(t.text_dim, t.schematic_paper) >= 4.5);
             assert!(contrast(SCHEMATIC_UNRESOLVED, t.schematic_paper) >= 3.0);
             assert_ne!(t.schematic_paper, t.canvas, "optional shaded paper stays distinct");
+            // Symbol ink reads on a body fill, and the body is visibly distinct from its surroundings.
+            assert!(contrast(t.canvas_ink, t.symbol_body) >= 3.0, "ink on the symbol body");
+            // A pale body may be as light as the paper, so distinctness is a colour distance.
+            for surface in [t.canvas, t.schematic_paper] {
+                let distance = [(t.symbol_body.r(), surface.r()), (t.symbol_body.g(), surface.g()), (t.symbol_body.b(), surface.b())]
+                    .iter()
+                    .map(|(a, b)| (f32::from(*a) - f32::from(*b)).powi(2))
+                    .sum::<f32>()
+                    .sqrt();
+                assert!(distance >= 40.0, "symbol body {:?} too close to {surface:?}", t.symbol_body);
+            }
             assert!(contrast(t.error, t.panel) >= 4.5);
         }
     }

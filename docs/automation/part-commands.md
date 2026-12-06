@@ -12,12 +12,30 @@ distinguish part definitions from placed part instances. `schematic.place_part`
 pins the full native dependency set; `part.set_selection` edits package, MPN and
 typed requirements through the same revision-checked command path as the GUI.
 
+`library.check` takes transported `documents` with an optional footprint `item`
+or generic part `record` and returns typed findings for repeated pad numbers and
+incomplete or inconsistent package maps, each with its severity, plus counts per
+severity, totals per rule and `blocks_publish`, even with `inspect: false`. A
+report lists at most 4 MiB of findings, the first in report order; `truncated`
+and `omitted` say how many more it counted. Optional `stage` and
+per-rule `severity` parameters choose which rules run and how much their
+findings matter. Use headless MCP: the live editor does not dispatch this
+synchronous command. It needs no open project, runs in a `--read-only` session
+and changes nothing. The same checker is available through **Check library** for
+registered native folders in the desktop Parts Library. A malformed or
+unresolvable capture is `invalid_params`, never a clean report. The schema
+checks path shape and requires `library.json` for nonempty document maps. Use
+`"documents": {}` for drafts alone. The command enforces UTF-8 byte limits. See
+[check library items](../libraries/native-library-sources.md#check-library-items).
+
 `schematic.place_symbol` accepts an optional `unit` for a new part, while
 `schematic.place_unit` adds an unplaced unit to an existing `component-…` part
 using its project-pinned definition. Supply `component`, `unit`, `x_nm`, `y_nm`,
 `expected_revision` and `sheet` when the project contains multiple sheets.
 Schematic inspection reports `available_units` and `display_reference`; the
-base `reference` stays shared by the part. The library authoring transaction
+base `reference` stays shared by the part. Symbols, components and board
+footprints report `display_value`, the value text as drawn, such as `1 µF` for
+a stored `0.000001 F` (see [canonical quantities](../libraries/part-schema.md#canonical-quantities)). The library authoring transaction
 accepts `select_unit` and `add_unit` actions. See the
 [multi-unit contract](../libraries/symbol-schema.md#multiple-schematic-units).
 
@@ -50,7 +68,8 @@ step, for a component table or an agent. `edits` holds one row per
 result. Each row takes optional `reference`, `value`, `fields` and `footprint`;
 what a row omits is kept. `fields` maps a field ID (`datasheet`, `description`,
 `manufacturer`, `manufacturer_part_number` or a UUID) to `{name, value}`, or to
-`null` to remove that field; fields a row does not name keep their content.
+`null` to remove that field and its saved appearance on every placed unit.
+Fields a row does not name keep their content.
 `footprint` takes the `library`, `definition`, `definition_revision`, `mapping`
 and optional `unconnected_pads` of `pcb.assign_footprint` and follows its rules,
 so changing a placed package still needs a reviewed board update. Reference,
@@ -67,3 +86,11 @@ applying any edits. Use fewer rows or a headless session for a large report.
 A request that changes nothing adds no undo step. A read-only session refuses
 both modes. Rows address the project's single circuit use;
 references per repeated sheet occurrence are not part of this command.
+
+`part.inspect_fields` reads the same rows without changing anything, also in a
+read-only session. The reply is `{revision, components}` in project order, one entry
+per physical component: `component`, `reference`, `value` (as the symbol inspector
+shows it), `units` (placed schematic units), `fields` (field ID to `{name, value}`)
+and `footprint` (`library`, `definition`, `definition_revision` and the definition's
+`name`, or null when no package is assigned). The editor's component table shows these
+rows.

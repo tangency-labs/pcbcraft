@@ -126,7 +126,7 @@ This is #57.
 (#231/#232) draws and edits single-layer, net-addressed outlines and derives their
 conductive material. Automatic and explicit **Pour copper**, thermal connections,
 priority, island filtering, connectivity/ratsnest and zone DRC share that result.
-Fabrication output remains #233; advanced policy remains #304.
+Fabrication output writes the fill as Gerber regions (#233); advanced policy remains #304.
 
 **Behavior.**
 - Drawing a zone works like a Board Outline rectangle or polygon on a copper
@@ -199,13 +199,15 @@ DRC: no new violations, and connectivity is unchanged except for the routed net.
 These need their own design before implementation. They are listed so the
 ribbon's planned entries and the editor guide have a stated destination.
 
-- **Differential pairs and length tuning** (Layout › Route › Pair, Layout › Route › Tune) need
-  net-registry pairs and length rules from slice 2. Pairs reference two net IDs,
-  never name suffixes.
+- **Differential routing and length tuning** (Layout › Route › Pair, Layout › Route › Tune)
+  are still planned. [Authored pair records](../pcb/net-class-editor.md#differential-pairs)
+  identify members by persistent net IDs and do not enforce routing or length rules.
 - **Circular tracks and teardrops:** native [circular track records](../pcb/circular-copper-records.md)
   and [straight via teardrop intents](../pcb/teardrop-records.md) are available through
-  shared commands. Rendering and manufacturing support, DRC and automatic
-  teardrop regeneration remain separate work.
+  shared commands. Native track and via edits regenerate straight-via teardrops
+  in the same transaction. Browser copper edits refuse active teardrops.
+  Rendering, manufacturing output and board DRC for
+  these records remain separate work.
 - **Blind, buried and micro vias** need layer spans checked against the stackup
   and drill pairs in the Excellon output.
 - **Board text** on copper and silkscreen needs independently
@@ -219,7 +221,7 @@ ribbon's planned entries and the editor guide have a stated destination.
   inspection. Footprint lock authoring and locks for zones and board graphics
   are not available yet.
 - **Assembly outputs (rest of #59):** placement (centroid) files and a bill of materials,
-  added as more files in **Manufacture › Fabrication › Outputs** from the board's footprints and
+  added as more files in **Manufacture › Fabrication › Output Setup** from the board's footprints and
   sides.
 - **Pad-level selection:** selecting and cross-probing one pad and its net
   between the schematic and the board.

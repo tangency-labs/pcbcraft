@@ -150,8 +150,37 @@ fn recipe_reader_refuses_wrong_header_and_invalid_records() {
 
 /// The same content in the field order of the struct, as a derived positional sequence.
 fn positional(content: &Value) -> Value {
-    let fields = ["name", "board", "units", "file_stem", "gerber_layers", "drill", "origin", "assembly_profile"];
+    let fields = ["name", "board", "units", "file_stem", "gerber_layers", "drill", "assembly_layers", "origin", "assembly_profile"];
     Value::Array(fields.iter().map(|field| content[field].clone()).collect())
+}
+
+/// The assembly-layer switch is optional, boolean and additive: recipes that leave it off keep
+/// their bytes and the published schema, and it never stands in for a Gerber layer or drill.
+#[test]
+fn assembly_layers_are_an_optional_additive_switch() {
+    let (mut session, mut content) = fixture();
+    content.as_object_mut().unwrap().remove("assembly_profile");
+    set(&mut session, ID, &content).unwrap();
+    let stored = &session.project().unwrap().output_recipes()[0].content;
+    assert!(serde_json::to_value(stored).unwrap().get("assembly_layers").is_none(), "off is not written");
+    assert_eq!(schema()["oneOf"][1]["properties"]["assembly_layers"], json!({"type":"boolean"}));
+    assert!(schema()["oneOf"][1]["required"].as_array().unwrap().iter().all(|field| field != "assembly_layers"));
+    content["assembly_layers"] = json!(true);
+    let accepted = set(&mut session, ID, &content).unwrap();
+    let stored = &session.project().unwrap().output_recipes()[0].content;
+    assert_eq!(serde_json::to_value(stored).unwrap()["assembly_layers"], json!(true));
+    let snapshot = session.snapshot().unwrap();
+    for (gerber_layers, drill, value) in
+        [(json!([]), json!(false), json!(true)), (json!([]), json!(false), json!("yes")), (content["gerber_layers"].clone(), json!(true), json!(1))]
+    {
+        let mut invalid = content.clone();
+        invalid["gerber_layers"] = gerber_layers;
+        invalid["drill"] = drill;
+        invalid["assembly_layers"] = value;
+        assert!(set(&mut session, ID, &invalid).is_err(), "{invalid}");
+    }
+    assert_eq!(session.revision(), accepted);
+    assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
 }
 
 /// Intrinsic and ownership refusals leave both the snapshot and the revision untouched.
@@ -587,8 +616,9 @@ fn recipe_integer_fields_accept_integer_valued_numbers_like_schema() {
 }
 
 /// Verify set, replace and remove each succeed and round-trip through native persistence while a
-/// board geometry command remains refused with the expected unsupported-feature error.
-fn assert_recipe_edits_and_geometry_refusal(session: &mut Session, content: &Value, board: Uuid, layer: Uuid, expected_error: &str) {
+/// board geometry command remains refused with the expected unsupported-feature error and leaves
+/// the revision unchanged. `refused` names the command and its parameters without a revision.
+fn assert_recipe_edits_and_geometry_refusal(session: &mut Session, content: &Value, refused: (&str, Value), expected_error: &str) {
     set(session, ID, content).unwrap();
     let created = session.snapshot().unwrap();
     let reopened = decode_documents(&encode_documents(created.clone()).unwrap()).unwrap();
@@ -610,19 +640,12 @@ fn assert_recipe_edits_and_geometry_refusal(session: &mut Session, content: &Val
     let reopened = decode_documents(&encode_documents(removed).unwrap()).unwrap();
     assert!(reopened.output_recipes().is_empty());
 
-    let err = session
-        .apply(
-            crate::ADD_TRACKS,
-            &json!({
-                "board": board,
-                "layer": layer,
-                "width_nm": 250_000,
-                "points": [{"x_nm": 0, "y_nm": 0}, {"x_nm": 1_000_000, "y_nm": 0}],
-                "expected_revision": session.revision(),
-            }),
-        )
-        .unwrap_err();
+    let (command, mut params) = refused;
+    let revision = session.revision();
+    params["expected_revision"] = json!(revision);
+    let err = session.apply(command, &params).unwrap_err();
     assert_eq!(err, CommandError::Unavailable(expected_error.into()));
+    assert_eq!(session.revision(), revision);
 }
 
 /// Output recipes store project-owned selections and remain editable on boards containing arcs,
@@ -656,15 +679,22 @@ fn recipe_edits_succeed_on_board_with_arcs() {
         "origin": {"kind": "point", "x_nm": 100, "y_nm": -200},
         "assembly_profile": {"profile": Uuid::from_u128(12), "revision": 2},
     });
-    assert_recipe_edits_and_geometry_refusal(&mut session, &content, board, layer, crate::board::arc::UNSUPPORTED);
+    let add_track = json!({
+        "board": board,
+        "layer": layer,
+        "width_nm": 250_000,
+        "points": [{"x_nm": 0, "y_nm": 0}, {"x_nm": 1_000_000, "y_nm": 0}],
+    });
+    assert_recipe_edits_and_geometry_refusal(&mut session, &content, (crate::ADD_TRACKS, add_track), crate::board::arc::UNSUPPORTED);
 }
 
 /// Output recipes remain editable on boards containing teardrops, while copper geometry commands
-/// stay refused.
+/// that cannot keep teardrops stay refused. Track edits regenerate teardrops, but a merge of two
+/// collinear segments, one named by the teardrop, is refused at admission.
 #[test]
 fn recipe_edits_succeed_on_board_with_teardrops() {
     use crate::{
-        ADD_DRAWING, ADD_TRACKS, ADD_VIA,
+        ADD_DRAWING, ADD_TRACKS, ADD_VIA, MERGE_TRACKS,
         board::{
             setup::LayerPurpose,
             teardrop::{EDIT_TEARDROPS, Length, Parameters, Record},
@@ -677,11 +707,12 @@ fn recipe_edits_succeed_on_board_with_teardrops() {
     let layer = copper_layers(&session)[0];
     let center = Point { x_nm: 0, y_nm: 20_000_000 };
     let end = Point { x_nm: 600_000, y_nm: 20_000_000 };
+    let far = Point { x_nm: 1_200_000, y_nm: 20_000_000 };
     session
         .apply(ADD_VIA, &json!({"at": center, "via_diameter_nm": 500_000, "via_drill_nm": 300_000, "expected_revision": session.revision()}))
         .unwrap();
     session
-        .apply(ADD_TRACKS, &json!({"layer": layer, "width_nm": 100_000, "points": [center, end], "expected_revision": session.revision()}))
+        .apply(ADD_TRACKS, &json!({"layer": layer, "width_nm": 100_000, "points": [center, end, far], "expected_revision": session.revision()}))
         .unwrap();
     let target = view(&session).target;
     let outline = view(&session).layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
@@ -696,6 +727,7 @@ fn recipe_edits_succeed_on_board_with_teardrops() {
     let board_view = view(&session);
     let via = board_view.vias().iter().find(|via| via.at == center).unwrap().id;
     let track = board_view.tracks().iter().find(|track| track.start == center).unwrap().id;
+    let next = board_view.tracks().iter().find(|track| track.start == end).unwrap().id;
     let record = Record {
         id: Uuid::from_u128(0x7ea1),
         via,
@@ -720,5 +752,6 @@ fn recipe_edits_succeed_on_board_with_teardrops() {
         "origin": {"kind": "point", "x_nm": 100, "y_nm": -200},
         "assembly_profile": {"profile": Uuid::from_u128(12), "revision": 2},
     });
-    assert_recipe_edits_and_geometry_refusal(&mut session, &content, target.board, layer, crate::board::teardrop::UNSUPPORTED);
+    let merge = json!({"board": target.board, "tracks": [track, next]});
+    assert_recipe_edits_and_geometry_refusal(&mut session, &content, (MERGE_TRACKS, merge), crate::board::teardrop::UNSUPPORTED);
 }

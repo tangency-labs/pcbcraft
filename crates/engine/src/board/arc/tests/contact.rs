@@ -202,6 +202,10 @@ fn arc_touching_foreign_copper_reports_short_and_omits_display_net() {
     assert!(shorts.violations[0].items.contains(&format!("{}:{}", pad_a.key.0, pad_a.key.1)));
     assert!(shorts.violations[0].items.contains(&format!("{}:{}", pad_b.key.0, pad_b.key.1)));
 
+    let report = v.check_design(crate::board::drc::Rules { clearance_nm: 0, ..Default::default() });
+    let finding = report.violations.iter().find(|finding| finding.kind == Kind::Short).unwrap();
+    assert_eq!(finding, &shorts.violations[0]);
+
     let edit_short = short_for_copper_edit(s.project().unwrap(), &BTreeSet::from([arc.id]), &BTreeSet::new()).unwrap();
     assert!(edit_short.is_some());
 }

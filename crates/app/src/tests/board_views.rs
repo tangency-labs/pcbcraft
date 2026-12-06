@@ -1041,6 +1041,37 @@ fn footprint_drag_snaps_to_board_grid_at_several_zoom_levels() {
     }
 }
 
+/// With the view's snapping off, a footprint drag moves by exactly the pointer's travel.
+#[test]
+fn footprint_drag_with_snapping_off_follows_the_pointer_exactly() {
+    let mut h = board_harness();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    let id = h.state().views.active.id();
+    h.state_mut().set_view_snap(id, false);
+    let before = placement(&h);
+    let start = Point { x_nm: before["x_nm"].as_i64().unwrap(), y_nm: before["y_nm"].as_i64().unwrap() };
+    h.state_mut().views.active.camera.center_on(start);
+    h.run();
+    let rect = h.get_by_label("PCB canvas").rect();
+    let from = board_point(&h, start);
+    let destination = from + egui::vec2(23.0, 11.0);
+    let camera = &h.state().views.active.camera;
+    let (a, b) = (camera.unsnapped(from, rect), camera.unsnapped(destination, rect));
+    let expected = Point { x_nm: start.x_nm + b.x_nm - a.x_nm, y_nm: start.y_nm + b.y_nm - a.y_nm };
+    assert_ne!(expected.x_nm % h.state().views.active.camera.snap_nm(), 0);
+    h.hover_at(from);
+    h.run();
+    h.drag_at(from);
+    h.run();
+    h.hover_at(destination);
+    h.run();
+    h.drop_at(destination);
+    h.run();
+    let moved = placement(&h);
+    assert_eq!((moved["x_nm"].as_i64().unwrap(), moved["y_nm"].as_i64().unwrap()), (expected.x_nm, expected.y_nm));
+}
+
 /// Screen positions of a painted text label in the most recent frame only.
 fn painted_text(h: &Harness<'_, PcbApp>, text: &str) -> Vec<egui::Pos2> {
     h.output()
@@ -2233,4 +2264,53 @@ fn pcb_box_selection_cancels_and_respects_filters() {
     );
     board_box_release(&mut h, to, Primary, Modifiers::NONE);
     assert!(h.state().views.active.board.selection.is_empty());
+}
+
+/// The editor-only reference grows with zoom, and the visibility cull uses that grown size: a
+/// footprint pushed just below the canvas still paints the part of its label that reaches in.
+#[test]
+fn zoomed_editor_reference_grows_and_stays_painted_at_the_canvas_edge() {
+    let mut h = board_harness();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    let footprint = h.state().session.project().unwrap().boards().next().unwrap().footprints().next().unwrap();
+    assert!(!footprint.physical_reference, "the fixture must use the editor-only reference label");
+    let (text, position) = (footprint.reference.to_string(), footprint.position);
+    let label = |h: &Harness<'_, PcbApp>| {
+        let canvas = h.get_by_label("PCB canvas").rect();
+        let rects: Vec<egui::Rect> = h
+            .output()
+            .shapes
+            .iter()
+            .filter(|shape| shape.clip_rect == canvas)
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == text => Some(t.galley.rect.translate(t.pos.to_vec2())),
+                _ => None,
+            })
+            .collect();
+        assert!(rects.len() <= 1, "one editor reference label, found {rects:?}");
+        rects.first().copied()
+    };
+    h.state_mut().views.active.camera.set_zoom(1.0);
+    h.state_mut().views.active.camera.center_on(position);
+    h.run();
+    let far = label(&h).expect("the label is painted at far zoom");
+    h.state_mut().views.active.camera.set_zoom(6.0);
+    h.state_mut().views.active.camera.center_on(position);
+    h.run();
+    let near = label(&h).expect("the label is painted at close zoom");
+    assert!(near.height() > far.height() * 1.5, "close zoom must enlarge the label: {far:?} -> {near:?}");
+
+    // Move the view so the label's bottom sits 60% of its height below the canvas: the body is
+    // off-canvas and only the label's upper part reaches in. A cull using the far-zoom size
+    // would skip this footprint.
+    let canvas = h.get_by_label("PCB canvas").rect();
+    let down = canvas.bottom() + near.height() * 0.6 - near.bottom();
+    let scale = h.state().views.active.camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
+    let center = h.state().views.active.camera.center();
+    h.state_mut().views.active.camera.center_on(Point { x_nm: center.x_nm, y_nm: center.y_nm - (down / scale).round() as i64 });
+    h.run();
+    let edge = label(&h).expect("a label reaching into the canvas must be painted");
+    assert!(edge.top() < canvas.bottom() && edge.bottom() > canvas.bottom(), "the label straddles the canvas edge: {edge:?} vs {canvas:?}");
+    assert!((edge.height() - near.height()).abs() < 0.01, "panning keeps the zoomed size");
 }

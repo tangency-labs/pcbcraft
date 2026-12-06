@@ -9,6 +9,34 @@ use crate::{
 use serde_json::json;
 
 #[test]
+fn resolved_copper_keeps_the_ring_hole_when_filling_and_checking_island_contacts() {
+    let material = Arc::new(Regions::circular_ring([0, 0], 2_000_000.0, 500_000.0).unwrap());
+    let at = Point { x_nm: 0, y_nm: 0 };
+    let object = Object {
+        name: "ring pad".into(),
+        kind: ObjectKind::Pad,
+        contour: Contour::from_regions(material.clone(), at),
+        at,
+        layers: Vec::new(),
+        intended_nets: Vec::new(),
+        island: 0,
+        net: None,
+        mechanical: false,
+        local_clearance_nm: 0,
+    };
+    assert_eq!(region(&object.contour, 0).unwrap(), *material);
+    let keepout = Keepout::physical(&object.contour, 200_000, &Memo::default()).unwrap();
+    assert_eq!(keepout.region.contains([0, 0]).unwrap(), Some(false));
+    assert_eq!(keepout.region.contains([1_400_000, 0]).unwrap(), Some(true));
+    assert_eq!(keepout.region.contains([2_600_000, 0]).unwrap(), Some(true));
+
+    let hole_island = Regions::circle([0, 0], 1_000_000).unwrap();
+    let contacting_island = Regions::circle([2_000_000, 0], 1_000_000).unwrap();
+    assert!(!island_contacts_copper(&hole_island, &object).unwrap());
+    assert!(island_contacts_copper(&contacting_island, &object).unwrap());
+}
+
+#[test]
 fn headless_refill_and_status_are_revision_checked_derived_results() {
     let mut s = fixture(Connection::Solid, 0);
     let target = view(&s).target;
@@ -109,7 +137,7 @@ fn higher_priority_foreign_fill_reserves_the_larger_zone_clearance() {
 }
 
 /// Add authored intent through production commands to the accepted physical fixture.
-fn fixture(connection: Connection, min_area: u64) -> Session {
+pub(in crate::board) fn fixture(connection: Connection, min_area: u64) -> Session {
     let mut s = routed_fixture();
     super::super::drc::tests::outline(&mut s);
     let pad = {
@@ -147,6 +175,69 @@ fn solid_fill_obeys_foreign_clearance_and_joins_same_net_pads() {
         }
     }
     assert!(v.ratsnest_with_copper(&result.copper).unwrap().lines.len() < before);
+}
+
+/// A footprint can isolate its pads in a solid zone, and a pad can override that
+/// connection mode while continuing to inherit the authored gap.
+#[test]
+fn pad_process_precedence_controls_solid_zone_contacts() {
+    use super::super::{definition::USER_ARTWORK_FORMAT, pad_process};
+    let source = fixture(Connection::Solid, 0);
+    let board_view = view(&source);
+    let net = board_view.zones()[0].net;
+    let zone_layer = board_view.zones()[0].layer;
+    let first = obstacles(board_view, &BoardGeometry::new(board_view))
+        .unwrap()
+        .into_iter()
+        .find(|pad| pad.pad && pad.net == Some(net) && pad.object.layers.contains(&zone_layer))
+        .unwrap();
+    let (footprint, number) = first.object.name.split_once(':').unwrap();
+    let footprint_id = footprint.strip_prefix("footprint-").unwrap().parse::<u64>().unwrap();
+    let mut snapshot = source.snapshot().unwrap().as_ref().clone();
+    let board = Arc::make_mut(&mut snapshot.board);
+    let key = board.footprints().iter().find(|placed| placed.id == footprint_id).unwrap().key().unwrap();
+    for definition in board.definitions.values_mut() {
+        let definition = Arc::make_mut(definition);
+        definition.format = USER_ARTWORK_FORMAT.into();
+        definition.process =
+            Some(Process { zone_connection: Some(pad_process::Connection::None), thermal_gap_nm: Some(650_000), ..Process::default() });
+    }
+    let isolated = snapshot.boards().next().unwrap();
+    let isolated_fill = compute(isolated).unwrap();
+    assert!(!isolated_fill.zones[0].islands.is_empty());
+    let isolated_pads = obstacles(isolated, &BoardGeometry::new(isolated)).unwrap();
+    let same_net = |pad: &&Obstacle| pad.pad && pad.net == Some(net) && pad.object.layers.contains(&zone_layer);
+    assert!(isolated_pads.iter().filter(same_net).all(|pad| {
+        isolated_fill.zones[0].islands.iter().all(|island| !intersects_copper(&island.region, &pad.object.contour, 650_000).unwrap())
+    }));
+
+    let board = Arc::make_mut(&mut snapshot.board);
+    let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+    definition.pads.iter_mut().find(|pad| pad.number == number).unwrap().process =
+        Some(Process { zone_connection: Some(pad_process::Connection::Solid), ..Process::default() });
+    let packed = crate::persistence::encode_packed(Arc::new(snapshot)).unwrap();
+    let reopened = crate::persistence::decode_packed(&packed).unwrap().project;
+    let board_view = reopened.boards().next().unwrap();
+    let filled = compute(board_view).unwrap();
+    let islands = &filled.zones[0].islands;
+    assert!(!islands.is_empty());
+    let mut solid = 0;
+    for pad in obstacles(board_view, &BoardGeometry::new(board_view))
+        .unwrap()
+        .into_iter()
+        .filter(|pad| pad.pad && pad.net == Some(net) && pad.object.layers.contains(&zone_layer))
+    {
+        let (mode, gap, _) = pad.process.resolve(&board_view.zones()[0].options, pad.through_hole);
+        assert_eq!(gap, 650_000);
+        if mode == Connection::Solid {
+            assert!(islands.iter().any(|island| intersects_copper(&island.region, &pad.object.contour, 0).unwrap()));
+            solid += 1;
+        } else {
+            assert_eq!(mode, Connection::None);
+            assert!(islands.iter().all(|island| !intersects_copper(&island.region, &pad.object.contour, gap).unwrap()));
+        }
+    }
+    assert!(solid > 0);
 }
 
 #[test]
@@ -248,7 +339,8 @@ fn cancellation_and_replaced_sources_never_publish_partial_or_current_copper() {
     assert!(!old.source().is_current(&s));
     assert!(new.source().is_current(&s));
     assert!(old.step(1));
-    assert!(old.take_result().unwrap().is_some());
+    // A captured slot displaced by another source no longer yields even an obsolete fill.
+    assert!(old.take_result().unwrap().is_none());
     assert!(view(&s).filled_zones().is_none());
 }
 
@@ -579,6 +671,7 @@ fn browser_fill_failure_continues_other_checks_but_invalid_responses_fail() {
     let mut missing = wire.clone();
     missing["diagnostics"] = serde_json::Value::Null;
     assert!(job.accept_browser_zones(&missing.to_string()).unwrap_err().contains("omitted checker diagnostics"));
+    assert!(view(&s).filled_zones().is_none(), "malformed success must not publish material");
     let mut broken = wire.clone();
     broken["result"]["Ok"]["members"] = json!([[999999999]]);
     assert!(job.accept_browser_zones(&broken.to_string()).is_err());
@@ -607,6 +700,85 @@ fn incremental_checks_retain_the_fill_used_for_zone_diagnostics() {
         while !job.step(32) {}
         assert_eq!(json!(job.take_report().unwrap()), expected, "browser={browser}");
     }
+}
+
+/// Browser DRC cannot consume a winning-looking reply when the same slot already recorded
+/// an unavailable fill; equal independently computed material may reuse the canonical winner.
+#[test]
+fn browser_checker_uses_only_canonical_same_slot_material() {
+    for failure in [false, true] {
+        let s = fixture(Connection::Solid, 0);
+        let target = view(&s).target;
+        let mut fill_job = s.prepare_zone_fill(target, false).unwrap();
+        let params = json!({"board":target.board});
+        let mut checker = s.design_check_job(&params).unwrap();
+        let request = checker.browser_zone_request().unwrap().unwrap();
+        let response = super::worker::execute(&request);
+        assert!(serde_json::from_str::<serde_json::Value>(&response).unwrap()["result"]["Ok"].is_object());
+        let expected = if failure {
+            assert!(s.fail_zone_fill(fill_job.source(), "Automatic fill worker failed".into()));
+            assert!(view(&s).filled_zones().unwrap().is_err());
+            None
+        } else {
+            let request = fill_job.worker_request().unwrap();
+            Some(fill_job.accept_worker_response(&super::worker::execute(&request)).unwrap().unwrap())
+        };
+        if expected.is_some() {
+            let mut wrong: serde_json::Value = serde_json::from_str(&response).unwrap();
+            let clearance = &mut wrong["result"]["Ok"]["zones"][0]["clearance_nm"];
+            *clearance = json!(clearance.as_i64().unwrap() + 1);
+            assert!(checker.accept_browser_zones(&wrong.to_string()).unwrap_err().contains("published material"));
+        }
+        checker.accept_browser_zones(&response).unwrap();
+        assert!(checker.source().is_current(&s));
+        while !checker.step(32) {}
+        let report = checker.take_report().unwrap();
+        let unavailable = super::super::drc::Kind::ZoneFillUnavailable;
+        if let Some(expected) = expected {
+            assert!(!report.counts.contains_key(&unavailable));
+            assert!(Arc::ptr_eq(&view(&s).filled_zones().unwrap().unwrap(), &expected));
+        } else {
+            assert!(report.counts.contains_key(&unavailable));
+            assert_eq!(view(&s).filled_zones().unwrap().unwrap_err(), "Automatic fill worker failed");
+        }
+        assert_eq!(json!(report), s.check_design(&params).unwrap());
+    }
+}
+
+/// An older native DRC paused before its zone phase must not claim the cache from a
+/// newer authored board that has already filled. Reject publication even if drained.
+#[test]
+fn late_native_check_keeps_newer_authored_fill_current() {
+    let mut session = fixture(Connection::Solid, 0);
+    let board = view(&session).target;
+    let params = json!({"board":board.board});
+    let mut late = session.design_check_job(&params).unwrap();
+    while late.progress().stage != "Dimensions and shorts" {
+        assert!(!late.step(7));
+    }
+    assert!(late.source().is_current(&session));
+    assert!(view(&session).filled_zones().is_none());
+    let zone = view(&session).zones()[0].id;
+    session.apply(
+        super::super::zones::SET_ZONE,
+        &json!({"board":board.board,"zone":zone,"options":Options{connection:Connection::None,..Options::default()},"expected_revision":session.revision()}),
+    ).unwrap();
+    assert_eq!(session.execute(REFILL_ZONES, &params).unwrap()["zone_fill"]["result"]["state"], "ready");
+    let (generation, fill) = view(&session).completed_zone_fill().unwrap();
+    let bytes = crate::persistence::encode_documents(session.snapshot().unwrap()).unwrap();
+    let revision = session.revision();
+    assert!(!late.source().is_current(&session));
+    while !late.step(7) {}
+    assert!(!late.source().is_current(&session));
+    let (still_current, current) = view(&session).completed_zone_fill().expect("obsolete native DRC displaced the newer fill");
+    assert_eq!(still_current, generation);
+    assert!(Arc::ptr_eq(&current, &fill));
+    let mut fresh = session.design_check_job(&params).unwrap();
+    while !fresh.step(7) {}
+    assert!(fresh.source().is_current(&session));
+    assert_eq!(json!(fresh.take_report().unwrap()), session.check_design(&params).unwrap());
+    assert_eq!(session.revision(), revision);
+    assert_eq!(crate::persistence::encode_documents(session.snapshot().unwrap()).unwrap(), bytes);
 }
 
 /// A stricter diagnostic threshold checks retained foreign-zone material without regenerating it.
@@ -786,8 +958,10 @@ fn local_thermal_calculation_matches_the_whole_plane_boolean() {
     let spokes = [
         rect(3_500_000, 4_900_000, 5_000_000, 5_100_000),
         rect(4_900_000, 4_900_000, 5_700_000, 5_100_000),
-        rect(4_900_000, 4_900_000, 5_100_000, 6_300_000),
+        rect(4_900_000, 4_900_000, 5_100_000, 10_300_000),
         rect(2_500_000, 4_900_000, 4_500_000, 5_100_000),
+        rect(5_100_000, 4_500_000, 5_950_000, 4_700_000),
+        rect(5_100_000, 5_300_000, 6_300_000, 5_500_000),
     ];
     let base = clip(&stock, &Regions::union_all(&foreign).unwrap(), Operation::Difference).unwrap();
     let body = clip(&base, &Regions::union_all(&gaps).unwrap(), Operation::Difference).unwrap();
@@ -859,7 +1033,7 @@ fn complex_clearance_does_not_send_all_the_planes_holes_through_the_boolean_budg
 
 /// Two Board Outline rectangles of equal size, one around every fixture footprint and one empty,
 /// under one zone of a pad's net. The zone fills one island on each.
-fn two_islands(remove_unconnected_islands: bool) -> Session {
+pub(super) fn two_islands(remove_unconnected_islands: bool) -> Session {
     let mut s = routed_fixture();
     super::super::drc::tests::outline(&mut s);
     let outline = view(&s).layers().into_iter().find(|layer| layer.purpose == super::super::setup::LayerPurpose::Outline).unwrap().id;
@@ -997,4 +1171,107 @@ fn island_policy_storage_round_trips_and_is_refused_in_other_formats() {
     incomplete_board["zones"][0]["options"].as_object_mut().unwrap().remove("remove_unconnected_islands");
     incomplete.insert(path, serde_json::to_vec(&incomplete_board).unwrap());
     assert!(decode_documents(&incomplete).unwrap_err().contains("required in pcbcraft-board/59"));
+}
+
+/// A pour clears unknown arcs on its layer and keeps same-net arc membership through the worker.
+#[test]
+fn circular_copper_refills_with_clearance_and_matching_worker_contacts() {
+    use super::super::arc::{ArcTrack, Direction, SET_ARCS};
+
+    let mut s = fixture(Connection::Solid, 0);
+    let [front, back] = copper_layers(&s).try_into().unwrap();
+    let anchor = view(&s).ratsnest().unwrap().lines[0].from.clone();
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let arc = |id, layer, start: Point| ArcTrack {
+        id: Uuid::from_u128(id),
+        layer,
+        width_nm: 200_000,
+        center: p(start.x_nm, start.y_nm + 2_000_000),
+        start,
+        end: p(start.x_nm + 2_000_000, start.y_nm + 2_000_000),
+        direction: Direction::Clockwise,
+    };
+    let own = arc(1, front, anchor.position);
+    let foreign = arc(2, front, p(8_000_000, 12_000_000));
+    let opposite = arc(3, back, p(14_000_000, 12_000_000));
+    let target = view(&s).target;
+    s.apply(SET_ARCS, &json!({"arcs":[own,foreign,opposite],"board":target.board,"expected_revision":s.revision()})).unwrap();
+    let v = view(&s);
+    let native = compute(v).unwrap();
+    let area_has = |at| native.zones[0].islands.iter().any(|island| island.region.contains(at).unwrap() == Some(true));
+    let pad = (anchor.footprint.clone(), anchor.pad.number.as_str().to_owned());
+    assert_eq!(native.copper.arcs[&Uuid::from_u128(1)], native.copper.pads[&pad]);
+    let own_node = super::super::track::lands(v).len() + v.tracks().len() + v.vias().len();
+    assert!(native.zones[0].islands.iter().any(|island| island.contacts.contains(&own_node)));
+    assert_ne!(native.copper.arcs[&Uuid::from_u128(2)], native.copper.pads[&pad]);
+    assert!(!area_has([8_000_000, 12_000_000]));
+    assert!(!area_has([8_000_000, 11_800_000]));
+    assert!(area_has([8_000_000, 11_600_000]));
+    assert!(area_has([14_000_000, 12_000_000]));
+    let mut job = s.prepare_zone_fill(target, true).unwrap();
+    let request = job.worker_request().unwrap();
+    let response = super::worker::execute(&request);
+    let accepted = job.accept_worker_response(&response).unwrap().unwrap();
+    assert_eq!(accepted.copper, native.copper);
+    assert_eq!(accepted.zones[0].islands[0].contacts, native.zones[0].islands[0].contacts);
+    let mut corrupted: serde_json::Value = serde_json::from_str(&response).unwrap();
+    corrupted["result"]["Ok"]["arcs"] = json!({});
+    let mut job = s.prepare_zone_fill(target, true).unwrap();
+    let _ = job.worker_request().unwrap();
+    assert!(job.accept_worker_response(&corrupted.to_string()).is_err());
+    let revision = s.revision();
+    let poured = s.execute(REFILL_ZONES, &json!({})).unwrap();
+    assert_eq!(poured["zone_fill"]["result"]["state"], "ready");
+    s.execute(UNFILL_ZONES, &json!({})).unwrap();
+    assert_eq!(s.execute(INSPECT_FILL, &json!({})).unwrap()["zone_fill"]["result"]["state"], "unfilled");
+    assert_eq!(revision, s.revision());
+}
+
+/// Board checks use the retained curved clearance cut, including when zone diagnostics
+/// are calculated in the browser worker under a stricter request rule.
+#[test]
+fn stricter_zone_clearance_reports_curved_copper_in_native_and_worker_checks() {
+    use super::super::{
+        arc::{ArcTrack, Direction, SET_ARCS},
+        drc::CHECK_DESIGN,
+        zones::SET_ZONE,
+    };
+
+    let mut s = fixture(Connection::Solid, 0);
+    let board = view(&s).target.board;
+    let zone = &view(&s).zones()[0];
+    let zone_id = zone.id;
+    let point = |x_nm, y_nm| Point { x_nm, y_nm };
+    let arc = ArcTrack {
+        id: Uuid::from_u128(1),
+        layer: zone.layer,
+        width_nm: 200_000,
+        center: point(8_000_000, 14_000_000),
+        start: point(8_000_000, 12_000_000),
+        end: point(10_000_000, 14_000_000),
+        direction: Direction::Clockwise,
+    };
+    let pair = json!([zone_id.to_string(), arc.id.to_string()]);
+    // The zone approaches the middle of the sweep and is over 1 mm from both endpoint centers.
+    let points = [point(9_200_000, 11_800_000), point(9_800_000, 11_800_000), point(9_800_000, 12_800_000), point(9_200_000, 12_800_000)];
+    s.apply(SET_ZONE, &json!({"zone":zone_id, "points":points, "expected_revision":s.revision()})).unwrap();
+    s.apply(SET_ARCS, &json!({"board":board, "arcs":[arc], "expected_revision":s.revision()})).unwrap();
+
+    let params = json!({"clearance_nm":500_000});
+    let mut job = s.design_check_job(&params).unwrap();
+    let request = job.browser_zone_request().unwrap().unwrap();
+    job.accept_browser_zones(&super::worker::execute(&request)).unwrap();
+    while !job.step(7) {}
+
+    let arc_zone_clearance = |report: &serde_json::Value| {
+        assert!(report["counts"]["unsupported_geometry"].is_null(), "{report:#}");
+        assert!(report["counts"]["zone_fill_unavailable"].is_null(), "{report:#}");
+        report["violations"].as_array().unwrap().iter().any(|finding| finding["kind"] == "clearance" && finding["items"] == pair)
+    };
+    let normal = s.execute(CHECK_DESIGN, &json!({})).unwrap();
+    assert!(!arc_zone_clearance(&normal["design_check"]), "{normal:#}");
+    let stricter = s.execute(CHECK_DESIGN, &params).unwrap();
+    let report = &stricter["design_check"];
+    assert!(arc_zone_clearance(report), "{report:#}");
+    assert_eq!(json!(job.take_report().unwrap()), *report);
 }

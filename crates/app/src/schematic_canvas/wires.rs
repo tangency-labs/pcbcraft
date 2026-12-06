@@ -362,6 +362,18 @@ fn paint_emphasized(painter: &Painter, rect: Rect, camera: &Camera, points: Vec<
     paint_stroke(painter, rect, camera, points, Stroke::new(ink_width, ink_color));
 }
 
+/// Count the wire ends on each junction. One end is a free point, two read as one continuous
+/// route and three or more are drawn as a junction dot.
+pub(super) fn junction_ends(project: &Project) -> std::collections::BTreeMap<u64, usize> {
+    let mut ends = std::collections::BTreeMap::new();
+    for endpoint in project.wires().iter().flat_map(|wire| wire.endpoints()) {
+        if let WireEndpoint::Junction(id) = endpoint {
+            *ends.entry(id).or_default() += 1;
+        }
+    }
+    ends
+}
+
 /// Paint resolved paths, including a disposable symbol move, and free-point markers. As in
 /// KiCad, a free point on one wire end is unconnected and drawn as a small open square; where two
 /// wire ends meet the route reads as continuous, so nothing is drawn; three or more get a filled
@@ -382,6 +394,7 @@ pub(super) fn paint(
     moved: Option<(SymbolPlacement, Point)>,
     selected: &std::collections::BTreeSet<String>,
     highlighted: &std::collections::BTreeSet<String>,
+    net: Option<&std::collections::BTreeSet<WireEndpoint>>,
     appearances: &Appearances,
     paper: pcbcraft_chrome::paper::Appearance,
 ) {
@@ -404,7 +417,7 @@ pub(super) fn paint(
         };
         let override_ = appearances.get(&wire.id());
         let is_selected = selected.contains(&wire.id());
-        let is_highlighted = highlighted.contains(&wire.id());
+        let is_highlighted = highlighted.contains(&wire.id()) || net.is_some_and(|net| net.contains(&wire.endpoints()[0]));
         let color = if is_selected {
             tokens.accent
         } else if is_highlighted {
@@ -427,12 +440,7 @@ pub(super) fn paint(
             paint_stroked_route(painter, rect, camera, route, color, width);
         }
     }
-    let mut ends = std::collections::BTreeMap::<u64, usize>::new();
-    for endpoint in project.wires().iter().flat_map(|wire| wire.endpoints()) {
-        if let WireEndpoint::Junction(id) = endpoint {
-            *ends.entry(id).or_default() += 1;
-        }
-    }
+    let ends = junction_ends(project);
     for (id, point) in project.junctions() {
         let pos = camera.screen(point, rect);
         if !rect.contains(pos) {
@@ -440,7 +448,9 @@ pub(super) fn paint(
         }
         match ends.get(&id).copied().unwrap_or_default() {
             2 => {}
-            0 | 1 if !project.net_labels().iter().any(|label| label.at == point) => paint_dangling(painter, pos, tokens.schematic_wire),
+            0 | 1 if !project.net_labels().iter().any(|label| label.style.contact() && label.at == point) => {
+                paint_dangling(painter, pos, tokens.schematic_wire)
+            }
             0 | 1 => {}
             _ => {
                 painter.circle_filled(pos, theme::SCHEMATIC_JUNCTION_RADIUS, tokens.schematic_wire);
@@ -530,6 +540,80 @@ pub(super) fn leg_at(project: &Project, camera: &Camera, rect: Rect, pointer: Po
     Some(LegTarget { wire: id, route, leg, split, breakable, revision })
 }
 
+/// Two selected wires and the crossing their group menu offers to join, captured when the menu
+/// opened so the edit names exactly what the designer saw.
+#[derive(Clone, Debug)]
+pub(crate) struct JoinTarget {
+    pub(crate) wires: [String; 2],
+    /// Both drawn routes, for the hover preview.
+    pub(crate) routes: [Vec<Point>; 2],
+    /// The one ordinary crossing within the node hit radius of the right-click, if there is
+    /// exactly one.
+    pub(crate) at: Option<Point>,
+    /// Which nets would join, or why the shared check refuses the join.
+    pub(crate) outcome: Result<String, String>,
+    /// The revision the menu was opened at; an edit after another change is refused.
+    pub(crate) revision: u64,
+}
+
+impl JoinTarget {
+    /// Capture a join when exactly two wires and nothing else are selected. The right-click must
+    /// fall within the node hit radius, in screen points, of exactly one of their crossings: a
+    /// click away from every crossing, or near several at a low zoom, is refused rather than
+    /// guessed. The engine's own check then decides whether the join is allowed.
+    pub(crate) fn at(
+        project: &Project,
+        camera: &Camera,
+        rect: Rect,
+        pointer: Pos2,
+        selected: &pcbcraft_engine::selection::Selection,
+        revision: u64,
+    ) -> Option<Self> {
+        if selected.len() != 2 || selected.wires.len() != 2 {
+            return None;
+        }
+        let mut ids = selected.wires.iter().cloned();
+        let wires = [ids.next()?, ids.next()?];
+        let check = |at| project.wire_join(&wires[0], &wires[1], at).map(|join| describe_join(&join.report)).map_err(|error| error.to_string());
+        let crossings = project.wire_crossings(&wires[0], &wires[1]);
+        let near: Vec<_> =
+            crossings.iter().copied().filter(|&point| camera.screen(point, rect).distance(pointer) <= theme::SCHEMATIC_PIN_HIT_RADIUS).collect();
+        let (at, outcome) = match near.as_slice() {
+            [point] => (Some(*point), check(Some(*point))),
+            // No ordinary crossing at all: the shared check says why.
+            [] if crossings.is_empty() => (None, check(None)),
+            [] => (None, Err("right-click the crossing to join there".to_owned())),
+            _ => (None, Err("more than one crossing is under the pointer; zoom in to choose one".to_owned())),
+        };
+        let route = |id: &str| project.wires().iter().find(|wire| wire.id() == id).map(|wire| project.wire_path(wire)).unwrap_or_default();
+        Some(Self { routes: [route(&wires[0]), route(&wires[1])], wires, at, outcome, revision })
+    }
+}
+
+/// Say in one line which nets a join connects, from the shared command's report.
+fn describe_join(report: &serde_json::Value) -> String {
+    if report["already_connected"] == true {
+        return "Adds a junction; these wires are already on one net".to_owned();
+    }
+    let net = |net: &serde_json::Value| {
+        let pins = net["terminals"].as_u64().unwrap_or_default();
+        format!("{} ({pins} {})", net["net"].as_str().unwrap_or_default(), if pins == 1 { "pin" } else { "pins" })
+    };
+    format!("Joins {} with {} at this crossing", net(&report["nets"][0]), net(&report["nets"][1]))
+}
+
+/// Preview a hovered Join at Crossing: both routes in the accent colour and the junction dot
+/// the edit will add.
+pub(super) fn paint_join_preview(painter: &Painter, rect: Rect, camera: &Camera, join: &JoinTarget) {
+    let tokens = Tokens::get();
+    for route in &join.routes {
+        paint_emphasized(painter, rect, camera, route.clone(), tokens.accent, 2.0 * theme::SCHEMATIC_SYMBOL_STROKE);
+    }
+    if let Some(at) = join.at {
+        painter.circle_filled(camera.screen(at, rect), theme::SCHEMATIC_JUNCTION_RADIUS, tokens.accent);
+    }
+}
+
 /// Squared screen distance from `pointer` to the segment `a`–`b`.
 fn distance_sq(pointer: Pos2, a: Pos2, b: Pos2) -> f32 {
     let delta = b - a;
@@ -551,7 +635,7 @@ pub(super) fn paint_leg_preview(painter: &Painter, rect: Rect, camera: &Camera, 
     match hovered {
         Some(super::WireAction::Delete) => paint_route(painter, rect, camera, target.route.clone(), tokens.error),
         Some(super::WireAction::SelectWire) => paint_route(painter, rect, camera, target.route.clone(), tokens.accent),
-        Some(super::WireAction::Heal) => paint_route(painter, rect, camera, target.route.clone(), tokens.accent),
+        Some(super::WireAction::Heal | super::WireAction::CleanUp) => paint_route(painter, rect, camera, target.route.clone(), tokens.accent),
         Some(super::WireAction::DeleteSegment) => paint_route(painter, rect, camera, leg, tokens.error),
         Some(super::WireAction::Slice) => {
             if let Some(point) = target.split {
@@ -655,7 +739,7 @@ pub(super) fn preview(
 /// coincident contact, because it deliberately joins those identities; unrelated ties remain ambiguous.
 fn endpoints(project: &Project, camera: &Camera, rect: Rect) -> Vec<(WireEndpoint, Pos2)> {
     let mut named = std::collections::BTreeMap::new();
-    for label in project.net_labels() {
+    for label in project.net_labels().iter().filter(|label| label.style.contact()) {
         named.entry((label.at.x_nm, label.at.y_nm)).or_insert(WireEndpoint::NetLabel(label.id));
     }
     for (end, _, at) in project.power_terminals() {

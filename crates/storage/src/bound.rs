@@ -52,14 +52,20 @@ impl Directory {
             let metadata = self.file.metadata()?;
             Ok(format!("{}:{}", metadata.dev(), metadata.ino()))
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let (volume, index) = windows_identity(&self.file)?;
+            Ok(format!("{volume:x}:{index:x}"))
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             Err(io::Error::new(io::ErrorKind::Unsupported, "Stable directory identity is unavailable on this platform"))
         }
     }
     /// Refuse a moved/replaced root before passing a private recovery folder to system trash.
-    /// Unix compares the captured handle's device/inode; other hosts stay unavailable until
-    /// an equivalent stable identity check is implemented and qualified.
+    /// Unix compares the captured handle's device/inode; Windows compares the volume serial
+    /// number and file index of the captured handle with a fresh no-follow open of `path`.
+    /// Other hosts stay unavailable until an equivalent stable identity check is qualified.
     pub(super) fn matches_path(&self, path: &Path) -> io::Result<bool> {
         #[cfg(unix)]
         {
@@ -69,7 +75,12 @@ impl Directory {
             let after = current.file.metadata()?;
             Ok(before.dev() == after.dev() && before.ino() == after.ino())
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let current = windows_directory(path)?;
+            Ok(windows_identity(&self.file)? == windows_identity(&current)?)
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = path;
             Err(io::Error::new(io::ErrorKind::Unsupported, "Safe per-part deletion is not available on this platform"))
@@ -317,6 +328,20 @@ fn windows_directory(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+/// The volume serial number and file index that identify an open file or directory on
+/// Windows, read from the handle itself so a later rename or replacement of the path is seen.
+/// Fails when the file system reports the all-ones index (ReFS uses it for identifiers that
+/// do not fit in 64 bits), because every such file would then share one identity.
+#[cfg(windows)]
+fn windows_identity(file: &File) -> io::Result<(u64, u64)> {
+    let information = winapi_util::file::information(file)?;
+    let index = information.file_index();
+    if index == u64::MAX {
+        return Err(io::Error::other("This drive does not report a stable file identifier"));
+    }
+    Ok((information.volume_serial_number(), index))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -342,6 +367,24 @@ mod tests {
         directory.rename("temporary", &directory, "board.json").unwrap();
         assert_eq!(std::fs::read(&outside).unwrap(), b"private");
         assert_eq!(directory.read("board.json", 100).unwrap().unwrap(), b"replacement");
+    }
+
+    /// A directory's identity is stable across opens and spellings and differs between
+    /// folders, so deletion tokens and moved-root checks work on Windows (#707).
+    #[cfg(windows)]
+    #[test]
+    fn windows_identity_binds_one_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        let captured = Directory::open(&first).unwrap();
+        assert_eq!(captured.identity().unwrap(), Directory::open(&first).unwrap().identity().unwrap());
+        assert_ne!(captured.identity().unwrap(), Directory::open(&second).unwrap().identity().unwrap());
+        assert!(captured.matches_path(&first).unwrap());
+        assert!(captured.matches_path(&dir.path().join("second").join("..").join("first")).unwrap());
+        assert!(!captured.matches_path(&second).unwrap());
     }
 
     /// Windows denies ancestor renaming while a verified descendant binding is alive.

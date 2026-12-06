@@ -124,6 +124,56 @@ fn unroute_tee_preserves_shared_trunk() {
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), after);
 }
 
+/// An omitted land still has a plated barrel. Reach it through the pad's other
+/// projection, remove only the selected arm, and leave the retained pad's copper.
+#[test]
+fn unroute_follows_the_barrel_on_a_layer_without_a_land() {
+    use crate::board::padstack::{LayerFeature, SET_PAD_PROPERTIES, tests::route_edit_fixture};
+
+    let mut session = route_edit_fixture();
+    let footprint = view(&session).footprints().next().unwrap();
+    let id = footprint.id.clone();
+    let (from, to) = (footprint.pads[0].center, footprint.pads[1].center);
+    let mut properties = view(&session).pad_properties(&id, "1").unwrap().effective.clone();
+    properties.adopt_legacy_stack();
+    properties.pad_stack.as_mut().unwrap().copper[0].feature = LayerFeature::Omitted;
+    session.apply(SET_PAD_PROPERTIES, &json!({"footprint":id,"pad":"1","properties":properties,"expected_revision":session.revision()})).unwrap();
+    let symbol = session.project().unwrap().symbols[0].id();
+    session
+        .apply(
+            crate::CONNECT_PINS,
+            &json!({"from":{"symbol":symbol,"terminal":"1"},"to":{"symbol":symbol,"terminal":"2"},"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    session.apply(crate::board::update::INITIALIZE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
+
+    let [front, back] = copper_layers(&session)[..] else { panic!("expected front and back") };
+    assert!(view(&session).footprint(&id).unwrap().pads[0].copper_land_on(back).is_none());
+    route(&mut session, front, &[to, Point { x_nm: to.x_nm, y_nm: to.y_nm + 3_000_000 }]).unwrap();
+    let kept = view(&session).tracks()[0].id;
+    route(&mut session, back, &[from, to]).unwrap();
+    let cut = view(&session).tracks().iter().find(|track| track.layer == back).unwrap().id;
+    assert!(view(&session).ratsnest().unwrap().lines.is_empty());
+    let args = json!({"board":view(&session).target.board,"from":{"footprint":id,"pad":"1"},"to":{"footprint":id,"pad":"2"},
+        "expected_revision":session.revision(),"dry_run":true});
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+    let preview = session.execute(UNROUTE_CONNECTION, &args).unwrap();
+    assert_eq!(preview["removed"], json!({"tracks":[cut],"vias":[]}));
+    assert_eq!(preview["unrouted"].as_array().unwrap().len(), 1);
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+    let mut args = args;
+    args["dry_run"] = json!(false);
+    let applied = session.execute(UNROUTE_CONNECTION, &args).unwrap();
+    assert_eq!(applied["removed"], preview["removed"]);
+    assert_eq!(applied["unrouted"], preview["unrouted"]);
+    assert_eq!(view(&session).tracks().iter().map(|track| track.id).collect::<Vec<_>>(), [kept]);
+    assert_eq!(view(&session).ratsnest().unwrap().lines.len(), 1);
+    let after = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(encode_documents(decode_documents(&after).unwrap()).unwrap(), after);
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+}
+
 /// Tiny budgets make monotonic progress without exposing a partial edit. Dropping an apply
 /// midway is inert; changing batch size leaves the preview and real display delta identical.
 #[test]
@@ -373,7 +423,9 @@ fn large_board_candidate_and_delta_work_is_bounded_per_step() {
             layer: drawing_layer,
             points: (0..8_i64).map(|p| Point { x_nm: i * 1_000_000 + p * 100_000, y_nm: -50_000_000 }).collect(),
             closed: false,
+            filled: false,
             stroke_nm: Some(150_000),
+            text: None,
         })
         .collect();
     let drawing_count = drawing_items.len();

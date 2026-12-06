@@ -134,10 +134,11 @@ impl State {
         ui.strong("Silkscreen text");
         properties::field(ui, "Part", |ui| {
             ui.label(footprint.reference.as_ref());
-            if ui
-                .add_enabled(enabled && !edit.dirty && edit.source == source, egui::Button::new("Rename…").small())
-                .on_hover_text("Rename the component in the schematic, PCB and outputs. Apply or reset pending silkscreen edits first.")
-                .clicked()
+            if !edit.component.is_empty()
+                && ui
+                    .add_enabled(enabled && !edit.dirty && edit.source == source, egui::Button::new("Rename…").small())
+                    .on_hover_text("Rename the component in the schematic, PCB and outputs. Apply or reset pending silkscreen edits first.")
+                    .clicked()
             {
                 edit.rename = Some(footprint.reference.to_string());
             }

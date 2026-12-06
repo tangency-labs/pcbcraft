@@ -92,6 +92,9 @@ const KINDS: &[Kind] = &[
     Kind::OutsideBoard,
     Kind::EdgeClearance,
     Kind::CourtyardOverlap,
+    Kind::SilkscreenClearance,
+    Kind::SilkscreenUnavailable,
+    Kind::RuleArea,
     Kind::ZoneNetUnavailable,
     Kind::ZoneDisconnected,
     Kind::ZoneFillUnavailable,
@@ -133,6 +136,9 @@ fn label(kind: Kind) -> &'static str {
         Kind::OutsideBoard => "Outside board",
         Kind::EdgeClearance => "Edge clearance",
         Kind::CourtyardOverlap => "Courtyard overlap",
+        Kind::SilkscreenClearance => "Silkscreen clearance",
+        Kind::SilkscreenUnavailable => "Silkscreen check unavailable",
+        Kind::RuleArea => "Rule area",
     }
 }
 

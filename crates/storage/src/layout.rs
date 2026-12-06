@@ -130,3 +130,5 @@ mod net_registry_tests;
 mod no_connect_tests;
 #[cfg(test)]
 mod occurrence_tests;
+#[cfg(test)]
+mod sheet_text_tests;

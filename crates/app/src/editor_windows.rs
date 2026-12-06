@@ -84,7 +84,13 @@ fn window_title(document: &str) -> String {
 #[derive(Clone, Debug)]
 pub(super) enum ViewAction {
     Browse(crate::project_browser::Action),
-    Workspace { workspace: crate::editor_view::Workspace, placement: pcbcraft_chrome::workspace::Placement },
+    Workspace {
+        workspace: crate::editor_view::Workspace,
+        placement: pcbcraft_chrome::workspace::Placement,
+    },
+    /// New window: a native host laid out like the addressed view's window.
+    NewWindow,
+    /// Open in new window: the addressed view alone in a new native host.
     OpenWindow,
     Detach,
     Dock,
@@ -149,6 +155,17 @@ pub(super) fn viewport(host: HostId) -> ViewportId {
 }
 
 impl PcbApp {
+    /// Whether the addressed host's catalog owns modal input, without rebinding the render slot.
+    pub(super) fn host_catalog_is_modal(&self, host: HostId) -> bool {
+        if host == self.views.host {
+            return self.parts.is_modal();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.windows.panels.get(&host).is_some_and(|panels| panels.parts.is_modal());
+        #[cfg(target_arch = "wasm32")]
+        false
+    }
+
     /// Read host presentation without exchanging its render slot or cached document objects.
     pub(super) fn saved_editor_panels(&self, host: HostId) -> crate::arrangements::PanelState {
         if host == self.views.host {
@@ -253,7 +270,12 @@ impl PcbApp {
             || (IN_BROWSER
                 && matches!(
                     action,
-                    ViewAction::OpenWindow | ViewAction::Detach | ViewAction::Dock | ViewAction::MoveBeside(_) | ViewAction::DetachAt(_)
+                    ViewAction::NewWindow
+                        | ViewAction::OpenWindow
+                        | ViewAction::Detach
+                        | ViewAction::Dock
+                        | ViewAction::MoveBeside(_)
+                        | ViewAction::DetachAt(_)
                 ))
         {
             return;
@@ -273,9 +295,10 @@ impl PcbApp {
         self.queue_view_action(ctx, self.views.active.id(), action);
     }
 
-    /// Create another native view directly, with no intermediate split or movement of a view.
+    /// Create another native window laid out like the current one, with no intermediate split
+    /// or movement of a view.
     pub(super) fn open_editor_window(&mut self, ctx: &Context) {
-        self.queue_view_action(ctx, self.views.active.id(), ViewAction::OpenWindow);
+        self.queue_view_action(ctx, self.views.active.id(), ViewAction::NewWindow);
     }
 
     /// Apply queued layout actions after every child restores the current main host's slots and panels.
@@ -302,12 +325,17 @@ impl PcbApp {
         match action {
             ViewAction::Browse(crate::project_browser::Action::CloseProject) => self.message = self.request_close_document(ctx).err(),
             ViewAction::Browse(action) => {
-                self.apply_browser_action(id, action);
+                self.apply_browser_action(ctx, id, action);
                 if matches!(self.dialog, Dialog::Sheet(_) | Dialog::Hierarchy(_) | Dialog::BoardUpdate(_)) {
                     ctx.send_viewport_cmd_to(viewport(self.views.main), ViewportCommand::Focus);
                 }
             }
             ViewAction::Workspace { workspace, placement } => self.apply_workspace(id, workspace, placement),
+            ViewAction::NewWindow => {
+                if let Some((_, copies)) = self.views.open_window_like(id) {
+                    self.seed_copied_library_views(&copies);
+                }
+            }
             ViewAction::OpenWindow => {
                 self.views.open_window(id);
             }
@@ -479,6 +507,9 @@ impl PcbApp {
             self.views.bind(source.view());
         }
         match &self.dialog {
+            Dialog::BoardProperties(edit) => {
+                self.views.bind(edit.source.view());
+            }
             Dialog::NativePart(edit) => {
                 self.views.bind(edit.source.view());
             }
@@ -488,6 +519,9 @@ impl PcbApp {
             Dialog::NetLabel(edit) => {
                 self.views.bind(edit.source.view());
             }
+            Dialog::Text(edit) => {
+                self.views.bind(edit.source.view());
+            }
             Dialog::Footprint(edit) => {
                 self.views.bind(edit.source.view());
             }
@@ -495,6 +529,15 @@ impl PcbApp {
                 self.views.bind(edit.source.view());
             }
             Dialog::SplitSheet(edit) => {
+                self.views.bind(edit.source.view());
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::CommandSearch(search) => {
+                if let Some(view) = search.view {
+                    self.views.bind(view);
+                }
+            }
+            Dialog::WireCleanup(edit) => {
                 self.views.bind(edit.source.view());
             }
             _ => {}
@@ -635,7 +678,8 @@ impl PcbApp {
     }
 
     /// Close just the addressed native window and discard its unfinished arrangement form while
-    /// another survives. The final window uses the shared unsaved-changes controller; neither
+    /// another survives. An open report moves to the surviving main window.
+    /// The final window uses the shared unsaved-changes controller; neither
     /// dismissal nor promotion changes the project.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn close_editor_host(&mut self, host: HostId, ctx: &Context) {
@@ -652,6 +696,11 @@ impl PcbApp {
             self.bind_editor_host(next);
         }
         self.views.close_host(host);
+        if let Dialog::Report(draft) = &mut self.dialog
+            && draft.host == host
+        {
+            draft.host = self.views.main;
+        }
         if close_dialog || self.arrangement_dialog_host() == Some(host) {
             self.dialog = Dialog::None;
         }
