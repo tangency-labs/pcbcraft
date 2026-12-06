@@ -505,6 +505,30 @@ impl PcbApp {
             self.views.active.board.measure.cancel();
             self.views.active.board.drawing.start(tool, layer);
         }
+        let chamfer_target = self
+            .session
+            .project()
+            .and_then(|project| self.views.active.board.target.and_then(|target| project.board_view(target)))
+            .and_then(|board| crate::board_outline_corners::default_target_drawing(board, self.views.active.board.drawing.selected.as_deref()));
+        let corners = [RibbonTool {
+            icon: ToolIcon::Chamfer,
+            label: "Chamfer",
+            description: "Chamfer corners of a board outline",
+            shortcut: "",
+            enabled: enabled && !editing && chamfer_target.is_some(),
+            active: matches!(self.dialog, Dialog::OutlineCorners(_)),
+            menu_check: None,
+        }];
+        if workspace::ribbon_group(ui, "Corners", &corners) == Some(0)
+            && let Some(drawing) = chamfer_target
+            && let Some(source) = self.views.active.input(&self.session)
+        {
+            self.views.active.board.tracks.cancel();
+            self.views.active.board.measure.cancel();
+            self.views.active.board.drawing.cancel();
+            self.views.active.board.drawing.select(Some(drawing.id.to_string()));
+            self.begin_outline_corners(crate::board_outline_corners::OpenRequest { source, drawing: drawing.id, corners: None });
+        }
     }
 
     /// Persistent layer and dimension fields follow the focused board across every PCB tab.
@@ -770,6 +794,10 @@ impl PcbApp {
             ui.push_id(widget, |ui| shell::canvas(ui, |ui| self.board_clipboard_canvas(ui, id, &label)));
             return;
         }
+        let outline_preview = match &self.dialog {
+            Dialog::OutlineCorners(edit) if edit.source.view() == id => edit.canvas_preview(),
+            _ => None,
+        };
         let Some(project) = self.session.project() else {
             return;
         };
@@ -806,6 +834,7 @@ impl PcbApp {
                         &view.inspection,
                         &markers,
                         self.preferences.units,
+                        outline_preview.as_ref(),
                     )
                 })
             })
@@ -828,6 +857,7 @@ impl PcbApp {
             || pick.reference_pick.is_some()
             || pick.zone_edit.is_some()
             || pick.drawing_edit.is_some()
+            || pick.outline_corners.is_some()
             || pick.track_edit.is_some()
             || pick.placement.is_some())
             && (enabled
@@ -838,6 +868,10 @@ impl PcbApp {
                 && self.views.active.accepts(source, &self.session)
             {
                 self.message = Some(error);
+            }
+            if let Some(request) = pick.outline_corners {
+                self.begin_outline_corners(request);
+                self.repaint_editors(ui.ctx());
             }
             if let Some(target) = pick.properties {
                 self.open_board_properties(target);
