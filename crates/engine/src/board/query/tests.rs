@@ -356,7 +356,7 @@ fn baseline_free_label_only_nets_resolve_at_scale() {
             json!({"sheet": root.id(), "name": format!("Child{idx}"), "x_nm": 50_800_000 * (idx + 1), "y_nm": 25_400_000}),
         );
     }
-    label(&mut session, "SIG_0999", -50_000_000);
+    edit(&mut session, crate::net_labels::ADD, json!({"sheet":root.id(),"name":"SIG_0999","style":"global","x_nm":-50_000_000,"y_nm":0}));
     let expected = assigned_copper(&mut session, "SIG_0999", -30_000_000);
     let mut project = session.snapshot().unwrap().as_ref().clone();
     let sheets = Arc::make_mut(&mut project.sheets);
