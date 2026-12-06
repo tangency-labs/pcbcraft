@@ -158,7 +158,9 @@ fn drag_preview_moves_attached_pins() {
         let doc = &h.state().library_editors.documents[&f.id];
         let item = doc.session.snapshot();
         let handle = shape_handles::handles(&item.objects[&f.body])[7].1;
-        let shift = 2 * doc.camera.snap_nm();
+        // Three steps, not a multiple of the 2.54 mm lead: with the 1.27 mm symbol grid, a
+        // 2.54 mm shift would leave the moved lead's inner end on the old connection point.
+        let shift = 3 * doc.camera.snap_nm();
         let target = Point { x_nm: handle.x_nm - shift, ..handle };
         // The connection end of the upper left pin, which no other object touches.
         let pin = item.objects[&f.left[1]].anchor();
