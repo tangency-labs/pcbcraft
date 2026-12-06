@@ -554,3 +554,48 @@ fn zoom_to_selection_frames_board_objects_with_their_widths() {
         assert!(camera.shows(drawn), "{drawn:?} clear of the cards");
     }
 }
+
+/// Each canvas pane's navigation bar steps, fits and frames only its own view, under a real
+/// pointer click that neither focuses that pane nor reaches its canvas. Zoom to selection waits
+/// for a selection in that view, and the bar is a card Fit frames above. The project stays as it was.
+#[test]
+fn the_navigation_bar_moves_only_its_own_pane() {
+    use pcbcraft_engine::selection::Selection;
+    let mut h = harness();
+    h.set_size(egui::vec2(1400.0, 900.0));
+    resistor_at_origin(&mut h);
+    h.state_mut().browser.open = false;
+    click(&mut h, "View");
+    click(&mut h, "Split editor views");
+    let ctx = h.ctx.clone();
+    h.state_mut().activate_editor(&ctx, ViewId(0));
+    h.run();
+    let before = h.state().session.snapshot().unwrap();
+    let zoom = |h: &Harness<'_, PcbApp>, id: u64| h.state().views.view(ViewId(id)).unwrap().camera.zoom();
+    let near = |a: f32, b: f32| (a - b).abs() < 1e-4 * b;
+    click(&mut h, "Fit (Schematic canvas 2)");
+    let (first, fitted) = (zoom(&h, 0), zoom(&h, 1));
+    let button = h.get_by_label("Zoom in (Schematic canvas 2)").rect();
+    let cards = &h.state().views.view(ViewId(1)).unwrap().canvas_cards;
+    assert!(cards.iter().any(|card| card.contains_rect(button)), "the bar is one of the pane's cards: {cards:?}");
+    same_frame_click(&mut h, button.center());
+    assert!(near(zoom(&h, 1), fitted * 1.25), "{} after one step from {fitted}", zoom(&h, 1));
+    assert_eq!(zoom(&h, 0), first);
+    assert_eq!(h.state().views.active.id(), ViewId(0));
+    assert!(h.state().views.view(ViewId(1)).unwrap().schematic.selection.is_empty());
+    click(&mut h, "Zoom out (Schematic canvas 2)");
+    click(&mut h, "Zoom out (Schematic canvas 2)");
+    assert!(near(zoom(&h, 1), fitted / 1.25));
+    click(&mut h, "Fit (Schematic canvas 2)");
+    assert_eq!(zoom(&h, 1), fitted);
+    assert!(h.get_by_label("Zoom to selection (Schematic canvas 2)").accesskit_node().is_disabled());
+    let symbol = before.symbols()[0].id().to_owned();
+    h.state_mut().views.view_mut(ViewId(1)).unwrap().schematic.selection = Selection::one_symbol(symbol);
+    h.run();
+    assert!(h.get_by_label("Zoom to selection (Schematic canvas 1)").accesskit_node().is_disabled());
+    click(&mut h, "Zoom to selection (Schematic canvas 2)");
+    assert!(zoom(&h, 1) > fitted);
+    assert_eq!(zoom(&h, 0), first);
+    assert!(h.state().message.is_none());
+    assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
