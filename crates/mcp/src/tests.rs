@@ -3005,6 +3005,145 @@ fn pcb_clipboard_payloads_and_component_reuse_share_the_dispatcher() {
     assert_eq!(state["project"]["board"]["footprints"][0]["x_nm"], 7_000_000);
 }
 
+fn relation_fixture() -> (std::sync::Arc<pcbcraft_engine::Project>, Value) {
+    use pcbcraft_engine::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT};
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({"create_board":true})).unwrap();
+    setup.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":setup.revision()})).unwrap();
+    let component = setup.inspect()["project"]["components"][0]["id"].clone();
+    let definition = setup.project().unwrap().footprint_catalog().into_iter().find(|d| d.id == "resistor-0402").unwrap();
+    setup
+        .apply(
+            ASSIGN_FOOTPRINT,
+            &json!({"component":component,"library":definition.library,"definition":definition.id,
+        "definition_revision":definition.revision,"mapping":{"1":"1","2":"2"},"expected_revision":setup.revision()}),
+        )
+        .unwrap();
+    setup
+        .apply(
+            PLACE_ASSIGNED_FOOTPRINT,
+            &json!({"component":component,"x_nm":3_000_000,"y_nm":2_000_000,
+        "expected_revision":setup.revision()}),
+        )
+        .unwrap();
+    (setup.snapshot().unwrap(), setup.inspect()["project"]["board"]["footprints"][0]["id"].clone())
+}
+
+fn lean_execute(server: &mut Server, command: &str, params: Value) -> Value {
+    call(server, "execute", json!({"command":command,"inspect":false,"params":params}))
+}
+
+fn lean_relation_result(server: &mut Server, command: &str, params: Value) -> Value {
+    let reply = lean_execute(server, command, params);
+    assert_ne!(reply["isError"], true, "{reply}");
+    let result = body(&reply);
+    assert!(result.get("project").is_none(), "{result}");
+    result
+}
+
+fn add_lean_relation(server: &mut Server, footprint: &Value) -> Value {
+    let before = body(&call(server, "inspect_project", json!({})));
+    let features = lean_relation_result(server, "pcb.feature_catalog", json!({"fp":footprint}));
+    assert_eq!(features["revision"], before["revision"]);
+    assert_eq!(features["features"], body(&call(server, "execute", json!({"command":"pcb.feature_catalog","params":{"fp":footprint}})))["features"]);
+    let origin = &features["features"].as_array().unwrap().iter().find(|item| item["reference"]["tag"] == "fp.origin").unwrap()["reference"];
+    assert!(origin["fp"].is_u64());
+    assert_eq!(body(&call(server, "inspect_project", json!({}))), before);
+    let added = lean_relation_result(
+        server,
+        "pcb.add_relation",
+        json!({"relation":{"kind":"horizontal","refs":[{"tag":"board.origin"},origin]},
+        "expected_revision":features["revision"]}),
+    );
+    assert!(added["id"].is_string());
+    assert!(added["revision"].as_u64().unwrap() > before["revision"].as_u64().unwrap());
+    added
+}
+
+/// Headless MCP keeps focused relation queries and CRUD replies without project inspection.
+#[test]
+fn headless_lean_relation_queries_and_crud_keep_typed_results() {
+    let (snapshot, footprint) = relation_fixture();
+    let mut server = Server::new(Box::new(Headless::with_project(snapshot)));
+    let added = add_lean_relation(&mut server, &footprint);
+    let before = body(&call(&mut server, "inspect_project", json!({})));
+    let listed = lean_relation_result(&mut server, "pcb.relations", json!({}));
+    assert_eq!(listed["revision"], added["revision"]);
+    assert_eq!(listed["relations"][0]["id"], added["id"]);
+    assert_eq!(listed["relations"][0]["status"], "reference");
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+    let edited = lean_relation_result(
+        &mut server,
+        "pcb.edit_relation",
+        json!({"id":added["id"],"edit":{"suppressed":true},"expected_revision":listed["revision"]}),
+    );
+    assert_eq!(edited["id"], added["id"]);
+    assert_eq!(lean_relation_result(&mut server, "pcb.relations", json!({}))["relations"][0]["status"], "suppressed");
+    let deleted = lean_relation_result(&mut server, "pcb.delete_relations", json!({"ids":[edited["id"]],"expected_revision":edited["revision"]}));
+    assert_eq!(deleted.get("id"), Some(&Value::Null));
+    assert_eq!(lean_relation_result(&mut server, "pcb.relations", json!({})), json!({"revision":deleted["revision"],"relations":[]}));
+}
+
+/// Lean dispatch still requires exactly the disclosed loss and a current one-use capability;
+/// only the successful apply returns the captured Cut payload.
+#[test]
+fn headless_lean_checked_cut_keeps_preview_and_clipboard() {
+    use pcbcraft_engine::{
+        SessionScope,
+        board::clipboard::{BoardFragment, CUT},
+    };
+    let (snapshot, footprint) = relation_fixture();
+    let mut read_only = Server::new(Box::new(Headless::with_scope(SessionScope::ReadOnly, Some(snapshot.clone()))));
+    let mut server = Server::new(Box::new(Headless::with_project(snapshot)));
+    let added = add_lean_relation(&mut server, &footprint);
+    let before = body(&call(&mut server, "inspect_project", json!({})));
+    let items = json!({"footprints":[footprint]});
+    let cut = lean_execute(&mut server, CUT, json!({"items":items,"expected_revision":before["revision"]}));
+    assert_eq!(cut["isError"], true, "{cut}");
+    assert_eq!(cut["structuredContent"]["error"]["details"]["reason"], "would_lose");
+    let preview_params = json!({"intent":{"command":CUT,"params":{"items":items}},"expected_revision":before["revision"]});
+    let preview = lean_relation_result(&mut server, "pcb.preview_relation", preview_params.clone());
+    assert_eq!(preview["revision"], before["revision"]);
+    assert!(preview.get("clipboard").is_none());
+    let review = &preview["relation_preview"];
+    assert!(review["token"].is_string());
+    let losses = review["disclosure"]["losses"].as_array().unwrap();
+    assert_eq!(losses.len(), 1);
+    assert_eq!(losses[0]["id"], added["id"]);
+    assert_eq!(review["disclosure"]["remaps"], json!([]));
+    let mut decision = json!({"token":review["token"],"accept_loss":[],"confirm_remaps":[],"expected_revision":before["revision"]});
+    let denied = lean_execute(&mut server, "pcb.apply_relation_preview", decision.clone());
+    assert_eq!(denied["isError"], true, "{denied}");
+    assert_eq!(denied["structuredContent"]["error"]["code"], "invalid_params");
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
+    decision["accept_loss"] = json!([losses[0]["id"]]);
+    // Relation reads are reviewed read commands: a read-only session lists its own snapshot's
+    // relations and the same native features, but cannot preview or apply.
+    assert_eq!(lean_relation_result(&mut read_only, "pcb.relations", json!({}))["relations"], json!([]));
+    assert_eq!(
+        lean_relation_result(&mut read_only, "pcb.feature_catalog", json!({"fp":footprint}))["features"],
+        lean_relation_result(&mut server, "pcb.feature_catalog", json!({"fp":footprint}))["features"]
+    );
+    for (id, args) in [("pcb.preview_relation", preview_params), ("pcb.apply_relation_preview", decision.clone())] {
+        let refused = lean_execute(&mut read_only, id, args);
+        assert_eq!(refused["isError"], true, "{refused}");
+        assert_eq!(refused["structuredContent"]["error"]["code"], "out_of_scope");
+    }
+    let applied = lean_relation_result(&mut server, "pcb.apply_relation_preview", decision.clone());
+    assert_eq!(applied["candidate_digest"], review["candidate_digest"]);
+    assert_eq!(applied["intent_digest"], review["intent_digest"]);
+    assert!(BoardFragment::from_text(applied["clipboard"].as_str().unwrap()).is_ok());
+    assert_eq!(applied["clipboard_notice"], json!({"kind":"relations_not_carried","count":1}));
+    let after = body(&call(&mut server, "inspect_project", json!({})));
+    assert_eq!(after["revision"], applied["revision"]);
+    assert!(after["project"]["board"]["footprints"].as_array().unwrap().is_empty());
+    decision["expected_revision"] = applied["revision"].clone();
+    let replay = lean_execute(&mut server, "pcb.apply_relation_preview", decision);
+    assert_eq!(replay["isError"], true, "{replay}");
+    assert_eq!(replay["structuredContent"]["error"]["details"]["reason"], "stale_preview");
+    assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), after);
+}
+
 /// Text preparation returns the portable payload when inspection is suppressed; a client can
 /// review/relay it without editing a project or invoking the OS clipboard.
 #[test]
