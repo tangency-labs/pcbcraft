@@ -126,7 +126,11 @@ editor's connectivity and airwires still count the untrimmed island. DRC runs
 this check one island at a time, so stopping a check during the trim takes
 effect after the current island.
 Thermal spokes narrower than the minimum width are not written either, so keep
-the spoke width at least as large. A thermal zone whose minimum width exceeds
+the spoke width at least as large.
+Copper exactly as wide as the minimum width is kept. Where such copper leaves
+the geometry kernel too thin a core to work with, that island is trimmed with a
+radius up to 3 µm smaller, so copper up to 6 µm narrower than the width can
+also stay there. A thermal zone whose minimum width exceeds
 its spoke width is still accepted, but Properties shows a warning beside the
 field and fill inspection lists it under the zone's `warnings` with reason
 `min_width_exceeds_spoke_width`. The warning compares the zone's own spoke
