@@ -166,6 +166,9 @@ pub struct SymbolDefinition {
     pub defaults: Option<crate::library::Defaults>,
     /// Explicit default category for symbol-only workflows; never inferred from names or drawings.
     pub category: Option<crate::library::parts::CategoryBinding>,
+    /// Where the drawing came from, such as a datasheet or another library. Only
+    /// `pcbcraft-symbol/9` carries it; it is descriptive and never fetched.
+    pub source: Option<crate::board::definition::Source>,
     pub(crate) reference_prefix: String,
     pub(crate) value: String,
     /// Logical terminals in native terminal order; geometry is the first appearance only.
@@ -234,6 +237,7 @@ impl SymbolDefinition {
     /// Native schema retained when pinning or exporting an unchanged definition.
     pub fn format(&self) -> &'static str {
         match self.format_version {
+            9 => crate::library::SYMBOL_FORMAT_V9,
             8 => crate::library::SYMBOL_FORMAT_V8,
             7 => crate::library::SYMBOL_FORMAT_V7,
             6 => crate::library::SYMBOL_FORMAT_V6,

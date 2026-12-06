@@ -42,6 +42,15 @@ registration is saved in personal settings and reloaded in the background at
 startup. **Refresh** rereads the selected folder; **Relocate** chooses its new
 location. Missing sources remain listed with their names and errors.
 
+On desktop, choosing an empty folder in **Add library** offers **Create a library
+here** instead of an error: the **New library** form opens with that folder
+shown, its name prefilled from the folder name. Enter the library name, portable
+ID and license, then choose **Create library here** to write `library.json` into
+that folder itself and register it. **Cancel** writes nothing, and choosing a
+folder through **Add library** alone never writes files. A folder that contains
+other files but no `library.json` keeps the ordinary load error, and
+**Relocate** does not offer creation.
+
 On desktop a bundle is validated and installed into a new folder chosen in the
 picker. Existing files/folders are never overwritten, and registration happens
 only after the complete installation succeeds. A bundle whose every included
@@ -569,9 +578,15 @@ make a refused one loadable.
 
 ## Edit and publish native items
 
-On desktop, **New → Library** creates a native library in an unused folder and
+On desktop, **New → Library** creates a native library in a folder you choose and
 registers it after its manifest is durably written. Choose its name, portable
-library ID and license before selecting the folder. The `user` placeholder,
+library ID and license, then **Choose folder…**. Pick an existing empty folder to
+make it the library itself, or make a new folder in the picker. A folder that
+already contains anything is refused and nothing is written. If creation fails
+partway, cleanup removes the files and folders it made, including a folder it
+created, so a chosen folder is usually left empty for another try. Cleanup is best
+effort: anything another program made or replaced meanwhile is kept, and the error
+then says what remains, so that folder must be emptied before trying again. The `user` placeholder,
 `project-` IDs and bundled identities cannot be publishing destinations. External
 source manifests claiming `project-` IDs are refused; existing project-pinned
 records keep their addresses.
@@ -694,8 +709,8 @@ reading the whole project. Give exactly one address:
 Every reply has the unchanged project `revision`, `source` (`library` or
 `project`) and `definition`. The definition uses the native symbol fields
 (`library`, `id`, `revision`, `format`, `name`, `reference_prefix`,
-`default_value`, and `provenance`, `behavior`, `defaults` and `category` when
-present). Each entry in `units` keeps its native `id` and `drawing` and lists
+`default_value`, and `provenance`, `behavior`, `defaults`, `category` and the
+symbol's own [`source`](symbol-schema.md#source-provenance) when present). Each entry in `units` keeps its native `id` and `drawing` and lists
 its `pins` as rows:
 
 | Field | Meaning |
