@@ -592,6 +592,42 @@ fn complete_initial_setup_drafts_preserve_legacy_drawings() {
     assert_eq!(persistence::encode_documents(s.snapshot().unwrap()).unwrap(), before);
 }
 
+/// Initializing a board made by `pcb.create_board` keeps the Board Outline layer ID callers
+/// already read, with or without an outline drawing on it, and changes only the board document.
+#[test]
+fn initializing_a_created_board_keeps_its_outline_layer_identity() {
+    for with_drawing in [false, true] {
+        let mut s = Session::default();
+        s.apply("project.new", &json!({})).unwrap();
+        apply(&mut s, crate::board::identity::CREATE_BOARD, json!({}));
+        let outlines = |s: &Session| -> Vec<Uuid> {
+            let board = s.project().unwrap().boards().next().unwrap();
+            board.layers().into_iter().filter(|l| l.purpose == LayerPurpose::Outline).map(|l| l.id).collect()
+        };
+        let [edge] = outlines(&s)[..] else { panic!("one Board Outline layer") };
+        let drawing = with_drawing.then(|| {
+            let points = json!([{"x_nm":0,"y_nm":0},{"x_nm":1_000_000,"y_nm":0},{"x_nm":1_000_000,"y_nm":1_000_000}]);
+            apply(&mut s, crate::ADD_DRAWING, json!({"layer":edge,"points":points,"closed":true}));
+            s.project().unwrap().boards().next().unwrap().drawings()[0].id
+        });
+        let before = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+        apply(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+        let setup = s.project().unwrap().board_setup().unwrap();
+        assert!(setup.layers().iter().any(|l| l.id == edge && l.purpose == LayerPurpose::Outline));
+        assert_eq!(outlines(&s), [edge], "with_drawing={with_drawing}");
+        if let Some(drawing) = drawing {
+            let drawings = s.project().unwrap().boards().next().unwrap().drawings();
+            assert!(drawings.iter().any(|d| d.id == drawing && d.layer == edge));
+        }
+        let after = saved_board(&s);
+        let board = persistence::test_board_path(&after);
+        assert_eq!(after.keys().collect::<Vec<_>>(), before.keys().collect::<Vec<_>>());
+        for (path, bytes) in &before {
+            assert_eq!(after[path] == *bytes, *path != board, "{path} with_drawing={with_drawing}");
+        }
+    }
+}
+
 /// Write the board's file, check its header, and require a decode/encode round trip to keep every byte.
 fn saved_board(s: &Session) -> persistence::Documents {
     let documents = persistence::encode_documents(s.snapshot().unwrap()).unwrap();

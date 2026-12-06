@@ -54,6 +54,12 @@ impl Draft {
         format!("output_setup:{}:{}:{recipe}", self.view.0, self.board.board)
     }
 
+    /// The form's Cancel target, which `editor.inspect` reports as the dialog's dismiss.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn dismiss_target(&self) -> String {
+        format!("{}:cancel", self.scope())
+    }
+
     /// Load the selected recipe or the board's default selection into independent form fields.
     fn load(&mut self, recipe: Option<Uuid>) {
         self.recipe = recipe;

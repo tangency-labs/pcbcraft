@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::materials::{self, Construction, Material};
-use crate::{CommandError, Session, fresh_id};
+use crate::{CommandError, SET_BOARD_SETUP, Session, fresh_id};
 
 #[cfg(test)]
 mod tests;
@@ -426,6 +426,11 @@ impl BoardSetup {
     /// be changed with its physical stackup, so this builder refuses copper. The source setup
     /// is unchanged; callers adopt the candidate through revision-checked `pcb.set_board_setup`.
     pub fn with_added_technical_layer(&self, name: String, purpose: LayerPurpose, side: Option<Side>) -> Result<Self, CommandError> {
+        self.with_technical_layer_id(fresh_id()?, name, purpose, side)
+    }
+
+    /// Adopt a known stable layer identity when importing user artwork.
+    pub(crate) fn with_technical_layer_id(&self, id: Uuid, name: String, purpose: LayerPurpose, side: Option<Side>) -> Result<Self, CommandError> {
         if purpose == LayerPurpose::Copper {
             return Err(CommandError::InvalidParams("copper layers must be defined with the physical stackup".into()));
         }
@@ -434,7 +439,7 @@ impl BoardSetup {
             return Err(CommandError::InvalidParams(format!("duplicate layer name: {name}")));
         }
         let mut layers = self.layers.clone();
-        layers.push(Layer { id: fresh_id()?, name, purpose, side });
+        layers.push(Layer { id, name, purpose, side });
         Self::try_from(SetupRecords { materials: self.materials.clone(), layers, stackup: self.stackup.clone() }).map_err(CommandError::InvalidParams)
     }
 
@@ -619,19 +624,20 @@ impl BoardSetup {
         self.stackup.strata.iter().map(Stratum::thickness_nm).sum()
     }
 
-    /// Build an unapplied initial setup, retaining existing technical-layer identities so old
-    /// Board Outline drawings stay attached. The board and its history remain unchanged.
-    pub(super) fn initial(board: &super::Board, copper_layers: u64) -> Result<Self, CommandError> {
-        let mut setup = Self::preset(copper_layers)?;
-        if let Some(data) = &board.drawings
-            && !data.layers.is_empty()
-        {
-            setup.layers.retain(|layer| layer.purpose != LayerPurpose::Outline);
-            setup.layers.extend(data.layers.iter().cloned());
-            setup = Self::try_from(SetupRecords { materials: setup.materials, layers: setup.layers, stackup: setup.stackup })
-                .map_err(CommandError::InvalidParams)?;
+    /// Build an unapplied initial setup for an unconfigured board, retaining the identities of
+    /// every technical layer it already resolves: authored drawing layers and the virtual Board
+    /// Outline whose derived ID a caller may already hold. Outline drawings therefore stay
+    /// attached. A board that already has a setup is refused; use its existing catalog instead.
+    /// The board and its history remain unchanged.
+    pub(super) fn initial(view: super::view::BoardView<'_>, copper_layers: u64) -> Result<Self, CommandError> {
+        if view.setup().is_some() {
+            return Err(CommandError::Unavailable("board setup already exists; edit it with pcb.set_board_setup".to_owned()));
         }
-        Ok(setup)
+        let mut setup = Self::preset(copper_layers)?;
+        // Without a setup the resolved catalog holds only technical layers, and always one outline.
+        setup.layers.retain(|layer| layer.purpose != LayerPurpose::Outline);
+        setup.layers.extend(view.layers());
+        Self::try_from(SetupRecords { materials: setup.materials, layers: setup.layers, stackup: setup.stackup }).map_err(CommandError::InvalidParams)
     }
 
     /// Initialize any supported even copper-layer count without inventing material or thickness.
@@ -741,7 +747,9 @@ impl Session {
     /// Create the initial topology once. Populated boards require explicit opt-in to resolve
     /// existing ComponentSide/AllCopper bindings through the engine's front/all-copper rules;
     /// marker-only pads remain markers. Placements, definitions and mappings are unchanged.
-    /// Existing technical drawing layers are promoted with their original identities. Optional
+    /// Without a supplied `setup`, existing technical drawing layers, including the Board Outline
+    /// layer a board created without a setup reports, are promoted with their original
+    /// identities; a supplied setup is adopted as given, so the caller keeps those IDs. Optional
     /// silkscreen settings and a supplied complete setup draft are validated before publication;
     /// occupied drawing layers must remain valid in the adopted catalog.
     pub(crate) fn initialize_board_setup(&mut self, params: &Value) -> Result<(), CommandError> {
@@ -763,7 +771,9 @@ impl Session {
             }
             setup
         } else {
-            BoardSetup::initial(&project.board, count)?
+            let target = project.resolve_board(None)?;
+            let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+            BoardSetup::initial(view, count)?
         };
         let mut project = project.clone();
         let board = std::sync::Arc::make_mut(&mut project.board);
@@ -784,24 +794,39 @@ impl Session {
         Ok(())
     }
 
-    /// Validate the entire candidate before one atomic edit. Renames and thickness/material
-    /// edits preserve identity. Populated topology changes require explicit consent and compatible
-    /// surviving layer roles/surface IDs; occupied drawing-layer and track-layer removals are always rejected.
-    /// Catalog reordering alone is a no-op and does not advance revision or clear redo.
-    /// Existing pinned material revisions cannot be rewritten; use a new revision and explicit references.
-    /// Optional silkscreen settings join the same validated edit, retaining no-op history semantics.
-    pub(crate) fn set_board_setup(&mut self, params: &Value) -> Result<(), CommandError> {
+    /// Apply `pcb.set_board_setup` as one undoable edit and return the resulting revision.
+    /// The usual scope, revision, command parameters and setup preview token checks apply.
+    /// After validation, the synchronous callback runs immediately before publishing an authored
+    /// change or clearing a cached preview. Refusal preserves the snapshot, revision, history,
+    /// preview and edit observer. An authored no-op does not advance revision and skips the
+    /// callback if there is no preview to clear.
+    pub fn apply_board_setup_with_commit<E: From<CommandError>>(
+        &mut self,
+        params: &Value,
+        authorize: impl FnOnce() -> Result<(), E>,
+    ) -> Result<u64, E> {
+        self.authorize_command(SET_BOARD_SETUP)?;
+        self.refuse_stale(SET_BOARD_SETUP, params)?;
+        self.validate_project_command(SET_BOARD_SETUP, params)?;
         self.check_revision(params)?;
         self.validate_board_setup_token(params)?;
         if let Some(project) = self.board_setup_candidate(params)? {
-            self.change(project)?;
+            let (project, highest) = self.prepare_change(project)?;
+            authorize()?;
+            self.publish_prepared_change(project, highest);
+            self.report_committed(SET_BOARD_SETUP, params);
+        } else if self.setup_preview.is_some() {
+            authorize()?;
+            self.setup_preview = None;
         }
-        self.setup_preview = None;
-        Ok(())
+        Ok(self.revision())
     }
 
     /// Build the same candidate for Preview and Apply, checking setup-specific constraints.
-    /// Shared edit preparation checks cross-project invariants before any publication.
+    /// Keep the profile identity and pinned material revisions. Populated topology changes need
+    /// explicit consent and compatible surviving bindings; occupied drawing and track layers
+    /// must remain valid. A catalog reorder alone is a no-op. Optional silkscreen settings are
+    /// included in the candidate. Shared edit preparation then checks cross-project invariants.
     pub(super) fn board_setup_candidate(&self, params: &Value) -> Result<Option<crate::Project>, CommandError> {
         let project = self.open_project()?;
         let (setup, _) = groups::candidate(project, &params["setup"])?;
@@ -827,6 +852,7 @@ impl Session {
         }
         if !before.same_topology(&setup) {
             super::padstack::validate_topology_change(&project.board, before, &setup).map_err(CommandError::InvalidParams)?;
+            super::footprint_rule_area::validate_topology_change(&project.board, before, &setup).map_err(CommandError::InvalidParams)?;
         }
         let silkscreen = params
             .get("silkscreen")

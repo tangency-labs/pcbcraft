@@ -1,0 +1,8 @@
+(kicad_pcb (version 20221018) (generator pcbcraft_test)
+ (general (thickness 1.6))
+ (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (36 "B.SilkS" user) (37 "F.SilkS" user) (44 "Edge.Cuts" user))
+ (gr_rect (start 0 0) (end 30 30) (layer "Edge.Cuts") (width 0.05))
+ (gr_text "FL" (at 10 10 90) (layer "F.SilkS")
+   (effects (font (size 1.4 1.0) (thickness 0.15)) (justify left top)))
+ (gr_text "BL" (at 20 20) (layer "B.SilkS")
+   (effects (font (size 1.4 1.0) (thickness 0.15)) (justify left mirror))))

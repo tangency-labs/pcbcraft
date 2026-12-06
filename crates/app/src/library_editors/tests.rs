@@ -326,6 +326,50 @@ fn native_library_close_preserves_unsaved_authoring() -> eframe::Result {
     Ok(())
 }
 
+/// The shared toolbar arms a real pad placement and closing the outline commits one insertion.
+#[test]
+fn footprint_editor_draws_a_numbered_polygon_pad() {
+    use pcbcraft_engine::authoring::Primitive;
+    use pcbcraft_engine::schematic::Point;
+
+    let mut app = PcbApp::default();
+    app.new_library_item(Kind::Footprint);
+    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 900.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    let id = h.state().library_editors.active.unwrap();
+    h.state_mut().library_editors.documents.get_mut(&id).unwrap().camera.set_zoom(8.);
+    crate::tests::click(&mut h, "Polygon pad");
+    assert!(matches!(h.state().library_editors.documents[&id].tool, canvas::Tool::Draw { kind: canvas::Place::PolygonPad, .. }));
+    let area = h.get_by_label("Library canvas").rect();
+    let corners = [(-600_000, -600_000), (600_000, -600_000), (600_000, 600_000), (-600_000, 600_000)];
+    let click_at = |h: &mut Harness<'_, PcbApp>, (x_nm, y_nm)| {
+        let position = h.state().library_editors.documents[&id].camera.screen(Point { x_nm, y_nm }, area);
+        crate::tests::same_frame_click(h, position);
+    };
+    for corner in &corners[..3] {
+        click_at(&mut h, *corner);
+    }
+    click_at(&mut h, (300_000, 0));
+    click_at(&mut h, corners[0]);
+    let doc = &h.state().library_editors.documents[&id];
+    assert!(matches!(&doc.tool, canvas::Tool::Polyline { points, .. } if points.len() == 4), "{:?}", doc.tool);
+    assert_eq!(doc.session.revision(), 0);
+    assert!(doc.error.is_some());
+    h.key_press(egui::Key::Backspace);
+    h.run();
+    click_at(&mut h, corners[3]);
+    click_at(&mut h, corners[0]);
+    let doc = &h.state().library_editors.documents[&id];
+    assert_eq!(doc.session.revision(), 1, "{:?}", doc.error);
+    let item = doc.session.snapshot();
+    let Some(Primitive::Pad { pad }) = item.objects.values().find(|obj| matches!(obj, Primitive::Pad { pad } if pad.shape.is_polygon())) else {
+        panic!("expected numbered polygon pad");
+    };
+    assert_eq!(pad.number, "3");
+    assert_eq!((pad.width_nm, pad.height_nm), (1_200_000, 1_200_000));
+    assert_eq!(item.native().unwrap()["format"], "pcbcraft-footprint/10");
+}
+
 /// The rendered canvas selects copper ahead of an enclosing unfilled graphic, commits a move
 /// once, and cancels a two-click drawing without consuming history.
 #[test]
@@ -494,9 +538,15 @@ fn file_completions_keep_their_owner_and_release_disconnected_workers() {
     let send = editors.files.stand_in();
     send.send(Ok(io::Outcome::Opened(Box::new((*before).clone())))).unwrap();
     editors.poll();
+    // The identity is already open: no second document, no failed open, the open one is shown
+    // and its unsaved edit is untouched (the file was not loaded over it).
     assert_eq!(editors.documents.len(), 2);
     assert_eq!(editors.documents[&id].session.snapshot(), before);
-    assert!(editors.notice.as_ref().unwrap().contains("already open"));
+    assert!(editors.documents[&id].session.dirty());
+    assert_eq!(editors.active, Some(id));
+    assert_eq!(editors.pending_document, Some(id));
+    assert_eq!(editors.take_failed_open(), None);
+    assert_eq!(editors.notice.as_deref(), Some("This library item is already open; switched to it. The file was not loaded."));
 }
 
 /// Explicit source view IDs select the correct immutable definition, preserve project bytes,
@@ -527,6 +577,56 @@ fn definition_forks_and_project_focus_keep_document_authority_separate() {
     use pcbcraft_mcp::live::Editor as _;
     assert!(crate::live_control::LiveEditor { app: &mut app, ctx: &ctx }.refusal("project.rename").is_none());
     drop(send);
+}
+
+/// The existing board ribbon opens the placement's pin even without a schematic assignment.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn board_only_reference_image_opens_from_its_offline_pinned_footprint() {
+    use egui_kittest::kittest::NodeT as _;
+    use pcbcraft_engine::{
+        kicad_import,
+        persistence::{decode_packed, encode_packed},
+    };
+
+    let schematic = kicad_import::import(include_str!("../../../kicad/tests/fixtures/divider.kicad_sch"), "Reference image").unwrap();
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAAECAIAAAArjXluAAAACXBIWXMAAA9hAAAPYQGoP6dpAAAAEklEQVR4nGNQaahXMOhkwEYBAG3oB/HmjYP0AAAAAElFTkSuQmCC";
+    let source = format!(
+        r#"(kicad_pcb (version 20260206)
+         (footprint "Original:Reference" (layer "F.Cu") (at 10 10) (attr board_only) (property "Reference" "I1")
+           (image (at 1 2) (scale 1.5) (layer "F.Fab") (data "{png}"))))"#
+    );
+    let imported = kicad_import::board::import(schematic, &source).unwrap();
+    let saved = encode_packed(imported.project).unwrap();
+    let project = decode_packed(&saved).unwrap().project;
+    let board = project.boards().next().unwrap();
+    let placement = board.footprints().find(|placement| placement.reference == "I1").unwrap();
+    assert!(placement.component.is_empty());
+    let pinned = board.footprint_definition(&placement.id).unwrap();
+
+    let mut app = PcbApp::default();
+    app.session.open_snapshot(project.clone());
+    app.home = false;
+    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    let view = h.state().views.active.id();
+    let ctx = h.ctx.clone();
+    h.state_mut().run_window_command(&ctx, "view.set_workspace", &json!({"view":view.0,"workspace":"board"})).unwrap();
+    let view = h.state().views.active.id();
+    h.state_mut().run_window_command(&ctx, "view.select_footprints", &json!({"view":view.0,"footprints":[placement.id]})).unwrap();
+    h.run();
+    crate::tests::click(&mut h, "Libraries");
+    let edit_copy = "Edit the selected definition as an independent copy";
+    assert!(!h.get_by_label(edit_copy).accesskit_node().is_disabled());
+    crate::tests::click(&mut h, edit_copy);
+    h.run();
+    let editors = &h.state().library_editors;
+    let editor = &editors.documents[&editors.active.unwrap()];
+    let item = editor.session.snapshot();
+    assert_eq!(item.assets, pinned.assets);
+    assert_eq!(item.reference_images, pinned.reference_images);
+    assert_eq!(editor.reference_images.extents(&item).count(), 4);
+    assert!(Arc::ptr_eq(&h.state().session.snapshot().unwrap(), &project));
 }
 
 /// Live view actions share selection/navigation handlers while preserving definition bytes,
@@ -729,6 +829,53 @@ fn picker_opens_definition_beside_project_without_changing_project_authority() {
     h.get_by_label("Library canvas");
     assert!(Arc::ptr_eq(&project, &h.state().session.snapshot().unwrap()));
 }
+/// The drawing canvas has the navigation bar without Zoom to selection: it steps the zoom about
+/// the canvas and Fit returns to the framed drawing, leaving the drawing's history alone.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_definition_canvas_navigation_bar_steps_and_fits() {
+    let mut app = PcbApp::default();
+    app.new_library_item(Kind::Footprint);
+    let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    let id = h.state().library_editors.active.unwrap();
+    let zoom = |h: &Harness<'_, PcbApp>| h.state().library_editors.documents[&id].camera.zoom();
+    let (fitted, revision) = (zoom(&h), h.state().library_editors.documents[&id].session.revision());
+    crate::tests::click(&mut h, "Zoom in (Library canvas)");
+    assert!((zoom(&h) - fitted * 1.25).abs() < 1e-4 * fitted, "{fitted} -> {}", zoom(&h));
+    crate::tests::click(&mut h, "Zoom out (Library canvas)");
+    crate::tests::click(&mut h, "Zoom out (Library canvas)");
+    assert!((zoom(&h) - fitted / 1.25).abs() < 1e-4 * fitted);
+    crate::tests::click(&mut h, "Fit (Library canvas)");
+    assert!((zoom(&h) - fitted).abs() < 1e-4 * fitted);
+    assert!(h.query_by_label("Zoom to selection (Library canvas)").is_none());
+    assert_eq!(h.state().library_editors.documents[&id].session.revision(), revision);
+}
+
+/// In a split, the inactive pane's bar zooms that pane without taking focus, so a gesture in
+/// the focused pane is not cancelled.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_inactive_definition_pane_bar_keeps_focus() {
+    let mut h = crate::tests::harness();
+    h.state_mut().run("project.new", &json!({"name":"Library split"}));
+    h.run();
+    choose_workspace(&mut h, "Footprint Editor");
+    crate::tests::click(&mut h, "View");
+    h.get_by_label("Split library workspace").scroll_to_me();
+    h.run();
+    crate::tests::click(&mut h, "Split library workspace");
+    let panes = h.state().views.hosts[&h.state().views.main].layout.visible_views();
+    let active = h.state().views.active.id();
+    let other = *panes.iter().find(|id| **id != active).unwrap();
+    let zoom = |h: &Harness<'_, PcbApp>| h.state().inspect_library_view(other).unwrap()["zoom_percent"].as_f64().unwrap();
+    let before = zoom(&h);
+    let at = h.get_by_label(&format!("Zoom in (Library canvas {})", other.0 + 1)).rect().center();
+    crate::tests::same_frame_click(&mut h, at);
+    assert_eq!(h.state().views.active.id(), active);
+    assert!((zoom(&h) - (before * 1.25).round()).abs() <= 1.0, "{before} -> {}", zoom(&h));
+}
+
 /// Two views share one definition/history while selection, camera, panels and fields stay
 /// independently addressed. Stale definition revisions remain invalid after a sibling edits.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1833,10 +1980,11 @@ fn native_paste_chord_only_arms_the_focused_library_view() {
     // inside the active view's pane — only that canvas receives `active: true`.
     let active_view = h.state().views.active.id();
     let pane = h.state().views.hosts[&h.state().views.host].rects.iter().find(|(view, _)| *view == active_view).map(|(_, rect)| *rect).unwrap();
-    // The detached window renders as an overlay layer above the main host: hover a
-    // canvas spot it does not cover — the uncovered-point gate is what the test checks.
-    let spot = (0..10)
-        .map(|i| egui::pos2(pane.min.x + pane.width() * (i as f32 + 0.5) / 10.0, pane.center().y))
+    // The detached window renders as an overlay layer above the main host, placed after the
+    // layers drawn before it: hover a canvas spot it does not cover — the uncovered-point gate
+    // is what the test checks.
+    let spot = (0..100)
+        .map(|i| egui::pos2(pane.min.x + pane.width() * ((i % 10) as f32 + 0.5) / 10.0, pane.min.y + pane.height() * ((i / 10) as f32 + 0.5) / 10.0))
         .find(|p| h.ctx.layer_id_at(*p).is_none_or(|layer| layer.order == egui::Order::Background))
         .expect("a canvas spot uncovered by the detached window must exist");
     h.hover_at(spot);
@@ -2153,7 +2301,7 @@ fn library_delete_keys_see_the_select_tool_after_rotation() {
                 let object = *doc.session.snapshot().objects.keys().next().unwrap();
                 doc.select(Some(object)).unwrap();
                 let revision = doc.session.revision();
-                doc.tool = canvas::Tool::Polyline { points: vec![Point { x_nm: 0, y_nm: 0 }], revision };
+                doc.tool = canvas::Tool::Polyline { kind: canvas::Place::Polyline, points: vec![Point { x_nm: 0, y_nm: 0 }], revision };
                 let area = h.get_by_label("Library canvas").rect();
                 h.hover_at(area.center());
                 h.run();
@@ -2299,17 +2447,19 @@ fn failed_open_is_shown_in_the_active_workspace() {
     assert_eq!(h.state().library_editors.notice(), Some("Could not save"));
 }
 
-/// An item the editor refuses after decoding (here: already open) is a failed open too, so its
-/// error reaches the shell. The refusal clears the open target, a later save error stays a
-/// library notice, and that newer result replaces the shown open error instead of hiding
-/// behind it. An unrelated shell message is never cleared by a library result.
+/// A picked file whose identity is already open switches to that document instead of failing:
+/// no error reaches the shell and the document is untouched. A file the editor still refuses
+/// (here: the document limit) is a failed open, so its error reaches the shell. The refusal
+/// clears the open target, a later save error stays a library notice, and that newer result
+/// replaces the shown open error instead of hiding behind it. An unrelated shell message is
+/// never cleared by a library result.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn refused_open_is_reported_and_newer_library_results_replace_it() {
+fn reopened_identity_switches_and_refused_open_is_reported_and_replaced() {
     let ctx = Context::default();
     let mut app = PcbApp::default();
     let item = Item::new(Kind::Footprint).unwrap();
-    app.library_editors.open(item.clone(), true).unwrap();
+    let id = app.library_editors.open(item.clone(), true).unwrap();
     // The frame loop places that first document before any later open completes.
     app.library_editors.pending_document = None;
     let send = app.library_editors.files.stand_in();
@@ -2317,7 +2467,23 @@ fn refused_open_is_reported_and_newer_library_results_replace_it() {
     send.send(Ok(io::Outcome::Opened(Box::new(item)))).unwrap();
     app.library_editors.poll();
     app.adopt_opened_library(&ctx);
-    let refused = "This library item is already open; its current edits were kept.";
+    assert_eq!(app.message, None);
+    assert_eq!(app.library_editors.open_target, None);
+    assert_eq!(app.library_editors.documents.len(), 1);
+    assert_eq!(app.views.active.definition, Some(id));
+    assert_eq!(app.library_editors.notice(), Some("This library item is already open; switched to it. The file was not loaded."));
+
+    // A new identity beyond the document limit is still refused and reported.
+    for _ in 0..3 {
+        app.library_editors.open(Item::new(Kind::Symbol).unwrap(), false).unwrap();
+    }
+    app.library_editors.pending_document = None;
+    let send = app.library_editors.files.stand_in();
+    app.library_editors.open_target = Some(app.views.active.id());
+    send.send(Ok(io::Outcome::Opened(Box::new(Item::new(Kind::Symbol).unwrap())))).unwrap();
+    app.library_editors.poll();
+    app.adopt_opened_library(&ctx);
+    let refused = "Close a library document before opening another (maximum four).";
     assert_eq!(app.message.as_deref(), Some(refused));
     assert_eq!(app.library_editors.open_target, None);
 
@@ -2377,4 +2543,21 @@ fn expanded_library_properties_clear_status_only_after_a_successful_apply() {
     crate::tests::click(&mut h, "Close");
     assert!(h.query_by_label("Old library error").is_none());
     assert!(h.query_by_label("Old library notice").is_none());
+}
+
+/// A symbol document opened from a saved file keeps its library identity without a published
+/// address. It blocks deleting that symbol, as it already blocks opening a second copy (#707).
+#[cfg(all(any(unix, windows), not(target_arch = "wasm32")))]
+#[test]
+fn saved_symbol_document_blocks_symbol_deletion() {
+    let (_temp, mut app, key) = crate::native_sources::items::tests::symbol_fixture();
+    let ctx = egui::Context::default();
+    let mut saved = Item::new(Kind::Symbol).unwrap();
+    saved.library = key.library.clone();
+    saved.id = key.id.clone();
+    let id = app.library_editors.open(saved, true).unwrap();
+    assert!(app.library_editors.published_drawing(id).is_none(), "no published address");
+    assert!(app.item_drafts_open(&key));
+    assert!(app.begin_library_item_delete(&ctx, "deletable-symbol", &key).unwrap_err().contains("Symbol Editor"));
+    assert!(!app.library_sources.mutating());
 }

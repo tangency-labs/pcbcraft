@@ -82,6 +82,7 @@ impl Session {
         let source = Source {
             effective: view.effective_rules(),
             fill_authority: snapshot.fill_authority(),
+            fill_slot_stamp: None,
             snapshot: snapshot.clone(),
             session: self.clearance_identity.clone(),
             opening: self.history_root_revision(),

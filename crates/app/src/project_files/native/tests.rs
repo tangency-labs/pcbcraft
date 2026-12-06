@@ -17,6 +17,26 @@ const TWO_RESISTORS: &[u8] = include_bytes!("../../../tests/fixtures/two-resisto
 const STEP: i64 = 1_270_000;
 const R2_X: i64 = 25_400_000;
 
+/// Prefer the local project directory, fall back to the last Open directory, and let the
+/// platform choose when both are unavailable.
+#[test]
+fn open_picker_uses_the_first_available_directory() {
+    let current = tempfile::tempdir().unwrap();
+    let remembered = tempfile::tempdir().unwrap();
+    let missing = current.path().join("missing");
+    for (directories, expected) in [
+        ([Some(current.path()), Some(remembered.path())], Some(current.path())),
+        ([Some(missing.as_path()), Some(remembered.path())], Some(remembered.path())),
+        ([None, Some(missing.as_path())], None),
+    ] {
+        let result = open(directories, |actual| {
+            assert_eq!(actual, expected);
+            None
+        });
+        assert!(matches!(result, Ok(Outcome::Cancelled)));
+    }
+}
+
 struct Fixture {
     dir: tempfile::TempDir,
     path: PathBuf,
@@ -328,6 +348,67 @@ fn edited_save_preserves_project_permissions() {
     assert_eq!(positions(&load(&fixture.path).unwrap().snapshot)[0], Point { x_nm: 0, y_nm: STEP });
 }
 
+/// Save writes to the location that was opened, not to whatever the shown spelling names later.
+/// A Windows drive letter can be remapped to another share while the project is open, and an
+/// identical copy there passes the archive byte check. A directory symlink stands in for the
+/// drive here; Linux never produces a drive spelling, so the test sets the one Windows shows.
+#[cfg(unix)]
+#[test]
+fn save_after_a_drive_remap_updates_the_opened_share() {
+    let mut fixture = Fixture::open();
+    let (share_a, share_b) = (fixture.dir.path().join("share-a"), fixture.dir.path().join("share-b"));
+    for share in [&share_a, &share_b] {
+        fs::create_dir(share).unwrap();
+        fs::copy(&fixture.path, share.join("board.pc")).unwrap();
+    }
+    let drive = fixture.dir.path().join("N");
+    std::os::unix::fs::symlink(&share_a, &drive).unwrap();
+    let mut saved = load(&drive.join("board.pc")).unwrap();
+    assert_eq!(saved.target.path(), fs::canonicalize(&share_a).unwrap().join("board.pc"));
+    saved.target.shown = drive.join("board.pc");
+    assert!(matches!(complete(&mut fixture.files, &mut fixture.session, Ok(Outcome::Opened(saved))), Some(Update::Opened)));
+    assert_eq!(fixture.files.recent.entries()[0].path, drive.join("board.pc"));
+
+    // The letter now names another share holding a byte-identical copy.
+    fs::remove_file(&drive).unwrap();
+    std::os::unix::fs::symlink(&share_b, &drive).unwrap();
+    let copy = read(&share_b.join("board.pc")).unwrap();
+    move_symbol(&mut fixture.session, "symbol-2", 0, STEP);
+    assert!(matches!(fixture.save(|| Ok(())), Some(Update::Message(_))));
+
+    assert_eq!(positions(&load(&share_a.join("board.pc")).unwrap().snapshot)[0], Point { x_nm: 0, y_nm: STEP });
+    assert_eq!(read(&share_b.join("board.pc")).unwrap(), copy);
+    let saved = fixture.files.saved.as_ref().unwrap();
+    assert_eq!(saved.target.path(), fs::canonicalize(&share_a).unwrap().join("board.pc"));
+    assert_eq!(saved.target.shown_path(), drive.join("board.pc"));
+    assert_eq!(fixture.files.recent.entries()[0].path, drive.join("board.pc"));
+}
+
+/// A startup open loads the share that `canonical_path` resolved, not whatever the shown drive
+/// letter names by the time the loader runs. A directory symlink stands in for the drive.
+#[cfg(unix)]
+#[test]
+fn startup_open_after_a_drive_remap_loads_the_resolved_share() {
+    let fixture = Fixture::open();
+    let (share_a, share_b) = (fixture.dir.path().join("share-a"), fixture.dir.path().join("share-b"));
+    for share in [&share_a, &share_b] {
+        fs::create_dir(share).unwrap();
+        fs::copy(&fixture.path, share.join("board.pc")).unwrap();
+    }
+    let drive = fixture.dir.path().join("N");
+    std::os::unix::fs::symlink(&share_a, &drive).unwrap();
+    let (resolved, _) = pcbcraft_storage::canonical_path(&drive.join("board.pc")).unwrap();
+    // Linux never produces a drive spelling, so the test uses the one Windows shows.
+    let shown = drive.join("board.pc");
+
+    fs::remove_file(&drive).unwrap();
+    std::os::unix::fs::symlink(&share_b, &drive).unwrap();
+    let saved = load_as(&resolved, &shown).unwrap();
+
+    assert_eq!(saved.target.path(), fs::canonicalize(&share_a).unwrap().join("board.pc"));
+    assert_eq!(saved.target.shown_path(), shown);
+}
+
 /// On Windows an archive's save lock is created hidden, like a folder's, through
 /// `pcbcraft_storage::open_lock_file`.
 #[cfg(windows)]
@@ -452,7 +533,7 @@ fn convert_zip_round_trip_and_keep_the_existing_encoding() {
     let root = fixture.dir.path().join("unpacked");
     save_new(snapshot.clone(), None, SaveFormat::Folder, root.clone()).unwrap();
     let folder = load(&root.join(ENTRY_POINT)).unwrap();
-    assert_eq!(folder.target.project_directory(), Some(normalize(&root).unwrap().as_path()));
+    assert_eq!(folder.target.project_directory(), Some(normalize(&root).unwrap().0.as_path()));
     assert_eq!(folder.snapshot.pad_for_terminal(terminal), Some(pad));
     let path = fixture.dir.path().join("converted.pc");
     let previous = (folder.snapshot, folder.target);
@@ -511,7 +592,8 @@ fn failed_zip_opens_preserve_the_active_project_and_dirty_state() {
 #[test]
 fn normalized_targets_keep_the_plain_drive_form() {
     let dir = tempfile::tempdir().unwrap();
-    let target = normalize(&dir.path().join("board.pc")).unwrap();
+    let (target, shown) = normalize(&dir.path().join("board.pc")).unwrap();
+    assert_eq!(shown, target);
     assert!(target.is_absolute());
     assert!(!target.to_string_lossy().starts_with(r"\\?\"), "verbatim target: {}", target.display());
     assert_eq!(target.file_name(), Some(std::ffi::OsStr::new("board.pc")));
@@ -525,7 +607,7 @@ fn normalized_targets_keep_the_plain_drive_form() {
 fn targets_whose_plain_spelling_differs_keep_the_verbatim_form() {
     let dir = tempfile::tempdir().unwrap();
     for name in ["board.pc.", "board.pc "] {
-        let target = normalize(&dir.path().join(name)).unwrap();
+        let target = normalize(&dir.path().join(name)).unwrap().0;
         assert!(target.to_string_lossy().starts_with(r"\\?\"), "{name}: {}", target.display());
         assert_eq!(target.file_name(), Some(std::ffi::OsStr::new(name)));
     }
@@ -539,7 +621,7 @@ fn targets_whose_plain_spelling_differs_keep_the_verbatim_form() {
 fn device_named_targets_follow_how_windows_reads_them() {
     let dir = tempfile::tempdir().unwrap();
     for name in ["CON.pc", "NUL.pc", "COM1.pc"] {
-        let target = normalize(&dir.path().join(name)).unwrap();
+        let target = normalize(&dir.path().join(name)).unwrap().0;
         let text = target.to_string_lossy();
         let plain = std::path::PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text));
         let device = std::path::absolute(&plain).unwrap() != plain;

@@ -1,9 +1,10 @@
 # UI automation
 
 The native live MCP connection can locate named controls and send pointer,
-keyboard and text input through the editor's ordinary egui event handling. This
-supports repeatable demonstrations and interaction tests. It does not move the
-operating system's pointer or record video. Headless sessions and the browser
+keyboard and text input through the editor's ordinary egui event handling, and
+can [take screenshots](#take-a-screenshot) of what the main window presents. This
+supports repeatable demonstrations, interaction tests and visual checks. It does
+not move the operating system's pointer or record video. Headless sessions and the browser
 build do not expose this native input endpoint.
 
 Input targets one native window by its ID: the original window (`window: 0`),
@@ -23,6 +24,19 @@ the schemas. These commands run through the existing MCP `execute` tool and
 require the existing local connection token. Geometry is collected only after a
 UI query opts in; if the first call reports that geometry is not ready, wait for
 the window to paint and retry the query.
+
+When a document or window command is refused because a dialog is open, its error
+`details.dialog` and `inspect_editor`'s `dialog` give the dialog's `kind`, `window`
+and, for dialogs that publish one, a `dismiss` target. Click that target in that
+window to close the dialog without applying it, or locate the dialog's own controls
+with `ui.handles`, then retry the command. Every dialog has a dismiss target except
+the Add library action menu, which Escape (`ui.key` in its window) closes, and a KiCad
+import while it loads: UI input waits for the file job, so stop it with `file.abandon`
+and the reported `abandon_operation`. Simple dialogs scope their buttons
+by kind, such as `dialog:rename_project:ok` and `dialog:rename_project:cancel`, so
+`ui.handles` with prefix `dialog:<kind>:` lists them; dialogs bound to a view or
+document name their Cancel from that identity. See
+[the MCP guide](../mcp.md#live-mcp-in-the-desktop-editor) for the fields.
 
 ## Locate a control
 
@@ -56,6 +70,13 @@ Selection filter handles use `selection_filter:VIEW_ID:KEY`. Use the view ID
 from `inspect_editor` and a key such as `tracks`, `symbols`, `all` or
 `reset`. Unavailable categories such as board `dimensions` are reported as
 disabled. Collapsing the card removes its controls from the target list.
+
+Each pane's navigation bar publishes `canvas_navigation:VIEW_ID:ACTION`, where
+`ACTION` is `zoom_out`, `zoom_in`, `fit` or `zoom_selection`; a button folded
+into **More** keeps its name and appears once **More**
+(`canvas_navigation:VIEW_ID:more`) is open. **Zoom to selection** exists only on
+schematic and PCB canvases and is reported as disabled while the view has no
+selection. A click acts on that view's camera without focusing its pane.
 
 In PCB Layout, `board_layer:VIEW_ID:LAYER_ID:activate` sets the active layer,
 `board_layer:VIEW_ID:LAYER_ID:visibility` toggles its visibility, and
@@ -105,7 +126,10 @@ Net Classes pages use `net_classes:VIEW_ID:page:KEY`, with `classes`,
 `net_classes:VIEW_ID:page` first. Class definitions are scoped to their
 class ID or `new` while drafting. Net and voltage choices use their
 electrical identities. Discover the exact handles with `ui.handles` after
-opening each chooser.
+opening each chooser. From the standalone Rules modal, `net_classes:VIEW_ID:pairs`
+opens Differential pairs, which exposes `differential_pairs:VIEW_ID:filter`,
+`pair`, `new`, `remove`, `mark_reviewed`, `name`, `positive`, `negative`, and
+`discard`, with chooser rows keyed by pair or persistent net UUID.
 
 Routing sizes use `routing_size:VIEW_ID:width` and
 `routing_size:VIEW_ID:via` in the Layout ribbon. Open them to discover
@@ -195,7 +219,9 @@ and the row handle. Actions add `:menu:KEY` to that row handle. A sheet
 exposes `rename_sheet`, `delete_sheet`, `paper`, and `frame`, among other
 actions. Open `paper` to discover choices such as `paper:a3` and
 `paper:portrait`. Frame choices use `frame:none` or
-`frame:LIBRARY:NAME:REVISION`. The actions are available while their
+`frame:LIBRARY:NAME:REVISION`. Symbol and footprint rows in the view's
+own workspace expose `zoom_to_selection`, as do net rows that select a wire
+on the sheet; a net without a wire there has no row actions. The actions are available while their
 menu is open, with disabled actions reported in discovery.
 
 The footprint Properties modal uses
@@ -218,6 +244,13 @@ key with `ui.handles` and keep it opaque. Fields include `width`,
 `via_pad`, `via_drill`, `via_net`, and `lock`. The lock choices use
 `lock:locked` and `lock:unlocked`. After changing the selection, discover
 its handles again.
+
+In PCB Layout, **Analyze → Checks → Voltage Drop** is available through
+`toolbar:Checks:Voltage Drop`. The trial publishes named controls under
+`voltage_drop:VIEW_ID`, including `source`, `add_load`, `rise`, `budget`,
+`conditions`, `run`, and `close`. Discover the current pad choices and result
+rows after opening the relevant chooser or running the trial. Their keys are
+opaque. For the semantic command path, see [DC voltage drop](../pcb/voltage-drop.md#commands).
 
 The Parts Catalog uses `catalog:search` in both presentations. A result
 uses `catalog:item:KIND:[LIBRARY,ID,REVISION]`, where the address after
@@ -317,6 +350,59 @@ Until it settles, `ui.handles`, `ui.at`, `ui.project` and input report stale
 geometry; afterwards, look up targets again. Window position and screen recording
 are outside these commands.
 
+## Take a screenshot
+
+```json
+{"name":"execute","arguments":{"command":"ui.screenshot","params":{"window":0,"view":3,"max_side":1600}}}
+```
+
+`ui.screenshot` returns a PNG of what the main editor window (`window: 0`)
+presents ([#638](https://github.com/tangency-labs/pcbcraft/issues/638)). Without
+`view` it shows the whole window; with the ID of a view visible in it, from
+`inspect_editor`, it is cropped to that view's canvas, including panels and
+cards floating over it. Detached editor windows cannot be captured yet: the
+desktop framework paints them without running screenshot requests. Move the
+view into the main window to capture it. The
+picture's longest side is at most `max_side` pixels (64 to 4096, 2048 by default);
+a larger window or view is scaled down to fit. It is read-only: the project,
+Undo history, views, cameras and selection stay as they were.
+
+The window answers once its views have settled, a few frames after the request.
+A view that keeps moving is taken as it is after about half a second. A view
+that has not painted its canvas yet, for example while a Fit is still being
+applied, is waited for until the deadline. The picture and its geometry come
+from the same paint. Through MCP `execute` the
+PNG arrives as image content, followed by a text part and structured result
+that say what it shows:
+
+- `window`, the `layout` token of that paint and the display `scale`;
+- `rect`: the captured area in window-local logical points, `[x, y, width, height]`;
+- `width` and `height` of the picture in pixels;
+- `view` for a view picture: its `id`, `origin` (where model point `(0, 0)` lies
+  in the picture, in pixels), `nm_per_pixel` on each axis and `mirrored`. Model
+  point `(x_nm, y_nm)` lies at `origin.x ± x_nm / nm_per_pixel.x`,
+  `origin.y + y_nm / nm_per_pixel.y`, with `−` when the view is mirrored.
+
+A direct live connection receives the same fields with the PNG as `png_base64`
+and its `mime_type`.
+
+Requests are refused at once for an unknown or detached window, a minimized
+window, a view that is not visible in the window or has no model canvas (Parts
+Library browsing, a 3D render pane or a Manufacturing pane: capture the whole
+window instead), and a `max_side` out of range. Up to four screenshots can be
+in progress at once, counting pictures still being encoded for callers that have
+gone. A view that stops being shown before its picture is taken, for example
+because Home opens, is answered that it is no longer visible.
+
+A window that presents no frame within four seconds, for example because it is
+hidden, is answered with why. The copied local connection gives each request
+about two seconds, so there a screenshot that is not ready shortly before that
+limit is answered `unavailable` with the stage it reached: no frame yet (the
+window may be hidden or covered) or not yet encoded (a smaller `max_side`
+encodes sooner). Headless MCP sessions have no window and refuse the command;
+rendering a sheet, symbol or board without the editor remains open on
+[#638](https://github.com/tangency-labs/pcbcraft/issues/638).
+
 ## Perform input
 
 ```json
@@ -381,9 +467,11 @@ provenance per viewport, so coordinate clicks and keyboard activation follow the
 same consent rule as named clicks. Detached Assistant controls are not collected
 into an editor window's lookup.
 
-Enabling a local MCP connection and copying its credential-bearing configuration
-also require human input; automation can still disable a connection or close the
-dialog. Input admission refuses a held physical pointer button, including a
+In the editor dialog, enabling local MCP and copying its credential-bearing
+configuration require human input. Automation can disable a connection or close
+the dialog. Scripts launching their own editor can use the
+[explicit startup option](../mcp.md#start-a-local-connection-from-the-command-line).
+Input admission refuses a held physical pointer button, including a
 stationary press, and rechecks before injection. Idle cancellation leaves the
 person's editor gestures intact; cancellation clears previews only while
 automation owns the pointer gesture.

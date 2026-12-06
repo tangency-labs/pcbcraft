@@ -17,20 +17,30 @@ impl ItemRemoval {
     pub fn includes(&self, kind: Kind, reference: &Reference) -> bool {
         kind == self.kind && reference.library == self.library && reference.id == self.id && self.revisions.contains(&reference.revision)
     }
-    /// Manufacturer records are the only native records that reference reusable part identities.
+    /// Whether `item` is a native record that would break if this removal went ahead: an
+    /// orderable record using a removed part, or a generic part using a removed symbol.
     fn dependent(&self, item: &Item) -> bool {
-        item.manufacturer_part().is_some_and(|record| self.includes(Kind::Part, &record.part))
+        match self.kind {
+            // Like parts: only a reference to a revision that this removal deletes blocks it.
+            Kind::Symbol => item.part().is_some_and(|part| part.symbol.as_ref().is_some_and(|symbol| self.includes(Kind::Symbol, symbol))),
+            _ => item.manufacturer_part().is_some_and(|record| self.includes(Kind::Part, &record.part)),
+        }
+    }
+    /// The noun the confirmation and refusal texts use for this removal.
+    pub fn noun(&self) -> &'static str {
+        if self.kind == Kind::Symbol { "symbol" } else { "part" }
     }
 }
 impl NativeSource {
-    /// Plan deletion of all revisions of a generic/orderable item in this source. Unknown,
-    /// malformed or locally referenced records fail without changing the source snapshot.
+    /// Plan deletion of all revisions of a symbol or generic/orderable part in this source.
+    /// Footprints, categories and models are refused. Unknown, malformed or locally referenced
+    /// records fail without changing the source snapshot.
     pub fn item_removal(&self, key: &Key) -> Result<ItemRemoval, String> {
-        if !matches!(key.kind, Kind::Part | Kind::ManufacturerPart) {
-            return Err("Delete part supports generic and orderable part records.".into());
+        if !matches!(key.kind, Kind::Symbol | Kind::Part | Kind::ManufacturerPart) {
+            return Err("Delete supports symbols and generic or orderable part records.".into());
         }
         if !self.problems.is_empty() {
-            return Err("Resolve library diagnostics before deleting a part.".into());
+            return Err("Resolve library diagnostics before deleting a library item.".into());
         }
         let selected = self.items.iter().find(|item| item.key == *key).ok_or("The selected revision is unavailable in this library folder.")?;
         let items: Vec<_> =
@@ -64,7 +74,8 @@ impl Catalog {
         check_dependents(plan, self.sources.values().flat_map(|source| source.items.iter()))
     }
 }
-/// Report a bounded list of named blockers; no dependent record is implicitly cascaded.
+/// Report a bounded list of named blockers; no dependent record is implicitly cascaded. The
+/// text names what uses the item: orderable records for a part, parts for a symbol.
 fn check_dependents<'a>(plan: &ItemRemoval, items: impl Iterator<Item = &'a Item>) -> Result<(), String> {
     let mut names = BTreeSet::new();
     for item in items.filter(|item| plan.dependent(item)) {
@@ -75,6 +86,11 @@ fn check_dependents<'a>(plan: &ItemRemoval, items: impl Iterator<Item = &'a Item
     }
     if names.is_empty() {
         Ok(())
+    } else if plan.kind == Kind::Symbol {
+        Err(format!(
+            "This symbol is referenced by parts in loaded libraries: {}. Delete those parts first; every published revision of a part keeps its symbol.",
+            names.into_iter().collect::<Vec<_>>().join(", ")
+        ))
     } else {
         Err(format!(
             "This part is referenced by orderable records: {}. Delete or revise those records first.",

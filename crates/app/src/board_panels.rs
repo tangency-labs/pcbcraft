@@ -211,6 +211,27 @@ impl PcbApp {
                         return;
                     }
                 }
+                if let Some(id) = state.drawing.selected.as_deref().and_then(|id| id.parse().ok())
+                    && let Some(drawing) = target.drawings_for_ids(&std::collections::BTreeSet::from([id])).pop()
+                    && let Some(mut text) = drawing.text
+                {
+                    ui.add_enabled_ui(settings_enabled && !state.editing_footprint(), |ui| {
+                        let key = ui.scope_id().with(("board_text", id, revision));
+                        let mut draft = ui.data_mut(|data| data.get_temp::<String>(key)).unwrap_or_else(|| text.content.clone());
+                        let submit = pcbcraft_chrome::properties::text_action(ui, "Silkscreen text", &mut draft, "Apply", Some("board-text"));
+                        ui.data_mut(|data| data.insert_temp(key, draft.clone()));
+                        if submit && draft != text.content {
+                            text.content = draft;
+                            copper_edit = Some((
+                                pcbcraft_engine::SET_DRAWING,
+                                serde_json::json!({
+                                    "drawing":id, "points":drawing.points, "closed":false, "text":text
+                                }),
+                            ));
+                        }
+                    });
+                    return;
+                }
                 if state.zones.selected.is_some() {
                     copper_edit = egui::ScrollArea::vertical()
                         .id_salt(("zone_properties", view_id))

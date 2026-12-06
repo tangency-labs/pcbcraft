@@ -93,6 +93,29 @@ fn manufacturing_reviews_export_beside_pcb_and_preserves_project() {
         })
     };
     assert!(has_copper(&h));
+    // Its navigation bar steps and fits this canvas only; the artwork has no selection to frame.
+    let zoom = |h: &egui_kittest::Harness<'_, PcbApp>| h.state().views.view(view).unwrap().manufacturing.as_ref().unwrap().zoom();
+    let fitted = zoom(&h);
+    let board_zoom = h.state().views.view(board).unwrap().camera.zoom();
+    h.get_by_label_contains("Zoom in (Fabrication canvas").click();
+    h.run();
+    assert!((zoom(&h) - fitted * 1.25).abs() < 1e-4 * fitted, "{fitted} -> {}", zoom(&h));
+    h.get_by_label_contains("Fit (Fabrication canvas").click();
+    h.run();
+    assert!((zoom(&h) - fitted).abs() < 1e-4 * fitted, "{fitted} -> {}", zoom(&h));
+    assert!(h.query_by_label_contains("Zoom to selection (Fabrication canvas").is_none());
+    assert_eq!(h.state().views.view(board).unwrap().camera.zoom(), board_zoom);
+    // The Assistant drawer floats over this right-hand pane; in a window wide enough to leave
+    // room beside it, the bar moves clear of it.
+    h.set_size(egui::vec2(2400.0, 900.0));
+    h.run();
+    click(&mut h, "Assistant");
+    h.run();
+    let drawer = h.ctx.memory(|memory| memory.area_rect(egui::Id::unique("assistant_drawer"))).expect("the Assistant drawer is open");
+    for label in ["Zoom out (Fabrication canvas", "Fit (Fabrication canvas"] {
+        let button = h.get_by_label_contains(label).rect();
+        assert!(!drawer.intersects(button), "{label} under the Assistant: {button:?} {drawer:?}");
+    }
     h.state_mut()
         .run_window_command(&ctx, "app.set_fabrication_layer", &json!({"view":view.0,"filename":layer["filename"],"visible":false}))
         .unwrap();

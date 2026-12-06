@@ -88,6 +88,41 @@ enum Action {
     Window,
 }
 
+/// Which **Item** deletion tool, or live command, is asking: each acts only on its own kinds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeleteTool {
+    /// **Delete part** and `app.library_delete_part`: generic and orderable parts.
+    Part,
+    /// **Delete symbol** and `app.library_delete_symbol` (#707).
+    Symbol,
+}
+impl DeleteTool {
+    /// The tool behind a live deletion command, or `None` for any other command.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn for_command(id: &str) -> Option<Self> {
+        match id {
+            "app.library_delete_part" => Some(Self::Part),
+            "app.library_delete_symbol" => Some(Self::Symbol),
+            _ => None,
+        }
+    }
+    /// Whether a selected item of `kind` is what this tool deletes.
+    fn accepts(self, kind: Kind) -> bool {
+        match self {
+            Self::Part => matches!(kind, Kind::Part | Kind::ManufacturerPart),
+            Self::Symbol => kind == Kind::Symbol,
+        }
+    }
+    /// The item noun used in this tool's refusals: "part" or "symbol".
+    #[cfg(not(target_arch = "wasm32"))]
+    fn noun(self) -> &'static str {
+        match self {
+            Self::Part => "part",
+            Self::Symbol => "symbol",
+        }
+    }
+}
+
 impl PcbApp {
     /// Existing Sources/Manage libraries navigation replaces the former management modal.
     pub(super) fn open_library_workspace(&mut self, ctx: &egui::Context) {
@@ -161,6 +196,7 @@ impl PcbApp {
         let mut home = false;
         let mut picked = crate::Utilities::default();
         let assistant = self.assistant_toolbar();
+        let update = self.update_version_owned();
         shell::app_bar(
             ui,
             Some(title),
@@ -171,7 +207,7 @@ impl PcbApp {
                 menu::file(ui, |ui| self.file_menu(ui));
             },
             |_| {},
-            |ui, width| picked = crate::utilities(ui, width, assistant),
+            |ui, width| picked = crate::utilities(ui, width, assistant, update.as_deref()),
         );
         if home {
             self.show_home();
@@ -181,6 +217,10 @@ impl PcbApp {
         }
         self.apply_utilities(&ctx, picked);
         if enabled && matches!(self.dialog, Dialog::None) && ctx.input(|input| input.focused) && !ctx.egui_wants_keyboard_input() {
+            #[cfg(not(target_arch = "wasm32"))]
+            if ctx.input_mut(|input| input.consume_shortcut(&crate::COMMAND_SEARCH)) {
+                self.open_command_search(&ctx);
+            }
             if ctx.input_mut(|input| input.consume_shortcut(&crate::COMMAND_COMMA)) {
                 self.open_preferences();
             } else {
@@ -215,7 +255,7 @@ impl PcbApp {
             }
         });
         let dialog_host =
-            self.arrangement_dialog_host().or_else(|| self.rule_dialog_host()).or_else(|| self.report_dialog_host()).unwrap_or(self.views.main);
+            self.arrangement_dialog_host().or_else(|| self.rule_dialog_host()).or_else(|| self.window_dialog_host()).unwrap_or(self.views.main);
         if self.views.host == dialog_host {
             self.project_dialogs(&ctx);
         } else if !had_dialog && !matches!(self.dialog, Dialog::None) {
@@ -295,7 +335,8 @@ impl PcbApp {
         // Updates reviews the open project's placed parts. A folder operation names its refusal
         // in the tool's tooltip and accessible name instead of loose text in the pane.
         let updates_refusal = self.library_sources.command_refusal(pcbcraft_engine::library::sources::AVAILABLE_REVISIONS);
-        let delete_part_refusal = self.delete_part_refusal(idle, editable);
+        let delete_part_refusal = self.delete_item_refusal(DeleteTool::Part, idle, editable);
+        let delete_symbol_refusal = self.delete_item_refusal(DeleteTool::Symbol, idle, editable);
         let updates = (
             "Updates",
             ToolIcon::Sync,
@@ -367,6 +408,12 @@ impl PcbApp {
                                     delete_part_refusal.unwrap_or("Delete selected part"),
                                     delete_part_refusal.is_none(),
                                 ),
+                                (
+                                    "Delete symbol",
+                                    ToolIcon::Delete,
+                                    delete_symbol_refusal.unwrap_or("Delete selected symbol"),
+                                    delete_symbol_refusal.is_none(),
+                                ),
                                 ("Compare", ToolIcon::Shared("compare"), "Compare items · Planned", false),
                             ],
                         ),
@@ -396,7 +443,7 @@ impl PcbApp {
                             })
                             .collect();
                         if let Some(index) = workspace::ribbon_group(ui, title, &entries) {
-                            authoring_action = Some(group * 4 + index);
+                            authoring_action = Some((group, index));
                         }
                     }
                 }
@@ -404,6 +451,10 @@ impl PcbApp {
         );
         if let Some(state) = self.views.active.library.as_mut() {
             state.tab = tab;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if response.search {
+            self.open_command_search(ui.ctx());
         }
         if let Some(pick) = response.workspace {
             self.pick_workspace(ui.ctx(), pick);
@@ -416,26 +467,34 @@ impl PcbApp {
         if let Some(folder) = acquisition {
             self.message = self.acquire_library(ui.ctx(), None, folder).err();
         }
-        if authoring_action == Some(8) {
+        // Tools are addressed by (group, index within the group) as listed above.
+        if authoring_action == Some((2, 0)) {
             action = Some(Action::Export);
         }
         if let Some(action) = authoring_action {
             match action {
-                0 => self.message = self.library_source_action(ui.ctx(), Action::NewLibrary, None).err(),
-                1 | 2 => self.new_library_item(if action == 1 {
+                (0, 0) => self.message = self.library_source_action(ui.ctx(), Action::NewLibrary, None).err(),
+                (0, kind @ (1 | 2)) => self.new_library_item(if kind == 1 {
                     pcbcraft_engine::authoring::Kind::Symbol
                 } else {
                     pcbcraft_engine::authoring::Kind::Footprint
                 }),
-                3 => self.message = self.new_part_document(ui.ctx(), None).map(|_| ()).err(),
-                4 | 5 => self.message = self.edit_catalog_selection(ui.ctx(), action == 5).err(),
-                6 => {
-                    let target = self.views.active.library.as_ref().and_then(|state| state.source.clone().zip(state.selected.clone()));
+                (0, 3) => self.message = self.new_part_document(ui.ctx(), None).map(|_| ()).err(),
+                (1, copy @ (0 | 1)) => self.message = self.edit_catalog_selection(ui.ctx(), copy == 1).err(),
+                (1, tool @ (2 | 3)) => {
+                    // Each tool deletes only its own kind, even if its enabled state were wrong.
+                    let tool = if tool == 2 { DeleteTool::Part } else { DeleteTool::Symbol };
+                    let target = self
+                        .views
+                        .active
+                        .library
+                        .as_ref()
+                        .and_then(|state| state.source.clone().zip(state.selected.clone().filter(|key| tool.accepts(key.kind))));
                     if let Some((source, key)) = target {
                         self.message = self.begin_library_item_delete(ui.ctx(), &source, &key).err();
                     }
                 }
-                12 => match adoption::discover(self) {
+                (3, 0) => match adoption::discover(self) {
                     Ok(review) => {
                         if let Some(state) = self.views.active.library.as_mut() {
                             state.adoption = Some(review);
@@ -523,30 +582,48 @@ impl PcbApp {
         };
         Some(format!("{name}: {reason}"))
     }
-    /// Execute a source action after the presentation pass, with availability checked again.
-    /// Why **Item › Delete part** is unavailable for the active Library pane, shown as the
-    /// tool's tooltip; `None` enables it. The pane must show Browse, not a project pin or an
-    /// open authoring document, because Browse keeps its selection while a draft is shown.
-    /// `editable` already requires an idle, writable folder library and a non-conflicting
-    /// selection; an open authoring tab for the part, or an orderable draft using it, also
-    /// disables the tool. The command path repeats these checks.
-    fn delete_part_refusal(&self, idle: bool, editable: bool) -> Option<&'static str> {
+    /// Why **Item › Delete part** or **Item › Delete symbol** is unavailable for the active
+    /// Library pane, shown as the tool's tooltip; `None` enables it. The pane must show Browse,
+    /// not a project pin or an open authoring document, because Browse keeps its selection
+    /// while a draft is shown, and the selection must be of the tool's kind. `editable` already
+    /// requires an idle, writable folder library and a non-conflicting selection. An open
+    /// document for the item, or a draft that uses it, also disables the tool. The tooltip is
+    /// also the tool's accessible name and key, so symbol refusals start with the tool's name
+    /// and never repeat a part refusal. The command path repeats these checks.
+    fn delete_item_refusal(&self, tool: DeleteTool, idle: bool, editable: bool) -> Option<&'static str> {
         let state = self.views.active.library.as_ref();
-        let part = state.and_then(|state| state.selected.as_ref()).filter(|key| matches!(key.kind, Kind::Part | Kind::ManufacturerPart));
+        let item = state.and_then(|state| state.selected.as_ref()).filter(|key| tool.accepts(key.kind));
+        let symbol = tool == DeleteTool::Symbol;
         if crate::IN_BROWSER {
-            Some("Delete part needs the desktop app")
+            Some(if symbol { "Delete symbol needs the desktop app" } else { "Delete part needs the desktop app" })
         } else if !cfg!(any(unix, windows)) {
-            Some("Delete part is not available on this platform")
-        } else if state.is_none_or(|state| state.project.is_some() || state.part_document.is_some()) || part.is_none() {
-            Some("Select a generic or orderable part in Browse to delete it; symbols and footprints are kept")
+            Some(if symbol { "Delete symbol is not available on this platform" } else { "Delete part is not available on this platform" })
+        } else if state.is_none_or(|state| state.project.is_some() || state.part_document.is_some()) || item.is_none() {
+            Some(if symbol {
+                "Delete symbol: Select a symbol in Browse to delete it; parts and footprints are kept"
+            } else {
+                "Select a generic or orderable part in Browse to delete it; symbols and footprints are kept"
+            })
         } else if !idle {
-            Some("Wait for the current library operation to finish")
-        } else if part.is_some_and(|key| self.session.libraries().conflicting(key)) {
-            Some("Resolve the conflicting revision before deleting this part")
+            Some(if symbol {
+                "Delete symbol: Wait for the current library operation to finish"
+            } else {
+                "Wait for the current library operation to finish"
+            })
+        } else if item.is_some_and(|key| self.session.libraries().conflicting(key)) {
+            Some(if symbol {
+                "Delete symbol: Resolve the conflicting revision before deleting this symbol"
+            } else {
+                "Resolve the conflicting revision before deleting this part"
+            })
         } else if !editable {
-            Some("Delete part works only in a writable folder library")
-        } else if part.is_some_and(|key| self.part_drafts_open(key)) {
-            Some("Close this part's open authoring tab and any orderable drafts that use it, then delete it")
+            Some(if symbol { "Delete symbol works only in a writable folder library" } else { "Delete part works only in a writable folder library" })
+        } else if item.is_some_and(|key| self.item_drafts_open(key)) {
+            Some(if symbol {
+                "Delete symbol: Close this symbol's open document and any part drafts that use it, then delete it"
+            } else {
+                "Close this part's open authoring tab and any orderable drafts that use it, then delete it"
+            })
         } else {
             None
         }
@@ -671,22 +748,25 @@ impl PcbApp {
         if self.views.view(view).is_none_or(|view| view.library.is_none()) {
             return Err("Choose the Library workspace in this pane first".into());
         }
-        if id == "app.library_delete_part" {
+        if let Some(tool) = DeleteTool::for_command(id) {
             if params["phase"].as_str().unwrap_or("prepare") != "prepare" {
-                return self.library_item_delete_phase(ctx, params["phase"].as_str().unwrap_or_default(), params["token"].as_str());
+                return self.library_item_delete_phase(ctx, id, params["phase"].as_str().unwrap_or_default(), params["token"].as_str());
             }
             if !matches!(self.dialog, crate::Dialog::None) {
                 return Err("Confirm or cancel the current deletion review first.".into());
             }
             let state = self.views.view(view).and_then(|v| v.library.as_ref()).ok_or("Choose a Library pane.")?;
+            let noun = tool.noun();
             if state.project.is_some() || state.part_document.is_some() {
-                return Err(
-                    "Choose Browse and a published part in an external library. Delete part applies to external folder libraries, not project pins."
-                        .into(),
-                );
+                return Err(format!(
+                    "Choose Browse and a published {noun} in an external library. Delete {noun} applies to external folder libraries, not project pins."
+                ));
             }
             let source = state.source.clone().ok_or("Select a library folder.")?;
-            let key = state.selected.clone().ok_or("Select a generic or orderable part.")?;
+            let key = state.selected.clone().filter(|key| tool.accepts(key.kind)).ok_or(match tool {
+                DeleteTool::Part => "Select a generic or orderable part.",
+                DeleteTool::Symbol => "Select a symbol.",
+            })?;
             return self.begin_library_item_delete(ctx, &source, &key);
         }
         if id == "app.library_source" {

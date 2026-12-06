@@ -150,6 +150,12 @@ impl Graphic {
     }
     /// Validate parameters before tessellation, then bound every generated point, including text extent.
     pub fn validate(&self, limit: i64) -> Result<(), String> {
+        self.validate_geometry(limit, MIN_STROKE_NM)?;
+        self.validate_convex_fill()
+    }
+
+    /// Validate a drawing's geometry independently from the rules for filling it.
+    pub(crate) fn validate_geometry(&self, limit: i64, min_stroke_nm: i64) -> Result<(), String> {
         if limit <= 0 {
             return Err("Drawing bounds must be positive.".into());
         }
@@ -172,12 +178,16 @@ impl Graphic {
                     && *rotation < 360
             }
         };
-        if !valid || !(MIN_STROKE_NM..=MAX_STROKE_NM).contains(&self.stroke_nm) || (self.fill != Fill::None && !self.closed()) {
+        if !valid || !(min_stroke_nm..=MAX_STROKE_NM).contains(&self.stroke_nm) || (self.fill != Fill::None && !self.closed()) {
             return Err("Invalid drawing geometry, stroke or fill.".into());
         }
         if self.paths().iter().flatten().any(|p| !(-limit..=limit).contains(&p.x_nm) || !(-limit..=limit).contains(&p.y_nm)) {
             return Err("Drawing extends outside the definition bounds.".into());
         }
+        Ok(())
+    }
+
+    fn validate_convex_fill(&self) -> Result<(), String> {
         if self.fill != Fill::None
             && let Geometry::Polyline { points, .. } = &self.geometry
         {
