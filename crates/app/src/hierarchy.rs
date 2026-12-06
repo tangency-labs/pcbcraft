@@ -168,7 +168,7 @@ pub(super) fn paint(
     pointer: Option<Pos2>,
     selected: Option<(Kind, u64)>,
 ) {
-    let tokens = Tokens::get();
+    let tokens = Tokens::plain();
     let step = camera.unit_step();
     let moving = match tool {
         Some(Tool::Hierarchy { kind, id, offset, .. }) => Some((*kind, *id, pointer.map(|p| camera.snap(p + *offset, rect)))),
@@ -396,7 +396,7 @@ pub(super) fn hit(
 ) -> Option<(Kind, u64, Point)> {
     let step = camera.unit_step();
     let painter = ctx.debug_painter();
-    let tokens = Tokens::get();
+    let tokens = Tokens::plain();
     for label in project.hierarchical_labels().iter().rev().filter(|_| filters.labels) {
         let pos = camera.screen(label.at, rect);
         let ink = label_ink(&painter, pos, &label.name, label.direction, label.orientation(), step, tokens.schematic_wire);
@@ -481,7 +481,7 @@ pub(super) fn input(
                 .map(|(_, corner)| corner);
             let pin = project.sheet_pins(block).any(|pin| camera.screen(pin.at, rect).distance_sq(origin) <= theme::SCHEMATIC_PIN_HIT_RADIUS.powi(2));
             if corner.is_some()
-                || (!pin && hits_sheet(ui.painter(), bounds, project.child_name(block), camera.unit_step(), origin, Tokens::get().text))
+                || (!pin && hits_sheet(ui.painter(), bounds, project.child_name(block), camera.unit_step(), origin, Tokens::plain().text))
             {
                 let drag = Drag { block: block.clone(), start: camera.snap(origin, rect), size: project.sheet_symbol_size(block), corner };
                 return Some(Some(Click::GrabSheetGesture(Box::new(drag))));
@@ -822,6 +822,41 @@ mod tests {
             assert!(input.text.unwrap().visual_bounding_rect().top() > at.y + 10.);
         });
         output.textures_delta.clear();
+    }
+
+    /// A theme's accent colours the interface only: the hierarchy placement preview keeps
+    /// PCBcraft's own accent on the schematic canvas, as symbols and wires do.
+    #[test]
+    fn hierarchy_preview_keeps_the_plain_accent_under_a_theme() {
+        let ctx = egui::Context::default();
+        pcbcraft_chrome::theme::install_themes();
+        pcbcraft_chrome::install(&ctx);
+        let nord = pcbcraft_chrome::theme::theme_files::find("nord", &[]).expect("Nord is built in");
+        pcbcraft_chrome::theme::apply_theme(&ctx, nord.base.is_dark(), Some(nord));
+        let plain = Tokens::plain().accent;
+        let themed = Tokens::get().accent;
+        assert_ne!(themed, plain, "the test needs a theme with its own accent");
+        let project = crate::example_projects::find("sensor-node").unwrap().decode().unwrap();
+        let tool = Tool::Hierarchy { kind: Kind::Label, id: None, offset: Vec2::ZERO, revision: 0 };
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(400., 300.));
+            paint(ui.painter(), rect, &Camera::default(), &project, Some(&tool), Some(rect.center()), None);
+        });
+        output.textures_delta.clear();
+        pcbcraft_chrome::theme::apply(&ctx, true);
+        let colors: Vec<egui::Color32> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Path(path) => match path.stroke.color {
+                    egui::epaint::ColorMode::Solid(color) => Some(color),
+                    egui::epaint::ColorMode::UV(_) => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert!(colors.contains(&plain), "the preview uses the plain accent: {colors:?}");
+        assert!(!colors.contains(&themed), "the theme's accent stays off the canvas: {colors:?}");
     }
 
     #[test]
