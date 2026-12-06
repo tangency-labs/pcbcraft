@@ -501,7 +501,7 @@ fn bus_labels_isolate_with_local_members_and_keep_anchored_buses() {
     apply(&mut target, INSERT, json!({"sheet":dest_root.id(),"text":block_text,"x_nm":0,"y_nm":0}));
     apply(&mut target, INSERT, json!({"sheet":dest_root.id(),"text":block_text,"x_nm":80*GRID_NM,"y_nm":0}));
 
-    let project = target.project().unwrap();
+    let project = target.snapshot().unwrap();
     let children: Vec<_> = project.sheets().filter(|sheet| sheet.target != dest_root).collect();
     assert_eq!(children.len(), 2);
 
