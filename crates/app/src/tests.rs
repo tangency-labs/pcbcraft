@@ -246,12 +246,15 @@ fn select_symbol(harness: &mut Harness<'_, PcbApp>, name: &str) {
     click(harness, "Place");
 }
 
-/// Create through the File menu, then give editing fixtures their fixed zoom and origin.
+/// Create through Home's Start tile, then give editing fixtures their fixed zoom and origin.
 /// Startup tests use the Home card directly to exercise the shipped initial framing.
 fn new_project(harness: &mut Harness<'_, PcbApp>) {
-    choose(harness, "File", "New Project");
-    harness.state_mut().views.active.camera = canvas_camera::Camera::default();
+    if !harness.state().home {
+        open_home(harness);
+    }
+    new_project_tile(harness).click();
     harness.run();
+    harness.state_mut().views.active.camera = canvas_camera::Camera::default();
 }
 
 /// Home's schematic start card, distinct from the New Project navigation row.
@@ -715,7 +718,7 @@ fn integrated_titlebar_keeps_window_controls_accessible() {
     harness.run();
     let bar_bottom = harness.get_by_label("File").rect().bottom();
     let title = harness.query_all_by_label("Two resistors").find(|node| node.rect().bottom() <= bar_bottom).unwrap();
-    assert!(title.rect().width() < 120.0);
+    assert!(title.rect().width() < 160.0);
     let report = harness.get_by_label("Report a bug");
     assert!(report.rect().right() < harness.get_by_label(&format!("v{}", display_version())).rect().left());
     report.click();
@@ -747,20 +750,14 @@ fn project_title_uses_available_space_without_covering_controls() {
     new_project(&mut h);
     let name = "Dual LED · transistor flasher demonstration";
     h.state_mut().run("project.rename", &json!({"name": name}));
-    let t = pcbcraft_chrome::Tokens::get();
-    let mut wide_width = 0.;
+    let mut tab_widths = Vec::new();
     for width in [1280., 640.] {
         h.set_size(egui::vec2(width, 700.));
         h.run();
         let bar_bottom = h.get_by_label("File").rect().bottom();
         let title = h.query_all_by_label(name).find(|node| node.rect().bottom() <= bar_bottom).unwrap().rect();
-        let natural = h.ctx.fonts_mut(|fonts| fonts.layout_no_wrap(name.into(), pcbcraft_chrome::fonts::semibold(t.font_button), t.text)).size().x;
-        if width == 1280. {
-            assert!(title.width() >= natural - 1., "{title:?} cannot show {natural} points of text");
-            wide_width = title.width();
-        } else {
-            assert!(title.width() < wide_width);
-        }
+        assert!(title.width() <= 200.0);
+        tab_widths.push(h.get_by_role_and_label(egui::Role::Tab, name).rect().width());
         let controls_left = ["Assistant", "Preferences", "Help", "Report a bug"]
             .into_iter()
             .filter_map(|label| h.query_by_label(label))
@@ -770,6 +767,7 @@ fn project_title_uses_available_space_without_covering_controls() {
         assert!(h.get_by_label("Unsaved changes").rect().right() < controls_left);
         assert!(h.get_by_label("Close window").rect().right() <= width);
     }
+    assert!(tab_widths[0] > tab_widths[1], "tab widths should follow available room: {tab_widths:?}");
 }
 
 /// A dirty project keeps its marker when the title no longer fits beside the utilities.

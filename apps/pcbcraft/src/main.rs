@@ -3,14 +3,15 @@
 
 use std::{ffi::OsString, path::PathBuf};
 
-use pcbcraft_app::{PcbApp, desktop_window_chrome};
+use pcbcraft_app::{PcbApp, StartupAction, desktop_window_chrome};
 
-const USAGE: &str = "Usage: pcbcraft [--live-mcp-connection-file FILE] [PROJECT]";
+const USAGE: &str = "Usage: pcbcraft [--live-mcp-connection-file FILE] [--new-project | --open-project | --import-kicad | PROJECT]";
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Startup {
     project: Option<PathBuf>,
     connection_file: Option<PathBuf>,
+    action: Option<StartupAction>,
 }
 
 /// Keep native paths as OS strings. The explicit connection option applies to
@@ -22,7 +23,20 @@ fn startup_options<I: IntoIterator<Item = OsString>>(args: I) -> Result<Startup,
         if arg == "--live-mcp-connection-file" && startup.connection_file.is_none() {
             let path = args.next().filter(|path| !path.is_empty() && !path.to_string_lossy().starts_with('-')).ok_or(USAGE)?;
             startup.connection_file = Some(path.into());
-        } else if arg.to_string_lossy().starts_with('-') || startup.project.is_some() {
+        } else if startup.action.is_none() && startup.project.is_none() {
+            startup.action = match arg.to_string_lossy().as_ref() {
+                "--new-project" => Some(StartupAction::NewProject),
+                "--open-project" => Some(StartupAction::OpenProjectPicker),
+                "--import-kicad" => Some(StartupAction::ImportKiCadPicker),
+                _ => None,
+            };
+            if startup.action.is_none() {
+                if arg.to_string_lossy().starts_with('-') {
+                    return Err(USAGE);
+                }
+                startup.project = Some(arg.into());
+            }
+        } else if arg.to_string_lossy().starts_with('-') || startup.project.is_some() || startup.action.is_some() {
             return Err(USAGE);
         } else {
             startup.project = Some(arg.into());
@@ -77,6 +91,9 @@ fn main() -> eframe::Result {
             app.set_integrated_titlebar(true);
             if let Some(path) = startup.project.take() {
                 app.set_startup_project(path);
+            }
+            if let Some(action) = startup.action.take() {
+                app.set_startup_action(action);
             }
             if let Some(path) = startup.connection_file.take() {
                 app.set_startup_live_mcp(path);
@@ -155,9 +172,12 @@ mod cli_tests {
         let flag = "--live-mcp-connection-file";
         let file = "temporary folder/connection.json";
         for flags in [["pcbcraft", flag, file, "project.pc"], ["pcbcraft", "project.pc", flag, file]] {
-            assert_eq!(startup_options(args(&flags)), Ok(Startup { project: Some("project.pc".into()), connection_file: Some(file.into()) }));
+            assert_eq!(
+                startup_options(args(&flags)),
+                Ok(Startup { project: Some("project.pc".into()), connection_file: Some(file.into()), action: None })
+            );
         }
-        assert_eq!(startup_options(args(&["pcbcraft", flag, file])), Ok(Startup { project: None, connection_file: Some(file.into()) }));
+        assert_eq!(startup_options(args(&["pcbcraft", flag, file])), Ok(Startup { project: None, connection_file: Some(file.into()), action: None }));
         for invalid in [&["pcbcraft", flag][..], &["pcbcraft", flag, ""], &["pcbcraft", flag, "--help"], &["pcbcraft", flag, file, flag, file]] {
             assert_eq!(startup_options(args(invalid)), Err(USAGE));
         }

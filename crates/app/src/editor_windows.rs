@@ -610,7 +610,7 @@ impl PcbApp {
     /// Close dismisses that host while another survives, or starts the last-window save decision.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn detached_editor(&mut self, ctx: &Context) {
-        self.windows.panels.retain(|host, _| self.views.hosts.contains_key(host));
+        self.windows.panels.retain(|host, _| self.tabs.contains_host(*host, &self.views));
         for host in self.views.detached_hosts() {
             let Some(id) = self.views.hosts.get(&host).map(|host| host.focused) else {
                 continue;
@@ -644,7 +644,7 @@ impl PcbApp {
             });
             self.automation_unstage(ctx);
         }
-        self.windows.panels.retain(|host, _| self.views.hosts.contains_key(host));
+        self.windows.panels.retain(|host, _| self.tabs.contains_host(*host, &self.views));
     }
 
     /// Exchange only this host's panels; project, files, dialogs and services stay shared.

@@ -62,7 +62,7 @@ pub(crate) fn drag_area(ui: &mut Ui, rect: Rect, region: &'static str) {
 }
 
 /// Read maximized state from the OS so the control also tracks system shortcuts.
-fn is_maximized(ui: &Ui) -> bool {
+pub(crate) fn is_maximized(ui: &Ui) -> bool {
     ui.input(|input| input.viewport().maximized.unwrap_or(false))
 }
 

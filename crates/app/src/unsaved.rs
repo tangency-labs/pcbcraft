@@ -105,10 +105,15 @@ impl PcbApp {
         if self.waiting.is_some() || matches!(self.dialog, Dialog::SaveChanges(Then::Close)) {
             return;
         }
+        self.closing_resolved_tabs.clear();
         if self.files.busy() {
             self.waiting = Some(Waiting::ToDecide(Then::Close));
             self.file_notice = Some("PCBCraft will close when the file operation finishes".to_owned());
         } else if self.files.dirty(&self.session) {
+            ctx.send_viewport_cmd_to(crate::editor_windows::viewport(self.views.main), ViewportCommand::Focus);
+            self.dialog = Dialog::SaveChanges(Then::Close);
+        } else if let Some(dirty_tab) = self.tabs.first_dirty_inactive() {
+            self.swap_to_tab(dirty_tab);
             ctx.send_viewport_cmd_to(crate::editor_windows::viewport(self.views.main), ViewportCommand::Focus);
             self.dialog = Dialog::SaveChanges(Then::Close);
         } else {
@@ -178,6 +183,21 @@ impl PcbApp {
     fn carry_on(&mut self, then: Then, ctx: &egui::Context) {
         match then {
             Then::Close => {
+                let active_tab = self.tabs.active_index().unwrap_or(0);
+                self.closing_resolved_tabs.insert(active_tab);
+                if let Some(dirty_tab) = self.tabs.first_dirty_unresolved(&self.closing_resolved_tabs) {
+                    if self.files.busy() {
+                        self.closing_resolved_tabs.remove(&active_tab);
+                        self.waiting = Some(Waiting::ToDecide(Then::Close));
+                        self.file_notice = Some("Waiting for the current file operation before checking the other open projects".into());
+                        return;
+                    }
+                    self.swap_to_tab(dirty_tab);
+                    self.dialog = Dialog::SaveChanges(Then::Close);
+                    ctx.send_viewport_cmd_to(crate::editor_windows::viewport(self.views.main), ViewportCommand::Focus);
+                    self.repaint_editors(ctx);
+                    return;
+                }
                 self.close_allowed = true;
                 #[cfg(not(target_arch = "wasm32"))]
                 {
@@ -186,7 +206,7 @@ impl PcbApp {
                 ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
             }
             Then::New => self.start_new_project(),
-            Then::CloseProject => self.unload_project(),
+            Then::CloseProject => self.close_active_tab_now(),
             Then::NewBoard => self.start_new_project_in(crate::editor_view::Workspace::Board),
             Then::Open => self.pick_project_file(ctx),
             Then::OpenExample(id) => self.begin_example_open(id, ctx),
@@ -202,7 +222,7 @@ impl PcbApp {
 
     /// Retire the saved location and document bindings after the save decision has completed.
     /// Independent library and manufacturing panes use the existing project replacement path.
-    fn unload_project(&mut self) {
+    pub(super) fn unload_project_to_home(&mut self) {
         self.checkpoint_arrangements();
         self.arrangements.release_project();
         self.session.close_project();
@@ -241,6 +261,8 @@ impl PcbApp {
             self.carry_on(then, ctx);
         } else if decision.is_none() {
             self.dialog = Dialog::SaveChanges(then);
+        } else if decision == Some(shell::SaveDecision::Cancel) && matches!(then, Then::Close) {
+            self.closing_resolved_tabs.clear();
         }
     }
 
@@ -248,7 +270,7 @@ impl PcbApp {
     /// Downloads leave it on, because a download doesn't confirm the project was kept.
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn warn_before_leaving(&mut self) {
-        let unsaved = self.files.dirty(&self.session) || self.library_editors.unsaved();
+        let unsaved = self.files.dirty(&self.session) || self.tabs.first_dirty_inactive().is_some() || self.library_editors.unsaved();
         if self.leave_warning != Some(unsaved) {
             self.leave_warning = Some(unsaved);
             super::project_files::warn_before_leaving(unsaved);
