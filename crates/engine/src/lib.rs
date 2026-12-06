@@ -296,6 +296,8 @@ enum ParamKind {
     CopperLayers,
     HierarchyId,
     Direction,
+    /// A global label's drawn signal direction, or null for the plain tag.
+    LabelShape,
     SheetExtent,
     /// An ISO paper size spelling, such as `a4`.
     Paper,
@@ -516,6 +518,11 @@ impl ParamKind {
             Self::SheetExtent => json!({"type":"integer","minimum":1,"maximum":2*MAX_CENTER_NM}),
             Self::HierarchyId => json!({"type":"string", "pattern":"^(sheet-symbol|label)-[1-9][0-9]*$"}),
             Self::Direction => json!({"type":"string", "enum":hierarchy::Direction::ALL.map(hierarchy::Direction::as_str)}),
+            Self::LabelShape => {
+                let mut shapes: Vec<Value> = hierarchy::Direction::ALL.map(|d| json!(d.as_str())).into();
+                shapes.push(Value::Null);
+                json!({"enum":shapes})
+            }
             Self::Paper => json!({"type":"string", "enum":sheets::page::Paper::ALL.map(sheets::page::Paper::as_str)}),
             Self::Orientation => json!({"type":"string", "enum":sheets::page::Orientation::ALL.map(sheets::page::Orientation::as_str)}),
             Self::SheetTemplate => {
@@ -1019,6 +1026,7 @@ impl ParamKind {
             }
             Self::SheetExtent if value.as_i64().is_some_and(|n| (1..=2 * MAX_CENTER_NM).contains(&n)) => Ok(()),
             Self::Direction if serde_json::from_value::<hierarchy::Direction>(value.clone()).is_ok() => Ok(()),
+            Self::LabelShape if value.is_null() || value.as_str().and_then(net_labels::parse_shape).is_some() => Ok(()),
             Self::Paper if value.as_str().and_then(sheets::page::Paper::parse).is_some() => Ok(()),
             Self::Orientation if value.as_str().and_then(sheets::page::Orientation::parse).is_some() => Ok(()),
             Self::SheetTemplate if value.is_null() || serde_json::from_value::<sheets::template::TemplateRef>(value.clone()).is_ok() => Ok(()),
@@ -1096,6 +1104,7 @@ impl ParamKind {
             Self::HierarchyId => Err("must identify a sheet symbol or hierarchical label"),
             Self::SheetExtent => Err("must be a positive extent within schematic bounds"),
             Self::Direction => Err("must be input, output, bidirectional, tri_state or passive"),
+            Self::LabelShape => Err("must be input, output, bidirectional, tri_state, passive or null"),
             Self::Paper => Err("must be a4, a3, a2, a1 or a0"),
             Self::SheetTemplate => Err("must be {library, name, revision} or null"),
             Self::Orientation => Err("must be landscape or portrait"),
@@ -1335,6 +1344,12 @@ const UPDATE_PLAN_TOKEN: Param = Param {
     name: "plan_token",
     summary: "Opaque token returned by the current session's board-update preview",
     kind: ParamKind::Text,
+};
+const LABEL_SHAPE: Param = Param {
+    name: "shape",
+    kind: ParamKind::LabelShape,
+    required: false,
+    summary: "Global label outline: input, output, bidirectional, tri_state or passive; null for the plain tag. Only global labels take one. When editing, omission keeps the shape while the label stays global.",
 };
 const LABEL_DRY_RUN: Param = Param {
     required: false,
@@ -1654,6 +1669,7 @@ const CATALOG: &[Command] = &[
         params: &[
             NET_NAME,
             NET_STYLE,
+            LABEL_SHAPE,
             ANCHOR_X,
             ANCHOR_Y,
             NET_ROTATION,
@@ -1675,6 +1691,7 @@ const CATALOG: &[Command] = &[
             NET_OBJECT,
             NET_NAME,
             NET_STYLE,
+            LABEL_SHAPE,
             ANCHOR_X,
             ANCHOR_Y,
             NET_ROTATION,
