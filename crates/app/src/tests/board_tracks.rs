@@ -2426,13 +2426,13 @@ fn drc_narrow_pane_defers_framing_until_space_clears() {
     let revision = h.state().session.revision();
     h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
     let top = layer_named(&h, "Top");
-    let ends = [Point { x_nm: 40_000_000, y_nm: 30_000_000 }, Point { x_nm: 45_000_000, y_nm: 30_000_000 }];
-    // Add enough narrow tracks so the expanded DRC card fills the column height below Properties.
-    // Give the target track a distinct width so its row label is unique in the list.
+    let base = [Point { x_nm: 40_000_000, y_nm: 30_000_000 }, Point { x_nm: 45_000_000, y_nm: 30_000_000 }];
+    // Add enough narrow tracks with distinct widths so the expanded DRC card fills the column
+    // height below Properties and every finding row has a unique label.
     for row in 0..24_i64 {
-        let y = ends[0].y_nm + row * 2_000_000;
-        let width_nm = if row == 0 { 50_000 } else { 60_000 };
-        let points = [Point { x_nm: ends[0].x_nm, y_nm: y }, Point { x_nm: ends[1].x_nm, y_nm: y }];
+        let y = base[0].y_nm + row * 2_000_000;
+        let width_nm = 50_000 + row * 1_000;
+        let points = [Point { x_nm: base[0].x_nm, y_nm: y }, Point { x_nm: base[1].x_nm, y_nm: y }];
         let revision = h.state().session.revision();
         h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":width_nm,"points":points,"expected_revision":revision}));
         assert_eq!(h.state().message, None);
@@ -2453,24 +2453,19 @@ fn drc_narrow_pane_defers_framing_until_space_clears() {
     finish_drc(&mut h);
     click(&mut h, "Collapse Properties");
     let board = h.state().views.active.board.target.unwrap();
-    let track_id = {
-        let view = h.state().session.project().unwrap().board_view(board).unwrap();
-        view.tracks().iter().find(|track| track.start == ends[0] && track.end == ends[1]).unwrap().id.to_string()
-    };
     let report = h.state().session.check_design(&json!({"board":board.board})).unwrap();
-    let msg = report["violations"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|v| v["kind"] == "track_width" && v["items"] == json!([track_id]))
-        .unwrap()["message"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let target = report["violations"].as_array().unwrap().iter().find(|v| v["kind"] == "track_width").unwrap();
+    let track_id = target["items"][0].as_str().unwrap().to_owned();
+    let ends = {
+        let view = h.state().session.project().unwrap().board_view(board).unwrap();
+        let track = view.tracks().iter().find(|track| track.id.to_string() == track_id).unwrap();
+        [track.start, track.end]
+    };
+    let msg = target["message"].as_str().unwrap().to_owned();
     let label = format!("Track width · {msg}");
 
     // Narrow the window so the right-hand Properties + DRC column completely covers the rightmost
-    // PCB column while keeping the 300 pt DRC card tall enough for its finding rows to be clicked.
+    // PCB column while keeping the 300 pt DRC card tall enough for its top finding rows to be clicked.
     h.set_size(egui::vec2(960., 460.));
     h.run();
     let origin = Point { x_nm: 0, y_nm: 0 };
@@ -2482,22 +2477,22 @@ fn drc_narrow_pane_defers_framing_until_space_clears() {
         .iter()
         .find_map(|&(id, rect)| (id == h.state().views.active.id()).then_some(rect))
         .unwrap();
+    let mut canvas = pcb_rect;
+    canvas.min.y += pcbcraft_chrome::editor::header_height();
     assert!(
-        !camera_shows(&h.state().views.active.camera, origin),
-        "narrow pane must leave no uncovered canvas (pane={pcb_rect:?}, drc={:?}, cards={:?})",
+        !pcbcraft_chrome::workspace::catalog::uncovered(canvas, &h.state().views.active.canvas_cards).is_positive(),
+        "narrow pane must leave no uncovered canvas (canvas={canvas:?}, drc={:?}, cards={:?})",
         h.state().views.active.board.drc.rect,
         h.state().views.active.canvas_cards,
     );
     assert!(!ends.iter().any(|&end| camera_shows(&h.state().views.active.camera, end)), "no uncovered canvas while narrow");
 
     // 1. Clicking the finding defers framing instead of dropping to point-only centering.
-    h.get_by_label(&label).scroll_to_me();
-    h.run();
     h.get_by_label(&label).click();
     h.run();
     assert!(
         h.state().views.active.camera.has_pending_frame(),
-        "narrow pane queues request_frame (pane={pcb_rect:?}, drc={:?}, cards={:?}, selected={:?})",
+        "narrow pane queues request_frame (canvas={canvas:?}, drc={:?}, cards={:?}, selected={:?})",
         h.state().views.active.board.drc.rect,
         h.state().views.active.canvas_cards,
         h.state().views.active.board.tracks.selected,
@@ -2516,8 +2511,6 @@ fn drc_narrow_pane_defers_framing_until_space_clears() {
     assert!(h.query_by_label_contains("Narrow view:").is_none(), "cleared narrow-view hint stays cleared when DRC re-expands");
     h.state_mut().views.active.camera.set_zoom(1.0);
     h.state_mut().views.active.camera.center_on(origin);
-    h.run();
-    h.get_by_label(&label).scroll_to_me();
     h.run();
     h.get_by_label(&label).click();
     h.run();
