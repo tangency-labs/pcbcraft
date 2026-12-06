@@ -2339,19 +2339,30 @@ fn split_group_drag_routed_schematic_context_menus_do_not_hijack_stale_items() {
             button(symbol_pos, PointerButton::Secondary, true),
             button(symbol_pos, PointerButton::Secondary, false),
         ]);
+        // Step the delivery frame itself: focus transfers and the routed click opens the popup
+        // (egui runs its sizing pass on the opening frame, before widgets become visible).
+        h.step();
+        assert_eq!(h.state().views.active.id(), other, "routed click activates peer on delivery frame after {item_label}");
+        assert!(egui::Popup::is_any_open(&h.ctx), "routed click opens popup on delivery frame after {item_label}");
+        assert!(h.query_by_label(item_label).is_none(), "stale {item_label} appeared on delivery frame");
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(
+            pcbcraft_chrome::automation::targets(&h.ctx).iter().all(|t| t.name != *item_target),
+            "stale target {item_target} appeared on delivery frame"
+        );
         for frame in 1..=2 {
             h.step();
-            assert!(h.query_by_label("Disconnect and Move").is_some(), "symbol menu persists on frame {frame} after {item_label}");
-            assert!(h.query_by_label(item_label).is_none(), "stale {item_label} hijacked symbol menu on frame {frame}");
+            assert!(h.query_by_label("Disconnect and Move").is_some(), "symbol menu persists on visible frame {frame} after {item_label}");
+            assert!(h.query_by_label(item_label).is_none(), "stale {item_label} hijacked symbol menu on visible frame {frame}");
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let prefix = format!("canvas_menu:{}:schematic:symbol:", other.0);
                 let targets = pcbcraft_chrome::automation::targets(&h.ctx);
                 assert!(
                     targets.iter().any(|t| t.name.starts_with(&prefix) && t.name.ends_with(":Disconnect and Move")),
-                    "symbol target missing on frame {frame} after {item_label}"
+                    "symbol target missing on visible frame {frame} after {item_label}"
                 );
-                assert!(targets.iter().all(|t| t.name != *item_target), "stale target {item_target} reappeared on frame {frame}");
+                assert!(targets.iter().all(|t| t.name != *item_target), "stale target {item_target} reappeared on visible frame {frame}");
             }
         }
     }
@@ -2364,7 +2375,7 @@ fn split_group_drag_routed_secondary_click_opens_schematic_item_menus() {
     use egui::{Event, PointerButton};
     let button = |pos, button, pressed| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
     for index in 0..3 {
-        let SplitSchematicFixture { mut h, owner, start, end, items, .. } = split_board_and_schematic_items();
+        let SplitSchematicFixture { mut h, owner, other, start, end, items, .. } = split_board_and_schematic_items();
         let (item_pos, item_target, item_label) = &items[index];
         let _ = item_target;
         let ctx = h.ctx.clone();
@@ -2384,13 +2395,18 @@ fn split_group_drag_routed_secondary_click_opens_schematic_item_menus() {
             button(*item_pos, PointerButton::Secondary, true),
             button(*item_pos, PointerButton::Secondary, false),
         ]);
+        // Step the delivery frame itself: focus transfers and the routed click opens the popup
+        // (egui runs its sizing pass on the opening frame, before widgets become visible).
+        h.step();
+        assert_eq!(h.state().views.active.id(), other, "routed click activates peer on delivery frame for {item_label}");
+        assert!(egui::Popup::is_any_open(&h.ctx), "routed click opens popup on delivery frame for {item_label}");
         for frame in 1..=2 {
             h.step();
-            assert!(h.query_by_label(item_label).is_some(), "routed click opens {item_label} on frame {frame}");
+            assert!(h.query_by_label(item_label).is_some(), "routed click opens {item_label} on visible frame {frame}");
             #[cfg(not(target_arch = "wasm32"))]
             assert!(
                 pcbcraft_chrome::automation::targets(&h.ctx).iter().any(|t| t.name == *item_target),
-                "routed target {item_target} missing on frame {frame}"
+                "routed target {item_target} missing on visible frame {frame}"
             );
         }
     }
