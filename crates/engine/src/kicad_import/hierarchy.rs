@@ -67,7 +67,9 @@ pub fn build_sheet_structure(occurrences: &[Occurrence], name: &str) -> Result<P
             CommandError::InvalidParams(format!("{}: missing parent sheet symbol for {}.", occurrence.file, occurrence.instance_path))
         })?;
         let at = native_point(block.at);
+        // Pin edges come from the authored border; the symbol itself is stored at native size.
         let size = native_point(block.size);
+        let native_size = enlarged_size(size);
         let fallback = occurrence.file.rsplit('/').next().unwrap_or("Sheet");
         let base = super::symbols::clip(&block.name, 60).or_else(|| super::symbols::clip(fallback, 60)).unwrap_or_else(|| "Sheet".into());
         let name = (1..=crate::sheets::MAX_SHEETS + 1)
@@ -147,11 +149,11 @@ pub fn build_sheet_structure(occurrences: &[Occurrence], name: &str) -> Result<P
         child.labels = Arc::new(native_labels);
         child.net_labels = Arc::new(aliases);
         let sheets = Arc::make_mut(&mut project.sheets);
-        Arc::make_mut(&mut sheets[parent].subsheets).push(SheetSymbol { id: allocate(), child: id, at, size: Some(size) });
+        Arc::make_mut(&mut sheets[parent].subsheets).push(SheetSymbol { id: allocate(), child: id, at, size: Some(native_size) });
         sheets.push(child);
         let authored = project.sheets[parent].subsheets.last().ok_or_else(|| refused("Missing constructed sheet symbol.".into()))?;
-        if project.sheet_symbol_size(authored) != size {
-            return Err(refused("The sheet symbol is smaller than the native size limit.".into()));
+        if project.sheet_symbol_size(authored) != native_size {
+            return Err(refused("The sheet symbol's pins don't fit its native size.".into()));
         }
     }
     if root.source.labels.iter().any(|label| label.kind == LabelKind::Hierarchical) {
@@ -161,6 +163,80 @@ pub fn build_sheet_structure(occurrences: &[Occurrence], name: &str) -> Result<P
     project.validate_hierarchy().map_err(CommandError::InvalidParams)?;
     project.validate_net_labels().map_err(CommandError::InvalidParams)?;
     Ok(project)
+}
+
+/// The native size of an authored sheet symbol: each side grown to
+/// [`MIN_SHEET_SYMBOL_SIZE`](crate::hierarchy::MIN_SHEET_SYMBOL_SIZE) when it is shorter. Pins on
+/// the border never raise it further, since their offsets lie within the authored sides.
+fn enlarged_size(size: Point) -> Point {
+    let minimum = crate::hierarchy::MIN_SHEET_SYMBOL_SIZE;
+    Point { x_nm: size.x_nm.max(minimum.x_nm), y_nm: size.y_nm.max(minimum.y_nm) }
+}
+
+/// Prepare a parent sheet's source for sheet symbols that [`build_sheet_structure`] enlarged.
+///
+/// The symbol stays anchored at its authored top-left corner, so pins on its left and top edges
+/// keep their positions. Pins on a right or bottom edge that grew move outward with that edge, at
+/// the same offset along it; each gets a straight wire from its authored position, where the
+/// source wiring ends, to its new one, so connectivity is unchanged. Each enlarged symbol is
+/// reported by name with its old and new size, with a second note when the grown area covers
+/// other sheet items. Symbols already at least the native minimum are left alone.
+fn enlarge_sheet_symbols(schematic: &mut Schematic, report: &mut Report) {
+    let mm = |p: Point| format!("{} × {} mm", super::exact_mm(p.x_nm), super::exact_mm(p.y_nm));
+    let mut stubs = Vec::new();
+    let mut grown = Vec::new();
+    for (index, block) in schematic.sheets.iter_mut().enumerate() {
+        let at = native_point(block.at);
+        let size = native_point(block.size);
+        let native = enlarged_size(size);
+        if native == size {
+            continue;
+        }
+        let mut moved = 0;
+        for pin in &mut block.pins {
+            let to = match parent_pin(at, size, native_point(pin.at)).map(|pin| pin.edge) {
+                Some(PinEdge::Right) => pcbcraft_kicad::Point { x_nm: at.x_nm + native.x_nm, ..pin.at },
+                Some(PinEdge::Bottom) => pcbcraft_kicad::Point { y_nm: at.y_nm + native.y_nm, ..pin.at },
+                // Pins off the border are refused by the structure builder.
+                _ => continue,
+            };
+            if to != pin.at {
+                stubs.push(pcbcraft_kicad::schematic::Line { uuid: None, points: vec![pin.at, to] });
+                pin.at = to;
+                moved += 1;
+            }
+        }
+        let name = super::symbols::clip(&block.name, 60).unwrap_or_else(|| block.file.clone());
+        let mut note = format!("sheet symbol {name:?} enlarged from {} to {}, the smallest native sheet symbol", mm(size), mm(native));
+        if moved > 0 {
+            note.push_str(&format!("; {moved} pin(s) moved with the grown edge, joined to their wires by a short wire"));
+        }
+        report.note(&note);
+        grown.push((index, name, at, size, native));
+    }
+    let meets = |a: Point, b: Point, c: Point, d: Point| {
+        a.x_nm <= c.x_nm + d.x_nm && c.x_nm <= a.x_nm + b.x_nm && a.y_nm <= c.y_nm + d.y_nm && c.y_nm <= a.y_nm + b.y_nm
+    };
+    for (index, name, at, size, native) in &grown {
+        let inside = |point: pcbcraft_kicad::Point| {
+            let (x, y) = (point.x_nm - at.x_nm, point.y_nm - at.y_nm);
+            (0..=native.x_nm).contains(&x) && (0..=native.y_nm).contains(&y) && !((0..=size.x_nm).contains(&x) && (0..=size.y_nm).contains(&y))
+        };
+        // Another sheet symbol the grown body reaches but the authored one didn't.
+        let others = schematic.sheets.iter().enumerate().filter(|(other, _)| other != index).any(|(_, other)| {
+            let (a, b) = (native_point(other.at), native_point(other.size));
+            meets(a, b, *at, *native) && !meets(a, b, *at, *size)
+        });
+        let covers = others
+            || schematic.wires.iter().flat_map(|wire| wire.points.iter().copied()).any(inside)
+            || schematic.symbols.iter().any(|symbol| inside(symbol.at))
+            || schematic.labels.iter().any(|label| inside(label.at))
+            || schematic.junctions.iter().chain(&schematic.no_connects).any(|marker| inside(marker.at));
+        if covers {
+            report.note(&format!("enlarged sheet symbol {name:?} now overlaps other items on its sheet; check its placement"));
+        }
+    }
+    schematic.wires.extend(stubs);
 }
 
 fn native_point(point: pcbcraft_kicad::Point) -> Point {
@@ -229,6 +305,7 @@ pub fn import(occurrences: &[Occurrence], name: &str) -> Result<Imported, Comman
     };
     for (occurrence, sheet) in occurrences.iter().zip(sheets) {
         let mut schematic = (*occurrence.source).clone();
+        enlarge_sheet_symbols(&mut schematic, &mut report);
         for (symbol, (reference, unit)) in schematic.symbols.iter_mut().zip(&occurrence.placements) {
             symbol.reference.clone_from(reference);
             symbol.unit = *unit;
