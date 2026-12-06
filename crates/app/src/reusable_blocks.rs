@@ -222,10 +222,7 @@ pub(crate) struct Files {
 impl std::fmt::Debug for Files {
     /// Summarize reusable-block worker state without dumping channels or payloads.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ReusableBlockFiles")
-            .field("transfer_busy", &self.pending.is_some())
-            .field("job_busy", &self.job.is_some())
-            .finish()
+        f.debug_struct("ReusableBlockFiles").field("transfer_busy", &self.pending.is_some()).field("job_busy", &self.job.is_some()).finish()
     }
 }
 
@@ -1257,13 +1254,8 @@ impl PcbApp {
         });
         match self.session.prepare_insert_block(&params) {
             Ok(job) => {
-                let kind = PendingJobKind::InsertCommit {
-                    sheet: draft.sheet,
-                    sheet_name: draft.sheet_name.clone(),
-                    block_name,
-                    before,
-                    before_blocks,
-                };
+                let kind =
+                    PendingJobKind::InsertCommit { sheet: draft.sheet, sheet_name: draft.sheet_name.clone(), block_name, before, before_blocks };
                 match self.reusable_block_files.start_job(ctx, kind, job) {
                     Ok(generation) => {
                         draft.insert_job = Some(generation);

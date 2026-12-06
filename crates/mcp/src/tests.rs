@@ -3659,7 +3659,10 @@ fn reusable_block_commands_have_live_and_headless_parity() {
         .apply(hierarchy::ADD_LABEL, &json!({"sheet": src_sheet.id(), "name": "PORT_OUT", "direction": "output", "x_nm": 40 * GRID, "y_nm": -8 * GRID, "expected_revision": source.revision()}))
         .unwrap();
     source
-        .apply(sheet_text::ADD, &json!({"sheet": src_sheet.id(), "text": "Filter stage", "x_nm": 10 * GRID, "y_nm": 10 * GRID, "expected_revision": source.revision()}))
+        .apply(
+            sheet_text::ADD,
+            &json!({"sheet": src_sheet.id(), "text": "Filter stage", "x_nm": 10 * GRID, "y_nm": 10 * GRID, "expected_revision": source.revision()}),
+        )
         .unwrap();
     let src_snap = source.snapshot().unwrap();
     let src_view = src_snap.for_sheet(src_sheet).unwrap();
@@ -3705,7 +3708,10 @@ fn reusable_block_commands_have_live_and_headless_parity() {
     dest_base.apply("project.new", &json!({"name": "Parity dest"})).unwrap();
     let dest_sheet = dest_base.project().unwrap().sheet_target();
     dest_base
-        .apply(PLACE_SYMBOL, &json!({"sheet": dest_sheet.id(), "definition": "resistor", "x_nm": -40 * GRID, "y_nm": 0, "expected_revision": dest_base.revision()}))
+        .apply(
+            PLACE_SYMBOL,
+            &json!({"sheet": dest_sheet.id(), "definition": "resistor", "x_nm": -40 * GRID, "y_nm": 0, "expected_revision": dest_base.revision()}),
+        )
         .unwrap();
     dest_base
         .apply(net_labels::ADD, &json!({"sheet": dest_sheet.id(), "name": "SIG_LOCAL", "style": "local", "x_nm": -40 * GRID, "y_nm": -8 * GRID, "expected_revision": dest_base.revision()}))
@@ -3720,8 +3726,7 @@ fn reusable_block_commands_have_live_and_headless_parity() {
     assert_eq!(live.session.revision(), revision);
 
     let plan_headless = json!({"command":INSERT,"params":{"text":headless_text,"x_nm":10_000_000,"y_nm":5_000_000,"expected_revision":revision,"dry_run":true},"inspect":false});
-    let plan_live =
-        json!({"command":INSERT,"params":{"text":live_text,"x_nm":10_000_000,"y_nm":5_000_000,"expected_revision":revision,"dry_run":true},"inspect":false});
+    let plan_live = json!({"command":INSERT,"params":{"text":live_text,"x_nm":10_000_000,"y_nm":5_000_000,"expected_revision":revision,"dry_run":true},"inspect":false});
 
     let headless_preview = headless.call("engine.execute", plan_headless.clone()).unwrap();
     let live_preview = call_editor(&mut live, &json!({"method":"engine.execute","params":plan_live})).unwrap();
@@ -3766,12 +3771,7 @@ fn reusable_block_commands_have_live_and_headless_parity() {
     assert_eq!(l_proj["components"], h_proj["components"]);
     assert_eq!(l_proj["netlist"], h_proj["netlist"]);
     let sheet_names = |proj: &Value| -> std::collections::BTreeMap<String, String> {
-        proj["sheets"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|s| (s["id"].as_str().unwrap().to_owned(), s["name"].as_str().unwrap().to_owned()))
-            .collect()
+        proj["sheets"].as_array().unwrap().iter().map(|s| (s["id"].as_str().unwrap().to_owned(), s["name"].as_str().unwrap().to_owned())).collect()
     };
     let h_names = sheet_names(&h_proj);
     let l_names = sheet_names(&l_proj);

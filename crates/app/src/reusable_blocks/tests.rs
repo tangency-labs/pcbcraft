@@ -195,19 +195,9 @@ fn click_handle_step(harness: &mut Harness<'_, PcbApp>, handle: &str) {
     assert!(enabled, "ui handle `{handle}` is disabled");
     harness.hover_at(center);
     harness.step();
-    harness.event(egui::Event::PointerButton {
-        pos: center,
-        button: egui::PointerButton::Primary,
-        pressed: true,
-        modifiers: egui::Modifiers::NONE,
-    });
+    harness.event(egui::Event::PointerButton { pos: center, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
     harness.step();
-    harness.event(egui::Event::PointerButton {
-        pos: center,
-        button: egui::PointerButton::Primary,
-        pressed: false,
-        modifiers: egui::Modifiers::NONE,
-    });
+    harness.event(egui::Event::PointerButton { pos: center, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
     harness.step();
 }
 
@@ -222,14 +212,10 @@ fn click_handle(harness: &mut Harness<'_, PcbApp>, handle: &str) {
 /// Right-click a visible named UI handle to open its real context menu.
 fn right_click_handle(harness: &mut Harness<'_, PcbApp>, handle: &str) {
     let handles = ui_handles(harness);
-    let center = handles
-        .iter()
-        .find(|(name, _, _)| name == handle)
-        .map(|(_, _, center)| *center)
-        .unwrap_or_else(|| {
-            let names: Vec<_> = handles.iter().map(|(n, _, _)| n.as_str()).collect();
-            panic!("missing ui handle `{handle}`; available: {names:?}");
-        });
+    let center = handles.iter().find(|(name, _, _)| name == handle).map(|(_, _, center)| *center).unwrap_or_else(|| {
+        let names: Vec<_> = handles.iter().map(|(n, _, _)| n.as_str()).collect();
+        panic!("missing ui handle `{handle}`; available: {names:?}");
+    });
     pointer_click_pos(harness, center, egui::PointerButton::Secondary);
 }
 
@@ -510,11 +496,7 @@ fn five_part_gui_save_and_insert_matches_headless_and_live_mcp() {
             "colliding local label must be isolated: {:?}",
             preview.labels
         );
-        assert!(
-            preview.labels.iter().any(|l| l.style == "global" && l.name == "VCC_3V3"),
-            "global label must keep its name: {:?}",
-            preview.labels
-        );
+        assert!(preview.labels.iter().any(|l| l.style == "global" && l.name == "VCC_3V3"), "global label must keep its name: {:?}", preview.labels);
         preview
     };
     let handles: BTreeSet<String> = ui_handles(&mut dest).into_iter().map(|(name, _, _)| name).collect();
@@ -629,15 +611,8 @@ fn five_part_gui_save_and_insert_matches_headless_and_live_mcp() {
 
     // 5. Ordinary editability: edit an inserted symbol and text on the inserted child sheet using
     // standard engine commands, then undo those edits and prove 1-step Undo reverts the whole block.
-    let child_sheet = dest
-        .state()
-        .session
-        .project()
-        .unwrap()
-        .sheets()
-        .find(|s| s.target != dest_sheet)
-        .expect("inserted child sheet must exist")
-        .target;
+    let child_sheet =
+        dest.state().session.project().unwrap().sheets().find(|s| s.target != dest_sheet).expect("inserted child sheet must exist").target;
     let inserted_symbol = dest.state().session.project().unwrap().for_sheet(child_sheet).unwrap().symbols()[0].id();
     let rev_before_edit = dest.state().session.revision();
     dest.state_mut()
@@ -894,11 +869,9 @@ fn reusable_block_gates_authority_and_readonly_rechecks() {
     assert!(matches!(h.state().editor_blocker(false), Some(crate::dialog_report::Blocker::FileOperation)));
 
     // editor.inspect must report file_operation = true while reusable_block_busy().
-    let inspected = pcbcraft_mcp::live::call_editor(
-        &mut crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx },
-        &json!({"method": "editor.inspect"}),
-    )
-    .expect("editor.inspect succeeds");
+    let inspected =
+        pcbcraft_mcp::live::call_editor(&mut crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx }, &json!({"method": "editor.inspect"}))
+            .expect("editor.inspect succeeds");
     assert_eq!(inspected["file_operation"], json!(true));
 
     // close_discard_approved() must return false while reusable_block_busy().
