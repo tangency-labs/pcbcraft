@@ -741,6 +741,7 @@ fn clipboard_14_coexists_with_13_standalone_board_text() {
     assert_eq!(pasted_text.text.as_ref().unwrap().content, "U1 TOP");
     assert_eq!(pasted_text.text.as_ref().unwrap().height_nm, 1_200_000);
     assert_eq!(pasted_text.text.as_ref().unwrap().width_nm, 1_000_000);
+    assert_eq!(pasted_text.text.as_ref().unwrap().rotation_mdeg, 90_000);
     assert_eq!(pasted_text.points.len(), 1);
     assert_ne!(pasted_text.points[0], Point { x_nm: 10_000_000, y_nm: 10_000_000 });
     assert_eq!(pasted_curved.layer, outline);

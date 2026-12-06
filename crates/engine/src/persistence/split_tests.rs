@@ -1916,7 +1916,7 @@ fn curved_board_76_coexists_with_63_through_67_and_downgrades_cleanly() {
     let copper_layer = view.layers().into_iter().find(|l| l.purpose == LayerPurpose::Copper).unwrap().id;
     let outline_layer = view.layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
     let silk_layer = view.layers().into_iter().find(|l| l.purpose == LayerPurpose::Silkscreen).unwrap().id;
-    let net_anchor = s.inspect()["nets"]["nets"][0]["anchor"].clone();
+    let net_anchor = s.project().unwrap().inspect_net_registry().unwrap()["nets"][0]["anchor"].clone();
     let footprint_id = view.footprints().next().unwrap().id;
 
     // 1. Add a zone with an interior hole (/63).
@@ -2038,7 +2038,18 @@ fn curved_board_76_coexists_with_63_through_67_and_downgrades_cleanly() {
     assert!(reopened_full.boards().next().unwrap().drawings().iter().any(|d| d.id == text_id && d.text.as_ref() == Some(&label)));
     assert!(reopened_full.boards().next().unwrap().drawings().iter().any(|d| d.id == curved_id && d.arcs.len() == 2));
     assert_eq!(
-        reopened_full.boards().next().unwrap().footprint(&footprint_id).unwrap().pads[0].paste_openings(crate::board::setup::Side::Front).len(),
+        reopened_full
+            .boards()
+            .next()
+            .unwrap()
+            .footprint(&footprint_id)
+            .unwrap()
+            .pads
+            .into_iter()
+            .find(|pad| pad.number == "1")
+            .unwrap()
+            .paste_openings(crate::board::setup::Side::Front)
+            .len(),
         4
     );
 
