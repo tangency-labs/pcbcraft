@@ -444,6 +444,10 @@ struct Connection<'a> {
     to: Endpoint<'a>,
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     bends: Option<Vec<Point>>,
+    /// Written only when true, so unlocked wires keep their earlier bytes. Valid in sheet/10
+    /// and sheet/11; older sheet formats and the legacy single document refuse it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    locked: bool,
 }
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
@@ -545,6 +549,9 @@ impl Encoder {
         }
         if project.sheets.iter().any(|sheet| sheet.has_live_generated_legs()) {
             return Err("generated named-contact legs require the split project format".into());
+        }
+        if project.sheets.iter().any(|sheet| sheet.wires.iter().any(|wire| wire.locked)) {
+            return Err("wire locks require the split project format".into());
         }
         if project.components.values().any(|c| !c.metadata.is_empty())
             || project.sheets.iter().any(|s| s.symbols.iter().any(|s| !s.field_layout.is_empty() || s.mirrored))
@@ -725,7 +732,7 @@ impl Encoder {
             }
             if let Some(wire) = self.project.wires.get(self.wires) {
                 let [from, to] = wire.endpoints();
-                let record = Connection { id: wire.ordinal, from: from.into(), to: to.into(), bends: wire.bends.clone() };
+                let record = Connection { id: wire.ordinal, from: from.into(), to: to.into(), bends: wire.bends.clone(), locked: false };
                 write_record(&mut self.bytes, &record, self.wires + 1 < self.project.wires.len())?;
                 self.wires += 1;
                 continue;
@@ -811,6 +818,9 @@ pub fn decode(bytes: &[u8]) -> Result<Arc<Project>, String> {
     }
     if document.sheet.symbols.iter().any(|s| s.mirrored.is_some()) {
         return Err("mirrored symbol placements require split sheet format 6".into());
+    }
+    if document.sheet.wires.iter().any(|wire| wire.locked) {
+        return Err("wire locks require split sheet format 10".into());
     }
     if document.board.as_ref().is_some_and(|b| b.footprints.iter().any(|f| f.locked)) {
         return Err("footprint locks require split board format 34".into());
@@ -1043,7 +1053,7 @@ fn validate_with_hierarchy(
                 used_junctions.insert(id);
             }
         }
-        wires.push(Wire { ordinal: record.id, endpoints, bends: record.bends });
+        wires.push(Wire { ordinal: record.id, endpoints, bends: record.bends, locked: record.locked });
     }
     if used_junctions.len() != junctions.len() {
         return Err("junction has no connected wire".to_owned());

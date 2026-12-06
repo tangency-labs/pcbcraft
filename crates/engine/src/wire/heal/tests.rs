@@ -234,7 +234,7 @@ fn manual_heal_repairs_saved_returns_without_changing_ids() {
     let end = edit.resolve(Anchor::Split { wire: project.wires[0].ordinal, at: p(8, 12) }).unwrap();
     let from = edit.resolve(Anchor::Free(p(-10, 0))).unwrap();
     let ordinal = edit.id().unwrap();
-    let wire = Wire { ordinal, endpoints: [from, end], bends: Some(vec![p(6, 0), p(6, 13), p(8, 13)]) };
+    let wire = Wire { ordinal, endpoints: [from, end], bends: Some(vec![p(6, 0), p(6, 13), p(8, 13)]), locked: false };
     let branch = wire.id();
     Arc::make_mut(&mut edit.project.sheet_mut().wires).push(wire);
     edit.project.sheet_mut().connectivity = Arc::default();

@@ -89,11 +89,15 @@
   before/after drawings and bend and crossing counts, and read-only `schematic.preview_wire_cleanup`
   with `schematic.clean_up_wires` in the engine and live/headless MCP: selected wires are redrawn
   between their unchanged endpoints around symbols, labels and other wires in one undo step.
+- [Wire locks](../schematic/wire-cleanup.md#locked-wires) through `schematic.set_wires_locked` in
+  the engine and live/headless MCP: one undo step, saved on the wire, and skipped and reported by
+  wire cleanup.
 
 ### Remaining scope
 
-- Wire cleanup tries routes with at most two bends, and wires have no lock of their own;
-  unselected wires stay fixed.
+- Wire cleanup tries routes with at most two bends; unselected and locked wires stay fixed.
+- Lock Wire and Unlock Wire editor menu items and a marker on locked wires. Only wire cleanup
+  reads the lock; other wire edits ignore it.
 - Ambiguous contacts and edits beyond healing's complexity limits are refused.
 - Loops with intermediate pins or branches are preserved.
 

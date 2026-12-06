@@ -937,6 +937,10 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         if sheet.texts.as_ref().is_some_and(|texts| !current || texts.is_empty()) {
             return Err(format!("{}: text notes require sheet format 10 or 11 and at least one note", reference.file));
         }
+        // Wire locks are an optional field of the current formats, written only when true.
+        if !current && sheet.wires.iter().any(|wire| wire.locked) {
+            return Err(format!("{}: wire locks require sheet format 10 or 11", reference.file));
+        }
         match (sheet.format.as_str(), sheet.labels.is_some(), sheet.subsheets.is_some(), sheet.net_labels.is_some()) {
             (SHEET_FORMAT, false, false, false)
             | (HIERARCHY_FORMAT, true, true, false)
@@ -2869,7 +2873,7 @@ impl DocumentsEncoder {
                         record(
                             &mut self.bytes,
                             &mut self.first,
-                            &Connection { id: w.ordinal, from: from.into(), to: to.into(), bends: w.bends.clone() },
+                            &Connection { id: w.ordinal, from: from.into(), to: to.into(), bends: w.bends.clone(), locked: w.locked },
                         )?;
                         self.cursor += 1;
                     } else {
