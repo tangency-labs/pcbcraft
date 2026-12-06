@@ -185,6 +185,28 @@ fn pointer_click_pos(harness: &mut Harness<'_, PcbApp>, pos: egui::Pos2, button:
     harness.run();
 }
 
+/// Left-click a visible, enabled named UI handle and run one frame without waiting for repaint settle
+/// (use before `wait_for_block_job` when the click launches an off-thread `BlockJob`).
+fn click_handle_step(harness: &mut Harness<'_, PcbApp>, handle: &str) {
+    let (_, enabled, center) =
+        ui_handles(harness).into_iter().find(|(name, _, _)| name == handle).unwrap_or_else(|| panic!("missing ui handle `{handle}`"));
+    assert!(enabled, "ui handle `{handle}` is disabled");
+    harness.input_mut().events.push(egui::Event::PointerMoved(center));
+    harness.input_mut().events.push(egui::Event::PointerButton {
+        pos: center,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    harness.input_mut().events.push(egui::Event::PointerButton {
+        pos: center,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    harness.step();
+}
+
 /// Left-click a visible, enabled named UI handle.
 fn click_handle(harness: &mut Harness<'_, PcbApp>, handle: &str) {
     let (_, enabled, center) =
@@ -424,7 +446,7 @@ fn five_part_gui_save_and_insert_matches_headless_and_live_mcp() {
         draft.name = "Five Part Stage".into();
     }
     source.run();
-    click_handle(&mut source, &format!("{save_scope}:ok"));
+    click_handle_step(&mut source, &format!("{save_scope}:ok"));
     wait_for_block_job(&mut source);
 
     // Source project revision, snapshot and history are completely untouched.
@@ -460,7 +482,7 @@ fn five_part_gui_save_and_insert_matches_headless_and_live_mcp() {
     dest.state_mut().begin_insert_block_active(&ctx, Some(Point { x_nm: 10_000_000, y_nm: 5_000_000 }));
     assert!(dest.state().reusable_block_files.busy());
     dest.state_mut().reusable_block_files.complete_open_for_test(Ok(Outcome::Loaded { text: block_text.clone() })).unwrap();
-    dest.run();
+    dest.step();
     wait_for_block_job(&mut dest);
 
     // Edit X/Y coordinates in the dialog to prove superseding off-thread preview jobs work cleanly.
@@ -468,7 +490,7 @@ fn five_part_gui_save_and_insert_matches_headless_and_live_mcp() {
         draft.x = "25.4".into();
         draft.y = "12.7".into();
     }
-    dest.run();
+    dest.step();
     wait_for_block_job(&mut dest);
 
     let insert_scope = format!("insert_block:{dest_view_id}:{}", dest_sheet.id());
@@ -515,9 +537,9 @@ fn five_part_gui_save_and_insert_matches_headless_and_live_mcp() {
     let ctx = dest.ctx.clone();
     dest.state_mut().begin_insert_block_active(&ctx, Some(Point { x_nm: 25_400_000, y_nm: 12_700_000 }));
     dest.state_mut().reusable_block_files.complete_open_for_test(Ok(Outcome::Loaded { text: block_text.clone() })).unwrap();
-    dest.run();
+    dest.step();
     wait_for_block_job(&mut dest);
-    click_handle(&mut dest, &format!("{insert_scope}:ok"));
+    click_handle_step(&mut dest, &format!("{insert_scope}:ok"));
     wait_for_block_job(&mut dest);
 
     assert!(matches!(dest.state().dialog, Dialog::None));
@@ -685,7 +707,7 @@ fn selection_scope_and_validation_errors_keep_dialogs_safe() {
     assert!(matches!(&h.state().dialog, Dialog::SaveBlock(d) if d.scope == CaptureScope::Selection));
 
     // Save selection only -> off-thread capture produces a block with 1 symbol, not 5.
-    click_handle(&mut h, &format!("{save_scope}:ok"));
+    click_handle_step(&mut h, &format!("{save_scope}:ok"));
     wait_for_block_job(&mut h);
     let (_, bytes) = h.state().reusable_block_files.captured_save.clone().unwrap();
     let sel_text = String::from_utf8(bytes).unwrap();
@@ -704,7 +726,7 @@ fn selection_scope_and_validation_errors_keep_dialogs_safe() {
     let ctx = h.ctx.clone();
     h.state_mut().begin_insert_block_active(&ctx, None);
     h.state_mut().reusable_block_files.complete_open_for_test(Ok(Outcome::Loaded { text: "not valid json".into() })).unwrap();
-    h.run();
+    h.step();
     wait_for_block_job(&mut h);
     let insert_scope = format!("insert_block:{view_id}:{}", sheet.id());
     let (_, ok_enabled, _) = ui_handles(&mut h).into_iter().find(|(name, _, _)| name == &format!("{insert_scope}:ok")).unwrap();
@@ -716,7 +738,7 @@ fn selection_scope_and_validation_errors_keep_dialogs_safe() {
     let ctx = h.ctx.clone();
     h.state_mut().begin_insert_block_active(&ctx, None);
     h.state_mut().reusable_block_files.complete_open_for_test(Ok(Outcome::Loaded { text: sel_text })).unwrap();
-    h.run();
+    h.step();
     wait_for_block_job(&mut h);
     if let Dialog::InsertBlock(draft) = &mut h.state_mut().dialog {
         draft.x = "not-a-length".into();
