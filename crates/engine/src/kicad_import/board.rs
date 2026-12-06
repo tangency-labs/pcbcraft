@@ -166,6 +166,9 @@ fn convert(
     // Drawn under the board seed, not taken from the schematic-derived project ID, so a
     // board-only edit that changes a saved definition also changes its library pin.
     let library = format!("kicad-{}", crate::fresh_id()?.simple());
+    // Filled silkscreen from owner-less footprints, in board coordinates, imported with the
+    // board's own silkscreen polygons.
+    let mut footprint_silk = Vec::new();
     for footprint in &source.footprints {
         let error = |why: String| CommandError::InvalidParams(format!("KiCad footprint {}: {why}", footprint.reference));
         let owner = if standalone || footprint.board_only {
@@ -403,8 +406,17 @@ fn convert(
         reference_images::convert(footprint, &mut definition, bottom, &mut asset_payloads, &mut imported.report);
         let mut omitted_artwork = 0;
         let mut copper_artwork = Vec::new();
+        let mut frame = board::Footprint::new(next, 0, 0, local(footprint.at.position, false));
+        frame.rotation = rotation;
+        frame.bottom = bottom;
+        let mut moved_silk = 0;
         for artwork in &footprint.artwork {
-            if source::is_user_artwork_layer(&artwork.layer) {
+            if owner.is_none()
+                && let Some(polygon) = filled_silk_on_board(artwork, &frame, bottom)
+            {
+                footprint_silk.push(polygon);
+                moved_silk += 1;
+            } else if source::is_user_artwork_layer(&artwork.layer) {
                 if let Some((layer, item)) = convert_user_artwork(
                     artwork,
                     footprint.at.position,
@@ -491,6 +503,12 @@ fn convert(
             }
             definition.fields.push(field);
         }
+        if moved_silk > 0 {
+            imported.report.add(
+                &format!("footprint {:?}: filled silkscreen polygon imported as board silkscreen at its placed position", footprint.reference),
+                moved_silk,
+            );
+        }
         if omitted_artwork > 0 {
             imported.report.add(
                 &format!("footprint {:?}: artwork on an unsupported layer or outside native drawing limits left out", footprint.reference),
@@ -532,7 +550,12 @@ fn convert(
             && definition.rule_areas.is_empty()
             && definition.reference_images.is_empty()
         {
-            return Err(error("board-only footprint has no supported pads, holes, or artwork".into()));
+            // Nothing electrical depends on a footprint without a schematic owner, so leave out
+            // only this one instead of refusing the board.
+            imported
+                .report
+                .note(&format!("footprint {:?}: board-only footprint has no supported pads, holes, or artwork; left out", footprint.reference));
+            continue;
         }
         definition.validate().map_err(error)?;
         let mapping = mapping.into_iter().map(|(pin, pads)| (pin, PadIds::from(pads))).collect();
@@ -570,7 +593,8 @@ fn convert(
     {
         imported.report.note(&error);
     }
-    silkscreen::import(&mut project, &source.silk_polygons, &source.silk_text, &mut imported.report)?;
+    let silk_polygons: Vec<_> = source.silk_polygons.iter().cloned().chain(footprint_silk).collect();
+    silkscreen::import(&mut project, &silk_polygons, &source.silk_text, &mut imported.report)?;
     routing::import(
         &mut project,
         &copper,
@@ -675,7 +699,8 @@ fn convert_artwork(source: &source::Artwork, bottom: bool) -> Option<Artwork> {
         return None;
     }
     let purpose = match layer {
-        "Fab" if source.filled => return None,
+        // Footprint artwork holds outlines only; owner-less footprints move filled silk to the board.
+        "Fab" | "SilkS" if source.filled => return None,
         "SilkS" => GraphicPurpose::Silkscreen,
         "Fab" => GraphicPurpose::Fabrication,
         "CrtYd" => GraphicPurpose::Courtyard,
@@ -684,6 +709,45 @@ fn convert_artwork(source: &source::Artwork, bottom: bool) -> Option<Artwork> {
     let graphic = convert_artwork_shape(source, bottom)?;
     graphic.validate(definition::MAX_OFFSET_NM).ok()?;
     Some(Artwork { purpose, graphic })
+}
+
+/// A filled silkscreen polygon or rectangle of a footprint, as a board silkscreen polygon at its
+/// placed position.
+///
+/// Footprint artwork holds only outlines, while board silkscreen drawings hold solid,
+/// non-convex polygons with or without an outline stroke, which is how logo footprints are
+/// drawn. `frame` is the placed footprint whose transform maps the canonical local frame to the
+/// board, and `bottom` is its source mounting face. The polygon keeps its written face, and a
+/// zero stroke means no outline. Returns `None` for anything else, which the caller converts
+/// as ordinary footprint artwork.
+fn filled_silk_on_board(source: &source::Artwork, frame: &board::Footprint, bottom: bool) -> Option<source::SilkPolygon> {
+    let back = match source.layer.as_str() {
+        "F.SilkS" => false,
+        "B.SilkS" => true,
+        _ => return None,
+    };
+    if !source.filled {
+        return None;
+    }
+    let corners = match &source.shape {
+        source::ArtworkShape::Polygon(points) => points.clone(),
+        source::ArtworkShape::Rectangle(a, b) => {
+            vec![*a, pcbcraft_kicad::Point { x_nm: b.x_nm, y_nm: a.y_nm }, *b, pcbcraft_kicad::Point { x_nm: a.x_nm, y_nm: b.y_nm }]
+        }
+        _ => return None,
+    };
+    let mut points: Vec<_> = corners
+        .into_iter()
+        .map(|point| {
+            let placed = frame.point(local(point, bottom));
+            pcbcraft_kicad::Point { x_nm: placed.x_nm, y_nm: placed.y_nm }
+        })
+        .collect();
+    points.dedup();
+    if points.len() > 1 && points.first() == points.last() {
+        points.pop();
+    }
+    Some(source::SilkPolygon { bottom: back, filled: true, stroke_nm: (source.stroke_nm > 0).then_some(source.stroke_nm), points })
 }
 
 /// Decode a parametric drawing in the canonical footprint-local frame.
@@ -2100,6 +2164,74 @@ mod tests {
         assert_eq!(layer.side, Some(board::setup::Side::Back));
         assert!(logo.filled && logo.closed && logo.stroke_nm.is_none());
         assert_eq!(logo.points[1], Point { x_nm: 5_000_000, y_nm: 2_000_000 });
+    }
+
+    /// A non-convex comb with 104 corners, centred on the footprint origin, in KiCad `xy` items.
+    /// `mirror` reflects it across the Y axis, as a back-side copy is drawn.
+    fn logo_comb(mirror: bool) -> String {
+        let sign = if mirror { -1.0 } else { 1.0 };
+        let mut points = vec![(0.0, 0.0), (10.0, 0.0), (10.0, 1.0)];
+        for tooth in (0..25).rev() {
+            let x = 0.4 * f64::from(tooth);
+            points.extend([(x + 0.3, 1.0), (x + 0.3, 3.0), (x + 0.1, 3.0), (x + 0.1, 1.0)]);
+        }
+        points.push((0.0, 1.0));
+        points.iter().map(|(x, y)| format!("(xy {:.3} {:.3})", sign * (x - 5.0), y - 1.5)).collect::<Vec<_>>().join(" ")
+    }
+
+    /// Issue #1020: an image-converter logo has only filled, zero-stroke, non-convex silkscreen
+    /// polygons. They import as board silkscreen at the placed position; the then-empty
+    /// footprint, and one that was empty to begin with, are left out with notes.
+    #[test]
+    fn board_only_logo_silkscreen_imports_as_board_drawings() {
+        use board::setup::{LayerPurpose, Side};
+        let source = format!(
+            r#"(kicad_pcb (version 20260206)
+              (gr_rect (start 0 0) (end 40 40) (layer "Edge.Cuts"))
+              (footprint "Logos:Logo" (layer "F.Cu") (at 20 20) (attr board_only exclude_from_pos_files exclude_from_bom)
+                (property "Reference" "G1" (at 0 0) (layer "F.SilkS") (hide yes) (effects (font (size 1 1) (thickness 0.15))))
+                (property "Value" "LOGO" (at 0 1) (layer "F.Fab") (hide yes) (effects (font (size 1 1) (thickness 0.15))))
+                (fp_poly (pts {front}) (stroke (width 0) (type solid)) (fill solid) (layer "F.SilkS"))
+                (fp_poly (pts {back}) (stroke (width 0) (type solid)) (fill solid) (layer "B.SilkS")))
+              (footprint "Logos:Empty" (layer "F.Cu") (at 5 5) (attr board_only)
+                (property "Reference" "G2" (at 0 0) (layer "F.SilkS") (hide yes) (effects (font (size 1 1) (thickness 0.15))))))"#,
+            front = logo_comb(false),
+            back = logo_comb(true),
+        );
+        let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Logo").unwrap(), &source).unwrap();
+        let notes: Vec<_> = imported.report.notes().collect();
+        assert!(notes.contains(&("footprint \"G1\": filled silkscreen polygon imported as board silkscreen at its placed position", 2)), "{notes:?}");
+        for reference in ["G1", "G2"] {
+            let note = format!("footprint {reference:?}: board-only footprint has no supported pads, holes, or artwork; left out");
+            assert!(notes.contains(&(note.as_str(), 1)), "{notes:?}");
+        }
+        assert!(!notes.iter().any(|(note, _)| note.contains("silkscreen polygon left out")), "{notes:?}");
+
+        let packed = crate::persistence::encode_packed(imported.project).unwrap();
+        let again = import(super::super::import(MECHANICAL_SCHEMATIC, "Logo").unwrap(), &source).unwrap();
+        assert_eq!(crate::persistence::encode_packed(again.project).unwrap(), packed);
+        let project = crate::persistence::decode_packed(&packed).unwrap().project;
+        let view = project.board_view(project.board_target().unwrap()).unwrap();
+        assert_eq!(view.footprints().count(), 0);
+        let layers = view.layers();
+        let drawings = view.drawings();
+        let on = |side| {
+            let found: Vec<_> = drawings
+                .iter()
+                .filter(|drawing| {
+                    layers.iter().any(|layer| layer.id == drawing.layer && layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(side))
+                })
+                .collect();
+            let [logo] = found.as_slice() else { panic!("expected one logo on {side:?}, got {found:?}") };
+            *logo
+        };
+        let (front, back) = (on(Side::Front), on(Side::Back));
+        assert_eq!(drawings.iter().filter(|drawing| drawing.filled).count(), 2);
+        for (logo, x_nm) in [(front, 15_000_000), (back, 25_000_000)] {
+            assert!(logo.filled && logo.closed && logo.stroke_nm.is_none());
+            assert_eq!(logo.points.len(), 104);
+            assert_eq!(logo.points[0], Point { x_nm, y_nm: 18_500_000 });
+        }
     }
 
     #[test]
