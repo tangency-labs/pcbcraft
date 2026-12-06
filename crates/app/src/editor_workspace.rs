@@ -1842,6 +1842,7 @@ impl PcbApp {
                                     view.id(),
                                     &mut view.camera,
                                     &mut view.schematic.overlap_cache,
+                                    &mut view.schematic.preview_cache,
                                     None,
                                     &view.schematic.selection,
                                     view.schematic.selected_leg.as_ref(),
