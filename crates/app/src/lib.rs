@@ -3406,8 +3406,12 @@ impl PcbApp {
         self.poll_copper_preparations(&ctx);
         self.poll_zone_fills(&ctx);
         for view in self.views.all_mut() {
+            let had_deferred = view.board.drc.has_deferred_frame_hint();
             if view.board.drc.poll(&self.session, view.board.target) {
                 ctx.request_repaint_after(std::time::Duration::from_millis(8));
+            }
+            if had_deferred && !view.board.drc.has_deferred_frame_hint() {
+                view.camera.cancel_pending_frame();
             }
         }
         self.finish_arrangement_action(&ctx);

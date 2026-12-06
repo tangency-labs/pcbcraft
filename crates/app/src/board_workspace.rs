@@ -687,7 +687,11 @@ impl PcbApp {
     /// results card. The check reads the current board and never edits it.
     pub(super) fn run_drc(&mut self) {
         if let Some(target) = self.views.active.board.target {
+            let had_deferred = self.views.active.board.drc.has_deferred_frame_hint();
             self.message = self.views.active.board.drc.run(&self.session, target).err();
+            if had_deferred && !self.views.active.board.drc.has_deferred_frame_hint() {
+                self.views.active.camera.cancel_pending_frame();
+            }
         }
     }
 

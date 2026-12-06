@@ -1669,12 +1669,24 @@ impl PcbApp {
             let drc_area = follow(drc_area, [on_side(&self.views.active.panels, FILTERS, Position::Right, filters_rect)], compact);
             let revision = self.session.revision();
             let view = self.views.active.id();
+            if self.views.active.board.drc.refresh_hidden_layers_hint(
+                &self.session,
+                self.views.active.board.target,
+                &self.views.active.board.hidden_layers,
+            ) {
+                ui.ctx().request_repaint();
+            }
             match self.views.active.board.drc.show(ui, drc_area, revision, self.preferences.units, view) {
                 crate::board_drc::Action::Focus { at, board, index } => {
                     self.focus_drc_finding(at, board, index);
                     self.repaint_editors(ui.ctx());
                 }
                 crate::board_drc::Action::Rerun => self.run_drc(),
+                crate::board_drc::Action::Close { cancel_deferred_frame } => {
+                    if cancel_deferred_frame {
+                        self.views.active.camera.cancel_pending_frame();
+                    }
+                }
                 crate::board_drc::Action::None => {}
             }
             covered.push(self.views.active.board.drc.rect);

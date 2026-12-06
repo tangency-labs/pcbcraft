@@ -40,6 +40,7 @@ pub(super) struct Drc {
     waiting: bool,
     notice: Option<String>,
     hidden_layers_hint: Option<String>,
+    hidden_layers_synced: Option<BTreeSet<String>>,
     deferred_frame_hint: bool,
 }
 
@@ -57,6 +58,7 @@ impl Default for Drc {
             waiting: false,
             notice: None,
             hidden_layers_hint: None,
+            hidden_layers_synced: None,
             deferred_frame_hint: false,
         }
     }
@@ -74,6 +76,11 @@ pub(super) enum Action {
         index: usize,
     },
     Rerun,
+    /// The card closed; callers cancel any DRC-owned deferred camera frame so newly uncovered
+    /// canvas space does not frame the closed finding.
+    Close {
+        cancel_deferred_frame: bool,
+    },
 }
 
 /// A short human label for each finding kind.
@@ -136,8 +143,7 @@ impl Drc {
         if let Some(ran) = &mut self.result {
             ran.outdated = !ran.source.is_current(session);
             if ran.outdated {
-                self.hidden_layers_hint = None;
-                self.deferred_frame_hint = false;
+                self.clear_focus_hints();
             }
         }
         if self.waiting && !self.queue.current(session, target) {
@@ -170,19 +176,60 @@ impl Drc {
     /// Discard any read-only focus cues (hidden-layer warning and deferred-frame hint).
     fn clear_focus_hints(&mut self) {
         self.hidden_layers_hint = None;
+        self.hidden_layers_synced = None;
         self.deferred_frame_hint = false;
     }
 
     /// Record read-only cues for the most recently focused finding.
-    fn set_focus_hints(&mut self, hidden_layers_hint: Option<String>, deferred_frame_hint: bool) {
+    fn set_focus_hints(&mut self, index: usize, hidden_layers_hint: Option<String>, hidden_layers: &BTreeSet<String>, deferred_frame_hint: bool) {
+        self.focus = Some(index);
         self.hidden_layers_hint = hidden_layers_hint;
+        self.hidden_layers_synced = Some(hidden_layers.clone());
         self.deferred_frame_hint = deferred_frame_hint;
+    }
+
+    /// Whether DRC currently owns a deferred narrow-view frame request.
+    pub(super) fn has_deferred_frame_hint(&self) -> bool {
+        self.deferred_frame_hint
     }
 
     /// Clear the deferred-frame hint once the camera is no longer waiting for uncovered space.
     /// Returns true when the hint transitioned from shown to cleared so callers can repaint.
     pub(super) fn clear_deferred_frame_hint(&mut self) -> bool {
         std::mem::take(&mut self.deferred_frame_hint)
+    }
+
+    /// Recompute the focused finding's hidden-layer cue whenever view-local layer visibility
+    /// changes without a project edit. Returns true when the displayed cue changed so callers
+    /// can repaint status-bar labels rendered earlier in the frame.
+    pub(super) fn refresh_hidden_layers_hint(
+        &mut self,
+        session: &pcbcraft_engine::Session,
+        board: Option<BoardTarget>,
+        hidden: &BTreeSet<String>,
+    ) -> bool {
+        let (Some(board), Some(index)) = (board.filter(|_| self.open), self.focus) else {
+            let changed = self.hidden_layers_hint.take().is_some();
+            self.hidden_layers_synced = None;
+            return changed;
+        };
+        let current = self.result.as_ref().is_some_and(|ran| !ran.outdated && ran.source.target() == board && ran.source.is_current(session));
+        if !current {
+            let changed = self.hidden_layers_hint.take().is_some();
+            self.hidden_layers_synced = None;
+            return changed;
+        }
+        if self.hidden_layers_synced.as_ref() == Some(hidden) {
+            return false;
+        }
+        let next = self
+            .finding_items(session, board, index)
+            .zip(session.project().and_then(|project| project.board_view(board)))
+            .and_then(|(items, view)| format_hidden_layers_hint(&finding_hidden_layers(items, view, hidden)));
+        let changed = self.hidden_layers_hint != next;
+        self.hidden_layers_hint = next;
+        self.hidden_layers_synced = Some(hidden.clone());
+        changed
     }
 
     /// Status-bar focus cues shown only while the DRC card is collapsed, so expanded cards keep
@@ -257,9 +304,10 @@ impl Drc {
     /// target is disabled.
     pub(super) fn show(&mut self, ui: &Ui, area: Rect, revision: u64, unit: units::Unit, view: crate::ViewId) -> Action {
         if !self.open {
+            let cancel_deferred_frame = self.deferred_frame_hint;
             self.rect = Rect::NOTHING;
             self.clear_focus_hints();
-            return Action::None;
+            return if cancel_deferred_frame { Action::Close { cancel_deferred_frame: true } } else { Action::None };
         }
         let mut action = Action::None;
         let mut close = false;
@@ -339,10 +387,13 @@ impl Drc {
             self.collapsed = !self.collapsed;
         }
         if close {
+            let cancel_deferred_frame = self.deferred_frame_hint;
             self.cancel();
             self.clear_focus_hints();
+            self.focus = None;
             self.open = false;
             self.rect = Rect::NOTHING;
+            action = Action::Close { cancel_deferred_frame };
         }
         action
     }
@@ -504,6 +555,11 @@ fn finding_hidden_layers(items: &[String], board: BoardView<'_>, hidden: &BTreeS
     layers.into_iter().filter(|layer| hidden_ids.contains(&layer.id)).map(|layer| layer.name).collect()
 }
 
+/// Format the read-only hidden-layer cue for a finding's hidden layer names.
+fn format_hidden_layers_hint(hidden_layers: &[String]) -> Option<String> {
+    (!hidden_layers.is_empty()).then(|| format!("Finding includes objects on hidden layer(s): {}.", hidden_layers.join(", ")))
+}
+
 impl crate::PcbApp {
     /// Select a finding's objects in the active board view, which owns the results card, and
     /// frame their exact reported bounds with Zoom to selection's margin and zoom limits. The
@@ -553,8 +609,9 @@ impl crate::PcbApp {
             camera.center_on(at);
             false
         };
-        let hidden_hint = (!hidden_layers.is_empty()).then(|| format!("Finding includes objects on hidden layer(s): {}.", hidden_layers.join(", ")));
-        self.views.active.board.drc.set_focus_hints(hidden_hint, deferred_frame);
+        let hidden_hint = format_hidden_layers_hint(&hidden_layers);
+        let hidden = self.views.active.board.hidden_layers.clone();
+        self.views.active.board.drc.set_focus_hints(index, hidden_hint, &hidden, deferred_frame);
     }
 }
 
@@ -930,5 +987,50 @@ mod tests {
         let board = session.project().unwrap().board_view(target).unwrap();
         let omitted_bounds = camera.board_finding_bounds(board, &[format!("{fp}:1")]);
         assert_eq!(omitted_bounds, Rect::from_pos(camera.screen(pad1_center, Rect::ZERO)));
+    }
+
+    /// Bare-footprint framing includes `footprint.user_graphics` expanded by stroke half-width so
+    /// the camera frames assigned user artwork that the hidden-layer cue can report.
+    #[test]
+    fn bare_footprint_bounds_include_user_graphics_and_stroke_half_width() {
+        let schematic = r#"(kicad_sch (version 20231120)
+            (lib_symbols (symbol "Test:Guide" (property "Reference" "U")
+                (symbol "Guide_1_1"
+                    (pin passive line (at -2.54 0 0) (length 1.27) (name "~") (number "1")))))
+            (symbol (lib_id "Test:Guide") (at 20 20 0) (unit 1) (property "Reference" "U1")))"#;
+        let board = r#"(kicad_pcb (version 20260206)
+            (footprint "Test:Guide" (layer "F.Cu") (at 0 0) (property "Reference" "U1")
+                (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask"))
+                (fp_line (start 10 0) (end 14 0) (stroke (width 1.0) (type solid)) (layer "Dwgs.User"))))"#;
+        let imported = pcbcraft_engine::kicad_import::import(schematic, "Footprint artwork").unwrap();
+        let imported = pcbcraft_engine::kicad_import::board::import(imported, board).unwrap();
+        let mut session = Session::default();
+        session.open_snapshot(imported.project);
+        let target = session.project().unwrap().board_target().unwrap();
+        let board = session.project().unwrap().board_view(target).unwrap();
+        let footprint = board.footprints().next().unwrap();
+        let fp = footprint.id.clone();
+        assert_eq!(footprint.user_graphics.len(), 1);
+        let user_layer = footprint.user_graphics[0].layer;
+        let user_layer_name = board.layers().into_iter().find(|layer| layer.id == user_layer).unwrap().name;
+
+        let camera = crate::canvas_camera::Camera::board();
+        let whole = camera.board_finding_bounds(board, std::slice::from_ref(&fp));
+        let pad1 = camera.board_finding_bounds(board, &[format!("{fp}:1")]);
+
+        // Centerline ends at x = 14 mm with 1.0 mm stroke (0.5 mm half-width -> x = 14.5 mm, y = ±0.5 mm).
+        assert!(whole.contains(camera.screen(Point { x_nm: 14_500_000, y_nm: 500_000 }, Rect::ZERO)));
+        assert!(whole.contains(camera.screen(Point { x_nm: 14_500_000, y_nm: -500_000 }, Rect::ZERO)));
+        assert!(
+            !whole.contains(camera.screen(Point { x_nm: 14_600_000, y_nm: 0 }, Rect::ZERO)),
+            "extent should stop at the user graphic's stroke half-width"
+        );
+        assert!(
+            !pad1.contains(camera.screen(Point { x_nm: 14_000_000, y_nm: 0 }, Rect::ZERO)),
+            "pad-only framing still excludes distant user artwork"
+        );
+
+        let hide_user = BTreeSet::from([user_layer.to_string()]);
+        assert_eq!(finding_hidden_layers(&[fp], board, &hide_user), vec![user_layer_name]);
     }
 }

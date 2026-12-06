@@ -1098,6 +1098,7 @@ impl EditorView {
                 self.board.default_outline_active = setup.is_none() && self.board.active_layer.is_some();
             }
         }
+        self.board.drc.refresh_hidden_layers_hint(session, self.board.target, &self.board.hidden_layers);
         changed
     }
 }

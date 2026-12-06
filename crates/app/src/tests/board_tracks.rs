@@ -2404,6 +2404,72 @@ fn drc_hidden_layer_cue_for_bottom_track_and_bottom_smd_pad() {
     assert!(h.query_by_label_contains("hidden layer(s)").is_none(), "rerunning DRC clears the cue");
 }
 
+/// Toggling layer visibility in the Layers panel refreshes the focused finding's hidden-layer cue
+/// in both the expanded DRC card and the collapsed status bar without changing the project revision.
+#[test]
+fn drc_hidden_layer_cue_refreshes_on_layer_visibility_toggle() {
+    let mut h = routable();
+    let bottom = layer_named(&h, "Bottom");
+    let bottom_ends = [Point { x_nm: 30_000_000, y_nm: 20_000_000 }, Point { x_nm: 35_000_000, y_nm: 20_000_000 }];
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":bottom,"width_nm":50_000,"points":bottom_ends,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    h.run();
+
+    click(&mut h, "Analyze");
+    click(&mut h, "Run design rules check");
+    finish_drc(&mut h);
+    click(&mut h, "Show layer Bottom");
+    assert!(h.state().views.active.board.hidden_layers.contains(&bottom));
+    let state = |h: &Harness<'_, PcbApp>| {
+        let app = h.state();
+        (
+            app.session.revision(),
+            app.files.dirty(&app.session),
+            app.session.available("edit.undo"),
+            encode_documents(app.session.snapshot().unwrap()).unwrap(),
+        )
+    };
+    let before = state(&h);
+
+    h.get_all_by_label_contains("Track width ·").next().unwrap().click();
+    h.run();
+    assert!(h.query_by_label_contains("Finding includes objects on hidden layer(s): Bottom.").is_some());
+
+    // Expanded DRC card: showing Bottom clears the cue, hiding it again restores it.
+    click(&mut h, "Show layer Bottom");
+    assert!(!h.state().views.active.board.hidden_layers.contains(&bottom));
+    assert!(h.query_by_label_contains("hidden layer(s)").is_none(), "showing Bottom clears expanded DRC cue");
+    assert_eq!(state(&h), before);
+
+    click(&mut h, "Show layer Bottom");
+    assert!(h.state().views.active.board.hidden_layers.contains(&bottom));
+    assert!(
+        h.query_by_label_contains("Finding includes objects on hidden layer(s): Bottom.").is_some(),
+        "hiding Bottom again restores expanded DRC cue"
+    );
+    assert_eq!(state(&h), before);
+
+    // Collapsed status bar: showing Bottom clears the cue, hiding it again restores it.
+    click(&mut h, "Collapse DRC");
+    assert!(
+        h.query_by_label_contains("Finding includes objects on hidden layer(s): Bottom.").is_some(),
+        "collapsed status bar shows hidden-layer cue"
+    );
+    click(&mut h, "Show layer Bottom");
+    assert!(!h.state().views.active.board.hidden_layers.contains(&bottom));
+    assert!(h.query_by_label_contains("hidden layer(s)").is_none(), "showing Bottom clears collapsed status cue");
+    assert_eq!(state(&h), before);
+
+    click(&mut h, "Show layer Bottom");
+    assert!(h.state().views.active.board.hidden_layers.contains(&bottom));
+    assert!(
+        h.query_by_label_contains("Finding includes objects on hidden layer(s): Bottom.").is_some(),
+        "hiding Bottom again restores collapsed status cue"
+    );
+    assert_eq!(state(&h), before);
+}
+
 /// Clicking a finding while floating panels leave no uncovered canvas queues a deferred frame
 /// request with a narrow-view hint instead of dropping to point-only centering, then frames
 /// cleanly as soon as the DRC card is collapsed or the pane widens.
@@ -2507,6 +2573,75 @@ fn drc_narrow_pane_defers_framing_until_space_clears() {
     assert!(!h.state().views.active.camera.has_pending_frame(), "widening the pane settles the deferred frame");
     assert!(ends.iter().all(|&end| camera_shows(&h.state().views.active.camera, end)), "widening the pane frames the track");
     assert!(h.query_by_label_contains("Narrow view:").is_none(), "narrow-view hint clears after widening");
+}
+
+/// Closing the DRC card while a narrow-pane finding frame is deferred cancels the pending frame
+/// so freeing the canvas does not jump the camera to the closed finding.
+#[test]
+fn drc_closing_card_cancels_deferred_narrow_pane_frame() {
+    let mut h = harness();
+    h.set_size(egui::vec2(1400., 900.));
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    let revision = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+    let top = layer_named(&h, "Top");
+    let base = [Point { x_nm: 40_000_000, y_nm: 30_000_000 }, Point { x_nm: 45_000_000, y_nm: 30_000_000 }];
+    for row in 0..24_i64 {
+        let y = base[0].y_nm + row * 2_000_000;
+        let width_nm = 50_000 + row * 1_000;
+        let points = [Point { x_nm: base[0].x_nm, y_nm: y }, Point { x_nm: base[1].x_nm, y_nm: y }];
+        let revision = h.state().session.revision();
+        h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":width_nm,"points":points,"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+    }
+    h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
+    {
+        use pcbcraft_chrome::editor::DockSide;
+        let app = h.state_mut();
+        let origin = app.views.active.id();
+        let peer = app.views.open_at(origin, Some(DockSide::Right)).unwrap();
+        let pcb = app.views.open_at(peer, Some(DockSide::Right)).unwrap();
+        app.views.switch_workspace(pcb, crate::editor_view::Workspace::Board, &app.session);
+        app.views.bind(pcb);
+    }
+    h.run();
+    click(&mut h, "Analyze");
+    click(&mut h, "Run design rules check");
+    finish_drc(&mut h);
+    click(&mut h, "Collapse Properties");
+    let board = h.state().views.active.board.target.unwrap();
+    let report = h.state().session.check_design(&json!({"board":board.board})).unwrap();
+    let target = report["violations"].as_array().unwrap().iter().find(|v| v["kind"] == "track_width").unwrap();
+    let msg = target["message"].as_str().unwrap().to_owned();
+    let label = format!("Track width · {msg}");
+
+    h.set_size(egui::vec2(960., 460.));
+    h.run();
+    let origin = Point { x_nm: 0, y_nm: 0 };
+    h.state_mut().views.active.camera.set_zoom(1.0);
+    h.state_mut().views.active.camera.center_on(origin);
+    h.run();
+
+    h.get_by_label(&label).click();
+    h.run();
+    assert!(h.state().views.active.camera.has_pending_frame());
+    assert_eq!(h.state().views.active.camera.center(), origin);
+    assert_eq!(h.state().views.active.camera.zoom(), 1.0);
+    assert!(h.query_by_label_contains("Narrow view: collapse or move panels to frame the finding.").is_some());
+
+    // Closing the card frees canvas space, but cancels the deferred frame so the camera stays put.
+    click(&mut h, "Close");
+    assert!(!h.state().views.active.board.drc.open);
+    assert!(!h.state().views.active.camera.has_pending_frame(), "closing DRC cancels its deferred frame");
+    assert_eq!(h.state().views.active.camera.center(), origin, "closing DRC must not move the camera to the closed finding");
+    assert_eq!(h.state().views.active.camera.zoom(), 1.0, "closing DRC must not zoom to the closed finding");
+    assert!(h.query_by_label_contains("Narrow view:").is_none());
+
+    // Widening the pane afterwards also leaves the camera untouched.
+    h.set_size(egui::vec2(1400., 900.));
+    h.run();
+    assert_eq!(h.state().views.active.camera.center(), origin);
+    assert_eq!(h.state().views.active.camera.zoom(), 1.0);
 }
 
 /// Focusing a bare-footprint courtyard overlap finding with hidden Bottom copper and default-hidden

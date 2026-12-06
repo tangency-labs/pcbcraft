@@ -195,6 +195,14 @@ impl Camera {
         matches!(self.center_requested, Some(CenterRequest::Frame(_)))
     }
 
+    /// Cancel a pending deferred [`Self::request_frame`] without disturbing fit or other
+    /// centering requests.
+    pub(crate) fn cancel_pending_frame(&mut self) {
+        if matches!(self.center_requested, Some(CenterRequest::Frame(_))) {
+            self.center_requested = None;
+        }
+    }
+
     /// Whether the next paint still needs to apply a Fit or a deferred center request.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn navigation_pending(&self) -> bool {
@@ -1134,6 +1142,14 @@ fn extend_footprint_points(footprint: &pcbcraft_engine::board::view::FootprintVi
     }
     for graphic in &footprint.graphics {
         let half = (graphic.stroke_nm.unwrap_or(0) + 1) / 2;
+        for &point in &graphic.points {
+            for corner in extents(point, half) {
+                push(corner);
+            }
+        }
+    }
+    for graphic in &footprint.user_graphics {
+        let half = (graphic.stroke_nm.max(0) + 1) / 2;
         for &point in &graphic.points {
             for corner in extents(point, half) {
                 push(corner);
