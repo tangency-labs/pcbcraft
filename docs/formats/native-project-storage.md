@@ -374,6 +374,18 @@ same historical records.
 
 ### Current board records
 
+Boards with [via protection](../pcb/via-protection.md#storage) use
+`pcbcraft-board/68`. A via record may carry `protection`, and the board may
+carry a top-level `via_protection` default; each is one of `open`,
+`tented_top`, `tented_bottom`, `tented`, `plugged`, `filled` or
+`filled_capped`. Absence means the board default for a via and an unspecified
+default for the board; explicit null and unknown values are refused. Format 68
+requires at least one of these fields and accepts all format 67 records,
+including windowed paste openings and an optional local net table. Earlier
+formats refuse both fields. Boards without via protection retain their
+existing storage format, and clearing the last protection returns the board to
+it.
+
 Boards with a board-local pad override that lists
 [windowed paste openings](../libraries/footprint-schema-v14.md#windowed-paste-openings)
 use `pcbcraft-board/67`. The override's `pad_stack` carries
