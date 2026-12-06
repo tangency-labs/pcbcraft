@@ -252,11 +252,17 @@ Appearance**, chooses the colour scheme of the PCB canvas, the footprint editor
 and board thumbnails: background, grid, copper on each layer, silkscreen, solder
 mask, paste, fabrication, courtyard, board outline, user layers, pads, vias,
 holes, airwires, selection and route clearance markers. Each card pictures a
-small board in its colours. The first card, **Follow interface theme**, uses
-**Classic** with a dark interface and **Light** with a light one. The built-in
-schemes are Classic, Dark, Light, Realistic and Colour-blind safe. Net colours
-and colours you set on one layer in the board's Appearance panel take precedence
-over the scheme; the 3D view and the fabrication review keep their own colours.
+small board in its colours. The first card, **Follow interface theme**, uses the
+scheme made for the interface theme in use, or **Classic** with a dark interface
+and **Light** with a light one when the theme has none. The built-in schemes are
+Classic, Dark, Light, Realistic and Colour-blind safe, then one for each of the
+interface themes Akari, Blueprint, Catppuccin Mocha, CGA, Clay, Clay Dark,
+Cupertino, Graphite, Gruvbox Dark, Gruvbox Light, Nord, Nosferatu, Okibi, One
+Dark, Onyx, Platinum 9, Solarized Dark, Solarized Light, SolidCraft 95 and Tokyo
+Night, drawn from that theme's colours and named and identified like it. Net
+colours and colours you set on one layer in the board's Appearance panel take
+precedence over the scheme; the 3D view and the fabrication review keep their
+own colours.
 
 To make your own scheme, choose the closest one, then under **PCB colors** in
 the same section type a name in **Save as** and press **Save**. A saved scheme

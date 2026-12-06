@@ -1716,7 +1716,7 @@ mod live {
             "theme": theme_name(preferences.theme),
             "theme_file": preferences.active_theme_file().map(|file| file.id.as_str()),
             "canvas_scheme": preferences.canvas_scheme_id(),
-            "canvas_schemes": pcbcraft_chrome::canvas_scheme_picker::choices(&preferences.custom_canvas_schemes, true)
+            "canvas_schemes": pcbcraft_chrome::canvas_scheme_picker::choices(&preferences.custom_canvas_schemes, pcbcraft_chrome::canvas_scheme::classic())
                 .into_iter()
                 .filter(|choice| choice.source != pcbcraft_chrome::canvas_scheme_picker::Source::Follow)
                 .map(|choice| json!({"id": choice.id, "name": choice.name, "dark": choice.dark, "saved": choice.source == pcbcraft_chrome::canvas_scheme_picker::Source::Saved}))
@@ -3435,7 +3435,8 @@ mod live {
             let inspected = inspect_preferences(&defaults);
             assert_eq!(inspected["canvas_scheme"], "follow");
             let listed: Vec<_> = inspected["canvas_schemes"].as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap()).collect();
-            assert_eq!(listed, ["classic", "dark", "light", "realistic", "colour-blind"]);
+            assert_eq!(listed[..5], ["classic", "dark", "light", "realistic", "colour-blind"]);
+            assert!(listed.contains(&"solidcraft-95"), "theme-matched schemes are listed by theme ID");
             assert_eq!(inspected["canvas_scheme_file"]["format"], pcbcraft_chrome::canvas_scheme::FORMAT);
 
             let realistic = updated_preferences(defaults.clone(), &json!({"canvas_scheme": "realistic"})).unwrap();

@@ -2842,7 +2842,9 @@ fn named_theme_cards_choose_a_theme_and_follow_cancel_and_apply() {
     let themed = pcbcraft_chrome::Tokens::get();
     assert_ne!(themed.panel, plain.panel);
     assert_eq!(themed.canvas, pcbcraft_chrome::Tokens::light().canvas, "the schematic keeps PCBCraft's light canvas");
-    assert_eq!(*pcbcraft_chrome::canvas_scheme::active(), *pcbcraft_chrome::canvas_scheme::light(), "a light theme gets the light board canvas");
+    let followed = pcbcraft_chrome::canvas_scheme::follow_theme(Some(h.state().preferences.theme_id()), false);
+    assert!(!followed.dark);
+    assert_eq!(*pcbcraft_chrome::canvas_scheme::active(), *followed, "a light theme gets its own light board canvas");
     click_handle(&mut h, "preferences:cancel");
     assert_eq!(h.state().preferences.theme_id(), "dark");
     assert_eq!(pcbcraft_chrome::Tokens::get(), plain);
@@ -2858,7 +2860,10 @@ fn named_theme_cards_choose_a_theme_and_follow_cancel_and_apply() {
     let nord = pcbcraft_chrome::Tokens::get();
     assert_ne!(nord.panel, plain.panel);
     assert_eq!(nord.canvas, plain.canvas);
-    assert_eq!(*pcbcraft_chrome::canvas_scheme::active(), *pcbcraft_chrome::canvas_scheme::classic());
+    assert_eq!(
+        *pcbcraft_chrome::canvas_scheme::active(),
+        *pcbcraft_chrome::canvas_scheme::follow_theme(Some(h.state().preferences.theme_id()), true)
+    );
     assert_eq!(h.state().session.revision(), before, "a theme is not a project edit");
 }
 

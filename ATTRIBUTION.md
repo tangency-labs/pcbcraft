@@ -325,6 +325,13 @@ colours. The built-in theme files and the picker parts come from the pinned
 licence recorded in [the shared UI migration notes](docs/design/shared-ui-migration.md#source-and-licence-record),
 so this adds no package.
 
+The theme-matched PCB canvas schemes in `crates/chrome/src/canvas_scheme_themes.rs`
+(#1074) copy no colours into PCBcraft's source. At first use they read the
+built-in theme files of the pinned `solidcraft-look`
+(`solidcraft_look::themes::BUILTIN`, same revision and licence as above) and map
+named theme colours to canvas items; the scheme names and IDs are the themes'.
+No theme file, palette or other asset is added.
+
 `crates/craft-agents/` recreates SolidCraft's agent chat core from
 `crates/ui-egui/src/agent_chat/` at `c553365a2197a689e749389a6fbf707a38df9b61`
 (MIT OR Apache-2.0, copyright (c) 2026 SolidCraft contributors) until SolidCraft

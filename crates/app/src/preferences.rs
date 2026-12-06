@@ -519,9 +519,16 @@ impl Preferences {
     }
 
     /// The scheme the canvases draw with for an interface that is `dark`: the chosen one, or the
-    /// built-in one that follows the interface.
+    /// built-in one that follows the interface: the scheme matching the interface theme in use,
+    /// else Classic for a dark interface and Light for a light one.
     pub fn resolved_canvas_scheme(&self, dark: bool) -> &CanvasScheme {
-        self.active_canvas_scheme().unwrap_or_else(|| canvas_scheme::follow(dark))
+        self.active_canvas_scheme().unwrap_or_else(|| self.followed_canvas_scheme(dark))
+    }
+
+    /// The scheme "Follow interface theme" gives for an interface that is `dark`: the one
+    /// matching the interface theme in use, else Classic for dark and Light for light.
+    pub fn followed_canvas_scheme(&self, dark: bool) -> &'static CanvasScheme {
+        canvas_scheme::follow_theme(self.active_theme_file().map(|file| file.id.as_str()), dark)
     }
 
     /// Whether the scheme in use is one the person saved or imported, whose colours can change.
@@ -1137,7 +1144,7 @@ fn canvas_scheme_row(ui: &mut Ui, data: &mut PageData<'_>) {
     let preferences = &mut *data.preferences;
     let keywords = ["pcb colors", "pcb colours", "scheme", "color", "colour", "canvas", "layer", "copper", "palette", "import", "board"];
     let picked = settings::wide_row(ui, "Color scheme", &keywords, |ui| {
-        let choices = canvas_scheme_picker::choices(&preferences.custom_canvas_schemes, dark);
+        let choices = canvas_scheme_picker::choices(&preferences.custom_canvas_schemes, preferences.followed_canvas_scheme(dark));
         canvas_scheme_picker::show(ui, &choices, preferences.canvas_scheme_id())
     });
     let result = match picked.flatten() {
@@ -1695,13 +1702,9 @@ mod tests {
         let nord = apply(&preferences);
         assert_ne!(nord.panel, plain.panel, "the chrome follows the theme");
         assert_eq!(nord.canvas, plain.canvas, "the schematic canvas stays");
-        // As the frame does: the followed scheme comes from the theme's dark base.
-        pcbcraft_chrome::canvas_scheme::apply(preferences.active_canvas_scheme());
-        assert_eq!(
-            *pcbcraft_chrome::canvas_scheme::active(),
-            *pcbcraft_chrome::canvas_scheme::classic(),
-            "a dark theme keeps the classic board canvas"
-        );
+        // As the frame does: Follow takes the scheme matching the theme.
+        pcbcraft_chrome::canvas_scheme::apply(Some(preferences.resolved_canvas_scheme(true)));
+        assert_eq!(pcbcraft_chrome::canvas_scheme::active().id, "nord", "Nord gets its own board canvas");
         preferences.import_theme(BENCH).unwrap();
         cancel(&window.kept, &mut preferences);
         assert_eq!((preferences.theme_id(), preferences.custom_themes.len()), ("dark", 1));
@@ -1901,6 +1904,23 @@ mod tests {
         assert_eq!(preferences.import_canvas_scheme(MINE).as_deref(), Ok("mine"));
         let names: Vec<_> = preferences.custom_canvas_schemes.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, ["Mine", "Mine!", "mine?"]);
+    }
+
+    /// Follow interface theme takes the canvas scheme of the theme in use, light or dark, and a
+    /// chosen scheme stays put. A theme without one falls back to the base's scheme.
+    #[test]
+    fn following_takes_the_interface_themes_canvas_scheme() {
+        pcbcraft_chrome::theme::install_themes();
+        let mut preferences = Preferences::default();
+        preferences.select_theme("solidcraft-95").unwrap();
+        assert_eq!(preferences.resolved_canvas_scheme(false).name, "SolidCraft 95");
+        preferences.select_theme("solarized-light").unwrap();
+        assert_eq!(preferences.resolved_canvas_scheme(false).id, "solarized-light");
+        preferences.select_canvas_scheme("realistic").unwrap();
+        assert_eq!(preferences.resolved_canvas_scheme(false).id, "realistic");
+        preferences.select_canvas_scheme(canvas_scheme::FOLLOW).unwrap();
+        preferences.select_theme("high-contrast").unwrap();
+        assert_eq!(preferences.resolved_canvas_scheme(true), canvas_scheme::classic());
     }
 
     /// A file kept after its Preferences window closed is not used, and one that would replace

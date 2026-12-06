@@ -82,8 +82,8 @@ pub fn paint_sample(p: &Painter, rect: Rect, scheme: &CanvasScheme, radius: f32)
 }
 
 /// Every scheme on offer, in browser order: Follow interface theme, the built-in schemes, then
-/// `custom`. `dark` is the interface's base, which picks the Follow card's picture.
-pub fn choices(custom: &[CanvasScheme], dark: bool) -> Vec<Choice> {
+/// `custom`. The Follow card is pictured with `followed`, the scheme it resolves to now.
+pub fn choices(custom: &[CanvasScheme], followed: &CanvasScheme) -> Vec<Choice> {
     let card = |scheme: &CanvasScheme, source| Choice {
         id: scheme.id.clone(),
         name: scheme.name.clone(),
@@ -91,7 +91,6 @@ pub fn choices(custom: &[CanvasScheme], dark: bool) -> Vec<Choice> {
         dark: scheme.dark,
         scheme: scheme.clone(),
     };
-    let followed = canvas_scheme::follow(dark);
     let mut all = vec![Choice {
         id: canvas_scheme::FOLLOW.into(),
         name: "Follow interface theme".into(),
@@ -119,7 +118,7 @@ pub fn show(ui: &mut Ui, choices: &[Choice], selected: &str) -> Option<Action> {
         import_width,
         import_width * 3.0,
         |ui| {
-            kit::settings_inline_note(ui, "Follow uses Classic with a dark interface and Light with a light one.");
+            kit::settings_inline_note(ui, "Follow uses the interface theme's scheme, or Classic when dark and Light when light.");
         },
         |ui| {
             let button = kit::theme_import_button(ui, label);
@@ -190,7 +189,7 @@ mod tests {
     #[test]
     fn choices_list_follow_built_ins_then_saved() {
         let mine = canvas_scheme::classic().renamed("Mine").unwrap();
-        let all = choices(std::slice::from_ref(&mine), false);
+        let all = choices(std::slice::from_ref(&mine), canvas_scheme::light());
         assert_eq!(all[0].id, canvas_scheme::FOLLOW);
         assert_eq!(all[0].scheme, *canvas_scheme::light());
         assert!(!all[0].dark);

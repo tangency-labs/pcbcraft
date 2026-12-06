@@ -3171,9 +3171,9 @@ impl PcbApp {
             ctx.set_zoom_factor(zoom);
             self.applied = Some((dark, file.cloned(), zoom));
         }
-        // `None` follows the interface base just applied; `apply` changes nothing when the same
-        // scheme is already in use.
-        pcbcraft_chrome::canvas_scheme::apply(self.preferences.active_canvas_scheme());
+        // Following resolves to the interface theme's scheme or the base's; `apply` changes
+        // nothing when the same scheme is already in use.
+        pcbcraft_chrome::canvas_scheme::apply(Some(self.preferences.resolved_canvas_scheme(dark)));
     }
 
     /// Open the colour scheme import or export dialog the Preferences window `session` asked for;

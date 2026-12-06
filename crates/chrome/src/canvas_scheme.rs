@@ -40,7 +40,7 @@ pub struct Sided {
 
 impl Sided {
     /// The same colour on both sides.
-    const fn both(color: Color32) -> Self {
+    pub(crate) const fn both(color: Color32) -> Self {
         Self { front: color, back: color }
     }
 
@@ -390,11 +390,15 @@ fn build_colour_blind() -> CanvasScheme {
     }
 }
 
-static BUILTIN: LazyLock<Vec<CanvasScheme>> =
-    LazyLock::new(|| vec![build_classic(), build_dark(), build_light(), build_realistic(), build_colour_blind()]);
+static BUILTIN: LazyLock<Vec<CanvasScheme>> = LazyLock::new(|| {
+    let mut all = vec![build_classic(), build_dark(), build_light(), build_realistic(), build_colour_blind()];
+    all.extend(crate::canvas_scheme_themes::schemes());
+    all
+});
 
 /// The built-in schemes, in Preferences order: Classic, Dark, Light, Realistic and
-/// Colour-blind safe.
+/// Colour-blind safe, then the schemes matching the toolkit's interface themes by name (see
+/// [`crate::canvas_scheme_themes`]), each with its theme's ID.
 pub fn builtin() -> &'static [CanvasScheme] {
     &BUILTIN
 }
@@ -409,9 +413,19 @@ pub fn light() -> &'static CanvasScheme {
     &BUILTIN[2]
 }
 
-/// The scheme "Follow interface theme" resolves to for a dark or light interface.
+/// The scheme "Follow interface theme" resolves to for a dark or light interface without a
+/// matching theme scheme.
 pub fn follow(dark: bool) -> &'static CanvasScheme {
     if dark { classic() } else { light() }
+}
+
+/// The scheme "Follow interface theme" resolves to: the built-in scheme matching the interface
+/// theme with ID `theme`, or [`follow`] for the interface's base when there is none.
+pub fn follow_theme(theme: Option<&str>, dark: bool) -> &'static CanvasScheme {
+    theme
+        .filter(|id| crate::canvas_scheme_themes::THEMES.contains(id))
+        .and_then(|id| builtin().iter().find(|scheme| scheme.id == id))
+        .unwrap_or_else(|| follow(dark))
 }
 
 /// A built-in scheme or one of `custom` by ID. [`FOLLOW`] is not a scheme and finds nothing.
@@ -677,6 +691,33 @@ mod tests {
             assert!(contrast(s.courtyard.front, s.background) >= 3.0, "{} courtyard", s.id);
             assert!(contrast(s.text, s.background) >= 4.5, "{} text", s.id);
         }
+    }
+
+    /// Every interface theme on the list has a scheme under its own ID, and its front and back
+    /// copper are far apart in colour.
+    #[test]
+    fn every_listed_theme_has_a_scheme() {
+        for id in crate::canvas_scheme_themes::THEMES {
+            let scheme = find(id, &[]).unwrap_or_else(|| panic!("no scheme for the `{id}` theme"));
+            let [a, b] = [scheme.copper_front, scheme.copper_back].map(|c| c.to_array().map(f32::from));
+            let distance = (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>().sqrt();
+            assert!(distance >= 80.0, "{id}: front and back copper too alike ({distance})");
+        }
+        let themed: Vec<_> = builtin()[5..].iter().map(|s| s.name.as_str()).collect();
+        assert!(themed.is_sorted(), "{themed:?}");
+        assert_eq!(themed.len(), crate::canvas_scheme_themes::THEMES.len());
+        assert!(themed.contains(&"SolidCraft 95") && themed.contains(&"Gruvbox Light"));
+    }
+
+    /// Follow takes the scheme of the interface theme in use, and the base's scheme otherwise.
+    #[test]
+    fn follow_matches_the_interface_theme() {
+        assert_eq!(follow_theme(Some("solidcraft-95"), false).name, "SolidCraft 95");
+        assert_eq!(follow_theme(Some("solarized-light"), false).id, "solarized-light");
+        assert!(!follow_theme(Some("solarized-light"), false).dark);
+        assert_eq!(follow_theme(Some("nord"), true).id, "nord");
+        assert_eq!(follow_theme(Some("high-contrast"), true), classic(), "no scheme matches that theme");
+        assert_eq!(follow_theme(None, false), light());
     }
 
     /// Without a chosen scheme the canvas follows the interface base; a chosen one stays put.

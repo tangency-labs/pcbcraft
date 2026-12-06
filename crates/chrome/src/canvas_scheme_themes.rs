@@ -1,0 +1,219 @@
+//! Built-in canvas schemes that match the shared toolkit's interface themes. Each one is derived
+//! when first asked for from that theme's own file in the pinned `solidcraft-look`
+//! ([`solidcraft_look::themes::BUILTIN`]), so no colour is copied into PCBCraft: a [`Recipe`] names
+//! the theme colour each canvas item takes. The scheme's ID is the theme's ID and its name the
+//! theme's name, so "Follow interface theme" can find it.
+//!
+//! Most themes share [`GENERIC`]: the canvas is the theme's 3D viewport, front and back copper its
+//! X (red) and Z (blue) axis colours, and selection its accent. Faint theme grids and other marks
+//! are then mixed toward white or black until they read on the canvas (see [`legible`]).
+//! SolidCraft 95 has its own hand-picked [`SOLIDCRAFT_95`] recipe from its 16-colour palette, used
+//! as written.
+
+use egui::Color32;
+use serde_json::Value;
+
+use crate::canvas_scheme::{CanvasScheme, Sided};
+
+/// The interface themes that have a matching canvas scheme, by theme ID.
+pub const THEMES: &[&str] = &[
+    "akari",
+    "blueprint",
+    "catppuccin-mocha",
+    "cga",
+    "clay",
+    "clay-dark",
+    "cupertino",
+    "graphite",
+    "gruvbox-dark",
+    "gruvbox-light",
+    "nord",
+    "nosferatu",
+    "okibi",
+    "one-dark",
+    "onyx",
+    "platinum-9",
+    "solarized-dark",
+    "solarized-light",
+    "solidcraft-95",
+    "tokyo-night",
+];
+
+/// Which theme colour each canvas item takes. A key is a theme colour (`text`), an element of a
+/// colour list (`app_bar_icon.2`), or an icon palette entry (`icon_palette.form.1`).
+struct Recipe {
+    background: &'static str,
+    grid: &'static str,
+    text: &'static str,
+    cursor: &'static str,
+    copper_front: &'static str,
+    copper_back: &'static str,
+    copper_inner: &'static [&'static str],
+    silkscreen: [&'static str; 2],
+    mask: [&'static str; 2],
+    paste: &'static str,
+    adhesive: &'static str,
+    fabrication: [&'static str; 2],
+    courtyard: [&'static str; 2],
+    outline: &'static str,
+    mechanical: &'static str,
+    user: &'static str,
+    hole: &'static str,
+    via: &'static str,
+    through_hole_pad: &'static str,
+    selection: &'static str,
+    route_preview: &'static str,
+    collision: &'static str,
+    ratsnest: &'static str,
+    drc_error: &'static str,
+    /// Whether marks are mixed toward legibility on the canvas. A hand-picked recipe is used as
+    /// written.
+    adjust: bool,
+}
+
+/// The recipe most themes share.
+const GENERIC: Recipe = Recipe {
+    background: "viewport_bottom",
+    grid: "grid_major",
+    text: "text",
+    cursor: "accent",
+    copper_front: "axis_x",
+    copper_back: "axis_z",
+    copper_inner: &["axis_y", "icon_palette.surface.1", "dimension", "icon_palette.solid.1"],
+    silkscreen: ["warning", "icon_palette.mesh.0"],
+    mask: ["sketch_ink", "sketch_accent"],
+    paste: "isoparm",
+    adhesive: "construction_geom",
+    fabrication: ["text_dim", "text_dim"],
+    courtyard: ["icon_palette.form.1", "icon_palette.constraint.1"],
+    outline: "dimension",
+    mechanical: "text_dim",
+    user: "text_dim",
+    hole: "viewport_bottom",
+    via: "icon_palette.mesh.1",
+    through_hole_pad: "icon_palette.mesh.1",
+    selection: "accent",
+    route_preview: "accent",
+    collision: "sketch_accent",
+    ratsnest: "text_dim",
+    drc_error: "error",
+    adjust: true,
+};
+
+/// SolidCraft 95: the teal desktop of its 3D view, with yellow front and lime back copper, white
+/// silkscreen and labels, a black board edge, silver pads and a navy selection, all from the
+/// theme's 16-colour palette.
+const SOLIDCRAFT_95: Recipe = Recipe {
+    background: "viewport_bottom",                                           // teal #008080
+    grid: "sketch",                                                          // navy
+    text: "dimension",                                                       // white
+    cursor: "dimension",                                                     // white
+    copper_front: "warning",                                                 // yellow
+    copper_back: "axis_y",                                                   // lime
+    copper_inner: &["app_bar_icon.2", "icon_palette.form.0", "accent_soft"], // cyan, pink, silver
+    silkscreen: ["dimension", "accent_soft"],                                // white, silver
+    mask: ["agent_ok", "agent_ok"],                                          // green
+    paste: "accent_soft",                                                    // silver
+    adhesive: "construction_geom",                                           // olive
+    fabrication: ["accent_soft", "accent_soft"],
+    courtyard: ["icon_palette.form.0", "icon_palette.form.0"], // pink
+    outline: "text",                                           // black
+    mechanical: "accent_soft",
+    user: "accent_soft",
+    hole: "viewport_bottom",
+    via: "accent_soft",
+    through_hole_pad: "accent_soft",
+    selection: "accent",              // navy
+    route_preview: "form_error_fill", // pale yellow
+    collision: "app_bar_icon.2",      // cyan
+    ratsnest: "accent_soft",
+    drc_error: "form_error", // maroon
+    adjust: false,
+};
+
+/// An opaque `#rrggbb` (alpha, if any, ignored) from a theme value.
+fn hex(value: &Value) -> Option<Color32> {
+    let text = value.as_str()?.strip_prefix('#')?;
+    let channel = |i: usize| text.get(i..i + 2).and_then(|c| u8::from_str_radix(c, 16).ok());
+    Some(Color32::from_rgb(channel(0)?, channel(2)?, channel(4)?))
+}
+
+/// The colour `key` names in a theme file (see [`Recipe`]), or `None` when the theme lacks it.
+fn pick(theme: &Value, key: &str) -> Option<Color32> {
+    let mut parts = key.split('.');
+    let first = parts.next()?;
+    let mut value = if first == "icon_palette" { theme.get("icon_palette")?.get(parts.next()?)? } else { theme.get("colors")?.get(first)? };
+    for index in parts {
+        value = value.get(index.parse::<usize>().ok()?)?;
+    }
+    hex(value)
+}
+
+/// `color`, mixed toward white on a dark canvas or black on a light one in 5% steps until its
+/// contrast with `background` is at least `ratio`.
+pub(crate) fn legible(color: Color32, background: Color32, ratio: f64) -> Color32 {
+    let toward = if solidcraft_theme::contrast_ratio(Color32::WHITE, background) >= solidcraft_theme::contrast_ratio(Color32::BLACK, background) {
+        Color32::WHITE
+    } else {
+        Color32::BLACK
+    };
+    (0..=20)
+        .map(|step| color.lerp_to_gamma(toward, step as f32 * 0.05))
+        .find(|&mixed| solidcraft_theme::contrast_ratio(mixed, background) >= ratio)
+        .unwrap_or(toward)
+}
+
+/// The canvas scheme for theme `id` from its file `text`, or `None` when the file lacks a colour
+/// the recipe needs.
+fn derive(id: &str, text: &str) -> Option<CanvasScheme> {
+    let theme: Value = serde_json::from_str(text).ok()?;
+    let recipe = if id == "solidcraft-95" { &SOLIDCRAFT_95 } else { &GENERIC };
+    let get = |key: &str| pick(&theme, key);
+    let background = get(recipe.background)?;
+    let mark = |key: &str, ratio: f64| -> Option<Color32> {
+        let color = get(key)?;
+        Some(if recipe.adjust { legible(color, background, ratio) } else { color })
+    };
+    let sided = |keys: [&str; 2], ratio: f64| -> Option<Sided> { Some(Sided { front: mark(keys[0], ratio)?, back: mark(keys[1], ratio)? }) };
+    Some(CanvasScheme {
+        id: id.to_owned(),
+        name: theme.get("name")?.as_str()?.to_owned(),
+        dark: theme.get("base")?.as_str()? == "dark",
+        background,
+        grid: mark(recipe.grid, 3.0)?,
+        text: mark(recipe.text, 4.5)?,
+        cursor: mark(recipe.cursor, 3.0)?,
+        copper_front: mark(recipe.copper_front, 3.0)?,
+        copper_back: mark(recipe.copper_back, 3.0)?,
+        copper_inner: recipe.copper_inner.iter().map(|key| mark(key, 3.0)).collect::<Option<_>>()?,
+        silkscreen: sided(recipe.silkscreen, 3.0)?,
+        mask: sided(recipe.mask, 1.0)?,
+        paste: Sided::both(mark(recipe.paste, 1.5)?),
+        adhesive: Sided::both(mark(recipe.adhesive, 1.5)?),
+        fabrication: sided(recipe.fabrication, 3.0)?,
+        courtyard: sided(recipe.courtyard, 3.0)?,
+        outline: mark(recipe.outline, 3.0)?,
+        mechanical: mark(recipe.mechanical, 3.0)?,
+        user: mark(recipe.user, 3.0)?,
+        plated_hole: get(recipe.hole)?,
+        non_plated_hole: get(recipe.hole)?,
+        via: mark(recipe.via, 3.0)?,
+        through_hole_pad: mark(recipe.through_hole_pad, 3.0)?,
+        selection: mark(recipe.selection, 3.0)?,
+        route_preview: mark(recipe.route_preview, 3.0)?,
+        collision: mark(recipe.collision, 3.0)?,
+        ratsnest: mark(recipe.ratsnest, 3.0)?,
+        drc_error: mark(recipe.drc_error, 3.0)?,
+    })
+}
+
+/// The theme-matched schemes in [`THEMES`] that the pinned toolkit ships, sorted by name. A theme
+/// the toolkit lacks, or whose file lacks a colour, is left out.
+pub fn schemes() -> Vec<CanvasScheme> {
+    let mut schemes: Vec<_> = THEMES
+        .iter()
+        .filter_map(|id| solidcraft_look::themes::BUILTIN.iter().find(|(theme, _)| theme == id).and_then(|(id, text)| derive(id, text)))
+        .collect();
+    schemes.sort_by(|a, b| a.name.cmp(&b.name));
+    schemes
+}
