@@ -2981,7 +2981,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: ALIGN_FOOTPRINTS,
         title: "Align Footprints",
-        summary: "Align footprints by bounds, optionally to a fixed reference footprint; distribute by equal gaps with fixed outer bounds or by exact origin pitch. Track ends follow moving pads. Edits that join two nets are refused; courtyard overlaps with neighbours are reported as warnings, not refused. One undo step.",
+        summary: "Align footprints by bounds, optionally to a fixed reference footprint; distribute by equal gaps with fixed outer bounds or by exact origin pitch. Track ends follow moving pads. Edits that join two nets are refused; courtyard overlaps with neighbours are reported as warnings, not refused, except by a committed exact-pitch distribution, which answers like other copper edits. One undo step.",
         params: &[
             BOARD,
             EXPECTED_REVISION,

@@ -1391,7 +1391,8 @@ fn courtyard_move_report_matches_the_design_check_on_a_routed_board() {
     assert_eq!(reply["courtyard_overlaps"]["count"], expected.len());
 }
 
-/// The report retains at most the documented number of overlaps and still counts every one.
+/// The report retains at most the documented number of overlaps, the smallest report keys
+/// whatever their arrival order, and still counts every one.
 #[test]
 fn courtyard_overlap_reports_are_bounded() {
     use crate::board::drc::{CourtyardOverlaps, Kind, MAX_REPORTED_COURTYARD_OVERLAPS, Violation};
@@ -1412,6 +1413,12 @@ fn courtyard_overlap_reports_are_bounded() {
     assert_eq!((report["count"].clone(), report["truncated"].clone()), (json!(all), json!(true)));
     assert_eq!(report["overlaps"].as_array().unwrap().len(), MAX_REPORTED_COURTYARD_OVERLAPS);
     assert_eq!(report["overlaps"][0], json!(overlap(0)));
+    // Arrival order does not decide what is kept: the smallest report keys are retained.
+    let mut reversed = CourtyardOverlaps::default();
+    for n in (0..all).rev() {
+        reversed.push(overlap(n));
+    }
+    assert_eq!((reversed.count, &reversed.overlaps), (all, &overlaps.overlaps));
     let mut exact = CourtyardOverlaps::default();
     for n in 0..MAX_REPORTED_COURTYARD_OVERLAPS {
         exact.push(overlap(n));
@@ -1443,19 +1450,16 @@ fn many_overlapping_moved_courtyards_are_counted_but_bounded() {
     let pairs = n * (n - 1) / 2;
     assert!(pairs > MAX_REPORTED_COURTYARD_OVERLAPS);
     assert_eq!((found.count, found.overlaps.len()), (pairs, MAX_REPORTED_COURTYARD_OVERLAPS));
-    // The first pairs in placement order are kept, each equal to its design-check finding
-    // (the design check lists its findings in its own canonical order).
-    assert_eq!(found.overlaps[0].items, ["footprint-3", "footprint-5"]);
-    assert_eq!(found.overlaps[1].items, ["footprint-3", "footprint-7"]);
+    // The kept findings are the design check's first, in its report order.
     let expected = design_check_courtyards(&s);
     assert_eq!(expected.as_array().unwrap().len(), pairs);
-    assert!(found.overlaps.iter().all(|overlap| expected.as_array().unwrap().contains(&json!(overlap))));
+    assert_eq!(json!(found.overlaps), json!(expected.as_array().unwrap()[..MAX_REPORTED_COURTYARD_OVERLAPS]));
     let report = found.report();
     assert_eq!((report["count"].clone(), report["truncated"].clone()), (json!(pairs), json!(true)));
 }
 
 /// Moving half of a stack of overlapping placements reports exactly the pairs with a moved
-/// placement, in placement pair order, and the retained first findings match that order even
+/// placement, and the retained findings are the design check's first in its report order even
 /// though stationary neighbour pairs are never enumerated.
 #[test]
 fn stationary_neighbour_pairs_do_not_change_moved_overlap_order() {
@@ -1476,16 +1480,14 @@ fn stationary_neighbour_pairs_do_not_change_moved_overlap_order() {
     let view = crate::board::track::tests::view(&s);
     let moved: std::collections::BTreeSet<String> = view.footprint_ids().step_by(2).collect();
     let found = view.courtyard_overlaps_involving(&moved);
-    let ordinal = |id: &serde_json::Value| id.as_str().unwrap().trim_start_matches("footprint-").parse::<u64>().unwrap();
-    // The design check's pairs with a moved placement, sorted into placement pair order.
-    let mut expected: Vec<serde_json::Value> = design_check_courtyards(&s)
+    // The design check's pairs with a moved placement, in its report order.
+    let expected: Vec<serde_json::Value> = design_check_courtyards(&s)
         .as_array()
         .unwrap()
         .iter()
         .filter(|overlap| overlap["items"].as_array().unwrap().iter().any(|item| moved.contains(item.as_str().unwrap())))
         .cloned()
         .collect();
-    expected.sort_by_key(|overlap| (ordinal(&overlap["items"][0]), ordinal(&overlap["items"][1])));
     let involving = n * (n - 1) / 2 - (n / 2) * (n / 2 - 1) / 2;
     assert_eq!(expected.len(), involving);
     assert!(involving > MAX_REPORTED_COURTYARD_OVERLAPS);

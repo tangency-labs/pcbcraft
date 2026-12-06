@@ -802,12 +802,13 @@ impl BoardView<'_> {
     /// The `courtyard_overlap` findings of [`Self::check_courtyards`] for pairs that include at
     /// least one `moved` placement, without footprint rule areas. Each pair keeps the earlier
     /// placement first, so items, message and point equal the design check's finding for that
-    /// pair; the list follows placement pair order. Only moved courtyards are resolved up front;
+    /// pair. Only moved courtyards are resolved up front;
     /// a neighbour is resolved when the square from [`courtyard::reach_nm`] around its center
     /// overlaps a moved courtyard on its side, so pair work scales with the moved set rather than
     /// the board, and pairs of two stationary neighbours are never enumerated. Every pair with a
-    /// moved placement is checked so the total stays exact, but only the first
-    /// [`MAX_REPORTED_COURTYARD_OVERLAPS`] findings are retained. Unknown IDs and footprints
+    /// moved placement is checked so the total stays exact, but only the
+    /// [`MAX_REPORTED_COURTYARD_OVERLAPS`] findings first in the design check's report order
+    /// (see [`CourtyardOverlaps::push`]) are retained. Unknown IDs and footprints
     /// without courtyards are ignored; nothing is filled or edited.
     pub(crate) fn courtyard_overlaps_involving(self, moved: &std::collections::BTreeSet<String>) -> CourtyardOverlaps {
         let mut found = CourtyardOverlaps { board: Some(self.target.board), ..CourtyardOverlaps::default() };
@@ -873,19 +874,27 @@ pub const MAX_REPORTED_COURTYARD_OVERLAPS: usize = 256;
 pub struct CourtyardOverlaps {
     /// The board that was checked, or `None` when the project has no board.
     pub board: Option<Uuid>,
-    /// The first [`MAX_REPORTED_COURTYARD_OVERLAPS`] overlaps, in design-check pair order.
+    /// At most [`MAX_REPORTED_COURTYARD_OVERLAPS`] overlaps, the first in the design check's
+    /// report order: kind, then marker position, then items, with ties in pair discovery order.
     pub overlaps: Vec<Violation>,
     /// Every overlap found, including those not retained.
     pub count: usize,
 }
 
 impl CourtyardOverlaps {
-    /// Count one more overlap, retaining it only while fewer than
-    /// [`MAX_REPORTED_COURTYARD_OVERLAPS`] are held.
+    /// Count one more overlap and retain it in the design check's report order (kind, marker
+    /// `x_nm`, `y_nm`, items; an equal key goes after those already held, as discovery order
+    /// breaks ties there). Once [`MAX_REPORTED_COURTYARD_OVERLAPS`] are held, an overlap that
+    /// sorts after all of them is only counted, and an earlier one displaces the last held.
     pub fn push(&mut self, overlap: Violation) {
+        fn key(v: &Violation) -> (Kind, i64, i64, &[String]) {
+            (v.kind, v.at.x_nm, v.at.y_nm, &v.items)
+        }
         self.count += 1;
-        if self.overlaps.len() < MAX_REPORTED_COURTYARD_OVERLAPS {
-            self.overlaps.push(overlap);
+        let at = self.overlaps.partition_point(|held| key(held) <= key(&overlap));
+        if at < MAX_REPORTED_COURTYARD_OVERLAPS {
+            self.overlaps.insert(at, overlap);
+            self.overlaps.truncate(MAX_REPORTED_COURTYARD_OVERLAPS);
         }
     }
 

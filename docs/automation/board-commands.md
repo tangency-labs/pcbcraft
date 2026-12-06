@@ -351,8 +351,9 @@ Only pairs that include a moved footprint are checked, and only neighbours
 whose courtyard can reach a moved courtyard on the same side are resolved, so
 the cost follows the moved set rather than the board. Zones are not refilled
 and nothing else from the design check runs: footprint rule areas, silkscreen
-and copper findings still need `pcb.check_design`. The list stops at 256
-entries with `count` and `truncated` as for `dragged_tracks`. A move that
+and copper findings still need `pcb.check_design`. The list is in the design
+check's report order (by `at` point, then `items`) and stops at the first 256
+entries in that order, with `count` and `truncated` as for `dragged_tracks`. A move that
 changes nothing reports `count: 0`.
 
 With the default `inspect: true`, `dragged_tracks` and `courtyard_overlaps` are
