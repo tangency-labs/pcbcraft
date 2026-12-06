@@ -1338,10 +1338,16 @@ fn minimum_width_keeps_a_neck_exactly_as_wide_as_the_width() {
         assert!(removed.is_empty(), "{width}: {removed:?}");
         assert_eq!(islands.len(), 2, "{width}");
     }
-    let strip = rectangle(0, 0, 3_000_000, 100_000);
-    let (islands, removed) = open_to_width(&strip, 100_000, None).unwrap();
-    assert!(removed.is_empty(), "{removed:?}");
-    assert_eq!(islands.len(), 1);
+    // A standalone strip exactly as wide as the width stays at an even and an odd width; one
+    // 2 nm narrower is removed.
+    for width in [100_000, 100_001] {
+        let (islands, removed) = open_to_width(&rectangle(0, 0, 3_000_000, width), width, None).unwrap();
+        assert!(removed.is_empty(), "{width}: {removed:?}");
+        assert_eq!(islands.len(), 1, "{width}");
+        let (islands, removed) = open_to_width(&rectangle(0, 0, 3_000_000, width - 2), width, None).unwrap();
+        assert!(islands.is_empty(), "{width}: a strip 2 nm narrower is removed");
+        assert_eq!(removed.len(), 1, "{width}");
+    }
 }
 
 /// An island with no part as wide as the minimum width is removed and reported with its

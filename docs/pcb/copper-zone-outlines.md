@@ -127,7 +127,8 @@ this check one island at a time, so stopping a check during the trim takes
 effect after the current island.
 Thermal spokes narrower than the minimum width are not written either, so keep
 the spoke width at least as large.
-Copper exactly as wide as the minimum width is kept. Where such copper leaves
+Copper exactly as wide as the minimum width is kept; at an odd width in
+nanometres, copper 1 nm narrower is kept too. Where such copper leaves
 the geometry kernel too thin a core to work with, that island is trimmed with a
 radius up to 3 µm smaller, so copper up to 6 µm narrower than the width can
 also stay there. A thermal zone whose minimum width exceeds
