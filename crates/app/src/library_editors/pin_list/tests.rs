@@ -523,6 +523,32 @@ fn pin_table_import_waits_for_unapplied_edits() {
     assert!(draft.has_edits(), "a deleted row is an edit");
 }
 
+/// With several units, keyboard entry of a new pin starts at its Unit, which picks among the
+/// symbol's units by typed letters; an existing pin's unit is fixed, so its row starts at Number.
+#[test]
+fn pin_table_multi_unit_entry_starts_at_unit() {
+    let (mut app, id) = open_table();
+    take_draft(&mut app);
+    let revision = app.library_editors.documents[&id].session.revision();
+    app.library_editors.edit(id, revision, Action::AddUnit { unit: "unit-b".into() }).unwrap();
+    app.begin_library_pin_list(id).unwrap();
+    let mut draft = take_draft(&mut app);
+    assert_eq!(draft.first_column(), 0, "several units show the Unit column");
+    let existing = draft.rows[0].key;
+    draft.begin_row(existing);
+    assert_eq!(draft.editing, Some((existing, 1)), "an existing pin starts at Number");
+    let last = draft.rows.last().unwrap().key;
+    draft.begin_edit(last, 2);
+    assert!(draft.cell_key(CellKey::NextRow), "Enter on the last row adds a pin");
+    let added = draft.rows.last().unwrap().key;
+    assert_ne!(added, last);
+    assert_eq!(draft.editing, Some((added, 0)), "the added pin starts at Unit");
+    draft.type_to_select("unit-b", 0, 0.0);
+    assert_eq!(draft.rows.last().unwrap().unit, "unit-b", "typed letters pick the unit");
+    draft.cell_key(CellKey::Next);
+    assert_eq!(draft.editing, Some((added, 1)), "Tab moves on to Number");
+}
+
 /// CSV export follows the unit filter and the displayed order.
 #[test]
 fn pin_table_csv_exports_the_displayed_rows() {
@@ -541,7 +567,7 @@ fn pin_table_csv_exports_the_displayed_rows() {
 }
 
 /// Style and orientation of a pin without a native lead are read-only until a length is entered,
-/// so OK cannot silently drop them; the unit is always read-only.
+/// so OK cannot silently drop them; an existing pin's unit is read-only.
 #[test]
 fn pin_table_offers_lead_style_only_with_a_length() {
     let (mut app, _) = open_table();
@@ -551,7 +577,7 @@ fn pin_table_offers_lead_style_only_with_a_length() {
         *appearance = None;
     }
     row.length.clear();
-    assert!(!row.editable(0), "the unit is never edited here");
+    assert!(!row.editable(0), "an existing pin's unit is never edited here");
     assert!(!row.editable(4) && !row.editable(5), "no lead, no style or orientation");
     assert!(row.editable(2) && row.editable(6), "name and length stay editable");
     row.length = "2.54".into();

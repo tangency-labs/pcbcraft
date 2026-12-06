@@ -625,11 +625,15 @@ impl Draft {
     /// Pick an option of the edited dropdown cell from typed text: letters typed within
     /// [`TYPE_AHEAD_SECONDS`] of each other search option labels by prefix, ignoring case, and a
     /// letter that extends no match starts a new search. Up and Down step through the options.
-    /// Does nothing unless a dropdown cell is being edited.
+    /// An added pin's Unit cell picks among the symbol's units the same way. Does nothing unless a
+    /// dropdown cell is being edited.
     fn type_to_select(&mut self, text: &str, step: i32, now: f64) {
-        let Some((key, column @ 3..=5)) = self.editing else { return };
+        let Some((key, column @ (0 | 3..=5))) = self.editing else { return };
         let Some(row) = self.rows.iter_mut().find(|row| row.key == key) else { return };
+        let unit_labels: Vec<&str> = self.units.iter().map(String::as_str).collect();
+        let mut unit = unit_labels.iter().position(|unit| *unit == row.unit).unwrap_or(0);
         let (value, labels): (&mut usize, &[&str]) = match column {
+            0 => (&mut unit, &unit_labels[..]),
             3 => (&mut row.electrical_type, &TYPE_LABELS[..]),
             4 => (&mut row.style, &STYLE_LABELS[..]),
             _ => (&mut row.orientation, &ORIENTATION_LABELS[..]),
@@ -651,6 +655,11 @@ impl Draft {
             if let Some(found) = find(&self.typed.0) {
                 *value = found;
             }
+        }
+        if column == 0
+            && let Some(name) = unit_labels.get(unit)
+        {
+            row.unit = (*name).to_owned();
         }
     }
 
@@ -714,7 +723,7 @@ impl Draft {
             };
             let mut text = String::new();
             let mut step = 0;
-            if (3..=5).contains(&column) {
+            if matches!(column, 0 | 3..=5) {
                 input.events.retain(|event| match event {
                     egui::Event::Text(typed) => {
                         text.push_str(typed);
@@ -837,12 +846,13 @@ impl Row {
         }
     }
 
-    /// Whether the table edits `column` of this row. The unit is fixed, and style and orientation
-    /// describe the lead, so a pin without a native lead offers them only once a length is entered;
-    /// otherwise OK would keep the pin without a lead and drop the choice.
+    /// Whether the table edits `column` of this row. Only a pin added in this dialog picks its
+    /// unit; an existing pin's unit is fixed. Style and orientation describe the lead, so a pin
+    /// without a native lead offers them only once a length is entered; otherwise OK would keep
+    /// the pin without a lead and drop the choice. The Unit column is shown only for several units.
     fn editable(&self, column: usize) -> bool {
         match column {
-            0 => false,
+            0 => self.object.is_none(),
             4 | 5 => self.has_lead() || !self.length.trim().is_empty(),
             _ => true,
         }
@@ -857,6 +867,7 @@ impl Row {
     /// Copy the value of [`HEADERS`] column `column` back from `before`, leaving the other cells.
     fn restore(&mut self, column: usize, before: &Row) {
         match column {
+            0 => self.unit.clone_from(&before.unit),
             1 => self.number.clone_from(&before.number),
             2 => self.name.clone_from(&before.name),
             3 => self.electrical_type = before.electrical_type,
@@ -876,7 +887,8 @@ impl Row {
     /// closes. Read-only cells ([`Row::editable`]) are plain labels. The cell is the live MCP
     /// target `library_pin_list:pin-{key}:{column}`, and a choice option adds `:{option}`. Returns
     /// the new edit state for the table.
-    fn draw_cell(&mut self, ui: &mut Ui, column: usize, editing: bool, opened: bool) -> Option<bool> {
+    /// `units` are the symbol's units, the options of an added pin's Unit cell.
+    fn draw_cell(&mut self, ui: &mut Ui, units: &[String], column: usize, editing: bool, opened: bool) -> Option<bool> {
         let handle = format!("{HANDLE}:pin-{}:{}", self.key, COLUMN_KEYS[column]);
         if !self.editable(column) {
             library_workspace::cell_text(ui, self.cell(column), HEADERS[column], &handle);
@@ -895,6 +907,15 @@ impl Row {
             }
         };
         match column {
+            0 => {
+                let names: Vec<&str> = units.iter().map(String::as_str).collect();
+                let mut index = names.iter().position(|unit| *unit == self.unit).unwrap_or(0);
+                let state = choice(ui, &mut index, &names, &names);
+                if let Some(unit) = units.get(index) {
+                    self.unit.clone_from(unit);
+                }
+                state
+            }
             3 => choice(ui, &mut self.electrical_type, &TYPES.map(ElectricalType::as_str), &TYPE_LABELS),
             4 => choice(ui, &mut self.style, &STYLE_KEYS, &STYLE_LABELS),
             5 => choice(ui, &mut self.orientation, &ORIENTATION_KEYS, &ORIENTATION_LABELS),
@@ -1033,6 +1054,7 @@ impl PcbApp {
             let mut started = None;
             let mut ended = None;
             let rows = &mut draft.rows;
+            let units = &draft.units;
             let output = library_workspace::edit_table(
                 ui,
                 library_workspace::EditTable {
@@ -1052,7 +1074,7 @@ impl PcbApp {
                     let column = col + first;
                     let key = rows[index].key;
                     let active = editing == Some((key, column));
-                    match rows[index].draw_cell(ui, column, active, active && opened) {
+                    match rows[index].draw_cell(ui, units, column, active, active && opened) {
                         Some(true) => started = Some((key, column)),
                         Some(false) if active => ended = Some(col),
                         _ => {}
