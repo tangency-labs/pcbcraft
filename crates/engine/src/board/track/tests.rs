@@ -510,6 +510,33 @@ fn a_refused_route_locates_the_segment_and_obstacle_that_join_two_nets() {
     assert_eq!(details["nets"].as_array().map(Vec::len), Some(2), "{details}");
 }
 
+/// A route whose final layer-change via alone reaches another net's copper names that via by
+/// its route vertex.
+#[test]
+fn a_route_ending_on_a_via_names_its_vertex() {
+    let mut s = routed_fixture();
+    let [front, back] = copper_layers(&s)[..] else { panic!("two copper layers") };
+    let (a, b) = {
+        let f = view(&s).footprints().find(|f| f.pads.iter().all(|p| p.net.is_some()) && f.pads[0].net != f.pads[1].net).unwrap();
+        (f.pads[0].center, f.pads[1].center)
+    };
+    // Net B runs a front stub 4 mm below pad `b`, drops through a via and returns on back copper
+    // to below pad `a`.
+    let q = Point { x_nm: b.x_nm, y_nm: b.y_nm + 4_000_000 };
+    let p = Point { x_nm: a.x_nm, y_nm: q.y_nm };
+    route(&mut s, front, &[b, q]).unwrap();
+    place_via(&mut s, q).unwrap();
+    route(&mut s, back, &[q, p]).unwrap();
+    let back_track = view(&s).tracks().iter().find(|t| t.layer == back).unwrap().id;
+    // Net A runs on front copper only to `p` and changes to back there, so only its via touches.
+    let error = route_with_vias(&mut s, front, &[a, p], &[(1, back)]).unwrap_err();
+    let details = error.details();
+    assert_eq!(details["edited"]["kind"], "via", "{details}");
+    assert_eq!(details["edited"]["vertex"], 1, "{details}");
+    assert_eq!(details["obstacle"], json!({"id": back_track.to_string(), "kind": "track"}), "{details}");
+    assert_eq!(details["layer"], json!(back), "{details}");
+}
+
 /// A route that ends on another net's pad blames that pad, not its own previous segment.
 #[test]
 fn a_route_ending_on_another_nets_pad_names_that_pad() {
