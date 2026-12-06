@@ -1375,8 +1375,8 @@ fn minimum_width_above_the_spoke_width_warns_that_spokes_are_removed() {
     assert_eq!(warning["message"], SettingWarning::MinWidthExceedsSpokeWidth.message());
 }
 
-/// A minimum width is stored only when set, in board format 68; a board without one keeps
-/// format 59 and its bytes. Older headers, a stored 0 and an unused format 68 are refused,
+/// A minimum width is stored only when set, in board format 69; a board without one keeps
+/// format 59 and its bytes. Older headers, a stored 0 and an unused format 69 are refused,
 /// and the command refuses a width outside the shared dimension bounds.
 #[test]
 fn minimum_width_storage_round_trips_and_is_refused_in_other_formats() {
@@ -1397,7 +1397,7 @@ fn minimum_width_storage_round_trips_and_is_refused_in_other_formats() {
     s.apply(super::super::zones::SET_ZONE, &json!({"zone":zone.id,"options":options,"expected_revision":s.revision()})).unwrap();
     let saved = encode_documents(s.snapshot().unwrap()).unwrap();
     let board: serde_json::Value = serde_json::from_slice(&saved[&path]).unwrap();
-    assert_eq!(board["format"], "pcbcraft-board/68");
+    assert_eq!(board["format"], "pcbcraft-board/69");
     assert_eq!(board["zones"][0]["options"]["min_width_nm"], 150_000);
     let reopened = decode_documents(&saved).unwrap();
     assert_eq!(reopened.board.zones[0].options.min_width_nm, 150_000);
@@ -1410,12 +1410,12 @@ fn minimum_width_storage_round_trips_and_is_refused_in_other_formats() {
         documents.insert(path.clone(), serde_json::to_vec(&changed).unwrap());
         decode_documents(&documents)
     };
-    assert!(with(&|b| b["format"] = json!("pcbcraft-board/59")).unwrap_err().contains("minimum width requires board format 68"));
+    assert!(with(&|b| b["format"] = json!("pcbcraft-board/59")).unwrap_err().contains("minimum width requires board format 69"));
     assert!(with(&|b| b["zones"][0]["options"]["min_width_nm"] = json!(0)).unwrap_err().contains("omitted when 0"));
     let unused = with(&|b| {
         b["zones"][0]["options"].as_object_mut().unwrap().remove("min_width_nm");
     });
-    assert!(unused.unwrap_err().contains("format 68 requires a zone minimum width"));
+    assert!(unused.unwrap_err().contains("format 69 requires a zone minimum width"));
 
     s.apply(super::super::zones::SET_ZONE, &json!({"zone":zone.id,"options":zone.options,"expected_revision":s.revision()})).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), plain);
