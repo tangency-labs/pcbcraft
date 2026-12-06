@@ -2524,7 +2524,7 @@ fn drc_bare_footprint_courtyard_overlap_shows_read_only_hidden_layer_cue() {
         let revision = h.state().session.revision();
         h.state_mut().run(
             pcbcraft_engine::SET_FOOTPRINT_TRANSFORM,
-            &json!({"footprint":id,"x_nm":(index as i64) * 200_000,"y_nm":0,"rotation":0,"side":"back","expected_revision":revision}),
+            &json!({"footprint":id,"x_nm":(index as i64) * 1_950_000,"y_nm":0,"rotation":0,"side":"back","expected_revision":revision}),
         );
         assert_eq!(h.state().message, None);
     }

@@ -840,16 +840,56 @@ mod tests {
             definition::{CopperBinding, PadShape},
             padstack::{CopperOverride, CopperSelector, LandGeometry, LayerFeature, OffsetLand, PadStack, SET_PAD_PROPERTIES},
         };
+        let rect_land = |size_nm| LayerFeature::Shape {
+            land: OffsetLand {
+                geometry: LandGeometry { width_nm: size_nm, height_nm: size_nm, rotation: 0, shape: PadShape::Rectangle, corner_radius_nm: 0 },
+                offset: Point { x_nm: 0, y_nm: 0 },
+            },
+        };
+
         let mut session = Session::default();
         session.apply("project.new", &json!({"create_board":true})).unwrap();
         session.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+        let mut definition = (*session.libraries().footprint("basic-components", "resistor-0402", 4).unwrap()).clone();
+        definition.format = "pcbcraft-footprint/21".into();
+        definition.library = "parts-demo".into();
+        definition.id = "overridden-lands".into();
+        definition.revision = 1;
+        // Pad 1: SMD with a 10 mm default land completely replaced by a 0.5 mm mounting land.
+        definition.pads[0].center = Point { x_nm: -10_000_000, y_nm: 0 };
+        definition.pads[0].width_nm = 10_000_000;
+        definition.pads[0].height_nm = 10_000_000;
+        definition.pads[0].corner_radius_nm = 0;
+        definition.pads[0].shape = PadShape::Rectangle;
+        definition.pads[0].copper = CopperBinding::ComponentSide;
+        definition.pads[0].pad_stack = Some(Box::new(PadStack {
+            copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: rect_land(500_000) }],
+            ..PadStack::default()
+        }));
+        // Pad 2: Through-hole with a 4 mm default land inherited on Bottom and a 0.5 mm Top override.
+        definition.pads[1].center = Point { x_nm: 10_000_000, y_nm: 0 };
+        definition.pads[1].width_nm = 4_000_000;
+        definition.pads[1].height_nm = 4_000_000;
+        definition.pads[1].corner_radius_nm = 0;
+        definition.pads[1].shape = PadShape::Rectangle;
+        definition.pads[1].copper = CopperBinding::AllCopper;
+        definition.pads[1].drill_nm = Some(300_000);
+        definition.pads[1].pad_stack = Some(Box::new(PadStack {
+            copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: rect_land(500_000) }],
+            ..PadStack::default()
+        }));
+        let documents = pcbcraft_engine::library::sources::Documents::from([
+            ("library.json".into(), include_str!("../../../examples/native-parts/library.json").into()),
+            ("footprints/overridden-lands.json".into(), serde_json::to_string(&definition).unwrap()),
+        ]);
+        session.execute("library.load_source", &json!({"source":"overridden-lands","documents":documents})).unwrap();
         session.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
         let component = session.project().unwrap().components().next().unwrap().id();
         session
             .apply(
                 pcbcraft_engine::ASSIGN_FOOTPRINT,
                 &json!({
-                    "component":component,"library":"basic-components","definition":"resistor-0402","definition_revision":4,
+                    "component":component,"library":"parts-demo","definition":"overridden-lands","definition_revision":1,
                     "mapping":{"1":"1","2":"2"},"expected_revision":session.revision()
                 }),
             )
@@ -862,39 +902,6 @@ mod tests {
             .unwrap();
         let target = session.project().unwrap().board_target().unwrap();
         let fp = session.project().unwrap().board_view(target).unwrap().footprint_ids().next().unwrap();
-
-        let rect_land = |size_nm| LayerFeature::Shape {
-            land: OffsetLand {
-                geometry: LandGeometry { width_nm: size_nm, height_nm: size_nm, rotation: 0, shape: PadShape::Rectangle, corner_radius_nm: 0 },
-                offset: Point { x_nm: 0, y_nm: 0 },
-            },
-        };
-
-        // Pad 1: SMD with a 10 mm default land completely replaced by a 0.5 mm mounting land.
-        let mut pad1 = session.project().unwrap().board_view(target).unwrap().pad_properties(&fp, "1").unwrap().effective.clone();
-        pad1.width_nm = 10_000_000;
-        pad1.height_nm = 10_000_000;
-        pad1.corner_radius_nm = 0;
-        pad1.shape = PadShape::Rectangle;
-        pad1.pad_stack = Some(Box::new(PadStack {
-            copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: rect_land(500_000) }],
-            ..PadStack::default()
-        }));
-        session.apply(SET_PAD_PROPERTIES, &json!({"footprint":fp,"pad":"1","properties":pad1,"expected_revision":session.revision()})).unwrap();
-
-        // Pad 2: Through-hole with a 4 mm default land inherited on Bottom and a 0.5 mm Top override.
-        let mut pad2 = session.project().unwrap().board_view(target).unwrap().pad_properties(&fp, "2").unwrap().effective.clone();
-        pad2.copper = CopperBinding::AllCopper;
-        pad2.drill_nm = Some(300_000);
-        pad2.width_nm = 4_000_000;
-        pad2.height_nm = 4_000_000;
-        pad2.corner_radius_nm = 0;
-        pad2.shape = PadShape::Rectangle;
-        pad2.pad_stack = Some(Box::new(PadStack {
-            copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: rect_land(500_000) }],
-            ..PadStack::default()
-        }));
-        session.apply(SET_PAD_PROPERTIES, &json!({"footprint":fp,"pad":"2","properties":pad2,"expected_revision":session.revision()})).unwrap();
 
         let board = session.project().unwrap().board_view(target).unwrap();
         let camera = crate::canvas_camera::Camera::board();
@@ -916,6 +923,7 @@ mod tests {
         );
 
         // Omitting mounting copper on the SMD pad falls back to pad.center (not the 10 mm default).
+        let mut pad1 = board.pad_properties(&fp, "1").unwrap().effective.clone();
         pad1.pad_stack = Some(Box::new(PadStack {
             copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: LayerFeature::Omitted }],
             mounting_mask: Some(rect_land(500_000)),
