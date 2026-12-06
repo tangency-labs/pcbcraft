@@ -916,8 +916,9 @@ impl Session {
         if preview.can_merge {
             // Run the same candidate construction and non-publishing preparation that Apply runs,
             // so can_merge promises only what Apply will accept and publish.
-            let prepared =
-                self.build_merge_candidate(project, &preview).and_then(|(next, relocated)| self.prepare_change_with_relocated_anchors(next, &relocated));
+            let prepared = self
+                .build_merge_candidate(project, &preview)
+                .and_then(|(next, relocated)| self.prepare_change_with_relocated_anchors(next, &relocated));
             match prepared {
                 Ok(prepared) => {
                     let new_parent_index = if preview.child_index < preview.parent_index { preview.parent_index - 1 } else { preview.parent_index };
