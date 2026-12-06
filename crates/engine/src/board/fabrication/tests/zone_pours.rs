@@ -583,25 +583,82 @@ fn pours_are_conductor_regions_named_like_their_pads() {
     assert!(pour_nets.contains("ACCEPTED") && pour_nets.len() == 2, "{pour_nets:?}");
 }
 
-/// A foreign track whose clearance leaves a 500 nm copper strip beside another one: the facing
-/// edges could touch under the ±0.5 µm perturbation of Gerber §4.14.2, so export is refused
-/// with a message naming the zone, and nothing about the fill changes.
-#[test]
-fn pours_that_cannot_be_written_safely_are_refused_naming_the_zone() {
+/// A poured board with a second foreign track on top copper from y = 0 to 10 mm, placed so its
+/// clearance leaves a copper strip `strip_nm` wide beside the clearance of the foreign track
+/// along x = 4 mm. Returns the board, the top copper layer and the strip's left edge (board X).
+fn strip_board(strip_nm: i64) -> (Session, uuid::Uuid, i64) {
     let mut s = notched_board();
     let front = copper_layers(&s)[0];
     let v = view(&s);
     let margin = v.effective_rules().values.clearance_nm + crate::board::fill::CLEARANCE_RESERVE_NM;
     let width = v.tracks()[0].width_nm;
-    // Beside the foreign track along x = 4 mm.
-    let x = 4 * MM + width + 2 * margin + 500;
+    let x = 4 * MM + width + 2 * margin + strip_nm;
     route(&mut s, front, &[at(x, 0), at(x, 10 * MM)]).unwrap();
     add_pours(&mut s, Connection::Solid, true);
-    let error = s.export_fabrication(&json!({})).unwrap_err();
-    let layer = view(&s).layers().into_iter().find(|layer| layer.id == front).unwrap().name;
-    for part in ["ACCEPTED", layer.as_str(), "1 µm"] {
-        assert!(format!("{error:?}").contains(part), "{error:?} names {part:?}");
+    (s, front, 4 * MM + width / 2 + margin)
+}
+
+/// The zone fill findings of a design check at the authored rules.
+fn fabrication_findings(s: &Session) -> Vec<crate::board::drc::Violation> {
+    let v = view(s);
+    v.check_design(v.effective_rules().values).violations.into_iter().filter(|f| f.kind == crate::board::drc::Kind::ZoneFabrication).collect()
+}
+
+/// #855: a 500 nm strip of pour between two foreign clearances passed DRC with no finding, yet
+/// export refused it. The design check now applies export's conversion and reports the strip
+/// on the zone, at the strip; a strip well over the §4.14.2 tolerance passes both.
+#[test]
+fn the_design_check_reports_a_pour_export_would_refuse() {
+    let (s, front, edge) = strip_board(500);
+    let findings = fabrication_findings(&s);
+    assert_eq!(findings.len(), 1, "{findings:#?}");
+    let zone = view(&s).zones().iter().find(|zone| zone.layer == front && zone.options.priority == 0).unwrap().id;
+    assert_eq!(findings[0].items, [zone.to_string()]);
+    let at = findings[0].at;
+    assert!((at.x_nm - edge).abs() < 10_000 && (-100_000..=10_100_000).contains(&at.y_nm), "{at:?} is not at the strip by x = {edge}");
+    assert!(findings[0].message.contains("1 µm") && findings[0].message.contains(" mm: "), "{}", findings[0].message);
+    assert!(s.export_fabrication(&json!({})).is_err());
+
+    // Both the native checker and the browser worker must use the same captured fill.
+    for browser_worker in [false, true] {
+        let mut job = s.design_check_job(&json!({})).unwrap();
+        if browser_worker {
+            let request = job.browser_zone_request().unwrap().unwrap();
+            let response = crate::board::fill::worker::execute(&request);
+            job.accept_browser_zones(&response).unwrap();
+        }
+        while !job.step(256) {}
+        let actual: Vec<_> =
+            job.take_report().unwrap().violations.into_iter().filter(|finding| finding.kind == crate::board::drc::Kind::ZoneFabrication).collect();
+        assert_eq!(json!(actual), json!(findings), "browser_worker={browser_worker}");
     }
+
+    let (wide, ..) = strip_board(50_000);
+    assert!(fabrication_findings(&wide).is_empty());
+    assert!(wide.export_fabrication(&json!({})).is_ok());
+}
+
+/// A foreign track whose clearance leaves a 500 nm copper strip beside another one: the facing
+/// edges could touch under the ±0.5 µm perturbation of Gerber §4.14.2, so export is refused
+/// with a message naming the zone, its net and layer, the rule and the board location the
+/// design check also reports, and nothing about the fill changes.
+#[test]
+fn pours_that_cannot_be_written_safely_are_refused_naming_the_zone() {
+    let (s, front, _) = strip_board(500);
+    let (revision, snapshot) = (s.revision(), s.snapshot().unwrap());
+    let error = s.export_fabrication(&json!({})).unwrap_err().to_string();
+    let v = view(&s);
+    let layer = v.layers().into_iter().find(|layer| layer.id == front).unwrap().name;
+    let zone = v.zones().iter().find(|zone| zone.layer == front && zone.options.priority == 0).unwrap().id.to_string();
+    let findings = fabrication_findings(&s);
+    let finding = &findings[0];
+    let location = finding.message.split(" at ").nth(1).and_then(|rest| rest.split(": ").next()).unwrap();
+    let place = format!("at {location} in board coordinates");
+    for part in ["ACCEPTED", layer.as_str(), zone.as_str(), "1 µm", place.as_str()] {
+        assert!(error.contains(part), "{error} names {part:?}");
+    }
+    assert_eq!(s.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
 }
 
 /// Zone outlines can span a board cut-out while the exported copper leaves it clear.
@@ -721,6 +778,7 @@ fn pours_leave_drills_and_other_layers_unchanged() {
 /// SHA-256 of every output of `plain_board()` exported by upstream main af0c6376, before pours,
 /// updated for #613: silkscreen strokes are written as continuous polylines. That drops repeated
 /// moves from `Silkscreen_Top.gbr` but draws the same 261 strokes with the same apertures.
+/// The baseline files declare generator version 0.1.0.
 const MAIN_PLAIN_BOARD_SHA256: &str = "40104b0884b2824f419b97a57d4a20b23db7478e8d4d68657f2012a04eb7e63b";
 
 /// The standard routed fixture with its rectangular outline and no zones or tracks.
@@ -730,14 +788,19 @@ fn plain_board() -> Session {
     s
 }
 
-/// A board without zones exports byte for byte as upstream main did.
+/// A board without zones exports the same names and bytes after normalizing the generator version.
 #[test]
 fn boards_without_zones_export_exactly_as_before() {
+    let version = env!("CARGO_PKG_VERSION");
+    let gerber_version = format!("%TF.GenerationSoftware,PCBcraft,PCBcraft,{version}*%\n");
+    let drill_version = format!("; #@! TF.GenerationSoftware,PCBcraft,PCBcraft,{version}\n");
     let mut hasher = Sha256::new();
     for output in view(&plain_board()).fabrication_outputs().unwrap() {
+        let contents = output.contents.replacen(&gerber_version, "%TF.GenerationSoftware,PCBcraft,PCBcraft,0.1.0*%\n", 1);
+        let contents = contents.replacen(&drill_version, "; #@! TF.GenerationSoftware,PCBcraft,PCBcraft,0.1.0\n", 1);
         hasher.update(output.name.as_bytes());
         hasher.update([0]);
-        hasher.update(output.contents.as_bytes());
+        hasher.update(contents.as_bytes());
         hasher.update([0]);
     }
     assert_eq!(format!("{:x}", hasher.finalize()), MAIN_PLAIN_BOARD_SHA256);

@@ -30,7 +30,10 @@
 //! [`Stats::deviation_nm`] reports the largest bound of one export.
 
 use super::{ApertureFunction, DELETE_APERTURE_FUNCTION, Gerber, object_attributes::RoutedNets};
-use crate::board::{fill::ProblemKind, origin::Frame, view::BoardView};
+use crate::{
+    board::{fill::ProblemKind, origin::Frame, view::BoardView},
+    schematic::Point,
+};
 use pcbcraft_geometry::planar::{Boundary, Edge, Operation, Regions};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -83,6 +86,104 @@ pub(super) struct Stats {
     pub(super) arcs: usize,
     /// Cut-in pairs joining holes to their contour.
     pub(super) cut_ins: usize,
+    /// Where, in output nanometres, a short arc written as lines strays furthest from the fill.
+    pub(super) deviation_at: Option<[f64; 2]>,
+}
+
+impl Stats {
+    /// Record the deviation bound of lines written for a short arc starting at `at`, and where
+    /// it lies when it is the largest so far.
+    fn deviate(&mut self, nm: f64, at: [f64; 2]) {
+        if nm > self.deviation_nm {
+            self.deviation_nm = nm;
+            self.deviation_at = Some(at);
+        }
+    }
+}
+
+/// Why a contour cannot be written, with a point of the offending feature in output
+/// nanometres when the check that failed knows one.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Refusal {
+    pub(super) reason: String,
+    pub(super) at: Option<[f64; 2]>,
+}
+
+impl Refusal {
+    /// A refusal located at the output point `at`.
+    fn at(reason: impl Into<String>, at: [f64; 2]) -> Self {
+        Self { reason: reason.into(), at: Some(at) }
+    }
+}
+
+impl From<String> for Refusal {
+    fn from(reason: String) -> Self {
+        Self { reason, at: None }
+    }
+}
+
+impl From<&str> for Refusal {
+    fn from(reason: &str) -> Self {
+        reason.to_owned().into()
+    }
+}
+
+impl From<Refusal> for String {
+    fn from(refusal: Refusal) -> Self {
+        refusal.reason
+    }
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+/// Why one filled island cannot be written as Gerber regions, and a board point (integer
+/// nanometres, Y down) of the offending feature. Export and the design check both produce it
+/// from [`check_island`], so they apply one rule.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PourRefusal {
+    /// Which written-contour rule failed, as a sentence.
+    pub(crate) reason: String,
+    /// Where the failed check found the feature, or the middle of the island's bounds when
+    /// the check has no point, such as a kernel error.
+    pub(crate) at: Point,
+}
+
+impl PourRefusal {
+    /// The location for messages: board coordinates in millimetres to 0.1 µm.
+    pub(crate) fn location(&self) -> String {
+        format!("({}, {}) mm", super::mm(self.at.x_nm, 4), super::mm(self.at.y_nm, 4))
+    }
+}
+
+/// The board point nearest an analytic board point, saturating at the coordinate range.
+fn board_point([x, y]: [f64; 2]) -> Point {
+    Point { x_nm: x.round() as i64, y_nm: y.round() as i64 }
+}
+
+/// The middle of a region's bounds in board nanometres, or board zero for an empty region.
+fn middle(region: &Regions) -> [f64; 2] {
+    region.bounds_nm().map_or([0.; 2], |[x0, y0, x1, y1]| [(x0 + x1) / 2., (y0 + y1) / 2.])
+}
+
+/// Convert one filled island into one contour for each of its regions, exactly as
+/// [`Pours::new`] writes it. A refusal is located where the failed check found the feature,
+/// expressed in board coordinates, or at the middle of the island when it has no point.
+fn island_contours(region: &Regions, frame: Frame, stats: &mut Stats) -> Result<Vec<Vec<Segment>>, PourRefusal> {
+    let refuse =
+        |reason: String, at: Option<[f64; 2]>| PourRefusal { reason, at: board_point(at.map_or_else(|| middle(region), |at| frame.to_board_nm(at))) };
+    let boundaries = region.boundaries().map_err(|error| refuse(error.to_string(), None))?;
+    boundaries.iter().map(|boundary| contour(boundary, frame, stats).map_err(|refusal| refuse(refusal.reason, refusal.at))).collect()
+}
+
+/// Check that one filled island can be written to a Gerber copper layer in `frame` without
+/// writing anything: the same conversion and refusals as [`Pours::new`], except the board
+/// cut-out check, which the fill's edge inset already covers.
+pub(crate) fn check_island(region: &Regions, frame: Frame) -> Result<(), PourRefusal> {
+    island_contours(region, frame, &mut Stats::default()).map(drop)
 }
 
 /// One analytic boundary piece in output coordinates before rounding: its start and, for an
@@ -111,7 +212,8 @@ impl Pours {
     /// writing anything, when pours were removed, when the fill for the current board is still
     /// pending or failed, or when a zone produced no fill because its net is unavailable: a
     /// stale or missing pour is never exported as if it were current. A zone whose fill cannot be
-    /// written safely is refused with the description `name` gives from its net and layer.
+    /// written safely is refused with the description `name` gives from its net and layer, the
+    /// zone's UUID, the board location (mm) of the offending feature and the rule that failed.
     pub(super) fn new(view: BoardView<'_>, frame: Frame, name: impl Fn(Uuid, Uuid) -> String) -> Result<Self, String> {
         if view.zones().is_empty() {
             return Ok(Self::default());
@@ -139,17 +241,30 @@ impl Pours {
         let cut_outs = cut_outs(view)?;
         let mut pours = Self::default();
         for zone in &fill.zones {
-            let refuse =
-                |reason: String| format!("Cannot write the {} to Gerber: {reason} No fabrication files were generated.", name(zone.net, zone.layer));
+            let refuse = |refusal: PourRefusal| {
+                format!(
+                    "Cannot write the {} (zone {}) to Gerber at {} in board coordinates: {} No fabrication files were generated.",
+                    name(zone.net, zone.layer),
+                    zone.id,
+                    refusal.location(),
+                    refusal.reason
+                )
+            };
             for island in &zone.islands {
-                if !cut_outs.is_empty()
-                    && !island.region.boolean(&cut_outs, Operation::Intersection).map_err(|error| refuse(error.to_string()))?.is_empty()
-                {
-                    return Err(refuse("its fill reaches a board cut-out or comes closer to it than the edge clearance.".into()));
+                if !cut_outs.is_empty() {
+                    let at = |region: &Regions| board_point(middle(region));
+                    let inside = island
+                        .region
+                        .boolean(&cut_outs, Operation::Intersection)
+                        .map_err(|error| refuse(PourRefusal { reason: error.to_string(), at: at(&island.region) }))?;
+                    if !inside.is_empty() {
+                        return Err(refuse(PourRefusal {
+                            reason: "Its fill reaches a board cut-out or comes closer to it than the edge clearance.".into(),
+                            at: at(&inside),
+                        }));
+                    }
                 }
-                let boundaries = island.region.boundaries().map_err(|error| refuse(error.to_string()))?;
-                let contours =
-                    boundaries.iter().map(|boundary| contour(boundary, frame, &mut pours.stats)).collect::<Result<_, _>>().map_err(refuse)?;
+                let contours = island_contours(&island.region, frame, &mut pours.stats).map_err(refuse)?;
                 pours.layers.entry(zone.layer).or_default().push(Pour { net: zone.net, contours });
             }
         }
@@ -159,9 +274,20 @@ impl Pours {
     /// Write this layer's pours, each with the zone net's object attribute.
     pub(super) fn write(&self, gerber: &mut Gerber, layer: Uuid, nets: &RoutedNets) {
         for pour in self.layers.get(&layer).into_iter().flatten() {
-            gerber.object(nets.zone(pour.net), |gerber| region(&mut gerber.body, &pour.contours));
+            gerber.object(nets.zone(pour.net), |gerber| region(&mut gerber.body, &pour.contours, ApertureFunction::Conductor));
         }
     }
+}
+
+/// Reuse the exact, polarity-independent boundary writer for authored pad material.
+pub(super) fn write_material(gerber: &mut Gerber, material: &Regions, function: ApertureFunction) -> Result<(), String> {
+    let mut stats = Stats::default();
+    let boundaries = material.boundaries().map_err(|error| error.to_string())?;
+    for boundary in boundaries {
+        let segments = contour(&boundary, gerber.frame, &mut stats)?;
+        region(&mut gerber.body, &[segments], function);
+    }
+    Ok(())
 }
 
 /// Grow the voids of the shared board material by the effective edge clearance.
@@ -194,7 +320,7 @@ fn distance(a: [f64; 2], b: [f64; 2]) -> f64 {
 /// every hole clockwise and joined to it by a cut-in. Returns why when a loop collapses at the
 /// output resolution, a hole cannot be joined or the written boundary would lie more than
 /// [`MAX_DEVIATION_NM`] from the fill.
-pub(super) fn contour(boundary: &Boundary, frame: Frame, stats: &mut Stats) -> Result<Vec<Segment>, String> {
+pub(super) fn contour(boundary: &Boundary, frame: Frame, stats: &mut Stats) -> Result<Vec<Segment>, Refusal> {
     let mut own = Stats::default();
     let outer = oriented(written(&pieces(&boundary.outer, frame), &mut own)?, true)?;
     let holes = boundary.holes.iter().map(|hole| oriented(written(&pieces(hole, frame), &mut own)?, false)).collect::<Result<Vec<_>, _>>()?;
@@ -240,16 +366,17 @@ fn pieces(edges: &[Edge], frame: Frame) -> Vec<Piece> {
 
 /// Round one loop. Pieces whose end points round together are dropped, and each remaining arc
 /// gets its written centre. Refuse collapsed loops and loops that touch themselves after rounding.
-fn written(pieces: &[Piece], stats: &mut Stats) -> Result<Vec<Segment>, String> {
+fn written(pieces: &[Piece], stats: &mut Stats) -> Result<Vec<Segment>, Refusal> {
     let starts: Vec<_> = pieces.iter().map(|piece| vertex(piece.start)).collect();
     let n = pieces.len();
     let kept: Vec<_> = (0..n).filter(|&i| starts[i] != starts[(i + 1) % n]).collect();
     if kept.len() < 2 {
-        return Err("A copper zone island is too small to write at the 1 nm Gerber resolution.".into());
+        let reason = "A copper zone island is too small to write at the 1 nm Gerber resolution.";
+        return Err(Refusal { reason: reason.into(), at: pieces.first().map(|piece| piece.start) });
     }
     let mut vertices = BTreeSet::new();
-    if kept.iter().any(|&i| !vertices.insert(starts[i])) {
-        return Err("A copper zone boundary touches itself at the 1 nm Gerber resolution.".into());
+    if let Some(&i) = kept.iter().find(|&&i| !vertices.insert(starts[i])) {
+        return Err(Refusal::at("A copper zone boundary touches itself at the 1 nm Gerber resolution.", float(starts[i])));
     }
     Ok(kept
         .iter()
@@ -313,10 +440,11 @@ fn area(segments: &[Segment]) -> f64 {
 
 /// Orient a written loop counter-clockwise for material or clockwise for a hole, so a cut-in
 /// keeps the material on one side (§4.10.3). A loop without area is refused.
-fn oriented(segments: Vec<Segment>, material: bool) -> Result<Vec<Segment>, String> {
+fn oriented(segments: Vec<Segment>, material: bool) -> Result<Vec<Segment>, Refusal> {
     let area = area(&segments);
     if area == 0. || !area.is_finite() {
-        return Err("A copper zone contour has no area at the 1 nm Gerber resolution.".into());
+        let reason = "A copper zone contour has no area at the 1 nm Gerber resolution.";
+        return Err(Refusal { reason: reason.into(), at: segments.first().map(|segment| float(segment.start)) });
     }
     if (area > 0.) == material {
         return Ok(segments);
@@ -405,8 +533,8 @@ impl Turn {
 /// too close to its own hole, too close to another edge, a line beyond [`MAX_DEVIATION_NM`], or
 /// lines that enclose no copper;
 /// each candidate keeps its own measurements until it passes. Refuses with the first direction's
-/// reason when none works.
-fn bridge(outer: Vec<Segment>, holes: Vec<Vec<Segment>>, stats: &mut Stats) -> Result<Vec<Segment>, String> {
+/// reason, located in the output frame, when none works.
+fn bridge(outer: Vec<Segment>, holes: Vec<Vec<Segment>>, stats: &mut Stats) -> Result<Vec<Segment>, Refusal> {
     let mut loops = vec![outer];
     loops.extend(holes);
     let turns = if loops.len() == 1 { &Turn::ALL[..1] } else { &Turn::ALL[..] };
@@ -414,17 +542,20 @@ fn bridge(outer: Vec<Segment>, holes: Vec<Vec<Segment>>, stats: &mut Stats) -> R
     for &turn in turns {
         let turned = loops.iter().map(|segments| segments.iter().map(|segment| turn.segment(segment, false)).collect()).collect();
         let mut trial = Stats::default();
-        let candidate = bridge_in(turned, &mut trial).and_then(|contour| {
+        let turned_back = |refusal: Refusal| Refusal { at: refusal.at.map(|at| turn.map(at, true)), ..refusal };
+        let candidate = bridge_in(turned, &mut trial).map_err(turned_back).and_then(|contour| {
             let contour = straighten(contour.iter().map(|segment| turn.segment(segment, true)).collect(), &mut trial);
             // Short arcs written as their chords can leave lines that retrace each other.
             if area(&contour) <= 0. {
-                return Err("Once its short arcs are written as lines, the contour encloses no copper.".into());
+                let reason = "Once its short arcs are written as lines, the contour encloses no copper.";
+                return Err(Refusal { reason: reason.into(), at: contour.first().map(|segment| float(segment.start)) });
             }
             if trial.deviation_nm > MAX_DEVIATION_NM {
-                return Err(format!(
+                let reason = format!(
                     "A short arc written as lines would lie {:.0} nm from the fill, more than the {MAX_DEVIATION_NM:.0} nm tolerance.",
                     trial.deviation_nm
-                ));
+                );
+                return Err(Refusal { reason, at: trial.deviation_at });
             }
             Ok(contour)
         });
@@ -471,7 +602,7 @@ fn straighten(contour: Vec<Segment>, stats: &mut Stats) -> Vec<Segment> {
         let line = Segment { shape: Shape::Line, ..segment };
         out.push(line);
         if !clockwise || short_bend(r, half, true) <= FRAC_1_SQRT_2 {
-            stats.deviation_nm = stats.deviation_nm.max(short_bend(r, half, clockwise) + FRAC_1_SQRT_2);
+            stats.deviate(short_bend(r, half, clockwise) + FRAC_1_SQRT_2, a);
             continue;
         }
         let middle = [a[0] + b[0] - 2. * c[0], a[1] + b[1] - 2. * c[1]];
@@ -481,7 +612,7 @@ fn straighten(contour: Vec<Segment>, stats: &mut Stats) -> Vec<Segment> {
         let corner = [(x, y), (x, y + 1), (x + 1, y), (x + 1, y + 1)]
             .into_iter()
             .fold((x, y), |best, candidate| if distance(float(candidate), c) > distance(float(best), c) { candidate } else { best });
-        stats.deviation_nm = stats.deviation_nm.max(distance(float(corner), c) - r + FRAC_1_SQRT_2);
+        stats.deviate(distance(float(corner), c) - r + FRAC_1_SQRT_2, a);
         out.push(Segment { start: corner, exact: float(corner), shape: Shape::Line });
     }
     out
@@ -500,8 +631,9 @@ fn grazes(segment: &Segment, at: Vertex) -> bool {
 /// answered from horizontal bands of segments and the contour is assembled in one pass, so the
 /// work grows with the number of segments, not with holes times segments, for loops spread over
 /// the region. Refuses a cut-in tangent to an arc at either end (§4.10) and a contour with
-/// pieces that do not meet but come within 1 µm of each other (§4.14.2).
-fn bridge_in(loops: Vec<Vec<Segment>>, stats: &mut Stats) -> Result<Vec<Segment>, String> {
+/// pieces that do not meet but come within 1 µm of each other (§4.14.2). Each refusal is located
+/// at the cut-in end or pieces concerned, in the frame of `loops`.
+fn bridge_in(loops: Vec<Vec<Segment>>, stats: &mut Stats) -> Result<Vec<Segment>, Refusal> {
     let entries: Vec<usize> = loops
         .iter()
         .enumerate()
@@ -519,7 +651,7 @@ fn bridge_in(loops: Vec<Vec<Segment>>, stats: &mut Stats) -> Result<Vec<Segment>
     let mut joins: Vec<Vec<Join>> = loops.iter().map(|_| Vec::new()).collect();
     for hole in order {
         let v = loops[hole][entries[hole]].start;
-        let (l, hit) = nearest(&loops, bands.crossing(v.1), v)?;
+        let (l, hit) = nearest(&loops, bands.crossing(v.1), v).map_err(|reason| Refusal::at(reason, float(v)))?;
         let segments = &loops[l];
         let n = segments.len();
         let (segment, h, exact) = match hit {
@@ -531,12 +663,14 @@ fn bridge_in(loops: Vec<Vec<Segment>>, stats: &mut Stats) -> Result<Vec<Segment>
             },
         };
         if h.0 <= v.0 {
-            return Err("A copper zone hole is too close to its boundary to join at the 1 nm Gerber resolution.".into());
+            return Err(Refusal::at("A copper zone hole is too close to its boundary to join at the 1 nm Gerber resolution.", float(v)));
         }
         let (m, entry) = (loops[hole].len(), entries[hole]);
         let at_h = if h == segments[segment].start { vec![segment, (segment + n - 1) % n] } else { vec![segment] };
-        if at_h.into_iter().any(|k| grazes(&segments[k], h)) || [entry, (entry + m - 1) % m].iter().any(|&k| grazes(&loops[hole][k], v)) {
-            return Err("A copper zone hole cannot be joined to its boundary without a cut-in tangent to a circular edge.".into());
+        let grazed_h = at_h.into_iter().any(|k| grazes(&segments[k], h));
+        if grazed_h || [entry, (entry + m - 1) % m].iter().any(|&k| grazes(&loops[hole][k], v)) {
+            let reason = "A copper zone hole cannot be joined to its boundary without a cut-in tangent to a circular edge.";
+            return Err(Refusal::at(reason, float(if grazed_h { h } else { v })));
         }
         let along = distance(float(segments[segment].start), float(h));
         joins[l].push(Join { segment, along, h, exact, hole });
@@ -584,8 +718,9 @@ enum Owner {
 /// loop joins through less than the threshold while turning by at most a right angle, so the
 /// boundary runs on instead of folding back (a corner made of sub-micrometre fill edges, not a
 /// notch or a strip). Candidate pairs come from a sweep over X-sorted bounding boxes, which bound
-/// every quadrant-sized arc, widened by the largest threshold any pair can have.
-fn separated(loops: &[Vec<Segment>], cut_ins: impl Iterator<Item = (Vertex, Vertex, (usize, usize))>) -> Result<(), String> {
+/// every quadrant-sized arc, widened by the largest threshold any pair can have. A refusal is
+/// located at the closest point found between the two pieces, or at the folded corner.
+fn separated(loops: &[Vec<Segment>], cut_ins: impl Iterator<Item = (Vertex, Vertex, (usize, usize))>) -> Result<(), Refusal> {
     let mut parts = Vec::new();
     let mut along = Vec::with_capacity(loops.len());
     for (l, segments) in loops.iter().enumerate() {
@@ -631,12 +766,13 @@ fn separated(loops: &[Vec<Segment>], cut_ins: impl Iterator<Item = (Vertex, Vert
             if boxes[j][1] > boxes[i][3] + reach || boxes[i][1] > boxes[j][3] + reach || meet(&parts[i], &parts[j], &along) {
                 continue;
             }
-            let gap = gap(&parts[i], &parts[j]);
+            let (gap, at) = gap(&parts[i], &parts[j]);
             if gap < MIN_SEPARATION_NM + parts[i].fuzz + parts[j].fuzz {
-                return Err(format!(
+                let reason = format!(
                     "Two of its edges that do not meet are {gap:.0} nm apart. Gerber §4.14.2 lets processing move each coordinate by 0.5 µm and still requires 1 µm between them, so they need {:.0} nm.",
                     MIN_SEPARATION_NM + parts[i].fuzz + parts[j].fuzz
-                ));
+                );
+                return Err(Refusal::at(reason, at));
             }
         }
     }
@@ -648,8 +784,9 @@ fn separated(loops: &[Vec<Segment>], cut_ins: impl Iterator<Item = (Vertex, Vert
 /// allowed perturbation could fold them onto each other, as in a triangle a few hundred
 /// nanometres high. Moving each end by up to √2/2 µm (plus its fuzz) turns a piece of length L
 /// by up to asin(√2 µm / L); after both pieces turn toward each other by that much, the corner
-/// must stay open and keep the far end of the shorter piece 1 µm from the other one.
-fn folds(parts: &[Part]) -> Result<(), String> {
+/// must stay open and keep the far end of the shorter piece 1 µm from the other one. A refusal is
+/// located at the corner.
+fn folds(parts: &[Part]) -> Result<(), Refusal> {
     let n = parts.len();
     if n < 3 {
         return Ok(());
@@ -666,10 +803,11 @@ fn folds(parts: &[Part]) -> Result<(), String> {
         let (lp, lq) = (distance(float(p.a), float(p.b)), distance(float(q.a), float(q.b)));
         let open = corner - turn(p, lp) - turn(q, lq);
         if open <= 0. || lp.min(lq) * open.sin() < 1_000. {
-            return Err(format!(
+            let reason = format!(
                 "Two of its edges meet at a {:.1}° corner. Gerber §4.14.2 lets processing move each coordinate by 0.5 µm, which could fold them onto each other.",
                 corner.to_degrees()
-            ));
+            );
+            return Err(Refusal::at(reason, float(q.a)));
         }
     }
     Ok(())
@@ -769,16 +907,19 @@ fn crossing(p: &Part, q: &Part) -> bool {
     }
 }
 
-/// Shortest distance between two pieces: zero when they cross, otherwise the least of the end
-/// point distances and, for arcs, of the arc points facing the other piece (along the line's
-/// normal, or along the line between the two centres).
-fn gap(p: &Part, q: &Part) -> f64 {
-    if crossing(p, q) {
-        return 0.;
+/// Shortest distance between two pieces and a point of one of them where it is found: zero when
+/// they cross, otherwise the least of the end point distances and, for arcs, of the arc points
+/// facing the other piece (along the line's normal, or along the line between the two centres).
+/// Crossing pieces are located at the candidate point nearest the other piece.
+fn gap(p: &Part, q: &Part) -> (f64, [f64; 2]) {
+    let crossed = crossing(p, q);
+    let mut best = (f64::INFINITY, float(p.a));
+    for (point, other) in [(p.a, q), (p.b, q), (q.a, p), (q.b, p)] {
+        let reach = reach_to(float(point), other);
+        if reach < best.0 {
+            best = (reach, float(point));
+        }
     }
-    let mut best = [reach_to(float(p.a), q), reach_to(float(p.b), q), reach_to(float(q.a), p), reach_to(float(q.b), p)]
-        .into_iter()
-        .fold(f64::INFINITY, f64::min);
     for (arc, other) in [(p, q), (q, p)] {
         let Some((c, r, clockwise)) = arc.arc else { continue };
         let toward = match other.arc {
@@ -792,11 +933,14 @@ fn gap(p: &Part, q: &Part) -> f64 {
         for sign in [-1., 1.] {
             let point = [c[0] + sign * r * toward[0] / length, c[1] + sign * r * toward[1] / length];
             if within(point, c, arc.a, arc.b, clockwise) {
-                best = best.min(reach_to(point, other));
+                let reach = reach_to(point, other);
+                if reach < best.0 {
+                    best = (reach, point);
+                }
             }
         }
     }
-    best
+    if crossed { (0., best.1) } else { best }
 }
 
 /// Walk the loops from the outer one, each from its entry vertex, entering every joined hole
@@ -900,7 +1044,7 @@ impl Bands {
 /// Find the first of `candidates` a horizontal ray from `v` in +X meets, preferring an existing
 /// vertex at the same X. Written segments are straight or within one quadrant of their circle,
 /// so each meets the ray's line at most once (a horizontal line on it is met at its nearer end).
-fn nearest<'a>(loops: &[Vec<Segment>], candidates: impl Iterator<Item = &'a (usize, usize)>, v: Vertex) -> Result<(usize, Hit), String> {
+fn nearest<'a>(loops: &[Vec<Segment>], candidates: impl Iterator<Item = &'a (usize, usize)>, v: Vertex) -> Result<(usize, Hit), &'static str> {
     let mut best: Option<(f64, usize, Hit)> = None;
     let mut offer = |x: f64, l: usize, hit: Hit| {
         if x > v.0 as f64
@@ -932,17 +1076,17 @@ fn nearest<'a>(loops: &[Vec<Segment>], candidates: impl Iterator<Item = &'a (usi
         };
         offer(x.clamp(low, high), l, Hit::Inside(k, x.clamp(low, high)));
     }
-    best.map(|(_, l, hit)| (l, hit)).ok_or_else(|| "A copper zone hole could not be joined to its boundary.".into())
+    best.map(|(_, l, hit)| (l, hit)).ok_or("A copper zone hole could not be joined to its boundary.")
 }
 
 /// Write one island as one region: a contour per region of the island, tagged as conductor
 /// copper (§5.6.10). `G75` precedes the region when it has arcs, because only D01, D02 and G01–G03
 /// may appear inside one (§4.10.2); linear mode is restored before it ends.
-fn region(body: &mut String, contours: &[Vec<Segment>]) {
+fn region(body: &mut String, contours: &[Vec<Segment>], function: ApertureFunction) {
     if contours.iter().flatten().any(|segment| segment.shape != Shape::Line) {
         body.push_str("G75*\n");
     }
-    ApertureFunction::Conductor.set(body);
+    function.set(body);
     body.push_str("G36*\n");
     let mut mode = "G01*";
     for contour in contours {
@@ -1135,7 +1279,7 @@ mod tests {
         let material = Regions::rounded_core(&[[4 * MM, 4 * MM], [5 * MM, 4 * MM], [5 * MM, 5 * MM], [4 * MM, 5 * MM]], 1_500.).unwrap();
         let boundaries = material.boundaries().unwrap();
         let error = contour(&boundaries[0], Frame::BOARD_ZERO, &mut Stats::default()).unwrap_err();
-        assert!(error.contains("100 nm"), "{error}");
+        assert!(error.reason.contains("100 nm"), "{error}");
     }
 
     /// Pieces that do not meet must be 1 + √2 µm apart: processing may move both by √2/2 µm
@@ -1176,7 +1320,7 @@ mod tests {
             let result = contour(&boundaries[0], Frame::BOARD_ZERO, &mut Stats::default());
             assert_eq!(result.is_ok(), ok, "gap {gap}: {:?}", result.err());
             if let Err(error) = result {
-                assert!(error.contains("1 µm"), "{error}");
+                assert!(error.reason.contains("1 µm"), "{error}");
             }
         }
     }
@@ -1196,7 +1340,7 @@ mod tests {
         let material = rect(0, 0, 100, 100).boolean(&notch, Operation::Difference).unwrap();
         let boundaries = material.boundaries().unwrap();
         let error = contour(&boundaries[0], Frame::BOARD_ZERO, &mut Stats::default()).unwrap_err();
-        assert!(error.contains("1 µm"), "{error}");
+        assert!(error.reason.contains("1 µm"), "{error}");
     }
 
     /// The separation sweep reaches every pair the check can refuse: arcs whose end points lie
@@ -1217,7 +1361,7 @@ mod tests {
         };
         let loops = [arc_loop(1, 0), arc_loop(-1, 2 * 100_005 + 2_420)];
         let error = separated(&loops, std::iter::empty()).unwrap_err();
-        assert!(error.contains("1 µm"), "{error}");
+        assert!(error.reason.contains("1 µm"), "{error}");
     }
 
     /// A cap whose short arc becomes its chord would be written as two reversed lines that
@@ -1232,7 +1376,7 @@ mod tests {
             bridge(contour, Vec::new(), &mut stats)
         };
         let error = cap((9_900, 2_000)).unwrap_err();
-        assert!(error.contains("no copper"), "{error}");
+        assert!(error.reason.contains("no copper"), "{error}");
         assert!(cap((0, 10_100)).is_ok());
     }
 
@@ -1245,7 +1389,7 @@ mod tests {
             vec![corners.map(|start| Segment { start, exact: float(start), shape: Shape::Line }).to_vec()]
         };
         let error = separated(&triangle(500), std::iter::empty()).unwrap_err();
-        assert!(error.contains("fold"), "{error}");
+        assert!(error.reason.contains("fold"), "{error}");
         assert!(separated(&triangle(5_000), std::iter::empty()).is_ok());
     }
 
@@ -1264,7 +1408,7 @@ mod tests {
         };
         let loops = |gap: i64| [square(0, 0, 100_000, false), square(10_000, 10_000, 10_000, true), square(20_000 + gap, 20_000 + gap, 10_000, true)];
         let error = separated(&loops(0), std::iter::empty()).unwrap_err();
-        assert!(error.contains("1 µm"), "{error}");
+        assert!(error.reason.contains("1 µm"), "{error}");
         assert!(separated(&loops(3_000), std::iter::empty()).is_ok());
     }
 

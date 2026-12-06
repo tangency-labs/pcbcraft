@@ -175,6 +175,7 @@ impl Session {
             libraries: self.libraries.clone(),
             revision: self.revision,
             history_root_revision: self.history_root_revision,
+            relation_stage: crate::board::relations::RelationStage::Raw,
             ..Self::default()
         };
         let mut symbol_params = params.clone();
@@ -187,6 +188,9 @@ impl Session {
         // Reuse the project's accepted attribution for an otherwise identical legacy pinned symbol.
         let symbol =
             candidate.components.get(&id).ok_or_else(|| CommandError::InvalidParams("Part instance disappeared.".into()))?.definition.clone();
+        for footprint in selection.resolved.footprints.values() {
+            self.libraries.pin_reference_images(&mut candidate, footprint).map_err(CommandError::InvalidParams)?;
+        }
         Arc::make_mut(&mut selection.resolved).symbol = Some(symbol);
         Arc::make_mut(&mut candidate.components).get_mut(&id).ok_or_else(|| CommandError::InvalidParams("Unknown new part.".into()))?.part =
             Some(selection);
@@ -266,6 +270,7 @@ impl Session {
             libraries: self.libraries.clone(),
             revision: self.revision,
             history_root_revision: self.history_root_revision,
+            relation_stage: crate::board::relations::RelationStage::Raw,
             ..Self::default()
         };
         transaction.assign_selected_package(id)?;

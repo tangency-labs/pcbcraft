@@ -145,8 +145,10 @@ preferred width from 240 through 65535 logical points, clamped to the current
 viewport during rendering. Browser width and project contents are unaffected.
 
 **Item › Delete part** removes the selected generic/orderable identity's revisions
-from a writable external folder, after review and dependency checks. When it
-is disabled, its tooltip names the reason. **Delete
+from a writable external folder, after review and dependency checks.
+**Item › Delete symbol** does the same for a selected symbol; parts in loaded
+libraries that use it block removal (#707). When either tool is disabled, its
+tooltip names the reason. **Delete
 library** remains a separate source action. See the [source guide](native-library-sources.md)
 for trash recovery and platform limits.
 

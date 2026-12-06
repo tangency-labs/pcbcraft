@@ -5,9 +5,21 @@
 `pcb.export_fabrication` generates the addressed board's fabrication files without
 editing it; `execute` returns `fabrication.files`, each with a `name` and text `contents`,
 and `fabrication.origin`, the placement origin used for coordinates in the generated
-files. The default set contains Gerber X2 copper per layer, mask, paste and silkscreen for both sides, and the
+files. An export whose configuration gives no `origin` uses the board's saved
+placement origin, or board zero when none is saved, with Y up. Board coordinates
+grow downward, so with no saved origin a board drawn at positive y has negative Y
+in the output. To measure such exports from the outline's lower-left corner, which
+gives the board nonnegative coordinates, set
+[`pcb.set_placement_origin`](../automation/board-commands.md#placement-origin) with
+`{"kind":"outline_lower_left"}`; no export configuration is needed. A configured
+`origin` always takes precedence for that run. The default set contains Gerber X2 copper per layer, mask, paste and silkscreen for both sides, and the
 outline, plus one Excellon plated drill file. Boards with placed circular non-plated
-holes also get a separate non-plated drill file. Export requires a board setup, a
+holes also get a separate non-plated drill file. When drill files are selected and a
+via has a stated [protection](../pcb/via-protection.md#fabrication-output), the set
+also contains `-Via-Protection.csv`, listing those vias with their IPC-4761 type; the
+mask files write a via's own opening only on the faces its protection leaves
+uncovered. Pad openings and authored mask artwork are written independently and
+can still expose a covered face. Export requires a board setup, a
 resolvable placement origin, and at least one closed Board Outline loop. The Gerber
 profile includes the closed loops and omits open outline paths. Copper zones are
 written from the board's current fill as conductor regions in their layer's copper
