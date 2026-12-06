@@ -54,7 +54,12 @@ fn two_pad_footprint(id: &str, pitch_nm: i64, jumpered: bool) -> Value {
 
 /// Use shared commands to place copies of one two-pad footprint, each with the given pin nets.
 fn fixture(footprint: &Value, names: &[[&str; 2]], setup: bool, accept: bool) -> Session {
-    let manifest = json!({"format": crate::library::LIBRARY_FORMAT, "id": "jumper-fixture", "name": "Wire-jumper fixture", "license": "MIT OR Apache-2.0"});
+    let manifest = json!({
+        "format": crate::library::LIBRARY_FORMAT,
+        "id": "jumper-fixture",
+        "name": "Wire-jumper fixture",
+        "license": "MIT OR Apache-2.0"
+    });
     let id = footprint["id"].as_str().unwrap();
     let documents = json!({"library.json": manifest.to_string(), format!("footprints/{id}.json"): footprint.to_string()});
     let mut s = Session::default();
@@ -70,8 +75,11 @@ fn fixture(footprint: &Value, names: &[[&str; 2]], setup: bool, accept: bool) ->
         let (component, pins) = (symbol.component_id(), symbol.pins());
         for (name, pin) in names.iter().zip(&pins) {
             if !name.is_empty() {
-                s.apply(net_labels::ADD, &json!({"name": name, "style": "global", "x_nm": pin.x_nm, "y_nm": pin.y_nm, "expected_revision": s.revision()}))
-                    .unwrap();
+                s.apply(
+                    net_labels::ADD,
+                    &json!({"name": name, "style": "global", "x_nm": pin.x_nm, "y_nm": pin.y_nm, "expected_revision": s.revision()}),
+                )
+                .unwrap();
             }
         }
         s.apply(

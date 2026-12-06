@@ -714,7 +714,7 @@ impl BoardView<'_> {
     fn check_jumper_nets(
         self,
         baseline: Option<&super::update::Baseline>,
-        graph: Option<&crate::connectivity::Graph>,
+        graph: Option<&crate::Connectivity>,
         short_nets: impl Fn(BTreeMap<usize, Vec<TerminalKey>>) -> Vec<ShortNet>,
         found: &mut Findings,
     ) {
@@ -739,7 +739,7 @@ impl BoardView<'_> {
             components: Vec<super::pad_groups::JumperComponent<'a>>,
         }
         let accepted = baseline.map(super::update::Baseline::terminal_net_index);
-        let mut by_definition = BTreeMap::<(&str, &str, u64), DefinitionJumpers<'_>>::new();
+        let mut by_definition = BTreeMap::<(&str, &str, u32), DefinitionJumpers<'_>>::new();
         for (footprint, definition) in placements {
             let key = (definition.library.as_str(), definition.id.as_str(), definition.revision);
             let indexed = by_definition.entry(key).or_insert_with(|| {

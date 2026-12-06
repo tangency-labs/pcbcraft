@@ -391,7 +391,7 @@ mod tests {
             assert_eq!(finding.nets.len(), 2);
             let fp_id = session.project().unwrap().board_view(target).unwrap().footprints().next().unwrap().id;
             assert_eq!(drc.finding_items(&session, target, index), Some([format!("{fp_id}:1"), format!("{fp_id}:2")].as_slice()));
-            assert!(drc.markers(Some(target)).iter().any(|&(at, kind)| at == finding.at && kind == Kind::JumperNets));
+            assert!(drc.markers(Some(target)).iter().any(|&(at, focused)| at == finding.at && !focused));
         }
     }
 }
