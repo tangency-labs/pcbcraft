@@ -513,8 +513,11 @@ fn visuals(t: Tokens, dark: bool) -> egui::Visuals {
 }
 
 /// Install the shared built-in themes, once per process. Call it before preferences are read, so
-/// a saved theme ID can be found; later calls do nothing.
+/// a saved theme ID can be found; later calls do nothing. The icon set is installed first: the
+/// toolkit checks each built-in theme's icon palette against it on the first read and keeps that
+/// result for the process, so reading the themes before the icons would leave none built in.
 pub fn install_themes() {
+    crate::ribbon_icons::install();
     solidcraft_look::themes::install();
 }
 
