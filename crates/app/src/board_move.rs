@@ -4,7 +4,7 @@ use crate::{
     canvas_camera::pointer_release,
     editor_view::{BoardState, ViewInput},
 };
-use egui::{Context, PointerButton, Ui};
+use egui::{Context, PointerButton, Rect, Ui};
 use pcbcraft_engine::{
     Project,
     board::{
@@ -21,6 +21,29 @@ pub(super) struct State {
     draft: Option<Draft>,
     cancelled: bool,
     pending_drag: Option<DragPickup>,
+    split_pan: Option<SplitPan>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SplitPan {
+    peer: ViewId,
+    last: egui::Pos2,
+    click: Option<(egui::Pos2, f64)>,
+}
+
+impl SplitPan {
+    /// Preserve short taps; on the first real pan sample apply the full move from the press.
+    fn sample(&mut self, pos: egui::Pos2, time: f64, click_dist: f32, click_duration: f64) -> egui::Vec2 {
+        if let Some((origin, started)) = self.click {
+            if pos.distance(origin) <= click_dist && time - started <= click_duration {
+                return egui::Vec2::ZERO;
+            }
+            self.click = None;
+        }
+        let delta = pos - self.last;
+        self.last = pos;
+        delta
+    }
 }
 
 /// The input, snapped press location and selection captured when the drag starts.
@@ -52,12 +75,22 @@ impl State {
     }
     /// Discard preview geometry while preserving selection and the source project.
     pub(super) fn cancel(&mut self) {
+        self.split_pan = None;
         let requested = self.pending_drag.take().is_some();
         self.cancelled |= self.draft.take().is_some() || requested;
     }
     /// Keep the press anchor, input and selection until the group takes over on the next pass.
     pub(super) fn request_drag(&mut self, source: ViewInput, anchor: Point, items: BoardSelection) {
         self.pending_drag = Some(DragPickup { source, anchor, items });
+    }
+    /// Drop a secondary capture when the editor can no longer grant pointer input.
+    pub(super) fn clear_split_pan(&mut self) {
+        self.split_pan = None;
+    }
+
+    /// The captured authority for Primary, including the pickup before the draft is painted.
+    pub(super) fn held_source(&self) -> Option<ViewInput> {
+        self.draft.as_ref().filter(|draft| draft.drag).map(|draft| draft.source).or_else(|| self.pending_drag.as_ref().map(|pickup| pickup.source))
     }
     /// Escape leaves the complete selection intact for another pickup.
     pub(super) fn escape(&mut self) -> bool {
@@ -74,7 +107,116 @@ fn subset(a: &BoardSelection, b: &BoardSelection) -> bool {
         && a.tracks.is_subset(&b.tracks)
         && a.vias.is_subset(&b.vias)
 }
+/// A secondary press on this canvas cancels the group move. A press over another pane or on a
+/// floating card or window above the canvas is not handled here; each press is judged where it landed.
+fn secondary_pressed_here(ui: &Ui, rect: Rect, held_drag: bool) -> bool {
+    let presses: Vec<egui::Pos2> = ui.input(|input| {
+        input
+            .events
+            .iter()
+            // A held drag ends at the first Primary release; later presses belong to idle input.
+            .take_while(|event| !held_drag || !matches!(event, egui::Event::PointerButton { button: PointerButton::Primary, pressed: false, .. }))
+            .filter_map(|event| match event {
+                egui::Event::PointerButton { pos, button: PointerButton::Secondary, pressed: true, .. } => Some(*pos),
+                _ => None,
+            })
+            .collect()
+    });
+    presses.into_iter().any(|pos| {
+        rect.contains(pos) && ui.ctx().layer_id_at(pos).is_none_or(|layer| layer == ui.layer_id() || layer.order == egui::Order::Background)
+    })
+}
 impl PcbApp {
+    /// A held group drag retains edit focus. egui has a single drag response, so a secondary
+    /// pan beginning on a split peer is routed directly to that peer's camera while Primary owns it.
+    pub(super) fn split_group_secondary_pan(&mut self, ctx: &Context) -> Vec<usize> {
+        let owner = self.views.active.id();
+        let source = self.views.active.input(&self.session);
+        let movement = &mut self.views.active.board.movement;
+        let mut pan = movement.split_pan.take();
+        if !self.preferences.navigation.right_drag_pan
+            || source.is_none()
+            || source != movement.held_source()
+            || self.files.busy()
+            || self.project_action_pending()
+        {
+            return Vec::new();
+        }
+        let (time, focused, held, events) = ctx.input(|i| (i.time, i.focused, i.pointer.button_down(PointerButton::Secondary), i.events.clone()));
+        if !focused
+            || events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false) | egui::Event::Key { key: egui::Key::Escape, pressed: true, .. }))
+        {
+            return Vec::new();
+        }
+        let (click_dist, click_duration) = ctx.options(|o| (o.input_options.max_click_dist, o.input_options.max_click_duration));
+        let mut panned_releases = Vec::new();
+        for (index, event) in events.into_iter().enumerate() {
+            match event {
+                egui::Event::PointerButton { pos, button: PointerButton::Secondary, pressed: true, .. } => {
+                    pan = self.split_pan_peer(ctx, owner, pos).map(|peer| SplitPan { peer, last: pos, click: Some((pos, time)) });
+                }
+                egui::Event::PointerMoved(pos) | egui::Event::PointerButton { pos, button: PointerButton::Secondary, pressed: false, .. } => {
+                    if let Some(capture) = &mut pan {
+                        let delta = capture.sample(pos, time, click_dist, click_duration);
+                        if delta != egui::Vec2::ZERO
+                            && let Some(view) = self.views.view_mut(capture.peer)
+                        {
+                            view.camera.pan_by(delta);
+                            ctx.request_repaint();
+                        }
+                        if matches!(event, egui::Event::PointerButton { .. }) {
+                            if capture.click.is_none() {
+                                panned_releases.push(index);
+                            }
+                            pan = None;
+                        }
+                    }
+                }
+                // Earlier peer samples have already been applied. Never pan on later samples
+                // after Primary releases, even when all events arrive in one frame.
+                egui::Event::PointerButton { button: PointerButton::Primary, pressed: false, .. } | egui::Event::PointerGone => {
+                    pan = None;
+                    break;
+                }
+                egui::Event::PointerButton { pressed: true, .. } => return panned_releases,
+                _ => {}
+            }
+        }
+        if held && ctx.input(|i| i.pointer.primary_down()) {
+            self.views.active.board.movement.split_pan = pan;
+        }
+        // Suppress only the release that closed each actual pan, not a later click.
+        panned_releases
+    }
+
+    /// Find an uncovered project canvas in the same host, excluding the drag owner and headers.
+    pub(super) fn split_pan_peer(&self, ctx: &Context, owner: ViewId, pos: egui::Pos2) -> Option<ViewId> {
+        if ctx.layer_id_at(pos).is_some_and(|layer| layer.order != egui::Order::Background) {
+            return None;
+        }
+        let host = self.views.hosts.get(&self.views.host)?;
+        host.rects.iter().find_map(|(id, rect)| {
+            let canvas = Rect::from_min_max(rect.min + egui::vec2(0., pcbcraft_chrome::editor::header_height()), rect.max);
+            (*id != owner
+                && canvas.contains(pos)
+                && self
+                    .views
+                    .view(*id)
+                    .is_some_and(|view| view.input(&self.session).is_some() && !view.canvas_cards.iter().any(|card| card.contains(pos))))
+            .then_some(*id)
+        })
+    }
+
+    /// The shared egui drag response is already owned by Primary, not by Secondary (which
+    /// might even have started off-canvas). Only the explicit peer route may pan with Secondary.
+    pub(super) fn group_pan_navigation(&self) -> crate::preferences::Navigation {
+        let mut navigation = self.preferences.navigation;
+        if self.views.active.board.movement.held_source().is_some() {
+            navigation.right_drag_pan = false;
+        }
+        navigation
+    }
+
     /// Start Move or a held drag for an explicit group before category-specific handlers can consume it.
     /// Cancel if input expires or the selection changes before pickup or while moving.
     pub(super) fn board_move_ready(&mut self, ctx: &Context, id: ViewId, enabled: bool) -> bool {
@@ -166,13 +308,14 @@ impl PcbApp {
         true
     }
     /// Paint disposable geometry from the captured source. A valid click or drag release
-    /// dispatches one revision-checked command. A secondary press discards the preview and owns the release.
+    /// dispatches one revision-checked command. A secondary press on this canvas discards the preview and owns the release.
     pub(super) fn board_move_canvas(&mut self, ui: &mut Ui, id: ViewId, label: &str) {
         let Some(original) = self.session.snapshot() else { return };
+        let navigation = self.group_pan_navigation();
         let Some(view) = self.views.view_mut(id) else { return };
         let rect = ui.available_rect_before_wrap();
         let mut draft = view.board.movement.draft.take();
-        if draft.is_some() && ui.input(|i| i.pointer.button_pressed(PointerButton::Secondary)) {
+        if draft.as_ref().is_some_and(|draft| secondary_pressed_here(ui, rect, draft.drag)) {
             draft = None;
             view.board.movement.cancelled = true;
             view.board.context_menu_allowed = false;
@@ -236,7 +379,7 @@ impl PcbApp {
             &self.board_appearance,
             true,
             true,
-            self.preferences.navigation,
+            navigation,
             self.preferences.grid_opacity(true),
             self.preferences.board_grid_style,
             label,

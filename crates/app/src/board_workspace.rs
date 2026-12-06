@@ -757,6 +757,7 @@ impl PcbApp {
         }
         let highlighted = self.views.board_paint_highlight(id, &self.session);
         let highlighted_net = self.views.net_probe_for(id, &self.session).and_then(|probe| probe.board_membership);
+        let navigation = self.group_pan_navigation();
         let label = if self.views.is_split() { format!("PCB canvas {}", id.0 + 1) } else { "PCB canvas".to_owned() };
         if self.board_move_ready(ui.ctx(), id, enabled)
             && let Some(widget) = self.views.view(id).map(|v| v.widget_id())
@@ -799,7 +800,7 @@ impl PcbApp {
                         &self.board_appearance,
                         owner_enabled,
                         navigation_enabled,
-                        self.preferences.navigation,
+                        navigation,
                         self.preferences.grid_opacity(true),
                         self.preferences.board_grid_style,
                         &label,

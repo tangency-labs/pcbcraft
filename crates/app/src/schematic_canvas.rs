@@ -847,7 +847,8 @@ pub(crate) fn show(
 
     if tool.is_none() && (input_enabled || response.context_menu_opened()) {
         // A right-click names its symbol this frame; afterwards the menu follows the selection.
-        let pressed = response.secondary_clicked().then(|| response.interact_pointer_pos()).flatten();
+        let routed = input_enabled.then(|| crate::editor_workspace::routed_secondary(ui, rect)).flatten();
+        let pressed = routed.or_else(|| response.secondary_clicked().then(|| response.interact_pointer_pos()).flatten());
         let choices_key = response.id.with("symbol_choices");
         if let Some(pointer) = pressed {
             let hits = if filters.symbols {
@@ -959,7 +960,7 @@ pub(crate) fn show(
             (_, Some(leg)) => format!("canvas_menu:{}:schematic:wire:{}:{}", view_id.0, leg.wire, leg.leg),
             _ => format!("canvas_menu:{}:schematic", view_id.0),
         };
-        let picked = menu::named_context(&response, scope.clone(), |ui| {
+        let picked = menu::named_context_with_click(&response, scope.clone(), routed, |ui| {
             if let Some((_, _, target, marked)) = &pin {
                 if (!marked || !group)
                     && MenuItem::new(if *marked { "Delete" } else { "Mark no connect" }).shortcut(if *marked { "Del" } else { "Q" }).show(ui)

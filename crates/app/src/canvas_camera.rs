@@ -780,6 +780,16 @@ impl Camera {
         self.wheel_zoom = (target != self.zoom).then_some(WheelZoom { from: self.zoom, target, elapsed: 0.0, anchor, navigation });
     }
 
+    /// Pan a split peer while another canvas retains the primary drag response.
+    /// Cancels pending fit and centering requests so explicit panning supersedes them.
+    pub(super) fn pan_by(&mut self, delta: Vec2) {
+        self.cancel_zoom();
+        self.center_requested = None;
+        self.fit_requested = None;
+        let limit = Vec2::splat((MAX_CENTER_NM + MAX_PIN_OFFSET_NM) as f32 / GRID_NM as f32 * self.unit_step());
+        self.offset = (self.offset + delta).clamp(-limit, limit);
+    }
+
     /// Advance a finite, eased transition in logarithmic scale. Return whether another frame
     /// is needed, and land exactly on the target rather than leaving an endless animation tail.
     fn advance_zoom(&mut self, dt: f32) -> bool {

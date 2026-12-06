@@ -3452,7 +3452,7 @@ impl PcbApp {
         let main = self.views.host == self.views.main;
         self.editor_window_focus(&ctx);
         self.views.sync(&self.session);
-        self.editor_pointer_focus(&ctx);
+        let focus_after_drop = self.editor_pointer_focus(&ctx);
         self.sync_library_focus();
         self.pending_clipboard_response(&ctx);
         // Manufacturing and the 3D render return before `shortcuts`, but their ribbon shows Ctrl+K.
@@ -3519,7 +3519,7 @@ impl PcbApp {
                 }
                 self.status(ui);
                 let workspace = ui.available_rect_before_wrap();
-                self.editor_workspace(ui, workspace);
+                self.editor_workspace_with_click(ui, workspace, focus_after_drop);
                 self.paint_ribbon_background(ribbon);
                 Some(workspace)
             };
