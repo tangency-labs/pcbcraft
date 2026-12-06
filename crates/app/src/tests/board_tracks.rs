@@ -2959,6 +2959,9 @@ fn modify_menu_tidies_reference_text_in_one_undo_step() {
     assert_eq!(h.state().message, None);
     let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     // Drive the ribbon as a live client does: discover named targets, then send named input.
+    // Named targets exist only for controls drawn on screen, so leave room for every Layout group.
+    h.set_size(egui::vec2(2000., 1000.));
+    h.run();
     let ctx = h.ctx.clone();
     h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
     h.state_mut().automation.observing = true;
@@ -2998,7 +3001,8 @@ fn modify_menu_tidies_reference_text_in_one_undo_step() {
         let targets = command(h, "ui.handles", json!({"window":0,"prefix":"toolbar:Modify:"}));
         targets["handles"].as_array().unwrap().iter().find(|target| target["name"] == handle).map(|target| target["enabled"] == true)
     };
-    assert_eq!(enabled(&mut h, MENU), Some(true));
+    let published = command(&mut h, "ui.handles", json!({"window":0,"prefix":"toolbar:"}));
+    assert_eq!(enabled(&mut h, MENU), Some(true), "{published}");
     input(&mut h, "ui.click", json!({"window":0,"target":{"handle":MENU}}));
     assert_eq!(enabled(&mut h, TIDY), Some(false), "tidying needs a selected footprint");
     input(&mut h, "ui.key", json!({"window":0,"key":"Escape"}));
