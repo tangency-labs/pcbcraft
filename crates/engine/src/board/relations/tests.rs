@@ -1752,7 +1752,8 @@ fn a_net_eco_local_split_short_and_disconnected_control() {
 }
 
 /// Compare the complete retained v1 base and require the only changes to existing engine
-/// contracts to be optional ECO and dry-run inputs. The fixture is the exact main snapshot at `076617f63e8d`.
+/// contracts to be optional ECO and dry-run inputs and the ignored inspection-only arc record
+/// fields. The fixture is the exact main snapshot at `076617f63e8d`.
 #[test]
 fn a_eco_compat_exact_base_command_contracts() {
     use sha2::{Digest, Sha256};
@@ -1789,6 +1790,15 @@ fn a_eco_compat_exact_base_command_contracts() {
             }
             crate::board::transform::ALIGN_FOOTPRINTS | crate::SET_FOOTPRINT_TRANSFORM => {
                 assert!(props.remove("dry_run").is_some());
+            }
+            board::arc::SET_ARCS => {
+                // Inspection-only arc fields are accepted and ignored on replacement (#925). The
+                // list is spelled out so a new field in the implementation still shows as drift,
+                // and each must stay unconstrained so a copied row (`net_id: null`) is accepted.
+                let item = props["arcs"]["items"]["properties"].as_object_mut().unwrap();
+                for field in ["net", "net_id", "net_status", "connected_to_pad", "geometry_error"] {
+                    assert_eq!(item.remove(field), Some(json!({})), "{field}");
+                }
             }
             _ => {}
         }
