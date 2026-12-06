@@ -287,7 +287,7 @@ fn compute_chamfer_points(points: &[Point], selected: &[usize], size_nm: i64) ->
 }
 
 /// Validate and compute an outline corner edit plan against `view` without mutating any project.
-pub fn plan_outline_corners(
+pub(crate) fn plan_outline_corners(
     project: &Project,
     view: BoardView<'_>,
     drawing_id: Uuid,

@@ -175,13 +175,12 @@ fn chamfer_cutout_corner_updates_cutout_and_downstream() {
     assert_eq!(drawing_points(&s, outer), outer_before);
     assert_eq!(drawing_points(&s, cutout), vec![pt(10, 10), pt(18, 10), pt(20, 12), pt(20, 20), pt(10, 20)]);
 
-    let view = s.project().unwrap().boards().next().unwrap();
-    assert_eq!(view.profile_drawings().unwrap().len(), 2);
+    assert_eq!(s.project().unwrap().boards().next().unwrap().profile_drawings().unwrap().len(), 2);
     let drc_report = s.execute(CHECK_DESIGN, &json!({})).unwrap();
     assert_eq!(drc_report["design_check"]["counts"]["no_outline"], 0);
 
     // Fabrication Gerber profile sees 4 outer segments + 5 chamfered cutout segments = 9 strokes.
-    let outputs = view.fabrication_outputs().unwrap();
+    let outputs = s.project().unwrap().boards().next().unwrap().fabrication_outputs().unwrap();
     let outline_gbr = outputs.iter().find(|o| o.name.ends_with("-Outline.gbr")).unwrap();
     let draw_ops = outline_gbr.contents.lines().filter(|line| line.ends_with("D01*")).count();
     assert_eq!(draw_ops, 9, "expected 4 outer + 5 cutout segments in -Outline.gbr:\n{}", outline_gbr.contents);
@@ -349,7 +348,7 @@ fn downstream_drc_closure_edge_clearance_and_gerber_profile_see_chamfer() {
 
     // Before chamfer: closed outline, zero edge-clearance / outside-board findings.
     let before_report = s.project().unwrap().boards().next().unwrap().check_design(drc::Rules::default());
-    assert!(before_report.findings.iter().all(|f| !matches!(f.kind, drc::Kind::NoOutline | drc::Kind::EdgeClearance | drc::Kind::OutsideBoard)));
+    assert!(before_report.violations.iter().all(|f| !matches!(f.kind, drc::Kind::NoOutline | drc::Kind::EdgeClearance | drc::Kind::OutsideBoard)));
 
     // Chamfer corner 0 by 5 mm: diagonal cut runs from (0, 5) to (5, 0), cutting across x+y = 5 mm,
     // which puts the track at (1, 1)..(2, 1) outside the chamfered board!
@@ -366,9 +365,9 @@ fn downstream_drc_closure_edge_clearance_and_gerber_profile_see_chamfer() {
     .unwrap();
 
     let after_report = s.project().unwrap().boards().next().unwrap().check_design(drc::Rules::default());
-    assert!(after_report.findings.iter().all(|f| f.kind != drc::Kind::NoOutline), "chamfered outline remains closed");
+    assert!(after_report.violations.iter().all(|f| f.kind != drc::Kind::NoOutline), "chamfered outline remains closed");
     assert!(
-        after_report.findings.iter().any(|f| matches!(f.kind, drc::Kind::OutsideBoard | drc::Kind::EdgeClearance)),
+        after_report.violations.iter().any(|f| matches!(f.kind, drc::Kind::OutsideBoard | drc::Kind::EdgeClearance)),
         "DRC must see the chamfered diagonal edge: {after_report:#?}"
     );
 

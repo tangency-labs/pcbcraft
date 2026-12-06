@@ -38,7 +38,7 @@ both PCB Layout and the 3D viewer for that layer.
 | --- | --- | --- |
 | Set up | Copper count, stackup and materials, silkscreen settings | Layout › Board › Board setup |
 | Place | Assign packages, place, move (M or drag), rotate (R), flip to the bottom side (F), exact X/Y/rotation/side in Properties, align and distribute | Layout › Place / Modify, Properties |
-| Draw | Active-layer lines and rectangle outlines: conductive copper segments or non-copper graphics with physical strokes; Board Outline vertex, segment and whole-shape edits | Draw |
+| Draw | Active-layer lines and rectangle outlines: conductive copper segments or non-copper graphics with physical strokes; Board Outline vertex, segment, whole-shape and corner chamfer edits | Draw |
 | Route | Tracks with an explicit width and clearance-aware 45° walkaround. Stable snapping to pads, track ends and vias. Through vias with V or PgUp/PgDn mid-route, plus standalone vias | Layout › Route |
 | Modify | Click, box and U (connected) selection. Selection filters for tracks and vias. M and selection moves, held track drags and D with the [active router policy](pcb/route-planning.md#track-shove), width and via size in Properties, per-track/via locks, Delete | Layout › Modify, Properties |
 | Inspect | Net highlight (`), ruler (Ctrl+Shift+M), DRC with canvas markers, [DC voltage drop](pcb/voltage-drop.md#check-a-routed-net-in-pcb-layout) for a selected track's network, board summary when nothing is selected | Analyze, Properties |
@@ -54,7 +54,15 @@ directly.
 For closed Board Outline graphics, select an edge, then drag the edge to move
 that side parallel to itself. Drag inside the selected outline to move the whole
 shape or drag a corner to reshape it. Right-click a selected edge or corner to
-add or remove a vertex. The [zone editing guide](pcb/copper-zone-outlines.md#drawing-and-editing)
+add or remove a vertex, or choose **Chamfer corner…** / **Chamfer all corners…**.
+You can also chamfer selected corners or the whole outline from **Draw → Corners →
+Chamfer** or **Properties → Chamfer corners…**. Enter the chamfer distance in the
+board's display units (remembered for the next use), review the live preview on
+the canvas and in the dialog, and apply the chamfer as one undo step. The command
+refuses without changing the board—and names the offending corner—when the
+distance does not fit an adjoining edge, two chamfers on one edge would overlap,
+a selected corner is not between two straight edges, or the outline is not a
+closed chain. The [zone editing guide](pcb/copper-zone-outlines.md#drawing-and-editing)
 describes the shared axis alignment and vertex controls.
 
 Copper connectivity is derived from overlap on shared layers. Track edits and

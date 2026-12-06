@@ -433,3 +433,26 @@ that layer. A footprint's `copper_bounds` is the union of its pads' boxes.
 Net names are the snapshot-local connectivity labels that project inspection
 reports. Like the other copper reads, the command refuses a board with active
 teardrops with `unavailable` before listing anything.
+
+## Outline corners
+
+`pcb.edit_outline_corners` modifies corners of a closed board outline drawing
+(outer contour, inner cut-out, or other closed non-text polyline drawing) using
+ordinary straight segments with no file-format change. It takes `drawing` (UUID),
+`style` (`"chamfer"`), `size_nm` (positive integer nanometres), and
+`expected_revision`, plus optional `board` (UUID), `corners` (array of 0-based
+vertex indices; omit to target every straight corner of the closed outline), and
+`dry_run` (`true` previews the edit without changing project data, revision, or
+undo history).
+
+Both `dry_run: true` and applied edits return `revision` and `outline_corners`
+(`drawing`, `style`, `size_nm`, `corners`, `dry_run`, `changed`, `before`,
+`after`), including when `inspect: false` is set. Applied edits commit as one
+undo step and are immediately visible to DRC closure, cut-outs, edge clearance,
+3D board substrate, and Gerber profile export. The command refuses atomically
+and identifies the offending corner when the outline is not a closed chain, a
+selected corner is not between two straight edges, the distance does not fit an
+adjoining edge, two chamfers on the same edge would overlap, the edit would
+self-intersect or collide with another outline contour, or `expected_revision` is
+stale.
+
