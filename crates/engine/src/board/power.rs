@@ -212,7 +212,7 @@ pub(crate) struct CapacityRows {
 /// its intent membership names the same island authority, while a pending update stays
 /// a refusal rather than being quietly overridden by an assignment. Derived targets
 /// have no registered identity and cannot resolve through an assignment.
-fn resolve_net_membership(project: &Project, view: BoardView<'_>, target: &ClassTarget) -> Result<(usize, Option<Uuid>), CommandError> {
+pub(crate) fn resolve_net_membership(project: &Project, view: BoardView<'_>, target: &ClassTarget) -> Result<(usize, Option<Uuid>), CommandError> {
     let (anchor, persistent) = match target {
         ClassTarget::Persistent { project: owner, scope, net } => {
             if *owner != project.id || *scope != project.net_scope() {
@@ -677,7 +677,7 @@ impl Session {
 }
 
 /// Parse one `{footprint, pad}` parameter into its geometry pad name.
-fn pad_name(params: &Value, name: &str) -> Result<String, CommandError> {
+pub(crate) fn pad_name(params: &Value, name: &str) -> Result<String, CommandError> {
     let input = params.get(name).ok_or_else(|| CommandError::InvalidParams(format!("A {name} pad is required.")))?;
     if crate::board::track::pad_address(input).is_none() {
         return Err(CommandError::InvalidParams(format!("The {name} pad needs a footprint and pad number.")));

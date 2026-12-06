@@ -208,6 +208,7 @@ async fn delete_candidate(project: &Project, tracks: &[Uuid], vias: &[Uuid]) -> 
         assembly_profiles: copy_items(&source.assembly_profiles).await,
         tracks: kept_tracks,
         vias: kept_vias,
+        via_protection: source.via_protection,
         arcs: copy_items(&source.arcs).await,
         teardrops: copy_items(&source.teardrops).await,
         definitions: copy_map(&source.definitions).await,

@@ -213,6 +213,9 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             CANCEL_UPDATE | CANCEL_BOARD_SETUP_PREVIEW => continue, // Tested with their corresponding preview.
             PREVIEW_ASSEMBLY_PROFILE => json!({"board":board,"profile":profile,"revision":1,"expected_revision":revision}),
             board::class_rules::ROUTE_RULES => json!({"at":{"x_nm":0,"y_nm":0},"layer":layer}),
+            board::region::INSPECT_REGION => {
+                json!({"bounds":{"min":{"x_nm":-100_000_000,"y_nm":-100_000_000},"max":{"x_nm":100_000_000,"y_nm":100_000_000}},"layer":layer})
+            }
             board::power::TRACK_CAPACITY => {
                 // A read: the derived target resolves identically on both hosts, never by
                 // scope. Here it has no board counterpart; the successful runs are in
@@ -229,6 +232,17 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 // A read with the same derivation story; the source and load pads address
                 // real copper on the fixture's nets.
                 let params = json!({"target":net,"source":{"footprint":"footprint-2","pad":"1"},"loads":[{"target":{"footprint":"footprint-3","pad":"1"},"current":{"value":"1","unit":"A"}}],"temperature_rise":{"value":"10","unit":"K"}});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_ne!(expected.code(), ErrorCode::OutOfScope, "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
+            board::route_length::MEASURE_ROUTES => {
+                // A read with the same derivation story as the power analyses; the
+                // successful runs are in board::route_length::tests.
+                let params = json!({"target":net,"from":{"footprint":"footprint-2","pad":"1"},"to":{"footprint":"footprint-3","pad":"1"}});
                 let expected = control.execute(id, &params).unwrap_err();
                 assert_ne!(expected.code(), ErrorCode::OutOfScope, "{id}: {expected}");
                 for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
