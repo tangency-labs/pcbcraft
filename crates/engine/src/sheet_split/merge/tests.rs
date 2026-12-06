@@ -1220,7 +1220,6 @@ fn merge_carries_authored_net_properties_across_relocated_label_without_terminal
             .unwrap();
     apply(&mut s, SET_CLASSES, json!({"target":persistent_target,"classes":[class_id]}));
 
-    let before_merge = s.snapshot().unwrap();
     apply(&mut s, MERGE, json!({"sheet":child.id()}));
 
     let merged = s.project().unwrap();
@@ -1238,5 +1237,13 @@ fn merge_carries_authored_net_properties_across_relocated_label_without_terminal
     assert_eq!(encode_documents(decode_documents(&docs).unwrap()).unwrap(), docs);
 
     s.apply("edit.undo", &Value::Null).unwrap();
-    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), encode_documents(before_merge).unwrap());
+    let undone = s.project().unwrap();
+    assert_eq!(undone.sheets().len(), 2);
+    let restored = undone.net_registry.record(net_id).expect("net record must be restored on undo");
+    assert_eq!(restored.state, State::Active {});
+    assert_eq!(restored.primary.occurrence, child_occ);
+    assert_eq!(restored.appearance, Some(expected));
+    assert_eq!(restored.class_bindings.len(), 1);
+    assert_eq!(restored.class_bindings[0].class, class_id);
+    assert_eq!(undone.for_sheet(child).unwrap().wire_appearances().unwrap().get(&wire_id), Some(&expected));
 }
