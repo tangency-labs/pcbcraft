@@ -3535,7 +3535,7 @@ fn outside_boundary_touching_polygon_and_analytic_pads_fail_courtyard_enclosure(
     let build = |pad1: RectPad, multi_shape: bool| {
         let mut item = Item::new(Kind::Footprint).unwrap();
         item.objects.insert(1, Primitive::Pad { pad: pad1 });
-        let mut pad2 = land("2", 300_000, (200_000, 200_000), PadShape::Circle, None);
+        let mut pad2 = land("2", 300_000, (400_000, 400_000), PadShape::Circle, None);
         pad2.center = Point { x_nm: 300_000, y_nm: 500_000 };
         item.objects.insert(2, Primitive::Pad { pad: pad2 });
         let fab = GraphicRect {
@@ -3653,6 +3653,7 @@ fn outside_boundary_touching_polygon_and_analytic_pads_fail_courtyard_enclosure(
 
     // 2. Analytic pads (Trapezoid, ChamferedRectangle, Compound) shifted so their outer anchor
     //    vertex touches a side of [0, 1_000_000]^2 while the entire pad lies outside.
+    let compound_arm = CompoundPrim::Line { start: Point { x_nm: 0, y_nm: 0 }, end: Point { x_nm: 200_000, y_nm: 0 }, stroke_nm: 400_000 };
     let analytic_cases: [(&str, RectPad); 3] = [
         ("trapezoid", land("1", 0, (500_000, 500_000), PadShape::Trapezoid { delta_nm: [100_000, 0], offset_nm: 0 }, None)),
         (
@@ -3672,14 +3673,7 @@ fn outside_boundary_touching_polygon_and_analytic_pads_fail_courtyard_enclosure(
                 0,
                 (400_000, 400_000),
                 PadShape::Compound {
-                    geometry: Arc::new(CompoundPad {
-                        anchor: Anchor::Rectangle,
-                        primitives: vec![CompoundPrim::Line {
-                            start: Point { x_nm: 0, y_nm: 0 },
-                            end: Point { x_nm: 200_000, y_nm: 0 },
-                            stroke_nm: 400_000,
-                        }],
-                    }),
+                    geometry: Arc::new(CompoundPad { anchor: Anchor::Rectangle, primitives: vec![compound_arm] }),
                     offset_nm: 0,
                     paste_anchor_height_nm: None,
                 },
