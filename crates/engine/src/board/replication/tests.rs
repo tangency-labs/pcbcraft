@@ -267,7 +267,7 @@ fn large_board_with_shared_ground_matches_without_rail_scan() {
         let mut filler = 0usize;
         while specs.len() + 2 <= total_parts {
             let class = filler % 10;
-            if filler % 4 == 0 {
+            if filler.is_multiple_of(4) {
                 let left = next_net;
                 let mid = next_net + 1;
                 let right = next_net + 2;
@@ -604,8 +604,8 @@ fn pending_schematic_edits_and_unaccepted_placements_follow_baseline() {
     let mut session = fixture(2, false, true);
     let ids = footprints(&session);
     let r6_symbol = session.project().unwrap().symbols[5].id();
-    // Pending value, reference and net-label changes must not break accepted matching; the live
-    // reference is reported until the symbol itself is deleted, when it falls back to baseline.
+    // Pending value, reference and net-label changes must not break accepted matching while the
+    // symbol is live; the live reference is reported until the symbol is deleted.
     session.apply(SET_SYMBOL_FIELDS, &json!({"symbol":r6_symbol,"reference":"R60","value":"4.7k","expected_revision":session.revision()})).unwrap();
     let label = session.project().unwrap().net_labels().iter().find(|label| label.name == "N2").unwrap().clone();
     session
@@ -620,7 +620,21 @@ fn pending_schematic_edits_and_unaccepted_placements_follow_baseline() {
     assert_eq!(targets[0]["parts"][2]["target"], json!(ids[5]));
     assert_eq!(targets[0]["parts"][2]["target_reference"], json!("R60"));
 
+    // Deleting a symbol retires its component into the retained baseline record using the
+    // last-visible fields, so deleting after a pending value edit updates the retained baseline
+    // value to "4.7k" and breaks the match.
     session.apply(DELETE_SYMBOL, &json!({"symbol":r6_symbol,"expected_revision":session.revision()})).unwrap();
+    let result = session.execute(MATCH_BLOCK_TARGETS, &json!({"footprints":[ids[0], ids[1], ids[2]]})).unwrap();
+    assert_eq!(result["block"]["targets"], json!([]), "{result}");
+
+    // Deleting an unedited symbol removes its live component while keeping its accepted baseline
+    // record, so matching still finds the target and falls back to the baseline reference.
+    let mut session = fixture(2, false, true);
+    let ids = footprints(&session);
+    let r6_symbol = session.project().unwrap().symbols[5].id();
+    let r6_component = session.project().unwrap().symbols[5].component;
+    session.apply(DELETE_SYMBOL, &json!({"symbol":r6_symbol,"expected_revision":session.revision()})).unwrap();
+    assert!(!session.project().unwrap().components.contains_key(&r6_component));
     let result = session.execute(MATCH_BLOCK_TARGETS, &json!({"footprints":[ids[0], ids[1], ids[2]]})).unwrap();
     let targets = result["block"]["targets"].as_array().unwrap();
     assert_eq!(targets.len(), 1, "{result}");
