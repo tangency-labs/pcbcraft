@@ -3001,6 +3001,14 @@ fn fabrication_recipe_export_writes_captured_headers_through_mcp() {
     );
     assert_eq!(conflict["isError"], true, "{conflict}");
 
+    let null_configuration = call(
+        &mut server,
+        "execute",
+        json!({"command":pcbcraft_engine::EXPORT_FABRICATION,"params":{"board":board.board,"recipe":recipe,"configuration":null},"inspect":false}),
+    );
+    assert_ne!(null_configuration["isError"], true, "{null_configuration}");
+    assert_eq!(body(&null_configuration)["fabrication"]["run"]["recipe"], recipe);
+
     let missing = call(
         &mut server,
         "execute",

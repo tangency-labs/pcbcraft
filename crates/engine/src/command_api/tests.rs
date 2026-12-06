@@ -1045,30 +1045,63 @@ fn reshape_shove_limit_is_compatible_with_plain_reshape() {
     }
 }
 
-/// The neutral-names + recipe exclusion accepts every older `pcb.export_fabrication` call
-/// because the older closed schema rejected `neutral_net_names`. An older schema that already
-/// accepted `neutral_net_names` cannot receive the same disjoint-guard proof.
+/// The conditional exclusion of `configuration` when `recipe` is supplied accepts the whole
+/// older `pcb.export_fabrication` contract, whose closed schema excluded `recipe`.
 #[test]
-fn export_fabrication_neutral_recipe_guard_is_compatible_with_plain_export() {
+fn export_fabrication_recipe_exclusion_is_compatible_with_base() {
     let current = contract_of(&crate::command(crate::EXPORT_FABRICATION).unwrap().to_json());
     let params = &current["params"];
-    assert_eq!(params["if"], json!({"properties":{"neutral_net_names":{"const":true}},"required":["neutral_net_names"]}));
-    assert_eq!(params["then"], json!({"properties":{"recipe":false}}));
+    assert_eq!(params["if"], json!({"required": ["recipe"]}));
+    assert_eq!(params["then"], json!({"properties": {"configuration": {"type": "null"}}}));
 
     let mut old = current.clone();
     let params = old["params"].as_object_mut().unwrap();
     params.remove("if");
     params.remove("then");
-    params.get_mut("properties").unwrap().as_object_mut().unwrap().remove("neutral_net_names");
+    params.remove("allOf");
+    let props = params.get_mut("properties").unwrap().as_object_mut().unwrap();
+    assert!(props.remove("recipe").is_some());
+    assert!(props.remove("neutral_net_names").is_some());
     let changes = compare(crate::EXPORT_FABRICATION, &old, &current);
+    assert!(!changes.is_empty() && changes.iter().all(|change| !change.breaking), "{changes:?}");
+
+    let mut open = old.clone();
+    open["params"]["additionalProperties"] = json!(true);
+    old["params"]["patternProperties"] = json!({"^recipe$": true});
+    for allows_recipe in [open, old] {
+        let changes = compare(crate::EXPORT_FABRICATION, &allows_recipe, &current);
+        assert!(changes.iter().any(|change| change.breaking && change.what.contains("params.if")), "{changes:?}");
+    }
+}
+
+/// The neutral-names + recipe exclusion accepts every older `pcb.export_fabrication` call
+/// (both before and after `recipe` was added) because the older closed schema rejected
+/// `neutral_net_names`. An older schema that already accepted `neutral_net_names` cannot receive
+/// the same disjoint-guard proof.
+#[test]
+fn export_fabrication_neutral_recipe_guard_is_compatible_with_plain_export() {
+    let current = contract_of(&crate::command(crate::EXPORT_FABRICATION).unwrap().to_json());
+    let params = &current["params"];
+    assert_eq!(
+        params["allOf"],
+        json!([{
+            "if": {"properties": {"neutral_net_names": {"const": true}}, "required": ["neutral_net_names"]},
+            "then": {"properties": {"recipe": false}}
+        }])
+    );
+
+    let mut old_with_recipe = current.clone();
+    let params = old_with_recipe["params"].as_object_mut().unwrap();
+    params.remove("allOf");
+    assert!(params.get_mut("properties").unwrap().as_object_mut().unwrap().remove("neutral_net_names").is_some());
+    let changes = compare(crate::EXPORT_FABRICATION, &old_with_recipe, &current);
     assert!(!changes.is_empty() && changes.iter().all(|change| !change.breaking), "{changes:?}");
 
     let mut already_had_neutral = current.clone();
     let params = already_had_neutral["params"].as_object_mut().unwrap();
-    params.remove("if");
-    params.remove("then");
+    params.remove("allOf");
     let changes = compare(crate::EXPORT_FABRICATION, &already_had_neutral, &current);
-    assert!(changes.iter().any(|change| change.breaking && change.what.contains("params.if")), "{changes:?}");
+    assert!(changes.iter().any(|change| change.breaking && change.what.contains("params.allOf")), "{changes:?}");
 }
 
 /// Adding an `if`/`then` (without `else`) whose condition matches only values absent from the

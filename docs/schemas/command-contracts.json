@@ -7119,14 +7119,28 @@
     "pcb.export_fabrication": {
       "params": {
         "additionalProperties": false,
-        "if": {
-          "properties": {
-            "neutral_net_names": {
-              "const": true
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "neutral_net_names": {
+                  "const": true
+                }
+              },
+              "required": [
+                "neutral_net_names"
+              ]
+            },
+            "then": {
+              "properties": {
+                "recipe": false
+              }
             }
-          },
+          }
+        ],
+        "if": {
           "required": [
-            "neutral_net_names"
+            "recipe"
           ]
         },
         "properties": {
@@ -7330,7 +7344,9 @@
         "required": [],
         "then": {
           "properties": {
-            "recipe": false
+            "configuration": {
+              "type": "null"
+            }
           }
         },
         "type": "object"

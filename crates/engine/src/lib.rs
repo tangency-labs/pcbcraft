@@ -1278,8 +1278,12 @@ impl Command {
             schema["then"] = json!({"properties":{"tracks":{"maxItems":board::track::MAX_PATH_POINTS}}});
         }
         if self.id == EXPORT_FABRICATION {
-            schema["if"] = json!({"properties":{"neutral_net_names":{"const":true}},"required":["neutral_net_names"]});
-            schema["then"] = json!({"properties":{"recipe":false}});
+            schema["allOf"] = json!([{
+                "if": {"properties": {"neutral_net_names": {"const": true}}, "required": ["neutral_net_names"]},
+                "then": {"properties": {"recipe": false}}
+            }]);
+            schema["if"] = json!({"required": ["recipe"]});
+            schema["then"] = json!({"properties": {"configuration": {"type": "null"}}});
         }
         schema
     }

@@ -1790,8 +1790,15 @@ fn a_eco_compat_exact_base_command_contracts() {
             }
             crate::EXPORT_FABRICATION => {
                 let params = now["params"].as_object_mut().unwrap();
-                assert!(params.remove("if").is_some());
-                assert!(params.remove("then").is_some());
+                assert_eq!(params.remove("if"), Some(json!({"required": ["recipe"]})));
+                assert_eq!(params.remove("then"), Some(json!({"properties": {"configuration": {"type": "null"}}})));
+                assert_eq!(
+                    params.remove("allOf"),
+                    Some(json!([{
+                        "if": {"properties": {"neutral_net_names": {"const": true}}, "required": ["neutral_net_names"]},
+                        "then": {"properties": {"recipe": false}}
+                    }]))
+                );
                 let props = params["properties"].as_object_mut().unwrap();
                 assert!(props.remove("neutral_net_names").is_some());
                 assert!(props.remove("recipe").is_some());

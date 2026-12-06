@@ -32,9 +32,9 @@ pub use job::FabricationExportJob;
 mod object_attributes;
 mod outline_view;
 mod pours;
+mod run;
 mod via_schedule;
 pub(super) use pours::check_island as check_pour_island;
-mod run;
 
 pub use self::drill_chart::{DrillChart, DrillChartRow};
 use self::object_attributes::{NetNames, Object, RoutedNets, RoutedNetsBuilder};
