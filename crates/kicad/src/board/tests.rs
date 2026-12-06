@@ -316,11 +316,13 @@ fn reads_large_filled_footprint_silkscreen_polygons() {
           (fp_poly (pts {}) (stroke (width 0) (type solid)) (fill solid) (layer "F.SilkS"))
           (fp_poly (pts {}) (stroke (width 0) (type solid)) (fill solid) (layer "B.SilkS"))
           (fp_poly (pts {}) (stroke (width 0) (type solid)) (fill solid) (layer "F.SilkS"))
-          (fp_poly (pts {}) (stroke (width 0.1) (type solid)) (fill none) (layer "F.SilkS"))))"#,
+          (fp_poly (pts {}) (stroke (width 0.1) (type solid)) (fill none) (layer "F.SilkS"))
+          (fp_poly (pts {} (xy 0 0)) (stroke (width 0) (type solid)) (fill solid) (layer "F.SilkS"))))"#,
         corners(911),
         corners(2048),
         corners(2049),
-        corners(65)
+        corners(65),
+        corners(2048)
     );
     let board = read_board(&source).unwrap();
     let artwork = &board.footprints[0].artwork;
@@ -331,6 +333,7 @@ fn reads_large_filled_footprint_silkscreen_polygons() {
             other => panic!("expected a polygon, got {other:?}"),
         })
         .collect();
-    assert_eq!(sizes, [("F.SilkS", true, 0, 911), ("B.SilkS", true, 0, 2048)]);
+    // The last polygon repeats its first corner to close; only distinct corners count.
+    assert_eq!(sizes, [("F.SilkS", true, 0, 911), ("B.SilkS", true, 0, 2048), ("F.SilkS", true, 0, 2048)]);
     assert_eq!(board.notes.iter().collect::<Vec<_>>(), [("footprint \"G1\": artwork left out", 2)]);
 }

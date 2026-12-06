@@ -194,8 +194,10 @@ Simple board-level silkscreen polygons keep their coordinates, face, fill, and
 supported stroke. A stroke-free polygon with cutouts linked by retraced edges
 becomes simple filled pieces that leave the cutouts clear. If rounding leaves
 a linked contour invalid, the importer can retry after collapsing edges up to
-2 nm long. Successful repairs and unsupported contours appear in the import
-report.
+2 nm long. A filled polygon whose outline is thinner than the 0.01 mm minimum
+keeps its fill without the outline. Successful repairs and unsupported contours
+appear in the import report, which names the footprint for polygons that came
+from one.
 
 Standalone regular stroke text on either silkscreen face imports as editable
 board text, preserving its anchor, rotation, size, justification, and mirror

@@ -409,13 +409,11 @@ fn convert(
         let mut frame = board::Footprint::new(next, 0, 0, local(footprint.at.position, false));
         frame.rotation = rotation;
         frame.bottom = bottom;
-        let mut moved_silk = 0;
         for artwork in &footprint.artwork {
             if owner.is_none()
                 && let Some(polygon) = filled_silk_on_board(artwork, &frame, bottom)
             {
-                footprint_silk.push(polygon);
-                moved_silk += 1;
+                footprint_silk.push((footprint.reference.clone(), polygon));
             } else if source::is_user_artwork_layer(&artwork.layer) {
                 if let Some((layer, item)) = convert_user_artwork(
                     artwork,
@@ -503,12 +501,6 @@ fn convert(
             }
             definition.fields.push(field);
         }
-        if moved_silk > 0 {
-            imported.report.add(
-                &format!("footprint {:?}: filled silkscreen polygon imported as board silkscreen at its placed position", footprint.reference),
-                moved_silk,
-            );
-        }
         if omitted_artwork > 0 {
             imported.report.add(
                 &format!("footprint {:?}: artwork on an unsupported layer or outside native drawing limits left out", footprint.reference),
@@ -593,8 +585,7 @@ fn convert(
     {
         imported.report.note(&error);
     }
-    let silk_polygons: Vec<_> = source.silk_polygons.iter().cloned().chain(footprint_silk).collect();
-    silkscreen::import(&mut project, &silk_polygons, &source.silk_text, &mut imported.report)?;
+    silkscreen::import(&mut project, &source.silk_polygons, &footprint_silk, &source.silk_text, &mut imported.report)?;
     routing::import(
         &mut project,
         &copper,
@@ -2193,6 +2184,10 @@ mod tests {
                 (property "Value" "LOGO" (at 0 1) (layer "F.Fab") (hide yes) (effects (font (size 1 1) (thickness 0.15))))
                 (fp_poly (pts {front}) (stroke (width 0) (type solid)) (fill solid) (layer "F.SilkS"))
                 (fp_poly (pts {back}) (stroke (width 0) (type solid)) (fill solid) (layer "B.SilkS")))
+              (footprint "Logos:Marks" (layer "F.Cu") (at 30 30) (attr board_only)
+                (property "Reference" "G3" (at 0 0) (layer "F.SilkS") (hide yes) (effects (font (size 1 1) (thickness 0.15))))
+                (fp_poly (pts (xy 0 0) (xy 1 0) (xy 0 1)) (stroke (width 0.001) (type solid)) (fill solid) (layer "F.SilkS"))
+                (fp_poly (pts (xy 0 0) (xy 1 0) (xy 2 0)) (stroke (width 0) (type solid)) (fill solid) (layer "F.SilkS")))
               (footprint "Logos:Empty" (layer "F.Cu") (at 5 5) (attr board_only)
                 (property "Reference" "G2" (at 0 0) (layer "F.SilkS") (hide yes) (effects (font (size 1 1) (thickness 0.15))))))"#,
             front = logo_comb(false),
@@ -2201,11 +2196,20 @@ mod tests {
         let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Logo").unwrap(), &source).unwrap();
         let notes: Vec<_> = imported.report.notes().collect();
         assert!(notes.contains(&("footprint \"G1\": filled silkscreen polygon imported as board silkscreen at its placed position", 2)), "{notes:?}");
-        for reference in ["G1", "G2"] {
+        // Only polygons that pass validation count as transferred; a sub-minimum outline is
+        // left off and the fill kept, and a rejected polygon names its footprint.
+        for note in [
+            "footprint \"G3\": filled silkscreen polygon imported as board silkscreen at its placed position",
+            "footprint \"G3\": filled silkscreen polygon outline thinner than the 0.01 mm minimum left off; its fill is kept",
+            "footprint \"G3\": filled silkscreen polygon left out because its contour or stroke is outside native limits",
+        ] {
+            assert!(notes.contains(&(note, 1)), "{notes:?}");
+        }
+        for reference in ["G1", "G2", "G3"] {
             let note = format!("footprint {reference:?}: board-only footprint has no supported pads, holes, or artwork; left out");
             assert!(notes.contains(&(note.as_str(), 1)), "{notes:?}");
         }
-        assert!(!notes.iter().any(|(note, _)| note.contains("silkscreen polygon left out")), "{notes:?}");
+        assert!(!notes.iter().any(|(note, _)| note.starts_with("footprint \"G1\"") && note.contains("silkscreen polygon left out")), "{notes:?}");
 
         let packed = crate::persistence::encode_packed(imported.project).unwrap();
         let again = import(super::super::import(MECHANICAL_SCHEMATIC, "Logo").unwrap(), &source).unwrap();
@@ -2219,14 +2223,20 @@ mod tests {
             let found: Vec<_> = drawings
                 .iter()
                 .filter(|drawing| {
-                    layers.iter().any(|layer| layer.id == drawing.layer && layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(side))
+                    drawing.points.len() == 104
+                        && layers
+                            .iter()
+                            .any(|layer| layer.id == drawing.layer && layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(side))
                 })
                 .collect();
             let [logo] = found.as_slice() else { panic!("expected one logo on {side:?}, got {found:?}") };
             *logo
         };
         let (front, back) = (on(Side::Front), on(Side::Back));
-        assert_eq!(drawings.iter().filter(|drawing| drawing.filled).count(), 2);
+        assert_eq!(drawings.iter().filter(|drawing| drawing.filled).count(), 3);
+        let mark = drawings.iter().find(|drawing| drawing.filled && drawing.points.len() == 3).unwrap();
+        assert_eq!(mark.stroke_nm, None);
+        assert_eq!(mark.points[0], Point { x_nm: 30_000_000, y_nm: 30_000_000 });
         for (logo, x_nm) in [(front, 15_000_000), (back, 25_000_000)] {
             assert!(logo.filled && logo.closed && logo.stroke_nm.is_none());
             assert_eq!(logo.points.len(), 104);

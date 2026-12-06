@@ -676,7 +676,11 @@ fn read_artwork(node: &Node<'_>) -> Option<Artwork> {
         "fp_poly" => {
             // Filled silkscreen, as logos are drawn, may reach the board silkscreen polygon limit.
             let limit = if filled && matches!(layer.as_str(), "F.SilkS" | "B.SilkS") { MAX_FILLED_SILK_POINTS } else { 64 };
-            let points = node.child("pts")?.all("xy").take(limit + 1).map(point).collect::<Option<Vec<_>>>()?;
+            // A repeated closing corner doesn't count against the limit.
+            let mut points = node.child("pts")?.all("xy").take(limit + 2).map(point).collect::<Option<Vec<_>>>()?;
+            if points.len() > 3 && points.first() == points.last() {
+                points.pop();
+            }
             if !(3..=limit).contains(&points.len()) {
                 return None;
             }
