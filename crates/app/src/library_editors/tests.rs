@@ -3450,9 +3450,14 @@ fn apply_local_action_is_disabled_in_read_only_session() {
 
         let doc_id = app.library_editors.active.unwrap();
         app.library_editors.documents.get_mut(&doc_id).unwrap().ribbon_tab = 1;
+        let ribbon_name = if kind == Kind::Symbol {
+            "Apply this project-local symbol variant to its part instance and return to the schematic"
+        } else {
+            "Apply this project-local footprint variant to its part instance and return to the layout"
+        };
         let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
         h.run();
-        let ribbon_item = h.get_by_label("Apply to part instance");
+        let ribbon_item = h.get_by_label(ribbon_name);
         assert!(ribbon_item.accesskit_node().is_disabled(), "{kind:?} ribbon Apply to part instance must be disabled in ReadOnly");
         h.state_mut().library_editors.documents.get_mut(&doc_id).unwrap().ribbon_tab = 0;
         h.run();

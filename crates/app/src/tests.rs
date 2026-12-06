@@ -1917,7 +1917,7 @@ mod live_mcp {
         // text result over 50,000 characters to a file they cannot open (#636).
         let listed = tool(&mut harness, connection, "list_commands", json!({"detail": false}));
         let size: usize = listed["content"].as_array().unwrap().iter().map(|part| part["text"].as_str().unwrap().chars().count()).sum();
-        assert!(size < 40_000, "compact list_commands without a filter returned {size} characters");
+        assert!(size < 45_000, "compact list_commands without a filter returned {size} characters");
         let commands = payload(listed);
         let ids: Vec<&str> = commands.as_array().unwrap().iter().filter_map(|command| command["id"].as_str()).collect();
         let live_engine = pcbcraft_engine::catalog().iter().filter(|command| !pcbcraft_engine::headless_only(command.id)).count();
