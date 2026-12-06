@@ -96,8 +96,12 @@ pub(crate) fn describe_engine_commands(deprecations: &[Deprecation]) -> Vec<Valu
         .collect()
 }
 
-/// The one `file.` command a headless session can run when its host supplies [`SaveAs`].
+/// The `file.` command that writes a new project copy when the host supplies [`SaveAs`].
 pub const SAVE_AS: &str = "file.save_as";
+
+/// The `file.` command that writes the session back to the project it opened when the host
+/// supplies [`Save`].
+pub const SAVE: &str = "file.save";
 
 /// The longest `file.save_as` path accepted, in characters, as the live editor's path schema.
 const MAX_PATH_CHARS: usize = 4096;
@@ -130,7 +134,7 @@ fn save_as_descriptor() -> Value {
     json!({
         "id": SAVE_AS,
         "title": "Save As",
-        "summary": "Write the session's current project as a new project folder or .pc archive, through the same storage path as `pcbcraft-cli import-kicad`. An existing file or folder, or one inside the project folder this session opened, is refused; the opened project is never changed. The session keeps no saved location: file.save still needs a live editor. Edit-scope sessions only; read-only sessions refuse it.",
+        "summary": "Write the session's current project as a new project folder or .pc archive, through the same storage path as `pcbcraft-cli import-kicad`. An existing file or folder, or one inside the project folder this session opened, is refused; the opened project is never changed. The session's saved location does not change: file.save, where offered, still writes to the project the session opened. Edit-scope sessions only; read-only sessions refuse it.",
         "params": {
             "type": "object",
             "properties": {
@@ -196,6 +200,76 @@ fn write_copy(session: &Session, write: &mut SaveAs, params: &Value) -> Result<V
     Ok(json!({"path": path.display().to_string(), "format": format, "revision": session.revision()}))
 }
 
+/// What a host's in-place save wrote, for [`Save`].
+#[derive(Clone, Debug)]
+pub struct SavedProject {
+    /// The snapshot as written. Storage may have added layout metadata, which the session
+    /// adopts without a new revision so the next save compares against what is on disk.
+    pub snapshot: std::sync::Arc<Project>,
+    /// The project folder or `.pc` archive written.
+    pub path: PathBuf,
+    /// [`Encoding::Zip`] for an archive, else a folder.
+    pub encoding: Encoding,
+}
+
+/// A host's way to write a validated snapshot back to the project the session opened. The
+/// host owns the saved location, its baseline and its refusals: it must leave the files as
+/// they were when they changed on disk since they were opened or last saved, write nothing
+/// for an unchanged project, and refuse when the session has no saved location. Errors are
+/// coded tool failures.
+pub struct Save(Box<SaveWriter>);
+
+/// The writer behind [`Save`]: the snapshot in, what was written or a coded failure out.
+type SaveWriter = dyn FnMut(std::sync::Arc<Project>) -> Result<SavedProject, Failure> + Send;
+
+impl Save {
+    /// Wrap the host's writer. Nothing is written until an edit-scope session runs `file.save`.
+    pub fn new(write: impl FnMut(std::sync::Arc<Project>) -> Result<SavedProject, Failure> + Send + 'static) -> Self {
+        Self(Box::new(write))
+    }
+}
+
+impl std::fmt::Debug for Save {
+    /// The writer is opaque; say only that one is installed.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Save(..)")
+    }
+}
+
+/// `file.save` as a headless session describes it: like the live editor's, without parameters.
+fn save_descriptor() -> Value {
+    json!({
+        "id": SAVE,
+        "title": "Save",
+        "summary": "Write the session's current project back to the project folder or .pc archive it opened, through the same storage path as the desktop editor's File › Save, and return when the write is done. Documents the session did not change keep their exact bytes, and an unchanged project writes nothing. A project changed on disk since this session opened or last saved it is refused with `unavailable` and left as it was; use file.save_as to keep the session's edits. A session started without a project file has no saved location and refuses it. Edit-scope sessions only; read-only sessions refuse it.",
+        "params": {"type": "object", "properties": {}, "additionalProperties": false},
+    })
+}
+
+/// Write `session`'s snapshot back through the host's in-place writer. Scope is checked before
+/// the parameters (none, or an empty object) and the parameters before the open project, so a
+/// read-only session never reaches the writer. On success the session adopts the saved
+/// snapshot's storage metadata without a new revision, and the written path, format and
+/// unchanged revision are reported; a failed write leaves the session as it was.
+fn save_in_place(session: &mut Session, write: &mut Save, params: &Value) -> Result<Value, Failure> {
+    if session.scope() != SessionScope::Edit {
+        return Err(Failure::from(CommandError::OutOfScope { command: SAVE }));
+    }
+    let unexpected = match params {
+        Value::Null => None,
+        Value::Object(fields) => fields.keys().next(),
+        _ => return Err(Failure::new(ErrorCode::InvalidParams, format!("`{SAVE}` params must be an object"))),
+    };
+    if let Some(key) = unexpected {
+        return Err(Failure::new(ErrorCode::InvalidParams, format!("`{SAVE}` has no parameter `{key}`")));
+    }
+    let project = session.snapshot().ok_or_else(|| Failure::new(ErrorCode::Unavailable, "No project is open."))?;
+    let saved = (write.0)(std::sync::Arc::clone(&project))?;
+    session.adopt_saved_metadata(&project, &saved.snapshot);
+    let format = if saved.encoding == Encoding::Zip { "archive" } else { "folder" };
+    Ok(json!({"path": saved.path.display().to_string(), "format": format, "revision": session.revision()}))
+}
+
 /// A session of its own, with no window.
 #[derive(Debug)]
 pub struct Headless {
@@ -203,11 +277,12 @@ pub struct Headless {
     api_version: u32,
     deprecations: &'static [Deprecation],
     save_as: Option<SaveAs>,
+    save: Option<Save>,
 }
 
 impl Default for Headless {
     fn default() -> Self {
-        Self { session: Session::default(), api_version: COMMAND_API_VERSION, deprecations: DEPRECATIONS, save_as: None }
+        Self { session: Session::default(), api_version: COMMAND_API_VERSION, deprecations: DEPRECATIONS, save_as: None, save: None }
     }
 }
 
@@ -234,19 +309,33 @@ impl Headless {
         self
     }
 
-    /// Run `file.save_as` when the host offered it, else `None` so ordinary dispatch refuses it.
-    /// A stated command API `version` is checked first, as for every other command, so a call
-    /// pinned to another version writes nothing.
-    fn try_save_as(&mut self, request: &Value) -> Option<Result<Value, Failure>> {
-        if request["command"] != SAVE_AS {
+    /// Offer `file.save` through the host's in-place writer. Discovery then lists it; an
+    /// edit-scope session runs it and a read-only one refuses it with `out_of_scope`. Without
+    /// this, `file.save` is refused like every other window command.
+    pub fn with_save(mut self, save: Save) -> Self {
+        self.save = Some(save);
+        self
+    }
+
+    /// Run `file.save_as` or `file.save` when the host offered it, else `None` so ordinary
+    /// dispatch refuses it like any other window command. A stated command API `version` is
+    /// checked first, as for every other command, so a call pinned to another version writes
+    /// nothing.
+    fn try_file_command(&mut self, request: &Value) -> Option<Result<Value, Failure>> {
+        let command = if request["command"] == SAVE_AS {
+            SAVE_AS
+        } else if request["command"] == SAVE {
+            SAVE
+        } else {
             return None;
+        };
+        let pinned = |api_version| command_api::check_version(command, &request["version"], api_version).map_err(Failure::from);
+        if command == SAVE_AS {
+            let write = self.save_as.as_mut()?;
+            return Some(pinned(self.api_version).and_then(|()| write_copy(&self.session, write, &request["params"])));
         }
-        let write = self.save_as.as_mut()?;
-        Some(
-            command_api::check_version(SAVE_AS, &request["version"], self.api_version)
-                .map_err(Failure::from)
-                .and_then(|()| write_copy(&self.session, write, &request["params"])),
-        )
+        let write = self.save.as_mut()?;
+        Some(pinned(self.api_version).and_then(|()| save_in_place(&mut self.session, write, &request["params"])))
     }
 
     /// Install a trusted in-memory fixture source without granting MCP catalog mutation.
@@ -267,13 +356,16 @@ impl Backend for Headless {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, Failure> {
         if method == "engine.commands" {
             let mut commands = describe_engine_commands(self.deprecations);
+            if self.save.is_some() {
+                commands.push(save_descriptor());
+            }
             if self.save_as.is_some() {
                 commands.push(save_as_descriptor());
             }
             return Ok(Value::Array(commands));
         }
         if method == "engine.execute"
-            && let Some(result) = self.try_save_as(&params)
+            && let Some(result) = self.try_file_command(&params)
         {
             return result;
         }
@@ -285,7 +377,7 @@ impl Backend for Headless {
     }
 
     fn execute(&mut self, request: Value) -> Result<(Value, Vec<Value>), Failure> {
-        let result = match self.try_save_as(&request) {
+        let result = match self.try_file_command(&request) {
             Some(result) => result?,
             None => serve_session(&mut self.session, "engine.execute", &request, self.api_version)?,
         };
@@ -297,12 +389,13 @@ impl Backend for Headless {
         Some(self.session.scope())
     }
 
-    /// Describe this headless process, the scope it actually enforces and whether it can save
-    /// a copy with `file.save_as`.
+    /// Describe this headless process, the scope it actually enforces and which file commands
+    /// its host offers: `file.save` and `file.save_as`.
     fn describe(&self) -> String {
+        let save = if self.save.is_some() { "; file.save writes back to the project this session opened, in edit scope" } else { "" };
         let save_as = if self.save_as.is_some() { "; file.save_as writes a new project copy in edit scope" } else { "" };
         format!(
-            "a headless session in this process with scope `{}`, not an open window. Window commands (view., window., arrangement., app. and file.) need a live editor{save_as}",
+            "a headless session in this process with scope `{}`, not an open window. Window commands (view., window., arrangement., app. and file.) need a live editor{save}{save_as}",
             self.session.scope().as_str()
         )
     }
