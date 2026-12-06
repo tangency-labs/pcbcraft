@@ -8,6 +8,7 @@ use pcbcraft_chrome::{
     i18n::{self, LanguageChoice},
     menu::MenuIcon,
     settings::{self, Footer, Page, WindowState},
+    theme_picker,
     units::Unit,
     workspace::PanelStyle,
 };
@@ -112,10 +113,21 @@ pub enum PanelPlacement {
     FocusedPane,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
+    /// System, Dark or Light. With a [`Self::theme_file`] this is that theme's base, which older
+    /// builds read as the plain palette.
     pub theme: ThemeChoice,
+    /// The ID of a built-in or imported theme replacing PCBcraft's Dark or Light interface
+    /// palette. `None`: the plain palette. An ID that is no longer known falls back to
+    /// [`Self::theme`]. Ignored with System, which follows the desktop with Dark and Light.
+    pub theme_file: Option<String>,
+    /// Theme files the person imported, saved in their `solidcraft-theme/1` form so they also
+    /// work in the browser. Each is read back through the toolkit's checks; one that no longer
+    /// reads is left out instead of discarding every setting.
+    #[serde(with = "theme_list")]
+    pub custom_themes: Vec<pcbcraft_chrome::theme::ThemeFile>,
     /// Interface language preference (`system`, `en`, or `he`).
     pub language: LanguageChoice,
     pub scale_percent: u16,
@@ -191,6 +203,8 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             theme: ThemeChoice::default(),
+            theme_file: None,
+            custom_themes: Vec::new(),
             language: LanguageChoice::default(),
             scale_percent: 100,
             navigation: Navigation::default(),
@@ -221,6 +235,30 @@ impl Default for Preferences {
     }
 }
 
+/// Saved imported themes: each in its `solidcraft-theme/1` form. Reading checks each through the
+/// toolkit, keeps the IDs it gave them at import, and leaves out any that no longer read.
+mod theme_list {
+    use pcbcraft_chrome::theme::{ThemeFile, theme_files};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde_json::Value;
+
+    pub(super) fn serialize<S: Serializer>(themes: &[ThemeFile], serializer: S) -> Result<S::Ok, S::Error> {
+        themes.iter().map(theme_files::export_file).collect::<Vec<_>>().serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<ThemeFile>, D::Error> {
+        let saved = Value::deserialize(deserializer)?;
+        let mut themes = Vec::new();
+        for value in saved.as_array().map(Vec::as_slice).unwrap_or_default().iter().take(theme_files::MAX_CUSTOM) {
+            match theme_files::from_value(value).and_then(|theme| theme_files::add(&mut themes, theme)) {
+                Ok(_) => {}
+                Err(e) => log::warn!("preferences: leaving out an imported theme: {e}"),
+            }
+        }
+        Ok(themes)
+    }
+}
+
 /// The intervals, in minutes, a person may choose for timed snapshots or saves. 0 is Off.
 pub(crate) const INTERVAL_MINUTES: [u8; 4] = [0, 1, 5, 10];
 /// Recovery snapshots are Off by default until PCBCraft can offer the recorded work back after a
@@ -234,7 +272,7 @@ pub(crate) fn valid_interval(minutes: u8) -> bool {
 
 impl Preferences {
     /// Effective drawing opacity for a workspace, preserving the chosen opacity while hidden.
-    pub(crate) fn grid_opacity(self, board: bool) -> u8 {
+    pub(crate) fn grid_opacity(&self, board: bool) -> u8 {
         let visible = if board { self.board_grid_visible } else { self.schematic_grid_visible };
         if visible { self.grid_opacity_percent } else { 0 }
     }
@@ -243,13 +281,13 @@ impl Preferences {
     /// opacity, so 0% hides them as it hides the other grids. The schematic and PCB grid
     /// switches stay with their workspaces; the PCB grid starts hidden, which would otherwise
     /// leave the footprint editor without a visible grid. Painting only; snapping is unaffected.
-    pub(crate) fn definition_grid(self) -> (u8, grid::Style) {
+    pub(crate) fn definition_grid(&self) -> (u8, grid::Style) {
         (self.grid_opacity_percent, grid::Style::Dots)
     }
 
     /// Resolve paper/canvas colours and effective grid visibility for a schematic view.
     /// These inputs affect painting only, never snapping or project geometry.
-    pub(crate) fn schematic_display(self) -> crate::schematic_canvas::Display {
+    pub(crate) fn schematic_display(&self) -> crate::schematic_canvas::Display {
         crate::schematic_canvas::Display {
             opacity: self.grid_opacity(false),
             outside_paper: self.schematic_grid_outside_paper,
@@ -259,7 +297,7 @@ impl Preferences {
 
     /// Resolve canvas and paper colours from the current palette, including System theme changes.
     /// Missing overrides follow the theme. Uniform mode uses the canvas for the whole drawing area.
-    pub(crate) fn paper(self) -> pcbcraft_chrome::paper::Appearance {
+    pub(crate) fn paper(&self) -> pcbcraft_chrome::paper::Appearance {
         let t = pcbcraft_chrome::Tokens::get();
         let dark = pcbcraft_chrome::theme::is_dark();
         let color = |rgb: Option<[u8; 3]>| rgb.map(|[r, g, b]| egui::Color32::from_rgb(r, g, b));
@@ -275,7 +313,7 @@ impl Preferences {
     }
 
     /// Whether the workspace currently draws a grid, including legacy opacity-zero and PCB-Off settings.
-    pub(crate) fn grid_visible(self, board: bool) -> bool {
+    pub(crate) fn grid_visible(&self, board: bool) -> bool {
         self.grid_opacity(board) > 0 && (!board || self.board_grid_style != grid::Style::Off)
     }
 
@@ -301,7 +339,11 @@ impl Preferences {
     /// app from starting, a scale or zoom speed off its range or step goes back to 100%, and a
     /// grid opacity above 100%, a grid spacing outside its range or a snapshot or save interval
     /// that Preferences does not offer goes back to the default.
+    /// A saved theme ID the installed built-in and imported themes no longer offer is dropped,
+    /// leaving its base; System drops it too.
     pub fn parse(text: &str) -> Self {
+        // A saved theme ID can be checked only once the built-in themes are installed.
+        pcbcraft_chrome::theme::install_themes();
         let mut preferences: Self = serde_json::from_str(text).unwrap_or_else(|e| {
             log::warn!("preferences: ignoring what was saved: {e}");
             Self::default()
@@ -329,15 +371,80 @@ impl Preferences {
         if !valid_interval(preferences.save_to_project_minutes) {
             preferences.save_to_project_minutes = defaults.save_to_project_minutes;
         }
+        if preferences.theme_file.is_some() && preferences.active_theme_file().is_none() {
+            log::warn!("preferences: theme {:?} is not available; using its base", preferences.theme_file);
+            preferences.theme_file = None;
+        }
         preferences
     }
 
-    pub fn to_text(self) -> String {
-        serde_json::to_string(&self).unwrap_or_default()
+    pub fn to_text(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
     }
 
-    /// Whether to use the dark palette. With no answer from the system, dark, like SolidCraft.
-    pub fn is_dark(self, system: Option<egui::Theme>) -> bool {
+    /// The theme file in use: [`Self::theme_file`] when it names a built-in or imported theme and
+    /// the mode is not System. `None` for the plain palettes.
+    pub fn active_theme_file(&self) -> Option<&pcbcraft_chrome::theme::ThemeFile> {
+        if self.theme == ThemeChoice::System {
+            return None;
+        }
+        pcbcraft_chrome::theme::theme_files::find(self.theme_file.as_deref()?, &self.custom_themes)
+    }
+
+    /// The ID of the theme in use as the picker names it: `system`, `dark`, `light`, or a theme
+    /// file's ID.
+    pub fn theme_id(&self) -> &str {
+        match (self.active_theme_file(), self.theme) {
+            (Some(file), _) => &file.id,
+            (None, ThemeChoice::System) => "system",
+            (None, ThemeChoice::Dark) => "dark",
+            (None, ThemeChoice::Light) => "light",
+        }
+    }
+
+    /// Use the theme `id` names: `system`, `dark`, `light`, or a built-in or imported theme, whose
+    /// base becomes [`Self::theme`]. An unknown ID changes nothing and is refused.
+    pub fn select_theme(&mut self, id: &str) -> Result<(), String> {
+        let (theme, file) = match id {
+            "system" => (ThemeChoice::System, None),
+            "dark" => (ThemeChoice::Dark, None),
+            "light" => (ThemeChoice::Light, None),
+            _ => {
+                let file = pcbcraft_chrome::theme::theme_files::find(id, &self.custom_themes).ok_or_else(|| format!("no theme `{id}`"))?;
+                (if file.base.is_dark() { ThemeChoice::Dark } else { ThemeChoice::Light }, Some(file.id.clone()))
+            }
+        };
+        self.theme = theme;
+        self.theme_file = file;
+        Ok(())
+    }
+
+    /// Read a theme file's text through the toolkit's checks and caps, keep it with the imported
+    /// themes (replacing one with the same ID) and use it. Returns the ID it is kept under; a file
+    /// that does not read changes nothing.
+    pub fn import_theme(&mut self, text: &str) -> Result<String, String> {
+        let theme = pcbcraft_chrome::theme::theme_files::parse(text)?;
+        let id = pcbcraft_chrome::theme::theme_files::add(&mut self.custom_themes, theme)?;
+        self.select_theme(&id)?;
+        Ok(id)
+    }
+
+    /// Remove an imported theme. When it is in use, its base takes over.
+    pub fn remove_theme(&mut self, id: &str) -> Result<(), String> {
+        let index = self.custom_themes.iter().position(|t| t.id == id).ok_or_else(|| format!("no imported theme `{id}`"))?;
+        self.custom_themes.remove(index);
+        if self.theme_file.as_deref() == Some(id) {
+            self.theme_file = None;
+        }
+        Ok(())
+    }
+
+    /// Whether to use the dark palette: the theme file's base when one is in use. With no answer
+    /// from the system, dark, like SolidCraft.
+    pub fn is_dark(&self, system: Option<egui::Theme>) -> bool {
+        if let Some(file) = self.active_theme_file() {
+            return file.base.is_dark();
+        }
         match self.theme {
             ThemeChoice::Dark => true,
             ThemeChoice::Light => false,
@@ -345,7 +452,7 @@ impl Preferences {
         }
     }
 
-    pub fn zoom(self) -> f32 {
+    pub fn zoom(&self) -> f32 {
         f32::from(self.scale_percent) / 100.0
     }
 }
@@ -363,6 +470,8 @@ pub(crate) struct PreferencesWindow {
     pending_scale: Option<u16>,
     libraries: Option<crate::placement_filters::Editor>,
     pub(crate) return_to_catalog: bool,
+    /// The theme picker asked to import a theme file; the app opens its picker and clears this.
+    pub(crate) import_theme: bool,
 }
 
 /// What the window asks the app to do after a frame.
@@ -394,6 +503,8 @@ const UPDATES: usize = 8;
 /// The settings a page draws, and the shortcut list the read-only Shortcuts page shows.
 pub(crate) struct PageData<'a> {
     pub preferences: &'a mut Preferences,
+    /// Set when the theme picker's Import button asks the app to open its file picker.
+    import_theme: bool,
     libraries: &'a mut crate::placement_filters::Editor,
     pub shortcuts: &'a [(&'static str, &'static str, String)],
     pending_scale: &'a mut Option<u16>,
@@ -417,6 +528,7 @@ impl PreferencesWindow {
             pending_scale: None,
             libraries: None,
             return_to_catalog: false,
+            import_theme: false,
         }
     }
 
@@ -486,6 +598,7 @@ impl PreferencesWindow {
         let footer = Footer { apply_enabled: *preferences != self.kept || libraries.dirty() || saving_dirty, defaults_enabled };
         let mut data = PageData {
             preferences,
+            import_theme: false,
             libraries,
             shortcuts,
             pending_scale: &mut self.pending_scale,
@@ -497,6 +610,7 @@ impl PreferencesWindow {
             request: None,
         };
         let action = settings::paged_window(ctx, "preferences_window", "Preferences", &mut self.state, &pages, &mut data, footer);
+        self.import_theme |= data.import_theme;
         // Discard an interrupted drag even when search or a page switch hid the slider.
         if action != settings::Action::None || !ctx.input(|input| input.focused && input.pointer.primary_down()) {
             *data.pending_scale = None;
@@ -528,16 +642,11 @@ impl PreferencesWindow {
             settings::Action::None => Outcome::Open,
             settings::Action::Ok => Outcome::Closed,
             settings::Action::Apply => {
-                self.kept = *data.preferences;
+                self.kept = data.preferences.clone();
                 Outcome::Open
             }
             settings::Action::Cancel => {
-                // Explicit live preference changes must survive Cancel, too.
-                *data.preferences = Preferences {
-                    autosave_minutes: data.preferences.autosave_minutes,
-                    save_to_project_minutes: data.preferences.save_to_project_minutes,
-                    ..self.kept
-                };
+                cancel(&self.kept, data.preferences);
                 Outcome::Closed
             }
             settings::Action::Defaults => {
@@ -546,7 +655,7 @@ impl PreferencesWindow {
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 if self.state.page == SAVING {
-                    let mut defaults = *data.preferences;
+                    let mut defaults = data.preferences.clone();
                     restore_page_defaults(&mut defaults, SAVING);
                     *data.saving = Some((defaults.autosave_minutes, defaults.save_to_project_minutes));
                     return Outcome::Open;
@@ -558,12 +667,24 @@ impl PreferencesWindow {
     }
 }
 
+/// Put back `kept`, as Cancel does. Explicit live preference changes survive, and so do theme
+/// files imported or removed meanwhile; the theme choice itself goes back.
+fn cancel(kept: &Preferences, preferences: &mut Preferences) {
+    *preferences = Preferences {
+        autosave_minutes: preferences.autosave_minutes,
+        save_to_project_minutes: preferences.save_to_project_minutes,
+        custom_themes: std::mem::take(&mut preferences.custom_themes),
+        ..kept.clone()
+    };
+}
+
 /// Reset the settings on one page and leave the others as they are.
 fn restore_page_defaults(preferences: &mut Preferences, page: usize) {
     let defaults = Preferences::default();
     match page {
         APPEARANCE => {
             preferences.theme = defaults.theme;
+            preferences.theme_file = defaults.theme_file;
             preferences.language = defaults.language;
             preferences.scale_percent = defaults.scale_percent;
             preferences.grid_opacity_percent = defaults.grid_opacity_percent;
@@ -668,14 +789,28 @@ fn appearance(ui: &mut Ui, data: &mut PageData<'_>) {
     settings::heading(ui, "Appearance", "How PCBCraft looks. Cancel restores your previous settings.");
     let preferences = &mut *data.preferences;
     settings::section(ui, "Theme", |ui| {
-        settings::row(ui, "Theme", |ui| {
-            settings::segmented(
-                ui,
-                &mut preferences.theme,
-                &[(ThemeChoice::System, "System"), (ThemeChoice::Dark, "Dark"), (ThemeChoice::Light, "Light")],
-            );
+        let picked = settings::wide_row(ui, "Theme", &["palette", "color", "colour", "import", "contrast", "system"], |ui| {
+            let choices = theme_picker::choices(&preferences.custom_themes, ui.ctx().system_theme() != Some(egui::Theme::Light));
+            theme_picker::show(ui, &choices, preferences.theme_id())
         });
-        settings::hint(ui, "System follows your desktop or browser.");
+        match picked.flatten() {
+            Some(theme_picker::Action::Choose(id)) => {
+                if let Err(e) = preferences.select_theme(&id) {
+                    log::warn!("preferences: {e}");
+                }
+            }
+            Some(theme_picker::Action::Remove(id)) => {
+                if let Err(e) = preferences.remove_theme(&id) {
+                    log::warn!("preferences: {e}");
+                }
+            }
+            Some(theme_picker::Action::Import) => data.import_theme = true,
+            None => {}
+        }
+        settings::hint(
+            ui,
+            "Themes change the interface. The schematic, board and material colours keep PCBCraft's own, following the theme's light or dark base.",
+        );
     });
     settings::section(ui, "Schematic canvas", |ui| {
         settings::row_with_keywords(ui, "Paper background", &["sheet", "shade", "uniform", "color", "colour"], |ui| {
@@ -908,6 +1043,8 @@ mod tests {
     fn saved_settings_come_back() {
         let preferences = Preferences {
             theme: ThemeChoice::Light,
+            theme_file: None,
+            custom_themes: Vec::new(),
             language: LanguageChoice::Hebrew,
             scale_percent: 110,
             navigation: Navigation {
@@ -943,7 +1080,7 @@ mod tests {
             check_updates_automatically: false,
         };
         for style in [grid::Style::Off, grid::Style::Dots, grid::Style::Lines] {
-            let preferences = Preferences { board_grid_style: style, ..preferences };
+            let preferences = Preferences { board_grid_style: style, ..preferences.clone() };
             assert_eq!(Preferences::parse(&preferences.to_text()), preferences);
         }
         assert_eq!(Preferences::parse("{}").panel_placement, PanelPlacement::WindowEdges);
@@ -965,9 +1102,9 @@ mod tests {
         let defaults = Preferences::default();
         assert_eq!(defaults.board_grid_style, grid::Style::Off);
         assert_eq!(defaults.definition_grid(), (grid::OPACITY_DEFAULT, grid::Style::Dots));
-        let faded = Preferences { grid_opacity_percent: 35, board_grid_style: grid::Style::Lines, schematic_grid_visible: false, ..defaults };
+        let faded = Preferences { grid_opacity_percent: 35, board_grid_style: grid::Style::Lines, schematic_grid_visible: false, ..defaults.clone() };
         assert_eq!(faded.definition_grid(), (35, grid::Style::Dots));
-        assert_eq!(Preferences { grid_opacity_percent: 0, ..defaults }.definition_grid().0, 0);
+        assert_eq!(Preferences { grid_opacity_percent: 0, ..defaults.clone() }.definition_grid().0, 0);
     }
 
     /// Theme defaults stay dynamic until explicitly overridden, and custom values remain
@@ -982,7 +1119,7 @@ mod tests {
             schematic_canvas_color_dark: Some([25, 30, 40]),
             schematic_paper_color_light: Some([250, 245, 230]),
             schematic_paper_color_dark: Some([35, 45, 55]),
-            ..defaults
+            ..defaults.clone()
         };
         let custom = Preferences::parse(&custom.to_text());
         for dark in [true, false] {
@@ -997,11 +1134,11 @@ mod tests {
                 schematic_canvas_color_dark: None,
                 schematic_paper_color_light: None,
                 schematic_paper_color_dark: None,
-                ..custom
+                ..custom.clone()
             };
             assert_eq!(follow.paper().canvas, t.canvas);
             assert_eq!(follow.paper().fill(), t.schematic_paper);
-            assert_eq!(Preferences { schematic_paper_background: PaperBackground::Uniform, ..custom }.paper().fill(), custom.paper().canvas);
+            assert_eq!(Preferences { schematic_paper_background: PaperBackground::Uniform, ..custom.clone() }.paper().fill(), custom.paper().canvas);
         }
     }
 
@@ -1073,6 +1210,100 @@ mod tests {
         }
     }
 
+    /// A small light-based theme file, as a person might write one.
+    const BENCH: &str = r##"{"format":"solidcraft-theme/1","name":"Bench","base":"light","colors":{"panel":"#f4efe2","accent":"#8a4b12"}}"##;
+
+    /// Older files that saved only System, Dark or Light load as before; a saved theme ID and
+    /// imported files come back; an ID no longer offered falls back to its saved base.
+    #[test]
+    fn theme_ids_and_imported_themes_survive_a_round_trip_and_older_files_still_load() {
+        for (saved, theme) in [("System", ThemeChoice::System), ("Dark", ThemeChoice::Dark), ("Light", ThemeChoice::Light)] {
+            let older = Preferences::parse(&format!("{{\"theme\":\"{saved}\",\"scale_percent\":125}}"));
+            assert_eq!((older.theme, older.theme_file.as_deref(), older.scale_percent), (theme, None, 125), "{saved}");
+            assert!(older.custom_themes.is_empty());
+        }
+        let mut preferences = Preferences::default();
+        preferences.select_theme("gruvbox-light").unwrap();
+        assert_eq!((preferences.theme, preferences.theme_id()), (ThemeChoice::Light, "gruvbox-light"));
+        // Older builds read the base from `theme` and ignore the new fields.
+        let text = preferences.to_text();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!((value["theme"].as_str(), value["theme_file"].as_str()), (Some("Light"), Some("gruvbox-light")));
+        assert_eq!(Preferences::parse(&text), preferences);
+
+        assert_eq!(preferences.import_theme(BENCH), Ok("bench".into()));
+        let text = preferences.to_text();
+        let back = Preferences::parse(&text);
+        assert_eq!(back, preferences);
+        assert_eq!((back.theme_id(), back.custom_themes.len()), ("bench", 1));
+        assert!(back.active_theme_file().is_some_and(|file| !file.base.is_dark()));
+
+        // A removed or unknown ID keeps its base; System never uses a theme file.
+        let gone = Preferences::parse(r#"{"theme":"Light","theme_file":"retired-theme"}"#);
+        assert_eq!((gone.theme, gone.theme_file.as_deref(), gone.theme_id()), (ThemeChoice::Light, None, "light"));
+        let system = Preferences::parse(r#"{"theme":"System","theme_file":"nord"}"#);
+        assert_eq!((system.theme_file.as_deref(), system.theme_id()), (None, "system"));
+        // A saved imported theme that no longer reads is left out, not every setting with it.
+        let damaged = Preferences::parse(
+            r#"{"scale_percent":150,"custom_themes":[{"format":"solidcraft-theme/1"},{"format":"solidcraft-theme/1","name":"Ok","base":"dark"}]}"#,
+        );
+        assert_eq!((damaged.scale_percent, damaged.custom_themes.len()), (150, 1));
+    }
+
+    /// Imports go through the toolkit's checks: a malformed file changes nothing. Removing the
+    /// theme in use leaves its base.
+    #[test]
+    fn importing_a_theme_file_uses_it_and_refuses_malformed_ones() {
+        let mut preferences = Preferences::default();
+        for bad in ["not json", r#"{"format":"solidcraft-theme/1"}"#, r#"{"format":"other","name":"X"}"#] {
+            assert!(preferences.import_theme(bad).is_err(), "{bad}");
+        }
+        assert_eq!(preferences, Preferences::default());
+        assert!(preferences.import_theme(&" ".repeat(pcbcraft_chrome::theme::theme_files::MAX_BYTES + 1)).is_err());
+        assert_eq!(preferences.import_theme(BENCH), Ok("bench".into()));
+        assert!(!preferences.is_dark(Some(egui::Theme::Dark)), "the file's light base wins over Dark");
+        // Importing it again replaces it; a name taken by a built-in theme gets its own ID.
+        assert_eq!(preferences.import_theme(BENCH), Ok("bench".into()));
+        assert_eq!(preferences.import_theme(r#"{"format":"solidcraft-theme/1","name":"Nord","base":"dark"}"#), Ok("custom-nord".into()));
+        assert_eq!(preferences.custom_themes.len(), 2);
+        preferences.remove_theme("custom-nord").unwrap();
+        assert_eq!((preferences.theme, preferences.theme_id()), (ThemeChoice::Dark, "dark"));
+        assert!(preferences.remove_theme("nord").is_err(), "built-in themes cannot be removed");
+        assert!(preferences.select_theme("no-such-theme").is_err());
+    }
+
+    /// Choosing a theme changes the interface palette at once. Cancel puts the previous choice
+    /// back, Apply keeps the new one, and an imported file stays imported either way.
+    #[test]
+    fn theme_choices_follow_cancel_and_apply() {
+        let ctx = egui::Context::default();
+        let apply = |preferences: &Preferences| {
+            let dark = preferences.is_dark(None);
+            pcbcraft_chrome::theme::apply_theme(&ctx, dark, preferences.active_theme_file());
+            pcbcraft_chrome::Tokens::get()
+        };
+        let mut preferences = Preferences::default();
+        let plain = apply(&preferences);
+        assert_eq!(plain, pcbcraft_chrome::Tokens::dark());
+        let mut window = PreferencesWindow::new(preferences.clone());
+        preferences.select_theme("nord").unwrap();
+        let nord = apply(&preferences);
+        assert_ne!(nord.panel, plain.panel, "the chrome follows the theme");
+        assert_eq!((nord.board_canvas, nord.canvas, nord.board_front), (plain.board_canvas, plain.canvas, plain.board_front), "canvas colours stay");
+        preferences.import_theme(BENCH).unwrap();
+        cancel(&window.kept, &mut preferences);
+        assert_eq!((preferences.theme_id(), preferences.custom_themes.len()), ("dark", 1));
+        assert_eq!(apply(&preferences), plain);
+        preferences.select_theme("bench").unwrap();
+        window.kept = preferences.clone();
+        cancel(&window.kept, &mut preferences);
+        assert_eq!(preferences.theme_id(), "bench", "Cancel after Apply keeps the applied theme");
+        let bench = apply(&preferences);
+        assert_eq!(bench.panel, egui::Color32::from_rgb(0xf4, 0xef, 0xe2));
+        assert_eq!(bench.canvas, pcbcraft_chrome::Tokens::light().canvas, "a light-based theme keeps the light canvas");
+        pcbcraft_chrome::theme::apply(&ctx, true);
+    }
+
     #[test]
     fn the_system_theme_is_followed_only_when_asked() {
         let of = |theme| Preferences { theme, ..Preferences::default() };
@@ -1087,6 +1318,8 @@ mod tests {
     fn page_defaults_reset_only_that_page() {
         let mut preferences = Preferences {
             theme: ThemeChoice::Light,
+            theme_file: None,
+            custom_themes: Vec::new(),
             language: LanguageChoice::Hebrew,
             scale_percent: 150,
             navigation: Navigation { reverse_zoom: true, ..Navigation::default() },

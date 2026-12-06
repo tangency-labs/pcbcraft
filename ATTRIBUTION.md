@@ -309,6 +309,22 @@ zoom slots and leaves out the customisable bar and its context menu. The
 plus, a minus or a filled square. The toolkit and look revision was already a
 dependency, so this adds no package.
 
+The theme picker in `crates/chrome/src/theme_picker.rs` (#1035) follows the
+host composition of SolidCraft's Appearance theme browser in
+`crates/ui-egui/src/prefs/theme_picker.rs` and its import handling in
+`crates/ui-egui/src/prefs.rs` (`import_theme`, `remove_theme`) at revision
+`de3c68956eebed3aa0ac0ba26e91492fa6adaea8` (MIT OR Apache-2.0, copyright (c)
+2026 SolidCraft contributors). Kept: cards drawn from each theme's resolved
+tokens, the 20:1 high-contrast mark, revealing the theme in use when the picker
+comes back into view, importing through `theme_files::parse` and `add`, and an
+imported theme's removal handing over to its base. PCBcraft offers System, Dark
+and Light as cards, leaves out the Day/Night slots, filters, carousel, export,
+paste, drop, follow and theme options, and keeps its own canvas and layer
+colours. The built-in theme files and the picker parts come from the pinned
+`solidcraft-look` and `solidcraft-ui-kit`, already dependencies under the
+licence recorded in [the shared UI migration notes](docs/design/shared-ui-migration.md#source-and-licence-record),
+so this adds no package.
+
 `crates/craft-agents/` recreates SolidCraft's agent chat core from
 `crates/ui-egui/src/agent_chat/` at `c553365a2197a689e749389a6fbf707a38df9b61`
 (MIT OR Apache-2.0, copyright (c) 2026 SolidCraft contributors) until SolidCraft

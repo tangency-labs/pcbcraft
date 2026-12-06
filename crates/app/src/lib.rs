@@ -100,6 +100,7 @@ mod sheet_editing;
 mod sheet_parameters;
 mod sheet_split;
 mod sheet_text;
+mod theme_import;
 #[cfg(not(target_arch = "wasm32"))]
 mod ui_automation;
 mod unsaved;
@@ -539,8 +540,10 @@ pub struct PcbApp {
     /// Whether the browser's leave-page warning is on, once it has been set.
     #[cfg(target_arch = "wasm32")]
     leave_warning: Option<bool>,
-    /// The palette and zoom last applied, so they are set only when they change.
-    applied: Option<(bool, f32)>,
+    /// The palette, theme file ID and zoom last applied, so they are set only when they change.
+    applied: Option<(bool, Option<String>, f32)>,
+    /// The theme file picker Preferences › Appearance opened, until it reports.
+    theme_import: theme_import::ThemeImport,
     /// Recovery snapshots of unsaved work and the opt-in timed save to the project.
     #[cfg(not(target_arch = "wasm32"))]
     autosave: autosave::Autosave,
@@ -1042,7 +1045,7 @@ impl PcbApp {
             self.open_preferences();
         }
         if MenuItem::new("Keyboard Shortcuts…").named("file:keyboard_shortcuts").icon(MenuIcon::Keyboard).show(ui) {
-            self.dialog = Dialog::Preferences(preferences::PreferencesWindow::at_shortcuts(self.preferences));
+            self.dialog = Dialog::Preferences(preferences::PreferencesWindow::at_shortcuts(self.preferences.clone()));
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -1249,14 +1252,14 @@ impl PcbApp {
 
     /// Open Preferences on its first page, remembering the current settings for Cancel.
     fn open_preferences(&mut self) {
-        self.dialog = Dialog::Preferences(preferences::PreferencesWindow::new(self.preferences));
+        self.dialog = Dialog::Preferences(preferences::PreferencesWindow::new(self.preferences.clone()));
     }
 
     /// Run a Help row: a dialog, Preferences on its Shortcuts page, or the local report draft.
     fn help_action(&mut self, pick: Help) {
         match pick {
             Help::About => self.dialog = Dialog::About,
-            Help::Shortcuts => self.dialog = Dialog::Preferences(preferences::PreferencesWindow::at_shortcuts(self.preferences)),
+            Help::Shortcuts => self.dialog = Dialog::Preferences(preferences::PreferencesWindow::at_shortcuts(self.preferences.clone())),
             Help::Report => self.open_report(),
             #[cfg(not(target_arch = "wasm32"))]
             Help::CheckUpdates => {
@@ -1427,7 +1430,7 @@ impl PcbApp {
     fn open_assistant_settings(&mut self, request: assistant::SettingsRequest) {
         self.dismiss_library_pin_remap();
         self.dialog = match request {
-            assistant::SettingsRequest::Settings => Dialog::Preferences(preferences::PreferencesWindow::at_ai(self.preferences)),
+            assistant::SettingsRequest::Settings => Dialog::Preferences(preferences::PreferencesWindow::at_ai(self.preferences.clone())),
             assistant::SettingsRequest::Add(form) => Dialog::Agent { form, return_to: None },
         };
     }
@@ -1665,7 +1668,7 @@ impl PcbApp {
         }
         match workspace::ribbon_group(ui, "Editors", &editors) {
             Some(0) => self.split_editors(ui.ctx(), !self.views.is_split()),
-            Some(1) => self.dialog = Dialog::Preferences(preferences::PreferencesWindow::at_views(self.preferences)),
+            Some(1) => self.dialog = Dialog::Preferences(preferences::PreferencesWindow::at_views(self.preferences.clone())),
             Some(2) => self.toggle_editor_window(ui.ctx()),
             Some(3) => self.open_editor_window(ui.ctx()),
             _ => {}
@@ -3078,6 +3081,9 @@ impl PcbApp {
                     window.show(ctx, &mut self.preferences, &shortcuts, &mut self.library_preferences, self.session.libraries(), &mut self.assistant);
                 #[cfg(target_arch = "wasm32")]
                 let outcome = window.show(ctx, &mut self.preferences, &shortcuts, &mut self.library_preferences, self.session.libraries());
+                if std::mem::take(&mut window.import_theme) {
+                    self.start_theme_import(ctx);
+                }
                 match outcome {
                     preferences::Outcome::Open => self.dialog = Dialog::Preferences(window),
                     preferences::Outcome::Closed => {
@@ -3139,17 +3145,42 @@ impl PcbApp {
         }
     }
 
+    /// Apply the panel style, palette and zoom when they change, and take a finished theme file
+    /// import into the preferences.
     fn sync_style(&mut self, ctx: &egui::Context) {
+        self.poll_theme_import();
         self.preferences.panel_style.publish(ctx);
         let dark = self.preferences.is_dark(ctx.system_theme());
-        let zoom = self.preferences.zoom();
+        let file = self.preferences.active_theme_file();
+        let applied = (dark, file.map(|f| f.id.clone()), self.preferences.zoom());
         if self.applied.is_none() {
             pcbcraft_chrome::install(ctx);
         }
-        if self.applied != Some((dark, zoom)) {
-            theme::apply(ctx, dark);
-            ctx.set_zoom_factor(zoom);
-            self.applied = Some((dark, zoom));
+        if self.applied.as_ref() != Some(&applied) {
+            theme::apply_theme(ctx, dark, file);
+            ctx.set_zoom_factor(applied.2);
+            self.applied = Some(applied);
+        }
+    }
+
+    /// Open the theme file picker the Preferences window asked for; one at a time.
+    fn start_theme_import(&mut self, ctx: &egui::Context) {
+        if let Err(e) = self.theme_import.start(ctx) {
+            self.message = Some(format!("Theme import: {e}"));
+        }
+    }
+
+    /// Read a picked theme file into the preferences and use it, or say why it was refused.
+    /// A cancelled picker changes nothing.
+    fn poll_theme_import(&mut self) {
+        match self.theme_import.poll() {
+            Some(Ok(Some(text))) => {
+                if let Err(e) = self.preferences.import_theme(&text) {
+                    self.message = Some(format!("Theme import: {e}"));
+                }
+            }
+            Some(Err(e)) => self.message = Some(format!("Theme import: {e}")),
+            Some(Ok(None)) | None => {}
         }
     }
 
@@ -3348,7 +3379,8 @@ impl PcbApp {
         #[cfg(not(target_arch = "wasm32"))]
         self.update_tick(&ctx);
         self.poll_library_sources(&ctx);
-        let before = (self.session.revision(), self.preferences, std::mem::discriminant(&self.dialog), self.home, self.library_editors.stamp());
+        let before =
+            (self.session.revision(), self.preferences.clone(), std::mem::discriminant(&self.dialog), self.home, self.library_editors.stamp());
         self.sync_style(&ctx);
         // The window showing open command search draws it in place of its ribbon control.
         #[cfg(not(target_arch = "wasm32"))]
@@ -3414,7 +3446,9 @@ impl PcbApp {
                 if _native_framework { self.autosave.now() } else { std::time::Duration::from_secs_f64(ctx.input(|input| input.time).max(0.0)) };
             self.autosave_tick(&ctx, now);
         }
-        if before != (self.session.revision(), self.preferences, std::mem::discriminant(&self.dialog), self.home, self.library_editors.stamp()) {
+        if before
+            != (self.session.revision(), self.preferences.clone(), std::mem::discriminant(&self.dialog), self.home, self.library_editors.stamp())
+        {
             self.repaint_editors(&ctx);
         }
     }
@@ -3485,7 +3519,8 @@ impl PcbApp {
             self.library_frame(ui, integrated_titlebar);
             return;
         }
-        let before = (self.session.revision(), self.preferences, std::mem::discriminant(&self.dialog), self.home, self.library_editors.stamp());
+        let before =
+            (self.session.revision(), self.preferences.clone(), std::mem::discriminant(&self.dialog), self.home, self.library_editors.stamp());
         let had_dialog = !matches!(self.dialog, Dialog::None);
         let was_home = self.home;
         self.pointer = self.pointer_next.take();
@@ -3555,7 +3590,9 @@ impl PcbApp {
             ctx.request_repaint();
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
-        if before != (self.session.revision(), self.preferences, std::mem::discriminant(&self.dialog), self.home, self.library_editors.stamp()) {
+        if before
+            != (self.session.revision(), self.preferences.clone(), std::mem::discriminant(&self.dialog), self.home, self.library_editors.stamp())
+        {
             self.repaint_editors(&ctx);
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
@@ -3691,7 +3728,7 @@ impl eframe::App for PcbApp {
     /// Draw visible hosts, then release a dismissed native root and
     /// flush changed presentation settings and desktop history without an electrical edit or save.
     fn ui(&mut self, ui: &mut Ui, frame: &mut Frame) {
-        let before = self.preferences;
+        let before = self.preferences.clone();
         let previous_libraries = self.library_preferences.clone();
         self.frame_inner(ui, !IN_BROWSER);
         #[cfg(not(target_arch = "wasm32"))]

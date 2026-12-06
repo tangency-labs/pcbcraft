@@ -8,10 +8,15 @@ use std::cell::Cell;
 
 use egui::{Color32, CornerRadius, Stroke};
 
+pub use solidcraft_ui_kit::theme_files::{self, ThemeFile};
+
 thread_local! {
     /// Theme state belongs to the UI thread drawing the frame, so tests running side by side can't
     /// change one another's palette.
     static DARK: Cell<bool> = const { Cell::new(true) };
+    /// The palette of a shared theme file in place of the built-in one of its base, keyed by that
+    /// base. `None`: PCBcraft's own Dark and Light palettes.
+    static THEMED: Cell<Option<(bool, Tokens)>> = const { Cell::new(None) };
 }
 
 /// Unresolved parameter references on the paper, such as a misspelt `@sheet.Titel`, are drawn
@@ -404,9 +409,56 @@ impl Tokens {
         self
     }
 
-    /// The current palette on this thread.
+    /// The current palette on this thread: a shared theme's, when one is applied for the
+    /// current base, otherwise PCBcraft's own Dark or Light.
     pub fn get() -> Self {
-        if is_dark() { Self::dark() } else { Self::light() }
+        let dark = is_dark();
+        match THEMED.get() {
+            Some((base, tokens)) if base == dark => tokens,
+            _ if dark => Self::dark(),
+            _ => Self::light(),
+        }
+    }
+
+    /// PCBcraft's palette for `dark` with a shared theme's interface colours: panels, text,
+    /// accents, fields, the Home page and paged windows take the theme's tokens. The schematic,
+    /// board, stackup material and icon colours stay PCBcraft's own for that base, so layer
+    /// colours keep their meaning under any theme. The title bar keeps the theme's colour only
+    /// when the theme's text reads on it; otherwise it uses the panel header.
+    pub fn themed(dark: bool, theme: &solidcraft_theme::Tokens) -> Self {
+        let mut t = if dark { Self::dark() } else { Self::light() };
+        t.panel = theme.panel;
+        t.panel_header = theme.panel_header;
+        t.border = theme.border;
+        t.text = theme.text;
+        t.text_dim = theme.text_dim;
+        t.accent = theme.accent;
+        t.accent_soft = theme.accent_soft;
+        t.hover = theme.hover;
+        t.field = theme.field;
+        t.error = theme.error;
+        t.app_bar = if solidcraft_theme::contrast_ratio(theme.text, theme.app_bar) >= 4.5 { theme.app_bar } else { theme.panel_header };
+        t.app_bar_tab = mix(t.app_bar, theme.border, 0.5);
+        t.ribbon_tab_text = theme.form_primary;
+        t.file_background = theme.file_background;
+        t.file_surface = theme.file_surface;
+        t.file_border = theme.file_border;
+        t.file_dim = theme.file_dim;
+        t.file_rail = theme.file_rail;
+        t.file_rail_ink = theme.file_rail_ink;
+        t.file_rail_hover = theme.file_rail_hover;
+        t.file_primary = theme.file_primary;
+        t.file_primary_ink = theme.file_primary_ink;
+        t.file_primary_border = theme.file_primary_border;
+        t.badge = theme.file_rail;
+        t.badge_ink = theme.file_rail_ink;
+        t.dialog_body = theme.dialog_body;
+        t.dialog_footer = theme.dialog_footer;
+        t.dialog_rule = theme.dialog_rule;
+        t.selected_bg = theme.selected_bg;
+        t.form_primary = theme.form_primary;
+        t.form_dim = theme.form_dim;
+        t
     }
 }
 
@@ -453,11 +505,28 @@ fn visuals(t: Tokens, dark: bool) -> egui::Visuals {
     v
 }
 
+/// Install the shared built-in themes, once per process. Call it before preferences are read, so
+/// a saved theme ID can be found; later calls do nothing.
+pub fn install_themes() {
+    solidcraft_look::themes::install();
+}
+
 /// Switch to the dark or light palette and style the widgets to match. Call it when the choice
 /// changes, not every frame: it asks for a repaint.
 pub fn apply(ctx: &egui::Context, dark: bool) {
+    apply_theme(ctx, dark, None);
+}
+
+/// Switch to `theme`'s palette, or to PCBcraft's own Dark or Light (`None`), and style the widgets
+/// to match. `dark` is the base: the theme file's own when there is one. The shared toolkit's
+/// controls take the theme's resolved tokens, and PCBcraft's chrome takes [`Tokens::themed`].
+/// Call it when the choice changes, not every frame: it asks for a repaint.
+pub fn apply_theme(ctx: &egui::Context, dark: bool, theme: Option<&ThemeFile>) {
+    let resolved = theme.map(theme_files::resolve);
     DARK.set(dark);
     solidcraft_theme::set_dark(dark);
+    solidcraft_theme::set_custom(resolved.map(|tokens| solidcraft_theme::Custom { dark, tokens }));
+    THEMED.set(resolved.map(|tokens| (dark, Tokens::themed(dark, &tokens))));
     let t = Tokens::get();
     ctx.set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
     ctx.set_visuals(visuals(t, dark));
@@ -546,6 +615,63 @@ mod tests {
                 assert!(contrast(ink, surface) >= 4.5, "{ink:?} on {surface:?}");
             }
         }
+    }
+
+    /// Every built-in theme takes over the interface colours and keeps PCBcraft's canvas, layer,
+    /// material and icon colours for its base, and its text stays readable on the chrome.
+    #[test]
+    fn built_in_themes_theme_the_chrome_and_keep_the_canvas() {
+        install_themes();
+        let themes = theme_files::builtin();
+        assert!(themes.len() >= 20, "the toolkit's built-in themes are installed");
+        for theme in themes {
+            let dark = theme.base.is_dark();
+            let t = Tokens::themed(dark, &theme_files::resolve(theme));
+            let base = if dark { Tokens::dark() } else { Tokens::light() };
+            let canvas = |t: &Tokens| {
+                [
+                    t.canvas,
+                    t.canvas_ink,
+                    t.canvas_grid,
+                    t.symbol_body,
+                    t.schematic_paper,
+                    t.schematic_wire,
+                    t.schematic_no_connect,
+                    t.schematic_highlight,
+                    t.board_canvas,
+                    t.board_ink,
+                    t.board_front,
+                    t.board_back,
+                    t.board_inner,
+                    t.board_grid,
+                    t.stack_copper,
+                    t.stack_dielectric,
+                    t.icon_ink,
+                    t.icon_line,
+                ]
+            };
+            assert_eq!(canvas(&t), canvas(&base), "{}", theme.id);
+            for surface in [t.panel, t.panel_header, t.field, t.app_bar, t.dialog_body] {
+                assert!(contrast(t.text, surface) >= 3.0, "{}: text {:?} on {surface:?}", theme.id, t.text);
+            }
+        }
+    }
+
+    /// Applying a theme file gives both PCBcraft's chrome and the shared toolkit its colours;
+    /// applying none returns both to the plain palette.
+    #[test]
+    fn apply_theme_sets_the_chrome_and_the_shared_controls() {
+        install_themes();
+        let ctx = egui::Context::default();
+        let nord = theme_files::find("nord", &[]).expect("Nord is built in");
+        let resolved = theme_files::resolve(nord);
+        apply_theme(&ctx, nord.base.is_dark(), Some(nord));
+        assert_eq!(Tokens::get().panel, resolved.panel);
+        assert_eq!(solidcraft_theme::Tokens::get().panel, resolved.panel);
+        assert_eq!(ctx.global_style().visuals.panel_fill, resolved.panel);
+        apply(&ctx, true);
+        assert_eq!(Tokens::get(), Tokens::dark());
+        assert_eq!(solidcraft_theme::custom(), None);
     }
 
     #[test]

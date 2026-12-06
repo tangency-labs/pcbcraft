@@ -405,24 +405,7 @@ pub fn row<R>(ui: &mut Ui, label: &str, control: impl FnOnce(&mut Ui) -> R) -> O
 /// returned when it is skipped. A row opened from search results is outlined for a moment.
 pub fn row_with_keywords<R>(ui: &mut Ui, label: &str, keywords: &[&str], control: impl FnOnce(&mut Ui) -> R) -> Option<R> {
     let t = Tokens::get();
-    let (show, real, cursor, reveal) = with_search(ui, |search| {
-        let active = !search.query.is_empty();
-        let show = !active
-            || search.section_hit
-            || matches(&search.query, label)
-            || keywords.iter().chain(theme_keywords(label)).any(|word| matches(&search.query, word));
-        let real = search.probing == 0;
-        if show {
-            search.hits += 1;
-        }
-        let hit = Hit { page: search.page, label: label.to_owned() };
-        let cursor = active && real && show && search.last_found.get(search.cursor) == Some(&hit);
-        if active && real && show {
-            search.found.push(hit.clone());
-        }
-        let reveal = !active && search.reveal.as_ref().is_some_and(|(revealed, _)| *revealed == hit);
-        (show, real, cursor, reveal)
-    });
+    let (show, real, cursor, reveal) = search_row(ui, label, keywords);
     // A probe only counts matches. Drawing nothing keeps its rows out of the accessibility tree.
     if !show || !real {
         return None;
@@ -462,6 +445,54 @@ pub fn row_with_keywords<R>(ui: &mut Ui, label: &str, keywords: &[&str], control
         if cursor {
             ui.scroll_to_rect(rect, None);
         }
+    }
+    Some(inner.inner)
+}
+
+/// Count a searchable row and say whether to draw it: whether it is shown, whether this is a real
+/// pass rather than a probe, whether the search cursor is on it and whether to reveal it.
+fn search_row(ui: &Ui, label: &str, keywords: &[&str]) -> (bool, bool, bool, bool) {
+    with_search(ui, |search| {
+        let active = !search.query.is_empty();
+        let show = !active
+            || search.section_hit
+            || matches(&search.query, label)
+            || keywords.iter().chain(theme_keywords(label)).any(|word| matches(&search.query, word));
+        let real = search.probing == 0;
+        if show {
+            search.hits += 1;
+        }
+        let hit = Hit { page: search.page, label: label.to_owned() };
+        let cursor = active && real && show && search.last_found.get(search.cursor) == Some(&hit);
+        if active && real && show {
+            search.found.push(hit.clone());
+        }
+        let reveal = !active && search.reveal.as_ref().is_some_and(|(revealed, _)| *revealed == hit);
+        (show, real, cursor, reveal)
+    })
+}
+
+/// A searchable label with a control below it across the whole form width, for a control too
+/// large for the label column, such as the theme browser. Search treats it as [`row_with_keywords`]
+/// does: during a probe or when it does not match, nothing is drawn and `None` is returned.
+pub fn wide_row<R>(ui: &mut Ui, label: &str, keywords: &[&str], control: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    let (show, real, cursor, _) = search_row(ui, label, keywords);
+    if !show || !real {
+        return None;
+    }
+    let t = Tokens::get();
+    let inner = ui.vertical(|ui| {
+        ui.label(RichText::new(label).size(t.font_label).color(t.text));
+        control(ui)
+    });
+    if cursor {
+        ui.painter().rect_stroke(
+            inner.response.rect.expand2(vec2(t.space_6, t.space_2)),
+            t.radius_sm,
+            Stroke::new(1.5, t.form_primary),
+            StrokeKind::Outside,
+        );
+        ui.scroll_to_rect(inner.response.rect, None);
     }
     Some(inner.inner)
 }

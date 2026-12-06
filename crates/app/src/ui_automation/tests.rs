@@ -264,7 +264,7 @@ const DISMISS_OPENERS: &[(&str, Opener)] = &[
     ("local_mcp", |h| h.state_mut().dialog = crate::Dialog::LocalMcp { error: None, copied: false }),
     ("preferences", |h| {
         let app = h.state_mut();
-        app.dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::at_shortcuts(app.preferences));
+        app.dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::at_shortcuts(app.preferences.clone()));
     }),
     ("new_library", |h| h.state_mut().dialog = crate::Dialog::NewLibrary(Default::default())),
     ("report_issue", |h| h.state_mut().open_report()),
@@ -2593,4 +2593,57 @@ fn named_item_edit_switches_to_the_open_symbol_the_second_time() {
     assert_eq!(h.state().library_editors.active, Some(document));
     assert_eq!(h.state().library_editors.notice(), Some("Switched to the open symbol; its edits were kept."));
     assert_eq!(h.state().message, None);
+}
+
+/// The theme picker publishes a live target for its import button and each theme card. A named
+/// click on a built-in card changes the interface palette but not the canvas colours, Cancel
+/// puts the previous theme back, and Apply keeps a chosen one.
+#[test]
+fn named_theme_cards_choose_a_theme_and_follow_cancel_and_apply() {
+    let mut h = ready();
+    h.state_mut().dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::new(h.state().preferences.clone()));
+    h.run();
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"preferences:theme"})).unwrap();
+    let names: Vec<_> = handles["handles"].as_array().unwrap().iter().filter_map(|entry| entry["name"].as_str()).collect();
+    for expected in ["preferences:theme_import", "preferences:theme:system", "preferences:theme:dark", "preferences:theme:light"] {
+        assert!(names.contains(&expected), "{expected} in {names:?}");
+    }
+    assert!(names.len() > 6, "built-in theme cards are published: {names:?}");
+    let plain = pcbcraft_chrome::Tokens::get();
+    let before = h.state().session.revision();
+
+    // A light-based and a dark-based built-in theme whose cards are in view.
+    let visible = |dark: bool| {
+        pcbcraft_chrome::theme::theme_files::builtin()
+            .iter()
+            .map(|theme| (theme.base.is_dark(), format!("preferences:theme:{}", theme.id)))
+            .find(|(base, handle)| *base == dark && names.contains(&handle.as_str()))
+            .map(|(_, handle)| handle)
+            .unwrap_or_else(|| panic!("a built-in card with dark={dark} is in view: {names:?}"))
+    };
+    let (card, dark_card) = (visible(false), visible(true));
+    let card = card.as_str();
+    click_handle(&mut h, card);
+    assert_eq!(format!("preferences:theme:{}", h.state().preferences.theme_id()), card);
+    assert_eq!(h.state().preferences.theme, crate::ThemeChoice::Light);
+    let themed = pcbcraft_chrome::Tokens::get();
+    assert_ne!(themed.panel, plain.panel);
+    assert_eq!(themed.canvas, pcbcraft_chrome::Tokens::light().canvas, "the schematic keeps PCBCraft's light canvas");
+    assert_eq!(themed.board_front, pcbcraft_chrome::Tokens::light().board_front, "layer colours stay");
+    click_handle(&mut h, "preferences:cancel");
+    assert_eq!(h.state().preferences.theme_id(), "dark");
+    assert_eq!(pcbcraft_chrome::Tokens::get(), plain);
+
+    // A dark-based built-in theme, kept with Apply.
+    h.state_mut().dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::new(h.state().preferences.clone()));
+    h.run();
+    click_handle(&mut h, &dark_card);
+    click_handle(&mut h, "preferences:apply");
+    click_handle(&mut h, "preferences:cancel");
+    assert_eq!(format!("preferences:theme:{}", h.state().preferences.theme_id()), dark_card);
+    assert_eq!(h.state().preferences.theme, crate::ThemeChoice::Dark);
+    let nord = pcbcraft_chrome::Tokens::get();
+    assert_ne!(nord.panel, plain.panel);
+    assert_eq!((nord.canvas, nord.board_canvas), (plain.canvas, plain.board_canvas));
+    assert_eq!(h.state().session.revision(), before, "a theme is not a project edit");
 }

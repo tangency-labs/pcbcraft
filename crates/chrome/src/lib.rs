@@ -42,6 +42,7 @@ pub mod selection_filters;
 pub mod settings;
 pub mod shell;
 pub mod theme;
+pub mod theme_picker;
 mod titlebar;
 pub mod units;
 pub mod workspace;
@@ -54,6 +55,7 @@ pub mod board_setup;
 /// Install the shared icon set and PCBcraft's interface fonts before drawing the application.
 pub fn install(ctx: &egui::Context) {
     install_text();
+    theme::install_themes();
     ribbon_icons::install();
     #[cfg(not(target_arch = "wasm32"))]
     solidcraft_look::glyphs::install();

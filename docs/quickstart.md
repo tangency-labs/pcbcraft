@@ -895,6 +895,10 @@ to the light theme:
 {"command": "app.set_preferences", "params": {"theme": "light"}}
 ```
 
+A built-in theme from `inspect_editor` `preferences.themes` works the same way,
+for example `{"theme_file": "nord"}`; it changes the interface, not the canvas
+colours.
+
 The window splits and changes palette, but the project's revision, unsaved state
 and undo history stay as they were. A headless session refuses these commands
 and says they need a live editor.

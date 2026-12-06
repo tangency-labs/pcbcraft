@@ -100,7 +100,20 @@ unmodified font data, preserving portable glyph coverage for project names and
 metadata in headless tests as well as desktop/browser hosts.
 
 PCBcraft's theme facade synchronizes the shared dark/light state while retaining
-its existing schematic, board and material tokens. Control adapters migrate
+its existing schematic, board and material tokens. It also installs the look's
+built-in theme files (`solidcraft_look::themes::install`) before preferences are
+read, and Preferences › Appearance composes the kit's theme browser parts
+(`theme_toolbar`, `theme_import_button`, `theme_browser`, `theme_card`) in
+`crates/chrome/src/theme_picker.rs`. A chosen theme file is resolved by
+`solidcraft_ui_kit::theme_files` and set as the shared toolkit's custom palette
+(`solidcraft_theme::set_custom`), and PCBcraft's chrome tokens take its
+interface colours (`Tokens::themed`). Schematic, board, stackup material and
+icon colours stay PCBcraft's own for the theme's dark or light base. Imported
+files go through `theme_files::parse` and `theme_files::add` and are saved in
+their `solidcraft-theme/1` form in preferences. Per-tab surfaces keyed by
+SolidCraft tab names are left out, as the toolkit allows. Not adopted yet: the
+Day/Night slots for System, theme options and overlays in the picker, theme
+filters, export, accent colours and colour-vision modes. Control adapters migrate
 inside that facade rather than putting toolkit-specific state in document
 models. Accessibility role/identity APIs and scroll fixtures follow egui 0.37;
 previously unnamed controls receive explicit accessible names.
