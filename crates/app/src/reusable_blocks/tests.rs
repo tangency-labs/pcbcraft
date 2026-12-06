@@ -1,5 +1,5 @@
 use super::*;
-use egui_kittest::Harness;
+use egui_kittest::{Harness, kittest::Queryable};
 use pcbcraft_engine::{Session, SessionScope, hierarchy, net_labels, schematic::Point, sheet_text};
 use serde_json::{Value, json};
 use std::{
@@ -177,12 +177,14 @@ fn ui_handles(harness: &mut Harness<'_, PcbApp>) -> Vec<(String, bool, egui::Pos
     harness.state().automation.test_targets(host)
 }
 
-/// Click a visible, enabled UI handle with the requested pointer button.
+/// Click a screen point with `button` using real multi-frame hover, press, and release events.
 fn pointer_click_pos(harness: &mut Harness<'_, PcbApp>, pos: egui::Pos2, button: egui::PointerButton) {
-    harness.input_mut().events.push(egui::Event::PointerMoved(pos));
-    harness.input_mut().events.push(egui::Event::PointerButton { pos, button, pressed: true, modifiers: egui::Modifiers::NONE });
-    harness.input_mut().events.push(egui::Event::PointerButton { pos, button, pressed: false, modifiers: egui::Modifiers::NONE });
+    harness.hover_at(pos);
     harness.run();
+    for pressed in [true, false] {
+        harness.event(egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE });
+        harness.run();
+    }
 }
 
 /// Left-click a visible, enabled named UI handle and run one frame without waiting for repaint settle
@@ -191,14 +193,16 @@ fn click_handle_step(harness: &mut Harness<'_, PcbApp>, handle: &str) {
     let (_, enabled, center) =
         ui_handles(harness).into_iter().find(|(name, _, _)| name == handle).unwrap_or_else(|| panic!("missing ui handle `{handle}`"));
     assert!(enabled, "ui handle `{handle}` is disabled");
-    harness.input_mut().events.push(egui::Event::PointerMoved(center));
-    harness.input_mut().events.push(egui::Event::PointerButton {
+    harness.hover_at(center);
+    harness.step();
+    harness.event(egui::Event::PointerButton {
         pos: center,
         button: egui::PointerButton::Primary,
         pressed: true,
         modifiers: egui::Modifiers::NONE,
     });
-    harness.input_mut().events.push(egui::Event::PointerButton {
+    harness.step();
+    harness.event(egui::Event::PointerButton {
         pos: center,
         button: egui::PointerButton::Primary,
         pressed: false,
@@ -231,20 +235,7 @@ fn right_click_handle(harness: &mut Harness<'_, PcbApp>, handle: &str) {
 
 /// Dismiss any open popup menu with Escape.
 fn press_escape(harness: &mut Harness<'_, PcbApp>) {
-    harness.input_mut().events.push(egui::Event::Key {
-        key: egui::Key::Escape,
-        physical_key: None,
-        pressed: true,
-        repeat: false,
-        modifiers: egui::Modifiers::NONE,
-    });
-    harness.input_mut().events.push(egui::Event::Key {
-        key: egui::Key::Escape,
-        physical_key: None,
-        pressed: false,
-        repeat: false,
-        modifiers: egui::Modifiers::NONE,
-    });
+    harness.key_press(egui::Key::Escape);
     harness.run();
 }
 
@@ -294,17 +285,6 @@ fn switch_session_scope(app: &mut PcbApp, scope: SessionScope) {
     session.open_snapshot(snap);
     app.session = session;
     app.views.bind_opened_project(&app.session);
-}
-
-/// Project one schematic model point in `view` to window-local screen coordinates via `ui.project`.
-fn project_model_point(harness: &mut Harness<'_, PcbApp>, view: u64, pt: Point) -> egui::Pos2 {
-    let ctx = harness.ctx.clone();
-    let projected = pcbcraft_mcp::live::call_editor(
-        &mut crate::live_control::LiveEditor { app: harness.state_mut(), ctx: &ctx },
-        &json!({"method":"engine.execute","params":{"command":"ui.project","params":{"view":view,"at":{"x_nm":pt.x_nm,"y_nm":pt.y_nm}}}}),
-    )
-    .expect("ui.project must succeed");
-    egui::pos2(projected["x"].as_f64().unwrap() as f32, projected["y"].as_f64().unwrap() as f32)
 }
 
 /// Extract the full inspected schematic state (components, netlist, sheets, symbols, wires, net
@@ -664,9 +644,11 @@ fn five_part_gui_save_and_insert_matches_headless_and_live_mcp() {
     );
 
     // Undo the ordinary edit, then 1-step Undo reverts the entire GUI block insertion.
+    // Session revisions never repeat across undo/redo, so snapshot identity proves full rollback.
     dest.state_mut().session.apply("edit.undo", &Value::Null).unwrap();
-    assert_eq!(dest.state().session.revision(), rev_before_edit);
+    assert_eq!(dest.state().session.revision(), rev_before_edit + 2);
     dest.state_mut().session.apply("edit.undo", &Value::Null).unwrap();
+    assert!(Arc::ptr_eq(&dest_snap, &dest.state().session.snapshot().unwrap()));
     assert_eq!(dest.state().session.inspect()["project"], dest_before_project);
 }
 
@@ -828,7 +810,8 @@ fn real_ui_menus_enforce_readonly_busy_and_open_addressed_dialogs() {
     assert!(!h.state().reusable_block_busy());
 
     // 3. Schematic canvas blank area context menu & Hierarchy sheet-symbol context menu.
-    let blank_pos = egui::pos2(1200.0, 520.0);
+    let canvas_rect = h.get_by_label("Schematic canvas").rect();
+    let blank_pos = egui::pos2(canvas_rect.right() - 120.0, canvas_rect.center().y);
     pointer_click_pos(&mut h, blank_pos, egui::PointerButton::Secondary);
     let handles = ui_handles(&mut h);
     assert!(handles.iter().any(|(n, e, _)| n == &canvas_save && *e), "canvas Save as Block… must be enabled in Edit");
@@ -846,7 +829,7 @@ fn real_ui_menus_enforce_readonly_busy_and_open_addressed_dialogs() {
         let size = project.sheet_symbol_size(block);
         Point { x_nm: block.at.x_nm + size.x_nm / 2, y_nm: block.at.y_nm + size.y_nm / 2 }
     };
-    let sym_center = project_model_point(&mut h, view, sym_model_center);
+    let sym_center = h.state().views.active.camera.screen(sym_model_center, canvas_rect);
     pointer_click_pos(&mut h, sym_center, egui::PointerButton::Secondary);
     let handles = ui_handles(&mut h);
     assert!(handles.iter().any(|(n, e, _)| n == &hierarchy_save && *e), "hierarchy Save as Block… must be enabled in Edit");
