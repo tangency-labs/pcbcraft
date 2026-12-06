@@ -3196,6 +3196,22 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: board::route_length::MEASURE_ROUTES,
+        title: "Measure Routes",
+        summary: "Report one addressed net's routed length without editing: total and per copper layer, track, arc and via counts, and via barrel lengths per layer pair from the stackup. With from and to pads, also the routed path between them with its layers, vias and stubs. Parallel routes and zone-joined copper are ambiguous, unrouted pads not_connected.",
+        params: &[
+            BOARD,
+            Param {
+                name: "target",
+                required: true,
+                summary: "A scoped net target of this board, persistent or derived",
+                kind: ParamKind::ClassTarget,
+            },
+            Param { name: "from", required: false, summary: "Pad the measured path starts at; give with to", kind: ParamKind::PadAddress },
+            Param { name: "to", required: false, summary: "Pad the measured path ends at; give with from", kind: ParamKind::PadAddress },
+        ],
+    },
+    Command {
         id: board::route::PLAN_ROUTE,
         title: "Plan Route",
         summary: "Plan one route on a copper layer with effective width, clearance and board-edge rules, without editing. To commit a fresh reached plan, submit the full route including any fixed prefix and layer changes, replacements, via_moves, merge_same_net and expected_revision to pcb.add_tracks.",
@@ -4607,6 +4623,7 @@ impl Session {
             | board::power::TRACK_CAPACITY
             | board::power::VOLTAGE_DROP
             | board::power::VOLTAGE_DROP_CONTEXT
+            | board::route_length::MEASURE_ROUTES
             | board::route::PLAN_ROUTE
             | EXPORT_FABRICATION
             | netlist::EXPORT_BOARD_NETLIST
@@ -4922,6 +4939,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.voltage_drop_context(params);
         }
+        if id == board::route_length::MEASURE_ROUTES {
+            self.validate_project_command(id, params)?;
+            return self.measure_routes_query(params);
+        }
         if id == board::route::PLAN_ROUTE {
             self.validate_project_command(id, params)?;
             return self.route_plan_query(params);
@@ -5232,6 +5253,7 @@ impl Session {
                     | board::power::TRACK_CAPACITY
                     | board::power::VOLTAGE_DROP
                     | board::region::INSPECT_REGION
+                    | board::route_length::MEASURE_ROUTES
             )
             && let Some(project) = self.project().filter(|p| !p.board.arcs.is_empty())
         {
@@ -5296,6 +5318,7 @@ impl Session {
                 | board::power::TRACK_CAPACITY
                 | board::power::VOLTAGE_DROP
                 | board::power::VOLTAGE_DROP_CONTEXT
+                | board::route_length::MEASURE_ROUTES
                 | board::route::PLAN_ROUTE
                 | EXPORT_FABRICATION
                 | netlist::EXPORT_BOARD_NETLIST
@@ -5705,6 +5728,9 @@ impl Session {
             }
             board::power::VOLTAGE_DROP_CONTEXT => {
                 self.voltage_drop_context(params)?;
+            }
+            board::route_length::MEASURE_ROUTES => {
+                self.measure_routes_query(params)?;
             }
             board::route::PLAN_ROUTE => {
                 self.route_plan_query(params)?;

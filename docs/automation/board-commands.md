@@ -291,11 +291,16 @@ that moves them:
 {"revision": 12, "dragged_tracks": {
   "board": "<board uuid>", "count": 1, "truncated": false,
   "tracks": [{"id": "<track uuid>", "layer": "<layer uuid>", "width_nm": 250000, "locked": false,
-              "start": {"x_nm": 1000000, "y_nm": 1000000}, "end": {"x_nm": 0, "y_nm": 2000000}}]}}
+              "start": {"x_nm": 1000000, "y_nm": 1000000}, "end": {"x_nm": 0, "y_nm": 2000000},
+              "length_nm": 1414214}]}}
 ```
 
 Each entry has the shape of a track in the board inspection, with its committed
-ends, in track-ID order. Identity, layer and width never change; tracks carry no
+ends, in track-ID order. Board inspection adds `length_nm` to every track (start
+to end, rounded to the nanometre), so a caller can sum a selection; the length
+is not stored. Arc records stay exactly as `pcb.set_arcs` accepts them, so they
+carry no length; `pcb.measure_routes` reports arcs by swept length. For a net's routed length, use
+[`pcb.measure_routes`](../pcb/route-length.md). Identity, layer and width never change; tracks carry no
 net of their own, so the net comes from board connectivity. `count` is the total
 number of dragged tracks. The list stops at 256 entries (`truncated: true` when
 more moved); read the board back for the rest. A move that drags nothing, or an
