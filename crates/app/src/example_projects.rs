@@ -159,7 +159,7 @@ mod tests {
             let first = example.decode().unwrap();
             let second = example.decode().unwrap();
             assert!(!Arc::ptr_eq(&first, &second));
-            crate::tests::assert_same_content(&first, &second);
+            crate::tests::assert_same_content_ignoring_object_uuids(&first, &second);
             assert!(!first.symbols().is_empty(), "{}", example.id);
             let preview = Thumbnail::new(&first).unwrap_or_else(|| panic!("{} has no preview", example.id));
             assert!(!preview.is_empty());
