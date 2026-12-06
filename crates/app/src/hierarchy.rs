@@ -510,16 +510,20 @@ pub(super) fn input(
     } else if !response.context_menu_opened() {
         ui.data_mut(|data| data.remove::<(Kind, u64, Point)>(menu_id));
     }
-    if (enabled || response.context_menu_opened())
-        && let Some((kind, id, _)) = ui.data(|data| data.get_temp::<(Kind, u64, Point)>(menu_id))
+    let target = (enabled || response.context_menu_opened()).then(|| ui.data(|data| data.get_temp::<(Kind, u64, Point)>(menu_id))).flatten();
+    if let Some((kind, id, _)) = target
+        && (!kind.allowed(filters) || !kind.exists(project, id))
     {
-        if !kind.allowed(filters) || !kind.exists(project, id) {
-            ui.data_mut(|data| data.remove::<(Kind, u64, Point)>(menu_id));
-            if response.context_menu_opened() {
-                egui::Popup::close_id(ui.ctx(), egui::Popup::default_response_id(response));
-                return Some(None);
-            }
-        } else if let Some(menu) = pcbcraft_chrome::menu::named_context_with_click(
+        ui.data_mut(|data| data.remove::<(Kind, u64, Point)>(menu_id));
+        if response.context_menu_opened() {
+            egui::Popup::close_id(ui.ctx(), egui::Popup::default_response_id(response));
+            return Some(None);
+        }
+    }
+    if let Some((kind, id, _)) = target
+        && kind.allowed(filters)
+        && kind.exists(project, id)
+        && let Some(menu) = pcbcraft_chrome::menu::named_context_with_click(
             response,
             format!("canvas_menu:{}:schematic:hierarchy:{}", view.0, kind.object_id(id)),
             routed,
@@ -551,9 +555,9 @@ pub(super) fn input(
                     MenuItem::new(label).shortcut(key).show(ui).then(|| Click::HierarchyClipboard(kind, id, action, ui.ctx().clone()))
                 })
             },
-        ) {
-            return Some(menu.inner);
-        }
+        )
+    {
+        return Some(menu.inner);
     }
     if !enabled || ui.ctx().egui_wants_keyboard_input() {
         return None;

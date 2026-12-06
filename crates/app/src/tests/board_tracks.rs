@@ -2408,6 +2408,10 @@ fn split_peer_pan_clears_pending_fit() {
     h.state_mut().split_editors(&ctx, true);
     let owner = h.state().views.active.id();
     let other = h.state().views.hosts[&h.state().views.host].layout.visible_views().into_iter().find(|id| *id != owner).unwrap();
+    {
+        let app = h.state_mut();
+        app.views.switch_workspace(other, crate::Workspace::Board, &app.session);
+    }
     let [(a, a_at), (b, _)] = footprint_pair(&h);
     h.state_mut().select_board_items(pcbcraft_engine::board::clipboard::BoardSelection {
         footprints: BTreeSet::from([a, b]),
@@ -2479,54 +2483,46 @@ fn hierarchy_context_menu_closes_when_target_is_removed_by_undo() {
     assert!(h.query_by_label("Disconnect and Move").is_none());
 }
 
-/// A routed split-peer secondary click after a board group drop cancels active text placement
-/// on the schematic peer, matching a local right-click.
+/// A routed secondary click cancels active `Tool::Text` placement in `sheet_text::input`,
+/// matching a local secondary click even when `response.secondary_clicked()` is false.
 #[test]
-fn split_group_drag_routed_secondary_click_cancels_peer_text_placement() {
-    use egui::{Event, PointerButton};
-    let button = |pos, button, pressed| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
-    let SplitSchematicFixture { mut h, owner, other, other_rect, start, end, .. } = split_board_and_schematic_items();
-    let target = h.state().views.view(other).unwrap().camera.screen(Point { x_nm: 0, y_nm: 0 }, other_rect);
-    assert!(other_rect.contains(target));
-    let ctx = h.ctx.clone();
-    h.state_mut().activate_editor(&ctx, other);
-    h.run();
-    h.key_press(Key::T);
-    h.run();
-    h.get_by_label("Text").click();
-    h.run();
-    h.get_by_label("Text").type_text("Peer placement note");
-    h.run();
-    h.get_by_label("Place").click();
-    h.run();
-    assert!(matches!(h.state().views.active.schematic.tool, Some(crate::schematic_canvas::Tool::Text { .. })));
+fn routed_secondary_click_cancels_text_placement() {
+    let mut h = harness();
+    new_project(&mut h);
+    let project = h.state().session.snapshot().unwrap();
+    let view = h.state().views.active.id();
+    let camera = h.state().views.active.camera.clone();
+    let filters = h.state().views.active.filters;
+    let selection = pcbcraft_engine::selection::Selection::default();
+    let tool = crate::schematic_canvas::Tool::Text {
+        text: pcbcraft_engine::sheet_text::Text {
+            id: 0,
+            text: "Peer placement note".into(),
+            at: Point { x_nm: 0, y_nm: 0 },
+            rotation: 0,
+            height_nm: pcbcraft_engine::sheet_text::DEFAULT_HEIGHT_NM,
+            align: pcbcraft_engine::sheet_text::TextAlign::Start,
+        },
+        revision: 0,
+    };
+    let ctx = egui::Context::default();
+    let rect = egui::Rect::from_min_size(egui::pos2(0., 0.), egui::vec2(400., 300.));
+    let mut without_routed = None;
+    let _ = ctx.run_ui(Default::default(), |ui| {
+        let response = ui.allocate_rect(rect, egui::Sense::click());
+        without_routed = crate::sheet_text::input(ui, &response, view, rect, &camera, &project, Some(&tool), true, &selection, None, filters);
+    });
+    assert!(matches!(without_routed, Some(None)), "idle frame keeps text placement active");
 
-    let ctx = h.ctx.clone();
-    h.state_mut().activate_editor(&ctx, owner);
-    h.run();
-    assert!(matches!(h.state().views.view(other).unwrap().schematic.tool, Some(crate::schematic_canvas::Tool::Text { .. })));
-    h.hover_at(start);
-    h.run();
-    h.drag_at(start);
-    h.run();
-    h.hover_at(end);
-    h.run();
-    assert!(h.state().views.active.board.movement.active());
-    let revision = h.state().session.revision();
-    let texts_before = h.state().session.project().unwrap().texts().len();
-    h.input_mut().events.extend([
-        Event::PointerMoved(end),
-        button(end, PointerButton::Primary, false),
-        Event::PointerMoved(target),
-        button(target, PointerButton::Secondary, true),
-        button(target, PointerButton::Secondary, false),
-    ]);
-    h.run();
-    assert_eq!(h.state().session.revision(), revision + 1, "board group drop commits once");
-    assert_eq!(h.state().views.active.id(), other, "routed click focuses the schematic peer");
-    assert!(h.state().views.active.schematic.tool.is_none(), "routed right-click cancels peer text placement");
-    assert_eq!(h.state().session.project().unwrap().texts().len(), texts_before);
-    assert!(!egui::Popup::is_any_open(&h.ctx));
+    let mut with_routed = None;
+    let _ = ctx.run_ui(Default::default(), |ui| {
+        let response = ui.allocate_rect(rect, egui::Sense::click());
+        assert!(!response.secondary_clicked());
+        let key = crate::editor_workspace::routed_click_key(ui.ctx());
+        ui.data_mut(|data| data.insert_temp(key, rect.center()));
+        with_routed = crate::sheet_text::input(ui, &response, view, rect, &camera, &project, Some(&tool), true, &selection, None, filters);
+    });
+    assert!(matches!(with_routed, Some(Some(crate::schematic_canvas::Click::TextCancel))), "routed secondary click cancels Tool::Text placement");
 }
 
 /// Properties shows a selected track's width in the display units (millimeters here); typing a

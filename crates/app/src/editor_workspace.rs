@@ -25,7 +25,7 @@ pub(super) struct RoutedClick {
 }
 
 /// Scope a pending click to the viewport currently painting its target pane.
-fn routed_click_key(ctx: &egui::Context) -> egui::Id {
+pub(super) fn routed_click_key(ctx: &egui::Context) -> egui::Id {
     egui::Id::unique(("routed_split_secondary", ctx.viewport_id()))
 }
 
