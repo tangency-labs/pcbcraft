@@ -1,0 +1,498 @@
+//! Read-only routed-length measurement for one addressed net.
+//!
+//! The measurement reuses the voltage-drop copper topology
+//! ([`super::power::voltage_drop::graph::topology`]) without zones, so contacts,
+//! track splits at junctions, arcs and via barrels resolve exactly as they do for
+//! the drop analysis. It reports the net's routed length per copper layer with
+//! via barrels per layer pair, and optionally the routed path between two pads of
+//! the net with the stubs that leave it. Lengths it cannot define — copper joined
+//! through a pour, parallel routes, unplaceable contacts — are explicit statuses
+//! with reasons, never guesses.
+
+use super::power::{
+    pad_name, resolve_net_membership,
+    voltage_drop::graph::{self, EdgeKind, Topology},
+};
+use crate::{CommandError, Session, nets::ClassTarget};
+use serde_json::{Value, json};
+use std::{
+    cmp::{Ordering, Reverse},
+    collections::{BTreeMap, BTreeSet, BinaryHeap},
+};
+use uuid::Uuid;
+
+/// Measure one addressed net's routed copper length, and optionally the routed
+/// length between two of its pads.
+pub const MEASURE_ROUTES: &str = "pcb.measure_routes";
+
+/// Version of the route-length report contract, raised when the report shape changes.
+pub(crate) const REPORT_VERSION: u8 = 1;
+
+/// Path objects listed before the list is truncated; the total stays reported.
+const MAX_PATH_OBJECTS: usize = 1000;
+
+/// Stubs listed before the list is truncated; the total stays reported.
+const MAX_STUBS: usize = 100;
+
+/// Objects listed per stub before that stub's list is truncated.
+const MAX_STUB_OBJECTS: usize = 32;
+
+/// The stated measurement conventions, repeated in every report.
+fn conventions() -> Value {
+    json!({
+        "pad_entry": "a track or arc ending inside a pad or via is measured from its own end; the pad centre and copper inside the land are not counted",
+        "arcs": "arc tracks count their swept centerline length",
+        "junctions": "tracks split where another track meets them, so a T-junction counts each side once",
+        "via_barrels": "reported separately per contacted layer pair from the stackup distance; null when a stratum between the layers has no thickness; with_vias_nm adds them",
+        "zones": "zone copper is not routed length; a path whose copper touches a filled same-net zone is ambiguous",
+        "stubs": "branches that leave the path at an interior junction; branches at the end pads are other connections and are not listed"
+    })
+}
+
+/// A path length for the shortest-path queue, ordered by total comparison.
+#[derive(Clone, Copy, PartialEq)]
+struct Length(f64);
+
+impl Eq for Length {}
+
+impl PartialOrd for Length {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Length {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+/// Copper length totals in report order, keyed by layer.
+#[derive(Default)]
+struct LayerTotals {
+    length_nm: f64,
+    tracks: usize,
+    arcs: usize,
+}
+
+/// Layer rows in the given order (stackup order, top first) for the layers that carry length.
+fn layer_rows(totals: &BTreeMap<Uuid, LayerTotals>, layers: &[(Uuid, String)]) -> Vec<Value> {
+    layers
+        .iter()
+        .filter_map(|(id, name)| {
+            totals.get(id).map(
+                |total| json!({"layer": id, "name": name, "length_nm": total.length_nm.round() as i64, "tracks": total.tracks, "arcs": total.arcs}),
+            )
+        })
+        .collect()
+}
+
+/// The name of one layer for barrel rows, empty when the layer is not on the board.
+fn layer_name(layers: &[(Uuid, String)], id: Uuid) -> &str {
+    layers.iter().find(|(layer, _)| *layer == id).map_or("", |(_, name)| name.as_str())
+}
+
+/// Sum two barrel lengths, unknown when either is unknown.
+fn add_height(total: Option<i64>, height: Option<i64>) -> Option<i64> {
+    total.zip(height).map(|(total, height)| total + height)
+}
+
+/// The whole net's routed length: tracks and arcs per layer, via count and the
+/// barrel span of every via between its outermost contacted layers, grouped by
+/// layer pair. A capped net still reports its tracks and vias. When the cap or a
+/// refused contact leaves contacts unresolved, the refusal is named in `reasons`
+/// and the barrel totals are `null`; track lengths stay numeric.
+fn net_report(topology: &Topology, layers: &[(Uuid, String)]) -> Value {
+    let mut totals: BTreeMap<Uuid, LayerTotals> = BTreeMap::new();
+    for track in &topology.tracks {
+        let total = totals.entry(track.layer).or_default();
+        total.length_nm += track.length_nm;
+        match track.kind {
+            EdgeKind::Arc => total.arcs += 1,
+            _ => total.tracks += 1,
+        }
+    }
+    let length_nm: f64 = topology.tracks.iter().map(|track| track.length_nm).sum();
+    let mut reasons: Vec<String> = Vec::new();
+    let mut spans: BTreeMap<(Uuid, Uuid), (usize, Option<i64>)> = BTreeMap::new();
+    let mut unspanned = 0;
+    for via in &topology.vias {
+        let (Some(&upper), Some(&lower)) = (via.contacted.first(), via.contacted.last()) else {
+            unspanned += 1;
+            continue;
+        };
+        if upper == lower {
+            unspanned += 1;
+            continue;
+        }
+        let height = topology.stackup.distance(upper, lower);
+        let span = spans.entry((upper, lower)).or_insert((0, Some(0)));
+        span.0 += 1;
+        span.1 = add_height(span.1, height);
+    }
+    // A refused contact (or the cap) can leave a via layer unjoined, so the spans and
+    // the unspanned count are incomplete: name the refusal and leave the totals unknown.
+    let contacts_resolved = topology.refusals().is_empty();
+    if !contacts_resolved {
+        reasons.extend(topology.refusals().iter().cloned());
+        reasons.push("some copper contacts are unresolved, so via barrel totals are unknown".into());
+    }
+    if spans.values().any(|(_, length)| length.is_none()) {
+        reasons.push("a via barrel's layer distance is unspecified in the stackup".into());
+    }
+    let barrel_length =
+        if contacts_resolved { spans.values().try_fold(0_i64, |total, (_, length)| length.map(|length| total + length)) } else { None };
+    let barrel_rows: Vec<Value> = spans
+        .iter()
+        .map(|((upper, lower), (count, length))| {
+            json!({
+                "layers": [{"layer": upper, "name": layer_name(layers, *upper)}, {"layer": lower, "name": layer_name(layers, *lower)}],
+                "vias": count,
+                "length_nm": length
+            })
+        })
+        .collect();
+    json!({
+        "length_nm": length_nm.round() as i64,
+        "layers": layer_rows(&totals, layers),
+        "tracks": topology.tracks.iter().filter(|track| track.kind == EdgeKind::Track).count(),
+        "arcs": topology.tracks.iter().filter(|track| track.kind == EdgeKind::Arc).count(),
+        "vias": topology.vias.len(),
+        "unspanned_vias": unspanned,
+        "via_barrels": barrel_rows,
+        "barrel_length_nm": barrel_length,
+        "with_vias_nm": barrel_length.map(|barrels| length_nm.round() as i64 + barrels),
+        "reasons": reasons,
+        "notes": topology.reasons()
+    })
+}
+
+/// A path report that measured nothing, with its status and reasons.
+fn unmeasured(status: &str, reasons: Vec<String>) -> Value {
+    json!({"status": status, "reasons": reasons})
+}
+
+/// One edge of the compacted path graph: its ends and the topology edge it came from.
+type PathEdge = (usize, usize, usize);
+
+/// The routed path between two pads of the net.
+///
+/// The path is the shortest copper route through the zone-free topology, with
+/// via barrels weighted by their stackup distance (zero when unknown). It is
+/// `measured` only when it is the only route: any copper outside the path that
+/// joins two of its junctions makes it `ambiguous`, as does any path or stub
+/// copper a filled same-net zone touches. Pads with no copper route are
+/// `not_connected`, unless a filled zone touches the copper on both sides, which
+/// is `ambiguous` because a pour may join them.
+/// Model refusals from the topology are `unsupported`. Pads off the net are a
+/// `NotFound` error.
+fn path_report(topology: &mut Topology, from: &str, to: &str, layers: &[(Uuid, String)]) -> Result<Value, CommandError> {
+    let indexed: Vec<PathEdge> = topology.edges.iter().enumerate().map(|(index, edge)| (edge.from, edge.to, index)).collect();
+    let (node_count, edges, pads) = topology.compact(indexed);
+    let (Some(&source), Some(&sink)) = (pads.get(from), pads.get(to)) else {
+        return Err(CommandError::NotFound("A from or to pad is not on the addressed net.".into()));
+    };
+    if !topology.refusals().is_empty() {
+        return Ok(unmeasured("unsupported", topology.refusals().to_vec()));
+    }
+    let mut adjacency: Vec<Vec<(usize, usize)>> = vec![Vec::new(); node_count];
+    for (index, (from, to, _)) in edges.iter().enumerate() {
+        adjacency[*from].push((*to, index));
+        adjacency[*to].push((*from, index));
+    }
+    let weight = |index: usize| -> f64 {
+        let edge = &topology.edges[edges[index].2];
+        match edge.kind {
+            EdgeKind::ViaBarrel => edge.height_nm.unwrap_or(0) as f64,
+            _ => edge.length_nm,
+        }
+    };
+    let pad_names: BTreeMap<usize, Vec<&str>> = pads.iter().fold(BTreeMap::new(), |mut names, (name, node)| {
+        names.entry(*node).or_default().push(name.as_str());
+        names
+    });
+    let touches_zone = |names: &[String]| names.iter().any(|name| topology.zone_touched.contains(name));
+
+    // Shortest copper route by length.
+    let mut distance = vec![f64::INFINITY; node_count];
+    let mut previous: Vec<Option<(usize, usize)>> = vec![None; node_count];
+    let mut queue = BinaryHeap::new();
+    distance[source] = 0.;
+    queue.push(Reverse((Length(0.), source)));
+    while let Some(Reverse((Length(reached), node))) = queue.pop() {
+        if reached > distance[node] {
+            continue;
+        }
+        for &(next, index) in &adjacency[node] {
+            let candidate = reached + weight(index);
+            if candidate < distance[next] {
+                distance[next] = candidate;
+                previous[next] = Some((node, index));
+                queue.push(Reverse((Length(candidate), next)));
+            }
+        }
+    }
+    if distance[sink].is_infinite() {
+        // A zone pour can still join the pads, but only when the copper on both sides
+        // reaches a filled zone; one side alone in a pour leaves the other unconnected.
+        let names_of = |start: usize| {
+            let mut seen = vec![false; node_count];
+            let mut stack = vec![start];
+            let mut names: Vec<String> = Vec::new();
+            while let Some(node) = stack.pop() {
+                if std::mem::replace(&mut seen[node], true) {
+                    continue;
+                }
+                names.extend(pad_names.get(&node).into_iter().flatten().map(|name| (*name).to_owned()));
+                for &(next, index) in &adjacency[node] {
+                    names.push(topology.edges[edges[index].2].object.to_string());
+                    stack.push(next);
+                }
+            }
+            names
+        };
+        if touches_zone(&names_of(source)) && touches_zone(&names_of(sink)) {
+            return Ok(unmeasured(
+                "ambiguous",
+                vec![
+                    "the copper at both pads touches a filled zone, so they may be connected only through a pour, which has no routed length".into(),
+                ],
+            ));
+        }
+        return Ok(unmeasured("not_connected", vec!["no routed copper joins the two pads".into()]));
+    }
+
+    // The path from source to sink as (edge, entered-from node) in walking order.
+    let mut steps: Vec<(usize, usize)> = Vec::new();
+    let mut node = sink;
+    while let Some((before, index)) = previous[node] {
+        steps.push((index, before));
+        node = before;
+    }
+    steps.reverse();
+    let mut path_position: BTreeMap<usize, usize> = BTreeMap::new();
+    path_position.insert(source, 0);
+    let mut offsets = vec![0.];
+    for (position, &(index, before)) in steps.iter().enumerate() {
+        let (from, to, _) = edges[index];
+        path_position.insert(if from == before { to } else { from }, position + 1);
+        offsets.push(offsets[position] + weight(index));
+    }
+    let last = steps.len();
+    let on_path: BTreeSet<usize> = steps.iter().map(|(index, _)| *index).collect();
+
+    // Copper hanging off each junction: stubs at interior junctions, and any
+    // component that reaches a second junction is a parallel route.
+    let mut visited = vec![false; edges.len()];
+    let mut parallel = false;
+    let mut stubs: Vec<Value> = Vec::new();
+    let mut stub_objects: Vec<String> = Vec::new();
+    let mut stub_count = 0;
+    let mut path_nodes: Vec<(usize, usize)> = path_position.iter().map(|(node, position)| (*position, *node)).collect();
+    path_nodes.sort();
+    for &(position, node) in &path_nodes {
+        for &(_, start) in &adjacency[node] {
+            if on_path.contains(&start) || visited[start] {
+                continue;
+            }
+            let mut length_nm = 0.;
+            let mut barrel_nm = Some(0_i64);
+            let mut objects: Vec<Uuid> = Vec::new();
+            let mut reached_pads: Vec<String> = Vec::new();
+            let mut reconnects = false;
+            let mut pending = vec![start];
+            visited[start] = true;
+            while let Some(index) = pending.pop() {
+                let (from, to, original) = edges[index];
+                let edge = &topology.edges[original];
+                match edge.kind {
+                    EdgeKind::ViaBarrel => barrel_nm = add_height(barrel_nm, edge.height_nm),
+                    _ => length_nm += edge.length_nm,
+                }
+                if !objects.contains(&edge.object) {
+                    objects.push(edge.object);
+                }
+                for end in [from, to] {
+                    if let Some(&other) = path_position.get(&end) {
+                        reconnects |= other != position;
+                        continue;
+                    }
+                    reached_pads.extend(pad_names.get(&end).into_iter().flatten().map(|name| (*name).to_owned()));
+                    for &(_, next) in &adjacency[end] {
+                        if !on_path.contains(&next) && !visited[next] {
+                            visited[next] = true;
+                            pending.push(next);
+                        }
+                    }
+                }
+            }
+            parallel |= reconnects;
+            // Every branch joins the zone check: two end-pad branches touching one
+            // pour connect the pads around the path, though they are not stubs.
+            stub_objects.extend(objects.iter().map(Uuid::to_string));
+            stub_objects.extend(reached_pads.iter().cloned());
+            if position == 0 || position == last {
+                continue;
+            }
+            stub_count += 1;
+            if stubs.len() < MAX_STUBS {
+                reached_pads.sort();
+                reached_pads.dedup();
+                stubs.push(json!({
+                    "offset_nm": offsets[position].round() as i64,
+                    "length_nm": length_nm.round() as i64,
+                    "barrel_length_nm": barrel_nm,
+                    "pads": reached_pads.iter().map(|name| pad_value(name)).collect::<Vec<_>>(),
+                    "objects": objects.iter().take(MAX_STUB_OBJECTS).collect::<Vec<_>>(),
+                    "object_total": objects.len()
+                }));
+            }
+        }
+    }
+    if parallel {
+        return Ok(unmeasured(
+            "ambiguous",
+            vec!["parallel or overlapping copper joins two points of the path, so the routed length between the pads is not unique".into()],
+        ));
+    }
+    let path_objects: Vec<Uuid> = steps.iter().map(|(index, _)| topology.edges[edges[*index].2].object).fold(Vec::new(), |mut objects, object| {
+        if objects.last() != Some(&object) {
+            objects.push(object);
+        }
+        objects
+    });
+    let path_pads = path_nodes.iter().flat_map(|(_, node)| pad_names.get(node).into_iter().flatten().map(|name| (*name).to_owned()));
+    let zone_check: Vec<String> = path_objects.iter().map(Uuid::to_string).chain(path_pads).chain(stub_objects).collect();
+    if touches_zone(&zone_check) {
+        return Ok(unmeasured("ambiguous", vec!["the path or copper branching from it touches a filled zone, which has no routed length".into()]));
+    }
+
+    // Measured: per-layer lengths and the vias crossed, in walking order.
+    let mut totals: BTreeMap<Uuid, LayerTotals> = BTreeMap::new();
+    let mut counted: BTreeSet<Uuid> = BTreeSet::new();
+    let mut length_nm = 0.;
+    let mut barrel_nm = Some(0_i64);
+    let mut vias: Vec<Value> = Vec::new();
+    let mut crossing: Option<(Uuid, Uuid, Uuid, Option<i64>)> = None;
+    let flush = |crossing: &mut Option<(Uuid, Uuid, Uuid, Option<i64>)>, vias: &mut Vec<Value>| {
+        if let Some((via, enter, exit, height)) = crossing.take() {
+            vias.push(json!({
+                "via": via,
+                "layers": [{"layer": enter, "name": layer_name(layers, enter)}, {"layer": exit, "name": layer_name(layers, exit)}],
+                "length_nm": height
+            }));
+        }
+    };
+    for &(index, before) in &steps {
+        let (from, _, original) = edges[index];
+        let edge = &topology.edges[original];
+        match edge.kind {
+            EdgeKind::ViaBarrel => {
+                let lower = edge.barrel_to.unwrap_or(edge.layer);
+                let (enter, exit) = if from == before { (edge.layer, lower) } else { (lower, edge.layer) };
+                barrel_nm = add_height(barrel_nm, edge.height_nm);
+                match &mut crossing {
+                    Some((via, _, current_exit, height)) if *via == edge.object => {
+                        *current_exit = exit;
+                        *height = add_height(*height, edge.height_nm);
+                    }
+                    _ => {
+                        flush(&mut crossing, &mut vias);
+                        crossing = Some((edge.object, enter, exit, edge.height_nm));
+                    }
+                }
+            }
+            kind => {
+                flush(&mut crossing, &mut vias);
+                length_nm += edge.length_nm;
+                let total = totals.entry(edge.layer).or_default();
+                total.length_nm += edge.length_nm;
+                if counted.insert(edge.object) {
+                    if kind == EdgeKind::Arc {
+                        total.arcs += 1;
+                    } else {
+                        total.tracks += 1;
+                    }
+                }
+            }
+        }
+    }
+    flush(&mut crossing, &mut vias);
+    let mut reasons: Vec<String> = Vec::new();
+    if barrel_nm.is_none() {
+        reasons.push("a via barrel's layer distance is unspecified in the stackup".into());
+    }
+    let length = length_nm.round() as i64;
+    Ok(json!({
+        "status": "measured",
+        "reasons": reasons,
+        "length_nm": length,
+        "layers": layer_rows(&totals, layers),
+        "vias": vias,
+        "barrel_length_nm": barrel_nm,
+        "with_vias_nm": barrel_nm.map(|barrels| length + barrels),
+        "objects": path_objects.iter().take(MAX_PATH_OBJECTS).collect::<Vec<_>>(),
+        "object_total": path_objects.len(),
+        "stubs": stubs,
+        "stub_total": stub_count,
+        "stubs_omitted": stub_count - stubs.len().min(stub_count)
+    }))
+}
+
+/// A geometry pad name `footprint:pad` as a `{footprint, pad}` address.
+fn pad_value(name: &str) -> Value {
+    let (footprint, pad) = name.split_once(':').unwrap_or((name, ""));
+    json!({"footprint": footprint, "pad": pad})
+}
+
+impl Session {
+    /// Measure one addressed net's routed length without changing revision,
+    /// history or saved bytes.
+    ///
+    /// `target` is one scoped net target of the explicit or only board. With
+    /// `from` and `to` pads — both or neither — the report adds the routed path
+    /// between them; a pad off the net is a `NotFound` error and a lone `from` or
+    /// `to` is refused. The result remains available when MCP suppresses
+    /// ordinary project inspection.
+    pub(crate) fn measure_routes_query(&self, params: &Value) -> Result<Value, CommandError> {
+        let project = self.open_project()?;
+        let board = project.resolve_board(params.get("board").and_then(Value::as_str))?;
+        let view = project.board_view(board).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+        let target = ClassTarget::parse(params.get("target").ok_or_else(|| CommandError::InvalidParams("A scoped net target is required.".into()))?)?;
+        let ends = match (params.get("from"), params.get("to")) {
+            (None, None) => None,
+            (Some(_), Some(_)) => Some((pad_name(params, "from")?, pad_name(params, "to")?)),
+            _ => return Err(CommandError::InvalidParams("Give both a from pad and a to pad, or neither.".into())),
+        };
+        let (membership, persistent) = resolve_net_membership(project, view, &target)?;
+        let name = view.net_membership_name(membership);
+        let mut topology = graph::topology(view, membership, persistent, false)?;
+        // Layer rows follow the stackup from the top; layers outside it keep board order after.
+        let mut layers: Vec<(Uuid, String)> = view.layers().into_iter().map(|layer| (layer.id, layer.name)).collect();
+        layers.sort_by_key(|(id, _)| topology.stackup.copper_position(*id).unwrap_or(usize::MAX));
+        let net = net_report(&topology, &layers);
+        let path = match &ends {
+            Some((from, to)) => {
+                let mut path = path_report(&mut topology, from, to, &layers)?;
+                path["from"] = params["from"].clone();
+                path["to"] = params["to"].clone();
+                path
+            }
+            None => Value::Null,
+        };
+        Ok(json!({
+            "revision": self.revision(),
+            "route_length": {
+                "version": REPORT_VERSION,
+                "board": board,
+                "net": {"target": params["target"], "name": name},
+                "totals": net,
+                "path": path,
+                "conventions": conventions()
+            }
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests;
