@@ -778,7 +778,7 @@ and `placement: "here"`, `"beside"` or `"window"`. `inspect_editor` reports
 Type, query and selected exact key. `app.library_browse` changes those view-only
 choices; `type` is 0 All, 1 Symbol, 2 Footprint, 3 Generic part, 4 Orderable part.
 `app.library_source` uses the same source actions as the ribbon: `add`, `refresh`,
-`relocate`, `remove`, `delete`, `export`, and desktop `new` (a metadata form and folder picker). Add/relocate/export open host pickers, and Delete retains
+`relocate`, `remove`, `delete`, `export`, and desktop `new` (a metadata form and folder picker). Add and relocate open a host picker only when `path` is absent (below); export always opens one, and Delete retains
 the ordinary confirmation. Source folder I/O never runs on the editor thread.
 
 On the desktop, `new`, `add` and `relocate` accept an absolute `path` instead of
@@ -792,9 +792,11 @@ New library folder picker: an empty folder (or a path that does not exist yet)
 becomes the library itself, with no subfolder, and a folder that already holds
 anything is refused with nothing written. `add` with `path` loads the library in
 that folder; an empty folder keeps the load error instead of opening **Create a
-library here**, so use `new` with `path` for it. A folder path longer than 4096 UTF-8
-bytes is refused before it registers, from `path` or a picker, because saved
-registrations keep at most that length. The library is
+library here**, so use `new` with `path` for it. `path` is limited to 4096 UTF-8
+bytes (the schema's `maxLength` counts characters, so it is only an upper bound):
+a longer `path` is refused when the command is admitted, and a longer folder from
+a picker is refused before it registers, because saved registrations keep at most
+4096 bytes. The library is
 registered when `inspect_editor` shows it as a source.
 
 `app.library_catalog_edit` addresses a Parts Library `view` and opens its selected

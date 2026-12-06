@@ -267,7 +267,8 @@ mod live {
         Object,
         /// A flat filename of up to 65,535 bytes, as allowed in a ZIP directory entry.
         ZipMember,
-        /// An absolute file system path of at most 4096 characters, the unit schema `maxLength` uses.
+        /// An absolute file system path of at most 4096 UTF-8 bytes. Schema `maxLength` counts
+        /// characters, so it stays 4096 as a looser, conservative bound.
         Path,
     }
 
@@ -450,7 +451,8 @@ mod live {
                 Self::Point => point(value).is_some(),
                 Self::Object => value.as_str().is_some_and(|id| !id.is_empty() && id.len() <= 64),
                 Self::ZipMember => value.as_str().is_some_and(|name| !name.is_empty() && name.len() <= 65_535),
-                Self::Path => value.as_str().is_some_and(|path| path.chars().count() <= 4096 && std::path::Path::new(path).is_absolute()),
+                // Bytes, not characters: library folders, saved registrations and file paths are limited to 4096 UTF-8 bytes.
+                Self::Path => value.as_str().is_some_and(|path| path.len() <= 4096 && std::path::Path::new(path).is_absolute()),
                 Self::Inspection => crate::inspection_selection::parse(value).is_ok(),
                 Self::NetHighlight => return crate::net_highlight::Request::parse(value).map(|_| ()),
                 Self::Selection => Selection::parse(value).is_some(),
@@ -476,7 +478,7 @@ mod live {
                 Self::Arrangement => "must be an arrangement ID from inspect_editor".to_owned(),
                 Self::Object => "must be an object UUID from project inspection".to_owned(),
                 Self::ZipMember => "must be the exact ZIP member name".to_owned(),
-                Self::Path => "must be an absolute path of at most 4096 characters".to_owned(),
+                Self::Path => "must be an absolute path of at most 4096 UTF-8 bytes".to_owned(),
                 Self::Query => "must be library search text of at most 512 bytes".into(),
                 Self::Name => "must be a name".to_owned(),
                 Self::Text(max) => format!("must be 1 to {max} characters"),
@@ -684,7 +686,7 @@ mod live {
                 Param { name: "source", summary: "Registration ID, defaults to selected source", required: false, kind: Kind::Name },
                 Param {
                     name: "path",
-                    summary: "Desktop only: absolute library folder for new, add or relocate, used instead of the picker. New, as the folder picker, makes an empty folder the library and refuses an occupied one",
+                    summary: "Desktop only: absolute library folder for new, add or relocate, used instead of the picker; at most 4096 UTF-8 bytes. New, as the folder picker, makes an empty folder the library and refuses an occupied one",
                     required: false,
                     kind: Kind::Path,
                 },
@@ -2641,6 +2643,23 @@ mod live {
                     changes.join("\n")
                 ),
             }
+        }
+
+        /// A path param is admitted by its UTF-8 byte length, the 4096-byte limit the library
+        /// folder worker (`folder_locator`) and saved registrations enforce, so a non-ASCII path
+        /// of at most 4096 characters but more bytes is refused at admission, not in the worker.
+        /// `app.library_source` states the byte rule in its `path` description.
+        #[test]
+        fn path_params_are_admitted_by_utf8_bytes() {
+            let long = format!("/{}", "庫".repeat(1500));
+            assert!(long.chars().count() <= 4096 && long.len() > 4096);
+            assert!(Kind::Path.validate(&json!(long)).is_err());
+            assert!(Kind::Path.validate(&json!(format!("/{}", "a".repeat(4095)))).is_ok());
+            assert!(Kind::Path.validate(&json!(format!("/{}", "a".repeat(4096)))).is_err());
+            let described = window_catalog().into_iter().find(|entry| entry["id"] == "app.library_source").expect("app.library_source in catalog");
+            let path = &described["params"]["properties"]["path"];
+            assert_eq!(path["maxLength"], 4096);
+            assert!(path["description"].as_str().unwrap().contains("4096 UTF-8 bytes"), "{path}");
         }
 
         /// `app.library_source` advertises the library manifest's own limits for `new` + `path`
