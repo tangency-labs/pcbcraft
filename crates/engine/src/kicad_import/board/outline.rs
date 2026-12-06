@@ -34,10 +34,28 @@ pub(super) fn import(project: &mut Project, edges: &[Edge], allow_open: bool, re
     let LocalOutline { closed: contours, open } = contours(edges, allow_open, report)?;
     let mut drawings = Drawings::default();
     for contour in contours {
-        drawings.items.push(Drawing { id: crate::fresh_id()?, layer, points: contour, closed: true, filled: false, stroke_nm: None, text: None });
+        drawings.items.push(Drawing {
+            id: crate::fresh_id()?,
+            layer,
+            points: contour,
+            closed: true,
+            filled: false,
+            stroke_nm: None,
+            arcs: Vec::new(),
+            text: None,
+        });
     }
     for points in open {
-        drawings.items.push(Drawing { id: crate::fresh_id()?, layer, points, closed: false, filled: false, stroke_nm: None, text: None });
+        drawings.items.push(Drawing {
+            id: crate::fresh_id()?,
+            layer,
+            points,
+            closed: false,
+            filled: false,
+            stroke_nm: None,
+            arcs: Vec::new(),
+            text: None,
+        });
     }
     drawings.validate(project).map_err(|reason| invalid(&reason))?;
     Arc::make_mut(&mut project.board).drawings = Some(drawings);

@@ -5,8 +5,8 @@ core expanded by a floating radius. Rectangular and rounded rectangular pads
 retain their resolved cores. Circles, ovals, round-ended straight tracks and
 through vias use point or segment cores. [Native circular tracks](circular-copper-records.md)
 use their validated sweep and round ends. Shared queries and DRC evaluate that
-sweep analytically against the other copper, through holes and straight outline
-edges. A caller can build the same contour for a disposable probe with
+sweep analytically against the other copper, through holes and Board Outline
+edges (straight and circular-arc). A caller can build the same contour for a disposable probe with
 `Contour::circular` and supply its intended copper layers to the query.
 
 `Session::clearance_query(BoardTarget, clearance_nm)` captures an immutable

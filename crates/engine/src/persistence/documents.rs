@@ -125,6 +125,8 @@ pub(crate) const BOARD_ONLY_FORMAT: &str = "pcbcraft-board/61";
 /// Closed silkscreen paths can carry an authored fill.
 pub(crate) const FILLED_DRAWING_BOARD_FORMAT: &str = "pcbcraft-board/62";
 pub(crate) const ZONE_HOLES_BOARD_FORMAT: &str = "pcbcraft-board/63";
+pub(crate) const POUR_KEEPOUT_BOARD_FORMAT: &str = "pcbcraft-board/64";
+pub(crate) const BOARD_TEXT_FORMAT: &str = "pcbcraft-board/65";
 pub(crate) const LOCAL_NETS_BOARD_FORMAT: &str = "pcbcraft-board/66";
 /// Format 66 vocabulary plus separate paste openings in a board-local pad override. Written
 /// only when such an override exists, so boards without one keep their earlier format.
@@ -132,8 +134,8 @@ pub(crate) const WINDOWED_PASTE_BOARD_FORMAT: &str = "pcbcraft-board/67";
 /// Format 67 vocabulary plus via protection on a via or as the board default. Written only
 /// when protection is present, so boards without it keep their earlier format.
 pub(crate) const VIA_PROTECTION_BOARD_FORMAT: &str = "pcbcraft-board/68";
-pub(crate) const POUR_KEEPOUT_BOARD_FORMAT: &str = "pcbcraft-board/64";
-pub(crate) const BOARD_TEXT_FORMAT: &str = "pcbcraft-board/65";
+/// The current vocabulary plus circular-arc drawing edges, required only for boards with such edges.
+pub(super) const CURVED_DRAWING_BOARD_FORMAT: &str = "pcbcraft-board/76";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
 const STACK_BOARD_FORMAT: &str = "pcbcraft-board/23";
 const REPORT_BOARD_FORMAT: &str = "pcbcraft-board/25";
@@ -175,16 +177,7 @@ pub fn document_format(bytes: &[u8]) -> Option<String> {
 pub fn has_current_write_formats(documents: &Documents, snapshot: &Project) -> bool {
     let has_format = |path: &str, expected: &str| documents.get(path).and_then(|bytes| document_format(bytes)).as_deref() == Some(expected);
     has_format(ENTRY_POINT, CURRENT_PROJECT_FORMAT)
-        && snapshot.board_document_path().is_none_or(|path| {
-            let format = board_write_format(&snapshot.board, || {
-                let mut placements = BoardPlacementFormat::default();
-                for footprint in snapshot.board.footprints() {
-                    placements.observe(footprint);
-                }
-                placements
-            });
-            has_format(&path, format)
-        })
+        && snapshot.board_document_path().is_none_or(|path| has_format(&path, snapshot.board_write_format()))
         && snapshot.instances_document_path().is_none_or(|path| has_format(&path, CURRENT_INSTANCES_FORMAT))
         && snapshot.sheets.iter().all(|sheet| {
             let format = sheet_write_format(sheet.labels.iter().any(|label| label.parent_pin.is_some()));
@@ -1186,21 +1179,27 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         }
     };
 
-    // Current boards use one record vocabulary. The older headers still require or forbid
+    // Current boards share the record vocabulary apart from marks and drawing arcs.
+    // The older headers still require or forbid
     // particular records, while all versions share the record and geometry validators.
-    let supports_via_protection = board.format == VIA_PROTECTION_BOARD_FORMAT;
+    let curved_drawings = board.format == CURVED_DRAWING_BOARD_FORMAT;
+    let has_drawing_arcs = board.graphics.as_ref().is_some_and(|data| data.items.iter().any(|item| !item.arcs.is_empty()));
+    if curved_drawings != has_drawing_arcs {
+        return Err(format!("board.json: curved drawings require {CURVED_DRAWING_BOARD_FORMAT}, which requires at least one drawing arc"));
+    }
+    let supports_via_protection = curved_drawings || board.format == VIA_PROTECTION_BOARD_FORMAT;
     let has_via_protection =
         board.via_protection.is_some() || board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.protection.is_some()));
-    if supports_via_protection != has_via_protection {
-        return Err("board.json: via protection requires board format 68, and format 68 requires a via protection or board default".into());
+    if (!supports_via_protection && has_via_protection) || (board.format == VIA_PROTECTION_BOARD_FORMAT && !has_via_protection) {
+        return Err("board.json: via protection requires board format 68 or 76, and format 68 requires a via protection or board default".into());
     }
-    let windowed_paste = board.format == WINDOWED_PASTE_BOARD_FORMAT;
+    let supports_windowed_paste = supports_via_protection || board.format == WINDOWED_PASTE_BOARD_FORMAT;
     let has_windowed_paste =
         board.footprints.iter().any(|footprint| footprint.pad_overrides.values().any(crate::board::definition::RectPad::has_paste_openings));
-    if (windowed_paste && !has_windowed_paste) || (!windowed_paste && !supports_via_protection && has_windowed_paste) {
+    if (!supports_windowed_paste && has_windowed_paste) || (board.format == WINDOWED_PASTE_BOARD_FORMAT && !has_windowed_paste) {
         return Err("board.json: separate paste openings in a pad override require board format 67 or later, and format 67 requires one".into());
     }
-    let supports_local_nets = supports_via_protection || windowed_paste || board.format == LOCAL_NETS_BOARD_FORMAT;
+    let supports_local_nets = supports_windowed_paste || board.format == LOCAL_NETS_BOARD_FORMAT;
     let has_local_nets = board.local_nets.as_ref().is_some_and(|rows| !rows.is_empty());
     if (board.format == LOCAL_NETS_BOARD_FORMAT && !has_local_nets)
         || (!supports_local_nets && has_local_nets)
@@ -1209,10 +1208,9 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         return Err("board.json: a local net table requires board format 66 or later, and format 66 requires a nonempty local net table".into());
     }
     let supports_text = supports_local_nets || board.format == BOARD_TEXT_FORMAT;
-    if !supports_local_nets
-        && supports_text != board.graphics.as_ref().is_some_and(|graphics| graphics.items.iter().any(|drawing| drawing.text.is_some()))
-    {
-        return Err("board.json: text requires board format 65, and format 65 requires a text drawing".into());
+    let has_text = board.graphics.as_ref().is_some_and(|graphics| graphics.items.iter().any(|drawing| drawing.text.is_some()));
+    if (!supports_text && has_text) || (board.format == BOARD_TEXT_FORMAT && !has_text) {
+        return Err("board.json: text requires board format 65 or later, and format 65 requires a text drawing".into());
     }
     let supports_pour_keepouts = supports_text || board.format == POUR_KEEPOUT_BOARD_FORMAT;
     if (!supports_pour_keepouts && board.pour_keepouts.is_some())
@@ -1225,7 +1223,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let supports_filled = supports_zone_holes || board.format == FILLED_DRAWING_BOARD_FORMAT;
     let has_filled = board.graphics.as_ref().is_some_and(|graphics| graphics.items.iter().any(|item| item.filled));
     if (has_filled && !supports_filled) || (board.format == FILLED_DRAWING_BOARD_FORMAT && !has_filled) {
-        return Err("board.json: filled drawings require format 62, and format 62 requires a filled drawing".into());
+        return Err("board.json: filled drawings require format 62 or later, and format 62 requires a filled drawing".into());
     }
     let supports_board_only = supports_filled || board.format == BOARD_ONLY_FORMAT;
     if !supports_board_only && board.footprints.iter().any(|footprint| footprint.board_reference.is_some()) {
@@ -1240,38 +1238,46 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let current = supports_test_points || board.format == UNMARKED_BOARD_FORMAT;
     let grouped = board.format == GROUP_BOARD_FORMAT;
     if (!supports_test_points && board.test_points.is_some()) || board.test_points.as_ref().is_some_and(Vec::is_empty) {
-        return Err(format!("board.json: test-point marks require format 43 or {CURRENT_BOARD_FORMAT} and a nonempty array."));
+        return Err("board.json: test-point marks require format 43, 59–68 or 76 and a nonempty array.".into());
     }
     let with_teardrops = board.format == TEARDROP_BOARD_FORMAT;
     if (!current && !grouped && with_teardrops != board.teardrops.is_some()) || board.teardrops.as_ref().is_some_and(Vec::is_empty) {
-        return Err("board.json: teardrops require board format 37 or 41 and a nonempty array".into());
+        return Err("board.json: teardrops require board format 37, 41, 42, 43, 59–68 or 76 and a nonempty array".into());
     }
     let arc_and_footprint_lock_format = board.format == ARC_LOCKED_FOOTPRINT_BOARD_FORMAT;
     let curved = board.format == ARC_BOARD_FORMAT || arc_and_footprint_lock_format;
     if (!current && !grouped && curved != board.arcs.is_some()) || board.arcs.as_ref().is_some_and(Vec::is_empty) {
-        return Err("board.json: arcs require format 26 or 35 and a nonempty array; format 26 requires arcs, as does format 35.".into());
+        return Err(
+            "board.json: circular copper arcs require format 26, 35, 41, 42, 43, 59–68 or 76 and a nonempty array; format 26 requires arcs, as does format 35."
+                .into(),
+        );
     }
     let footprint_locks = board.format == LOCKED_FOOTPRINT_BOARD_FORMAT || arc_and_footprint_lock_format;
     if !current && !grouped && !with_teardrops && footprint_locks != board.footprints.iter().any(|footprint| footprint.locked) {
-        return Err("board.json: footprint locks require board format 34 or 35; each requires an authored footprint lock.".into());
+        return Err(
+            "board.json: active footprint locks require board format 34, 35, 37, 41, 42, 43, 59–68 or 76; each of formats 34 and 35 requires an authored footprint lock."
+                .into(),
+        );
     }
     let extended_board_format = current || grouped || curved || footprint_locks || with_teardrops;
     let reported = board.format == REPORT_BOARD_FORMAT;
     let assigned_vias = board.format == ASSIGNED_VIA_BOARD_FORMAT;
     let has_assigned_vias = board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.net_assignment.is_some()));
     if (assigned_vias && !has_assigned_vias) || (!extended_board_format && !reported && !assigned_vias && has_assigned_vias) {
-        return Err(format!(
-            "board.json: explicit via assignments require format 24, 25, 26, 34, 35, 41, 42, 43 or {CURRENT_BOARD_FORMAT}; format 24 requires an assignment."
-        ));
+        return Err(
+            "board.json: explicit via assignments require format 24, 25, 26, 34, 35, 41, 42, 43, 59–68 or 76; format 24 requires an assignment."
+                .into(),
+        );
     }
     let profiled = board.format == PROFILE_BOARD_FORMAT;
     let stacked = board.format == STACK_BOARD_FORMAT;
     if (profiled && board.assembly_profiles.is_none())
         || (!extended_board_format && !reported && !assigned_vias && !profiled && !stacked && board.assembly_profiles.is_some())
     {
-        return Err(format!(
-            "board.json: assembly profile adoptions require format 22, 23, 24, 25, 26, 34, 35, 41, 42, 43 or {CURRENT_BOARD_FORMAT}. Format 22 requires at least one profile."
-        ));
+        return Err(
+            "board.json: assembly profile adoptions require format 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, 59–68 or 76. Format 22 requires at least one profile."
+                .into(),
+        );
     }
     if board.assembly_profiles.as_ref().is_some_and(|adoptions| adoptions.is_empty()) {
         return Err("board.json: an empty assembly_profiles array is not allowed".into());
@@ -1281,9 +1287,10 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     if (originated && board.placement_origin.is_none())
         || (!extended_board_format && !reported && !assigned_vias && !originated && !profiled && !stacked && board.placement_origin.is_some())
     {
-        return Err(format!(
-            "board.json: a placement origin requires format 21, 22, 23, 24, 25, 26, 34, 35, 41, 42, 43 or {CURRENT_BOARD_FORMAT}, and format 21 requires a placement origin."
-        ));
+        return Err(
+            "board.json: a placement origin requires format 21, 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, 59–68 or 76, and format 21 requires a placement origin."
+                .into(),
+        );
     }
     if let Some(origin) = &board.placement_origin {
         origin.validate()?;
@@ -1293,9 +1300,10 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         || (!extended_board_format && !reported && !assigned_vias && !zoned && !originated && !profiled && !stacked && board.zones.is_some())
         || board.zones.as_ref().is_some_and(|zones| zones.is_empty())
     {
-        return Err(format!(
-            "board.json: zones require format 20, 21, 22, 23, 24, 25, 26, 34, 35, 41, 42, 43 or {CURRENT_BOARD_FORMAT} and a nonempty array; format 20 requires zones."
-        ));
+        return Err(
+            "board.json: zones require format 20, 21, 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, 59–68 or 76 and a nonempty array; format 20 requires zones."
+                .into(),
+        );
     }
     let ruled = board.format == RULES_BOARD_FORMAT;
     if (ruled && board.rules.is_none())
@@ -1539,7 +1547,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         let value: serde_json::Value = serde_json::from_str(raw.get()).map_err(|error| format!("board.json: {error}"))?;
         if let Some(groups) = value["stackup"].get("layer_groups") {
             if !current {
-                return Err("board.json: the layer_groups field requires board format 41.".into());
+                return Err("board.json: the layer_groups field requires board format 41, 42, 43, 59–68 or 76.".into());
             }
             if groups.as_array().is_some_and(Vec::is_empty) {
                 return Err("board.json: layer_groups must be omitted when empty.".into());
@@ -1548,7 +1556,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     }
     let setup = match (board.format.as_str(), board.setup) {
         (
-            VIA_PROTECTION_BOARD_FORMAT
+            CURVED_DRAWING_BOARD_FORMAT
+            | VIA_PROTECTION_BOARD_FORMAT
             | WINDOWED_PASTE_BOARD_FORMAT
             | LOCAL_NETS_BOARD_FORMAT
             | BOARD_TEXT_FORMAT
@@ -1564,7 +1573,8 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             Some(value),
         ) => Some(decode_setup(&value, false)?),
         (
-            VIA_PROTECTION_BOARD_FORMAT
+            CURVED_DRAWING_BOARD_FORMAT
+            | VIA_PROTECTION_BOARD_FORMAT
             | WINDOWED_PASTE_BOARD_FORMAT
             | LOCAL_NETS_BOARD_FORMAT
             | BOARD_TEXT_FORMAT
@@ -1650,19 +1660,21 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         .transpose()?;
     let has_groups = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_group_format);
     if !current && grouped != has_groups {
-        return Err("board.json: named layer groups require board format 41, which requires at least one group.".into());
+        return Err("board.json: named layer groups require board format 41, 42, 43, 59–68 or 76; format 41 requires at least one group.".into());
     }
     let material_reports = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_report_format);
     if (reported && !material_reports) || (!extended_board_format && !reported && material_reports) {
-        return Err(format!(
-            "board.json: thermal conductivity, thermal expansion, dielectric strength and tracking reports require board format 25, 26, 34, 35, 41, 42, 43 or {CURRENT_BOARD_FORMAT}; format 25 requires at least one of them."
-        ));
+        return Err(
+            "board.json: thermal conductivity, thermal expansion, dielectric strength and tracking reports require board format 25, 26, 34, 35, 41, 42, 43, 59–68 or 76; format 25 requires at least one of them."
+                .into(),
+        );
     }
     let stack_fields = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_stack_format);
     if (stacked && !stack_fields) || (!extended_board_format && !reported && !assigned_vias && !stacked && stack_fields) {
-        return Err(format!(
-            "board.json: copper roles, base copper, copper thickness qualifiers and finished board thickness require board format 23, 24, 25, 26, 34, 35, 41, 42, 43 or {CURRENT_BOARD_FORMAT}; format 23 requires at least one of them."
-        ));
+        return Err(
+            "board.json: copper roles, base copper, copper thickness qualifiers and finished board thickness require board format 23, 24, 25, 26, 34, 35, 41, 42, 43, 59–68 or 76; format 23 requires at least one of them."
+                .into(),
+        );
     }
     let mut definitions = Vec::new();
     let mut symbol_copies = BTreeMap::new();
@@ -1979,7 +1991,7 @@ fn decode_zone(raw: &serde_json::value::RawValue, has_island_policy: bool, suppo
     }
     if has_island_policy != policy.options.remove_unconnected_islands.is_some() {
         return Err(format!(
-            "board.json: remove_unconnected_islands is required in {CURRENT_BOARD_FORMAT} zone options and forbidden in earlier formats"
+            "board.json: remove_unconnected_islands is required in {CURRENT_BOARD_FORMAT}–68 and {CURVED_DRAWING_BOARD_FORMAT} zone options and forbidden in earlier formats"
         ));
     }
     serde_json::from_str(raw.get()).map_err(|error| format!("board.json: {error}"))
@@ -2091,7 +2103,7 @@ impl Versioned for SheetDocument {
 }
 
 impl Versioned for BoardDocument {
-    const NEWEST: &'static str = VIA_PROTECTION_BOARD_FORMAT;
+    const NEWEST: &'static str = CURVED_DRAWING_BOARD_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -2433,6 +2445,12 @@ impl DocumentsEncoder {
     #[cfg(test)]
     pub(crate) fn board_footprint_checks_progress(&self) -> Option<usize> {
         (self.phase == 31 && self.board_checks.phase == 8).then_some(self.board_checks.index)
+    }
+
+    /// Number of board drawings checked for curved write-format selection in phase 31.
+    #[cfg(test)]
+    pub(crate) fn board_drawing_checks_progress(&self) -> Option<usize> {
+        (self.phase == 31 && self.board_checks.phase == 10).then_some(self.board_checks.index)
     }
 
     /// Advance within the caller's record budget, checking the active buffer against the document byte limit.
@@ -2947,7 +2965,8 @@ impl DocumentsEncoder {
                 }
                 31 => {
                     if self.board_checks.step(&self.project)? {
-                        let format = board_write_format(&self.project.board, || self.board_checks.placement_format);
+                        let format =
+                            board_write_format(&self.project.board, || self.board_checks.placement_format, || self.board_checks.drawing_format);
                         board_metadata_header(&mut self.bytes, &self.project, format)?;
                         if self.project.board.relations.is_some() {
                             self.bytes.write_all(b"  \"relations\": {\n    \"relations\": [\n").map_err(|error| error.to_string())?;
@@ -3467,7 +3486,8 @@ impl BoardSizeCheck {
                     }
                 }
                 SIZE_HEADER => {
-                    let format = *self.format.get_or_insert_with(|| board_write_format(board, || self.checks.placement_format));
+                    let format =
+                        *self.format.get_or_insert_with(|| board_write_format(board, || self.checks.placement_format, || self.checks.drawing_format));
                     let done = self.header.step(&mut self.bytes, project, format)?;
                     self.unit(&mut budget);
                     if done {
@@ -3577,6 +3597,33 @@ pub(crate) fn check_board_document_size(project: &Project) -> Result<(), String>
     let mut check = BoardSizeCheck::new(true);
     while !check.step(project, usize::MAX)? {}
     Ok(())
+}
+
+impl Project {
+    /// The native board header Save writes for this snapshot, if it has a board document.
+    /// Shared with the app's persistence adapter, not part of the command API.
+    #[doc(hidden)]
+    pub fn board_write_format(&self) -> &'static str {
+        board_write_format(
+            &self.board,
+            || {
+                let mut placements = BoardPlacementFormat::default();
+                for footprint in self.board.footprints() {
+                    placements.observe(footprint);
+                }
+                placements
+            },
+            || {
+                let mut drawings = BoardDrawingFormat::default();
+                if let Some(data) = &self.board.drawings {
+                    for item in &data.items {
+                        drawings.observe(item);
+                    }
+                }
+                drawings
+            },
+        )
+    }
 }
 
 /// Emit the selected header for folder saves and packed saves in one call. The board size check
@@ -3767,6 +3814,7 @@ struct BoardChecks {
     definition_cursor: Option<crate::board::definition::Key>,
     padstack_definitions: BTreeSet<crate::board::definition::Key>,
     placement_format: BoardPlacementFormat,
+    drawing_format: BoardDrawingFormat,
 }
 
 /// Board write features gathered one footprint at a time by the incremental validator.
@@ -3787,11 +3835,35 @@ impl BoardPlacementFormat {
     }
 }
 
+/// Board write features gathered one drawing at a time by the incremental validator.
+#[derive(Clone, Copy, Default)]
+struct BoardDrawingFormat {
+    has_curved: bool,
+    has_text: bool,
+    has_filled: bool,
+}
+
+impl BoardDrawingFormat {
+    /// Record the drawing fields that require a newer board header.
+    fn observe(&mut self, drawing: &crate::board::drawing::Drawing) {
+        self.has_curved |= !drawing.arcs.is_empty();
+        self.has_text |= drawing.text.is_some();
+        self.has_filled |= drawing.filled;
+    }
+}
+
 /// Select the native writer's generation, newest first, so a board without the records a
-/// header needs keeps its earlier format and bytes. Via protection needs the newest header and a
-/// windowed pad override the one before it, so placement facts are always read; metered writers supply them from their existing
-/// footprint pass.
-fn board_write_format(board: &Board, placement_format: impl FnOnce() -> BoardPlacementFormat) -> &'static str {
+/// header needs keeps its earlier format and bytes. Metered writers supply placement and
+/// drawing facts from their existing validation passes without rescanning.
+fn board_write_format(
+    board: &Board,
+    placement_format: impl FnOnce() -> BoardPlacementFormat,
+    drawing_format: impl FnOnce() -> BoardDrawingFormat,
+) -> &'static str {
+    let drawings = drawing_format();
+    if drawings.has_curved {
+        return CURVED_DRAWING_BOARD_FORMAT;
+    }
     let placements = placement_format();
     if board.via_protection.is_some() || board.vias.iter().any(|via| via.protection.is_some()) {
         VIA_PROTECTION_BOARD_FORMAT
@@ -3799,13 +3871,13 @@ fn board_write_format(board: &Board, placement_format: impl FnOnce() -> BoardPla
         WINDOWED_PASTE_BOARD_FORMAT
     } else if !board.local_nets.is_empty() {
         LOCAL_NETS_BOARD_FORMAT
-    } else if board.drawings.as_ref().is_some_and(|graphics| graphics.items.iter().any(|drawing| drawing.text.is_some())) {
+    } else if drawings.has_text {
         BOARD_TEXT_FORMAT
     } else if !board.pour_keepouts.is_empty() {
         POUR_KEEPOUT_BOARD_FORMAT
     } else if board.zones.iter().any(|zone| !zone.holes.is_empty()) {
         ZONE_HOLES_BOARD_FORMAT
-    } else if board.drawings.as_ref().is_some_and(|graphics| graphics.items.iter().any(|item| item.filled)) {
+    } else if drawings.has_filled {
         FILLED_DRAWING_BOARD_FORMAT
     } else if placements.has_board_only {
         BOARD_ONLY_FORMAT
@@ -3831,8 +3903,9 @@ impl BoardChecks {
         let zones = if self.skip_zone_rows { 0 } else { board.zones.len() };
         let definitions = board.definitions.len();
         let footprints = board.footprints().len();
+        let drawings = usize::from(board.drawings.as_ref().is_some_and(|data| !data.items.is_empty()));
         if !self.needs_copper_ids(board) {
-            return 4usize.saturating_add(zones).saturating_add(definitions).saturating_add(footprints);
+            return 4usize.saturating_add(zones).saturating_add(definitions).saturating_add(footprints).saturating_add(drawings);
         }
         let teardrops = if self.skip_teardrops { 0 } else { board.teardrops.len() };
         9usize
@@ -3843,6 +3916,7 @@ impl BoardChecks {
             .saturating_add(teardrops)
             .saturating_add(definitions)
             .saturating_add(footprints)
+            .saturating_add(drawings)
     }
 
     /// Check one pour-keepout edge batch or topology, check one board row, or release one membership entry.
@@ -3954,14 +4028,32 @@ impl BoardChecks {
                     crate::board::footprint_rule_area::validate_placement(board, footprint, self.copper_order.as_deref().unwrap_or_default())?;
                     self.placement_format.observe(footprint);
                     self.index += 1;
-                } else if self.padstack_definitions.is_empty() {
-                    return Ok(true);
-                } else {
+                } else if !self.padstack_definitions.is_empty() {
                     self.advance();
+                } else if board.drawings.as_ref().is_some_and(|data| !data.items.is_empty()) {
+                    self.phase = 10;
+                    self.index = 0;
+                } else {
+                    return Ok(true);
                 }
             }
             9 => {
                 if self.padstack_definitions.pop_first().is_none() {
+                    if board.drawings.as_ref().is_some_and(|data| !data.items.is_empty()) {
+                        self.advance();
+                    } else {
+                        return Ok(true);
+                    }
+                }
+            }
+            10 => {
+                if let Some(item) = board.drawings.as_ref().and_then(|data| data.items.get(self.index)) {
+                    self.drawing_format.observe(item);
+                    if self.drawing_format.has_curved {
+                        return Ok(true);
+                    }
+                    self.index += 1;
+                } else {
                     return Ok(true);
                 }
             }

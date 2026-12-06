@@ -474,3 +474,11 @@ its result with `inspect: false`. See
 - <a name="native-part-definitions-and-quantities"></a>[Native part and quantity commands](automation/part-commands.md)
 - [Board and connectivity commands](automation/board-commands.md)
 - [Generate fabrication files and review a ZIP](manufacturing/fabrication-mcp.md)
+
+`pcb.add_drawing` and `pcb.set_drawing` accept `arcs`, an optional array of
+exact circular-arc edges with `edge`, `center` and `direction`. MCP rejects
+repeated `arcs` arguments and repeated members of an arc or its center, in both
+single requests and JSON-RPC batches. A closed path
+without arcs needs at least three vertices; a closed curved path needs at least
+two. `pcb.export_fabrication` refuses boards containing curved drawings rather
+than exporting straight chords.

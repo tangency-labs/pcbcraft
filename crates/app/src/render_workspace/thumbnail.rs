@@ -133,11 +133,14 @@ fn thumbnail_detail(board: BoardView<'_>, layers: &[Layer]) -> Option<Detail> {
     let front_silk = layers.iter().find(|layer| layer.side == Some(Side::Front) && layer.purpose == LayerPurpose::Silkscreen).map(|layer| layer.id);
     let outline = board.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Outline).map(|layer| layer.id).collect::<Vec<_>>();
     for drawing in board.drawings() {
+        let arc_extra = 3usize.saturating_mul(drawing.arcs.len());
         if Some(drawing.layer) == front_silk {
-            board_silk =
-                board_silk.saturating_add(drawing.points.len()).saturating_add(drawing.text.as_ref().map_or(0, |text| text_cost(text.content.len())));
+            board_silk = board_silk
+                .saturating_add(drawing.points.len())
+                .saturating_add(arc_extra)
+                .saturating_add(drawing.text.as_ref().map_or(0, |text| text_cost(text.content.len())));
         } else if Some(drawing.layer) == front_mask || outline.contains(&drawing.layer) {
-            remaining = remaining.checked_sub(drawing.points.len())?;
+            remaining = remaining.checked_sub(drawing.points.len().saturating_add(arc_extra))?;
         }
     }
     for id in footprint_ids {

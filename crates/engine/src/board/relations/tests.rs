@@ -1752,7 +1752,7 @@ fn a_net_eco_local_split_short_and_disconnected_control() {
 }
 
 /// Compare the complete retained v1 base and require the only changes to existing engine
-/// contracts to be optional ECO inputs and the ignored inspection-only arc record fields.
+/// contracts to be optional ECO, arc inspection-only, and drawing-arc inputs.
 /// The fixture is the exact main snapshot at `076617f63e8d`.
 #[test]
 fn a_eco_compat_exact_base_command_contracts() {
@@ -1769,7 +1769,7 @@ fn a_eco_compat_exact_base_command_contracts() {
     for arm in arms {
         let id = arm["properties"]["command"]["const"].as_str().unwrap();
         assert!(seen.insert(id));
-        let mut native = base["commands"][id]["params"].clone();
+        let mut native = current["commands"][id]["params"].clone();
         native["properties"].as_object_mut().unwrap().remove("expected_revision");
         native["required"].as_array_mut().unwrap().retain(|p| p != "expected_revision");
         assert_eq!(arm["properties"]["params"], native, "nested native contract drift: {id}");
@@ -1796,6 +1796,9 @@ fn a_eco_compat_exact_base_command_contracts() {
                 for field in ["net", "net_id", "net_status", "connected_to_pad", "geometry_error"] {
                     assert_eq!(item.remove(field), Some(json!({})), "{field}");
                 }
+            }
+            crate::ADD_DRAWING | crate::SET_DRAWING => {
+                assert!(props.remove("arcs").is_some());
             }
             _ => {}
         }

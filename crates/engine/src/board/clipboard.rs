@@ -29,6 +29,7 @@ const RATED_CIRCUIT_FORMAT: &str = "pcbcraft-clipboard/9";
 const RATED_SLOT_FORMAT: &str = "pcbcraft-clipboard/11";
 const FILLED_DRAWING_FORMAT: &str = "pcbcraft-clipboard/12";
 const TEXT_DRAWING_FORMAT: &str = "pcbcraft-clipboard/13";
+const CURVED_DRAWING_FORMAT: &str = "pcbcraft-clipboard/14";
 
 /// Select the board format for the ratings and hole definitions carried by its circuits.
 fn circuit_format(circuits: &[Circuit]) -> Option<&'static str> {
@@ -286,6 +287,9 @@ impl BoardPastePreview {
 /// Place a drawing using the same transform for pasted geometry and its preview.
 fn transform_drawing(drawing: &mut Drawing, anchor: Point, at: Point, turns: u8) -> Result<(), CommandError> {
     drawing.points = drawing.points.iter().map(|p| crate::clipboard::transformed(*p, anchor, at, turns)).collect::<Result<_, _>>()?;
+    for arc in &mut drawing.arcs {
+        arc.center = crate::clipboard::transformed(arc.center, anchor, at, turns)?;
+    }
     if let Some(text) = &mut drawing.text {
         text.rotation_mdeg = (text.rotation_mdeg + u32::from(turns % 4) * 90_000) % 360_000;
         drawing.validate().map_err(invalid)?;
@@ -497,13 +501,22 @@ impl BoardFragment {
         let assigned = envelope.vias.iter().any(|v| v.net_assignment.is_some());
         let locked = envelope.tracks.iter().any(|track| track.locked) || envelope.vias.iter().any(|via| via.locked);
         let legacy = legacy_format(assigned, locked, envelope.drawings.iter().any(|drawing| drawing.stroke_nm.is_some()));
+        let has_drawing_arcs = envelope.drawings.iter().any(|drawing| !drawing.arcs.is_empty());
+        let curved_drawing_format = envelope.format == CURVED_DRAWING_FORMAT;
         let filled = envelope.drawings.iter().any(|drawing| drawing.filled);
         let text = envelope.drawings.iter().any(|drawing| drawing.text.is_some());
-        if text != (envelope.format == TEXT_DRAWING_FORMAT)
-            || (!text && filled != (envelope.format == FILLED_DRAWING_FORMAT))
+        if curved_drawing_format != has_drawing_arcs
+            || (!curved_drawing_format && text != (envelope.format == TEXT_DRAWING_FORMAT))
+            || (!curved_drawing_format && !text && filled != (envelope.format == FILLED_DRAWING_FORMAT))
             || (!matches!(
                 envelope.format.as_str(),
-                TEXT_DRAWING_FORMAT | FILLED_DRAWING_FORMAT | NPTH_FORMAT | SLOT_FORMAT | RATED_CIRCUIT_FORMAT | RATED_SLOT_FORMAT
+                CURVED_DRAWING_FORMAT
+                    | TEXT_DRAWING_FORMAT
+                    | FILLED_DRAWING_FORMAT
+                    | NPTH_FORMAT
+                    | SLOT_FORMAT
+                    | RATED_CIRCUIT_FORMAT
+                    | RATED_SLOT_FORMAT
             ) && envelope.format != legacy)
             || envelope.kind != "board"
             || envelope.source_project.is_nil()
@@ -547,7 +560,7 @@ impl BoardFragment {
             }
             circuits.push(Circuit { source_sheet: circuit.sheet, name: circuit.name, fragment });
         }
-        if !text && !filled && envelope.format != circuit_format(&circuits).unwrap_or(legacy) {
+        if !curved_drawing_format && !text && !filled && envelope.format != circuit_format(&circuits).unwrap_or(legacy) {
             return Err(invalid("board clipboard format does not match its pinned footprint holes or device supply ranges"));
         }
         let mut owners = BTreeSet::new();
@@ -661,7 +674,9 @@ impl BoardFragment {
             .map(|c| Ok(CircuitEnvelope { sheet: c.source_sheet, name: c.name.clone(), text: c.fragment.to_text()? }))
             .collect::<Result<_, CommandError>>()?;
         let text = serde_json::to_string(&Envelope {
-            format: if self.drawings.iter().any(|drawing| drawing.text.is_some()) {
+            format: if self.drawings.iter().any(|drawing| !drawing.arcs.is_empty()) {
+                CURVED_DRAWING_FORMAT
+            } else if self.drawings.iter().any(|drawing| drawing.text.is_some()) {
                 TEXT_DRAWING_FORMAT
             } else if self.drawings.iter().any(|drawing| drawing.filled) {
                 FILLED_DRAWING_FORMAT

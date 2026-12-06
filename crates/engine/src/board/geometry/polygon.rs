@@ -109,7 +109,7 @@ fn intersect(a: Point, b: Point, c: Point, d: Point) -> bool {
 }
 
 /// Open-ring test at a sub-nanometre sample between exact edge contacts.
-fn inside_open(points: &[Point], x: f64, y: f64) -> bool {
+pub(super) fn inside_open(points: &[Point], x: f64, y: f64) -> bool {
     let tolerance = 1e-4;
     let mut inside = false;
     for (a, b) in edges(points) {
