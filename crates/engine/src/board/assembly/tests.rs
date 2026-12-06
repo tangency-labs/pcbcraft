@@ -1,0 +1,467 @@
+use crate::{
+    APPLY_UPDATE, PLACE_RESISTOR, PLACE_SYMBOL, PLACE_UNIT, PREVIEW_UPDATE, SET_FOOTPRINT_TRANSFORM, SET_SYMBOL_FIELDS, Session,
+    board::{
+        assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT},
+        definition::basic_components,
+    },
+};
+use serde_json::{Value, json};
+
+const SYMBOL: &str = include_str!("../../../../../examples/native-parts/symbols/dual-amplifier.json");
+const SIX_PAD: &str = include_str!("../../../../../examples/native-parts/footprints/illustrative-six-pad.json");
+const MM: i64 = 1_000_000;
+
+/// Submit authored changes through the same revision-checked path as GUI and MCP.
+fn apply(s: &mut Session, command: &str, mut params: Value) {
+    params["expected_revision"] = json!(s.revision());
+    s.apply(command, &params).unwrap();
+}
+
+/// Review and accept the pending board update.
+fn update(s: &mut Session) {
+    let preview = s.execute(PREVIEW_UPDATE, &json!({"expected_revision":s.revision()})).unwrap()["board_update_preview"].clone();
+    s.apply(APPLY_UPDATE, &json!({"plan_token":preview["plan_token"],"expected_revision":s.revision()})).unwrap();
+}
+
+struct Fixture {
+    s: Session,
+    /// Symbol IDs: U1 unit a, U1 unit b, R1, R2, R3.
+    symbols: [String; 5],
+}
+
+fn last_symbol(s: &Session) -> String {
+    s.project().unwrap().symbols().last().unwrap().id()
+}
+
+fn component_of(s: &Session, symbol: &str) -> String {
+    s.project().unwrap().symbols().iter().find(|placed| placed.id() == symbol).unwrap().component_id()
+}
+
+/// A board with the two-unit amplifier U1 (both units drawn), and resistors R1-R3 on 0402.
+/// U1 is placed on top at (10, -5) mm, R1 on the bottom at (40, 3) mm turned 30 degrees, R2 on
+/// top at (20, 0) mm turned 90 degrees, and R3 is assigned but not placed.
+fn fixture() -> Fixture {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    s.execute(
+        "library.load_source",
+        &json!({"source":"units", "documents":{
+            "library.json":r#"{"format":"pcbcraft-library/1","id":"units","name":"Unit tests","license":"MIT OR Apache-2.0"}"#,
+            "symbols/dual.json":SYMBOL,
+            "footprints/six-pad.json":SIX_PAD.replace("parts-demo", "units"),
+        }}),
+    )
+    .unwrap();
+    let definition = s.libraries.symbol("units", "dual-amplifier", 1).unwrap();
+    let digest = crate::library::sources::symbol_digest(&definition).unwrap();
+    apply(
+        &mut s,
+        PLACE_SYMBOL,
+        json!({"library":"units","definition":"dual-amplifier","definition_revision":1,"definition_digest":digest,"x_nm":0,"y_nm":0}),
+    );
+    let unit_a = last_symbol(&s);
+    let u1 = component_of(&s, &unit_a);
+    let root = s.project().unwrap().sheet_target();
+    apply(&mut s, PLACE_UNIT, json!({"sheet":root.id(),"component":u1,"unit":"b","x_nm":30 * MM,"y_nm":0}));
+    let unit_b = last_symbol(&s);
+    let mut resistors = Vec::new();
+    for x in [0, 10, 20] {
+        apply(&mut s, PLACE_RESISTOR, json!({"x_nm":x * MM,"y_nm":30 * MM}));
+        resistors.push(last_symbol(&s));
+    }
+    let six: Value = (1..=6).map(|pad| (pad.to_string(), json!(pad.to_string()))).collect::<serde_json::Map<_, _>>().into();
+    apply(
+        &mut s,
+        ASSIGN_FOOTPRINT,
+        json!({"component":u1,"library":"units","definition":"illustrative-six-pad","definition_revision":1,"mapping":six}),
+    );
+    let resistor = basic_components("resistor-0402").unwrap();
+    for symbol in &resistors {
+        let component = component_of(&s, symbol);
+        apply(
+            &mut s,
+            ASSIGN_FOOTPRINT,
+            json!({"component":component,"library":resistor.library,"definition":resistor.id,
+                "definition_revision":resistor.revision,"mapping":{"1":"1","2":"2"}}),
+        );
+    }
+    update(&mut s);
+    apply(&mut s, PLACE_ASSIGNED_FOOTPRINT, json!({"component":u1,"x_nm":10 * MM,"y_nm":5 * MM}));
+    for (symbol, x, y, rotation, side) in [(&resistors[0], 40, -3, 30, "back"), (&resistors[1], 20, 0, 90, "front")] {
+        let component = component_of(&s, symbol);
+        apply(&mut s, PLACE_ASSIGNED_FOOTPRINT, json!({"component":component,"x_nm":0,"y_nm":0}));
+        let footprint = format!("footprint-{}", s.project().unwrap().board.footprints().last().unwrap().id);
+        apply(&mut s, SET_FOOTPRINT_TRANSFORM, json!({"footprint":footprint,"x_nm":x * MM,"y_nm":y * MM,"rotation":rotation,"side":side}));
+    }
+    let [r1, r2, r3] = resistors.try_into().unwrap();
+    Fixture { s, symbols: [unit_a, unit_b, r1, r2, r3] }
+}
+
+/// Replace a symbol's component metadata: named fields by ID and the given attributes set.
+fn metadata(s: &mut Session, symbol: &str, fields: Value, attributes: &[&str]) {
+    let mut flags = json!({"do_not_populate":false,"exclude_from_bom":false,"exclude_from_board":false,
+        "exclude_from_simulation":false,"exclude_from_position_files":false});
+    for attribute in attributes {
+        flags[*attribute] = json!(true);
+    }
+    apply(s, SET_SYMBOL_FIELDS, json!({"symbol":symbol,"metadata":{"fields":fields,"attributes":flags}}));
+}
+
+fn export(s: &mut Session) -> Result<Value, crate::CommandError> {
+    s.execute(super::EXPORT_ASSEMBLY, &json!({})).map(|report| report["assembly"].clone())
+}
+
+/// The named file's text from an export report.
+fn file(report: &Value, suffix: &str) -> String {
+    let files = report["files"].as_array().unwrap();
+    let found = files.iter().find(|file| file["name"].as_str().unwrap().ends_with(suffix)).unwrap_or_else(|| panic!("no {suffix} in {files:?}"));
+    found["contents"].as_str().unwrap().to_owned()
+}
+
+fn lines(text: &str) -> Vec<&str> {
+    assert!(text.ends_with("\r\n"), "CSV must end with CRLF: {text:?}");
+    assert!(!text.replace("\r\n", "").contains('\n'), "bare LF in {text:?}");
+    text.strip_suffix("\r\n").unwrap().split("\r\n").collect()
+}
+
+/// Set a symbol's component value.
+fn value(s: &mut Session, symbol: &str, value: &str) {
+    apply(s, SET_SYMBOL_FIELDS, json!({"symbol":symbol,"value":value}));
+}
+
+/// The fixture with every resistor valued 10k.
+fn valued() -> Fixture {
+    let mut f = fixture();
+    for symbol in f.symbols.clone().into_iter().skip(2) {
+        value(&mut f.s, &symbol, "10k");
+    }
+    f
+}
+
+const BOM_HEADER: &str = "Reference,Value,Footprint,Manufacturer,MPN,Datasheet,Description,DNP,Component ID,Quantity";
+const GROUPED_HEADER: &str = "References,Value,Footprint,Manufacturer,MPN,Datasheet,Description,Quantity";
+const PLACEMENT_HEADER: &str = "Reference,Value,Footprint,X (mm),Y (mm),Rotation (deg),Side,Component ID";
+const SIX: &str = "Illustrative six-pad package";
+const R0402: &str = "Resistor 0402 (1005 metric)";
+
+/// One BOM row per physical part: the two-unit U1 once and the unplaced R3 included, each with
+/// explicit empty cells for metadata it does not have.
+#[test]
+fn bom_lists_each_physical_part_once_including_unplaced_assignments() {
+    let mut f = valued();
+    let [u1, _, r1, r2, r3] = f.symbols.clone().map(|symbol| component_of(&f.s, &symbol));
+    let report = export(&mut f.s).unwrap();
+    let names: Vec<_> = report["files"].as_array().unwrap().iter().map(|file| file["name"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(names.len(), 3);
+    assert!(names[0].ends_with("-BOM.csv") && names[1].ends_with("-BOM_Grouped.csv") && names[2].ends_with("-Placement.csv"), "{names:?}");
+    assert_eq!(report["manifest"]["files"].as_array().unwrap().len(), 3);
+    assert_eq!(report["origin"]["source"]["kind"], "builtin", "{}", report["origin"]);
+    assert_eq!(
+        lines(&file(&report, "-BOM.csv")),
+        [
+            BOM_HEADER.to_owned(),
+            format!("R1,10k,{R0402},,,,,,{r1},1"),
+            format!("R2,10k,{R0402},,,,,,{r2},1"),
+            format!("R3,10k,{R0402},,,,,,{r3},1"),
+            format!("U1,Dual amplifier,{SIX},,,,,,{u1},1"),
+        ]
+    );
+    assert_eq!(
+        lines(&file(&report, "-BOM_Grouped.csv")),
+        [GROUPED_HEADER.to_owned(), format!("\"R1,R2,R3\",10k,{R0402},,,,,3"), format!("U1,Dual amplifier,{SIX},,,,,1")]
+    );
+}
+
+/// Parts group only when value, footprint, manufacturer, MPN and every other named field agree.
+#[test]
+fn grouped_bom_splits_on_manufacturer_part_and_fields() {
+    let mut f = valued();
+    let [_, _, r1, r2, r3] = f.symbols.clone();
+    let part = json!({"manufacturer":{"name":"Manufacturer","value":"Yageo"},
+        "manufacturer_part_number":{"name":"Manufacturer part number","value":"RC0402FR-0710KL"}});
+    metadata(&mut f.s, &r1, part.clone(), &[]);
+    metadata(&mut f.s, &r2, part, &[]);
+    metadata(&mut f.s, &r3, json!({"manufacturer":{"name":"Manufacturer","value":"Yageo"}}), &[]);
+    let report = export(&mut f.s).unwrap();
+    let bom = file(&report, "-BOM.csv");
+    assert!(lines(&bom)[1].starts_with(&format!("R1,10k,{R0402},Yageo,RC0402FR-0710KL,,,,")), "{bom}");
+    assert!(lines(&bom)[3].starts_with(&format!("R3,10k,{R0402},Yageo,,,,,")), "{bom}");
+    assert_eq!(
+        lines(&file(&report, "-BOM_Grouped.csv"))[1..3],
+        [format!("\"R1,R2\",10k,{R0402},Yageo,RC0402FR-0710KL,,,2"), format!("R3,10k,{R0402},Yageo,,,,1")]
+    );
+}
+
+/// Datasheet and Description have fixed columns; custom fields follow, one column per name
+/// compared without case and sorted the same way. Cells holding a comma or quote are quoted.
+#[test]
+fn named_fields_get_columns_and_cells_are_escaped() {
+    let mut f = valued();
+    let [_, _, r1, r2, _] = f.symbols.clone();
+    metadata(
+        &mut f.s,
+        &r1,
+        json!({"datasheet":{"name":"Datasheet","value":"https://example.com/r.pdf"},
+            "description":{"name":"Description","value":"Thick film, 1% \"precision\""},
+            "8d1e3a2c-0000-4000-8000-000000000001":{"name":"supplier","value":"LCSC"},
+            "8d1e3a2c-0000-4000-8000-000000000002":{"name":"Assembly note","value":"=1+1"}}),
+        &[],
+    );
+    metadata(&mut f.s, &r2, json!({"8d1e3a2c-0000-4000-8000-000000000003":{"name":"Supplier","value":"Digikey"}}), &[]);
+    let report = export(&mut f.s).unwrap();
+    let bom = file(&report, "-BOM.csv");
+    let rows = lines(&bom);
+    assert_eq!(rows[0], "Reference,Value,Footprint,Manufacturer,MPN,Datasheet,Description,Assembly note,supplier,DNP,Component ID,Quantity");
+    assert!(rows[1].starts_with(&format!("R1,10k,{R0402},,,https://example.com/r.pdf,\"Thick film, 1% \"\"precision\"\"\",'=1+1,LCSC,,")), "{bom}");
+    assert!(rows[2].starts_with(&format!("R2,10k,{R0402},,,,,,Digikey,,")), "{bom}");
+    let grouped = file(&report, "-BOM_Grouped.csv");
+    assert_eq!(lines(&grouped)[0], "References,Value,Footprint,Manufacturer,MPN,Datasheet,Description,Assembly note,supplier,Quantity");
+    assert_eq!(lines(&grouped).len(), 5, "R1, R2 and R3 differ in their fields: {grouped}");
+}
+
+/// A cell a spreadsheet would read as a formula (CWE-1236) starts with a single quote; plain
+/// numbers, such as negative placement coordinates, are left as numbers.
+#[test]
+fn formula_like_cells_are_neutralized() {
+    for (text, written) in [
+        ("=1+1", "'=1+1"),
+        ("+SUM(A1)", "'+SUM(A1)"),
+        ("-1+2", "'-1+2"),
+        ("@cmd", "'@cmd"),
+        ("\tx", "'\tx"),
+        ("\rx", "\"'\rx\""),
+        ("=A1,B1", "\"'=A1,B1\""),
+        ("-5.0000", "-5.0000"),
+        ("-.5", "-.5"),
+        ("+5.", "+5."),
+        ("-.", "'-."),
+        ("-1.2.3", "'-1.2.3"),
+        ("+3", "+3"),
+        ("10k", "10k"),
+        ("", ""),
+    ] {
+        assert_eq!(super::cell(text), written, "{text:?}");
+    }
+}
+
+/// A custom field named like a fixed column gets its own header, as in the component table.
+#[test]
+fn custom_fields_named_like_fixed_columns_keep_distinct_headers() {
+    let mut f = valued();
+    let r1 = f.symbols[2].clone();
+    metadata(
+        &mut f.s,
+        &r1,
+        json!({"8d1e3a2c-0000-4000-8000-000000000004":{"name":"mpn","value":"custom"},
+            "8d1e3a2c-0000-4000-8000-000000000005":{"name":"Quantity","value":"2"},
+            "8d1e3a2c-0000-4000-8000-000000000006":{"name":"Quantity (custom field)","value":"3"},
+            "8d1e3a2c-0000-4000-8000-000000000007":{"name":"=1+1","value":"4"},
+            "8d1e3a2c-0000-4000-8000-000000000008":{"name":"'=1+1","value":"5"}}),
+        &[],
+    );
+    let report = export(&mut f.s).unwrap();
+    assert_eq!(
+        lines(&file(&report, "-BOM.csv"))[0],
+        "Reference,Value,Footprint,Manufacturer,MPN,Datasheet,Description,'=1+1,'=1+1 (custom field),mpn (custom field),Quantity (custom field),\
+         Quantity (custom field) (custom field),DNP,Component ID,Quantity"
+    );
+}
+
+/// DNP keeps a part in the BOM, marked, but out of the grouped count and the placement file.
+/// The BOM and position-file exclusions each affect only their own file, and a part kept off
+/// the board appears in neither.
+#[test]
+fn population_and_exclusions_are_independent() {
+    let mut f = valued();
+    let [unit_a, _, r1, r2, r3] = f.symbols.clone();
+    let [u1, _, c1, c2, _] = f.symbols.clone().map(|symbol| component_of(&f.s, &symbol));
+    metadata(&mut f.s, &r1, json!({}), &["do_not_populate"]);
+    metadata(&mut f.s, &r2, json!({}), &["exclude_from_bom"]);
+    metadata(&mut f.s, &unit_a, json!({}), &["exclude_from_position_files"]);
+    metadata(&mut f.s, &r3, json!({}), &["exclude_from_board"]);
+    // R3 was accepted unplaced: Update PCB drops it from the board before the export agrees.
+    update(&mut f.s);
+    let report = export(&mut f.s).unwrap();
+    assert_eq!(
+        lines(&file(&report, "-BOM.csv")),
+        [BOM_HEADER.to_owned(), format!("R1,10k,{R0402},,,,,DNP,{c1},1"), format!("U1,Dual amplifier,{SIX},,,,,,{u1},1")]
+    );
+    assert_eq!(lines(&file(&report, "-BOM_Grouped.csv")), [GROUPED_HEADER.to_owned(), format!("U1,Dual amplifier,{SIX},,,,,1")]);
+    assert_eq!(lines(&file(&report, "-Placement.csv")), [PLACEMENT_HEADER.to_owned(), format!("R2,10k,{R0402},20.0000,0.0000,90,top,{c2}")]);
+}
+
+/// Rows measure the footprint origin from the placement origin, X right and Y up, and bottom
+/// rows are read from the top: X is not mirrored and the board rotation is kept.
+#[test]
+fn placement_rows_use_the_documented_frame_on_both_sides() {
+    let mut f = valued();
+    let [u1, _, r1, r2, _] = f.symbols.clone().map(|symbol| component_of(&f.s, &symbol));
+    let placement = file(&export(&mut f.s).unwrap(), "-Placement.csv");
+    assert_eq!(
+        lines(&placement),
+        [
+            PLACEMENT_HEADER.to_owned(),
+            format!("R1,10k,{R0402},40.0000,3.0000,30,bottom,{r1}"),
+            format!("R2,10k,{R0402},20.0000,0.0000,90,top,{r2}"),
+            format!("U1,Dual amplifier,{SIX},10.0000,-5.0000,0,top,{u1}"),
+        ]
+    );
+    let board = f.s.project().unwrap().board_target().unwrap().board;
+    apply(&mut f.s, crate::board::origin::SET_PLACEMENT_ORIGIN, json!({"board":board,"origin":{"kind":"point","x_nm":10 * MM,"y_nm":5 * MM}}));
+    let report = export(&mut f.s).unwrap();
+    assert_eq!(report["origin"]["source"]["kind"], "board", "{}", report["origin"]);
+    let rows = lines(&file(&report, "-Placement.csv")).into_iter().map(str::to_owned).collect::<Vec<_>>();
+    assert_eq!(rows[1], format!("R1,10k,{R0402},30.0000,8.0000,30,bottom,{r1}"));
+    assert_eq!(rows[3], format!("U1,Dual amplifier,{SIX},0.0000,0.0000,0,top,{u1}"));
+}
+
+/// References sort by prefix, then by number, so R10 follows R2.
+#[test]
+fn references_sort_naturally() {
+    let mut f = valued();
+    let r3 = f.symbols[4].clone();
+    let references = |s: &mut Session| -> Vec<String> {
+        let bom = file(&export(s).unwrap(), "-BOM.csv");
+        lines(&bom)[1..].iter().map(|row| row.split(',').next().unwrap().to_owned()).collect()
+    };
+    apply(&mut f.s, SET_SYMBOL_FIELDS, json!({"symbol":r3,"reference":"R10"}));
+    assert_eq!(references(&mut f.s), ["R1", "R2", "R10", "U1"]);
+    assert!(lines(&file(&export(&mut f.s).unwrap(), "-BOM_Grouped.csv"))[1].starts_with("\"R1,R2,R10\","));
+    // A suffix after the number sorts after the bare number and before the next one.
+    apply(&mut f.s, SET_SYMBOL_FIELDS, json!({"symbol":r3,"reference":"R1A"}));
+    assert_eq!(references(&mut f.s), ["R1", "R1A", "R2", "U1"]);
+}
+
+/// A placed part whose source was removed, or kept off the board, must be removed by Update PCB
+/// before the BOM and the board can agree.
+#[test]
+fn pending_removal_refuses_the_export() {
+    let mut f = valued();
+    let r2 = f.symbols[3].clone();
+    metadata(&mut f.s, &r2, json!({}), &["exclude_from_board"]);
+    let error = export(&mut f.s).unwrap_err().to_string();
+    assert!(error.contains("R2") && error.contains("removed") && error.contains("Update PCB"), "{error}");
+    let r1 = f.symbols[2].clone();
+    apply(&mut f.s, crate::DELETE_SYMBOL, json!({"symbol":r1}));
+    let error = export(&mut f.s).unwrap_err().to_string();
+    assert!(error.contains("R1, R2"), "{error}");
+
+    // R3 was accepted by Update PCB but never placed: its removal is pending all the same.
+    let mut f = valued();
+    let r3 = f.symbols[4].clone();
+    metadata(&mut f.s, &r3, json!({}), &["exclude_from_board"]);
+    let error = export(&mut f.s).unwrap_err().to_string();
+    assert!(error.contains("R3 removed") && error.contains("Update PCB"), "{error}");
+    let mut f = valued();
+    let r3 = f.symbols[4].clone();
+    apply(&mut f.s, crate::DELETE_SYMBOL, json!({"symbol":r3}));
+    let error = export(&mut f.s).unwrap_err().to_string();
+    assert!(error.contains("R3 removed"), "{error}");
+    update(&mut f.s);
+    assert!(export(&mut f.s).is_ok());
+}
+
+/// Every digit run compares as a number, so R1A2 precedes R1A10.
+#[test]
+fn reference_order_compares_every_number() {
+    let mut references = vec!["R1A10", "R10", "U1", "R1A2", "R2", "R1A", "R1"];
+    references.sort_by(|a, b| super::reference_order(a, b));
+    assert_eq!(references, ["R1", "R1A", "R1A2", "R1A10", "R2", "R10", "U1"]);
+}
+
+/// A BOM whose custom columns would need millions of cells is refused before any is allocated.
+#[test]
+fn custom_cell_budget_bounds_the_bom() {
+    assert!(super::custom_cell_budget(2048, 2048).is_ok());
+    let error = super::custom_cell_budget(2048, 2049).unwrap_err().to_string();
+    assert!(error.contains("custom field"), "{error}");
+}
+
+/// A package or pad-map choice that differs from the placed footprint is not on the board yet.
+#[test]
+fn pending_package_or_mapping_change_refuses_the_export() {
+    let mut f = valued();
+    let [_, _, r1, r2, _] = f.symbols.clone().map(|symbol| component_of(&f.s, &symbol));
+    let wider = basic_components("resistor-0603").unwrap();
+    apply(
+        &mut f.s,
+        ASSIGN_FOOTPRINT,
+        json!({"component":r1,"library":wider.library,"definition":wider.id,"definition_revision":wider.revision,"mapping":{"1":"1","2":"2"}}),
+    );
+    let error = export(&mut f.s).unwrap_err().to_string();
+    assert!(error.contains("R1") && error.contains("package") && error.contains("Update PCB"), "{error}");
+
+    let mut f = valued();
+    let narrow = basic_components("resistor-0402").unwrap();
+    apply(
+        &mut f.s,
+        ASSIGN_FOOTPRINT,
+        json!({"component":r2,"library":narrow.library,"definition":narrow.id,"definition_revision":narrow.revision,"mapping":{"1":"2","2":"1"}}),
+    );
+    let error = export(&mut f.s).unwrap_err().to_string();
+    assert!(error.contains("R2") && error.contains("pad map") && error.contains("Update PCB"), "{error}");
+
+    // R3 is assigned but not placed: a new package for it is pending until Update PCB too.
+    let mut f = valued();
+    let r3 = component_of(&f.s, &f.symbols[4]);
+    apply(
+        &mut f.s,
+        ASSIGN_FOOTPRINT,
+        json!({"component":r3,"library":wider.library,"definition":wider.id,"definition_revision":wider.revision,"mapping":{"1":"1","2":"2"}}),
+    );
+    let error = export(&mut f.s).unwrap_err().to_string();
+    assert!(error.contains("R3 assigned a different package") && error.contains("Update PCB"), "{error}");
+    update(&mut f.s);
+    assert!(file(&export(&mut f.s).unwrap(), "-BOM.csv").contains("Resistor 0603"));
+
+    // Clearing the unplaced R3's accepted package is pending until Update PCB as well.
+    let mut f = valued();
+    let r3: u64 = component_of(&f.s, &f.symbols[4]).trim_start_matches("component-").parse().unwrap();
+    let mut project = f.s.project().unwrap().clone();
+    std::sync::Arc::make_mut(&mut project.board).assignments.remove(&r3);
+    f.s.open_snapshot(std::sync::Arc::new(project));
+    let error = export(&mut f.s).unwrap_err().to_string();
+    assert!(error.contains("R3 assigned a different package"), "{error}");
+}
+
+/// Export through execute or apply leaves the saved bytes, the revision and undo untouched.
+#[test]
+fn export_edits_nothing() {
+    let mut f = valued();
+    let before = crate::persistence::encode_documents(f.s.snapshot().unwrap()).unwrap();
+    let (revision, undo) = (f.s.revision(), f.s.undo.len());
+    export(&mut f.s).unwrap();
+    f.s.apply(super::EXPORT_ASSEMBLY, &json!({})).unwrap();
+    assert_eq!((f.s.revision(), f.s.undo.len()), (revision, undo));
+    assert_eq!(crate::persistence::encode_documents(f.s.snapshot().unwrap()).unwrap(), before);
+}
+
+/// A project reopened from its folder documents or its packed archive exports the same files.
+#[test]
+fn reopened_projects_export_the_same_files() {
+    let mut f = valued();
+    let expected = export(&mut f.s).unwrap();
+    let documents = crate::persistence::encode_documents(f.s.snapshot().unwrap()).unwrap();
+    let packed = crate::persistence::encode_packed(f.s.snapshot().unwrap()).unwrap();
+    for project in [crate::persistence::decode_documents(&documents).unwrap(), crate::persistence::decode_packed(&packed).unwrap().project] {
+        let mut reopened = Session::default();
+        reopened.open_snapshot(project);
+        assert_eq!(export(&mut reopened).unwrap()["files"], expected["files"]);
+    }
+}
+
+/// The ZIP a client saves holds the same files and their manifest.
+#[test]
+fn archive_holds_the_reported_files() {
+    let mut f = valued();
+    let report = export(&mut f.s).unwrap();
+    let archive = f.s.export_assembly_archive(&json!({})).unwrap();
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(archive.bytes().to_vec())).unwrap();
+    for file in report["files"].as_array().unwrap() {
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut zip.by_name(file["name"].as_str().unwrap()).unwrap(), &mut text).unwrap();
+        assert_eq!(text, file["contents"].as_str().unwrap());
+    }
+    assert!(zip.by_name("manifest.json").is_ok());
+    assert!(super::archive_name("My board").ends_with("-assembly.zip"));
+}

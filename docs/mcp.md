@@ -474,3 +474,4 @@ its result with `inspect: false`. See
 - <a name="native-part-definitions-and-quantities"></a>[Native part and quantity commands](automation/part-commands.md)
 - [Board and connectivity commands](automation/board-commands.md)
 - [Generate fabrication files and review a ZIP](manufacturing/fabrication-mcp.md)
+- [Generate BOM and placement files](manufacturing/bom-and-placement.md)
