@@ -140,6 +140,8 @@ row chooses an exact [model record](../design/3d-model-records.md), **No body**
 marks a package that has no body on purpose, and **Clear** leaves it unbound.
 A bound model shows its alignment: offsets in millimetres and rotations in
 degrees, which stay pending until **Apply alignment**, like supply ranges.
+Pending alignment stays with its package while another package is shown, and
+is dropped only when that package is removed or loses its model.
 
 The docked Preview width is limited by the available workspace rather than a
 fixed 640-point cap. Its sash leaves at least 360 logical points for Items and

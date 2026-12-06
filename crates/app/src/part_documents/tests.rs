@@ -1615,3 +1615,64 @@ fn package_model_binding_is_set_aligned_published_and_reopened() {
     let Record::Part(part) = h.state().library_editors.parts[&id].session.record() else { panic!() };
     assert_eq!((serde_json::to_value(&part.packages["header"].model).unwrap(), part.format.as_str()), (expected, BOUND_PART_FORMAT));
 }
+
+/// Unapplied alignment typed for one package survives switching to another package and back,
+/// keeps publication blocked meanwhile, and is dropped only when its package is removed.
+#[test]
+fn pending_model_alignment_survives_switching_packages() {
+    use egui_kittest::{Harness, kittest::Queryable};
+    let (mut app, _temp, id) = fixture();
+    let bodies = pcbcraft_engine::authoring::publishing::new_library("bodies", "Bodies", "CC0-1.0").unwrap();
+    let model = json!({"format":"pcbcraft-model/1","library":"bodies","id":"header-body","revision":1,"name":"Header body","license":"CC0-1.0",
+        "source":{"kind":"original","reference":"pcbcraft","locator":"tests"},"redistribution":"allowed",
+        "geometry":{"kind":"step","sha256":"a".repeat(64),"size_bytes":2048}});
+    let documents =
+        pcbcraft_engine::library::sources::Documents::from([("library.json".into(), bodies), ("models/header-body.json".into(), model.to_string())]);
+    let source = pcbcraft_engine::library::sources::NativeSource::load(&documents).unwrap();
+    app.session.install_library_source("bodies", Arc::new(source)).unwrap();
+    let mut record = app.library_editors.parts[&id].session.record().clone();
+    let Record::Part(part) = &mut record else { panic!() };
+    let mut second = part.packages["header"].clone();
+    second.name = "Second header".into();
+    part.packages.insert("second".into(), second);
+    for package in part.packages.values_mut() {
+        package.model =
+            Some(serde_json::from_value(json!({"kind":"library","definition":{"library":"bodies","id":"header-body","revision":1}})).unwrap());
+    }
+    let revision = app.library_editors.parts[&id].session.revision();
+    app.replace_part_document(id, revision, record).unwrap();
+    app.library_editors.parts.get_mut(&id).unwrap().package = Some("header".into());
+
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1000., 1400.))
+        .with_context_setup(pcbcraft_chrome::install)
+        .build_ui_state(move |ui, app: &mut PcbApp| app.part_document_form(ui, id), app);
+    h.run();
+    h.get_by_label("Expand Package details").click();
+    h.run();
+    h.get_by_label("Offset Z").click();
+    h.run();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.run();
+    h.get_by_label("Offset Z").type_text("1.5");
+    h.run();
+    let pending = BTreeMap::from([("model/header/offset_z".to_owned(), "1.5".to_owned())]);
+    assert_eq!(h.state().library_editors.parts[&id].pending, pending);
+
+    // Switch to the second package and back, as choosing it in the Package field does.
+    for (package, shown) in [("second", "0 mm"), ("header", "1.5")] {
+        h.state_mut().library_editors.parts.get_mut(&id).unwrap().package = Some(package.into());
+        h.run();
+        let doc = &h.state().library_editors.parts[&id];
+        assert_eq!(doc.pending, pending, "after showing {package}");
+        assert!(doc.has_unapplied());
+        assert_eq!(h.get_by_label("Offset Z").value().as_deref(), Some(shown), "{package}");
+    }
+
+    h.get_by_label("Remove footprint").click();
+    h.run();
+    let doc = &h.state().library_editors.parts[&id];
+    let Record::Part(part) = doc.session.record() else { panic!() };
+    assert!(!part.packages.contains_key("header"));
+    assert!(doc.pending.is_empty(), "{:?}", doc.pending);
+}

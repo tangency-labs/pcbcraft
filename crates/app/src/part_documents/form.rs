@@ -799,10 +799,12 @@ fn package_form(
         doc.footprint_camera = Default::default();
     }
     doc.package = (!chosen.is_empty()).then_some(chosen.clone());
-    // Alignment text is kept only for the shown package, so a hidden or removed package
-    // never leaves unapplied text that blocks publication.
-    let shown = format!("model/{chosen}/");
-    doc.pending.retain(|key, _| !key.starts_with("model/") || key.starts_with(&shown));
+    // Unapplied alignment text survives switching packages. It is dropped only when its package
+    // is removed or no longer binds a library model, so nothing is left that cannot be applied.
+    doc.pending.retain(|key, _| {
+        let Some((package, _)) = key.strip_prefix("model/").and_then(|rest| rest.rsplit_once('/')) else { return true };
+        part.packages.get(package).is_some_and(|package| matches!(package.model, Some(ModelBinding::Library { .. })))
+    });
     let Some(package) = part.packages.get_mut(&chosen) else { return };
     let scope = format!("{scope}:package:{chosen}");
     let footprint = reference_name(catalog, Some(&package.footprint), Kind::Footprint);
