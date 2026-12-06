@@ -941,7 +941,8 @@ changes, in one Undo step. Cancel leaves both documents alone. To associate nets
 edit the same published identity/revision used by the project; **Edit copy** does
 not infer that association. See [pin renumbering](libraries/properties-and-library-editors.md#review-pin-renumbering).
 
-On desktop, **Parts Library → New → Library** creates a writable native folder.
+On desktop, **Parts Library → New → Library** creates a writable native library
+in an empty folder you pick, or in a new folder made in the picker.
 Create a symbol or footprint and publish it to that collection first, or choose an
 existing populated writable collection. Select a published item and choose **Edit**, then change its
 geometry in the matching editor. **Library → Publish…** (Ctrl/Cmd+S) adds an
