@@ -109,26 +109,26 @@ fn preferences_appearance_controls_cancel_and_defaults_for_frame_rate() {
         h.state_mut().automation.observing = true;
     }
     h.state_mut().open_preferences();
-    h.run_steps(2);
+    h.run();
 
     // Scroll the Performance section into view inside Appearance and check both handles.
     h.get_by_role_and_label(egui::Role::CheckBox, "Show frame rate").scroll_to_me();
-    h.run_steps(2);
+    h.run();
     let show = target(&h, "prefs:show_frame_rate").expect("prefs:show_frame_rate published");
     assert!(show.enabled);
 
     h.get_by_role_and_label(egui::Role::CheckBox, "Frame rate details").scroll_to_me();
-    h.run_steps(2);
+    h.run();
     let details = target(&h, "prefs:frame_rate_details").expect("prefs:frame_rate_details published");
     assert!(!details.enabled, "details checkbox stays disabled until show_frame_rate is on");
 
     // Toggle both on, then verify Cancel restores both to false.
     h.get_by_role_and_label(egui::Role::CheckBox, "Show frame rate").scroll_to_me();
-    h.run_steps(2);
+    h.run();
     click_target(&mut h, "prefs:show_frame_rate");
     assert!(h.state().preferences.show_frame_rate);
     h.get_by_role_and_label(egui::Role::CheckBox, "Frame rate details").scroll_to_me();
-    h.run_steps(2);
+    h.run();
     assert!(target(&h, "prefs:frame_rate_details").expect("details published").enabled);
 
     click_target(&mut h, "prefs:frame_rate_details");
@@ -141,12 +141,12 @@ fn preferences_appearance_controls_cancel_and_defaults_for_frame_rate() {
 
     // Re-open, enable both, apply, then verify Restore page defaults resets both.
     h.state_mut().open_preferences();
-    h.run_steps(2);
+    h.run();
     h.get_by_role_and_label(egui::Role::CheckBox, "Show frame rate").scroll_to_me();
-    h.run_steps(2);
+    h.run();
     click_target(&mut h, "prefs:show_frame_rate");
     h.get_by_role_and_label(egui::Role::CheckBox, "Frame rate details").scroll_to_me();
-    h.run_steps(2);
+    h.run();
     click_target(&mut h, "prefs:frame_rate_details");
     click_button(&mut h, "Apply");
     assert!(h.state().preferences.show_frame_rate && h.state().preferences.frame_rate_details);
