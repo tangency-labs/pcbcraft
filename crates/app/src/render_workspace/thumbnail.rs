@@ -133,11 +133,12 @@ fn thumbnail_detail(board: BoardView<'_>, layers: &[Layer]) -> Option<Detail> {
     let front_silk = layers.iter().find(|layer| layer.side == Some(Side::Front) && layer.purpose == LayerPurpose::Silkscreen).map(|layer| layer.id);
     let outline = board.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Outline).map(|layer| layer.id).collect::<Vec<_>>();
     for drawing in board.drawings() {
+        let drawing_cost = drawing.points.len().saturating_add(3usize.saturating_mul(drawing.arcs.len()));
         if Some(drawing.layer) == front_silk {
             board_silk =
-                board_silk.saturating_add(drawing.points.len()).saturating_add(drawing.text.as_ref().map_or(0, |text| text_cost(text.content.len())));
+                board_silk.saturating_add(drawing_cost).saturating_add(drawing.text.as_ref().map_or(0, |text| text_cost(text.content.len())));
         } else if Some(drawing.layer) == front_mask || outline.contains(&drawing.layer) {
-            remaining = remaining.checked_sub(drawing.points.len())?;
+            remaining = remaining.checked_sub(drawing_cost)?;
         }
     }
     for id in footprint_ids {
@@ -339,6 +340,56 @@ mod tests {
         let decorated = pcbcraft_engine::kicad_import::board::import(project, &source).unwrap().project;
         let board = decorated.boards().next().unwrap();
         assert!(!thumbnail_detail(board, &scene::layers(board)).unwrap().board_silkscreen);
+    }
+
+    /// Curved front silkscreen edges carry the same extra tessellation weight as arc tracks.
+    #[test]
+    fn thumbnail_budget_accounts_for_curved_drawing_arcs() {
+        use serde_json::json;
+
+        let schematic = "(kicad_sch (version 20231120) (lib_symbols))";
+        let source = r#"(kicad_pcb (version 20260206) (gr_rect (start 0 0) (end 50 40) (layer "Edge.Cuts")))"#;
+        let schematic = pcbcraft_engine::kicad_import::import(schematic, "Curved thumbnail budget").unwrap();
+        let imported = pcbcraft_engine::kicad_import::board::import(schematic, source).unwrap();
+        let make_board = |curved: bool| {
+            let mut session = pcbcraft_engine::Session::default();
+            session.open_snapshot(imported.project.clone());
+            let silk = session
+                .project()
+                .unwrap()
+                .boards()
+                .next()
+                .unwrap()
+                .layers()
+                .into_iter()
+                .find(|layer| layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(Side::Front))
+                .unwrap()
+                .id;
+            let points: Vec<_> = (0..20).map(|k| json!({"x_nm": (2 + 2 * k) * 1_000_000, "y_nm": 10_000_000})).collect();
+            let arcs: Vec<_> = (0..19)
+                .map(|edge| json!({"edge": edge, "center": {"x_nm": (3 + 2 * edge) * 1_000_000, "y_nm": 10_000_000}, "direction": "clockwise"}))
+                .collect();
+            for _ in 0..27 {
+                let mut params = json!({
+                    "layer": silk,
+                    "points": points,
+                    "closed": false,
+                    "stroke_nm": 100_000,
+                    "expected_revision": session.revision(),
+                });
+                if curved {
+                    params["arcs"] = json!(arcs);
+                }
+                session.apply(pcbcraft_engine::ADD_DRAWING, &params).unwrap();
+            }
+            session.snapshot().unwrap()
+        };
+        let straight = make_board(false);
+        let straight_board = straight.boards().next().unwrap();
+        assert!(thumbnail_detail(straight_board, &scene::layers(straight_board)).unwrap().board_silkscreen);
+        let curved = make_board(true);
+        let curved_board = curved.boards().next().unwrap();
+        assert!(!thumbnail_detail(curved_board, &scene::layers(curved_board)).unwrap().board_silkscreen);
     }
 
     /// Count placed annotations at their resolved length and reject excessive text before

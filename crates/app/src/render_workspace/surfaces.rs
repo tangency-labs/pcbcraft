@@ -5,7 +5,9 @@ use std::collections::BTreeSet;
 use pcbcraft_board_solid::{board1_xy, display_outline};
 use pcbcraft_engine::{
     board::{
+        arc::geometry::ArcGeometry,
         definition::{CopperBinding, GraphicPurpose},
+        drawing::Drawing,
         fill::subtract_display_openings,
         setup::{LayerPurpose, Side},
         view::{BoardView, CopperLayers, FootprintView, PadLand, PadView},
@@ -84,7 +86,7 @@ pub(super) fn visit(
             for drawing in drawings.iter().filter(|drawing| {
                 selected.iter().any(|layer| layer.id == drawing.layer && layer.purpose == LayerPurpose::Mask && layer.side == Some(side))
             }) {
-                openings.extend(strokes(&drawing.points, drawing.closed, drawing.stroke_nm.unwrap_or(100_000))?);
+                openings.extend(drawing_strokes(drawing, drawing.stroke_nm.unwrap_or(100_000))?);
             }
             visit_region(&cut(&stock, &openings)?, mask_z, side, Material::Mask, mask.id, chord_nm, &mut emit)?;
             let visible_copper =
@@ -136,7 +138,7 @@ pub(super) fn visit(
                         continue;
                     }
                 }
-                for stroke in strokes(&drawing.points, drawing.closed, drawing.stroke_nm.unwrap_or(100_000))? {
+                for stroke in drawing_strokes(drawing, drawing.stroke_nm.unwrap_or(100_000))? {
                     let ink = clip_ink(stroke, &stock, &drills, max_drill).map_err(|error| explain(error, "clip board silkscreen stroke"))?;
                     visit_region(&ink, silk_z, side, Material::Silkscreen, drawing.layer, chord_nm, &mut emit)
                         .map_err(|error| explain(error, "mesh board silkscreen stroke"))?;
@@ -225,6 +227,34 @@ fn strokes(points: &[Point], closed: bool, width: i64) -> Result<Vec<Regions>> {
         result.push(Regions::rounded_core(&[board1_xy(a), board1_xy(b)], width as f64 * 0.5)?);
     }
     if let [at] = points {
+        result.push(Regions::circle(board1_xy(*at), width)?);
+    }
+    Ok(result)
+}
+
+/// Convert a board drawing to round-ended strokes, preserving exact circular sweeps for curved edges.
+fn drawing_strokes(drawing: &Drawing, width: i64) -> Result<Vec<Regions>> {
+    if drawing.arcs.is_empty() {
+        return strokes(&drawing.points, drawing.closed, width);
+    }
+    let len = drawing.points.len();
+    let count = if drawing.closed { len } else { len.saturating_sub(1) };
+    if drawing.arcs.iter().any(|arc| arc.edge >= count) {
+        return Err(pcbcraft_geometry::GeometryError::new(pcbcraft_geometry::ErrorCode::InvalidParams, "circular-arc edge index is out of range"));
+    }
+    let mut result = Vec::with_capacity(count);
+    for edge in 0..count {
+        let a = drawing.points[edge];
+        let b = drawing.points[(edge + 1) % len];
+        if let Some(arc) = drawing.arcs.iter().find(|arc| arc.edge == edge) {
+            let geometry = ArcGeometry::from_parts(arc.center, a, b, arc.direction, width)
+                .map_err(|message| pcbcraft_geometry::GeometryError::new(pcbcraft_geometry::ErrorCode::InvalidParams, message))?;
+            result.push(copper::arc_geometry_region(arc.center, &geometry)?);
+        } else if a != b {
+            result.push(Regions::rounded_core(&[board1_xy(a), board1_xy(b)], width as f64 * 0.5)?);
+        }
+    }
+    if let [at] = drawing.points.as_slice() {
         result.push(Regions::circle(board1_xy(*at), width)?);
     }
     Ok(result)
@@ -399,5 +429,106 @@ mod tests {
         assert_eq!(clipped.contains([0, 0]).unwrap(), Some(false));
         assert_eq!(clipped.contains([-1_250_000, 0]).unwrap(), Some(false));
         assert_eq!(clipped.contains([750_000, 0]).unwrap(), Some(true));
+    }
+
+    /// Curved Mask and Silkscreen drawings render as circular arcs in board/1 rather than straight chords.
+    #[test]
+    fn curved_mask_and_silkscreen_drawings_render_circular_arcs() {
+        use serde_json::json;
+
+        let schematic = "(kicad_sch (version 20231120) (lib_symbols))";
+        let board = r#"(kicad_pcb (version 20260206) (gr_rect (start 0 0) (end 30 20) (layer "Edge.Cuts")))"#;
+        let schematic = pcbcraft_engine::kicad_import::import(schematic, "Curved 3D surfaces").unwrap();
+        let imported = pcbcraft_engine::kicad_import::board::import(schematic, board).unwrap();
+        let mut session = pcbcraft_engine::Session::default();
+        session.open_snapshot(imported.project);
+        let layers = session.project().unwrap().boards().next().unwrap().layers();
+        let front = |purpose| layers.iter().find(|layer| layer.purpose == purpose && layer.side == Some(Side::Front)).unwrap().id;
+        let silk_id = front(LayerPurpose::Silkscreen);
+        let mask_id = front(LayerPurpose::Mask);
+
+        // Two-vertex closed circular silkscreen ring centered at (10,10) mm, radius 3 mm.
+        session
+            .apply(
+                pcbcraft_engine::ADD_DRAWING,
+                &json!({
+                    "layer": silk_id,
+                    "points": [{"x_nm": 7_000_000, "y_nm": 10_000_000}, {"x_nm": 13_000_000, "y_nm": 10_000_000}],
+                    "closed": true,
+                    "stroke_nm": 400_000,
+                    "arcs": [
+                        {"edge": 0, "center": {"x_nm": 10_000_000, "y_nm": 10_000_000}, "direction": "clockwise"},
+                        {"edge": 1, "center": {"x_nm": 10_000_000, "y_nm": 10_000_000}, "direction": "clockwise"}
+                    ],
+                    "expected_revision": session.revision(),
+                }),
+            )
+            .unwrap();
+        // Open CW silkscreen semicircle from (18,10) to (22,10) around (20,10) -> sweeps through (20,8) in Y-down.
+        session
+            .apply(
+                pcbcraft_engine::ADD_DRAWING,
+                &json!({
+                    "layer": silk_id,
+                    "points": [{"x_nm": 18_000_000, "y_nm": 10_000_000}, {"x_nm": 22_000_000, "y_nm": 10_000_000}],
+                    "closed": false,
+                    "stroke_nm": 400_000,
+                    "arcs": [{"edge": 0, "center": {"x_nm": 20_000_000, "y_nm": 10_000_000}, "direction": "clockwise"}],
+                    "expected_revision": session.revision(),
+                }),
+            )
+            .unwrap();
+        // Open CCW mask semicircle from (18,15) to (22,15) around (20,15) -> sweeps through (20,17) in Y-down.
+        session
+            .apply(
+                pcbcraft_engine::ADD_DRAWING,
+                &json!({
+                    "layer": mask_id,
+                    "points": [{"x_nm": 18_000_000, "y_nm": 15_000_000}, {"x_nm": 22_000_000, "y_nm": 15_000_000}],
+                    "closed": false,
+                    "stroke_nm": 400_000,
+                    "arcs": [{"edge": 0, "center": {"x_nm": 20_000_000, "y_nm": 15_000_000}, "direction": "counterclockwise"}],
+                    "expected_revision": session.revision(),
+                }),
+            )
+            .unwrap();
+
+        let view = session.project().unwrap().boards().next().unwrap();
+        let scene_layers = scene::layers(view);
+        let mask_bit = scene::layer_bit(scene_layers.iter().position(|layer| layer.id == mask_id).unwrap());
+        let silk_bit = scene::layer_bit(scene_layers.iter().position(|layer| layer.id == silk_id).unwrap());
+        let selection = Selection {
+            layers: mask_bit | silk_bit,
+            visibility: pcbcraft_chrome::render_workspace::Visibility::ALL,
+            fill: None,
+            artwork_only: false,
+        };
+        let mut triangles = Vec::new();
+        visit(view, 1_600_000, copper::RASTER_OFFSET_MM, Detail::STANDARD, selection, |material, _, triangle| {
+            triangles.push((material, triangle));
+        })
+        .unwrap();
+
+        // Board/1 frame has Y negated relative to editor board coordinates.
+        let covers = |wanted: Material, board_x_mm: f64, board_y_mm: f64| {
+            let (x, y) = (board_x_mm, -board_y_mm);
+            triangles.iter().filter(|(material, _)| *material == wanted).any(|(_, [a, b, c])| {
+                let cross = |p: &Vec3, q: &Vec3| (q.x - p.x) * (y - p.y) - (q.y - p.y) * (x - p.x);
+                let sides = [cross(a, b), cross(b, c), cross(c, a)];
+                sides.iter().all(|&side| side >= -1e-9) || sides.iter().all(|&side| side <= 1e-9)
+            })
+        };
+
+        assert!(covers(Material::Silkscreen, 10.0, 7.0), "top arc of silkscreen circle");
+        assert!(covers(Material::Silkscreen, 10.0, 13.0), "bottom arc of silkscreen circle");
+        assert!(!covers(Material::Silkscreen, 10.0, 10.0), "straight chord of silkscreen circle must stay empty");
+
+        assert!(covers(Material::Silkscreen, 20.0, 8.0), "CW silkscreen arc covers upper semicircle");
+        assert!(!covers(Material::Silkscreen, 20.0, 10.0), "CW silkscreen chord must stay empty");
+        assert!(!covers(Material::Silkscreen, 20.0, 12.0), "opposite semicircle must stay empty");
+
+        assert!(!covers(Material::Mask, 20.0, 17.0), "CCW mask arc opens lower semicircle");
+        assert!(covers(Material::Mask, 20.0, 15.0), "CCW mask chord must remain masked");
+        assert!(covers(Material::Mask, 20.0, 13.0), "opposite semicircle must remain masked");
     }
 }

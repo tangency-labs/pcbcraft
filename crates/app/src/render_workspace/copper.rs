@@ -4,11 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use pcbcraft_board_solid::board1_xy;
 use pcbcraft_chrome::render_workspace::Visibility;
-use pcbcraft_engine::board::{
-    arc::{ArcTrack, Direction, geometry::ArcGeometry},
-    definition::CopperBinding,
-    setup::{Layer, Side, Stratum},
-    view::{BoardView, CopperLayers, FootprintView},
+use pcbcraft_engine::{
+    board::{
+        arc::{ArcTrack, Direction, geometry::ArcGeometry},
+        definition::CopperBinding,
+        setup::{Layer, Side, Stratum},
+        view::{BoardView, CopperLayers, FootprintView},
+    },
+    schematic::Point,
 };
 use pcbcraft_geometry::{
     Result,
@@ -236,11 +239,17 @@ pub(super) fn visit(
 pub(super) fn arc_region(track: &ArcTrack) -> Result<Regions> {
     let arc = ArcGeometry::from_track(track)
         .map_err(|message| pcbcraft_geometry::GeometryError::new(pcbcraft_geometry::ErrorCode::InvalidParams, message))?;
+    arc_geometry_region(track.center, &arc)
+}
+
+/// Build a round-ended circular region in board/1 from validated arc geometry, reflecting
+/// the editor's Y-down arc without changing the authored sweep or width.
+pub(super) fn arc_geometry_region(center: Point, arc: &ArcGeometry) -> Result<Regions> {
     let sweep = match arc.direction() {
         Direction::Clockwise => -arc.sweep(),
         Direction::Counterclockwise => arc.sweep(),
     };
-    Regions::circular_stroke(board1_xy(track.center), arc.radius(), -arc.start_angle(), sweep, arc.half_width())
+    Regions::circular_stroke(board1_xy(center), arc.radius(), -arc.start_angle(), sweep, arc.half_width())
 }
 
 /// Collect the same supported round openings as the board substrate, suppressing duplicates.

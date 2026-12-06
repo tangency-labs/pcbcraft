@@ -2,8 +2,10 @@
 
 use super::{BoardView, Contour, Findings, Kind, Point, Violation};
 use crate::board::{
+    arc::geometry::ArcGeometry,
     clearance::index::Tree,
     definition::GraphicPurpose,
+    drawing::Drawing,
     fabrication::{DEFAULT_SILK_NM, OUTLINE_NM, aperture_copper_faces},
     setup::{Layer, LayerPurpose, Side},
     view::FootprintView,
@@ -49,6 +51,40 @@ fn artwork(shapes: &mut Vec<Contour>, points: &[Point], closed: bool, filled: bo
     let edges = points.iter().zip(points.iter().cycle().skip(1));
     let count = if closed { points.len() } else { points.len().saturating_sub(1) };
     shapes.extend(edges.take(count).filter(|(a, b)| a != b).map(|(&a, &b)| Contour::capsule(a, b, radius)));
+}
+
+/// Append round-ended strokes (including exact circular-arc edges) and any filled interior.
+/// Fails closed with the anchor point and reason if a curved edge cannot be resolved.
+fn drawing_artwork(shapes: &mut Vec<Contour>, drawing: &Drawing, width: Option<i64>) -> Result<(), (Point, String)> {
+    if drawing.arcs.is_empty() {
+        artwork(shapes, &drawing.points, drawing.closed, drawing.filled, width);
+        return Ok(());
+    }
+    let anchor = drawing.points.first().copied().unwrap_or(Point { x_nm: 0, y_nm: 0 });
+    if drawing.filled {
+        return Err((anchor, "filled drawings with circular-arc edges are unsupported".into()));
+    }
+    let count = if drawing.closed { drawing.points.len() } else { drawing.points.len().saturating_sub(1) };
+    if drawing.arcs.iter().any(|arc| arc.edge >= count) {
+        return Err((anchor, "circular-arc edge index is out of range".into()));
+    }
+    let Some(width_nm) = width.filter(|&width| width > 0) else { return Ok(()) };
+    let radius = width_nm as f64 / 2.;
+    if let [point] = drawing.points.as_slice() {
+        shapes.push(Contour::capsule(*point, *point, radius));
+        return Ok(());
+    }
+    for edge in 0..count {
+        let a = drawing.points[edge];
+        let b = drawing.points[(edge + 1) % drawing.points.len()];
+        if let Some(arc) = drawing.arcs.iter().find(|arc| arc.edge == edge) {
+            let geometry = ArcGeometry::from_parts(arc.center, a, b, arc.direction, width_nm).map_err(|error| (a, error))?;
+            shapes.push(Contour::from_arc(geometry));
+        } else if a != b {
+            shapes.push(Contour::capsule(a, b, radius));
+        }
+    }
+    Ok(())
 }
 
 impl Capture {
@@ -126,6 +162,7 @@ impl Capture {
             if !matches!(layer.purpose, LayerPurpose::Silkscreen | LayerPurpose::Mask) {
                 continue;
             }
+            let id = drawing.id.to_string();
             let mut shapes = Vec::new();
             if drawing.text.is_some() {
                 for path in drawing.text_paths() {
@@ -133,12 +170,19 @@ impl Capture {
                 }
             } else {
                 let stroke = if drawing.filled { drawing.stroke_nm } else { drawing.stroke_nm.or(Some(OUTLINE_NM)) };
-                artwork(&mut shapes, &drawing.points, drawing.closed, drawing.filled, stroke);
+                if let Err((at, reason)) = drawing_artwork(&mut shapes, &drawing, stroke) {
+                    let error = unavailable(&reason, at, vec![id]);
+                    if layer.purpose == LayerPurpose::Mask {
+                        self.errors.push(error);
+                    } else {
+                        found.push(error);
+                    }
+                    continue;
+                }
             }
             if shapes.is_empty() {
                 continue;
             }
-            let id = drawing.id.to_string();
             if layer.purpose == LayerPurpose::Mask {
                 Self::openings(&mut self.openings[side], &id, shapes);
             } else {
@@ -324,5 +368,120 @@ mod tests {
         let files = configured["fabrication"]["files"].as_array().unwrap();
         assert_eq!(files.len(), 1);
         assert!(files[0]["name"].as_str().unwrap().ends_with("-Silkscreen_Top.gbr"));
+    }
+
+    /// Curved Silkscreen and Mask drawings are checked against their exact circular sweeps
+    /// rather than straight endpoint chords in both synchronous and incremental DRC.
+    #[test]
+    fn curved_silkscreen_and_mask_drawings_use_exact_arcs_in_both_drc_paths() {
+        let schematic = r#"(kicad_sch (version 20231120)
+          (lib_symbols (symbol "Test:R" (property "Reference" "R") (property "Value" "R")
+            (symbol "R_1_1" (pin passive line (at -2.54 0 0) (length 1.27) (name "~") (number "1")))))
+          (symbol (lib_id "Test:R") (at 20 20 0) (unit 1) (property "Reference" "R1")))"#;
+        let board = r#"(kicad_pcb (version 20260206)
+          (gr_rect (start 0 0) (end 30 30) (layer "Edge.Cuts"))
+          (footprint "Test:Mask" (at 10 10) (layer "F.Cu") (attr board_only) (property "Reference" "R2")
+            (pad "1" smd circle (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask") (solder_mask_margin 0.2))
+            (pad "2" smd circle (at 10 0) (size 1 1) (layers "F.Cu" "F.Mask") (solder_mask_margin 0.2))))"#;
+        let imported = kicad_import::board::import(kicad_import::import(schematic, "Curved legend clearance").unwrap(), board).unwrap();
+        let mut session = Session::default();
+        session.open_snapshot(imported.project);
+        let layers = session.project().unwrap().boards().next().unwrap().layers();
+        let layer_id = |purpose| layers.iter().find(|layer| layer.purpose == purpose && layer.side == Some(Side::Front)).unwrap().id;
+        let silk = layer_id(LayerPurpose::Silkscreen);
+        let mask = layer_id(LayerPurpose::Mask);
+
+        let mut add = |layer: Uuid, points: &[[i64; 2]], closed: bool, stroke_nm: i64, arcs: serde_json::Value| {
+            let points: Vec<_> = points.iter().map(|&[x_nm, y_nm]| Point { x_nm, y_nm }).collect();
+            let mut params = json!({
+                "layer": layer,
+                "points": points,
+                "closed": closed,
+                "stroke_nm": stroke_nm,
+                "expected_revision": session.revision(),
+            });
+            if !arcs.is_null() {
+                params["arcs"] = arcs;
+            }
+            session.apply(ADD_DRAWING, &params).unwrap();
+        };
+
+        // 1a. Curved silkscreen arc (center (10,13), radius 2.1 mm, CW through (10,10.9)) comes within
+        // 0.150 mm of pad 1's 0.7 mm mask opening (0.9 - 0.7 - 0.05 = 0.150 mm), while its chord at y=13 misses.
+        add(
+            silk,
+            &[[7_900_000, 13_000_000], [12_100_000, 13_000_000]],
+            false,
+            100_000,
+            json!([{"edge": 0, "center": {"x_nm": 10_000_000, "y_nm": 13_000_000}, "direction": "clockwise"}]),
+        );
+        // 1b. Two-vertex closed circular silkscreen ring (radius 1.5 mm) around pad 2 clears its 0.7 mm
+        // mask opening by 0.750 mm, while its straight chord passes right through pad 2's center.
+        add(
+            silk,
+            &[[18_500_000, 10_000_000], [21_500_000, 10_000_000]],
+            true,
+            100_000,
+            json!([
+                {"edge": 0, "center": {"x_nm": 20_000_000, "y_nm": 10_000_000}, "direction": "clockwise"},
+                {"edge": 1, "center": {"x_nm": 20_000_000, "y_nm": 10_000_000}, "direction": "clockwise"}
+            ]),
+        );
+        // 2a. Straight silkscreen at (10,20)-(10,20.2) hit by a curved mask arc (center (10,23), radius 3 mm,
+        // CW through (10,20)), while the mask chord at y=23 misses by >2.5 mm.
+        add(silk, &[[10_000_000, 20_000_000], [10_000_000, 20_200_000]], false, 100_000, serde_json::Value::Null);
+        add(
+            mask,
+            &[[7_000_000, 23_000_000], [13_000_000, 23_000_000]],
+            false,
+            200_000,
+            json!([{"edge": 0, "center": {"x_nm": 10_000_000, "y_nm": 23_000_000}, "direction": "clockwise"}]),
+        );
+        // 2b. Straight silkscreen at (20,20)-(20,20.1) cleared by a 2-vertex circular mask ring (radius 1.5 mm)
+        // around it (gap 1.250 mm), while the ring's straight chord cuts directly through the silkscreen.
+        add(silk, &[[20_000_000, 20_000_000], [20_000_000, 20_100_000]], false, 100_000, serde_json::Value::Null);
+        add(
+            mask,
+            &[[18_500_000, 20_000_000], [21_500_000, 20_000_000]],
+            true,
+            200_000,
+            json!([
+                {"edge": 0, "center": {"x_nm": 20_000_000, "y_nm": 20_000_000}, "direction": "clockwise"},
+                {"edge": 1, "center": {"x_nm": 20_000_000, "y_nm": 20_000_000}, "direction": "clockwise"}
+            ]),
+        );
+
+        let result = session.check_design(&json!({})).unwrap();
+        let violations = result["violations"].as_array().unwrap();
+        assert!(violations.iter().all(|v| v["kind"] != "silkscreen_unavailable"), "{result}");
+        let clearance: Vec<_> = violations.iter().filter(|v| v["kind"] == "silkscreen_clearance").collect();
+        assert_eq!(clearance.len(), 2, "{result}");
+        assert!(
+            clearance.iter().any(|v| v["message"].as_str().unwrap().contains("0.150 mm, required 0.250 mm")),
+            "expected curved silkscreen -> pad opening violation: {result}"
+        );
+        assert!(
+            clearance.iter().any(|v| v["message"].as_str().unwrap().contains("0.000 mm, required 0.250 mm")),
+            "expected straight silkscreen -> curved mask opening violation: {result}"
+        );
+
+        let mut job = session.design_check_job(&json!({})).unwrap();
+        while !job.step(1) {}
+        assert_eq!(json!(job.take_report().unwrap()), result);
+
+        // Corrupt the curved silkscreen drawing in a snapshot to verify fail-closed reporting.
+        let mut project = session.snapshot().unwrap();
+        let drawings = Arc::make_mut(&mut Arc::make_mut(&mut project).board).drawings.as_mut().unwrap();
+        let curved_silk = drawings.items.iter_mut().find(|item| item.layer == silk && !item.arcs.is_empty()).unwrap();
+        curved_silk.arcs[0].center.x_nm += 1_000_000;
+        session.open_snapshot(project);
+        let degraded = session.check_design(&json!({})).unwrap();
+        assert!(
+            degraded["violations"].as_array().unwrap().iter().any(|v| v["kind"] == "silkscreen_unavailable"),
+            "invalid curved silkscreen must fail closed: {degraded}"
+        );
+        let mut degraded_job = session.design_check_job(&json!({})).unwrap();
+        while !degraded_job.step(1) {}
+        assert_eq!(json!(degraded_job.take_report().unwrap()), degraded);
     }
 }
