@@ -3,7 +3,9 @@
 //! The functions here only compute geometry: which handles a primitive offers and the primitive
 //! that results from dragging one of them. The canvas owns picking, preview and the transaction.
 use super::{Point, Primitive, foot};
+use pcbcraft_engine::authoring::{Action, Item, rectangle_resize};
 use pcbcraft_engine::library_graphics::Geometry;
+use std::collections::BTreeMap;
 
 /// One handle of a rectangle or circle. A rectangle handle names the sides it moves: `-1` the
 /// minimum side, `1` the maximum side and `0` neither, so corners move two sides and edge
@@ -126,6 +128,28 @@ pub(crate) fn resized(original: &Primitive, handle: Handle, at: Point) -> Result
         _ => return Err("This object cannot be resized with that handle.".into()),
     };
     Ok(with_shape(original, shape))
+}
+
+/// The edit one handle drag commits and every primitive it replaces, keyed by ID, for the
+/// preview. A rectangle handle uses `resize_rectangle`, so symbol pins attached to a moving side
+/// follow it unless `shape_only` is set; a circle handle replaces the circle alone. Errors are
+/// those of [`resized`] and of the engine's resize plan, so the caller keeps the original.
+pub(crate) fn resize_edit(
+    item: &Item,
+    object: u64,
+    original: &Primitive,
+    handle: Handle,
+    at: Point,
+    shape_only: bool,
+) -> Result<(Action, BTreeMap<u64, Primitive>), String> {
+    let primitive = resized(original, handle, at)?;
+    match (handle, rectangle_resize::corners(&primitive)) {
+        (Handle::Rectangle { .. }, Some((min, max))) => {
+            let changes = rectangle_resize::plan(item, object, min, max, shape_only)?;
+            Ok((Action::ResizeRectangle { object, min, max, shape_only }, changes))
+        }
+        _ => Ok((Action::Replace { object, primitive: primitive.clone() }, BTreeMap::from([(object, primitive)]))),
+    }
 }
 
 #[cfg(test)]

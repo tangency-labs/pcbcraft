@@ -9,6 +9,7 @@ pub mod pin_table;
 pub mod publishing;
 #[cfg(test)]
 mod publishing_tests;
+pub mod rectangle_resize;
 pub mod remap;
 use crate::{
     board::definition as footprint,
@@ -427,6 +428,15 @@ pub enum Action {
     },
     ReplaceMany {
         primitives: BTreeMap<u64, Primitive>,
+    },
+    /// Resize one rectangle to `min`/`max` and move the symbol pins attached to each side that
+    /// moves, as one step; `shape_only` resizes the rectangle alone (see [`rectangle_resize::plan`]).
+    ResizeRectangle {
+        object: u64,
+        min: Point,
+        max: Point,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        shape_only: bool,
     },
     /// Change, add and remove symbol pins in any unit as one transaction, keeping terminal numbers.
     EditPins {
@@ -1359,6 +1369,10 @@ impl Session {
                         }
                         next.objects.extend(primitives);
                     }
+                    Action::ResizeRectangle { object, min, max, shape_only } => {
+                        let changes = rectangle_resize::plan(&next, object, min, max, shape_only)?;
+                        next.objects.extend(changes);
+                    }
                     Action::EditPins { changes } => pin_edit::apply(&mut next, changes, &mut cursor)?,
                     Action::RemapPins { pins } => remap::apply(&mut next, &pins)?,
                     Action::Delete { objects } => {
@@ -1688,6 +1702,7 @@ fn action_name(action: &Action) -> &'static str {
         Action::Insert { .. } => "insert",
         Action::Replace { .. } => "replace",
         Action::ReplaceMany { .. } => "replace_many",
+        Action::ResizeRectangle { .. } => "resize_rectangle",
         Action::EditPins { .. } => "edit_pins",
         Action::RemapPins { .. } => "remap_pins",
         Action::Delete { .. } => "delete",

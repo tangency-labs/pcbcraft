@@ -19812,6 +19812,7 @@
                   "insert",
                   "replace",
                   "replace_many",
+                  "resize_rectangle",
                   "edit_pins",
                   "delete",
                   "transform",
