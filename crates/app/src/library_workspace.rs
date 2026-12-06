@@ -704,7 +704,8 @@ impl PcbApp {
                     }
                     #[cfg(target_arch = "wasm32")]
                     let _ = registration;
-                    self.library_sources.pick_folder(source, ctx, self.session.libraries().generation())
+                    // Relocate looks for the existing library, so an empty folder is not offered for creation.
+                    self.library_sources.pick_folder(source, ctx, self.session.libraries().generation(), false)
                 } else {
                     Ok(())
                 }
