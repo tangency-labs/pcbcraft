@@ -14,6 +14,7 @@ pub mod clipboard;
 pub mod clipboard_text;
 pub mod command_api;
 pub mod edits;
+pub mod erc;
 pub mod error_codes;
 mod glob;
 pub mod hierarchy;
@@ -61,6 +62,7 @@ pub use board::track::{
     UNROUTE_CONNECTION,
 };
 pub use board::via_nets::SET_VIA_NET;
+pub use board::via_protection::SET_VIA_PROTECTION;
 pub use session_scope::{SessionScope, is_read_command};
 
 use board::{Board, FOOTPRINT_DEFINITION, Footprint, Pad};
@@ -226,6 +228,16 @@ enum ParamKind {
     ZonePoints,
     ZoneHoles,
     ZoneIds,
+    /// A board rectangle `{min, max}` of bounded points with min no greater than max.
+    RegionBounds,
+    /// Unique object kinds of a region inspection.
+    RegionKinds,
+    /// Zero-based record offset of a paged reply.
+    PageOffset,
+    /// Records per page of a paged reply.
+    PageLimit,
+    /// Serialized byte budget of one page's records.
+    PageBytes,
     /// A board box `{min_x_nm, min_y_nm, max_x_nm, max_y_nm}` that selects fill islands.
     FillRegion,
     /// The most fill boundary vertices one zone fill inspection returns.
@@ -255,6 +267,8 @@ enum ParamKind {
     PhysicalPadId,
     TestPointPurpose,
     TestPointSides,
+    /// A via protection name, or null to follow the board default.
+    ViaProtection,
     /// An assembly profile UUID from inspection.
     AssemblyProfileId,
     /// Immutable assembly profile content, or null to retire the addressed profile.
@@ -427,6 +441,15 @@ impl ParamKind {
                 schema
             }
             Self::ZoneHoles => json!({"type":"array","maxItems":board::zones::MAX_POINTS / 3,"items":Self::ZonePoints.schema()}),
+            Self::RegionBounds => {
+                json!({"type":"object","properties":{"min":point_schema(),"max":point_schema()},"required":["min","max"],"additionalProperties":false})
+            }
+            Self::RegionKinds => {
+                json!({"type":"array","minItems":1,"maxItems":board::region::KINDS.len(),"uniqueItems":true,"items":{"enum":board::region::KINDS}})
+            }
+            Self::PageOffset => json!({"type":"integer","minimum":0,"maximum":u32::MAX}),
+            Self::PageLimit => json!({"type":"integer","minimum":1,"maximum":board::region::MAX_LIMIT}),
+            Self::PageBytes => json!({"type":"integer","minimum":board::region::MIN_MAX_BYTES,"maximum":board::region::MAX_MAX_BYTES}),
             Self::ZoneIds => {
                 json!({"type":"array","minItems":1,"maxItems":board::zones::MAX_ZONES,"uniqueItems":true,"items":Self::DrawingId.schema()})
             }
@@ -479,6 +502,7 @@ impl ParamKind {
             Self::PhysicalPadId => json!({"type":"string","pattern":"^[A-Za-z0-9_+\\-]{1,8}$"}),
             Self::TestPointPurpose => json!({"type":"string","enum":["assembly","fabrication"]}),
             Self::TestPointSides => json!({"enum":["top","bottom","both",null]}),
+            Self::ViaProtection => board::via_protection::schema(),
             Self::AssemblyProfileId => json!({"type":"string","format":"uuid"}),
             Self::OutputRecipeId => non_nil_uuid_schema(),
             Self::OutputRecipeContent => board::output_recipe::schema(),
@@ -874,6 +898,34 @@ impl ParamKind {
                 .filter(|holes| holes.len() <= board::zones::MAX_POINTS / 3)
                 .ok_or("must contain bounded zone hole polygons")
                 .and_then(|holes| holes.iter().try_for_each(|ring| Self::ZonePoints.validate(ring))),
+            Self::RegionBounds => value
+                .as_object()
+                .filter(|object| object.len() == 2 && Self::Point.validate(&value["min"]).is_ok() && Self::Point.validate(&value["max"]).is_ok())
+                .filter(|_| {
+                    value["min"]["x_nm"].as_i64() <= value["max"]["x_nm"].as_i64() && value["min"]["y_nm"].as_i64() <= value["max"]["y_nm"].as_i64()
+                })
+                .map(|_| ())
+                .ok_or("must be {min, max} bounded points with min no greater than max on each axis"),
+            Self::RegionKinds => value
+                .as_array()
+                .filter(|kinds| {
+                    !kinds.is_empty()
+                        && kinds.iter().all(|kind| kind.as_str().is_some_and(|kind| board::region::KINDS.contains(&kind)))
+                        && kinds.iter().filter_map(Value::as_str).collect::<std::collections::BTreeSet<_>>().len() == kinds.len()
+                })
+                .map(|_| ())
+                .ok_or("must list unique kinds from footprints, pads, tracks, arcs, vias and zones"),
+            Self::PageOffset => {
+                value.as_u64().filter(|n| *n <= u64::from(u32::MAX)).map(|_| ()).ok_or("must be a record offset from 0 to 4294967295")
+            }
+            Self::PageLimit => {
+                value.as_u64().filter(|n| (1..=board::region::MAX_LIMIT).contains(n)).map(|_| ()).ok_or("must be a page size from 1 to 1000 records")
+            }
+            Self::PageBytes => value
+                .as_u64()
+                .filter(|n| (board::region::MIN_MAX_BYTES..=board::region::MAX_MAX_BYTES).contains(n))
+                .map(|_| ())
+                .ok_or("must be a page byte budget from 16000 to 1000000"),
             Self::ZoneIds => value
                 .as_array()
                 .filter(|ids| {
@@ -950,6 +1002,8 @@ impl ParamKind {
             Self::TestPointPurpose => Err("must be assembly or fabrication"),
             Self::TestPointSides if serde_json::from_value::<Option<board::test_points::Sides>>(value.clone()).is_ok() => Ok(()),
             Self::TestPointSides => Err("must be top, bottom, both or null"),
+            Self::ViaProtection if value.is_null() || value.as_str().and_then(board::via_protection::ViaProtection::parse).is_some() => Ok(()),
+            Self::ViaProtection => Err("must be open, tented_top, tented_bottom, tented, plugged, filled, filled_capped or null"),
             Self::OutputRecipeId if serde_json::from_value::<uuid::Uuid>(value.clone()).is_ok_and(|id| !id.is_nil()) => Ok(()),
             Self::OutputRecipeId => Err("must identify an output recipe by non-nil UUID"),
             Self::OutputRecipeContent if board::output_recipe::valid_content(value) => Ok(()),
@@ -1436,6 +1490,18 @@ const CATALOG: &[Command] = &[
         id: no_connect::CHECK,
         title: "Check No Connects",
         summary: "Read-only focused check for unmarked unconnected pins, dangling wire ends and connected, missing or incompatible no-connect intent. Full power/type ERC remains separate.",
+        params: &[],
+    },
+    Command {
+        id: erc::RUN,
+        title: "Run ERC",
+        summary: "Run every registered electrical rule on the current revision and keep the result as the session's ERC report. Read-only: no project edit or undo step. The first rule is the no-connect check, with its existing finding keys.",
+        params: &[],
+    },
+    Command {
+        id: erc::REPORT,
+        title: "ERC Report",
+        summary: "Read the latest ERC report. A report from an older revision is stale and returns no findings until schematic.run_erc runs again.",
         params: &[],
     },
     Command {
@@ -2879,6 +2945,28 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: SET_VIA_PROTECTION,
+        title: "Set Via Protection",
+        summary: "Set addressed vias, or the board default, to open, tented, plugged or filled (IPC-4761 types) in one undo step; null follows the board default or clears it. Tented faces get no solder-mask opening; fabrication lists protected vias.",
+        params: &[
+            Param { required: true, ..BOARD },
+            EXPECTED_REVISION,
+            Param { name: "vias", required: false, summary: "Unique existing via UUIDs; exclusive with board_default", kind: ParamKind::TrackIds },
+            Param {
+                name: "board_default",
+                required: false,
+                summary: "True sets the board default instead of addressed vias",
+                kind: ParamKind::Closed,
+            },
+            Param {
+                name: "protection",
+                required: true,
+                summary: "Protection name, or null to follow or clear the board default",
+                kind: ParamKind::ViaProtection,
+            },
+        ],
+    },
+    Command {
         id: SET_VIA_SIZE,
         title: "Set Via Size",
         summary: "Give addressed vias one pad diameter and drill, in one undo step. Refused if a larger pad would join two different nets.",
@@ -3022,6 +3110,46 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: board::region::INSPECT_REGION,
+        title: "Inspect Board Region",
+        summary: "List the footprints, pads, tracks, arcs, vias and zones of one board that meet a rectangle, with IDs, nets and geometry, without editing. Replies are paged by records and bytes; a continuation names the revision it belongs to.",
+        params: &[
+            BOARD,
+            Param {
+                name: "bounds",
+                required: true,
+                summary: "Region rectangle {min, max} in integer nanometres, edges included",
+                kind: ParamKind::RegionBounds,
+            },
+            Param {
+                name: "layer",
+                required: false,
+                summary: "Copper layer UUID; omit for every layer (vias span every layer)",
+                kind: ParamKind::DrawingId,
+            },
+            Param { name: "kinds", required: false, summary: "Object kinds to list; omit for all", kind: ParamKind::RegionKinds },
+            Param {
+                name: "offset",
+                required: false,
+                summary: "First record of the page, from a previous page's next.offset; default 0",
+                kind: ParamKind::PageOffset,
+            },
+            Param { name: "limit", required: false, summary: "Most records in the page, default 200", kind: ParamKind::PageLimit },
+            Param {
+                name: "max_bytes",
+                required: false,
+                summary: "Most serialized record bytes in the page, default 32000",
+                kind: ParamKind::PageBytes,
+            },
+            Param {
+                name: "expected_revision",
+                required: false,
+                summary: "Revision of the page being continued; required with a nonzero offset",
+                kind: ParamKind::Revision,
+            },
+        ],
+    },
+    Command {
         id: board::power::TRACK_CAPACITY,
         title: "Analyze Track Capacity",
         summary: "Check every routed track of one addressed net against a requested current and allowed temperature rise with the published IPC-2221 relationship, without editing. Vias, pads and zones are not checked and unknown copper thickness stays unknown.",
@@ -3077,6 +3205,22 @@ const CATALOG: &[Command] = &[
                 summary: "Drop limit in volts; findings name optimistic-bound exceedances",
                 kind: ParamKind::DropLimitVolt,
             },
+        ],
+    },
+    Command {
+        id: board::route_length::MEASURE_ROUTES,
+        title: "Measure Routes",
+        summary: "Report one addressed net's routed length without editing: total and per copper layer, track, arc and via counts, and via barrel lengths per layer pair from the stackup. With from and to pads, also the routed path between them with its layers, vias and stubs. Parallel routes and zone-joined copper are ambiguous, unrouted pads not_connected.",
+        params: &[
+            BOARD,
+            Param {
+                name: "target",
+                required: true,
+                summary: "A scoped net target of this board, persistent or derived",
+                kind: ParamKind::ClassTarget,
+            },
+            Param { name: "from", required: false, summary: "Pad the measured path starts at; give with to", kind: ParamKind::PadAddress },
+            Param { name: "to", required: false, summary: "Pad the measured path ends at; give with from", kind: ParamKind::PadAddress },
         ],
     },
     Command {
@@ -4151,6 +4295,9 @@ pub struct Session {
     setup_preview: Option<board::setup::preview::CachedPreview>,
     /// One runtime-only annotation review, retained across edits to diagnose stale proposals.
     annotation_preview: Option<annotation::ReviewedPreview>,
+    /// The latest on-demand ERC run of this opening. Edits keep it so it can be reported
+    /// stale; never part of a document or history snapshot.
+    erc: Option<Arc<erc::Report>>,
     /// Isolated sheet transactions reconcile only after returning to the canonical project.
     defer_net_reconciliation: bool,
     /// Told about each new history root and committed edit; never part of the project.
@@ -4177,6 +4324,7 @@ impl Default for Session {
             relation_capture: None,
             setup_preview: None,
             annotation_preview: None,
+            erc: None,
             defer_net_reconciliation: false,
             observer: None,
         }
@@ -4216,6 +4364,7 @@ impl Session {
         self.update_plan = None;
         self.setup_preview = None;
         self.annotation_preview = None;
+        self.erc = None;
         let project = self.retain_allocation_watermark(project);
         let highest = project.highest_id();
         self.revision = self.revision.max(highest) + 1;
@@ -4248,6 +4397,7 @@ impl Session {
         self.update_plan = None;
         self.setup_preview = None;
         self.annotation_preview = None;
+        self.erc = None;
     }
 
     /// Adopt the name, storage layout and occurrence IDs of a completed save without an electrical
@@ -4408,6 +4558,8 @@ impl Session {
             | pin_functions::SET
             | no_connect::SET
             | no_connect::CHECK
+            | erc::RUN
+            | erc::REPORT
             | schematic::overlaps::CHECK
             | net_classes::CREATE
             | net_classes::UPDATE
@@ -4491,9 +4643,11 @@ impl Session {
             | UNFILL_ZONES
             | board::fill::INSPECT_FILL
             | board::class_rules::ROUTE_RULES
+            | board::region::INSPECT_REGION
             | board::power::TRACK_CAPACITY
             | board::power::VOLTAGE_DROP
             | board::power::VOLTAGE_DROP_CONTEXT
+            | board::route_length::MEASURE_ROUTES
             | board::route::PLAN_ROUTE
             | EXPORT_FABRICATION
             | netlist::EXPORT_BOARD_NETLIST
@@ -4509,6 +4663,7 @@ impl Session {
             | UNROUTE_CONNECTION
             | SET_COPPER_LOCKED
             | SET_TEST_POINT
+            | SET_VIA_PROTECTION
             | DRAW_WIRE
             | DELETE_WIRE
             | SLICE_WIRE
@@ -4574,7 +4729,7 @@ impl Session {
                 "id": p.id(),
                 "name": p.name,
                 "assembly_profiles":p.assembly_profiles(),
-                "boards": p.boards().map(|board| json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "footprint_outline":board.footprint_outline().collect::<Vec<_>>(), "zones":p.inspect_zones(), "pour_keepouts":board.pour_keepouts(), "tracks":board.tracks().iter().map(board::track::Track::inspect).collect::<Vec<_>>(), "arcs":board.arc_tracks(), "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":board.inspect_vias(), "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()})).collect::<Vec<_>>(),
+                "boards": p.boards().map(|board| json!({"id":board.target.board, "name":board.name(), "file":p.board_document_path(), "layers":board.layers(), "drawings":board.drawings(), "footprint_outline":board.footprint_outline().collect::<Vec<_>>(), "zones":p.inspect_zones(), "pour_keepouts":board.pour_keepouts(), "tracks":board.tracks().iter().map(board::track::Track::inspect).collect::<Vec<_>>(), "arcs":board.arc_tracks(), "teardrops":board.teardrops(), "geometry_supported":board.require_linear_copper().is_ok(), "vias":board.inspect_vias(), "via_protection":{"default":board.via_protection_default()}, "rules":{"authored":board.authored_rules(),"effective":board.effective_rules()}, "placement_origin":{"authored":board.authored_placement_origin(),"effective":board.placement_origin().ok()}, "assembly_profiles":board.assembly_profiles()})).collect::<Vec<_>>(),
                 "sheets": p.sheets().map(|sheet| json!({"id":sheet.target.sheet, "name":sheet.name, "parent":p.parent_sheet(sheet.target).map(|s|s.id()), "file":format!("sheets/{}.json",sheet.target.sheet), "page":p.for_sheet(sheet.target).and_then(|sheet|sheet.page()).map(sheets::page::Page::inspect), "schematic":p.for_sheet(sheet.target).map(|sheet|sheet.inspect_schematic())})).collect::<Vec<_>>(),
                 "netlist":p.electrical_connectivity().inspect(),
                 "components": p.components.values().map(|part| {
@@ -4796,6 +4951,10 @@ impl Session {
             self.validate_project_command(id, params)?;
             return self.route_rule_query(params);
         }
+        if id == board::region::INSPECT_REGION {
+            self.validate_project_command(id, params)?;
+            return self.region_query(params);
+        }
         if id == board::power::TRACK_CAPACITY {
             self.validate_project_command(id, params)?;
             return self.track_capacity_query(params);
@@ -4807,6 +4966,10 @@ impl Session {
         if id == board::power::VOLTAGE_DROP_CONTEXT {
             self.validate_project_command(id, params)?;
             return self.voltage_drop_context(params);
+        }
+        if id == board::route_length::MEASURE_ROUTES {
+            self.validate_project_command(id, params)?;
+            return self.measure_routes_query(params);
         }
         if id == board::route::PLAN_ROUTE {
             self.validate_project_command(id, params)?;
@@ -4870,6 +5033,9 @@ impl Session {
         }
         if id == no_connect::CHECK {
             return self.no_connect_report();
+        }
+        if matches!(id, erc::RUN | erc::REPORT) {
+            return self.erc_reply();
         }
         if id == schematic::overlaps::CHECK {
             return self.symbol_overlap_report();
@@ -5029,6 +5195,7 @@ impl Session {
         let text = params["text"].as_str().ok_or_else(|| CommandError::InvalidParams("`text` must be a string".into()))?;
         let imported = kicad_import::import(text, &name)?;
         self.change(Project::clone(&imported.project))?;
+        self.erc = None;
         Ok(imported.report)
     }
 
@@ -5113,6 +5280,8 @@ impl Session {
                     | board::fill::INSPECT_FILL
                     | board::power::TRACK_CAPACITY
                     | board::power::VOLTAGE_DROP
+                    | board::region::INSPECT_REGION
+                    | board::route_length::MEASURE_ROUTES
             )
             && let Some(project) = self.project().filter(|p| !p.board.arcs.is_empty())
         {
@@ -5173,9 +5342,11 @@ impl Session {
                 | UNFILL_ZONES
                 | board::fill::INSPECT_FILL
                 | board::class_rules::ROUTE_RULES
+                | board::region::INSPECT_REGION
                 | board::power::TRACK_CAPACITY
                 | board::power::VOLTAGE_DROP
                 | board::power::VOLTAGE_DROP_CONTEXT
+                | board::route_length::MEASURE_ROUTES
                 | board::route::PLAN_ROUTE
                 | EXPORT_FABRICATION
                 | netlist::EXPORT_BOARD_NETLIST
@@ -5191,6 +5362,7 @@ impl Session {
                 | UNROUTE_CONNECTION
                 | SET_COPPER_LOCKED
                 | SET_TEST_POINT
+                | SET_VIA_PROTECTION
         ) {
             self.open_project()?.resolve_board(params.get("board").and_then(Value::as_str))?;
         }
@@ -5225,6 +5397,8 @@ impl Session {
                 | pin_functions::SET
                 | no_connect::SET
                 | no_connect::CHECK
+                | erc::RUN
+                | erc::REPORT
                 | schematic::overlaps::CHECK
                 | net_classes::CREATE
                 | net_classes::UPDATE
@@ -5358,6 +5532,7 @@ impl Session {
                     prefer_compact_part_groups: false,
                 })?;
                 self.annotation_preview = None;
+                self.erc = None;
             }
             "project.rename" => {
                 let name = name_param(params)?;
@@ -5372,9 +5547,10 @@ impl Session {
             pin_functions::SET => {
                 self.set_pin_function(params)?;
             }
-            no_connect::CHECK | schematic::overlaps::CHECK => {
+            no_connect::CHECK | erc::REPORT | schematic::overlaps::CHECK => {
                 self.open_project()?;
             }
+            erc::RUN => self.run_erc()?,
             net_classes::CREATE | net_classes::UPDATE | net_classes::REMOVE => self.edit_net_class(id, params)?,
             net_classes::INSPECT | net_classes::RESOLVE => {
                 self.net_class_query(id, params)?;
@@ -5576,11 +5752,17 @@ impl Session {
             board::power::TRACK_CAPACITY => {
                 self.track_capacity_query(params)?;
             }
+            board::region::INSPECT_REGION => {
+                self.region_query(params)?;
+            }
             board::power::VOLTAGE_DROP => {
                 self.voltage_drop_query(params)?;
             }
             board::power::VOLTAGE_DROP_CONTEXT => {
                 self.voltage_drop_context(params)?;
+            }
+            board::route_length::MEASURE_ROUTES => {
+                self.measure_routes_query(params)?;
             }
             board::route::PLAN_ROUTE => {
                 self.route_plan_query(params)?;
@@ -5600,6 +5782,7 @@ impl Session {
             }
             SET_COPPER_LOCKED => self.set_copper_locked(params)?,
             SET_TEST_POINT => self.set_test_point(params)?,
+            SET_VIA_PROTECTION => self.set_via_protection(params)?,
             MERGE_TRACKS => {
                 self.merge_tracks(params)?;
             }
