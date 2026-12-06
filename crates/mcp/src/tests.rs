@@ -3158,6 +3158,15 @@ fn block_matching_survives_suppressed_project_inspection() {
     assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), before);
 }
 
+/// The largest block-matching reply the engine accepts still fits the live editor's 16 MiB
+/// frame with its transport wrapper and warnings headroom.
+#[test]
+fn the_block_matching_reply_budget_fits_the_live_reply_limit() {
+    let wrapper = b"{\"result\":}".len();
+    assert!(pcbcraft_engine::board::replication::MAX_REPLY_BYTES + wrapper <= crate::live::MAX_REPLY_BYTES);
+    assert!(crate::live::MAX_REPLY_BYTES - (pcbcraft_engine::board::replication::MAX_REPLY_BYTES + wrapper) >= 512 << 10);
+}
+
 /// Board Copy/Cut return native payloads with inspect:false, and a same-project cut can relocate
 /// its existing logical component through the ordinary shared paste transaction.
 #[test]

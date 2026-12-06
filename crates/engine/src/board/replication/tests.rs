@@ -7,7 +7,7 @@ use std::sync::Arc;
 /// the listed terminals plus `extra[net]` terminals of unplaced parts.
 fn graph(parts: &[(usize, &[Option<usize>])], extra: &[usize]) -> Graph {
     let nets = parts.iter().flat_map(|(_, pins)| pins.iter().flatten().copied()).chain(0..extra.len()).max().map_or(0, |net| net + 1);
-    let mut graph = Graph { parts: Vec::new(), net_size: vec![0; nets], members: vec![Vec::new(); nets] };
+    let mut graph = Graph { parts: Vec::new(), net_size: vec![0; nets], members_by_terminal: vec![BTreeMap::new(); nets] };
     for (net, count) in extra.iter().enumerate() {
         graph.net_size[net] += count;
     }
@@ -16,7 +16,7 @@ fn graph(parts: &[(usize, &[Option<usize>])], extra: &[usize]) -> Graph {
         for (terminal, net) in &pins {
             if let Some(net) = net {
                 graph.net_size[*net] += 1;
-                graph.members[*net].push((index, terminal.clone()));
+                graph.add_net_member(*net, terminal.clone(), index);
             }
         }
         graph.parts.push(Part { class: *class, pins });
@@ -231,12 +231,67 @@ fn target_net_touching_source_must_be_the_same_net() {
     assert_eq!(chain.match_targets(&[0, 1]).unwrap(), vec![Target { parts: vec![Some(3), Some(4)], ambiguous: vec![] }]);
 }
 
-/// A board too large for the trial budget is refused with the cap, not answered partially.
+/// When every source terminal is open, no net can be mapped, so matching returns no targets
+/// immediately with zero candidate trials rather than exhausting the trial budget.
+#[test]
+fn all_unconnected_source_returns_empty_without_exhausting_budget() {
+    let parts = vec![(0, &[None, None][..]); 1_200];
+    let source: Vec<usize> = (0..MAX_SOURCE_PARTS).collect();
+    let (targets, steps) = graph(&parts, &[]).match_targets_with_steps(&source).unwrap();
+    assert!(targets.is_empty());
+    assert_eq!(steps, 0);
+}
+
+/// A board too large for the trial budget is refused with the cap, not answered partially,
+/// even on a search that can map a net and already found an earlier copy.
 #[test]
 fn trial_budget_is_a_refusal() {
-    let parts = vec![(0, &[][..]); MAX_STEPS + 2];
-    let error = graph(&parts, &[]).match_targets(&[0]).unwrap_err();
+    let mut parts: Vec<(usize, &[Option<usize>])> = Vec::with_capacity(MAX_STEPS + 3);
+    // Source part 0 connects on net 1 (leaving the block) and shared GND.
+    parts.push((0, &[Some(1), Some(GND)]));
+    // Candidate 1 is a genuine copy mapping net 1 -> net 2.
+    parts.push((0, &[Some(2), Some(GND)]));
+    // Remaining same-class parts sit on GND so each candidate charges one trial and fails.
+    parts.extend(std::iter::repeat_n((0, &[Some(GND), Some(GND)][..]), MAX_STEPS + 1));
+    let error = graph(&parts, &[0, 1, 1]).match_targets(&[0]).unwrap_err();
     assert!(matches!(error, CommandError::CapExceeded(_)), "{error}");
+}
+
+/// Indexing net members by `(net, terminal)` rejects seeds on a large rail when the next
+/// required terminal has no members on that rail, without scanning the rail for each seed,
+/// while populated lookups preserve all candidates in deterministic part order.
+#[test]
+fn large_rail_missing_terminal_rejects_seeds_without_rail_scan() {
+    const RAIL_PARTS: usize = 10_000;
+    let src_ext = 0usize;
+    let copy_ext = 1usize;
+    let big_rail = 2usize;
+    let mut specs: Vec<(usize, Vec<Option<usize>>)> = Vec::with_capacity(RAIL_PARTS + 4);
+    // Source block [0, 1]: part 0 uses pin "1" on `src_ext`, part 1 uses pin "2" on `src_ext`.
+    specs.push((0, vec![Some(src_ext), None]));
+    specs.push((1, vec![None, Some(src_ext)]));
+    // 10,000 class-0 candidates on `big_rail` at pin "1" only (`big_rail` has zero pin-"2" members).
+    for _ in 0..RAIL_PARTS {
+        specs.push((0, vec![Some(big_rail), None]));
+    }
+    // One genuine copy [RAIL_PARTS + 2, RAIL_PARTS + 3] on `copy_ext`.
+    specs.push((0, vec![Some(copy_ext), None]));
+    specs.push((1, vec![None, Some(copy_ext)]));
+
+    let borrowed: Vec<(usize, &[Option<usize>])> = specs.iter().map(|(class, pins)| (*class, pins.as_slice())).collect();
+    let board = graph(&borrowed, &[1, 1, 0]);
+    let (found, steps) = board.match_targets_with_steps(&[0, 1]).unwrap();
+    assert_eq!(found, vec![Target { parts: vec![Some(RAIL_PARTS + 2), Some(RAIL_PARTS + 3)], ambiguous: vec![] }]);
+    // Each of the 10,000 rail seeds charges 1 trial and fails immediately on empty ("2") lookup;
+    // the genuine copy charges 2 trials plus 0 ambiguity retries (distinct classes).
+    assert!(steps <= RAIL_PARTS + 10, "expected linear trial count without rail scans, got {steps}");
+
+    // Populated `(net, terminal)` buckets keep candidates sorted and deduplicated in part order.
+    let mut manual = Graph { parts: Vec::new(), net_size: vec![4], members_by_terminal: vec![BTreeMap::new()] };
+    for part in [5, 2, 5, 1, 2] {
+        manual.add_net_member(0, "1".into(), part);
+    }
+    assert_eq!(manual.members_by_terminal[0].get("1").map(Vec::as_slice), Some(&[1, 2, 5][..]));
 }
 
 /// Matching a 100-part block across 6 copies on 1,000-part and 10,000-part boards with
@@ -751,4 +806,120 @@ fn matches_on_boards_with_circular_tracks_and_active_teardrops() {
         let missing = session.execute(MATCH_BLOCK_TARGETS, &json!({"footprints":[ids[0]],"board":uuid::Uuid::from_u128(7)})).unwrap_err();
         assert_eq!(missing.code(), ErrorCode::NotFound, "{label}: {missing}");
     }
+}
+
+/// The reply byte budget matches the exact compact JSON encoding of `parts`, `undecided` and
+/// `ambiguous` rows, accepting at the exact byte boundary and refusing one byte below it.
+#[test]
+fn reply_budget_exact_boundary_matches_serialized_bytes() {
+    let mut session = fixture(3, false, true);
+    // Add one unconnected 10k resistor so every target also carries an `undecided` row.
+    session.apply(PLACE_RESISTOR, &json!({"x_nm":200_000_000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    let extra = session.project().unwrap().symbols.last().unwrap().clone();
+    session.apply(SET_SYMBOL_FIELDS, &json!({"symbol":extra.id(),"reference":"R99","value":"10k","expected_revision":session.revision()})).unwrap();
+    let definition = super::super::definition::basic_components("resistor-0402").unwrap();
+    session
+        .apply(
+            super::super::assignment::ASSIGN_FOOTPRINT,
+            &json!({"component":format!("component-{}", extra.component),"library":definition.library,"definition":definition.id,
+            "definition_revision":definition.revision,"mapping":{"1":"1","2":"2"},"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    session
+        .apply(
+            super::super::assignment::PLACE_ASSIGNED_FOOTPRINT,
+            &json!({"component":format!("component-{}", extra.component),"x_nm":200_000_000,"y_nm":20_000_000,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    session.apply(super::super::update::INITIALIZE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
+
+    let ids = footprints(&session);
+    let params = json!({"footprints":[ids[0], ids[1], ids[2], ids[9]]});
+    let full = session.execute(MATCH_BLOCK_TARGETS, &params).unwrap();
+    assert_eq!(full["block"]["targets"].as_array().unwrap().len(), 2);
+    assert_eq!(full["block"]["targets"][0]["undecided"].as_array().unwrap().len(), 1);
+    assert_eq!(full["block"]["targets"][0]["ambiguous"].as_array().unwrap().len(), 1);
+
+    let exact_bytes = serde_json::to_vec(&full).unwrap().len();
+    assert_eq!(session.match_block_targets_within(&params, exact_bytes).unwrap(), full);
+    let refused = session.match_block_targets_within(&params, exact_bytes - 1).unwrap_err();
+    assert_eq!(refused.code(), ErrorCode::CapExceeded, "{refused}");
+
+    // Also verify the exact boundary when there are zero targets (shell + source rows only).
+    let empty_params = json!({"footprints":[ids[9]]});
+    let empty_reply = session.execute(MATCH_BLOCK_TARGETS, &empty_params).unwrap();
+    assert_eq!(empty_reply["block"]["targets"], json!([]));
+    let empty_bytes = serde_json::to_vec(&empty_reply).unwrap().len();
+    assert_eq!(session.match_block_targets_within(&empty_params, empty_bytes).unwrap(), empty_reply);
+    let refused_empty = session.match_block_targets_within(&empty_params, empty_bytes - 1).unwrap_err();
+    assert_eq!(refused_empty.code(), ErrorCode::CapExceeded, "{refused_empty}");
+}
+
+/// A selection with 1 anchored footprint and 255 unconnected footprints against 2,000 matching
+/// one-part targets stays well below `MAX_STEPS` (~2,000 trials) but would expand to 510,000
+/// `undecided` rows (> `MAX_REPLY_BYTES` and > the 16 MiB live frame limit). Both `execute` and
+/// `execute_without_inspection` (`inspect: false` path) refuse it with `cap_exceeded` before
+/// expanding the rows and leave the project unchanged.
+#[test]
+fn reply_budget_refuses_oversized_undecided_expansion() {
+    use super::super::update::{NetState, TerminalKey};
+
+    let mut session = fixture(1, false, true);
+    let mut project = session.project().unwrap().clone();
+    let template_fp = project.board.footprints()[0].clone();
+    let mut baseline = project.board.baseline.as_deref().unwrap().clone();
+    let template_comp = baseline.components[&template_fp.component].clone();
+    baseline.nets.clear();
+
+    let fp_base = project.board.footprints().iter().map(|fp| fp.id).max().unwrap_or(0) + 10;
+    let comp_base = baseline.components.keys().copied().max().unwrap_or(0) + 10;
+    const TARGET_COPIES: usize = 2_000;
+    let total = MAX_SOURCE_PARTS + TARGET_COPIES;
+
+    let mut new_footprints = Vec::with_capacity(total);
+    for index in 0..total {
+        let fp_id = fp_base + index as u64;
+        let comp_id = comp_base + index as u64;
+        let mut comp = template_comp.clone();
+        comp.reference = format!("R{}", index + 100);
+        baseline.components.insert(comp_id, comp);
+        if index == 0 || index >= MAX_SOURCE_PARTS {
+            // Anchored source part (index 0) and each of the 2,000 targets sit on their own
+            // 2-terminal external net (with one unplaced terminal), while source parts 1..256
+            // remain unconnected.
+            baseline.nets.push(NetState {
+                display_name: None,
+                terminals: vec![
+                    TerminalKey { component: comp_id, terminal: "1".into() },
+                    TerminalKey { component: comp_base + 100_000 + index as u64, terminal: "1".into() },
+                ],
+                names: vec![format!("EXT_{index}")],
+                origin: None,
+            });
+        }
+        let mut fp = template_fp.clone();
+        fp.id = fp_id;
+        fp.component = comp_id;
+        new_footprints.push(fp);
+    }
+    let board = Arc::make_mut(&mut project.board);
+    board.baseline = Some(Arc::new(baseline));
+    for fp in new_footprints {
+        board.append_saved(fp).unwrap();
+    }
+    session.open_snapshot(Arc::new(project));
+
+    let source_ids: Vec<String> = (0..MAX_SOURCE_PARTS).map(|index| format!("footprint-{}", fp_base + index as u64)).collect();
+    let params = json!({"footprints": source_ids});
+    let revision = session.revision();
+    let snapshot = session.snapshot().unwrap();
+    let before = session.inspect();
+
+    let err = session.execute(MATCH_BLOCK_TARGETS, &params).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::CapExceeded, "{err}");
+    let err_no_inspect = session.execute_without_inspection(MATCH_BLOCK_TARGETS, &params).unwrap_err();
+    assert_eq!(err_no_inspect.code(), ErrorCode::CapExceeded, "{err_no_inspect}");
+    assert_eq!(session.revision(), revision);
+    assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+    assert_eq!(session.inspect(), before);
 }

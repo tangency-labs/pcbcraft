@@ -34,6 +34,11 @@ pub(crate) const MAX_SOURCE_PARTS: usize = 256;
 /// Most candidate trials one request may spend across all targets and ambiguity checks.
 pub(crate) const MAX_STEPS: usize = 200_000;
 
+/// Largest compact JSON reply body (`{"revision":...,"block":...}`) `pcb.match_block_targets`
+/// may emit. Leaves 1 MiB of the 16 MiB live editor reply limit for the transport envelope and
+/// warnings.
+pub const MAX_REPLY_BYTES: usize = 15 << 20;
+
 /// One placed footprint with an accepted component, reduced to what matching compares.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Part {
@@ -49,8 +54,8 @@ pub(crate) struct Part {
 pub(crate) struct Graph {
     pub(crate) parts: Vec<Part>,
     pub(crate) net_size: Vec<usize>,
-    /// Placed members of each net as (part, terminal).
-    pub(crate) members: Vec<Vec<(usize, String)>>,
+    /// Placed members of each net, indexed by terminal name in sorted, deduplicated part order.
+    pub(crate) members_by_terminal: Vec<BTreeMap<String, Vec<usize>>>,
 }
 
 /// One target copy: `parts[i]` corresponds to the i-th source part, or is `None` when the
@@ -83,6 +88,16 @@ struct Search<'a> {
 }
 
 impl Graph {
+    /// Record one placed part's terminal on `net`, maintaining sorted deduplicated part order.
+    pub(crate) fn add_net_member(&mut self, net: usize, terminal: String, part: usize) {
+        let members = self.members_by_terminal[net].entry(terminal).or_default();
+        if members.last().is_none_or(|&last| last < part) {
+            members.push(part);
+        } else if let Err(index) = members.binary_search(&part) {
+            members.insert(index, part);
+        }
+    }
+
     /// Find disjoint copies of `source` (part indices), greedily in part order, and the
     /// exchangeable parts of each copy. Exceeding the trial budget is refused, not truncated.
     pub(crate) fn match_targets(&self, source: &[usize]) -> Result<Vec<Target>, CommandError> {
@@ -132,6 +147,9 @@ impl Graph {
             })
             .collect();
         let any_connected = order.iter().any(|&(_, connected, _)| connected);
+        if !any_connected {
+            return Ok((Vec::new(), 0));
+        }
         order.sort_by_cached_key(|&(position, connected, private)| {
             let part = source[position];
             let mut min_net = usize::MAX;
@@ -149,7 +167,7 @@ impl Graph {
         let mut steps = 0;
         let mut targets = Vec::new();
         for (anchor_position, connected, private) in order {
-            if any_connected && !connected {
+            if !connected {
                 continue;
             }
             if private && !tried_private.insert(root(&private_group, anchor_position)) {
@@ -339,12 +357,12 @@ impl Graph {
     }
 }
 
-impl Search<'_> {
+impl<'a> Search<'a> {
     /// Assign every source position that an anchoring net reaches, backtracking on failure.
     /// Positions no anchoring net reaches stay undecided.
     fn extend(&mut self) -> Result<bool, CommandError> {
         let Some((position, candidates)) = self.next_anchored() else { return Ok(true) };
-        for candidate in candidates {
+        for &candidate in candidates {
             if let Some(added) = self.assign(position, candidate)? {
                 if self.extend()? {
                     return Ok(true);
@@ -355,13 +373,13 @@ impl Search<'_> {
         Ok(false)
     }
 
-    /// The unassigned source position anchored by the smallest mapped net (`mapped != net`), and
-    /// its candidates: the members of that target net on the same terminal. Choosing the smallest
-    /// mapped net first (MRV) avoids scanning large external rails when a smaller local net is
-    /// already mapped. A net mapped to itself is shared with the rest of the board and anchors
-    /// nothing.
-    fn next_anchored(&self) -> Option<(usize, Vec<usize>)> {
-        let mut best: Option<(usize, usize, &str, usize)> = None;
+    /// The unassigned source position anchored by the smallest mapped `(net, terminal)` bucket
+    /// (`mapped != net`), and its candidates in sorted, deduplicated part order. Choosing the
+    /// smallest bucket first (MRV) rejects missing `(net, terminal)` pairs immediately without
+    /// scanning other terminals on a large rail. A net mapped to itself is shared with the rest
+    /// of the board and anchors nothing.
+    fn next_anchored(&self) -> Option<(usize, &'a [usize])> {
+        let mut best: Option<(usize, usize, &'a [usize])> = None;
         for position in 0..self.source.parts.len() {
             if self.assigned[position].is_some() {
                 continue;
@@ -372,17 +390,16 @@ impl Search<'_> {
                 if mapped == net {
                     continue;
                 }
-                let size = self.graph.members[mapped].len();
-                if best.is_none_or(|(best_size, _, _, _)| size < best_size) {
-                    best = Some((size, position, terminal.as_str(), mapped));
+                let candidates = self.graph.members_by_terminal[mapped].get(terminal.as_str()).map_or(&[][..], Vec::as_slice);
+                if candidates.is_empty() {
+                    return Some((position, candidates));
+                }
+                if best.is_none_or(|(best_size, _, _)| candidates.len() < best_size) {
+                    best = Some((candidates.len(), position, candidates));
                 }
             }
         }
-        let (_, position, terminal, mapped) = best?;
-        let mut found: Vec<usize> = self.graph.members[mapped].iter().filter(|(_, name)| name == terminal).map(|(member, _)| *member).collect();
-        found.sort_unstable();
-        found.dedup();
-        Some((position, found))
+        best.map(|(_, position, candidates)| (position, candidates))
     }
 
     /// Map one source position to one target part if classes, nets and availability agree.
@@ -480,7 +497,7 @@ fn accepted_graph(project: &Project) -> Result<Accepted, CommandError> {
     let index = baseline.terminal_net_index();
     let mut classes: BTreeMap<String, usize> = BTreeMap::new();
     let net_size: Vec<usize> = baseline.nets.iter().map(|net| net.terminals.len()).collect();
-    let mut graph = Graph { members: vec![Vec::new(); net_size.len()], net_size, parts: Vec::new() };
+    let mut graph = Graph { members_by_terminal: vec![BTreeMap::new(); net_size.len()], net_size, parts: Vec::new() };
     let mut footprints = Vec::new();
     let mut by_footprint = BTreeMap::new();
     for footprint in project.board.footprints() {
@@ -496,7 +513,7 @@ fn accepted_graph(project: &Project) -> Result<Accepted, CommandError> {
         for terminal in &component.terminals {
             let net = index.get(&(owner, terminal.as_str())).copied().filter(|&net| graph.net_size[net] >= 2);
             if let Some(net) = net {
-                graph.members[net].push((part, terminal.clone()));
+                graph.add_net_member(net, terminal.clone(), part);
             }
             pins.push((terminal.clone(), net));
         }
@@ -507,11 +524,76 @@ fn accepted_graph(project: &Project) -> Result<Accepted, CommandError> {
     Ok((graph, footprints, by_footprint))
 }
 
+/// Remaining compact JSON byte budget for one `pcb.match_block_targets` reply.
+struct ReplyBudget {
+    remaining: usize,
+}
+
+impl ReplyBudget {
+    fn new(limit: usize) -> Self {
+        Self { remaining: limit }
+    }
+
+    fn reserve(&mut self, bytes: usize) -> Result<(), CommandError> {
+        self.remaining = self.remaining.checked_sub(bytes).ok_or_else(reply_cap_exceeded)?;
+        Ok(())
+    }
+
+    fn write_json<T: serde::Serialize>(&mut self, value: &T) -> Result<(), CommandError> {
+        serde_json::to_writer(&mut *self, value).map_err(|_| reply_cap_exceeded())
+    }
+}
+
+impl std::io::Write for ReplyBudget {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let Some(remaining) = self.remaining.checked_sub(bytes.len()) else {
+            return Err(std::io::Error::other("block matching reply byte limit exceeded"));
+        };
+        self.remaining = remaining;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Exact compact JSON byte length of any serializable value without retaining an encoded buffer.
+fn json_bytes<T: serde::Serialize>(value: &T) -> usize {
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(bytes.len());
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(0);
+    let _ = serde_json::to_writer(&mut counter, value);
+    counter.0
+}
+
+fn reply_cap_exceeded() -> CommandError {
+    CommandError::CapExceeded(
+        "block matching reply exceeds the reply size limit; select fewer footprints or omit unconnected and shared-rail parts".into(),
+    )
+}
+
 impl crate::Session {
     /// Find copies of the requested source block on the addressed board without changing
     /// revision, history or saved bytes. Each target lists its decided part pairs, the source
     /// parts it leaves undecided, and any groups of parts whose pairs could be exchanged.
+    /// Replies larger than [`MAX_REPLY_BYTES`] are refused with `cap_exceeded` before expanding
+    /// target and undecided rows.
     pub(crate) fn match_block_targets(&self, params: &Value) -> Result<Value, CommandError> {
+        self.match_block_targets_within(params, MAX_REPLY_BYTES)
+    }
+
+    /// [`Self::match_block_targets`] with an explicit compact JSON byte budget.
+    pub(crate) fn match_block_targets_within(&self, params: &Value, reply_budget: usize) -> Result<Value, CommandError> {
         let project = self.open_project()?;
         let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         let requested: Vec<u64> = params["footprints"]
@@ -553,26 +635,87 @@ impl crate::Session {
         };
         let name = |part: usize| format!("footprint-{}", footprints[part]);
         let rows = |parts: &mut dyn Iterator<Item = usize>| parts.map(|part| (name(part), reference(part))).unzip::<_, _, Vec<_>, Vec<_>>();
+        let (source_ids, source_refs) = rows(&mut source.iter().copied());
+        let source_rows: Vec<Value> = source_ids
+            .iter()
+            .zip(&source_refs)
+            .map(|(footprint, reference)| json!({"footprint":footprint,"reference":reference}))
+            .collect();
+        let mut budget = ReplyBudget::new(reply_budget);
+        let mut reply = json!({"revision":self.revision(),"block":{"board":target,"source":source_rows,"targets":[]}});
+        budget.write_json(&reply)?;
+
+        // Check the exact encoded size of every target before expanding target or undecided rows.
+        let source_id_bytes: Vec<usize> = source_ids.iter().map(json_bytes).collect();
+        let source_ref_bytes: Vec<usize> = source_refs.iter().map(json_bytes).collect();
+        let undecided_row_bytes: Vec<usize> = source_ids
+            .iter()
+            .zip(&source_refs)
+            .map(|(id, reference)| json_bytes(&json!({"source":id,"reference":reference})))
+            .collect();
+        let empty_target_bytes = json_bytes(&json!({"parts":[],"undecided":[],"ambiguous":[]}));
+        let part_row_overhead = json_bytes(&json!({"source":"","target":"","source_reference":"","target_reference":""})).saturating_sub(8);
+        let ambiguous_group_overhead = json_bytes(&json!({"source":[],"references":[],"targets":[],"target_references":[]}));
+        for (target_index, found_target) in targets.iter().enumerate() {
+            budget.reserve(usize::from(target_index > 0).saturating_add(empty_target_bytes))?;
+            let mut first_part = true;
+            let mut first_undecided = true;
+            for (position, &to) in found_target.parts.iter().enumerate() {
+                if let Some(to) = to {
+                    let row_bytes = part_row_overhead
+                        .saturating_add(source_id_bytes[position])
+                        .saturating_add(source_ref_bytes[position])
+                        .saturating_add(json_bytes(&name(to)))
+                        .saturating_add(json_bytes(&reference(to)));
+                    budget.reserve(usize::from(!first_part).saturating_add(row_bytes))?;
+                    first_part = false;
+                } else {
+                    budget.reserve(usize::from(!first_undecided).saturating_add(undecided_row_bytes[position]))?;
+                    first_undecided = false;
+                }
+            }
+            for (group_index, group) in found_target.ambiguous.iter().enumerate() {
+                budget.reserve(usize::from(group_index > 0).saturating_add(ambiguous_group_overhead))?;
+                let mut first_source = true;
+                let mut first_target = true;
+                for &position in group {
+                    let sep = usize::from(!first_source);
+                    budget.reserve(sep.saturating_add(source_id_bytes[position]).saturating_add(sep).saturating_add(source_ref_bytes[position]))?;
+                    first_source = false;
+                    if let Some(to) = found_target.parts[position] {
+                        let sep = usize::from(!first_target);
+                        budget.reserve(sep.saturating_add(json_bytes(&name(to))).saturating_add(sep).saturating_add(json_bytes(&reference(to))))?;
+                        first_target = false;
+                    }
+                }
+            }
+        }
+
         let found: Vec<Value> = targets
             .iter()
             .map(|found| {
-                let parts: Vec<Value> = source
+                let parts: Vec<Value> = source_ids
                     .iter()
+                    .zip(&source_refs)
                     .zip(&found.parts)
-                    .filter_map(|(&from, &to)| to.map(|to| (from, to)))
-                    .map(|(from, to)| json!({"source":name(from),"target":name(to),"source_reference":reference(from),"target_reference":reference(to)}))
+                    .filter_map(|((from_id, from_ref), &to)| to.map(|to| (from_id, from_ref, to)))
+                    .map(|(from_id, from_ref, to)| {
+                        json!({"source":from_id,"target":name(to),"source_reference":from_ref,"target_reference":reference(to)})
+                    })
                     .collect();
-                let undecided: Vec<Value> = source
+                let undecided: Vec<Value> = source_ids
                     .iter()
+                    .zip(&source_refs)
                     .zip(&found.parts)
                     .filter(|(_, to)| to.is_none())
-                    .map(|(&from, _)| json!({"source":name(from),"reference":reference(from)}))
+                    .map(|((from_id, from_ref), _)| json!({"source":from_id,"reference":from_ref}))
                     .collect();
                 let ambiguous: Vec<Value> = found
                     .ambiguous
                     .iter()
                     .map(|group| {
-                        let (source, references) = rows(&mut group.iter().map(|&position| source[position]));
+                        let source: Vec<&str> = group.iter().map(|&position| source_ids[position].as_str()).collect();
+                        let references: Vec<&str> = group.iter().map(|&position| source_refs[position].as_str()).collect();
                         let (targets, target_references) = rows(&mut group.iter().filter_map(|&position| found.parts[position]));
                         json!({"source":source,"references":references,"targets":targets,"target_references":target_references})
                     })
@@ -580,9 +723,9 @@ impl crate::Session {
                 json!({"parts":parts,"undecided":undecided,"ambiguous":ambiguous})
             })
             .collect();
-        let (ids, references) = rows(&mut source.iter().copied());
-        let source_rows: Vec<Value> =
-            ids.into_iter().zip(references).map(|(footprint, reference)| json!({"footprint":footprint,"reference":reference})).collect();
-        Ok(json!({"revision":self.revision(),"block":{"board":target,"source":source_rows,"targets":found}}))
+        if let Some(block) = reply.get_mut("block").and_then(Value::as_object_mut) {
+            block.insert("targets".into(), Value::Array(found));
+        }
+        Ok(reply)
     }
 }

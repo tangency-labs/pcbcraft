@@ -11,8 +11,12 @@ Deleting a part keeps its last visible shared fields in the accepted state. A
 deletion after a pending value edit can therefore change the match.
 
 Two footprints can pair when their accepted part, revision, value, terminals and
-package agree, and each named terminal lands on a corresponding net (a two-pin
-part with swapped terminals does not match):
+package agree, and each named terminal lands on a corresponding net. Terminals
+are always compared by name (pin 1 with pin 1, pin 2 with pin 2), so a part with
+swapped terminals prevents a match only when that swap violates the connectivity
+rules below (for example, a one-resistor block can still match a resistor whose
+input and output roles are reversed when those roles sit on distinct external
+nets that do not touch the source block):
 
 - an open terminal pairs only with an open terminal;
 - a net that stays inside the source block pairs only with a net that stays
@@ -41,6 +45,6 @@ copy must pick one pairing for these.
 
 The query does not use schematic sheet instances yet, so it cannot tell which
 copy belongs to which channel. It is bounded: a source block of at most 256
-footprints, and a fixed search budget that refuses the request with
-`cap_exceeded` rather than returning a partial answer. Copying the placement and
-routing onto the matched copies is separate work.
+footprints, a fixed search budget, and a reply size limit; exceeding either
+refuses the request with `cap_exceeded` rather than returning a partial answer.
+Copying the placement and routing onto the matched copies is separate work.
