@@ -252,7 +252,7 @@ fn refuses_board_only_footprints_without_claiming_pending_removal() {
     board_only.unconnected_pads = vec!["1".into(), "2".into()];
     let board_only_id = format!("footprint-{}", board_only.id);
     Arc::make_mut(&mut project.board).append_saved(board_only).unwrap();
-    let bytes = encode_documents(&project).unwrap();
+    let bytes = encode_documents(Arc::new(project)).unwrap();
     session.open_snapshot(decode_documents(&bytes).unwrap());
 
     let before = session.snapshot().unwrap();
