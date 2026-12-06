@@ -224,8 +224,10 @@ impl Context<'_> {
 }
 
 /// Resolve accepted display names and aliases to snapshot memberships. Without an accepted
-/// baseline the same snapshot electrical graph as the copper resolver supplies names. Active
-/// explicit via intent can also name memberships for islands with no accepted pads.
+/// baseline the same snapshot electrical graph as the copper resolver supplies names. Every
+/// declared board-local net name also enters the catalog with its own membership identity, even
+/// when unreferenced, and active explicit via intent can name memberships for islands with no
+/// accepted pads.
 fn net_catalog(board: BoardView<'_>) -> (Catalog<usize>, Memberships) {
     let project = board.project();
     let mut catalog = Catalog::default();

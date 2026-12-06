@@ -453,6 +453,79 @@ fn unnamed_legacy_baseline_nets_do_not_synthesize_terminal_selectors() {
     assert_net(&session, &fallback, &BTreeSet::from([ObjectMatch { kind: ObjectKind::Track, id: named_track }]));
 }
 
+/// Every declared board-local net name enters the accepted-board net catalog, even when no pad or
+/// copper references it, and any collision with an accepted name or alias refuses the query.
+#[test]
+fn board_local_nets_enter_accepted_catalog_and_refuse_name_collisions() {
+    use super::super::local_nets::{LocalNets, Row as LocalRow};
+
+    let mut session = routed_fixture();
+    let layer = copper_layers(&session)[0];
+    let accepted_pad = {
+        let board = view(&session);
+        let baseline = session.project().unwrap().board.baseline.as_ref().unwrap();
+        let named = baseline.nets.iter().position(|net| net.names.iter().any(|name| name == "ACCEPTED")).unwrap();
+        board.footprints().flat_map(|f| f.pads).find(|p| p.net_membership == Some(named)).unwrap().center
+    };
+    route(&mut session, layer, &[accepted_pad, Point { x_nm: accepted_pad.x_nm, y_nm: accepted_pad.y_nm + 1_000_000 }]).unwrap();
+    let local_start = Point { x_nm: -40_000_000, y_nm: -40_000_000 };
+    route(&mut session, layer, &[local_start, Point { x_nm: -38_000_000, y_nm: -40_000_000 }]).unwrap();
+    let accepted_track = view(&session).tracks().iter().find(|track| track.start == accepted_pad || track.end == accepted_pad).unwrap().id;
+    let local_track = view(&session).tracks().iter().find(|track| track.start == local_start || track.end == local_start).unwrap().id;
+
+    let mut project = session.snapshot().unwrap().as_ref().clone();
+    {
+        let board = Arc::make_mut(&mut project.board);
+        let baseline = Arc::make_mut(board.baseline.as_mut().unwrap());
+        let named = baseline.nets.iter().position(|net| net.names.iter().any(|name| name == "ACCEPTED")).unwrap();
+        baseline.nets[named].names.push("ACCEPTED_ALIAS".into());
+        baseline.nets[named].names.sort();
+        baseline.validate().unwrap();
+        let rows = vec![
+            LocalRow::Net { id: 1, name: "LOCAL_ASSIGNED".into() },
+            LocalRow::Net { id: 2, name: "LOCAL_UNREFERENCED".into() },
+            LocalRow::Copper { object: local_track, net: 1 },
+        ];
+        board.local_nets = Arc::new(LocalNets::from_rows(rows, board).unwrap());
+    }
+    session.open_snapshot(Arc::new(project.clone()));
+
+    let target = view(&session).target;
+    let expected_accepted = BTreeSet::from([ObjectMatch { kind: ObjectKind::Track, id: accepted_track }]);
+    let expected_local = BTreeSet::from([ObjectMatch { kind: ObjectKind::Track, id: local_track }]);
+    assert_net(&session, "ACCEPTED", &expected_accepted);
+    assert_net(&session, "ACCEPTED_ALIAS", &expected_accepted);
+    assert_net(&session, "LOCAL_ASSIGNED", &expected_local);
+    assert!(session.query_board_objects(target, "net = \"LOCAL_UNREFERENCED\"").unwrap().objects.is_empty());
+
+    // Even unreferenced board-local nets colliding with accepted names or aliases make them ambiguous.
+    {
+        let board = Arc::make_mut(&mut project.board);
+        let rows = vec![
+            LocalRow::Net { id: 1, name: "LOCAL_ASSIGNED".into() },
+            LocalRow::Net { id: 2, name: "LOCAL_UNREFERENCED".into() },
+            LocalRow::Net { id: 3, name: "ACCEPTED".into() },
+            LocalRow::Net { id: 4, name: "ACCEPTED_ALIAS".into() },
+            LocalRow::Copper { object: local_track, net: 1 },
+        ];
+        board.local_nets = Arc::new(LocalNets::from_rows(rows, board).unwrap());
+    }
+    session.open_snapshot(Arc::new(project));
+
+    for (query, value) in [
+        ("net = \"ACCEPTED\"", "ACCEPTED"),
+        ("net != \"ACCEPTED\"", "ACCEPTED"),
+        ("net = \"ACCEPTED_ALIAS\"", "ACCEPTED_ALIAS"),
+        ("net != \"ACCEPTED_ALIAS\"", "ACCEPTED_ALIAS"),
+    ] {
+        assert_eq!(
+            session.query_board_objects(target, query).unwrap_err(),
+            Error::AmbiguousValue { field: TextField::Net, value: value.into(), offset: 0 }
+        );
+    }
+    assert_net(&session, "LOCAL_ASSIGNED", &expected_local);
+}
+
 /// Baseline-free label-only nets resolve via the indexed overview lookup at 1,000-label scale.
 #[test]
 fn baseline_free_label_only_nets_resolve_at_scale() {

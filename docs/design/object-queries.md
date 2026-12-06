@@ -124,11 +124,17 @@ from authored pads, tracks, circular arcs and vias only; completing a zone fill
 cannot change the answer. Active explicit via targets outside accepted
 memberships also contribute their live names and aliases. Unreferenced pending
 nets do not add selectors to an accepted board, and aliases for accepted
-memberships come from the baseline. Unnamed fallback groups do not synthesize `"Unconnected"`, `"Unresolved net"`
-or terminal-based fallback selectors, while authored nets with those names
-resolve normally. An unassigned, conflicting or unresolved island has no
-positive `net =` match; `net !=` is the boolean complement. Equal display names
-do not establish identity or connectivity.
+memberships come from the baseline. Every declared board-local net name enters
+the net catalog on both accepted and baseline-free boards, even when no pad or
+copper currently references it; because each board-local net has its own
+membership identity, a board-local net name that matches an accepted net name
+or alias (or another net identity's name or alias in the catalog) makes that
+selector value ambiguous and refuses the query. Unnamed fallback groups do not
+synthesize `"Unconnected"`, `"Unresolved net"` or terminal-based fallback
+selectors, while authored nets with those names resolve normally. An unassigned,
+conflicting or unresolved island has no positive `net =` match; `net !=` is the
+boolean complement. Equal display names do not establish identity or
+connectivity.
 
 Unknown or ambiguous values and unsupported predicates refuse the entire query,
 even in a branch that could not match. Semantic errors report the failing
@@ -184,8 +190,8 @@ Unicode escapes and original-source spans.
 Board copper evaluation is tested in `board::query::tests` (hand-filtered track,
 native circular arc and via queries, shorted islands, invalid-arc and
 invalid-compound-pad refusals, read-only snapshot/history checks, zone-fill
-invariance, baseline and baseline-free net catalogs, unnamed-group isolation
-and 1,000-label scale),
+invariance, baseline, baseline-free and board-local net catalogs including
+ambiguity refusals, unnamed-group isolation and 1,000-label scale),
 `board::clearance::tests::board_net_query_omits_pad_contact_short_with_or_without_assigned_via`
 and `board::teardrop::edit::tests::command_adds_eight_reports_two_and_round_trips_intent`.
 These tests cover engine syntax and copper evaluation, not UI acceptance.
