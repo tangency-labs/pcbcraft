@@ -29,6 +29,7 @@ pub use job::FabricationExportJob;
 mod object_attributes;
 mod outline_view;
 mod pours;
+pub(super) use pours::check_island as check_pour_island;
 mod run;
 
 pub use self::drill_chart::{DrillChart, DrillChartRow};

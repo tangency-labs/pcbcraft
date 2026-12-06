@@ -708,9 +708,12 @@ Run **Analyze → DRC** to check the board. The check shows its current stage wh
 pan and zoom remain available. **Cancel check**, **Esc** or leaving the view stops
 unfinished work; **Run again** replaces it with a check of the current revision.
 Edits and project reopening invalidate unfinished reports. Click a current finding
-to center its marker; if it names pads or footprints, their parts are also
-highlighted in open PCB and schematic views. Run the check again before navigating
-from an out-of-date result.
+to select its footprints, tracks, vias, zones or board graphics and frame them in
+that view; a finding without such objects centers its marker instead. Other views
+of the board keep their cameras, and open schematic views highlight and reveal the
+reported parts.
+Selecting a finding never edits the project. An out-of-date result does not
+navigate; run the check again first.
 
 Pad clearance is measured against the
 resolved circular, oval, rounded-rectangle or rectangular copper contour, including
@@ -762,12 +765,17 @@ launch `target/debug/pcbcraft-cli` with arguments
 repository as its working directory. Use `.exe` on Windows. Running that command
 in a terminal waits for MCP input; it is not an interactive command prompt.
 Headless edits change only that process's in-memory session. They do not edit an
-open GUI window or save back to the file. To keep the result, call `execute` with
+open GUI window, and nothing is written until you save. `{"command":"file.save","params":{}}`
+writes the edits back to the opened project, leaving unchanged files byte for byte
+as they were; it is refused, and writes nothing, if the project changed on disk since
+the session opened it. Point `--project` at your own copy rather than the checked-in
+example before saving in place. To keep the result as a new project instead, call
+`execute` with
 `{"command":"file.save_as","params":{"path":"/absolute/path/copy","format":"folder"}}`
 (or `"format":"archive"` for a `.pc` file). It writes a new project there and
 refuses existing destinations; the opened project stays unchanged. For a review
 that must not edit even that snapshot, add `--read-only` to the headless arguments. See
-[headless MCP](automation/headless-mcp.md#save-a-headless-copy) for saving, and for scope discovery and refusal details.
+[headless MCP](automation/headless-mcp.md#save-a-headless-session) for saving, and for scope discovery and refusal details.
 
 To read back a connectivity export, call `execute` with
 `{"command":"project.export_netlist","params":{}}`. Take the text from
@@ -941,7 +949,8 @@ changes, in one Undo step. Cancel leaves both documents alone. To associate nets
 edit the same published identity/revision used by the project; **Edit copy** does
 not infer that association. See [pin renumbering](libraries/properties-and-library-editors.md#review-pin-renumbering).
 
-On desktop, **Parts Library → New → Library** creates a writable native folder.
+On desktop, **Parts Library → New → Library** creates a writable native library
+in an empty folder you pick, or in a new folder made in the picker.
 Create a symbol or footprint and publish it to that collection first, or choose an
 existing populated writable collection. Select a published item and choose **Edit**, then change its
 geometry in the matching editor. **Library → Publish…** (Ctrl/Cmd+S) adds an
@@ -1023,7 +1032,8 @@ file contents and save behavior.
 Choose **Parts Library** in the workspace picker, or **Libraries → Sources**. Select a
 library and Type in Browser, search its items, and select a row for Preview.
 **Add library** opens a folder or bundle; desktop bundles install into a new
-folder. Remove leaves files intact, while Delete moves an eligible folder to
+folder. On desktop, an empty folder offers **Create a library here**, which asks
+for the library name, ID and license before writing anything. Remove leaves files intact, while Delete moves an eligible folder to
 system trash after confirmation. In the browser, added libraries need reopening
 after a reload. Projects keep their pinned copies. See the
 [native source guide](libraries/native-library-sources.md) for limits and source diagnostics.

@@ -51,6 +51,8 @@ pub enum Kind {
     ZoneDisconnected,
     /// Current zone geometry could not be calculated or validated completely.
     ZoneFillUnavailable,
+    /// Retained zone fill that fabrication export cannot write as Gerber regions.
+    ZoneFabrication,
     /// Applicable hard requirements contradict, so the affected checking result is incomplete.
     NetClassConflict,
     /// Saved via intent no longer resolves to one active net on this board.
@@ -328,6 +330,7 @@ impl BoardView<'_> {
                 ProblemKind::Unavailable => Kind::ZoneFillUnavailable,
                 ProblemKind::Clearance => Kind::Clearance,
                 ProblemKind::BoardEdge => Kind::EdgeClearance,
+                ProblemKind::Fabrication => Kind::ZoneFabrication,
             };
             let mut items = vec![problem.zone.to_string()];
             items.extend(problem.items);

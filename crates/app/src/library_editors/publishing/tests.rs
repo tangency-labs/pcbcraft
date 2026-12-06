@@ -517,6 +517,76 @@ fn publication_result_replaces_a_shown_open_error_in_the_editor() {
     assert!(h.query_by_label_contains("published footprint").is_none());
 }
 
+/// Build a GUI harness whose New library dialog targets an empty folder from Add library.
+#[allow(clippy::unwrap_used)]
+fn create_here_harness(folder: &std::path::Path) -> egui_kittest::Harness<'static, PcbApp> {
+    let mut app = PcbApp::default();
+    app.session.apply("project.new", &json!({})).unwrap();
+    app.dialog = Dialog::NewLibrary(NewLibrary::in_folder(folder.to_str().unwrap().to_owned()));
+    let mut h = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1500., 900.))
+        .with_max_steps(64)
+        .build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.state_mut().automation.observing = true;
+    h.run();
+    h
+}
+
+/// **Create library here** shows the chosen folder, publishes live targets for its fields and
+/// actions, writes `library.json` into that folder itself (no subfolder) and registers it (#728).
+#[test]
+fn create_library_here_writes_into_the_chosen_folder_and_registers_it() {
+    use egui_kittest::kittest::Queryable;
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().join("bench-parts");
+    std::fs::create_dir(&folder).unwrap();
+    let locator = folder.to_str().unwrap().to_owned();
+    let mut h = create_here_harness(&folder);
+    assert!(h.query_all_by_label("Folder").next().is_some());
+    assert!(h.query_all_by_label("Choose folder…").next().is_none());
+    let ctx = h.ctx.clone();
+    for (prefix, handles) in [("new_native_library:", &["primary", "cancel"][..]), ("new_library:", &["name", "id", "license"][..])] {
+        let targets = h.state_mut().automation_command(&ctx, "ui.handles", &json!({"window":0,"prefix":prefix})).unwrap();
+        for handle in handles {
+            let name = format!("{prefix}{handle}");
+            assert!(targets["handles"].as_array().unwrap().iter().any(|target| target["name"] == name.as_str()), "missing {name} in {targets}");
+        }
+    }
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+    crate::tests::click(&mut h, "Create library here");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while h.state().library_editors.publisher.busy() && Instant::now() < deadline {
+        h.run();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(!h.state().library_editors.publisher.busy(), "library creation did not complete");
+    h.run();
+    assert!(folder.join("library.json").is_file());
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+    let app = h.state();
+    assert!(matches!(app.dialog, Dialog::None));
+    let registration = app.library_sources.registered.iter().find(|r| r.path == locator).expect("created folder was not registered");
+    let catalog = app.session.libraries().inspect();
+    assert!(catalog.as_array().unwrap().iter().any(|s| s["source"] == registration.source.as_str() && s["library"] == "bench-parts"));
+}
+
+/// Cancelling **Create library here** writes nothing and registers nothing (#728).
+#[test]
+fn cancelling_create_library_here_writes_nothing() {
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().join("bench-parts");
+    std::fs::create_dir(&folder).unwrap();
+    let locator = folder.to_str().unwrap().to_owned();
+    let mut h = create_here_harness(&folder);
+    crate::tests::click(&mut h, "Cancel");
+    h.run();
+    let app = h.state();
+    assert!(matches!(app.dialog, Dialog::None));
+    assert!(!app.library_editors.publisher.busy());
+    assert!(!app.library_sources.registered.iter().any(|r| r.path == locator));
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+}
+
 /// Edit on an item that is already open shows that document: one document, the same session,
 /// unsaved edit and revision kept, a notice instead of an error. The document limit does not
 /// apply, because nothing new is opened. Driven through the live `app.library_catalog_edit`
