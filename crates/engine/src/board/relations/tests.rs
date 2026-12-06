@@ -1751,8 +1751,9 @@ fn a_net_eco_local_split_short_and_disconnected_control() {
     }
 }
 
-/// Compare the complete retained v1 base and require the only changes to existing engine
-/// contracts to be optional ECO inputs. The fixture is the exact main snapshot at `076617f63e8d`.
+/// Compare the complete retained v1 base and require existing engine contracts to keep their
+/// recorded shapes apart from the optional ECO, annotation, and arc-inspection inputs. The
+/// fixture is the exact main snapshot at `076617f63e8d`.
 #[test]
 fn a_eco_compat_exact_base_command_contracts() {
     use sha2::{Digest, Sha256};
@@ -1775,7 +1776,8 @@ fn a_eco_compat_exact_base_command_contracts() {
     }
     let changes = crate::command_api::compare_snapshots(&base, &current).unwrap();
     assert!(!changes.is_empty());
-    assert_eq!(base["command_api_version"], current["command_api_version"]);
+    assert!(changes.iter().all(|change| !change.starts_with("breaking:")), "unexpected schema break: {changes:?}");
+    assert_eq!(current["command_api_version"], json!(crate::command_api::COMMAND_API_VERSION));
     for (name, prior) in base["commands"].as_object().unwrap() {
         let mut now = current["commands"][name].clone();
         let props = now["params"]["properties"].as_object_mut().unwrap();
@@ -1786,6 +1788,15 @@ fn a_eco_compat_exact_base_command_contracts() {
             update::APPLY_UPDATE => {
                 assert!(props.remove("accept_loss").is_some());
                 assert!(props.remove("confirm_remaps").is_some());
+            }
+            crate::annotation::PREVIEW => {
+                assert!(props.remove("options").is_some());
+            }
+            board::arc::SET_ARCS => {
+                let arc_props = props["arcs"]["items"]["properties"].as_object_mut().unwrap();
+                for key in ["connected_to_pad", "geometry_error", "net", "net_id", "net_status"] {
+                    assert!(arc_props.remove(key).is_some(), "missing optional arc field {key}");
+                }
             }
             _ => {}
         }
