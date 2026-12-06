@@ -39,6 +39,10 @@ pub struct CheckJob {
     zone_worker: Option<super::super::fill::FillJob>,
     zone_problems: Option<Vec<super::super::fill::Problem>>,
     zone_fill: Option<std::sync::Arc<super::super::fill::Fill>>,
+    /// Zone diagnostics in progress: geometric checks done, export check resumable by island.
+    zone_check: Option<super::super::fill::FillCheck>,
+    /// Zone findings ready to add, from the browser worker or an unavailable fill.
+    zone_ready: Option<Vec<super::super::fill::Problem>>,
 }
 
 impl Session {
@@ -92,6 +96,8 @@ impl Session {
             zone_worker: fill.worker,
             zone_problems: None,
             zone_fill: fill.ready,
+            zone_check: None,
+            zone_ready: None,
         }
     }
 }
@@ -146,6 +152,7 @@ impl CheckJob {
             0 => self.source.snapshot.board.footprints.len(),
             1 => count.saturating_mul(count.saturating_sub(1)) / 2,
             2 => self.lands.len().saturating_mul(self.lands.len().saturating_sub(1)) / 2,
+            4 => self.zone_check.as_ref().map_or(1, |check| check.units().max(1)),
             5 => count.saturating_mul(count.saturating_sub(1)) / 2,
             7 => count,
             8 => self.courtyards.len().saturating_mul(self.courtyards.len().saturating_sub(1)) / 2,
@@ -157,7 +164,10 @@ impl CheckJob {
     /// Footprint projection uses ranges of at most 32 placements; remaining preparation/
     /// finalization stages yield at phase boundaries and retain supported model/report bounds.
     /// Zone diagnostics consume material from this check's captured slot, or the isolated
-    /// worker on web. A zero budget does no work; take only a complete report, once.
+    /// worker on web. Natively, the zone export check then visits at most `budget` islands per
+    /// step and yields after each island its zone's minimum width trims, so dropping the job
+    /// between those trims discards the zone findings with the rest of the unfinished report.
+    /// A zero budget does no work; take only a complete report, once.
     pub fn step(&mut self, budget: usize) -> bool {
         if self.phase == 11 {
             return true;
@@ -244,28 +254,45 @@ impl CheckJob {
                 }
             }
             4 => {
-                view.check_dimensions(rules, self.class_rules.as_ref(), &mut self.found);
                 if let Some(g) = &self.geometry {
-                    view.check_plated_rings(&g.lands, rules, self.class_rules.as_ref(), &mut self.found);
-                    let problems = if let Some(problems) = self.zone_problems.take() {
-                        // An isolated browser worker has supplied both diagnostics and material.
-                        problems
-                    } else if let Some(mut job) = self.zone_worker.take() {
-                        // Native work can compute into its captured slot, never reclaim the live
-                        // slot from a newer snapshot. Diagnostics share that exact material.
-                        job.step(budget);
-                        match job.take_result() {
-                            Ok(Some(fill)) => {
-                                let problems = super::super::fill::diagnostics_for_fill(view, g, rules, &fill);
-                                self.zone_fill = Some(fill);
-                                problems
+                    if self.zone_check.is_none() && self.zone_ready.is_none() {
+                        view.check_dimensions(rules, self.class_rules.as_ref(), &mut self.found);
+                        view.check_plated_rings(&g.lands, rules, self.class_rules.as_ref(), &mut self.found);
+                        if let Some(problems) = self.zone_problems.take() {
+                            // An isolated browser worker has supplied both diagnostics and material.
+                            self.zone_ready = Some(problems);
+                        } else if let Some(mut job) = self.zone_worker.take() {
+                            // Native work can compute into its captured slot, never reclaim the live
+                            // slot from a newer snapshot. Diagnostics share that exact material.
+                            job.step(budget);
+                            match job.take_result() {
+                                Ok(Some(fill)) => self.zone_check = Some(super::super::fill::FillCheck::new(view, g, rules, fill)),
+                                Ok(None) => {
+                                    self.zone_ready = Some(super::super::fill::unavailable(view, "Copper fill changed during design check.".into()))
+                                }
+                                Err(message) => self.zone_ready = Some(super::super::fill::unavailable(view, message)),
                             }
-                            Ok(None) => super::super::fill::unavailable(view, "Copper fill changed during design check.".into()),
-                            Err(message) => super::super::fill::unavailable(view, message),
+                        } else {
+                            // No job was captured for empty or explicitly unfilled boards.
+                            self.zone_ready =
+                                Some(super::super::fill::unavailable(view, "Copper pours are removed. Use Pour copper to fill zones.".into()));
                         }
+                        // Yield after the fill and geometric checks; the export check follows
+                        // one trimmed island per step, so a dropped job stops between them.
+                        if self.zone_check.is_some() {
+                            return false;
+                        }
+                    }
+                    let problems = if let Some(mut check) = self.zone_check.take() {
+                        if !check.step(view, g, budget) {
+                            self.work = check.completed();
+                            self.zone_check = Some(check);
+                            return false;
+                        }
+                        self.zone_fill = Some(check.fill().clone());
+                        check.finish(view)
                     } else {
-                        // No job was captured for empty or explicitly unfilled boards.
-                        super::super::fill::unavailable(view, "Copper pours are removed. Use Pour copper to fill zones.".into())
+                        self.zone_ready.take().unwrap_or_default()
                     };
                     BoardView::add_zone_problems(problems, &mut self.found);
                     let members = self.zone_fill.as_ref().map_or(&g.members, |fill| &fill.members);

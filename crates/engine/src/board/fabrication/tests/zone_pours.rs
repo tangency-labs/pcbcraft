@@ -898,3 +898,376 @@ fn manufacturing_review_draws_pour_copper() {
         assert!(drawn > 0. && (drawn - exact).abs() <= exact * 1e-4, "layer {index}: drawn {drawn} against {exact}");
     }
 }
+
+/// Set every zone's minimum width through the shared command, then pour copper again.
+fn set_min_width(s: &mut Session, width_nm: i64) {
+    for zone in view(s).zones().to_vec() {
+        let options = Options { min_width_nm: width_nm, ..zone.options };
+        s.apply(crate::board::zones::SET_ZONE, &json!({"zone":zone.id,"options":options,"expected_revision":s.revision()})).unwrap();
+    }
+    assert_eq!(s.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
+}
+
+/// #855: a short foreign track parallel to a zone edge, with its clearance edge exactly on that
+/// edge, so its round ends touch the outline tangentially. DRC's export check reports the cusps
+/// and export refuses them; with a 0.1 mm minimum width export trims them, so DRC reports
+/// nothing and the same board exports, while the stored fill keeps them.
+#[test]
+fn a_minimum_width_lets_a_fill_touching_a_clearance_tangentially_export() {
+    let mut s = notched_board();
+    let front = copper_layers(&s)[0];
+    let v = view(&s);
+    let margin = v.effective_rules().values.clearance_nm + crate::board::fill::CLEARANCE_RESERVE_NM;
+    let width = v.tracks()[0].width_nm;
+    let bottom = 24 * MM;
+    route(&mut s, front, &[at(15 * MM, bottom + width / 2 + margin), at(20 * MM, bottom + width / 2 + margin)]).unwrap();
+    let points = [(13, 24), (24, 24), (24, 34), (13, 34)].map(|(x, y)| at(x * MM, y * MM));
+    let options = Options { connection: Connection::Solid, ..Options::default() };
+    s.apply(ADD_ZONE, &json!({"target":pad_target(&s, true),"layer":front,"points":points,"options":options,"expected_revision":s.revision()}))
+        .unwrap();
+    assert_eq!(s.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
+    assert!(!fabrication_findings(&s).is_empty(), "DRC reports what export refuses");
+    assert!(s.export_fabrication(&json!({})).is_err());
+    let untrimmed: Vec<_> = view(&s).filled_zones().unwrap().unwrap().zones[0].islands.iter().map(|island| island.region.clone()).collect();
+
+    set_min_width(&mut s, 100_000);
+    let fill = view(&s).filled_zones().unwrap().unwrap();
+    let stored: Vec<_> = fill.zones[0].islands.iter().map(|island| island.region.clone()).collect();
+    assert_eq!(stored, untrimmed, "refill keeps the fill as computed");
+    assert!(fabrication_findings(&s).is_empty(), "{:#?}", fabrication_findings(&s));
+    let report = s.execute(EXPORT_FABRICATION, &json!({})).unwrap();
+    assert!(report["fabrication"].get("trimmed_islands").is_none(), "{}", report["fabrication"]["trimmed_islands"]);
+}
+
+/// The 500 nm strip of the refusal test above is a neck narrower than the minimum width. The
+/// stored fill and the editor keep it; export leaves it out of the copper file, keeps the wide
+/// copper on either side, and DRC's export check passes the board.
+#[test]
+fn a_minimum_width_trims_a_strip_export_would_refuse() {
+    let (mut s, front, edge) = strip_board(500);
+    assert_eq!(fabrication_findings(&s).len(), 1);
+    assert!(s.export_fabrication(&json!({})).is_err());
+    let strip = at(edge + 250, 5 * MM);
+    let wide = at(20 * MM, 30 * MM);
+    set_min_width(&mut s, 100_000);
+    let fill = view(&s).filled_zones().unwrap().unwrap();
+    let front_islands: Vec<_> = fill.zones.iter().filter(|zone| zone.layer == front).flat_map(|zone| &zone.islands).collect();
+    let stored = |p: Point| front_islands.iter().any(|island| island.region.contains([p.x_nm, p.y_nm]).unwrap() == Some(true));
+    assert!(stored(strip), "the editor still shows the strip");
+    assert!(stored(wide));
+    assert!(fabrication_findings(&s).is_empty(), "{:#?}", fabrication_findings(&s));
+
+    let output = view(&s).fabrication().unwrap();
+    let frame = output.origin.frame();
+    let (pours, _) = read_copper(&s, &copper(&output.files, true), frame);
+    let written = |p: Point| {
+        let p = frame.to_output(p);
+        pours.iter().any(|(contours, _)| inside(contours, [p.x_nm as f64, p.y_nm as f64]))
+    };
+    assert!(!written(strip), "the exported zone has no strip");
+    assert!(written(wide));
+    assert!(output.trimmed_islands.is_empty(), "a trimmed neck leaves no island out: {:?}", output.trimmed_islands);
+}
+
+/// Review of #855: a standalone island exactly as wide as the zone's minimum width, at an even
+/// and an odd width, is written to the copper file. DRC reports no fabrication finding, export
+/// leaves no island out, and the island's middle lies inside the written pour.
+#[test]
+fn a_standalone_island_exactly_the_minimum_width_is_written() {
+    for width in [100_000, 100_001] {
+        let mut s = notched_board();
+        let back = copper_layers(&s)[1];
+        let points = [(19 * MM, 30 * MM), (21 * MM, 30 * MM), (21 * MM, 30 * MM + width), (19 * MM, 30 * MM + width)].map(|(x, y)| at(x, y));
+        let options = Options { connection: Connection::Solid, min_width_nm: width, ..Options::default() };
+        let target = pad_target(&s, true);
+        s.apply(ADD_ZONE, &json!({"target":target,"layer":back,"points":points,"options":options,"expected_revision":s.revision()})).unwrap();
+        assert_eq!(s.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
+        assert!(fabrication_findings(&s).is_empty(), "width {width}: {:#?}", fabrication_findings(&s));
+
+        let output = view(&s).fabrication().unwrap();
+        assert!(output.trimmed_islands.is_empty(), "width {width}: {:?}", output.trimmed_islands);
+        let frame = output.origin.frame();
+        let (pours, _) = read_copper(&s, &copper(&output.files, false), frame);
+        let middle = frame.to_output(at(20 * MM, 30 * MM + width / 2));
+        assert!(
+            pours.iter().any(|(contours, _)| inside(contours, [middle.x_nm as f64, middle.y_nm as f64])),
+            "width {width}: the island is written to the bottom copper file"
+        );
+    }
+}
+
+/// A zone with no part as wide as its minimum width keeps its island in the stored fill, but
+/// export leaves it out and reports it with the zone, net, layer, location and area.
+#[test]
+fn export_reports_an_island_the_minimum_width_leaves_out() {
+    let mut s = notched_board();
+    let back = copper_layers(&s)[1];
+    let points = [(19_000, 30_000), (21_000, 30_000), (21_000, 30_050), (19_000, 30_050)].map(|(x, y)| at(x * 1_000, y * 1_000));
+    let options = Options { connection: Connection::Solid, min_width_nm: 100_000, ..Options::default() };
+    let target = pad_target(&s, true);
+    s.apply(ADD_ZONE, &json!({"target":target,"layer":back,"points":points,"options":options,"expected_revision":s.revision()})).unwrap();
+    assert_eq!(s.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
+    let v = view(&s);
+    let zone = v.zones()[0].clone();
+    let fill = v.filled_zones().unwrap().unwrap();
+    assert_eq!(fill.zones[0].islands.len(), 1, "the stored fill keeps the narrow island");
+    let layer = v.layers().into_iter().find(|layer| layer.id == back).unwrap().name;
+    assert!(fabrication_findings(&s).is_empty(), "{:#?}", fabrication_findings(&s));
+
+    let report = s.execute(EXPORT_FABRICATION, &json!({})).unwrap();
+    let trimmed = report["fabrication"]["trimmed_islands"].as_array().unwrap();
+    let [island] = trimmed.as_slice() else { panic!("{trimmed:?}") };
+    assert_eq!(island["zone"], json!(zone.id));
+    assert_eq!(island["net"], json!(zone.net));
+    assert_eq!(island["layer"], json!(back));
+    assert!((island["at"]["x_nm"].as_i64().unwrap() - 20 * MM).abs() < 1_000, "{island}");
+    assert!((island["at"]["y_nm"].as_i64().unwrap() - 30_025_000).abs() < 1_000, "{island}");
+    assert!(island["area_nm2"].as_u64().unwrap() > 0);
+    let message = island["message"].as_str().unwrap();
+    for part in [layer.as_str(), &zone.id.to_string(), "0.1000 mm", "The editor still shows it."] {
+        assert!(message.contains(part), "{message} names {part:?}");
+    }
+    let files = report["fabrication"]["files"].as_array().unwrap();
+    let bottom = files.iter().find(|file| file["name"].as_str().unwrap().ends_with("-Bottom.gbr")).unwrap();
+    assert!(!bottom["contents"].as_str().unwrap().contains("G36*"), "the island is not written");
+
+    // An export that writes no bottom copper file reports nothing left out of one.
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let front = copper_layers(&s)[0];
+    let configuration = json!({"board": board, "name": "Top only", "file_stem": "top", "units": "mm", "gerber_layers": [front], "drill": false});
+    let report = s.execute(EXPORT_FABRICATION, &json!({"board": board, "configuration": configuration})).unwrap();
+    assert!(report["fabrication"].get("trimmed_islands").is_none(), "{:?}", report["fabrication"]["trimmed_islands"]);
+}
+
+/// A board with no zones but an outline, whose two leftmost `ACCEPTED` pads (about 8 mm apart,
+/// with no track between them) are joined by one top-copper zone: a 3 mm box around each pad
+/// and a straight bar `neck_nm` wide between the boxes, clear of the other nets' pads. Returns
+/// the poured board, the zone and the two pads' copper addresses and centres.
+fn dumbbell_board(neck_nm: i64) -> (Session, uuid::Uuid, [(String, Point); 2]) {
+    let mut s = routed_fixture();
+    let rectangle = [(-5, -5), (25, -5), (25, 10), (-5, 10)].map(|(x, y)| at(x * MM, y * MM));
+    add_fabrication_drawing(&mut s, LayerPurpose::Outline, &rectangle, true);
+    let front = copper_layers(&s)[0];
+    let mut pads: Vec<_> = view(&s)
+        .footprints()
+        .flat_map(|footprint| {
+            let id = footprint.id.clone();
+            footprint
+                .pads
+                .into_iter()
+                .filter(|pad| pad.net.as_deref() == Some("ACCEPTED"))
+                .map(move |pad| (format!("{id}:{}", pad.number), pad.center))
+        })
+        .collect();
+    pads.sort_by_key(|(_, center)| center.x_nm);
+    let [(_, a), (_, b), ..] = pads[..] else { panic!("{pads:?}") };
+    assert_eq!(a.y_nm, b.y_nm, "the fixture places the resistors in a row");
+    let (half, y) = (1_500_000, a.y_nm);
+    let (top, bottom) = (y + 1_000_000, y + 1_000_000 + neck_nm);
+    let points = [
+        (a.x_nm - half, y - half),
+        (a.x_nm + half, y - half),
+        (a.x_nm + half, top),
+        (b.x_nm - half, top),
+        (b.x_nm - half, y - half),
+        (b.x_nm + half, y - half),
+        (b.x_nm + half, y + half),
+        (b.x_nm - half, y + half),
+        (b.x_nm - half, bottom),
+        (a.x_nm + half, bottom),
+        (a.x_nm + half, y + half),
+        (a.x_nm - half, y + half),
+    ]
+    .map(|(x, y)| at(x, y));
+    let options = Options { connection: Connection::Solid, ..Options::default() };
+    s.apply(ADD_ZONE, &json!({"target":pad_target(&s, true),"layer":front,"points":points,"options":options,"expected_revision":s.revision()}))
+        .unwrap();
+    assert_eq!(s.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
+    let zone = view(&s).zones()[0].id;
+    let mut pads = pads.into_iter();
+    (s, zone, [pads.next().unwrap(), pads.next().unwrap()])
+}
+
+/// The design check's findings of one kind at the authored rules.
+fn findings_of(s: &Session, kind: crate::board::drc::Kind) -> Vec<crate::board::drc::Violation> {
+    let v = view(s);
+    v.check_design(v.effective_rules().values).violations.into_iter().filter(|f| f.kind == kind).collect()
+}
+
+/// #855: two pads joined only through a 0.3 mm neck of one pour island. A 0.4 mm minimum width
+/// cuts the neck in the fabricated copper, so DRC reports the pad the trim cuts off, with the
+/// zone, layer, pad and location, the resumable check agrees, and export refuses the zone. With
+/// a 0.2 mm width the neck survives the trim, DRC is clean and the board exports.
+#[test]
+fn a_minimum_width_that_cuts_a_pad_off_is_reported_and_refused() {
+    use crate::board::drc::Kind::FabricationTrimDisconnects;
+    let (mut s, zone, pads) = dumbbell_board(300_000);
+    let fill = view(&s).filled_zones().unwrap().unwrap();
+    assert_eq!(fill.zones[0].islands.len(), 1, "one island joins both pads in the editor");
+    assert!(findings_of(&s, FabricationTrimDisconnects).is_empty(), "no width, no trim");
+
+    set_min_width(&mut s, 400_000);
+    let findings = findings_of(&s, FabricationTrimDisconnects);
+    let [finding] = findings.as_slice() else { panic!("{findings:#?}") };
+    let (pad, center) = pads.iter().find(|(name, _)| finding.items == [zone.to_string(), name.clone()]).unwrap_or_else(|| panic!("{finding:#?}"));
+    assert!((finding.at.x_nm - center.x_nm).abs() < 10_000 && (finding.at.y_nm - center.y_nm).abs() < 10_000, "{finding:#?}");
+    let front = copper_layers(&s)[0];
+    let layer = view(&s).layers().into_iter().find(|layer| layer.id == front).unwrap().name;
+    for part in [layer.as_str(), pad.as_str(), "0.4000 mm", " mm to the rest"] {
+        assert!(finding.message.contains(part), "{} names {part:?}", finding.message);
+    }
+    let mut job = s.design_check_job(&json!({})).unwrap();
+    while !job.step(256) {}
+    let resumed: Vec<_> = job.take_report().unwrap().violations.into_iter().filter(|f| f.kind == FabricationTrimDisconnects).collect();
+    assert_eq!(json!(resumed), json!(findings));
+
+    let error = s.export_fabrication(&json!({})).unwrap_err().to_string();
+    for part in ["ACCEPTED", layer.as_str(), &zone.to_string(), pad.as_str(), "minimum width of 0.4000 mm", "No fabrication files were generated."] {
+        assert!(error.contains(part), "{error} names {part:?}");
+    }
+
+    set_min_width(&mut s, 200_000);
+    assert!(findings_of(&s, FabricationTrimDisconnects).is_empty(), "{:#?}", findings_of(&s, FabricationTrimDisconnects));
+    assert!(fabrication_findings(&s).is_empty(), "{:#?}", fabrication_findings(&s));
+    s.export_fabrication(&json!({})).unwrap();
+}
+
+/// The dumbbell's neck is cut on top copper, but each pad drops through a via into one wide
+/// bottom pour of the same net, so the trimmed copper still joins the pads: no finding, and
+/// the board exports. Through-hole pads join their layers the same way, by physical root.
+#[test]
+fn a_trim_cut_bridged_through_another_layer_is_not_reported() {
+    use crate::board::drc::Kind::FabricationTrimDisconnects;
+    let (mut s, _, pads) = dumbbell_board(300_000);
+    let [front, back] = copper_layers(&s)[..] else { panic!("two copper layers") };
+    for (_, pad) in &pads {
+        let via = at(pad.x_nm, pad.y_nm - MM);
+        route_with_vias(&mut s, front, &[*pad, via, at(pad.x_nm, pad.y_nm - 1_200_000)], &[(1, back)]).unwrap();
+    }
+    let (a, b) = (pads[0].1, pads[1].1);
+    let points = [
+        (a.x_nm - 1_500_000, a.y_nm - 1_500_000),
+        (b.x_nm + 1_500_000, a.y_nm - 1_500_000),
+        (b.x_nm + 1_500_000, a.y_nm + 1_500_000),
+        (a.x_nm - 1_500_000, a.y_nm + 1_500_000),
+    ]
+    .map(|(x, y)| at(x, y));
+    let options = Options { connection: Connection::Solid, ..Options::default() };
+    s.apply(ADD_ZONE, &json!({"target":pad_target(&s, true),"layer":back,"points":points,"options":options,"expected_revision":s.revision()}))
+        .unwrap();
+    assert_eq!(s.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
+    set_min_width(&mut s, 400_000);
+    assert!(findings_of(&s, FabricationTrimDisconnects).is_empty(), "{:#?}", findings_of(&s, FabricationTrimDisconnects));
+    let mut job = s.design_check_job(&json!({})).unwrap();
+    while !job.step(256) {}
+    assert!(!job.take_report().unwrap().counts.contains_key(&FabricationTrimDisconnects));
+    s.export_fabrication(&json!({})).unwrap();
+}
+
+/// A track with no net crosses the dumbbell's neck, so the stored fill already has two
+/// islands, one per pad. The trim cannot be blamed for that split: nothing is reported.
+#[test]
+fn a_split_already_in_the_stored_fill_is_not_reported() {
+    use crate::board::drc::Kind::FabricationTrimDisconnects;
+    let (mut s, _, pads) = dumbbell_board(300_000);
+    let front = copper_layers(&s)[0];
+    let (a, b) = (pads[0].1, pads[1].1);
+    let x = (a.x_nm + b.x_nm) / 2;
+    route(&mut s, front, &[at(x, a.y_nm + 600_000), at(x, a.y_nm + 1_700_000)]).unwrap();
+    assert_eq!(s.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
+    assert_eq!(view(&s).filled_zones().unwrap().unwrap().zones[0].islands.len(), 2, "the stored fill is split");
+    set_min_width(&mut s, 400_000);
+    assert!(findings_of(&s, FabricationTrimDisconnects).is_empty(), "{:#?}", findings_of(&s, FabricationTrimDisconnects));
+    s.export_fabrication(&json!({})).unwrap();
+}
+
+/// The zone export check of a board with several pour islands and a minimum width runs one
+/// trimmed island per step. Dropping the job between islands publishes no report and leaves
+/// the document, revision and stored fill as they were; a new job then completes normally,
+/// yielding once more between the last island and the connection check.
+#[test]
+fn the_design_check_yields_between_trimmed_islands_and_can_be_dropped() {
+    let mut s = pour_board(Connection::Solid);
+    set_min_width(&mut s, 100_000);
+    let islands: usize = view(&s).filled_zones().unwrap().unwrap().zones.iter().map(|zone| zone.islands.len()).sum();
+    assert!(islands > 1, "{islands}");
+    let (revision, snapshot) = (s.revision(), s.snapshot().unwrap());
+    let (generation, fill) = view(&s).completed_zone_fill().unwrap();
+
+    let mut job = s.design_check_job(&json!({})).unwrap();
+    let mut seen = Vec::new();
+    loop {
+        assert!(!job.step(256), "the job finished before yielding inside the zone check");
+        assert!(job.take_report().is_none());
+        let progress = job.progress();
+        if progress.stage == "Dimensions and shorts" && progress.completed > 0 {
+            seen.push((progress.completed, progress.total));
+            if seen.len() == 2 {
+                break;
+            }
+        }
+    }
+    assert_eq!(seen, [(1, islands + 1), (2, islands + 1)], "one trimmed island per step, then the connection check");
+    drop(job);
+    assert_eq!(s.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+    let (current_generation, current_fill) = view(&s).completed_zone_fill().unwrap();
+    assert_eq!(current_generation, generation);
+    assert!(std::sync::Arc::ptr_eq(&current_fill, &fill));
+
+    // The connection check starts a step of its own after the last trimmed island.
+    let mut next = s.design_check_job(&json!({})).unwrap();
+    let mut after_last_island = false;
+    while !next.step(256) {
+        let progress = next.progress();
+        after_last_island |= progress.stage == "Dimensions and shorts" && (progress.completed, progress.total) == (islands, islands + 1);
+    }
+    assert!(after_last_island, "the job yielded between the last trimmed island and the connection check");
+    assert_eq!(json!(next.take_report().unwrap()), s.check_design(&json!({})).unwrap());
+}
+
+/// Review of #855: thermal spokes exactly as wide as the zone's minimum width survive export.
+/// The middles of the thermal gaps beside the `ACCEPTED` pads that hold spoke copper in the
+/// top copper file at width 0 still do with the width equal to the spoke width; DRC reports
+/// no trim disconnect, export succeeds and leaves no island out.
+#[test]
+fn a_minimum_width_equal_to_the_spoke_width_keeps_the_spokes_in_export() {
+    use crate::board::drc::Kind::FabricationTrimDisconnects;
+    let mut s = pour_board(Connection::Thermal);
+    let front = copper_layers(&s)[0];
+    let options = view(&s).zones().iter().find(|zone| zone.layer == front).unwrap().options.clone();
+    let (spoke, gap) = (options.spoke_width_nm, options.thermal_gap_nm);
+    let probes: Vec<Point> = view(&s)
+        .footprints()
+        .flat_map(|footprint| footprint.pads)
+        .filter(|pad| pad.net.as_deref() == Some("ACCEPTED"))
+        .filter_map(|pad| pad.copper)
+        .flat_map(|corners| {
+            let (x0, x1) = (corners.iter().map(|c| c.x_nm).min().unwrap(), corners.iter().map(|c| c.x_nm).max().unwrap());
+            let (y0, y1) = (corners.iter().map(|c| c.y_nm).min().unwrap(), corners.iter().map(|c| c.y_nm).max().unwrap());
+            let (cx, cy) = ((x0 + x1) / 2, (y0 + y1) / 2);
+            [at(x1 + gap / 2, cy), at(x0 - gap / 2, cy), at(cx, y1 + gap / 2), at(cx, y0 - gap / 2)]
+        })
+        .collect();
+    let written = |s: &Session| -> Vec<Point> {
+        let output = view(s).fabrication().unwrap();
+        assert!(output.trimmed_islands.is_empty(), "{:?}", output.trimmed_islands);
+        let frame = output.origin.frame();
+        let (pours, _) = read_copper(s, &copper(&output.files, true), frame);
+        probes
+            .iter()
+            .copied()
+            .filter(|&p| {
+                let p = frame.to_output(p);
+                pours.iter().any(|(contours, _)| inside(contours, [p.x_nm as f64, p.y_nm as f64]))
+            })
+            .collect()
+    };
+    let spokes = written(&s);
+    assert!(!spokes.is_empty(), "the thermal pads have spokes on top copper");
+
+    set_min_width(&mut s, spoke);
+    assert!(view(&s).zones().iter().all(|zone| zone.options.warnings().is_empty()), "a width equal to the spoke width does not warn");
+    assert!(findings_of(&s, FabricationTrimDisconnects).is_empty(), "{:#?}", findings_of(&s, FabricationTrimDisconnects));
+    assert_eq!(written(&s), spokes, "every spoke is still written");
+}

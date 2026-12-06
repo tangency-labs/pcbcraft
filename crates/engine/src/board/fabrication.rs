@@ -35,6 +35,7 @@ pub(super) use pours::check_island as check_pour_island;
 pub use self::drill_chart::{DrillChart, DrillChartRow};
 use self::object_attributes::{Object, RoutedNets};
 pub use self::outline_view::OutlineView;
+pub use self::pours::TrimmedIsland;
 use super::{
     definition::{GraphicPurpose, PadShape},
     origin::{Frame, Resolved},
@@ -90,6 +91,9 @@ pub struct Fabrication {
     /// The closed outline contours of the profile file and the board's overall dimensions;
     /// `None` for outputs that do not draw the board edge, such as assembly layers.
     pub outline: Option<OutlineView>,
+    /// Stored zone-fill islands the copper files leave out because no part of them is as wide
+    /// as their zone's minimum width; empty when every island is written.
+    pub trimmed_islands: Vec<TrimmedIsland>,
 }
 
 const OUTLINE_REQUIRED: &str = "Draw a closed Board Outline before generating fabrication outputs.";
@@ -647,12 +651,18 @@ fn xy(frame: Frame, point: Point) -> String {
     format!("X{}Y{}", point.x_nm, point.y_nm)
 }
 
+/// A board location for messages: board coordinates in millimetres to 0.1 µm, such as
+/// `(4.0000, -2.5000) mm`.
+pub(super) fn board_location(at: Point) -> String {
+    format!("({}, {}) mm", mm(at.x_nm, 4), mm(at.y_nm, 4))
+}
+
 /// Millimeters with a fixed number of decimals, from nanometers.
 ///
 /// Rounds in integers, with halves going up, so the rounding does not depend on where the
 /// origin is: shifting every point by a whole number of output units shifts every written
 /// value by exactly that amount. Zero is written without a sign.
-fn mm(nm: i64, decimals: usize) -> String {
+pub(super) fn mm(nm: i64, decimals: usize) -> String {
     let decimals = decimals.min(6) as u32;
     let unit = 10_i64.pow(6 - decimals);
     let scale = 10_u64.pow(decimals);
@@ -1121,7 +1131,9 @@ impl BoardView<'_> {
             files.extend(self.part_layers_in(origin, base, Some(&frame_id), true)?.files);
         }
         unique_file_names(&mut files, copper_count);
-        Ok(Fabrication { origin, files, drill_chart, outline: outline_view })
+        // Report only islands left out of a copper file this export writes.
+        let trimmed_islands = pours.trimmed.into_iter().filter(|island| selection.layer(island.layer)).collect();
+        Ok(Fabrication { origin, files, drill_chart, outline: outline_view, trimmed_islands })
     }
 
     /// Group via hits, plated pad drills and finished plated slots by tool diameter.
@@ -1392,17 +1404,22 @@ impl Session {
     }
 
     /// Return file text, resolved origin, the drill chart, the outline view and the same member
-    /// records as the ZIP manifest.
+    /// records as the ZIP manifest, plus `trimmed_islands` when the copper files leave out zone
+    /// islands narrower than their zone's minimum width; the key is omitted when there are none.
     pub(crate) fn fabrication_report(&self, params: &Value) -> Result<Value, CommandError> {
         let fabrication = self.fabrication(params)?.fabrication;
         let manifest = Manifest::from_outputs(&fabrication.files, has_selection(params));
-        Ok(json!({
+        let mut report = json!({
             "files": fabrication.files,
             "origin": fabrication.origin,
             "drill_chart": fabrication.drill_chart,
             "outline": fabrication.outline,
             "manifest": manifest,
-        }))
+        });
+        if !fabrication.trimmed_islands.is_empty() {
+            report["trimmed_islands"] = json!(fabrication.trimmed_islands);
+        }
+        Ok(report)
     }
 }
 

@@ -31,7 +31,12 @@
 
 use super::{ApertureFunction, DELETE_APERTURE_FUNCTION, Gerber, object_attributes::RoutedNets};
 use crate::{
-    board::{fill::ProblemKind, origin::Frame, view::BoardView},
+    board::{
+        clearance::BoardGeometry,
+        fill::{ProblemKind, fabrication_copper, trim_disconnects},
+        origin::Frame,
+        view::BoardView,
+    },
     schematic::Point,
 };
 use pcbcraft_geometry::planar::{Boundary, Edge, Operation, Regions};
@@ -155,7 +160,7 @@ pub(crate) struct PourRefusal {
 impl PourRefusal {
     /// The location for messages: board coordinates in millimetres to 0.1 µm.
     pub(crate) fn location(&self) -> String {
-        format!("({}, {}) mm", super::mm(self.at.x_nm, 4), super::mm(self.at.y_nm, 4))
+        super::board_location(self.at)
     }
 }
 
@@ -200,11 +205,31 @@ pub(super) struct Pour {
     pub(super) contours: Vec<Vec<Segment>>,
 }
 
+/// One island of the stored fill that fabrication output leaves out, because no part of it is
+/// as wide as its zone's minimum width. The editor still shows it, so export reports it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct TrimmedIsland {
+    /// The authored zone the island belongs to.
+    pub zone: Uuid,
+    /// The zone's net.
+    pub net: Uuid,
+    /// The copper layer of the zone.
+    pub layer: Uuid,
+    /// The middle of the island's bounds in board nanometres (Y down).
+    pub at: Point,
+    /// The island's area in square nanometres, rounded.
+    pub area_nm2: u64,
+    /// A sentence naming the zone, its net and layer, the location in millimetres and the width.
+    pub message: String,
+}
+
 /// The pour regions of one export by copper layer, each layer in the fill's zone order.
 #[derive(Default)]
 pub(super) struct Pours {
     layers: BTreeMap<Uuid, Vec<Pour>>,
     pub(super) stats: Stats,
+    /// Stored islands left out because no part of them reaches the zone's minimum width.
+    pub(super) trimmed: Vec<TrimmedIsland>,
 }
 
 impl Pours {
@@ -214,6 +239,15 @@ impl Pours {
     /// stale or missing pour is never exported as if it were current. A zone whose fill cannot be
     /// written safely is refused with the description `name` gives from its net and layer, the
     /// zone's UUID, the board location (mm) of the offending feature and the rule that failed.
+    ///
+    /// A zone with a minimum width is written trimmed to it: each island goes through
+    /// [`fabrication_copper`], the same trim the design check's export preflight applies, so
+    /// necks and slivers narrower than the width are not written, and an island with no part
+    /// that wide is left out and listed in [`Pours::trimmed`]. The stored fill is unchanged.
+    /// A trim that separates a pad, via or track from contacts it was connected to through its
+    /// net's pours on any layer, so the files would leave it unconnected, is refused naming the
+    /// first such contact and its location: the same contacts DRC reports as
+    /// `fabrication_trim_disconnects`.
     pub(super) fn new(view: BoardView<'_>, frame: Frame, name: impl Fn(Uuid, Uuid) -> String) -> Result<Self, String> {
         if view.zones().is_empty() {
             return Ok(Self::default());
@@ -240,7 +274,11 @@ impl Pours {
         }
         let cut_outs = cut_outs(view)?;
         let mut pours = Self::default();
+        // The pieces written for each island of each zone; `None` when written as stored.
+        let mut trimmed: Vec<Vec<Option<Vec<Regions>>>> = Vec::with_capacity(fill.zones.len());
         for zone in &fill.zones {
+            let mut zone_trimmed = Vec::with_capacity(zone.islands.len());
+            let width_nm = view.zones().iter().find(|authored| authored.id == zone.id).map_or(0, |authored| authored.options.min_width_nm);
             let refuse = |refusal: PourRefusal| {
                 format!(
                     "Cannot write the {} (zone {}) to Gerber at {} in board coordinates: {} No fabrication files were generated.",
@@ -251,21 +289,58 @@ impl Pours {
                 )
             };
             for island in &zone.islands {
-                if !cut_outs.is_empty() {
-                    let at = |region: &Regions| board_point(middle(region));
-                    let inside = island
-                        .region
-                        .boolean(&cut_outs, Operation::Intersection)
-                        .map_err(|error| refuse(PourRefusal { reason: error.to_string(), at: at(&island.region) }))?;
-                    if !inside.is_empty() {
-                        return Err(refuse(PourRefusal {
-                            reason: "Its fill reaches a board cut-out or comes closer to it than the edge clearance.".into(),
-                            at: at(&inside),
-                        }));
-                    }
+                let at = |region: &Regions| board_point(middle(region));
+                let written =
+                    fabrication_copper(&island.region, width_nm).map_err(|reason| refuse(PourRefusal { reason, at: at(&island.region) }))?;
+                if written.is_empty() {
+                    let at = at(&island.region);
+                    let area = island.region.area().map_err(|error| refuse(PourRefusal { reason: error.to_string(), at }))?.value_nm2;
+                    let message = format!(
+                        "Fabrication output leaves out an island of the {} (zone {}) at {} in board coordinates: no part of it is {} mm wide, the zone's minimum width. The editor still shows it.",
+                        name(zone.net, zone.layer),
+                        zone.id,
+                        PourRefusal { reason: String::new(), at }.location(),
+                        super::mm(width_nm, 4)
+                    );
+                    pours.trimmed.push(TrimmedIsland { zone: zone.id, net: zone.net, layer: zone.layer, at, area_nm2: area.round() as u64, message });
                 }
-                let contours = island_contours(&island.region, frame, &mut pours.stats).map_err(refuse)?;
-                pours.layers.entry(zone.layer).or_default().push(Pour { net: zone.net, contours });
+                for piece in written.iter() {
+                    if !cut_outs.is_empty() {
+                        let inside = piece
+                            .boolean(&cut_outs, Operation::Intersection)
+                            .map_err(|error| refuse(PourRefusal { reason: error.to_string(), at: at(piece) }))?;
+                        if !inside.is_empty() {
+                            return Err(refuse(PourRefusal {
+                                reason: "Its fill reaches a board cut-out or comes closer to it than the edge clearance.".into(),
+                                at: at(&inside),
+                            }));
+                        }
+                    }
+                    let contours = island_contours(piece, frame, &mut pours.stats).map_err(refuse)?;
+                    pours.layers.entry(zone.layer).or_default().push(Pour { net: zone.net, contours });
+                }
+                zone_trimmed.push(match written {
+                    std::borrow::Cow::Owned(pieces) => Some(pieces),
+                    std::borrow::Cow::Borrowed(_) => None,
+                });
+            }
+            trimmed.push(zone_trimmed);
+        }
+        if trimmed.iter().flatten().any(Option::is_some) {
+            // The contacts' physical roots, as the design check groups them.
+            let geometry = BoardGeometry::try_with_arcs(view)?;
+            if let Some(first) = trim_disconnects(&fill, &trimmed, &geometry)?.first() {
+                let zone = &fill.zones[first.zone];
+                let width_nm = view.zones().iter().find(|authored| authored.id == zone.id).map_or(0, |authored| authored.options.min_width_nm);
+                return Err(format!(
+                    "Cannot write the {} (zone {}) to Gerber at {} in board coordinates: Trimming it to its minimum width of {} mm cuts the copper joining {} {} to the rest of its net's pours, so the files would leave it unconnected. Lower the zone's minimum width or widen the copper there. No fabrication files were generated.",
+                    name(zone.net, zone.layer),
+                    zone.id,
+                    super::board_location(first.at),
+                    super::mm(width_nm, 4),
+                    first.kind,
+                    first.name
+                ));
             }
         }
         Ok(pours)

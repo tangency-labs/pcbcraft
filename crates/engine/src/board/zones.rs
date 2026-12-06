@@ -69,6 +69,16 @@ pub struct Options {
     /// Remove filled islands that touch no pad, via or track of the zone's net.
     #[serde(default)]
     pub remove_unconnected_islands: bool,
+    /// Minimum copper width of the fabricated fill in nanometres; 0 (the default, omitted when
+    /// saved) keeps every feature. When set, fabrication export and DRC's export check trim
+    /// necks, slivers and spikes narrower than this width, and islands with no part at least
+    /// this wide; the stored fill and the editor keep them.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub min_width_nm: i64,
+}
+/// Serde omits a disabled minimum width, so boards that do not use it keep their bytes.
+fn is_zero(value: &i64) -> bool {
+    *value == 0
 }
 /// Omission inherits board clearance; explicit stored null is refused.
 fn clearance<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<i64>, D::Error> {
@@ -84,6 +94,7 @@ impl Default for Options {
             connection: Connection::Thermal,
             min_island_area_nm2: 0,
             remove_unconnected_islands: false,
+            min_width_nm: 0,
         }
     }
 }
@@ -96,10 +107,50 @@ impl Options {
             || !dimension(self.thermal_gap_nm)
             || !dimension(self.spoke_width_nm)
             || self.min_island_area_nm2 > MAX_ISLAND_AREA_NM2
+            || (self.min_width_nm != 0 && !dimension(self.min_width_nm))
         {
-            return Err("Zone settings need priority 0–1000, dimensions 10000–10000000 nm, and island area at most 1 m².".into());
+            return Err(
+                "Zone settings need priority 0–1000, dimensions 10000–10000000 nm, a minimum width of 0 or 10000–10000000 nm, and island area at most 1 m²."
+                    .into(),
+            );
         }
         Ok(())
+    }
+
+    /// Non-blocking advice about valid settings that probably do not do what the user wants.
+    /// A thermal zone whose minimum width exceeds its default spoke width can lose the spokes
+    /// that use that default to the width trim at fabrication export, leaving those thermal pads
+    /// unconnected on the board. Pad and footprint spoke-width overrides are not consulted, and
+    /// an island the trim retries at a smaller radius can keep a spoke up to 6 µm narrower than
+    /// the width. Valid settings are still accepted and filled as authored; an empty list means
+    /// nothing to report.
+    pub fn warnings(&self) -> Vec<SettingWarning> {
+        let mut found = Vec::new();
+        if self.connection == Connection::Thermal && self.min_width_nm > self.spoke_width_nm {
+            found.push(SettingWarning::MinWidthExceedsSpokeWidth);
+        }
+        found
+    }
+}
+
+/// A stable reason code for a zone setting that is valid but probably unintended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingWarning {
+    /// The minimum width is larger than the zone's default thermal spoke width, so fabrication
+    /// export can remove the spokes that use it; a wider pad or footprint override keeps its
+    /// spokes.
+    MinWidthExceedsSpokeWidth,
+}
+
+impl SettingWarning {
+    /// A short, human-readable explanation shown beside the setting and in fill inspection.
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::MinWidthExceedsSpokeWidth => {
+                "Minimum width is larger than the zone's spoke width, so fabrication export can remove thermal spokes that no wider pad or footprint override covers."
+            }
+        }
     }
 }
 
@@ -633,7 +684,7 @@ impl Session {
 /// Shared command schema for complete settings; runtime validation enforces the same bounds.
 pub(crate) fn options_schema() -> Value {
     let dimension = json!({"type":"integer","minimum":super::track::MIN_WIDTH_NM,"maximum":super::track::MAX_WIDTH_NM});
-    json!({"type":"object","additionalProperties":false,"required":["priority","thermal_gap_nm","spoke_width_nm","connection","min_island_area_nm2"],"properties":{"priority":{"type":"integer","minimum":0,"maximum":1000},"clearance_nm":dimension,"thermal_gap_nm":dimension,"spoke_width_nm":dimension,"connection":{"enum":["thermal","solid","none"]},"min_island_area_nm2":{"type":"integer","minimum":0,"maximum":MAX_ISLAND_AREA_NM2},"remove_unconnected_islands":{"type":"boolean"}}})
+    json!({"type":"object","additionalProperties":false,"required":["priority","thermal_gap_nm","spoke_width_nm","connection","min_island_area_nm2"],"properties":{"priority":{"type":"integer","minimum":0,"maximum":1000},"clearance_nm":dimension,"thermal_gap_nm":dimension,"spoke_width_nm":dimension,"connection":{"enum":["thermal","solid","none"]},"min_island_area_nm2":{"type":"integer","minimum":0,"maximum":MAX_ISLAND_AREA_NM2},"remove_unconnected_islands":{"type":"boolean"},"min_width_nm":{"anyOf":[{"const":0},dimension]}}})
 }
 
 #[cfg(test)]

@@ -53,6 +53,10 @@ pub enum Kind {
     ZoneFillUnavailable,
     /// Retained zone fill that fabrication export cannot write as Gerber regions.
     ZoneFabrication,
+    /// A pad, via or track the editor connects through a zone island that fabrication's
+    /// minimum-width trim cuts off from the island's other contacts, so the fabricated copper
+    /// leaves it unconnected and export refuses the zone.
+    FabricationTrimDisconnects,
     /// Applicable hard requirements contradict, so the affected checking result is incomplete.
     NetClassConflict,
     /// Saved via intent no longer resolves to one active net on this board.
@@ -331,6 +335,7 @@ impl BoardView<'_> {
                 ProblemKind::Clearance => Kind::Clearance,
                 ProblemKind::BoardEdge => Kind::EdgeClearance,
                 ProblemKind::Fabrication => Kind::ZoneFabrication,
+                ProblemKind::FabricationTrimDisconnects => Kind::FabricationTrimDisconnects,
             };
             let mut items = vec![problem.zone.to_string()];
             items.extend(problem.items);

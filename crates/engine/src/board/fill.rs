@@ -58,6 +58,10 @@ pub enum ProblemKind {
     /// Retained fill that fabrication export cannot write as Gerber regions, such as edges
     /// closer than the §4.14.2 processing tolerance allows; located at the offending feature.
     Fabrication,
+    /// A pad, via or track the editor connects through a zone island that the zone's minimum
+    /// width trim separates from the island's other contacts in the fabricated copper; located
+    /// at the contact, which the problem's items name.
+    FabricationTrimDisconnects,
 }
 
 /// An explicit zone problem; unavailable copper is never an empty successful fill.
@@ -86,6 +90,9 @@ pub enum RemovalReason {
     MinimumArea,
     /// Touches no pad, via or track of the zone's net.
     Unconnected,
+    /// No part of the island is as wide as the zone's minimum width. Only fabrication output
+    /// trims to that width, so a stored fill never reports this reason.
+    MinimumWidth,
 }
 
 /// One island a zone policy removed, reported so the removal can be reviewed.
@@ -371,6 +378,9 @@ fn zone_fill(
     let material = cuts.subtract_zone_clearances(base, canceled).map_err(|err| format!("subtract clearances: {err}"))?;
     let mut result =
         ZoneFill { id: zone.id, net: zone.net, layer: zone.layer, islands: Vec::new(), dropped: 0, removed: Vec::new(), clearance_nm: clearance };
+    // The zone's minimum width is not applied here: interactive refill keeps the fill as
+    // computed, and fabrication output and its design-check preflight trim each island with
+    // [`open_to_width`] on the geometry they write or check.
     for island in material.islands() {
         check_cancel(canceled)?;
         let mut contacts = Vec::new();
@@ -409,6 +419,102 @@ fn zone_fill(
         }
     }
     Ok(result)
+}
+
+/// How much smaller each retry of a degenerate opening in [`open_to_width`] makes the radius.
+const OPENING_RETRY_STEP_NM: i64 = 1_000;
+/// How many smaller radii [`open_to_width`] tries before reporting the kernel's refusal.
+const OPENING_RETRIES: i64 = 3;
+
+/// Remove every part of the fill narrower than `width_nm` by a morphological opening of each
+/// island: erode by half the width, dilate the remainder back by the same distance, and clip
+/// the result to the island so no copper moves toward an obstacle. Necks, slivers and spikes
+/// narrower than the width disappear, and convex corners become arcs of half the width; wider
+/// copper and concave corners are unchanged. A neck's removal can split an island in two.
+/// Islands with no part that wide vanish and are returned as removed, with their area and
+/// bounds before the opening. A width of 0 returns the islands unchanged.
+///
+/// Copper exactly `width_nm` wide, such as a thermal spoke as wide as the setting, is kept; at
+/// an odd `width_nm`, copper 1 nm narrower is kept too, so the eroded core is at least 2 nm.
+/// Eroding such a feature leaves a core only nanometres wide, which the planar kernel can
+/// refuse to build; when it refuses an island's opening, that island is opened again with a
+/// radius [`OPENING_RETRY_STEP_NM`] smaller, up to [`OPENING_RETRIES`] times. A retried island
+/// therefore also keeps copper up to twice the reduction narrower than the width.
+///
+/// The stored fill is never opened: fabrication export and the design check's export preflight
+/// call this on each retained island, so both see the same trimmed copper.
+///
+/// # Errors
+/// Returns cancellation, or the kernel's refusal when every retry of an island also fails; no
+/// partially opened material is returned.
+fn open_to_width(material: &Regions, width_nm: i64, canceled: Option<&AtomicBool>) -> Result<(Vec<Regions>, Vec<RemovedIsland>), String> {
+    if width_nm == 0 {
+        return Ok((material.islands().collect(), Vec::new()));
+    }
+    // The largest whole-nanometre radius that leaves a feature exactly `width_nm` wide a core
+    // at least 2 nm wide: the kernel drops a 1 nm core without an error, which would remove an
+    // exact-width island at an odd width. At an odd width, copper 1 nm narrower is kept too.
+    let radius = ((width_nm - 2) / 2).max(0);
+    let mut kept = Vec::new();
+    let mut removed = Vec::new();
+    for island in material.islands() {
+        let mut attempt = 0;
+        let opened = loop {
+            match open_island(&island, radius - attempt * OPENING_RETRY_STEP_NM, canceled) {
+                Ok(opened) => break opened,
+                Err(error) if error.retry && attempt < OPENING_RETRIES => attempt += 1,
+                Err(error) => return Err(error.message),
+            }
+        };
+        if opened.is_empty() {
+            let area_nm2 = island.area().map_err(|e| e.to_string())?.value_nm2;
+            let bounds_nm = island.bounds_nm().ok_or("Removed island has no bounds.")?;
+            removed.push(RemovedIsland { reason: RemovalReason::MinimumWidth, area_nm2, bounds_nm });
+        } else {
+            kept.extend(opened.islands());
+        }
+    }
+    Ok((kept, removed))
+}
+
+/// The copper fabrication output writes for one retained island of a zone whose minimum width
+/// is `width_nm`: the island itself, borrowed, when the width is 0; otherwise the pieces of its
+/// opening by [`open_to_width`], which may be several (a cut neck) or none (an island with no
+/// part that wide). Export and the design check's export preflight both call this, so they
+/// check and write the same copper; the stored fill and the editor keep the untrimmed island.
+///
+/// # Errors
+/// Returns the offset kernel's refusal; no partially trimmed copper is returned.
+pub(crate) fn fabrication_copper(island: &Regions, width_nm: i64) -> Result<std::borrow::Cow<'_, [Regions]>, String> {
+    if width_nm == 0 {
+        return Ok(std::borrow::Cow::Borrowed(std::slice::from_ref(island)));
+    }
+    let (pieces, _) = open_to_width(island, width_nm, None).map_err(|error| format!("Could not trim zone copper to its minimum width: {error}"))?;
+    Ok(std::borrow::Cow::Owned(pieces))
+}
+
+/// Why [`open_island`] failed: cancellation is never retried, a kernel refusal may be.
+struct OpeningError {
+    message: String,
+    retry: bool,
+}
+
+/// Open one island at `radius`: erode, dilate the core back and clip it to the island. An
+/// empty result means no part of the island survives.
+///
+/// # Errors
+/// Returns cancellation, or a kernel refusal marked as retryable.
+fn open_island(island: &Regions, radius: i64, canceled: Option<&AtomicBool>) -> Result<Regions, OpeningError> {
+    let cancel = |message: String| OpeningError { message, retry: false };
+    let kernel = |message: String| OpeningError { message, retry: true };
+    check_cancel(canceled).map_err(cancel)?;
+    let core = island.offset_line_arc(-radius).map_err(|e| kernel(e.to_string()))?;
+    if core.is_empty() {
+        return Ok(core);
+    }
+    check_cancel(canceled).map_err(cancel)?;
+    let grown = core.offset_line_arc(radius).map_err(|e| kernel(e.to_string()))?;
+    clip(&grown, island, Operation::Intersection).map_err(kernel)
 }
 
 /// Compute from one immutable snapshot. The scheduled job calls this outside the UI thread;
@@ -574,9 +680,10 @@ fn tighter_zone_violation(a: &Regions, b: &Regions, clearance_nm: i64) -> Result
 
 /// Keep analytic findings and the corresponding physical connectivity in one captured result.
 /// A failed fill yields an unavailable-zone finding and no conductive fallback material. Each
-/// retained island also goes through fabrication's Gerber contour conversion in the placement
-/// origin's frame; an island export would refuse becomes a [`ProblemKind::Fabrication`]
-/// finding at the offending feature or the centre of the island's bounds.
+/// retained island, trimmed to its zone's minimum width as export trims it, also goes through
+/// fabrication's Gerber contour conversion in the placement origin's frame; copper export would
+/// refuse becomes a [`ProblemKind::Fabrication`] finding at the offending feature or the centre
+/// of the piece's bounds.
 pub(super) fn diagnostics_with_fill(view: BoardView<'_>, geometry: &BoardGeometry, rules: super::rules::Values) -> (Option<Arc<Fill>>, Vec<Problem>) {
     if view.zones().is_empty() {
         return (view.filled_zones().and_then(Result::ok), Vec::new());
@@ -592,91 +699,456 @@ pub(super) fn diagnostics_with_fill(view: BoardView<'_>, geometry: &BoardGeometr
 
 /// Check the fill already captured by the caller. This never reads, claims or populates a
 /// live fill slot, and it keeps a diagnostic failure distinct from absent conductive copper.
-pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry, rules: super::rules::Values, fill: &Fill) -> Vec<Problem> {
-    let inspect = || -> Result<Vec<Problem>, String> {
-        let mut problems = fill.problems.clone();
-        // A successful, source-matched pour has already applied the authoring clearance
-        // and edge inset, including the numerical reserve. Repeat the geometric checks only
-        // where a request asks for more than the corresponding cuts guaranteed.
-        let authored_rules = view.effective_rules().values;
-        let objects = if rules.clearance_nm > authored_rules.clearance_nm { obstacles(view, geometry)? } else { Vec::new() };
-        let inset = (rules.edge_clearance_nm > authored_rules.edge_clearance_nm)
-            .then(|| board_region(view)?.offset(-rules.edge_clearance_nm).map_err(|e| e.to_string()))
-            .transpose()?;
+/// Runs [`FillCheck`] to completion in one call.
+pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry, rules: super::rules::Values, fill: &Arc<Fill>) -> Vec<Problem> {
+    let mut check = FillCheck::new(view, geometry, rules, fill.clone());
+    while !check.step(view, geometry, usize::MAX) {}
+    check.finish(view)
+}
+
+/// Zone diagnostics of one captured fill, resumable between islands so a design check can
+/// yield, and be dropped, between the minimum-width trims of fabrication's export check.
+///
+/// [`FillCheck::new`] runs the geometric checks at once; each [`FillCheck::step`] then runs
+/// the export check on islands in zone order, and a final unit checks that the trimmed copper
+/// keeps every contact connected ([`trim_disconnects`]). The check owns its fill, trimmed
+/// pieces and findings only: dropping it before [`FillCheck::finish`] discards them and
+/// changes nothing else. The first error ends the check, and `finish` then reports the zones
+/// unavailable instead of a partial set of findings, as the complete check always did.
+pub(super) struct FillCheck {
+    fill: Arc<Fill>,
+    problems: Vec<Problem>,
+    failure: Option<String>,
+    /// Zone and island index of every retained island, in check order.
+    units: Vec<(usize, usize)>,
+    /// The pieces export writes for each island of each zone; `None` when written as stored.
+    trimmed: Vec<Vec<Option<Vec<Regions>>>>,
+    next: usize,
+    frame: super::origin::Frame,
+}
+
+impl FillCheck {
+    /// Run the geometric zone checks of `fill` against `rules` and queue its islands for the
+    /// export check. A kernel refusal is kept and reported by [`FillCheck::finish`].
+    pub(super) fn new(view: BoardView<'_>, geometry: &BoardGeometry, rules: super::rules::Values, fill: Arc<Fill>) -> Self {
+        let units = fill.zones.iter().enumerate().flat_map(|(zone, fill)| (0..fill.islands.len()).map(move |island| (zone, island))).collect();
+        let trimmed = fill.zones.iter().map(|zone| vec![None; zone.islands.len()]).collect();
         // Fabrication writes pours in the placement origin's frame unless an output setup names
         // another origin; rounding to the file's 1 nm grid differs between frames only at
         // half-nanometre ties.
         let frame = view.placement_origin().map_or(super::origin::Frame::BOARD_ZERO, |origin| origin.frame());
-        for (index, zone) in fill.zones.iter().enumerate() {
-            let authored = view.zones().iter().find(|z| z.id == zone.id).ok_or("Missing authored fill zone")?;
-            for island in &zone.islands {
-                if let Some(inset) = &inset
-                    && !clip(&island.region, inset, Operation::Difference)?.is_empty()
-                {
-                    problems.push(Problem {
-                        kind: ProblemKind::BoardEdge,
-                        zone: zone.id,
-                        message: "Filled copper violates the board-edge clearance.".into(),
-                        at: authored.points[0],
-                        items: Vec::new(),
-                    });
-                }
-                // Check in the same deterministic priority order used to build the cuts.
-                // Expanding the earlier plane also avoids offsetting a more complex low-priority
-                // island that was already carved around that plane.
-                for other in fill.zones.iter().skip(index + 1).filter(|other| other.net != zone.net && other.layer == zone.layer) {
-                    let guaranteed = zone.clearance_nm.max(other.clearance_nm);
-                    if rules.clearance_nm <= guaranteed - CLEARANCE_RESERVE_NM {
-                        continue;
+        let (problems, failure) = match geometric_problems(view, geometry, rules, &fill) {
+            Ok(problems) => (problems, None),
+            Err(message) => (Vec::new(), Some(message)),
+        };
+        Self { fill, problems, failure, units, trimmed, next: 0, frame }
+    }
+
+    /// The number of units the export check visits: every island, then the connection check.
+    pub(super) fn units(&self) -> usize {
+        self.units.len() + 1
+    }
+
+    /// The number of units already checked.
+    pub(super) fn completed(&self) -> usize {
+        self.next
+    }
+
+    /// The captured fill these diagnostics describe.
+    pub(super) fn fill(&self) -> &Arc<Fill> {
+        &self.fill
+    }
+
+    /// Export-check up to `budget` units, stopping early after an island whose zone has a
+    /// minimum width, because that trim is the expensive, indivisible unit, and before the
+    /// final connection check. Returns true once every unit is done or one failed; a zero
+    /// budget does no work.
+    pub(super) fn step(&mut self, view: BoardView<'_>, geometry: &BoardGeometry, budget: usize) -> bool {
+        let mut checked = 0;
+        // A trimmed island ends the call, so the connection check, the next unit, also starts a
+        // call of its own after the final island.
+        let mut yielded = false;
+        while self.failure.is_none() && self.next < self.units.len() && checked < budget {
+            let (zone, island) = self.units[self.next];
+            self.next += 1;
+            checked += 1;
+            match fabrication_island(view, &self.fill, zone, island, self.frame) {
+                Ok((problems, pieces)) => {
+                    self.problems.extend(problems);
+                    let trimmed = pieces.is_some();
+                    self.trimmed[zone][island] = pieces;
+                    if trimmed {
+                        yielded = true;
+                        break;
                     }
-                    for foreign in &other.islands {
-                        if tighter_zone_violation(&island.region, &foreign.region, rules.clearance_nm)? {
-                            problems.push(Problem {
-                                kind: ProblemKind::Clearance,
-                                zone: zone.id,
-                                message: "Filled copper violates another zone's clearance.".into(),
-                                at: authored.points[0],
-                                items: vec![other.id.to_string()],
-                            });
-                        }
-                    }
                 }
-                // Check the same island conversion export uses in this frame.
-                if let Err(refusal) = super::fabrication::check_pour_island(&island.region, frame) {
-                    problems.push(Problem {
-                        kind: ProblemKind::Fabrication,
-                        zone: zone.id,
-                        message: format!(
-                            "Filled copper cannot be written to Gerber at {}: {} Fabrication export refuses this zone until the copper nearby changes.",
-                            refusal.location(),
-                            refusal.reason
-                        ),
-                        at: refusal.at,
-                        items: Vec::new(),
-                    });
+                Err(message) => self.failure = Some(message),
+            }
+        }
+        if !yielded && self.failure.is_none() && self.next == self.units.len() && checked < budget {
+            self.next += 1;
+            match disconnect_problems(view, geometry, &self.fill, &self.trimmed) {
+                Ok(problems) => self.problems.extend(problems),
+                Err(message) => self.failure = Some(message),
+            }
+        }
+        self.failure.is_some() || self.next > self.units.len()
+    }
+
+    /// The findings, or a single unavailable-zone finding if any check failed.
+    pub(super) fn finish(self, view: BoardView<'_>) -> Vec<Problem> {
+        match self.failure {
+            Some(message) => unavailable(view, message),
+            None => self.problems,
+        }
+    }
+}
+
+/// The fill's own problems plus the board-edge and clearance checks that a stricter request
+/// needs beyond what the pour's cuts guaranteed.
+///
+/// # Errors
+/// Returns a kernel refusal or a fill zone with no authored zone.
+fn geometric_problems(view: BoardView<'_>, geometry: &BoardGeometry, rules: super::rules::Values, fill: &Fill) -> Result<Vec<Problem>, String> {
+    let mut problems = fill.problems.clone();
+    // A successful, source-matched pour has already applied the authoring clearance
+    // and edge inset, including the numerical reserve. Repeat the geometric checks only
+    // where a request asks for more than the corresponding cuts guaranteed.
+    let authored_rules = view.effective_rules().values;
+    let objects = if rules.clearance_nm > authored_rules.clearance_nm { obstacles(view, geometry)? } else { Vec::new() };
+    let inset = (rules.edge_clearance_nm > authored_rules.edge_clearance_nm)
+        .then(|| board_region(view)?.offset(-rules.edge_clearance_nm).map_err(|e| e.to_string()))
+        .transpose()?;
+    for (index, zone) in fill.zones.iter().enumerate() {
+        let authored = view.zones().iter().find(|z| z.id == zone.id).ok_or("Missing authored fill zone")?;
+        for island in &zone.islands {
+            if let Some(inset) = &inset
+                && !clip(&island.region, inset, Operation::Difference)?.is_empty()
+            {
+                problems.push(Problem {
+                    kind: ProblemKind::BoardEdge,
+                    zone: zone.id,
+                    message: "Filled copper violates the board-edge clearance.".into(),
+                    at: authored.points[0],
+                    items: Vec::new(),
+                });
+            }
+            // Check in the same deterministic priority order used to build the cuts.
+            // Expanding the earlier plane also avoids offsetting a more complex low-priority
+            // island that was already carved around that plane.
+            for other in fill.zones.iter().skip(index + 1).filter(|other| other.net != zone.net && other.layer == zone.layer) {
+                let guaranteed = zone.clearance_nm.max(other.clearance_nm);
+                if rules.clearance_nm <= guaranteed - CLEARANCE_RESERVE_NM {
+                    continue;
                 }
-                let bounds = island.region.bounds_nm().ok_or("Retained island has no bounds.")?;
-                for other in objects.iter().filter(|o| o.net != Some(zone.net) && o.object.layers.contains(&zone.layer)) {
-                    let guaranteed = other.clearance_nm.max(zone.clearance_nm - CLEARANCE_RESERVE_NM);
-                    if rules.clearance_nm > guaranteed
-                        && near(bounds, other.object.contour.bounds(), rules.clearance_nm as f64 + cuts::BOUND_RESERVE_NM)
-                        && intersects_copper(&island.region, &other.object.contour, rules.clearance_nm)
-                            .map_err(|e| format!("Could not check clearance to {}: {e}", other.object.name))?
-                    {
+                for foreign in &other.islands {
+                    if tighter_zone_violation(&island.region, &foreign.region, rules.clearance_nm)? {
                         problems.push(Problem {
                             kind: ProblemKind::Clearance,
                             zone: zone.id,
-                            message: "Filled copper violates another net's clearance.".into(),
-                            at: other.object.at,
-                            items: vec![other.object.name.clone()],
+                            message: "Filled copper violates another zone's clearance.".into(),
+                            at: authored.points[0],
+                            items: vec![other.id.to_string()],
                         });
                     }
                 }
             }
+            let bounds = island.region.bounds_nm().ok_or("Retained island has no bounds.")?;
+            for other in objects.iter().filter(|o| o.net != Some(zone.net) && o.object.layers.contains(&zone.layer)) {
+                let guaranteed = other.clearance_nm.max(zone.clearance_nm - CLEARANCE_RESERVE_NM);
+                if rules.clearance_nm > guaranteed
+                    && near(bounds, other.object.contour.bounds(), rules.clearance_nm as f64 + cuts::BOUND_RESERVE_NM)
+                    && intersects_copper(&island.region, &other.object.contour, rules.clearance_nm)
+                        .map_err(|e| format!("Could not check clearance to {}: {e}", other.object.name))?
+                {
+                    problems.push(Problem {
+                        kind: ProblemKind::Clearance,
+                        zone: zone.id,
+                        message: "Filled copper violates another net's clearance.".into(),
+                        at: other.object.at,
+                        items: vec![other.object.name.clone()],
+                    });
+                }
+            }
         }
-        Ok(problems)
+    }
+    Ok(problems)
+}
+
+/// Fabrication's export check of one island: the copper export writes for it, trimmed to the
+/// zone's minimum width, must pass the Gerber island conversion in `frame`. Returns the
+/// findings and, when the zone has a minimum width, the trimmed pieces.
+///
+/// # Errors
+/// Returns a kernel refusal, an island index outside `fill`, or a zone with no authored zone.
+fn fabrication_island(
+    view: BoardView<'_>,
+    fill: &Fill,
+    zone_index: usize,
+    island_index: usize,
+    frame: super::origin::Frame,
+) -> Result<(Vec<Problem>, Option<Vec<Regions>>), String> {
+    let zone = fill.zones.get(zone_index).ok_or("Missing fill zone")?;
+    let island = zone.islands.get(island_index).ok_or("Missing fill island")?;
+    let authored = view.zones().iter().find(|z| z.id == zone.id).ok_or("Missing authored fill zone")?;
+    // Check the same copper and conversion export uses in this frame: the island trimmed to
+    // the zone's minimum width, if it has one.
+    let written = fabrication_copper(&island.region, authored.options.min_width_nm)?;
+    let problems = written
+        .iter()
+        .filter_map(|piece| super::fabrication::check_pour_island(piece, frame).err())
+        .map(|refusal| Problem {
+            kind: ProblemKind::Fabrication,
+            zone: zone.id,
+            message: format!(
+                "Filled copper cannot be written to Gerber at {}: {} Fabrication export refuses this zone until the copper nearby changes.",
+                refusal.location(),
+                refusal.reason
+            ),
+            at: refusal.at,
+            items: Vec::new(),
+        })
+        .collect();
+    let pieces = match written {
+        std::borrow::Cow::Owned(pieces) => Some(pieces),
+        std::borrow::Cow::Borrowed(_) => None,
     };
-    inspect().unwrap_or_else(|message| unavailable(view, message))
+    Ok((problems, pieces))
+}
+
+/// One [`ProblemKind::FabricationTrimDisconnects`] finding for each contact
+/// [`trim_disconnects`] reports, naming the zone's layer and minimum width.
+///
+/// # Errors
+/// Returns the errors of [`trim_disconnects`].
+fn disconnect_problems(
+    view: BoardView<'_>,
+    geometry: &BoardGeometry,
+    fill: &Fill,
+    trimmed: &[Vec<Option<Vec<Regions>>>],
+) -> Result<Vec<Problem>, String> {
+    let lost = trim_disconnects(fill, trimmed, geometry)?;
+    if lost.is_empty() {
+        return Ok(Vec::new());
+    }
+    let layers = view.layers();
+    lost.into_iter()
+        .map(|contact| {
+            let zone = fill.zones.get(contact.zone).ok_or("Missing fill zone")?;
+            let width_nm = view.zones().iter().find(|z| z.id == zone.id).map_or(0, |z| z.options.min_width_nm);
+            let layer = layers.iter().find(|layer| layer.id == zone.layer).map_or_else(|| zone.layer.to_string(), |layer| layer.name.clone());
+            Ok(Problem {
+                kind: ProblemKind::FabricationTrimDisconnects,
+                zone: zone.id,
+                message: format!(
+                    "Trimming the zone on {layer} to its minimum width of {} mm cuts the copper joining {} {} at {} to the rest of its net's pours, so the fabricated copper leaves it unconnected. Fabrication export refuses this zone until the width or the copper changes.",
+                    super::fabrication::mm(width_nm, 4),
+                    contact.kind,
+                    contact.name,
+                    super::fabrication::board_location(contact.at),
+                ),
+                at: contact.at,
+                items: vec![contact.name],
+            })
+        })
+        .collect()
+}
+
+/// A contact of a zone net's pours that the fabrication trim separates from contacts it was
+/// connected to: copper the editor counts as connected through the pours but the files do not.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct TrimDisconnect {
+    /// Index in the fill's zones of the zone to blame: the first trimmed zone whose island
+    /// touches the contact, or else the first trimmed zone whose pour joined the contact's
+    /// group before the trim, such as a contactless pour bridging two others.
+    pub(super) zone: usize,
+    /// The contact's copper address, as design-check findings name it: a pad's
+    /// `footprint:number`, or a via's or track's UUID.
+    pub(super) name: String,
+    /// `pad`, `via`, `track` or `copper object`.
+    pub(super) kind: &'static str,
+    /// The contact's reference point in board nanometres.
+    pub(super) at: Point,
+}
+
+/// The connected copper a contact belongs to without any pour: its logical island in
+/// `geometry.members`, which joins routed copper and direct pad contact but not approved
+/// cross-net ties, or the contact alone when no member group lists it.
+type ContactRoot = (bool, usize);
+
+/// The contacts the fabrication trim disconnects, decided per net over the pours of every
+/// zone of that net on every layer together. `trimmed[zone][island]` holds the pieces export
+/// writes for that island, or `None` when it writes the island as stored.
+///
+/// For each net with a trimmed island, the contacts' logical islands from `geometry` (so
+/// tracks, vias, through-hole pads and direct pad contact keep their joins, across layers)
+/// are grouped with the pours twice: once with the stored islands, once with the written
+/// pieces. Each pour joins every contact of its island that touches it, and pours of
+/// different zones on one layer join where they overlap, as the fill's connectivity does. A
+/// contact is reported when it leaves the largest part (the first contact's, on a tie) of the
+/// group it was in before the trim, so a split already in the stored fill is not reported.
+/// Results are in zone, island and contact order.
+///
+/// # Errors
+/// Returns a kernel refusal from a contact or overlap test, or a contact missing from
+/// `geometry`.
+pub(super) fn trim_disconnects(fill: &Fill, trimmed: &[Vec<Option<Vec<Regions>>>], geometry: &BoardGeometry) -> Result<Vec<TrimDisconnect>, String> {
+    let item = |node: usize| geometry.items.get(node).ok_or_else(|| format!("Zone contact {node} is not in the checked copper."));
+    let mut logical = vec![None; geometry.items.len()];
+    for (group, nodes) in geometry.members.iter().enumerate() {
+        for &node in nodes {
+            if let Some(slot) = logical.get_mut(node) {
+                *slot = Some(group);
+            }
+        }
+    }
+    let root = |node: usize| -> Result<ContactRoot, String> {
+        item(node)?;
+        Ok(logical[node].map_or((false, node), |group| (true, group)))
+    };
+    let is_trimmed = |zone: usize, island: usize| trimmed.get(zone).and_then(|islands| islands.get(island)).is_some_and(Option::is_some);
+    let nets: BTreeSet<Uuid> =
+        fill.zones.iter().enumerate().filter(|(z, zone)| (0..zone.islands.len()).any(|i| is_trimmed(*z, i))).map(|(_, zone)| zone.net).collect();
+    let mut lost = Vec::new();
+    for net in nets {
+        let zones: Vec<usize> = (0..fill.zones.len()).filter(|&z| fill.zones[z].net == net).collect();
+        // Each contact once, with the first trimmed island that touches it, else the first
+        // island; `true` marks a trimmed island.
+        let mut contacts = BTreeMap::<usize, (usize, bool)>::new();
+        let mut order = Vec::new();
+        for pass_trimmed in [true, false] {
+            for &z in &zones {
+                for (i, island) in fill.zones[z].islands.iter().enumerate() {
+                    if is_trimmed(z, i) != pass_trimmed {
+                        continue;
+                    }
+                    for &node in &island.contacts {
+                        if let std::collections::btree_map::Entry::Vacant(entry) = contacts.entry(node) {
+                            entry.insert((z, pass_trimmed));
+                            order.push(node);
+                        }
+                    }
+                }
+            }
+        }
+        let (before, before_pours) = net_groups(fill, &zones, geometry, &root, |_, _| None)?;
+        let (after, _) =
+            net_groups(fill, &zones, geometry, &root, |z, i| trimmed.get(z).and_then(|islands| islands.get(i)).and_then(Option::as_deref))?;
+        // The first trimmed zone whose stored pour is in each group before the trim.
+        let mut trimmed_zone_of = BTreeMap::<usize, usize>::new();
+        for &(z, i, group) in &before_pours {
+            if is_trimmed(z, i) {
+                trimmed_zone_of.entry(group).and_modify(|zone| *zone = (*zone).min(z)).or_insert(z);
+            }
+        }
+        let mut by_before = BTreeMap::<usize, Vec<(usize, usize)>>::new();
+        for &node in &order {
+            let key = root(node)?;
+            by_before.entry(before[&key]).or_default().push((node, after[&key]));
+        }
+        for (group, members) in &by_before {
+            let mut sizes = BTreeMap::<usize, usize>::new();
+            for (_, after_group) in members {
+                *sizes.entry(*after_group).or_default() += 1;
+            }
+            let largest = sizes.values().copied().max().unwrap_or_default();
+            let Some(kept) = members.iter().map(|(_, after_group)| *after_group).find(|after_group| sizes[after_group] == largest) else {
+                continue;
+            };
+            for &(node, _) in members.iter().filter(|(_, after_group)| *after_group != kept) {
+                let object = item(node)?;
+                let (touching, direct) = contacts[&node];
+                lost.push(TrimDisconnect {
+                    zone: if direct { touching } else { trimmed_zone_of.get(group).copied().unwrap_or(touching) },
+                    name: object.name.clone(),
+                    kind: match object.kind {
+                        ObjectKind::Pad => "pad",
+                        ObjectKind::Via => "via",
+                        ObjectKind::Track => "track",
+                        ObjectKind::Other => "copper object",
+                    },
+                    at: object.at,
+                });
+            }
+        }
+    }
+    lost.sort_by_key(|contact| contact.zone);
+    Ok(lost)
+}
+
+/// What [`net_groups`] returns: each contact root's group, and each pour's zone index, island
+/// index and group.
+type NetGroups = (BTreeMap<ContactRoot, usize>, Vec<(usize, usize, usize)>);
+
+/// Group the contacts of `zones` (one net), keyed by `root`, through their pours: each
+/// island, or its pieces when `pieces` returns some, joins the contacts of that island it
+/// touches, and pours of different zones on one layer join where they overlap. Returns each
+/// contact root's group, and each pour's zone, island and group.
+///
+/// # Errors
+/// Returns a kernel refusal, or the error of `root` for a contact missing from `geometry`.
+fn net_groups<'a>(
+    fill: &'a Fill,
+    zones: &[usize],
+    geometry: &BoardGeometry,
+    root: &impl Fn(usize) -> Result<ContactRoot, String>,
+    pieces: impl Fn(usize, usize) -> Option<&'a [Regions]>,
+) -> Result<NetGroups, String> {
+    /// Union-find with path compression; disposable per call.
+    fn find(parent: &mut [usize], i: usize) -> usize {
+        if parent[i] != i {
+            parent[i] = find(parent, parent[i]);
+        }
+        parent[i]
+    }
+    let mut roots = BTreeMap::<ContactRoot, usize>::new();
+    // Pour pieces: zone, island index, island, region and whether it is the stored island.
+    let mut pours = Vec::<(usize, usize, &Island, &Regions, bool)>::new();
+    for &z in zones {
+        for (i, island) in fill.zones[z].islands.iter().enumerate() {
+            for &node in &island.contacts {
+                let next = roots.len();
+                roots.entry(root(node)?).or_insert(next);
+            }
+            match pieces(z, i) {
+                Some(written) => pours.extend(written.iter().map(|piece| (z, i, island, piece, false))),
+                None => pours.push((z, i, island, &island.region, true)),
+            }
+        }
+    }
+    let base = roots.len();
+    let mut parent: Vec<usize> = (0..base + pours.len()).collect();
+    /// Merge the groups of `a` and `b`.
+    fn join(parent: &mut [usize], a: usize, b: usize) {
+        let (a, b) = (find(parent, a), find(parent, b));
+        parent[b] = a;
+    }
+    for (index, (_, _, island, region, stored)) in pours.iter().enumerate() {
+        for &node in &island.contacts {
+            // A stored island touches all of its contacts by construction.
+            if *stored || island_contacts_copper(region, &geometry.items[node])? {
+                join(&mut parent, base + index, roots[&root(node)?]);
+            }
+        }
+    }
+    for i in 0..pours.len() {
+        for j in i + 1..pours.len() {
+            let ((zi, _, _, a, _), (zj, _, _, b, _)) = (&pours[i], &pours[j]);
+            if zi == zj || fill.zones[*zi].layer != fill.zones[*zj].layer {
+                continue;
+            }
+            let (Some(p), Some(q)) = (a.bounds_nm(), b.bounds_nm()) else { continue };
+            if p[0] > q[2] || q[0] > p[2] || p[1] > q[3] || q[1] > p[3] {
+                continue;
+            }
+            if !clip(a, b, Operation::Intersection)?.is_empty() {
+                join(&mut parent, base + i, base + j);
+            }
+        }
+    }
+    let groups = roots.iter().map(|(&root, &index)| (root, find(&mut parent, index))).collect();
+    let pour_groups = (0..pours.len()).map(|index| (pours[index].0, pours[index].1, find(&mut parent, base + index))).collect();
+    Ok((groups, pour_groups))
 }
 
 /// Associate a valid-source calculation failure with authored zone intent, without inventing copper.

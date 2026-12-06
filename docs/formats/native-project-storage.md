@@ -374,6 +374,14 @@ same historical records.
 
 ### Current board records
 
+Boards with a zone that sets a fill
+[minimum width](../pcb/copper-zone-outlines.md#shared-commands) use
+`pcbcraft-board/69` and store `min_width_nm` in that zone's options. Format 69
+also accepts every format 68 record. The field is omitted when the width is 0,
+so boards that do not use it keep their earlier format and bytes. An older
+header that carries the field, a stored 0, and format 69 without a minimum
+width are refused.
+
 Boards with [via protection](../pcb/via-protection.md#storage) use
 `pcbcraft-board/68`. A via record may carry `protection`, and the board may
 carry a top-level `via_protection` default; each is one of `open`,

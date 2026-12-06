@@ -100,6 +100,48 @@ lists every removed island with its reason (`minimum_area` or `unconnected`),
 area and bounds. Retired or ambiguous
 net identities produce no conductive fill and remain explicit findings.
 
+**Minimum width** in zone Properties (`min_width_nm`, 0 by default) is a
+fabrication setting. The editor, connectivity, airwires and fill inspection
+show the fill untrimmed, so refilling stays fast; fabrication export trims it.
+Export shrinks each retained island by half the width, grows it back by the
+same distance and clips it to the island, so copper never moves toward an
+obstacle. Necks, slivers and spikes narrower than the width are not written,
+which also removes the narrow strips and near-folded corners that export would
+otherwise refuse (see below). A removed neck can split an island in two.
+Convex corners of the written copper become arcs of half the width; wider
+copper and inside corners are unchanged. An island with no part that wide is
+left out of the copper files, and the `pcb.export_fabrication` report lists it
+under `trimmed_islands` with its zone, net, layer, location and area, because
+the editor still shows it. The key is omitted when nothing is left out.
+DRC's export preflight (`zone_fabrication`, below) checks the same trimmed
+copper. When a cut neck separates a pad, via or track from copper it was
+connected to through its net's pours, DRC reports it as
+`fabrication_trim_disconnects` at that contact, naming the zone, layer and
+contact, and export refuses the zone with the same contact and location rather
+than write an open circuit. Connectivity is decided over every pour of the net
+on every layer together: tracks, vias and through-hole pads keep their joins, so
+a pad cut off on one layer but still reached through another layer's pour is
+not reported. A split already present in the shown fill is not reported. The
+editor's connectivity and airwires still count the untrimmed island. DRC runs
+this check one island at a time, so stopping a check during the trim takes
+effect after the current island.
+Thermal spokes narrower than the minimum width are not written either, so keep
+the spoke width at least as large.
+Copper exactly as wide as the minimum width is kept; at an odd width in
+nanometres, copper 1 nm narrower is kept too. Where such copper leaves
+the geometry kernel too thin a core to work with, that island is trimmed with a
+radius up to 3 µm smaller, so copper up to 6 µm narrower than the width can
+also stay there. A thermal zone whose minimum width exceeds
+its spoke width is still accepted, but Properties shows a warning beside the
+field and fill inspection lists it under the zone's `warnings` with reason
+`min_width_exceeds_spoke_width`. The warning compares the zone's own spoke
+width; a pad or footprint override wider than the minimum width keeps that
+pad's spokes. It says export can remove the other spokes rather than that it
+will: on an island trimmed with a smaller radius, a spoke up to 6 µm narrower
+than the width can remain. The width is set per zone; fabrication
+settings have no board-wide default. The default of 0 writes the fill exactly
+as shown.
+
 Connectivity and airwires use actual retained islands, so disconnected pieces of
 one zone do not become electrically joined merely by sharing its UUID. DRC uses
 the same analytic material; stricter diagnostic thresholds check that material
@@ -175,7 +217,8 @@ circle. Such an arc that bulges into copper becomes its chord; one that bulges i
 a clearance becomes two lines through the point where its end tangents meet, so the
 written copper never enters the clearance. These lines may lie further from the
 fill, up to the 100 nm limit below.
-Export never changes the fill: a zone that cannot be written within 100 nm of it,
+Export never changes the stored fill. Apart from the minimum-width trim above,
+it writes the fill as computed: a zone that cannot be written within 100 nm of it,
 such as a tiny clearance circle that would become a square, or whose edges come
 within about 2.4 µm of each other without meeting, such as a copper strip that
 narrow between two clearances or a notch whose sides are joined by a short floor,
@@ -184,11 +227,11 @@ refusal names the zone's UUID, net and layer, the rule that failed and a board
 location in millimetres (board coordinates, Y down): the offending feature when
 the check finds one, otherwise the middle of the island's bounds, which need not
 lie on the problem.
-DRC checks Gerber conversion for every retained island in the placement
-origin's frame and reports refusals as `zone_fabrication` findings. An export
+DRC checks Gerber conversion for every retained island, trimmed to its zone's
+minimum width as export trims it, in the placement origin's frame and reports refusals as `zone_fabrication` findings, and a trim that cuts a contact off as `fabrication_trim_disconnects`. An export
 setup that specifies a different origin can shift rounding at half-nanometre
-ties. Changing the zone or moving nearby copper can remove the strip, notch
-or corner that caused the refusal. Processing may move
+ties. Changing the zone, setting a minimum width or moving nearby copper can
+remove the strip, notch or corner that caused the refusal. Processing may move
 each coordinate by 0.5 µm and must still leave 1 µm between edges that do not
 meet (§4.14.2); a coordinate moved by 0.5 µm on both axes travels up to 0.71 µm,
 so two edges need 1 + 2 × 0.71 = 2.41 µm. Only edges that share an end point,
@@ -215,9 +258,10 @@ snapshot and history unchanged.
 
 Options contain `priority`, optional `clearance_nm`, `thermal_gap_nm`,
 `spoke_width_nm`, `connection` (`thermal`, `solid`, `none`),
-`min_island_area_nm2` and optional `remove_unconnected_islands`. Omitted options
-on creation use priority 0, inherited clearance, 0.3 mm gap/spoke width, thermal
-connections, zero minimum area and no unconnected island removal.
+`min_island_area_nm2`, optional `remove_unconnected_islands` and optional
+`min_width_nm` (0, or 10000–10000000 nm). Omitted options on creation use
+priority 0, inherited clearance, 0.3 mm gap/spoke width, thermal connections,
+zero minimum area, no unconnected island removal and no minimum width.
 An omitted `clearance_nm` within a replacement options object restores inherited
 clearance. Explicit stored null is not an alternate encoding.
 
@@ -228,7 +272,9 @@ and returns its pending state. `pcb.inspect_zone_fill` reports pending, ready, u
 unavailable without starting work; it is a query, so a read-only
 [headless session](../automation/headless-mcp.md) can run it. A ready result lists, for each zone, its
 retained island count, `dropped` count and `removed` islands (`reason`,
-`area_nm2`, `bounds_nm` as minimum x, minimum y, maximum x, maximum y). Neither command dirties native files or adds
+`area_nm2`, `bounds_nm` as minimum x, minimum y, maximum x, maximum y). A zone
+whose settings are valid but probably unintended also lists `warnings`, each with
+a stable `reason` and a `message`; the list is omitted when empty. Neither command dirties native files or adds
 a document undo entry.
 
 ### Fill geometry

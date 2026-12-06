@@ -1275,3 +1275,338 @@ fn stricter_zone_clearance_reports_curved_copper_in_native_and_worker_checks() {
     assert!(arc_zone_clearance(report), "{report:#}");
     assert_eq!(json!(job.take_report().unwrap()), *report);
 }
+
+/// A square of side `side` nm with its lower-left corner at (`x`, `y`).
+fn square(x: i64, y: i64, side: i64) -> Regions {
+    rectangle(x, y, side, side)
+}
+
+/// An axis-aligned rectangle with its lower-left corner at (`x`, `y`).
+fn rectangle(x: i64, y: i64, width: i64, height: i64) -> Regions {
+    Regions::polygon(&[[x, y], [x + width, y], [x + width, y + height], [x, y + height]]).unwrap()
+}
+
+/// Two 2 mm squares joined by a 1 mm long bridge of the given width, centred on y = 1 mm.
+fn dumbbell(bridge_nm: i64) -> Regions {
+    let pair = square(0, 0, 2_000_000).boolean(&square(3_000_000, 0, 2_000_000), Operation::Union).unwrap();
+    pair.boolean(&rectangle(1_000_000, 1_000_000 - bridge_nm / 2, 3_000_000, bridge_nm), Operation::Union).unwrap()
+}
+
+/// A neck narrower than the minimum width is cut, splitting the island in two; each half keeps
+/// its interior and loses its convex corners and the neck.
+#[test]
+fn minimum_width_cuts_a_neck_narrower_than_the_width() {
+    let (islands, removed) = open_to_width(&dumbbell(50_000), 100_000, None).unwrap();
+    assert!(removed.is_empty());
+    assert_eq!(islands.len(), 2);
+    for island in &islands {
+        assert_eq!(island.contains([2_500_000, 1_000_000]).unwrap(), Some(false));
+        // Each square loses its four convex corners, r²(1 − π/4) each with r = 50 µm. Where the
+        // neck met the square, a disc of radius r still fits and leaves a cap at most
+        // r − √(r² − (w_neck/2)²) ≈ 6.7 µm long; nothing else of the neck remains.
+        let area = island.area().unwrap().value_nm2;
+        let corners = 4. * 50_000f64.powi(2) * (1. - std::f64::consts::FRAC_PI_4);
+        assert!(area > 4e12 - corners && area < 4e12 - corners + 6_700. * 50_000., "{area}");
+        let [x0, _, x1, _] = island.bounds_nm().unwrap();
+        assert!(x1 - x0 < 2_007_000., "{x0}..{x1}");
+    }
+    assert!(islands.iter().any(|island| island.contains([1_000_000, 1_000_000]).unwrap() == Some(true)));
+    assert!(islands.iter().any(|island| island.contains([4_000_000, 1_000_000]).unwrap() == Some(true)));
+}
+
+/// A neck at least as wide as the minimum width stays, and the island stays whole.
+#[test]
+fn minimum_width_keeps_a_neck_wider_than_the_width() {
+    let (islands, removed) = open_to_width(&dumbbell(150_000), 100_000, None).unwrap();
+    assert!(removed.is_empty());
+    let [island] = islands.as_slice() else { panic!("{} islands", islands.len()) };
+    assert_eq!(island.contains([2_500_000, 1_000_000]).unwrap(), Some(true));
+    assert_eq!(island.contains([2_500_000, 1_070_000]).unwrap(), Some(true));
+}
+
+/// Copper exactly as wide as the minimum width survives the opening, as a thermal spoke as
+/// wide as the setting must, for even and odd widths, without a kernel refusal; copper 10 µm
+/// narrower, well beyond the retry tolerance, is still cut.
+#[test]
+fn minimum_width_keeps_a_neck_exactly_as_wide_as_the_width() {
+    for width in [100_000, 100_001] {
+        let (islands, removed) = open_to_width(&dumbbell(width), width, None).unwrap();
+        assert!(removed.is_empty(), "{width}: {removed:?}");
+        let [island] = islands.as_slice() else { panic!("{width}: {} islands", islands.len()) };
+        assert_eq!(island.contains([2_500_000, 1_000_000]).unwrap(), Some(true), "{width}");
+        let (islands, removed) = open_to_width(&dumbbell(width - 10_000), width, None).unwrap();
+        assert!(removed.is_empty(), "{width}: {removed:?}");
+        assert_eq!(islands.len(), 2, "{width}");
+    }
+    // A standalone strip exactly as wide as the width stays at an even and an odd width; one
+    // 2 nm narrower is removed.
+    for width in [100_000, 100_001] {
+        let (islands, removed) = open_to_width(&rectangle(0, 0, 3_000_000, width), width, None).unwrap();
+        assert!(removed.is_empty(), "{width}: {removed:?}");
+        assert_eq!(islands.len(), 1, "{width}");
+        let (islands, removed) = open_to_width(&rectangle(0, 0, 3_000_000, width - 2), width, None).unwrap();
+        assert!(islands.is_empty(), "{width}: a strip 2 nm narrower is removed");
+        assert_eq!(removed.len(), 1, "{width}");
+    }
+}
+
+/// An island with no part as wide as the minimum width is removed and reported with its
+/// original area and bounds; the wide island beside it stays.
+#[test]
+fn minimum_width_drops_an_island_that_vanishes() {
+    let strip = rectangle(3_000_000, 0, 3_000_000, 50_000);
+    let material = square(0, 0, 2_000_000).boolean(&strip, Operation::Union).unwrap();
+    let (islands, removed) = open_to_width(&material, 100_000, None).unwrap();
+    assert_eq!(islands.len(), 1);
+    assert_eq!(islands[0].contains([1_000_000, 1_000_000]).unwrap(), Some(true));
+    let [gone] = removed.as_slice() else { panic!("{removed:?}") };
+    assert_eq!(gone.reason, RemovalReason::MinimumWidth);
+    assert!((gone.area_nm2 - 1.5e11).abs() < 1.0, "{gone:?}");
+    assert_eq!(gone.bounds_nm, [3_000_000., 0., 6_000_000., 50_000.]);
+}
+
+/// A width of 0 returns the islands exactly as filled, so the default changes no fill.
+#[test]
+fn minimum_width_of_zero_changes_nothing() {
+    let material = dumbbell(50_000).boolean(&rectangle(3_000_000, 3_000_000, 3_000_000, 50_000), Operation::Union).unwrap();
+    let (islands, removed) = open_to_width(&material, 0, None).unwrap();
+    assert!(removed.is_empty());
+    assert_eq!(islands, material.islands().collect::<Vec<_>>());
+}
+
+/// A thermal zone whose minimum width exceeds its spoke width loses every spoke at fabrication
+/// export, so its pads would be unconnected on the board; the setting is still accepted, the
+/// stored fill keeps the spokes, and fill inspection warns with a stable reason code. Spokes as
+/// wide as the width give no warning.
+#[test]
+fn minimum_width_above_the_spoke_width_warns_that_spokes_are_removed() {
+    use crate::board::zones::{SET_ZONE, SettingWarning};
+    let narrow = Options { min_width_nm: 400_000, spoke_width_nm: 300_000, ..Options::default() };
+    assert_eq!(narrow.warnings(), [SettingWarning::MinWidthExceedsSpokeWidth]);
+    assert!(Options { min_width_nm: 300_000, ..narrow.clone() }.warnings().is_empty());
+    assert!(Options { connection: Connection::Solid, ..narrow.clone() }.warnings().is_empty());
+    assert!(Options::default().warnings().is_empty());
+
+    let mut s = fixture(Connection::Thermal, 0);
+    let target = view(&s).target;
+    let plain = s.execute(super::REFILL_ZONES, &json!({"board":target.board})).unwrap();
+    assert!(plain["zone_fill"]["result"]["zones"][0].get("warnings").is_none(), "{plain}");
+    let zone = view(&s).zones()[0].clone();
+    s.apply(SET_ZONE, &json!({"zone":zone.id,"options":narrow,"expected_revision":s.revision()})).unwrap();
+    let v = view(&s);
+    let filled = compute(v).unwrap();
+    assert!(v.ratsnest_with_copper(&filled.copper).unwrap().lines.len() < v.ratsnest().unwrap().lines.len(), "the editor's fill keeps its spokes");
+    let report = s.execute(super::REFILL_ZONES, &json!({"board":target.board})).unwrap();
+    let warning = &report["zone_fill"]["result"]["zones"][0]["warnings"][0];
+    assert_eq!(warning["reason"], "min_width_exceeds_spoke_width");
+    assert_eq!(warning["message"], SettingWarning::MinWidthExceedsSpokeWidth.message());
+}
+
+/// A minimum width is stored only when set, in board format 69; a board without one keeps
+/// format 59 and its bytes. Older headers, a stored 0 and an unused format 69 are refused,
+/// and the command refuses a width outside the shared dimension bounds.
+#[test]
+fn minimum_width_storage_round_trips_and_is_refused_in_other_formats() {
+    use crate::persistence::{decode_documents, encode_documents};
+    let mut s = two_islands(false);
+    let plain = encode_documents(s.snapshot().unwrap()).unwrap();
+    let path = crate::persistence::test_board_path(&plain);
+    let plain_board: serde_json::Value = serde_json::from_slice(&plain[&path]).unwrap();
+    assert_eq!(plain_board["format"], "pcbcraft-board/59");
+    assert!(plain_board["zones"][0]["options"].get("min_width_nm").is_none());
+
+    let zone = view(&s).zones()[0].clone();
+    for refused in [1, 9_999, 10_000_001, -10_000] {
+        let options = Options { min_width_nm: refused, ..zone.options.clone() };
+        assert!(s.apply(super::super::zones::SET_ZONE, &json!({"zone":zone.id,"options":options,"expected_revision":s.revision()})).is_err());
+    }
+    let options = Options { min_width_nm: 150_000, ..zone.options.clone() };
+    s.apply(super::super::zones::SET_ZONE, &json!({"zone":zone.id,"options":options,"expected_revision":s.revision()})).unwrap();
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let board: serde_json::Value = serde_json::from_slice(&saved[&path]).unwrap();
+    assert_eq!(board["format"], "pcbcraft-board/69");
+    assert_eq!(board["zones"][0]["options"]["min_width_nm"], 150_000);
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(reopened.board.zones[0].options.min_width_nm, 150_000);
+    assert_eq!(encode_documents(reopened).unwrap(), saved);
+
+    let with = |edit: &dyn Fn(&mut serde_json::Value)| {
+        let mut changed = board.clone();
+        edit(&mut changed);
+        let mut documents = saved.clone();
+        documents.insert(path.clone(), serde_json::to_vec(&changed).unwrap());
+        decode_documents(&documents)
+    };
+    assert!(with(&|b| b["format"] = json!("pcbcraft-board/59")).unwrap_err().contains("minimum width requires board format 69"));
+    assert!(with(&|b| b["zones"][0]["options"]["min_width_nm"] = json!(0)).unwrap_err().contains("omitted when 0"));
+    let unused = with(&|b| {
+        b["zones"][0]["options"].as_object_mut().unwrap().remove("min_width_nm");
+    });
+    assert!(unused.unwrap_err().contains("format 69 requires a zone minimum width"));
+
+    s.apply(super::super::zones::SET_ZONE, &json!({"zone":zone.id,"options":zone.options,"expected_revision":s.revision()})).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), plain);
+}
+
+/// Interactive refill does not apply the minimum width: with a width that would cut every
+/// thermal spoke and round every convex corner, the computed fill is identical, island by
+/// island, to the fill without it, and no island is removed for it. Only fabrication output
+/// and DRC's export check trim, so refill costs the same with the option on.
+#[test]
+fn refill_keeps_the_fill_untrimmed_with_a_minimum_width() {
+    use crate::board::zones::SET_ZONE;
+    let mut s = fixture(Connection::Thermal, 0);
+    let regions = |s: &Session| -> Vec<Vec<Regions>> {
+        compute(view(s)).unwrap().zones.iter().map(|zone| zone.islands.iter().map(|island| island.region.clone()).collect()).collect()
+    };
+    let plain = regions(&s);
+    let zone = view(&s).zones()[0].clone();
+    let options = Options { min_width_nm: 400_000, ..zone.options.clone() };
+    s.apply(SET_ZONE, &json!({"zone":zone.id,"options":options,"expected_revision":s.revision()})).unwrap();
+    assert_eq!(regions(&s), plain);
+    let fill = compute(view(&s)).unwrap();
+    assert!(fill.zones.iter().flat_map(|zone| &zone.removed).all(|removed| removed.reason != RemovalReason::MinimumWidth));
+}
+
+/// A fill of one island per zone, all on `layer` and one net, for unit checks of
+/// [`trim_disconnects`]: each entry is a zone's island region and its contact nodes.
+fn synthetic_fill(s: &Session, layer: Uuid, zones: Vec<(Regions, Vec<usize>)>) -> Fill {
+    let mut fill = (*compute(view(s)).unwrap()).clone();
+    fill.zones = zones
+        .into_iter()
+        .enumerate()
+        .map(|(index, (region, contacts))| ZoneFill {
+            id: Uuid::from_u128(index as u128 + 1),
+            net: Uuid::from_u128(99),
+            layer,
+            islands: vec![Island { mesh: region.display_mesh(5_000).unwrap(), region, contacts }],
+            dropped: 0,
+            removed: Vec::new(),
+            clearance_nm: 0,
+        })
+        .collect();
+    fill
+}
+
+/// The axis-aligned box around `points`, grown by `margin`.
+fn box_around<'a>(points: impl IntoIterator<Item = &'a Point>, margin: i64) -> Regions {
+    let points: Vec<_> = points.into_iter().collect();
+    let x0 = points.iter().map(|p| p.x_nm).min().unwrap() - margin;
+    let x1 = points.iter().map(|p| p.x_nm).max().unwrap() + margin;
+    let y0 = points.iter().map(|p| p.y_nm).min().unwrap() - margin;
+    let y1 = points.iter().map(|p| p.y_nm).max().unwrap() + margin;
+    Regions::polygon(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]]).unwrap()
+}
+
+/// Pads 1 and 2 of the first footprint whose two pads are on different nets, made rectangular
+/// with pad 2 overlapping pad 1 by 10 µm; with `tied` the footprint declares them a net tie.
+/// Returns the session, its prepared copper, the two pads' nodes and a copper layer of both.
+fn touching_pads(tied: bool) -> (Session, crate::board::clearance::BoardGeometry, usize, usize, Uuid) {
+    use crate::board::{
+        clearance::BoardGeometry,
+        definition::{PadShape, USER_ARTWORK_FORMAT},
+        pad_groups::Group,
+    };
+    let mut s = routed_fixture();
+    let index =
+        view(&s).footprints().position(|f| f.pads.len() == 2 && f.pads.iter().all(|p| p.net.is_some()) && f.pads[0].net != f.pads[1].net).unwrap();
+    let mut project = s.snapshot().unwrap();
+    let board = Arc::make_mut(&mut Arc::make_mut(&mut project).board);
+    let key = board.footprints()[index].key().unwrap();
+    let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+    definition.format = USER_ARTWORK_FORMAT.to_owned();
+    if tied {
+        definition.net_ties = vec![Group { id: "bridge".into(), pads: vec!["1".into(), "2".into()] }];
+    }
+    let first = definition.pads.iter().position(|pad| pad.number == "1").unwrap();
+    let second = definition.pads.iter().position(|pad| pad.number == "2").unwrap();
+    let lead = &mut definition.pads[first];
+    (lead.rotation, lead.shape, lead.corner_radius_nm) = (0, PadShape::Rectangle, 0);
+    let step = if lead.center.x_nm > 0 { 10_000 - lead.width_nm } else { lead.width_nm - 10_000 };
+    let mut touching = lead.clone();
+    touching.number = definition.pads[second].number.clone();
+    touching.center.x_nm += step;
+    definition.pads[second] = touching;
+    s.open_snapshot(project);
+    let geometry = BoardGeometry::try_with_arcs(view(&s)).unwrap();
+    let id = view(&s).footprints().nth(index).unwrap().id;
+    let node = |number: &str| geometry.items.iter().position(|item| item.name == format!("{id}:{number}")).unwrap();
+    let (p, q) = (node("1"), node("2"));
+    let layer = *geometry.lands[p].layers.iter().find(|layer| geometry.lands[q].layers.contains(*layer)).unwrap();
+    (s, geometry, p, q, layer)
+}
+
+/// One stored island touches pads 1 and 2, which touch each other directly; the trimmed copper
+/// is only the half of pad 1 away from pad 2. Returns what the trim check reports.
+fn trim_away_from_the_second_pad(tied: bool) -> Vec<TrimDisconnect> {
+    let (s, geometry, p, q, layer) = touching_pads(tied);
+    let (first, second) = (&geometry.lands[p].corners, &geometry.lands[q].corners);
+    let both = box_around(first.iter().chain(second), 200_000);
+    let centre = |corners: &[Point; 4]| corners.iter().map(|c| c.x_nm).sum::<i64>() / 4;
+    let (x0, x1) = (first.iter().map(|c| c.x_nm).min().unwrap(), first.iter().map(|c| c.x_nm).max().unwrap());
+    let (y0, y1) = (first.iter().map(|c| c.y_nm).min().unwrap(), first.iter().map(|c| c.y_nm).max().unwrap());
+    let middle = centre(first);
+    let (from, to) = if centre(second) > middle { (x0, middle) } else { (middle, x1) };
+    let piece = Regions::polygon(&[[from, y0], [to, y0], [to, y1], [from, y1]]).unwrap();
+    assert!(island_contacts_copper(&piece, &geometry.items[p]).unwrap(), "the written piece reaches pad 1");
+    assert!(!island_contacts_copper(&piece, &geometry.items[q]).unwrap(), "the written piece misses pad 2");
+    let fill = synthetic_fill(&s, layer, vec![(both, vec![p, q])]);
+    trim_disconnects(&fill, &[vec![Some(vec![piece])]], &geometry).unwrap()
+}
+
+/// Review of #855: pads joined by direct contact stay joined when the trim leaves the pour
+/// reaching only one of them, so nothing is reported; an approved net tie between the same
+/// pads is not such a join, so the pad the pour no longer reaches is reported.
+#[test]
+fn a_trim_keeps_direct_pad_contact_but_not_a_net_tie() {
+    let (_, geometry, p, q, _) = touching_pads(false);
+    let group = |node: usize| geometry.members.iter().position(|nodes| nodes.contains(&node));
+    assert_ne!(geometry.items[p].island, geometry.items[q].island, "the pads share no routed copper");
+    assert_eq!(group(p), group(q), "direct contact joins the pads");
+    assert_eq!(trim_away_from_the_second_pad(false), []);
+
+    let (_, geometry, p, q, _) = touching_pads(true);
+    let group = |node: usize| geometry.members.iter().position(|nodes| nodes.contains(&node));
+    assert_ne!(group(p), group(q), "an approved tie is not a logical join");
+    let lost = trim_away_from_the_second_pad(true);
+    let [contact] = lost.as_slice() else { panic!("{lost:?}") };
+    assert_eq!(contact.name, geometry.items[q].name);
+    assert_eq!(contact.zone, 0);
+}
+
+/// Review of #855: zones 0 and 1 each touch one `ACCEPTED` pad and join only through zone 2,
+/// a pour that touches no contact. Trimming zone 2 away disconnects the pads, and zone 2,
+/// the only trimmed zone, is blamed rather than the untrimmed zone the pad touches.
+#[test]
+fn a_contactless_trimmed_pour_that_bridged_two_others_is_blamed() {
+    let s = routed_fixture();
+    let geometry = crate::board::clearance::BoardGeometry::try_with_arcs(view(&s)).unwrap();
+    let mut pads: Vec<_> = view(&s)
+        .footprints()
+        .flat_map(|footprint| {
+            let id = footprint.id.clone();
+            footprint
+                .pads
+                .into_iter()
+                .filter(|pad| pad.net.as_deref() == Some("ACCEPTED"))
+                .map(move |pad| (format!("{id}:{}", pad.number), pad.center))
+        })
+        .collect();
+    pads.sort_by_key(|(_, center)| center.x_nm);
+    let node = |name: &str| geometry.items.iter().position(|item| item.name == name).unwrap();
+    let [(a_name, a), (b_name, b), ..] = &pads[..] else { panic!("{pads:?}") };
+    let (pa, pb) = (node(a_name), node(b_name));
+    let group = |node: usize| geometry.members.iter().position(|nodes| nodes.contains(&node));
+    assert_ne!(group(pa), group(pb), "no routed copper joins the pads");
+    let layer = copper_layers(&s)[0];
+    let around = |at: &Point| box_around([at], 1_500_000);
+    let bar =
+        Regions::polygon(&[[a.x_nm, a.y_nm - 500_000], [b.x_nm, a.y_nm - 500_000], [b.x_nm, a.y_nm + 500_000], [a.x_nm, a.y_nm + 500_000]]).unwrap();
+    let fill = synthetic_fill(&s, layer, vec![(around(a), vec![pa]), (around(b), vec![pb]), (bar, Vec::new())]);
+
+    assert_eq!(trim_disconnects(&fill, &[vec![None], vec![None], vec![None]], &geometry).unwrap(), [], "nothing trimmed");
+    let lost = trim_disconnects(&fill, &[vec![None], vec![None], vec![Some(Vec::new())]], &geometry).unwrap();
+    let [contact] = lost.as_slice() else { panic!("{lost:?}") };
+    assert_eq!(contact.name, *b_name);
+    assert_eq!(contact.zone, 2, "the bridging pour is blamed");
+}

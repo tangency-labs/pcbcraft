@@ -42,6 +42,15 @@ drawing (cut-outs included; open outline lines are not the edge and are left out
 as its vertices, `min` and `max` are the lower-left and upper-right corners of
 the box enclosing them, `width_nm` and `height_nm` are the overall dimensions,
 and `width_mm` and `height_mm` give them in millimeters rounded to 0.01 mm.
+Copper is written trimmed to each zone's
+[minimum width](../pcb/copper-zone-outlines.md#filling-and-checking), so it can differ
+from the fill the editor shows. `fabrication.trimmed_islands` lists each filled
+island left out because no part of it is that wide: its `zone`, `net`, `layer`,
+`at` (middle of its bounds, board nanometres), `area_nm2` and a `message`. Only
+islands on copper layers the export writes are listed. The key is omitted when
+nothing is left out. Export is refused when the trim cuts a
+pad, via or track off from copper it reached through its net's pours on any layer; the message names the zone,
+net, layer, contact and location, as DRC's `fabrication_trim_disconnects` does.
 Neither operation writes files
 or changes the project or revision; `execute` does not build or return a ZIP.
 
