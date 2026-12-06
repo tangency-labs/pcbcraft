@@ -218,7 +218,7 @@ fn file_menu_design_comparison_shows_one_value_change_without_editing() {
     let (mut input, _) = session();
     edit(&mut input, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
     let inspected = input.project().unwrap().inspect_schematic();
-    let symbol = inspected["symbols"][0]["uuid"].as_str().unwrap();
+    let symbol = inspected["symbols"][0]["id"].as_str().unwrap();
     edit(&mut input, SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":"R1","value":"1k"}));
     edit(&mut input, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0402","pin_1_pad":1,"x_nm":0,"y_nm":0}));
     edit(&mut input, INITIALIZE_UPDATE_BASELINE, json!({}));

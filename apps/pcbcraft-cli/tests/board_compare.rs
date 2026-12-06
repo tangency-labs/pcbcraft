@@ -159,7 +159,7 @@ fn design_compare_cli_and_mcp_return_the_same_read_only_report() {
     };
     edit(&mut session, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
     let inspected = session.project().unwrap().inspect_schematic();
-    let symbol = inspected["symbols"][0]["uuid"].as_str().unwrap();
+    let symbol = inspected["symbols"][0]["id"].as_str().unwrap();
     edit(&mut session, SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":"R1","value":"10k"}));
     edit(&mut session, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0402","pin_1_pad":1,"x_nm":0,"y_nm":0}));
     let legacy_bytes = save(&session, &legacy);

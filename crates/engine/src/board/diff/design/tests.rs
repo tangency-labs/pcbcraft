@@ -15,15 +15,15 @@ fn schematic_with_board(create_board: bool) -> Session {
     session.apply("project.new", &json!({"create_board":create_board})).unwrap();
     for (index, value) in ["1k", "2k"].into_iter().enumerate() {
         edit(&mut session, PLACE_RESISTOR, json!({"x_nm":index as i64 * 10_000_000,"y_nm":0}));
-        let symbol = symbol_uuid(session.project().unwrap(), index);
+        let symbol = symbol_id(session.project().unwrap(), index);
         edit(&mut session, SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":format!("R{}", index + 1),"value":value}));
     }
     session
 }
 
-/// Return the authored placement UUID used by the command catalog.
-fn symbol_uuid(project: &Project, index: usize) -> Uuid {
-    project.object_uuid(Kind::Symbol, project.symbols()[index].ordinal).unwrap()
+/// Return the command handle used by schematic commands for a placed symbol.
+fn symbol_id(project: &Project, index: usize) -> String {
+    crate::schematic::symbol_id(project.symbols()[index].ordinal)
 }
 
 /// Start comparable schematic intent with a registered board.
@@ -34,7 +34,7 @@ fn schematic() -> Session {
 /// Place each command-built component using a real built-in footprint.
 fn place(session: &mut Session, footprint: &str) {
     let project = session.project().unwrap();
-    let symbols: Vec<_> = (0..project.symbols().len()).map(|index| symbol_uuid(project, index)).collect();
+    let symbols: Vec<_> = (0..project.symbols().len()).map(|index| symbol_id(project, index)).collect();
     for (index, symbol) in symbols.into_iter().enumerate() {
         edit(session, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":footprint,"pin_1_pad":1,"x_nm":index as i64 * 10_000_000,"y_nm":0}));
     }
@@ -61,7 +61,7 @@ fn one_value_change_reports_only_that_part_instance_without_mutation() {
     let mut session = accepted_board();
     let (before_bytes, before) = packed(&session);
     let target = before.board_target().unwrap();
-    let symbol = symbol_uuid(session.project().unwrap(), 0);
+    let symbol = symbol_id(session.project().unwrap(), 0);
     let counter = *before.components.keys().next().unwrap();
     let id = before.object_uuid(Kind::PartInstance, counter).unwrap();
     edit(&mut session, SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":"R1","value":"22k"}));
@@ -89,7 +89,7 @@ fn one_value_change_reports_only_that_part_instance_without_mutation() {
 #[test]
 fn typed_baseline_and_plain_schematic_with_identical_text_differ() {
     let mut session = schematic();
-    let symbol = symbol_uuid(session.project().unwrap(), 0);
+    let symbol = symbol_id(session.project().unwrap(), 0);
     edit(&mut session, SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":"R1","value":"4700 Ohm"}));
     place(&mut session, "resistor-0402");
     edit(&mut session, INITIALIZE_UPDATE_BASELINE, json!({}));
@@ -120,7 +120,7 @@ fn compares_connections_and_saved_library_without_substituting_another_footprint
     let before = session.snapshot().unwrap();
     session.open_snapshot(common);
     place(&mut session, "resistor-0603");
-    let symbols = [0, 1].map(|index| symbol_uuid(session.project().unwrap(), index));
+    let symbols = [0, 1].map(|index| symbol_id(session.project().unwrap(), index));
     edit(&mut session, CONNECT_PINS, json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"2"}}));
     let after = session.snapshot().unwrap();
     let report = compare(&before, &after, before.board_target().unwrap()).unwrap();
@@ -142,14 +142,14 @@ fn compares_connections_and_saved_library_without_substituting_another_footprint
 }
 
 /// Put a local label on pin 1 of a command-built component.
-fn local_label(session: &mut Session, symbol_index: usize, name: &str) -> Uuid {
+fn local_label(session: &mut Session, symbol_index: usize, name: &str) -> String {
     let project = session.project().unwrap();
     let pin = project.symbols()[symbol_index].terminals().into_iter().find(|pin| pin.number() == "1").unwrap();
     let at = project.terminal_position(pin).unwrap();
     edit(session, crate::net_labels::ADD, json!({"name":name,"style":"local","x_nm":at.x_nm,"y_nm":at.y_nm}));
     let project = session.project().unwrap();
     let label = project.net_labels().iter().find(|label| label.at == at).unwrap();
-    project.object_uuid(Kind::NetLabel, label.id).unwrap()
+    label.object_id()
 }
 
 /// Adding or removing one label is not a pin-to-pin change; matching names on distinct
@@ -199,12 +199,12 @@ fn isolated_labels_do_not_change_connections_but_same_name_joins_do() {
 #[test]
 fn retired_board_identity_is_reported_without_guessing_a_match() {
     let mut session = schematic();
-    let symbols = [0, 1].map(|index| symbol_uuid(session.project().unwrap(), index));
+    let symbols = [0, 1].map(|index| symbol_id(session.project().unwrap(), index));
     edit(&mut session, CONNECT_PINS, json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"2"}}));
     place(&mut session, "resistor-0402");
     edit(&mut session, INITIALIZE_UPDATE_BASELINE, json!({}));
     let still_live = session.snapshot().unwrap();
-    let symbol = symbol_uuid(&still_live, 0);
+    let symbol = symbol_id(&still_live, 0);
     edit(&mut session, DELETE_SYMBOL, json!({"symbol":symbol}));
     let retired = session.snapshot().unwrap();
     let report = compare(&retired, &still_live, retired.board_target().unwrap()).unwrap();
@@ -314,7 +314,7 @@ fn saved_library_reports_content_drift_and_newer_revision_and_mapping_changes() 
     assert!(matches!(with_newer.library.rows[0].exact_pin, ExactPin::Same));
     assert_eq!(with_newer.library.rows[0].newest_saved_revision, Some(key.2 + 1));
 
-    let symbol = symbol_uuid(session.project().unwrap(), 0);
+    let symbol = symbol_id(session.project().unwrap(), 0);
     edit(&mut session, SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":"R10","value":"1k"}));
     let renamed = compare(&before, session.project().unwrap(), target).unwrap();
     assert_eq!(renamed.components.total, 1);
