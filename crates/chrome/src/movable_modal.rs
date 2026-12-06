@@ -40,8 +40,7 @@ struct Layout {
 /// the padded band's start and end, and the clamped offset.
 fn axis(lo: f32, hi: f32, size: f32, offset: f32) -> (f32, f32, f32, f32) {
     let span = hi - lo;
-    // Written so that a NaN size also takes the fixed branch.
-    if !(size < span) {
+    if size.is_nan() || size >= span {
         return (lo, lo, lo + size.max(0.0), 0.0);
     }
     let limit = (span - size) / 2.0;
