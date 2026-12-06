@@ -119,7 +119,7 @@ pub struct PreparedCopperEdit {
     params: Arc<Value>,
     class_rules: Option<crate::board::class_rules::Context>,
     report: Option<Value>,
-    via_inspection: Option<Vec<Value>>,
+    via_inspection: Option<crate::board::via_nets::RoutedInspection>,
 }
 impl PreparedCopperEdit {
     /// Position and dragged legs of a shove that stopped short of the requested cursor.
@@ -235,7 +235,7 @@ pub struct CopperEditJob {
     replacement_validation: Option<replacements::Validation>,
     class_rules: Option<crate::board::class_rules::Context>,
     inspect_vias: bool,
-    via_inspection: Option<Vec<Value>>,
+    via_inspection: Option<crate::board::via_nets::RoutedInspection>,
 }
 
 /// A cooperative browser job runs on the editor thread. Refuse active intents before
@@ -486,10 +486,10 @@ impl Session {
     /// Commit a candidate and return ordinary document inspection without repeating its via
     /// contact search. A missing projection fails before any publication.
     pub fn commit_copper_edit_with_via_inspection(&mut self, mut prepared: PreparedCopperEdit) -> Result<Value, CommandError> {
-        let vias = prepared.via_inspection.take().ok_or_else(|| CommandError::Unavailable("via inspection was not prepared".into()))?;
+        let routed = prepared.via_inspection.take().ok_or_else(|| CommandError::Unavailable("via inspection was not prepared".into()))?;
         let target = prepared.source.target();
         self.commit_copper_edit(prepared)?;
-        Ok(self.inspect_with_prepared_vias(Some((target, vias))))
+        Ok(self.inspect_with_prepared_vias(Some((target, routed))))
     }
 }
 impl CopperEditJob {
@@ -1137,7 +1137,7 @@ impl CopperEditJob {
                         if self.inspect_vias {
                             let inspection_members = if view.vias().iter().any(|via| via.net_assignment.is_some()) { &merged } else { &members };
                             let presentation = view.net_presentation_from_contacts(lands, inspection_members, false, None);
-                            self.via_inspection = Some(view.inspect_vias_with_contacts(Ok((&copper, &presentation.names))));
+                            self.via_inspection = Some(view.inspect_routed_with_contacts(Ok((&copper, &presentation))));
                         }
                         let geometry = BoardGeometry::from_contacts(view, lands.as_ref().clone(), copper, members, merged);
                         if let Err(error) = validate_tie_contacts(&source.snapshot, view.target, &geometry, &self.added, &self.moved_footprints) {
@@ -1167,7 +1167,7 @@ impl CopperEditJob {
                         if self.inspect_vias {
                             let inspection_members = if view.vias().iter().any(|via| via.net_assignment.is_some()) { &merged } else { &members };
                             let presentation = view.net_presentation_from_contacts(lands, inspection_members, false, None);
-                            self.via_inspection = Some(view.inspect_vias_with_contacts(Ok((&copper, &presentation.names))));
+                            self.via_inspection = Some(view.inspect_routed_with_contacts(Ok((&copper, &presentation))));
                         }
                         let geometry = Arc::new(BoardGeometry::from_contacts(view, lands.as_ref().clone(), copper, members, merged));
                         if let Err(error) = validate_tie_contacts(&source.snapshot, view.target, &geometry, &self.added, &self.moved_footprints) {
@@ -1309,7 +1309,7 @@ impl CopperEditJob {
                     let view = finalize.project.board_view(source.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
                     match view.require_no_teardrops() {
                         Ok(()) => self.via_inspection.take(),
-                        Err(error) => Some(view.inspect_vias_with_contacts(Err(&error))),
+                        Err(error) => Some(view.inspect_routed_with_contacts(Err(&error))),
                     }
                 } else {
                     None
@@ -1346,10 +1346,10 @@ impl CopperEditJob {
         lands: &[Land],
         copper: &Copper,
         members: &[Vec<usize>],
-    ) -> Result<Vec<Value>, CommandError> {
+    ) -> Result<crate::board::via_nets::RoutedInspection, CommandError> {
         let view = candidate.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
         let presentation = view.net_presentation_from_contacts(lands, members, false, None);
-        Ok(view.inspect_vias_with_contacts(Ok((copper, &presentation.names))))
+        Ok(view.inspect_routed_with_contacts(Ok((copper, &presentation))))
     }
 }
 
