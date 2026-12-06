@@ -2366,6 +2366,58 @@ fn named_copper_properties_follow_the_current_selection() {
     }
 }
 
+/// Via protection is chosen through named Properties targets in both themes, reaches the
+/// engine as one undo step through `pcb.set_via_protection`, and stays editable on locked vias.
+#[test]
+fn named_via_protection_choice_sets_and_restores_the_board_default() {
+    use pcbcraft_engine::{ADD_VIA, INITIALIZE_BOARD_SETUP, board::via_protection::ViaProtection};
+
+    /// The authored protection of the single test board's first via.
+    fn protection(h: &Harness<'_, PcbApp>) -> Option<ViaProtection> {
+        h.state().session.project().unwrap().boards().next().unwrap().vias()[0].protection
+    }
+
+    for (width, theme) in [(1600., crate::ThemeChoice::Dark), (760., crate::ThemeChoice::Light)] {
+        let mut h = ready_board();
+        h.set_size(egui::vec2(width, 850.));
+        h.state_mut().preferences.theme = theme;
+        let session = &mut h.state_mut().session;
+        session
+            .apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
+            .unwrap();
+        session.apply(ADD_VIA, &json!({"at":{"x_nm":2_540_000,"y_nm":20_000_000},"expected_revision":session.revision()})).unwrap();
+        let via = session.project().unwrap().boards().next().unwrap().vias()[0].id;
+        let view = h.state().views.active.id().0;
+        h.state_mut().views.active.board.properties_collapsed = false;
+        h.state_mut().views.active.board.tracks.selected = [via].into();
+        h.run();
+        let targets = command(&mut h, "ui.handles", json!({"window":0,"prefix":format!("copper_properties:{view}:")})).unwrap();
+        let choice = targets["handles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|target| target["name"].as_str())
+            .find(|name| name.ends_with(":via_protection"))
+            .unwrap()
+            .to_owned();
+        let revision = h.state().session.revision();
+        click_handle(&mut h, &choice);
+        click_handle(&mut h, &format!("{choice}:filled_capped"));
+        assert_eq!(protection(&h), Some(ViaProtection::FilledCapped));
+        assert_eq!(h.state().session.revision(), revision + 1);
+
+        let scope = choice.strip_suffix(":via_protection").unwrap();
+        click_handle(&mut h, &format!("{scope}:lock"));
+        click_handle(&mut h, &format!("{scope}:lock:locked"));
+        click_handle(&mut h, &choice);
+        click_handle(&mut h, &format!("{choice}:board_default"));
+        assert_eq!(protection(&h), None);
+        assert_eq!(h.state().session.revision(), revision + 3);
+        h.state_mut().session.apply("edit.undo", &Value::Null).unwrap();
+        assert_eq!(protection(&h), Some(ViaProtection::FilledCapped));
+    }
+}
+
 /// Pad fields follow the selected aperture and keep changes in the draft until Apply.
 #[test]
 fn named_pad_properties_keep_layer_fields_scoped_until_apply() {

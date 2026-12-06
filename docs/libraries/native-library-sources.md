@@ -709,8 +709,8 @@ reading the whole project. Give exactly one address:
 Every reply has the unchanged project `revision`, `source` (`library` or
 `project`) and `definition`. The definition uses the native symbol fields
 (`library`, `id`, `revision`, `format`, `name`, `reference_prefix`,
-`default_value`, and `provenance`, `behavior`, `defaults` and `category` when
-present). Each entry in `units` keeps its native `id` and `drawing` and lists
+`default_value`, and `provenance`, `behavior`, `defaults`, `category` and the
+symbol's own [`source`](symbol-schema.md#source-provenance) when present). Each entry in `units` keeps its native `id` and `drawing` and lists
 its `pins` as rows:
 
 | Field | Meaning |
