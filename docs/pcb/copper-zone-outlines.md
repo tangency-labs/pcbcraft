@@ -114,12 +114,14 @@ left out of the copper files, and the `pcb.export_fabrication` report lists it
 under `trimmed_islands` with its zone, net, layer, location and area, because
 the editor still shows it. The key is omitted when nothing is left out.
 DRC's export preflight (`zone_fabrication`, below) checks the same trimmed
-copper. When a cut neck separates a pad, via or track from the other copper the
-island joined, DRC reports it as `fabrication_trim_disconnects` at that contact,
-naming the zone, layer and contact, and export refuses the zone with the same
-contact and location rather than write an open circuit. Contacts that tracks
-already join count as connected; a connection through another zone or island
-is not considered, so a contact another pour still reaches is reported too. The
+copper. When a cut neck separates a pad, via or track from copper it was
+connected to through its net's pours, DRC reports it as
+`fabrication_trim_disconnects` at that contact, naming the zone, layer and
+contact, and export refuses the zone with the same contact and location rather
+than write an open circuit. Connectivity is decided over every pour of the net
+on every layer together: tracks, vias and through-hole pads keep their joins, so
+a pad cut off on one layer but still reached through another layer's pour is
+not reported. A split already present in the shown fill is not reported. The
 editor's connectivity and airwires still count the untrimmed island. DRC runs
 this check one island at a time, so stopping a check during the trim takes
 effect after the current island.

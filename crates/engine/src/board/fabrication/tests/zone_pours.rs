@@ -1098,6 +1098,55 @@ fn a_minimum_width_that_cuts_a_pad_off_is_reported_and_refused() {
     s.export_fabrication(&json!({})).unwrap();
 }
 
+/// The dumbbell's neck is cut on top copper, but each pad drops through a via into one wide
+/// bottom pour of the same net, so the trimmed copper still joins the pads: no finding, and
+/// the board exports. Through-hole pads join their layers the same way, by physical root.
+#[test]
+fn a_trim_cut_bridged_through_another_layer_is_not_reported() {
+    use crate::board::drc::Kind::FabricationTrimDisconnects;
+    let (mut s, _, pads) = dumbbell_board(300_000);
+    let [front, back] = copper_layers(&s)[..] else { panic!("two copper layers") };
+    for (_, pad) in &pads {
+        let via = at(pad.x_nm, pad.y_nm - MM);
+        route_with_vias(&mut s, front, &[*pad, via, at(pad.x_nm, pad.y_nm - 1_200_000)], &[(1, back)]).unwrap();
+    }
+    let (a, b) = (pads[0].1, pads[1].1);
+    let points = [
+        (a.x_nm - 1_500_000, a.y_nm - 1_500_000),
+        (b.x_nm + 1_500_000, a.y_nm - 1_500_000),
+        (b.x_nm + 1_500_000, a.y_nm + 1_500_000),
+        (a.x_nm - 1_500_000, a.y_nm + 1_500_000),
+    ]
+    .map(|(x, y)| at(x, y));
+    let options = Options { connection: Connection::Solid, ..Options::default() };
+    s.apply(ADD_ZONE, &json!({"target":pad_target(&s, true),"layer":back,"points":points,"options":options,"expected_revision":s.revision()}))
+        .unwrap();
+    assert_eq!(s.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
+    set_min_width(&mut s, 400_000);
+    assert!(findings_of(&s, FabricationTrimDisconnects).is_empty(), "{:#?}", findings_of(&s, FabricationTrimDisconnects));
+    let mut job = s.design_check_job(&json!({})).unwrap();
+    while !job.step(256) {}
+    assert!(!job.take_report().unwrap().counts.contains_key(&FabricationTrimDisconnects));
+    s.export_fabrication(&json!({})).unwrap();
+}
+
+/// A track with no net crosses the dumbbell's neck, so the stored fill already has two
+/// islands, one per pad. The trim cannot be blamed for that split: nothing is reported.
+#[test]
+fn a_split_already_in_the_stored_fill_is_not_reported() {
+    use crate::board::drc::Kind::FabricationTrimDisconnects;
+    let (mut s, _, pads) = dumbbell_board(300_000);
+    let front = copper_layers(&s)[0];
+    let (a, b) = (pads[0].1, pads[1].1);
+    let x = (a.x_nm + b.x_nm) / 2;
+    route(&mut s, front, &[at(x, a.y_nm + 600_000), at(x, a.y_nm + 1_700_000)]).unwrap();
+    assert_eq!(s.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
+    assert_eq!(view(&s).filled_zones().unwrap().unwrap().zones[0].islands.len(), 2, "the stored fill is split");
+    set_min_width(&mut s, 400_000);
+    assert!(findings_of(&s, FabricationTrimDisconnects).is_empty(), "{:#?}", findings_of(&s, FabricationTrimDisconnects));
+    s.export_fabrication(&json!({})).unwrap();
+}
+
 /// The zone export check of a board with several pour islands and a minimum width runs one
 /// trimmed island per step. Dropping the job between islands publishes no report and leaves
 /// the document, revision and stored fill as they were; a new job then completes normally.
@@ -1123,7 +1172,7 @@ fn the_design_check_yields_between_trimmed_islands_and_can_be_dropped() {
             }
         }
     }
-    assert_eq!(seen, [(1, islands), (2, islands)], "one trimmed island per step");
+    assert_eq!(seen, [(1, islands + 1), (2, islands + 1)], "one trimmed island per step, then the connection check");
     drop(job);
     assert_eq!(s.revision(), revision);
     assert!(std::sync::Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));

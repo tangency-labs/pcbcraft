@@ -43,7 +43,7 @@ from the fill the editor shows. `fabrication.trimmed_islands` lists each filled
 island left out because no part of it is that wide: its `zone`, `net`, `layer`,
 `at` (middle of its bounds, board nanometres), `area_nm2` and a `message`. The
 key is omitted when nothing is left out. Export is refused when the trim cuts a
-pad, via or track off from the rest of its island; the message names the zone,
+pad, via or track off from copper it reached through its net's pours on any layer; the message names the zone,
 net, layer, contact and location, as DRC's `fabrication_trim_disconnects` does.
 Neither operation writes files
 or changes the project or revision; `execute` does not build or return a ZIP.

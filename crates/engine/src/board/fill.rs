@@ -671,16 +671,19 @@ pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry
 /// yield, and be dropped, between the minimum-width trims of fabrication's export check.
 ///
 /// [`FillCheck::new`] runs the geometric checks at once; each [`FillCheck::step`] then runs
-/// the export check on islands in zone order. The check owns its fill and findings only:
-/// dropping it before [`FillCheck::finish`] discards them and changes nothing else. The first
-/// error ends the check, and `finish` then reports the zones unavailable instead of a partial
-/// set of findings, as the complete check always did.
+/// the export check on islands in zone order, and a final unit checks that the trimmed copper
+/// keeps every contact connected ([`trim_disconnects`]). The check owns its fill, trimmed
+/// pieces and findings only: dropping it before [`FillCheck::finish`] discards them and
+/// changes nothing else. The first error ends the check, and `finish` then reports the zones
+/// unavailable instead of a partial set of findings, as the complete check always did.
 pub(super) struct FillCheck {
     fill: Arc<Fill>,
     problems: Vec<Problem>,
     failure: Option<String>,
     /// Zone and island index of every retained island, in check order.
     units: Vec<(usize, usize)>,
+    /// The pieces export writes for each island of each zone; `None` when written as stored.
+    trimmed: Vec<Vec<Option<Vec<Regions>>>>,
     next: usize,
     frame: super::origin::Frame,
 }
@@ -690,6 +693,7 @@ impl FillCheck {
     /// export check. A kernel refusal is kept and reported by [`FillCheck::finish`].
     pub(super) fn new(view: BoardView<'_>, geometry: &BoardGeometry, rules: super::rules::Values, fill: Arc<Fill>) -> Self {
         let units = fill.zones.iter().enumerate().flat_map(|(zone, fill)| (0..fill.islands.len()).map(move |island| (zone, island))).collect();
+        let trimmed = fill.zones.iter().map(|zone| vec![None; zone.islands.len()]).collect();
         // Fabrication writes pours in the placement origin's frame unless an output setup names
         // another origin; rounding to the file's 1 nm grid differs between frames only at
         // half-nanometre ties.
@@ -698,15 +702,15 @@ impl FillCheck {
             Ok(problems) => (problems, None),
             Err(message) => (Vec::new(), Some(message)),
         };
-        Self { fill, problems, failure, units, next: 0, frame }
+        Self { fill, problems, failure, units, trimmed, next: 0, frame }
     }
 
-    /// The number of islands the export check visits.
+    /// The number of units the export check visits: every island, then the connection check.
     pub(super) fn units(&self) -> usize {
-        self.units.len()
+        self.units.len() + 1
     }
 
-    /// The number of islands already checked.
+    /// The number of units already checked.
     pub(super) fn completed(&self) -> usize {
         self.next
     }
@@ -716,18 +720,21 @@ impl FillCheck {
         &self.fill
     }
 
-    /// Export-check up to `budget` islands, stopping early after an island whose zone has a
-    /// minimum width, because that trim is the expensive, indivisible unit. Returns true once
-    /// every island is checked or one failed; a zero budget does no work.
+    /// Export-check up to `budget` units, stopping early after an island whose zone has a
+    /// minimum width, because that trim is the expensive, indivisible unit, and before the
+    /// final connection check. Returns true once every unit is done or one failed; a zero
+    /// budget does no work.
     pub(super) fn step(&mut self, view: BoardView<'_>, geometry: &BoardGeometry, budget: usize) -> bool {
         let mut checked = 0;
         while self.failure.is_none() && self.next < self.units.len() && checked < budget {
             let (zone, island) = self.units[self.next];
             self.next += 1;
             checked += 1;
-            match fabrication_island(view, geometry, &self.fill, zone, island, self.frame) {
-                Ok((problems, trimmed)) => {
+            match fabrication_island(view, &self.fill, zone, island, self.frame) {
+                Ok((problems, pieces)) => {
                     self.problems.extend(problems);
+                    let trimmed = pieces.is_some();
+                    self.trimmed[zone][island] = pieces;
                     if trimmed {
                         break;
                     }
@@ -735,7 +742,14 @@ impl FillCheck {
                 Err(message) => self.failure = Some(message),
             }
         }
-        self.failure.is_some() || self.next == self.units.len()
+        if self.failure.is_none() && self.next == self.units.len() && checked < budget {
+            self.next += 1;
+            match disconnect_problems(view, geometry, &self.fill, &self.trimmed) {
+                Ok(problems) => self.problems.extend(problems),
+                Err(message) => self.failure = Some(message),
+            }
+        }
+        self.failure.is_some() || self.next > self.units.len()
     }
 
     /// The findings, or a single unavailable-zone finding if any check failed.
@@ -819,28 +833,25 @@ fn geometric_problems(view: BoardView<'_>, geometry: &BoardGeometry, rules: supe
 }
 
 /// Fabrication's export check of one island: the copper export writes for it, trimmed to the
-/// zone's minimum width, must pass the Gerber island conversion in `frame`, and the trim must
-/// keep every contact the island joined on one piece with the others. Returns the findings and
-/// whether a trim ran (the zone has a minimum width).
+/// zone's minimum width, must pass the Gerber island conversion in `frame`. Returns the
+/// findings and, when the zone has a minimum width, the trimmed pieces.
 ///
 /// # Errors
 /// Returns a kernel refusal, an island index outside `fill`, or a zone with no authored zone.
 fn fabrication_island(
     view: BoardView<'_>,
-    geometry: &BoardGeometry,
     fill: &Fill,
     zone_index: usize,
     island_index: usize,
     frame: super::origin::Frame,
-) -> Result<(Vec<Problem>, bool), String> {
+) -> Result<(Vec<Problem>, Option<Vec<Regions>>), String> {
     let zone = fill.zones.get(zone_index).ok_or("Missing fill zone")?;
     let island = zone.islands.get(island_index).ok_or("Missing fill island")?;
     let authored = view.zones().iter().find(|z| z.id == zone.id).ok_or("Missing authored fill zone")?;
-    let width_nm = authored.options.min_width_nm;
     // Check the same copper and conversion export uses in this frame: the island trimmed to
     // the zone's minimum width, if it has one.
-    let written = fabrication_copper(&island.region, width_nm)?;
-    let mut problems: Vec<_> = written
+    let written = fabrication_copper(&island.region, authored.options.min_width_nm)?;
+    let problems = written
         .iter()
         .filter_map(|piece| super::fabrication::check_pour_island(piece, frame).err())
         .map(|refusal| Problem {
@@ -855,15 +866,39 @@ fn fabrication_island(
             items: Vec::new(),
         })
         .collect();
-    if width_nm > 0 {
-        let lost = trim_disconnects(island, &written, geometry)?;
-        if !lost.is_empty() {
-            let layer = view.layers().into_iter().find(|layer| layer.id == zone.layer).map_or_else(|| zone.layer.to_string(), |layer| layer.name);
-            problems.extend(lost.into_iter().map(|contact| Problem {
+    let pieces = match written {
+        std::borrow::Cow::Owned(pieces) => Some(pieces),
+        std::borrow::Cow::Borrowed(_) => None,
+    };
+    Ok((problems, pieces))
+}
+
+/// One [`ProblemKind::FabricationTrimDisconnects`] finding for each contact
+/// [`trim_disconnects`] reports, naming the zone's layer and minimum width.
+///
+/// # Errors
+/// Returns the errors of [`trim_disconnects`].
+fn disconnect_problems(
+    view: BoardView<'_>,
+    geometry: &BoardGeometry,
+    fill: &Fill,
+    trimmed: &[Vec<Option<Vec<Regions>>>],
+) -> Result<Vec<Problem>, String> {
+    let lost = trim_disconnects(fill, trimmed, geometry)?;
+    if lost.is_empty() {
+        return Ok(Vec::new());
+    }
+    let layers = view.layers();
+    lost.into_iter()
+        .map(|contact| {
+            let zone = fill.zones.get(contact.zone).ok_or("Missing fill zone")?;
+            let width_nm = view.zones().iter().find(|z| z.id == zone.id).map_or(0, |z| z.options.min_width_nm);
+            let layer = layers.iter().find(|layer| layer.id == zone.layer).map_or_else(|| zone.layer.to_string(), |layer| layer.name.clone());
+            Ok(Problem {
                 kind: ProblemKind::FabricationTrimDisconnects,
                 zone: zone.id,
                 message: format!(
-                    "Trimming the zone on {layer} to its minimum width of {} mm cuts the copper joining {} {} at {} to the rest of the zone, so the fabricated copper leaves it unconnected. Fabrication export refuses this zone until the width or the copper changes.",
+                    "Trimming the zone on {layer} to its minimum width of {} mm cuts the copper joining {} {} at {} to the rest of its net's pours, so the fabricated copper leaves it unconnected. Fabrication export refuses this zone until the width or the copper changes.",
                     super::fabrication::mm(width_nm, 4),
                     contact.kind,
                     contact.name,
@@ -871,87 +906,173 @@ fn fabrication_island(
                 ),
                 at: contact.at,
                 items: vec![contact.name],
-            }));
-        }
-    }
-    Ok((problems, width_nm > 0))
+            })
+        })
+        .collect()
 }
 
-/// One contact of a zone island that the fabrication trim separates from the island's other
-/// contacts: copper the editor counts as connected through the pour but the files do not.
+/// A contact of a zone net's pours that the fabrication trim separates from contacts it was
+/// connected to: copper the editor counts as connected through the pours but the files do not.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct TrimDisconnect {
+    /// Index in the fill's zones of the zone to blame: the first trimmed zone whose island
+    /// touches the contact.
+    pub(super) zone: usize,
     /// The contact's copper address, as design-check findings name it: a pad's
     /// `footprint:number`, or a via's or track's UUID.
-    pub(crate) name: String,
+    pub(super) name: String,
     /// `pad`, `via`, `track` or `copper object`.
-    pub(crate) kind: &'static str,
+    pub(super) kind: &'static str,
     /// The contact's reference point in board nanometres.
-    pub(crate) at: Point,
+    pub(super) at: Point,
 }
 
-/// The contacts of `island` that its trimmed `pieces` no longer keep together. Reuses the
-/// fill's contact list and `geometry`'s physical roots: contacts already joined by tracks or
-/// direct pad contact count as connected, and each piece joins every contact that touches it.
-/// The largest resulting group (the first contact's, on a tie) stays connected; every contact
-/// outside it is returned, in contact order. An island whose contacts share one root returns
-/// nothing. Connections through other islands or zones are not considered, so a contact a
-/// different pour still reaches is reported too.
+/// The contacts the fabrication trim disconnects, decided per net over the pours of every
+/// zone of that net on every layer together. `trimmed[zone][island]` holds the pieces export
+/// writes for that island, or `None` when it writes the island as stored.
+///
+/// For each net with a trimmed island, the contacts' physical roots from `geometry` (so
+/// tracks, vias, through-hole pads and direct pad contact keep their joins, across layers)
+/// are grouped with the pours twice: once with the stored islands, once with the written
+/// pieces. Each pour joins every contact of its island that touches it, and pours of
+/// different zones on one layer join where they overlap, as the fill's connectivity does. A
+/// contact is reported when it leaves the largest part (the first contact's, on a tie) of the
+/// group it was in before the trim, so a split already in the stored fill is not reported.
+/// Results are in zone, island and contact order.
 ///
 /// # Errors
-/// Returns a kernel refusal from a contact test, or a contact missing from `geometry`.
-pub(super) fn trim_disconnects(island: &Island, pieces: &[Regions], geometry: &BoardGeometry) -> Result<Vec<TrimDisconnect>, String> {
-    let contacts = island
-        .contacts
-        .iter()
-        .map(|&node| geometry.items.get(node).ok_or_else(|| format!("Zone contact {node} is not in the checked copper.")))
-        .collect::<Result<Vec<_>, _>>()?;
-    let roots: BTreeMap<usize, usize> =
-        contacts.iter().map(|object| object.island).collect::<BTreeSet<_>>().into_iter().enumerate().map(|(index, root)| (root, index)).collect();
-    if roots.len() < 2 {
-        return Ok(Vec::new());
+/// Returns a kernel refusal from a contact or overlap test, or a contact missing from
+/// `geometry`.
+pub(super) fn trim_disconnects(fill: &Fill, trimmed: &[Vec<Option<Vec<Regions>>>], geometry: &BoardGeometry) -> Result<Vec<TrimDisconnect>, String> {
+    let item = |node: usize| geometry.items.get(node).ok_or_else(|| format!("Zone contact {node} is not in the checked copper."));
+    let is_trimmed = |zone: usize, island: usize| trimmed.get(zone).and_then(|islands| islands.get(island)).is_some_and(Option::is_some);
+    let nets: BTreeSet<Uuid> =
+        fill.zones.iter().enumerate().filter(|(z, zone)| (0..zone.islands.len()).any(|i| is_trimmed(*z, i))).map(|(_, zone)| zone.net).collect();
+    let mut lost = Vec::new();
+    for net in nets {
+        let zones: Vec<usize> = (0..fill.zones.len()).filter(|&z| fill.zones[z].net == net).collect();
+        // Each contact once, blamed on the first trimmed island that touches it.
+        let mut contacts = BTreeMap::<usize, usize>::new();
+        let mut order = Vec::new();
+        for pass_trimmed in [true, false] {
+            for &z in &zones {
+                for (i, island) in fill.zones[z].islands.iter().enumerate() {
+                    if is_trimmed(z, i) != pass_trimmed {
+                        continue;
+                    }
+                    for &node in &island.contacts {
+                        if let std::collections::btree_map::Entry::Vacant(entry) = contacts.entry(node) {
+                            entry.insert(z);
+                            order.push(node);
+                        }
+                    }
+                }
+            }
+        }
+        let before = net_groups(fill, &zones, geometry, |_, _| None)?;
+        let after = net_groups(fill, &zones, geometry, |z, i| trimmed.get(z).and_then(|islands| islands.get(i)).and_then(Option::as_deref))?;
+        let mut by_before = BTreeMap::<usize, Vec<(usize, usize)>>::new();
+        for &node in &order {
+            let root = item(node)?.island;
+            by_before.entry(before[&root]).or_default().push((node, after[&root]));
+        }
+        for members in by_before.values() {
+            let mut sizes = BTreeMap::<usize, usize>::new();
+            for (_, group) in members {
+                *sizes.entry(*group).or_default() += 1;
+            }
+            let largest = sizes.values().copied().max().unwrap_or_default();
+            let Some(kept) = members.iter().map(|(_, group)| *group).find(|group| sizes[group] == largest) else {
+                continue;
+            };
+            for &(node, _) in members.iter().filter(|(_, group)| *group != kept) {
+                let object = item(node)?;
+                lost.push(TrimDisconnect {
+                    zone: contacts[&node],
+                    name: object.name.clone(),
+                    kind: match object.kind {
+                        ObjectKind::Pad => "pad",
+                        ObjectKind::Via => "via",
+                        ObjectKind::Track => "track",
+                        ObjectKind::Other => "copper object",
+                    },
+                    at: object.at,
+                });
+            }
+        }
     }
-    /// Union-find over pieces followed by contact roots; disposable per call.
+    lost.sort_by_key(|contact| contact.zone);
+    Ok(lost)
+}
+
+/// Group the physical roots of the contacts of `zones` (one net) through their pours: each
+/// island, or its pieces when `pieces` returns some, joins the contacts of that island it
+/// touches, and pours of different zones on one layer join where they overlap. Returns each
+/// contact root's group.
+///
+/// # Errors
+/// Returns a kernel refusal or a contact missing from `geometry`.
+fn net_groups<'a>(
+    fill: &'a Fill,
+    zones: &[usize],
+    geometry: &BoardGeometry,
+    pieces: impl Fn(usize, usize) -> Option<&'a [Regions]>,
+) -> Result<BTreeMap<usize, usize>, String> {
+    /// Union-find with path compression; disposable per call.
     fn find(parent: &mut [usize], i: usize) -> usize {
         if parent[i] != i {
             parent[i] = find(parent, parent[i]);
         }
         parent[i]
     }
-    let mut parent: Vec<usize> = (0..pieces.len() + roots.len()).collect();
-    let node = |object: &Object| pieces.len() + roots[&object.island];
-    for object in &contacts {
-        for (index, piece) in pieces.iter().enumerate() {
-            if island_contacts_copper(piece, object)? {
-                let (a, b) = (find(&mut parent, index), find(&mut parent, node(object)));
-                parent[b] = a;
+    let mut roots = BTreeMap::<usize, usize>::new();
+    // Pour pieces: zone, island, region and whether it is the stored island itself.
+    let mut pours = Vec::<(usize, &Island, &Regions, bool)>::new();
+    for &z in zones {
+        for (i, island) in fill.zones[z].islands.iter().enumerate() {
+            for &node in &island.contacts {
+                let root = geometry.items.get(node).ok_or_else(|| format!("Zone contact {node} is not in the checked copper."))?.island;
+                let next = roots.len();
+                roots.entry(root).or_insert(next);
+            }
+            match pieces(z, i) {
+                Some(written) => pours.extend(written.iter().map(|piece| (z, island, piece, false))),
+                None => pours.push((z, island, &island.region, true)),
             }
         }
     }
-    let groups: Vec<usize> = contacts.iter().map(|object| find(&mut parent, node(object))).collect();
-    let mut sizes = BTreeMap::<usize, usize>::new();
-    for group in &groups {
-        *sizes.entry(*group).or_default() += 1;
+    let base = roots.len();
+    let mut parent: Vec<usize> = (0..base + pours.len()).collect();
+    /// Merge the groups of `a` and `b`.
+    fn join(parent: &mut [usize], a: usize, b: usize) {
+        let (a, b) = (find(parent, a), find(parent, b));
+        parent[b] = a;
     }
-    let largest = sizes.values().copied().max().unwrap_or_default();
-    let Some(kept) = groups.iter().copied().find(|group| sizes[group] == largest) else {
-        return Ok(Vec::new());
-    };
-    Ok(contacts
-        .iter()
-        .zip(&groups)
-        .filter(|(_, group)| **group != kept)
-        .map(|(object, _)| TrimDisconnect {
-            name: object.name.clone(),
-            kind: match object.kind {
-                ObjectKind::Pad => "pad",
-                ObjectKind::Via => "via",
-                ObjectKind::Track => "track",
-                ObjectKind::Other => "copper object",
-            },
-            at: object.at,
-        })
-        .collect())
+    for (index, (_, island, region, stored)) in pours.iter().enumerate() {
+        for &node in &island.contacts {
+            let object = &geometry.items[node];
+            // A stored island touches all of its contacts by construction.
+            if *stored || island_contacts_copper(region, object)? {
+                join(&mut parent, base + index, roots[&object.island]);
+            }
+        }
+    }
+    for i in 0..pours.len() {
+        for j in i + 1..pours.len() {
+            let ((zi, _, a, _), (zj, _, b, _)) = (&pours[i], &pours[j]);
+            if zi == zj || fill.zones[*zi].layer != fill.zones[*zj].layer {
+                continue;
+            }
+            let (Some(p), Some(q)) = (a.bounds_nm(), b.bounds_nm()) else { continue };
+            if p[0] > q[2] || q[0] > p[2] || p[1] > q[3] || q[1] > p[3] {
+                continue;
+            }
+            if !clip(a, b, Operation::Intersection)?.is_empty() {
+                join(&mut parent, base + i, base + j);
+            }
+        }
+    }
+    Ok(roots.iter().map(|(&root, &index)| (root, find(&mut parent, index))).collect())
 }
 
 /// Associate a valid-source calculation failure with authored zone intent, without inventing copper.

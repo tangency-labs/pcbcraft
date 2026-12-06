@@ -89,8 +89,8 @@ object's reference point for a zone-to-object clearance. A `zone_fabrication`
 finding reports a Gerber conversion refusal in the placement origin's frame.
 The location is the offending feature when available or the centre of the
 island's bounds. A `fabrication_trim_disconnects` finding reports a pad, via or
-track that a zone's minimum-width trim cuts off from the rest of its island in
-the fabricated copper; its items are the zone and the contact, and its location
+track that a zone's minimum-width trim cuts off, in the fabricated copper, from
+copper it was connected to through its net's pours on any layer; its items are the zone and the contact, and its location
 is the contact's. Saved board defaults apply unless a request supplies a
 supported hard-limit override; authored minimums can only tighten upward and
 maximums downward. The report includes per-property `sources`. Kinds are `short`,
