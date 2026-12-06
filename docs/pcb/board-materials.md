@@ -295,8 +295,9 @@ estimate, states which coating height it assumes.
 The Physical stackup page shows **Front solder mask** and **Back solder mask** fields
 below the selected layer's details. Leave every field blank to keep a side unknown;
 a side with any value needs both a thickness and a Dk before Apply. The form edits
-the source document text and keeps a source revision or locator set through the
-command. Each field publishes a live target
+the source document text. It keeps a source revision or locator set through the
+command while that text is unchanged, and drops both when the document text changes.
+Each field publishes a live target
 `board_setup:stackup:solder_mask:<front|back>:<thickness|dk|df|material|source>`.
 Copper-count changes, starting stackups and dielectric fitting keep both entries.
 Importing a setup profile replaces them with the profile's, so a profile without a
