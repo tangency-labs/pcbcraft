@@ -1431,3 +1431,145 @@ fn merge_preview_runs_publication_checks_and_refuses_registry_capacity_overflow(
     assert_eq!(s.revision(), rev);
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
 }
+
+/// A wire-only child port net (zero component terminals) without authored persistent properties
+/// merges cleanly, but once wire appearance or class bindings are authored on its persistent net
+/// record, both Preview and Apply refuse instead of silently retiring that record and dropping
+/// the authored properties. Adding a surviving contact net label (even with the same name as the
+/// removed port) preserves the active persistent record, its properties, and wire styling.
+#[test]
+fn merge_refuses_wire_only_port_net_with_authored_persistent_properties() {
+    use crate::{
+        net_classes,
+        nets::{Anchor, AnchorKind, Appearance, ClassTarget, SET_APPEARANCE, SET_CLASSES, State},
+    };
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let main = s.project().unwrap().sheet_target();
+    let child = add_child(&mut s, main, "Child");
+    apply(&mut s, ADD_LABEL, json!({"sheet":child.id(),"name":"SIG","direction":"input","x_nm":20 * GRID_NM,"y_nm":0}));
+    let port_id = s.project().unwrap().for_sheet(child).unwrap().hierarchical_labels()[0].id;
+    let j1_at = Point { x_nm: 30 * GRID_NM, y_nm: 0 };
+    apply(&mut s, DRAW_WIRE, json!({"sheet":child.id(),"from":WireEndpoint::Label(port_id).inspect(),"to":j1_at,"bends":[]}));
+    let j1_id = *s.project().unwrap().for_sheet(child).unwrap().junctions.keys().next().unwrap();
+    let j2_at = Point { x_nm: 40 * GRID_NM, y_nm: 0 };
+    let j3_at = Point { x_nm: 30 * GRID_NM, y_nm: 4 * GRID_NM };
+    apply(&mut s, DRAW_WIRE, json!({"sheet":child.id(),"from":WireEndpoint::Junction(j1_id).inspect(),"to":j2_at,"bends":[],"auto_heal":false}));
+    apply(&mut s, DRAW_WIRE, json!({"sheet":child.id(),"from":WireEndpoint::Junction(j1_id).inspect(),"to":j3_at,"bends":[],"auto_heal":false}));
+    let retained_wire_id = s
+        .project()
+        .unwrap()
+        .for_sheet(child)
+        .unwrap()
+        .wires()
+        .iter()
+        .find(|wire| !wire.endpoints().contains(&WireEndpoint::Label(port_id)))
+        .expect("retained wire between free junctions")
+        .id();
+
+    // Without authored persistent properties, a wire-only port net is allowed to merge.
+    let unstyled = &s.execute(PREVIEW_MERGE, &json!({"sheet":child.id()})).unwrap()["merge_preview"];
+    assert_eq!(unstyled["can_merge"], json!(true), "{unstyled}");
+    assert!(unstyled.get("refusal").is_none(), "{unstyled}");
+
+    // Author wire appearance and a net class binding on SIG's persistent net record.
+    apply(&mut s, net_classes::CREATE, json!({"name":"WireOnlyClass","rules":{}}));
+    let class_id = s.project().unwrap().net_classes.definitions[0].id;
+    let before_proj = s.project().unwrap();
+    let child_occ = before_proj.sheet_occurrence(child).unwrap().id;
+    let parent_occ = before_proj.sheet_occurrence(main).unwrap().id;
+    let target = serde_json::to_value(ClassTarget::Derived {
+        anchor: Anchor {
+            kind: AnchorKind::Port,
+            project: before_proj.id(),
+            scope: before_proj.net_scope(),
+            occurrence: child_occ,
+            object: port_id,
+            terminal: String::new(),
+        },
+    })
+    .unwrap();
+    let expected = Appearance { color: Some([15, 110, 200]), width_cp: Some(240) };
+    apply(&mut s, SET_APPEARANCE, json!({"target":target,"appearance":serde_json::to_value(expected).unwrap()}));
+    let net_id = s.project().unwrap().net_registry.records[0].id;
+    let persistent_target =
+        serde_json::to_value(ClassTarget::Persistent { project: s.project().unwrap().id(), scope: s.project().unwrap().net_scope(), net: net_id })
+            .unwrap();
+    apply(&mut s, SET_CLASSES, json!({"target":persistent_target,"classes":[class_id]}));
+
+    let before = s.snapshot().unwrap();
+    let rev = s.revision();
+    let preview = &s.execute(PREVIEW_MERGE, &json!({"sheet":child.id()})).unwrap()["merge_preview"];
+    assert_eq!(preview["can_merge"], json!(false), "{preview}");
+    assert_eq!(preview["renamed_nets"], json!([]), "{preview}");
+    let refusal = preview["refusal"].as_str().expect("preview must refuse retiring authored persistent net");
+    assert!(refusal.contains("SIG") && refusal.contains("persistent net identity"), "{refusal}");
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+
+    let err = s.apply(MERGE, &json!({"sheet":child.id(),"expected_revision":rev})).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidParams);
+    assert_eq!(err.to_string(), refusal);
+    assert_eq!(s.revision(), rev);
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    let active_before = s.project().unwrap().net_registry.record(net_id).unwrap();
+    assert_eq!(active_before.state, State::Active {});
+    assert_eq!(active_before.appearance, Some(expected));
+
+    // Adding a surviving local net label (even with the same name as the removed port) gives
+    // the net a surviving identity anchor, so preview and apply succeed and preserve properties.
+    let label_end = text_label(&mut s, child, "SIG", "local", j1_at);
+    let WireEndpoint::NetLabel(label_id) = label_end else { panic!("expected net label") };
+    let valid_preview = &s.execute(PREVIEW_MERGE, &json!({"sheet":child.id()})).unwrap()["merge_preview"];
+    assert_eq!(valid_preview["can_merge"], json!(true), "{valid_preview}");
+    assert!(valid_preview.get("refusal").is_none(), "{valid_preview}");
+
+    apply(&mut s, MERGE, json!({"sheet":child.id()}));
+    let merged = s.project().unwrap();
+    assert_eq!(merged.sheets().len(), 1);
+    let record = merged.net_registry.record(net_id).expect("persistent net record must survive via relocated label");
+    assert_eq!(record.state, State::Active {});
+    assert_eq!(record.primary.occurrence, parent_occ);
+    assert_eq!(record.primary.object, label_id);
+    assert_eq!(record.appearance, Some(expected));
+    assert_eq!(record.class_bindings.len(), 1);
+    assert_eq!(record.class_bindings[0].class, class_id);
+    assert_eq!(merged.wire_appearances().unwrap().get(&retained_wire_id), Some(&expected));
+}
+
+/// When a merge plan has a designator clash alongside a single-terminal port-only net, preview
+/// skips preparation and omits `refusal` until the clash is resolved; once resolved, preview
+/// proceeds to preparation and reports the single-terminal refusal.
+#[test]
+fn merge_preview_reports_single_terminal_refusal_after_designator_clash_clears() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let main = s.project().unwrap().sheet_target();
+    let parent_r = resistor(&mut s, main, 0, 0);
+    let child = add_child(&mut s, main, "Child");
+    let child_r = resistor(&mut s, child, 40 * GRID_NM, 0);
+    apply(&mut s, SET_SYMBOL_FIELDS, json!({"sheet":main.id(),"symbol":parent_r,"reference":"R1"}));
+    apply(&mut s, ADD_LABEL, json!({"sheet":child.id(),"name":"SIG","direction":"input","x_nm":20 * GRID_NM,"y_nm":0}));
+    let port_id = s.project().unwrap().for_sheet(child).unwrap().hierarchical_labels()[0].id;
+    draw_fixture_wire(&mut s, child, WireEndpoint::Label(port_id), terminal(&child_r, "1"));
+
+    // Force a duplicate designator "R1" onto the distinct child part instance.
+    let mut dup = (*s.snapshot().unwrap()).clone();
+    let child_comp = dup.for_sheet(child).unwrap().symbols().iter().find(|sym| sym.id() == child_r).unwrap().component;
+    Arc::make_mut(&mut dup.components).get_mut(&child_comp).unwrap().reference = "R1".into();
+    s.open_snapshot(Arc::new(dup));
+
+    let blocked = &s.execute(PREVIEW_MERGE, &json!({"sheet":child.id()})).unwrap()["merge_preview"];
+    assert_eq!(blocked["can_merge"], json!(false), "{blocked}");
+    assert_eq!(blocked["designator_clashes"].as_array().map(Vec::len), Some(1), "{blocked}");
+    assert_eq!(blocked["renamed_nets"], json!([]), "{blocked}");
+    assert!(blocked.get("refusal").is_none(), "clash must skip preparation and omit refusal: {blocked}");
+
+    apply(&mut s, SET_SYMBOL_FIELDS, json!({"sheet":child.id(),"symbol":child_r,"reference":"R2"}));
+    let prepared = &s.execute(PREVIEW_MERGE, &json!({"sheet":child.id()})).unwrap()["merge_preview"];
+    assert_eq!(prepared["can_merge"], json!(false), "{prepared}");
+    assert_eq!(prepared["designator_clashes"], json!([]), "{prepared}");
+    assert_eq!(prepared["renamed_nets"], json!([]), "{prepared}");
+    let refusal = prepared["refusal"].as_str().expect("once clash clears, preview must report single-terminal refusal");
+    assert!(refusal.contains("SIG") && refusal.contains("single-terminal"), "{refusal}");
+}

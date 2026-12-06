@@ -20,7 +20,7 @@ use crate::{
     CommandError, Project, Session, SheetTarget,
     clipboard::allocate,
     hierarchy::Direction,
-    nets::{Anchor, AnchorKind},
+    nets::{Anchor, AnchorKind, State},
     no_connect::Attachment,
     schematic::{Connectivity, GRID_NM, MAX_CENTER_NM, Point, Wire, WireEndpoint, wiring::Terminal},
 };
@@ -137,11 +137,12 @@ fn snap_up_grid(delta: i64) -> i64 {
 /// Choose the grid-aligned placement offset for child objects moving onto `parent`.
 ///
 /// When no child symbol, junction, net label or text note shares an exact coordinate with a
-/// parent object (the normal case right after `schematic.split_sheet` when staying and moved
-/// objects had distinct anchors), objects keep their coordinates (`(0, 0)`). Otherwise—including
-/// when preexisting coincident anchors were split across parent and child—the child's bounding
-/// box is shifted right of the parent's objects with a `4 * GRID_NM` margin so merged child
-/// objects do not stack on parent objects.
+/// parent symbol, junction, net label or text note (the normal case right after
+/// `schematic.split_sheet` when staying and moved objects had distinct anchors), objects keep
+/// their coordinates (`(0, 0)`). Otherwise—including when preexisting coincident anchors were
+/// split across parent and child—the child's bounding box is shifted right of the parent's
+/// rightmost checked anchor with a `4 * GRID_NM` margin so merged child objects do not stack
+/// on those parent anchors.
 fn placement_offset(project: &Project, parent_index: usize, child_index: usize) -> Result<Point, CommandError> {
     let Some(parent) = project.sheets.get(parent_index) else {
         return Err(CommandError::NotFound("unknown parent sheet".into()));
@@ -381,6 +382,94 @@ fn dropped_single_terminal_port_nets(
         dropped.extend(ports.iter().cloned());
     }
     dropped.into_iter().collect()
+}
+
+/// Collect `before` connectivity indices whose active persistent net record carries authored
+/// properties or explicit references (wire appearance, class bindings, authored intent,
+/// differential pair membership, voltage intent reference, ambiguity branch, or board zone/via
+/// assignment), distinguishing authored persistent nets from bare auto-allocated port records.
+fn authored_persistent_net_indices(project: &Project, before: &Connectivity) -> BTreeSet<usize> {
+    if project.net_registry.records.is_empty() {
+        return BTreeSet::new();
+    }
+    let scope = project.net_scope();
+    let referenced_ids: BTreeSet<Uuid> = project
+        .net_registry
+        .pairs
+        .iter()
+        .flat_map(|pair| [pair.positive, pair.negative])
+        .chain(project.board.zones.iter().map(|zone| zone.net))
+        .chain(
+            project
+                .board
+                .vias
+                .iter()
+                .filter_map(|via| via.net_assignment.as_ref())
+                .filter(|address| address.project == project.id && address.scope == scope)
+                .map(|address| address.net),
+        )
+        .chain(project.net_registry.records.iter().filter_map(|record| record.authored_intent.referenced_net()))
+        .chain(project.net_classes.definitions.iter().filter_map(|class| class.authored_intent.referenced_net()))
+        .chain(
+            project
+                .net_registry
+                .records
+                .iter()
+                .flat_map(|record| match &record.state {
+                    State::Ambiguous { branches, .. } => branches.as_slice(),
+                    _ => &[],
+                })
+                .copied(),
+        )
+        .collect();
+    project
+        .net_registry
+        .records
+        .iter()
+        .filter(|record| {
+            matches!(record.state, State::Active {})
+                && (record.appearance.is_some()
+                    || !record.class_bindings.is_empty()
+                    || !record.authored_intent.is_empty()
+                    || referenced_ids.contains(&record.id))
+        })
+        .filter_map(|record| project.anchor_endpoint(&record.primary))
+        .filter_map(|end| before.overview_net_index(end))
+        .collect()
+}
+
+/// Identify removed child port names on zero-terminal nets that carry authored persistent net
+/// state and have no surviving contact net label or non-removed hierarchical port anchor.
+/// Removing such a port leaves no identity anchor after merge, so reconciliation would silently
+/// retire the persistent net record without a successor and drop its authored properties.
+fn retired_persistent_port_nets(
+    project: &Project,
+    before: &Connectivity,
+    removed_ports_by_net: &BTreeMap<usize, BTreeSet<String>>,
+    removed_label_ids: &BTreeSet<u64>,
+) -> Vec<String> {
+    if removed_ports_by_net.is_empty() || project.net_registry.records.is_empty() {
+        return Vec::new();
+    }
+    let authored_nets = authored_persistent_net_indices(project, before);
+    if authored_nets.is_empty() {
+        return Vec::new();
+    }
+    let mut retired = BTreeSet::new();
+    for (&index, ports) in removed_ports_by_net {
+        if !before.nets.get(index).is_some_and(Vec::is_empty) || !authored_nets.contains(&index) {
+            continue;
+        }
+        let has_surviving_anchor = before.endpoints(index).any(|end| match end {
+            WireEndpoint::NetLabel(_) => true,
+            WireEndpoint::Label(id) => !removed_label_ids.contains(&id),
+            _ => false,
+        });
+        if !has_surviving_anchor {
+            retired.extend(ports.iter().cloned());
+        }
+    }
+    retired.into_iter().collect()
 }
 
 /// Build the shared merge plan used by both [`PREVIEW_MERGE`] and [`MERGE`].
@@ -880,6 +969,13 @@ fn merge(project: &Project, plan: &MergePreview, cursor: &mut u64) -> Result<Pro
         return Err(CommandError::InvalidParams(format!(
             "Merging this sheet would change the netlist: removing port(s) {} leaves a single-terminal net that cannot retain a persistent net identity; add a net label or connect another terminal before merging.",
             dropped_ports.join(", ")
+        )));
+    }
+    let retired_ports = retired_persistent_port_nets(project, before_graph, &removed_ports_by_net, &child_label_ids);
+    if !retired_ports.is_empty() {
+        return Err(CommandError::InvalidParams(format!(
+            "Merging this sheet would retire a persistent net identity: removing port(s) {} leaves no surviving terminal, label, or port anchor for a net with authored persistent properties; add a net label or connect terminals before merging.",
+            retired_ports.join(", ")
         )));
     }
     if !same_merged_netlist(before_graph, after_graph, &removed_ports_by_net, &child_label_ids, &surviving_junctions) {

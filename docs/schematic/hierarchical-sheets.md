@@ -150,15 +150,18 @@ into its parent sheet without editing anything. Give it the child `sheet` UUID
   port on the child sheet and will therefore revert to its generated `Net-NNNN`
   number after the merge. A single-terminal net named only by a removed child
   port cannot keep a persistent net identity without a name, so it is omitted
-  from `renamed_nets` and refused in `refusal`;
+  from `renamed_nets`; when preview proceeds past conflict checks (no
+  `local_label_conflicts` or `designator_clashes`), preparation reports that
+  refusal in `refusal` (if conflicts or clashes exist, preview skips
+  preparation and reports the refusal only after they are resolved);
 - `offset`: the grid-aligned `(x_nm, y_nm)` shift applied to child objects.
   When no child symbol, junction, net label or text note shares an exact
-  coordinate with a parent object (the normal case right after
-  `schematic.split_sheet` when staying and moved objects had distinct anchors),
-  the offset is `(0, 0)` and every object keeps its coordinates. Otherwise—including
-  when preexisting coincident anchors were split across parent and child—child
-  objects shift right of the parent's rightmost object position with a
-  4-grid-step margin;
+  coordinate with a parent symbol, junction, net label or text note (the normal
+  case right after `schematic.split_sheet` when staying and moved objects had
+  distinct anchors), the offset is `(0, 0)` and every object keeps its
+  coordinates. Otherwise—including when preexisting coincident anchors were
+  split across parent and child—child objects shift right of the parent's
+  rightmost checked anchor with a 4-grid-step margin;
 - `local_label_conflicts`: names shared by separate nets that would join on the
   parent sheet, including groups with no component terminals. The check covers
   local and global net labels, power symbols, and the parent's retained
@@ -169,10 +172,11 @@ into its parent sheet without editing anything. Give it the child `sheet` UUID
 - `designator_clashes`: any distinct part instances on parent and child that
   share a reference designator (`can_merge` is `false`; units of the same part
   instance on both sheets are allowed);
-- `refusal`: present only when there are no conflicts but preparing the merge
-  for publication would still be refused (for example, because it would change
-  the netlist, leave a single-terminal port-only net without a persistent net
-  identity, exceed sheet or net-registry limits, or fail relation checks).
+- `refusal`: present only when there are no conflicts or clashes but preparing
+  the merge for publication would still be refused (for example, because it
+  would change the netlist, leave a single-terminal port-only net or an
+  authored persistent port-only net without a surviving identity anchor, exceed
+  sheet or net-registry limits, or fail relation checks).
   Preview runs the same non-publishing preparation as `schematic.merge_sheet`
   (including net reconciliation with relocated anchors and relation checks),
   sets `can_merge` to `false`, and reports the refusal message so the preview
@@ -196,11 +200,12 @@ where the merge started.
 `schematic.merge_sheet` applies the same plan with `sheet` and
 `expected_revision` as one undo step. Child symbols, part instances, wires,
 junctions, net labels and free text notes move onto the parent sheet with their
-IDs preserved. When no child anchor coincides with a parent object, moved
-objects keep their coordinates; when any child symbol, junction, net label or
-text note shares an exact coordinate with a parent object (including preexisting
-coincident anchors split across parent and child), moved objects shift right by
-the grid-aligned `offset` reported in the preview.
+IDs preserved. When no child symbol, junction, net label or text note shares an exact
+coordinate with a parent symbol, junction, net label or text note, moved
+objects keep their coordinates; when any of those child anchors shares an exact
+coordinate with one of those parent anchors (including preexisting coincident
+anchors split across parent and child), moved objects shift right by the
+grid-aligned `offset` reported in the preview.
 The sheet symbol, hierarchical ports and child sheet are removed, and boundary
 nets are reconnected without changing which component terminals are connected.
 Nets with component terminals keep their persistent IDs; a net without
@@ -208,8 +213,10 @@ component terminals can receive a new ID when it moves to another sheet.
 Non-port net names stay intact. A multi-terminal net whose only name came from
 a removed port reverts to its generated number, so a later board update can
 report the same connections under a new name; a single-terminal net named only
-by a removed port is refused in both preview and apply rather than dropping the
-terminal or silently retiring its persistent net identity. Splitting a selection
+by a removed port—or a zero-terminal port-only net carrying authored persistent
+net properties with no surviving label or port anchor—is refused in both
+preview (once conflicts and clashes are clear) and apply rather than dropping
+the terminal or silently retiring its persistent net identity. Splitting a selection
 onto a new sheet and immediately merging it back leaves part instance IDs,
 designators, fields, persistent IDs of nets with component terminals, and board
 update previews unchanged (and coordinates unchanged when staying and moved
