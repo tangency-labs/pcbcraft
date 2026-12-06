@@ -336,8 +336,8 @@ impl PcbApp {
     }
 
     /// Refresh the live engine preview (`dry_run: true`) whenever the distance or corner
-    /// selection changes. Never mutates the project or history.
-    fn refresh_outline_corners_preview(&mut self, edit: &mut Edit) {
+    /// selection changes. Never mutates the project or history. Returns `true` when refreshed.
+    fn refresh_outline_corners_preview(&mut self, edit: &mut Edit) -> bool {
         let key = PreviewKey {
             revision: self.session.revision(),
             distance_text: edit.distance_text.clone(),
@@ -345,7 +345,7 @@ impl PcbApp {
             selected_corners: edit.selected_corners.iter().copied().collect(),
         };
         if edit.preview_key.as_ref() == Some(&key) {
-            return;
+            return false;
         }
         edit.preview_key = Some(key);
         edit.error = None;
@@ -353,12 +353,12 @@ impl PcbApp {
             Ok(size_nm) => size_nm,
             Err(error) => {
                 edit.preview = Err(error);
-                return;
+                return true;
             }
         };
         if !edit.all_corners && edit.selected_corners.is_empty() {
             edit.preview = Err("Select at least one corner or choose Whole outline.".into());
-            return;
+            return true;
         }
         let params = edit.command_params(size_nm, true);
         edit.preview = match self.session.execute(EDIT_OUTLINE_CORNERS, &params) {
@@ -371,14 +371,12 @@ impl PcbApp {
             }
             Err(error) => Err(error.to_string()),
         };
+        true
     }
 
     /// Render the Chamfer dialog, run live preview, and commit through the shared engine command.
     pub(super) fn outline_corners_dialog(&mut self, ctx: &egui::Context, mut edit: Box<Edit>) {
         let current = self.views.view(edit.source.view()).is_some_and(|view| view.control_input(&self.session) == Some(edit.source));
-        if current {
-            self.refresh_outline_corners_preview(&mut edit);
-        }
         let scope = edit.scope();
         let (mut submit, mut cancel) = (false, false);
         let closing = shell::dialog_width(ctx, "outline_corners_dialog", "Chamfer Outline Corners", 460.0, |ui| {
@@ -436,6 +434,10 @@ impl PcbApp {
                 });
             }
 
+            if current && self.refresh_outline_corners_preview(&mut edit) {
+                ui.ctx().request_repaint();
+            }
+
             ui.add_space(8.0);
             let preview_ref = edit.preview.as_ref().ok();
             let chosen: BTreeSet<usize> = if edit.all_corners { edit.eligible.clone() } else { edit.selected_corners.clone() };
@@ -469,7 +471,7 @@ impl PcbApp {
             });
         });
 
-        if submit && current && edit.can_apply() {
+        if !cancel && !closing && submit && current && edit.can_apply() {
             if let Ok(plan) = &edit.preview {
                 let size_nm = plan.size_nm;
                 let drawing = edit.drawing;
