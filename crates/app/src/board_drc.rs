@@ -685,9 +685,9 @@ mod tests {
         let drawing_id = board.drawings()[0].id.to_string();
 
         let only_bottom = BTreeSet::from([bottom.to_string()]);
-        assert_eq!(finding_hidden_layers(&[track_id.clone()], board, &only_bottom), vec!["Bottom"]);
+        assert_eq!(finding_hidden_layers(std::slice::from_ref(&track_id), board, &only_bottom), vec!["Bottom"]);
         assert_eq!(finding_hidden_layers(&[arc_id], board, &only_bottom), vec!["Bottom"]);
-        assert!(finding_hidden_layers(&[via_id.clone()], board, &only_bottom).is_empty(), "via stays visible while Top is shown");
+        assert!(finding_hidden_layers(std::slice::from_ref(&via_id), board, &only_bottom).is_empty(), "via stays visible while Top is shown");
         let both_copper = BTreeSet::from([top.to_string(), bottom.to_string()]);
         assert_eq!(finding_hidden_layers(&[via_id], board, &both_copper), vec!["Top", "Bottom"]);
         let hidden_outline = BTreeSet::from([outline.to_string()]);
