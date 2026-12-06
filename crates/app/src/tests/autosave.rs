@@ -214,7 +214,7 @@ fn a_dialog_and_a_running_save_hold_back_the_timed_save() {
     h.state_mut().preferences.save_to_project_minutes = 1;
     place(&mut h, 0);
     run_at(&mut h, 2.0);
-    h.state_mut().dialog = Dialog::OpenLocation;
+    h.state_mut().dialog = Dialog::SaveEncoding;
     run_at(&mut h, 64.0);
     assert_eq!(tree(&root), saved);
     assert!(!h.state().files.busy());

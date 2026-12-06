@@ -73,7 +73,7 @@ impl Cuts {
         }
         let combined_error = match self.subtract_grouped(stock.clone(), canceled, true) {
             Ok(material) => return Ok(material),
-            Err(error) if point_classification_refused(&error) => error,
+            Err(error) if order_dependent_refusal(&error) => error,
             Err(error) => return Err(error),
         };
         self.subtract_individually(stock, self.candidates(bounds), canceled)
@@ -135,7 +135,7 @@ impl Cuts {
                     ids.push(groups.len());
                     groups.push(combined);
                 }
-                Err(error) if retry_components && point_classification_refused(&error) => {
+                Err(error) if retry_components && order_dependent_refusal(&error) => {
                     stock =
                         self.subtract_individually(stock, group, canceled).map_err(|cause| format!("{error}; individual component cut: {cause}"))?;
                     if stock.is_empty() {
@@ -172,9 +172,12 @@ impl Cuts {
     }
 }
 
-/// Restrict the alternate Boolean ordering to the kernel refusal it addresses.
-fn point_classification_refused(error: &str) -> bool {
-    error.contains("compute_point_parameters: no single nearest point")
+/// Restrict the alternate Boolean ordering to the kernel refusals it addresses: a point
+/// the kernel cannot classify, or a result loop left open where a cutter's vertex meets
+/// another boundary (#856). Subtracting the cutters one at a time builds different
+/// intermediate boundaries; other errors are returned unchanged.
+fn order_dependent_refusal(error: &str) -> bool {
+    error.contains("compute_point_parameters: no single nearest point") || error.contains("boundary loop that does not close")
 }
 
 /// Envelopes in separate components cannot influence each other's Boolean operands.

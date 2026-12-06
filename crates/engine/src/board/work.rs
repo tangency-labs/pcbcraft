@@ -8,6 +8,7 @@ use std::sync::Arc;
 pub struct Source {
     pub(crate) snapshot: Arc<Project>,
     pub(crate) fill_authority: Arc<()>,
+    pub(crate) fill_slot_stamp: Option<super::fill::SlotStamp>,
     pub(crate) session: Arc<()>,
     pub(crate) opening: u64,
     pub(crate) revision: u64,
@@ -24,11 +25,11 @@ impl Source {
     pub fn revision(&self) -> u64 {
         self.revision
     }
-    /// Reject explicit repour/removal even though it leaves authored revision unchanged.
+    /// Reject explicit repour/removal and, for a Ready reader, replacement of its exact slot.
     pub(crate) fn fill_current(&self) -> bool {
-        Arc::ptr_eq(&self.fill_authority, &self.snapshot.fill_authority())
+        self.snapshot.fill_source_current(self.target, &self.fill_authority, self.fill_slot_stamp.as_ref())
     }
-    /// Reject a different session, project reopening, changed rules or replaced snapshot.
+    /// Reject a different session, project opening, authored revision or required fill source.
     pub fn is_current(&self, session: &Session) -> bool {
         self.fill_current()
             && Arc::ptr_eq(&self.session, &session.clearance_identity)

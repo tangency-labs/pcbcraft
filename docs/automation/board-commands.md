@@ -1,5 +1,23 @@
 # MCP board and connectivity commands
 
+## Creating a board
+
+`pcb.create_board` adds the project's first board. Without `setup` the board has
+only its Board Outline layer and no copper. Initialize the setup before adding
+tracks, zones or footprints that require a stackup. Simple footprints can be
+placed before initialization. The reply carries `next`:
+`{"command":"pcb.initialize_board_setup","board":"<board uuid>","reason":"..."}`,
+also when `inspect: false` reduces the reply to the revision. Call
+`pcb.initialize_board_setup` with an even `copper_layers` count from 2 through 64
+and the current `expected_revision` next. A board created with `setup` already has
+its layers and its reply has no `next`.
+
+When `setup` is omitted, initializing keeps the IDs of the technical layers the
+board already reports, including the Board Outline layer, so outline drawings stay
+on it and an ID read before initializing still addresses the same layer. A
+complete `setup` supplied by the caller is adopted as given: keep those layer IDs
+in it to preserve them. Only the board document changes.
+
 ## Placement origin
 
 `pcb.set_placement_origin` requires an explicit `board`, `expected_revision` and
@@ -120,6 +138,20 @@ diameter and drill bounds. Omitted dimensions on track/via creation use the same
 preferred sizes as the GUI. See [board-rules.md](../pcb/board-rules.md) for the full
 property, precedence, compatibility and undo contract.
 
+## Overlapping symbols
+
+`schematic.check_overlaps` takes no parameters and returns a read-only,
+revision-qualified `overlap_check`, also with `inspect:false` and in read-only
+sessions. Its `sheets` array lists only sheets with overlaps; each entry names
+the `sheet`, its `name` and `groups`, and each group lists its `symbols` (stable
+`symbol` ID and displayed `reference`) with the `bounds` covering them in
+nanometres. `total_groups` and `total_symbols` count every group. A symbol's body
+is its own drawing after rotation, mirror and position; pin leads, fields and
+wires are excluded, and bodies that only touch do not overlap. Text inside the
+drawing counts by its anchor point only. This is the rule behind the editor's
+[overlap badge](../editor-guide.md#overlapping-symbols); free text, labels and pin
+names are not checked yet.
+
 ## Intentional no-connect targets
 
 `schematic.set_no_connect` uses `target: {"part":"component-N","terminal":"1"}`
@@ -148,6 +180,45 @@ commands or Delete before connecting; saved conflicts from older projects are
 preserved and remain reportable.
 
 
+## Differential pairs
+
+`nets.create_pair`, `nets.update_pair` and `nets.remove_pair` take
+`expected_revision` and a `pair` UUID. Encode the revision as an unsigned
+64-bit JSON integer token without a fraction or exponent: for instance, `1`,
+not `1.0` or `1e0`. JSON Schema's `integer` type checks the numeric value, not
+its original token. Use a fresh UUID to create a pair, or read its saved UUID
+from `project.inspect` (`project.net_registry.pairs`) for updates and removal.
+Create and update also take `name`, `positive` and `negative`. A name must be
+trimmed, control-free, and contain 1–200 Unicode code points. UUIDs are non-nil
+hyphenated strings; the engine compares parsed identities regardless of letter
+case. The two members must be distinct persistent net UUIDs in the open
+project's registry and cannot belong to another pair; new pairs and changed
+endpoints require active (live) net members. Display names do not
+identify pairs or nets. Remove takes only the pair UUID and revision and leaves
+both member nets in place. Update preserves the pair UUID; renaming without
+changing endpoints keeps stored review state, while changing an endpoint or
+passing `reviewed: true` clears `NeedsReview` back to `Active` once both
+resulting member nets are active (passing `reviewed: true` when either member
+is inactive returns `invalid_params`). Identical edits do not advance the
+revision. All three commands
+require an edit-scoped session; read-only sessions return `out_of_scope` on both
+direct and prepared edit entry points.
+
+Set `dry_run: true` on any of the three commands to validate it and return a
+`pair_change` with `changed`, `before` and `after`, even with `inspect: false`.
+A missing record on either side is `null`. Dry runs do not publish state or add
+history. To apply the proposed edit, send the same parameters without `dry_run`.
+These commands honor the caller's command API version pin, including dry runs.
+For live MCP and Assistant requests, cancellation before the commit grant
+leaves the document and history unchanged. Previews and identical updates do
+not consume the grant.
+A stale revision returns `stale_revision`; a missing pair on update or removal
+returns `not_found`; exceeding the pair count, registry byte limit, or native
+per-file or project byte budget returns `cap_exceeded`. Each applied change has
+one Undo step, and none alters
+connectivity or copper. See the
+[native relationship contract](../formats/net-registry-storage.md#differential-pair-records).
+
 ## Explicit net-class rules
 
 `net_classes.create`, `net_classes.update` and `net_classes.remove` author the
@@ -174,6 +245,37 @@ Standalone via net intent uses `pcb.add_via` with optional `target`, or
 revision-checked GUI transactions. See [via net assignments](../pcb/via-net-assignments.md)
 for target qualification, inspection and unresolved-state behavior.
 
+## Footprint moves and dragged tracks
+
+`pcb.set_footprint_transform` and `pcb.align_footprints` carry the ends of tracks
+that sit on a moved pad on the track's layer; the rest of each track stretches
+(see [align to a reference footprint](../pcb/align-to-reference-footprint.md)).
+Their result names those tracks in `dragged_tracks`, taken from the same pass
+that moves them:
+
+```json
+{"revision": 12, "dragged_tracks": {
+  "board": "<board uuid>", "count": 1, "truncated": false,
+  "tracks": [{"id": "<track uuid>", "layer": "<layer uuid>", "width_nm": 250000, "locked": false,
+              "start": {"x_nm": 1000000, "y_nm": 1000000}, "end": {"x_nm": 0, "y_nm": 2000000}}]}}
+```
+
+Each entry has the shape of a track in the board inspection, with its committed
+ends, in track-ID order. Identity, layer and width never change; tracks carry no
+net of their own, so the net comes from board connectivity. `count` is the total
+number of dragged tracks. The list stops at 256 entries (`truncated: true` when
+more moved); read the board back for the rest. A move that drags nothing, or an
+unchanged transform that makes no edit, reports `count: 0` and an empty list.
+
+With the default `inspect: true`, `dragged_tracks` is added beside the project
+inspection. With `inspect: false` the result is only `revision` and
+`dragged_tracks`. Undo restores the tracks with the footprints in one step.
+In an open editor, a move whose complete reply (the inspection with
+`dragged_tracks`) would exceed the 16 MiB live reply limit is refused with
+`cap_exceeded` before anything changes; retry it with `inspect: false`.
+Set-pitch distribution (`pitch_nm`) runs as a prepared copper edit and does not
+report its dragged tracks yet, and neither does `pcb.move_items`.
+
 ## Route planning and connected drags
 
 `pcb.plan_route` reads the current board and returns points, a planning outcome,
@@ -184,8 +286,8 @@ Submit a reached plan's `replacements` and `via_moves` with the route and its
 captured revision.
 
 `pcb.reshape_tracks` accepts the same explicit modes and `expected_revision` for
-up to 256 directly dragged segments. Highlight validates the requested geometry,
+up to 256 directly dragged segments. A track row can include intermediate `bends`
+when rerouting between fixed contacts. Highlight validates the requested geometry,
 Walkaround can add detour legs, and Shove can also move eligible neighboring copper.
-When a board has an authored zone, `pcb.plan_route` keeps vias fixed and
-`pcb.reshape_tracks` refuses policy-driven drags. See the
+On boards with enabled pours, connected drags support Highlight and both Shove modes. See the
 [route planning and drag contract](../pcb/route-planning.md#through-vias-and-connected-segment-drags).
