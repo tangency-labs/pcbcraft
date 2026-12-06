@@ -159,77 +159,89 @@ pub struct ShortcutSpec {
 /// Ordered section names shown in Preferences → Shortcuts.
 pub const SECTIONS: &[&str] = &["File", "Edit", "View", "Schematic", "Board", "Library Editors", "Assistant"];
 
+const fn spec(id: &'static str, section: &'static str, label: &'static str, defaults: &'static [&'static str], scope: Scope) -> ShortcutSpec {
+    ShortcutSpec { id, section, label, defaults, scope, desktop_only: false, editable: true }
+}
+
+const fn desktop(id: &'static str, section: &'static str, label: &'static str, defaults: &'static [&'static str], scope: Scope) -> ShortcutSpec {
+    ShortcutSpec { id, section, label, defaults, scope, desktop_only: true, editable: true }
+}
+
+const fn read_only(id: &'static str, section: &'static str, label: &'static str, defaults: &'static [&'static str]) -> ShortcutSpec {
+    ShortcutSpec { id, section, label, defaults, scope: Scope::Everywhere, desktop_only: false, editable: false }
+}
+
 /// Static catalog of every shortcut registered in PCBCraft.
 pub const SHORTCUTS: &[ShortcutSpec] = &[
     // File
-    ShortcutSpec { id: FILE_NEW, section: "File", label: "New project", defaults: &["Ctrl+N"], scope: Scope::Everywhere, desktop_only: true, editable: true },
-    ShortcutSpec { id: FILE_OPEN, section: "File", label: "Open project", defaults: &["Ctrl+O"], scope: Scope::Everywhere, desktop_only: true, editable: true },
-    ShortcutSpec { id: FILE_SAVE, section: "File", label: "Save / Publish", defaults: &["Ctrl+S"], scope: Scope::Everywhere, desktop_only: true, editable: true },
-    ShortcutSpec { id: FILE_SAVE_AS, section: "File", label: "Save project as", defaults: &["Ctrl+Shift+S"], scope: Scope::Everywhere, desktop_only: true, editable: true },
-    ShortcutSpec { id: FILE_PREFERENCES, section: "File", label: "Preferences", defaults: &["Ctrl+Comma"], scope: Scope::Everywhere, desktop_only: false, editable: true },
-    ShortcutSpec { id: FILE_COMMAND_SEARCH, section: "File", label: "Search commands", defaults: &["Ctrl+K"], scope: Scope::Everywhere, desktop_only: true, editable: true },
-    ShortcutSpec { id: FILE_QUIT, section: "File", label: "Quit", defaults: &["Ctrl+Q"], scope: Scope::Everywhere, desktop_only: true, editable: true },
+    desktop(FILE_NEW, "File", "New project", &["Ctrl+N"], Scope::Everywhere),
+    desktop(FILE_OPEN, "File", "Open project", &["Ctrl+O"], Scope::Everywhere),
+    desktop(FILE_SAVE, "File", "Save / Publish", &["Ctrl+S"], Scope::Everywhere),
+    desktop(FILE_SAVE_AS, "File", "Save project as", &["Ctrl+Shift+S"], Scope::Everywhere),
+    spec(FILE_PREFERENCES, "File", "Preferences", &["Ctrl+Comma"], Scope::Everywhere),
+    desktop(FILE_COMMAND_SEARCH, "File", "Search commands", &["Ctrl+K"], Scope::Everywhere),
+    desktop(FILE_QUIT, "File", "Quit", &["Ctrl+Q"], Scope::Everywhere),
     // Edit
-    ShortcutSpec { id: EDIT_UNDO, section: "Edit", label: "Undo", defaults: &["Ctrl+Z"], scope: Scope::Everywhere, desktop_only: false, editable: true },
-    ShortcutSpec { id: EDIT_REDO, section: "Edit", label: "Redo", defaults: &["Ctrl+Y", "Ctrl+Shift+Z"], scope: Scope::Everywhere, desktop_only: false, editable: true },
-    ShortcutSpec { id: EDIT_COPY, section: "Edit", label: "Copy", defaults: &["Ctrl+C"], scope: Scope::Everywhere, desktop_only: false, editable: false },
-    ShortcutSpec { id: EDIT_CUT, section: "Edit", label: "Cut", defaults: &["Ctrl+X"], scope: Scope::Everywhere, desktop_only: false, editable: false },
-    ShortcutSpec { id: EDIT_PASTE, section: "Edit", label: "Paste", defaults: &["Ctrl+V"], scope: Scope::Everywhere, desktop_only: false, editable: false },
-    ShortcutSpec { id: EDIT_PASTE_OPTIONS, section: "Edit", label: "Paste options", defaults: &["Ctrl+Shift+V"], scope: Scope::Everywhere, desktop_only: false, editable: true },
-    ShortcutSpec { id: EDIT_DUPLICATE, section: "Edit", label: "Duplicate", defaults: &["Ctrl+D"], scope: Scope::Everywhere, desktop_only: false, editable: true },
-    ShortcutSpec { id: EDIT_SELECT_ALL, section: "Edit", label: "Select all", defaults: &["Ctrl+A"], scope: Scope::Everywhere, desktop_only: false, editable: true },
-    ShortcutSpec { id: EDIT_DELETE, section: "Edit", label: "Delete", defaults: &["Delete"], scope: Scope::Everywhere, desktop_only: false, editable: false },
+    spec(EDIT_UNDO, "Edit", "Undo", &["Ctrl+Z"], Scope::Everywhere),
+    spec(EDIT_REDO, "Edit", "Redo", &["Ctrl+Y", "Ctrl+Shift+Z"], Scope::Everywhere),
+    read_only(EDIT_COPY, "Edit", "Copy", &["Ctrl+C"]),
+    read_only(EDIT_CUT, "Edit", "Cut", &["Ctrl+X"]),
+    read_only(EDIT_PASTE, "Edit", "Paste", &["Ctrl+V"]),
+    spec(EDIT_PASTE_OPTIONS, "Edit", "Paste options", &["Ctrl+Shift+V"], Scope::Everywhere),
+    spec(EDIT_DUPLICATE, "Edit", "Duplicate", &["Ctrl+D"], Scope::Everywhere),
+    spec(EDIT_SELECT_ALL, "Edit", "Select all", &["Ctrl+A"], Scope::Everywhere),
+    read_only(EDIT_DELETE, "Edit", "Delete", &["Delete"]),
     // View
-    ShortcutSpec { id: VIEW_SWITCH_UNITS, section: "View", label: "Switch units", defaults: &["Ctrl+U"], scope: Scope::Everywhere, desktop_only: false, editable: true },
-    ShortcutSpec { id: VIEW_GRID_FINER, section: "View", label: "Finer grid", defaults: &["N"], scope: Scope::Everywhere, desktop_only: false, editable: true },
-    ShortcutSpec { id: VIEW_GRID_COARSER, section: "View", label: "Coarser grid", defaults: &["Shift+N"], scope: Scope::Everywhere, desktop_only: false, editable: true },
-    ShortcutSpec { id: VIEW_HIGHLIGHT_NET, section: "View", label: "Highlight net", defaults: &["Backtick"], scope: Scope::Everywhere, desktop_only: false, editable: true },
+    spec(VIEW_SWITCH_UNITS, "View", "Switch units", &["Ctrl+U"], Scope::Everywhere),
+    spec(VIEW_GRID_FINER, "View", "Finer grid", &["N"], Scope::Everywhere),
+    spec(VIEW_GRID_COARSER, "View", "Coarser grid", &["Shift+N"], Scope::Everywhere),
+    spec(VIEW_HIGHLIGHT_NET, "View", "Highlight net", &["Backtick"], Scope::Everywhere),
     // Schematic
-    ShortcutSpec { id: SCHEMATIC_ADD_SYMBOL, section: "Schematic", label: "Add symbol", defaults: &["A"], scope: Scope::Schematic, desktop_only: false, editable: true },
-    ShortcutSpec { id: SCHEMATIC_ADD_POWER, section: "Schematic", label: "Place power/ground", defaults: &["P"], scope: Scope::Schematic, desktop_only: false, editable: true },
-    ShortcutSpec { id: SCHEMATIC_DRAW_WIRE, section: "Schematic", label: "Draw wire", defaults: &["W"], scope: Scope::Schematic, desktop_only: false, editable: true },
-    ShortcutSpec { id: SCHEMATIC_ADD_TEXT, section: "Schematic", label: "Place text", defaults: &["T"], scope: Scope::Schematic, desktop_only: false, editable: true },
-    ShortcutSpec { id: SCHEMATIC_ADD_LOCAL_LABEL, section: "Schematic", label: "Place local label", defaults: &["L"], scope: Scope::Schematic, desktop_only: false, editable: true },
-    ShortcutSpec { id: SCHEMATIC_ADD_GLOBAL_LABEL, section: "Schematic", label: "Place global label", defaults: &["Ctrl+L"], scope: Scope::Schematic, desktop_only: false, editable: true },
-    ShortcutSpec { id: SCHEMATIC_ADD_HIERARCHICAL_LABEL, section: "Schematic", label: "Place hierarchical label", defaults: &["H"], scope: Scope::Schematic, desktop_only: false, editable: true },
-    ShortcutSpec { id: SCHEMATIC_ADD_SHEET, section: "Schematic", label: "Place hierarchical sheet", defaults: &["S"], scope: Scope::Schematic, desktop_only: false, editable: true },
-    ShortcutSpec { id: SCHEMATIC_MOVE, section: "Schematic", label: "Move", defaults: &["M"], scope: Scope::Schematic, desktop_only: false, editable: true },
-    ShortcutSpec { id: SCHEMATIC_GRAB, section: "Schematic", label: "Grab", defaults: &["G"], scope: Scope::Schematic, desktop_only: false, editable: true },
-    ShortcutSpec { id: SCHEMATIC_ROTATE, section: "Schematic", label: "Rotate", defaults: &["R"], scope: Scope::Schematic, desktop_only: false, editable: true },
-    ShortcutSpec { id: SCHEMATIC_MIRROR_X, section: "Schematic", label: "Mirror X", defaults: &["X"], scope: Scope::Schematic, desktop_only: false, editable: true },
-    ShortcutSpec { id: SCHEMATIC_MIRROR_Y, section: "Schematic", label: "Mirror Y", defaults: &["Y"], scope: Scope::Schematic, desktop_only: false, editable: true },
-    ShortcutSpec { id: SCHEMATIC_EDIT, section: "Schematic", label: "Edit fields", defaults: &["E"], scope: Scope::Schematic, desktop_only: false, editable: true },
-    ShortcutSpec { id: SCHEMATIC_DATASHEET, section: "Schematic", label: "Open component datasheet", defaults: &["D"], scope: Scope::Schematic, desktop_only: false, editable: true },
-    ShortcutSpec { id: SCHEMATIC_NO_CONNECT, section: "Schematic", label: "Mark no connect", defaults: &["Q"], scope: Scope::Schematic, desktop_only: false, editable: true },
-    ShortcutSpec { id: SCHEMATIC_LEAVE_SHEET, section: "Schematic", label: "Leave sheet", defaults: &["Alt+Backspace"], scope: Scope::Schematic, desktop_only: false, editable: true },
+    spec(SCHEMATIC_ADD_SYMBOL, "Schematic", "Add symbol", &["A"], Scope::Schematic),
+    spec(SCHEMATIC_ADD_POWER, "Schematic", "Place power/ground", &["P"], Scope::Schematic),
+    spec(SCHEMATIC_DRAW_WIRE, "Schematic", "Draw wire", &["W"], Scope::Schematic),
+    spec(SCHEMATIC_ADD_TEXT, "Schematic", "Place text", &["T"], Scope::Schematic),
+    spec(SCHEMATIC_ADD_LOCAL_LABEL, "Schematic", "Place local label", &["L"], Scope::Schematic),
+    spec(SCHEMATIC_ADD_GLOBAL_LABEL, "Schematic", "Place global label", &["Ctrl+L"], Scope::Schematic),
+    spec(SCHEMATIC_ADD_HIERARCHICAL_LABEL, "Schematic", "Place hierarchical label", &["H"], Scope::Schematic),
+    spec(SCHEMATIC_ADD_SHEET, "Schematic", "Place hierarchical sheet", &["S"], Scope::Schematic),
+    spec(SCHEMATIC_MOVE, "Schematic", "Move", &["M"], Scope::Schematic),
+    spec(SCHEMATIC_GRAB, "Schematic", "Grab", &["G"], Scope::Schematic),
+    spec(SCHEMATIC_ROTATE, "Schematic", "Rotate", &["R"], Scope::Schematic),
+    spec(SCHEMATIC_MIRROR_X, "Schematic", "Mirror X", &["X"], Scope::Schematic),
+    spec(SCHEMATIC_MIRROR_Y, "Schematic", "Mirror Y", &["Y"], Scope::Schematic),
+    spec(SCHEMATIC_EDIT, "Schematic", "Edit fields", &["E"], Scope::Schematic),
+    spec(SCHEMATIC_DATASHEET, "Schematic", "Open component datasheet", &["D"], Scope::Schematic),
+    spec(SCHEMATIC_NO_CONNECT, "Schematic", "Mark no connect", &["Q"], Scope::Schematic),
+    spec(SCHEMATIC_LEAVE_SHEET, "Schematic", "Leave sheet", &["Alt+Backspace"], Scope::Schematic),
     // Board
-    ShortcutSpec { id: BOARD_ROUTE, section: "Board", label: "Route track", defaults: &["X"], scope: Scope::Board, desktop_only: false, editable: true },
-    ShortcutSpec { id: BOARD_VIA, section: "Board", label: "Place via", defaults: &["Ctrl+Shift+X"], scope: Scope::Board, desktop_only: false, editable: true },
-    ShortcutSpec { id: BOARD_MEASURE, section: "Board", label: "Measure distance", defaults: &["Ctrl+Shift+M"], scope: Scope::Board, desktop_only: false, editable: true },
-    ShortcutSpec { id: BOARD_POUR_COPPER, section: "Board", label: "Pour copper", defaults: &["B"], scope: Scope::Board, desktop_only: false, editable: true },
-    ShortcutSpec { id: BOARD_REMOVE_POURS, section: "Board", label: "Remove pours", defaults: &["Ctrl+B"], scope: Scope::Board, desktop_only: false, editable: true },
-    ShortcutSpec { id: BOARD_FRONT_LAYER, section: "Board", label: "Front copper layer", defaults: &["PageUp"], scope: Scope::Board, desktop_only: false, editable: true },
-    ShortcutSpec { id: BOARD_BACK_LAYER, section: "Board", label: "Back copper layer", defaults: &["PageDown"], scope: Scope::Board, desktop_only: false, editable: true },
-    ShortcutSpec { id: BOARD_NEXT_LAYER, section: "Board", label: "Next layer", defaults: &["Plus"], scope: Scope::Board, desktop_only: false, editable: true },
-    ShortcutSpec { id: BOARD_PREV_LAYER, section: "Board", label: "Previous layer", defaults: &["Minus"], scope: Scope::Board, desktop_only: false, editable: true },
-    ShortcutSpec { id: BOARD_MOVE, section: "Board", label: "Move", defaults: &["M"], scope: Scope::Board, desktop_only: false, editable: true },
-    ShortcutSpec { id: BOARD_ROTATE_CCW, section: "Board", label: "Rotate counterclockwise", defaults: &["R"], scope: Scope::Board, desktop_only: false, editable: true },
-    ShortcutSpec { id: BOARD_ROTATE_CW, section: "Board", label: "Rotate clockwise", defaults: &["Shift+R"], scope: Scope::Board, desktop_only: false, editable: true },
-    ShortcutSpec { id: BOARD_FLIP, section: "Board", label: "Flip", defaults: &["F"], scope: Scope::Board, desktop_only: false, editable: true },
-    ShortcutSpec { id: BOARD_SELECT_CONNECTED, section: "Board", label: "Select connected copper", defaults: &["U"], scope: Scope::Board, desktop_only: false, editable: true },
-    ShortcutSpec { id: BOARD_DRAG_TRACK, section: "Board", label: "Drag track segment", defaults: &["D"], scope: Scope::Board, desktop_only: false, editable: true },
+    spec(BOARD_ROUTE, "Board", "Route track", &["X"], Scope::Board),
+    spec(BOARD_VIA, "Board", "Place via", &["Ctrl+Shift+X"], Scope::Board),
+    spec(BOARD_MEASURE, "Board", "Measure distance", &["Ctrl+Shift+M"], Scope::Board),
+    spec(BOARD_POUR_COPPER, "Board", "Pour copper", &["B"], Scope::Board),
+    spec(BOARD_REMOVE_POURS, "Board", "Remove pours", &["Ctrl+B"], Scope::Board),
+    spec(BOARD_FRONT_LAYER, "Board", "Front copper layer", &["PageUp"], Scope::Board),
+    spec(BOARD_BACK_LAYER, "Board", "Back copper layer", &["PageDown"], Scope::Board),
+    spec(BOARD_NEXT_LAYER, "Board", "Next layer", &["Plus"], Scope::Board),
+    spec(BOARD_PREV_LAYER, "Board", "Previous layer", &["Minus"], Scope::Board),
+    spec(BOARD_MOVE, "Board", "Move", &["M"], Scope::Board),
+    spec(BOARD_ROTATE_CCW, "Board", "Rotate counterclockwise", &["R"], Scope::Board),
+    spec(BOARD_ROTATE_CW, "Board", "Rotate clockwise", &["Shift+R"], Scope::Board),
+    spec(BOARD_FLIP, "Board", "Flip", &["F"], Scope::Board),
+    spec(BOARD_SELECT_CONNECTED, "Board", "Select connected copper", &["U"], Scope::Board),
+    spec(BOARD_DRAG_TRACK, "Board", "Drag track segment", &["D"], Scope::Board),
     // Library Editors
-    ShortcutSpec { id: LIBRARY_PLACE_PIN_PAD, section: "Library Editors", label: "Place pin / pad", defaults: &["P"], scope: Scope::LibraryEditor, desktop_only: false, editable: true },
-    ShortcutSpec { id: LIBRARY_PLACE_LINE, section: "Library Editors", label: "Draw line", defaults: &["L"], scope: Scope::LibraryEditor, desktop_only: false, editable: true },
-    ShortcutSpec { id: LIBRARY_PLACE_TEXT, section: "Library Editors", label: "Place text", defaults: &["T"], scope: Scope::LibraryEditor, desktop_only: false, editable: true },
-    ShortcutSpec { id: LIBRARY_PLACE_COURTYARD, section: "Library Editors", label: "Draw courtyard", defaults: &["C"], scope: Scope::LibraryEditor, desktop_only: false, editable: true },
-    ShortcutSpec { id: LIBRARY_MOVE, section: "Library Editors", label: "Move", defaults: &["M"], scope: Scope::LibraryEditor, desktop_only: false, editable: true },
-    ShortcutSpec { id: LIBRARY_ROTATE_CCW, section: "Library Editors", label: "Rotate counterclockwise", defaults: &["R"], scope: Scope::LibraryEditor, desktop_only: false, editable: true },
-    ShortcutSpec { id: LIBRARY_ROTATE_CW, section: "Library Editors", label: "Rotate clockwise", defaults: &["Shift+R"], scope: Scope::LibraryEditor, desktop_only: false, editable: true },
-    ShortcutSpec { id: LIBRARY_PROPERTIES, section: "Library Editors", label: "Properties", defaults: &["E"], scope: Scope::LibraryEditor, desktop_only: false, editable: true },
+    spec(LIBRARY_PLACE_PIN_PAD, "Library Editors", "Place pin / pad", &["P"], Scope::LibraryEditor),
+    spec(LIBRARY_PLACE_LINE, "Library Editors", "Draw line", &["L"], Scope::LibraryEditor),
+    spec(LIBRARY_PLACE_TEXT, "Library Editors", "Place text", &["T"], Scope::LibraryEditor),
+    spec(LIBRARY_PLACE_COURTYARD, "Library Editors", "Draw courtyard", &["C"], Scope::LibraryEditor),
+    spec(LIBRARY_MOVE, "Library Editors", "Move", &["M"], Scope::LibraryEditor),
+    spec(LIBRARY_ROTATE_CCW, "Library Editors", "Rotate counterclockwise", &["R"], Scope::LibraryEditor),
+    spec(LIBRARY_ROTATE_CW, "Library Editors", "Rotate clockwise", &["Shift+R"], Scope::LibraryEditor),
+    spec(LIBRARY_PROPERTIES, "Library Editors", "Properties", &["E"], Scope::LibraryEditor),
     // Assistant
-    ShortcutSpec { id: ASSISTANT_TOGGLE, section: "Assistant", label: "Toggle Assistant", defaults: &["Ctrl+Shift+A"], scope: Scope::Everywhere, desktop_only: true, editable: true },
-    ShortcutSpec { id: ASSISTANT_NEW_CHAT, section: "Assistant", label: "New Assistant chat", defaults: &["Ctrl+Shift+L"], scope: Scope::Everywhere, desktop_only: true, editable: true },
+    desktop(ASSISTANT_TOGGLE, "Assistant", "Toggle Assistant", &["Ctrl+Shift+A"], Scope::Everywhere),
+    desktop(ASSISTANT_NEW_CHAT, "Assistant", "New Assistant chat", &["Ctrl+Shift+L"], Scope::Everywhere),
 ];
 
 /// Look up a shortcut specification by action id.
@@ -422,10 +434,7 @@ impl Keymap {
         if self.matches_chord(id, &name) {
             return true;
         }
-        if matches!(name.as_str(), "Shift+Plus" | "Shift+Equals")
-            && self.matches_chord(id, "Plus")
-            && self.commands_for(&name).is_empty()
-        {
+        if matches!(name.as_str(), "Shift+Plus" | "Shift+Equals") && self.matches_chord(id, "Plus") && self.commands_for(&name).is_empty() {
             return true;
         }
         false
@@ -500,11 +509,7 @@ impl Keymap {
         if !spec.editable {
             return Err(BindError::ReadOnly(spec.id));
         }
-        let canonical = if key.is_empty() {
-            String::new()
-        } else {
-            canonical_key(key).ok_or_else(|| BindError::InvalidKey(key.to_owned()))?
-        };
+        let canonical = if key.is_empty() { String::new() } else { canonical_key(key).ok_or_else(|| BindError::InvalidKey(key.to_owned()))? };
         let key = canonical.as_str();
         if !key.is_empty() && is_reserved(key) {
             return Err(BindError::Reserved(canonical));
@@ -885,10 +890,10 @@ mod tests {
         assert_eq!(km.effective(SCHEMATIC_ROTATE), None);
 
         // Binding an Everywhere action onto a key held in multiple workspaces conflicts with all.
-        assert_eq!(km.bind(VIEW_GRID_FINER, "M", false), Err(BindError::Conflict {
-            key: "M".to_owned(),
-            holders: vec![SCHEMATIC_MOVE, BOARD_MOVE, LIBRARY_MOVE],
-        }));
+        assert_eq!(
+            km.bind(VIEW_GRID_FINER, "M", false),
+            Err(BindError::Conflict { key: "M".to_owned(), holders: vec![SCHEMATIC_MOVE, BOARD_MOVE, LIBRARY_MOVE] })
+        );
         assert_eq!(km.bind(VIEW_GRID_FINER, "M", true), Ok(()));
         assert_eq!(km.effective(SCHEMATIC_MOVE), None);
         assert_eq!(km.effective(BOARD_MOVE), None);

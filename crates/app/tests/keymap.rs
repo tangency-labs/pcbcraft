@@ -51,6 +51,8 @@ fn enter_new_schematic(h: &mut Harness<'_, PcbApp>) {
 fn enter_new_board(h: &mut Harness<'_, PcbApp>) {
     click(h, "Home");
     click(h, "New PCB");
+    click(h, "Board setup");
+    click(h, "Apply board setup");
     h.get_by_label("PCB canvas");
 }
 
