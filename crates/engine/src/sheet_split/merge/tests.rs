@@ -1573,3 +1573,147 @@ fn merge_preview_reports_single_terminal_refusal_after_designator_clash_clears()
     let refusal = prepared["refusal"].as_str().expect("once clash clears, preview must report single-terminal refusal");
     assert!(refusal.contains("SIG") && refusal.contains("single-terminal"), "{refusal}");
 }
+
+/// Bends on disposable child port wires (and their generated legs) are discarded by merge and
+/// must not fail the shifted coordinate bounds check when all retained geometry fits.
+#[test]
+fn merge_ignores_discarded_port_wire_bends_in_offset_bounds_check() {
+    use crate::sheet_text::ADD as ADD_TEXT;
+    use crate::wire::GeneratedLeg;
+
+    let far_x = 775 * GRID_NM;
+    assert!(far_x <= MAX_CENTER_NM);
+    assert!(far_x + 4 * GRID_NM > MAX_CENTER_NM);
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let main = s.project().unwrap().sheet_target();
+    let child = add_child(&mut s, main, "Child");
+
+    apply(&mut s, ADD_TEXT, json!({"sheet":main.id(),"text":"Parent note","x_nm":0,"y_nm":0}));
+    apply(&mut s, ADD_TEXT, json!({"sheet":child.id(),"text":"Child note","x_nm":0,"y_nm":0}));
+    apply(&mut s, ADD_LABEL, json!({"sheet":child.id(),"name":"DISPOSABLE","direction":"input","x_nm":20 * GRID_NM,"y_nm":0}));
+    let port_id = s.project().unwrap().for_sheet(child).unwrap().hierarchical_labels()[0].id;
+    let bends = vec![Point { x_nm: far_x, y_nm: 0 }, Point { x_nm: far_x, y_nm: 4 * GRID_NM }];
+    apply(
+        &mut s,
+        DRAW_WIRE,
+        json!({
+            "sheet": child.id(),
+            "from": WireEndpoint::Label(port_id).inspect(),
+            "to": {"x_nm": 40 * GRID_NM, "y_nm": 4 * GRID_NM},
+            "bends": bends,
+        }),
+    );
+
+    // Also attach a matching generated leg to the discarded port wire so both bend chains are exercised.
+    let mut with_leg = (*s.snapshot().unwrap()).clone();
+    let child_idx = with_leg.sheets.iter().position(|sheet| sheet.sheet_id == child.id()).unwrap();
+    let port_wire = with_leg.sheets[child_idx].wires[0].clone();
+    Arc::make_mut(&mut Arc::make_mut(&mut with_leg.sheets)[child_idx].generated_legs).push(GeneratedLeg {
+        wire: port_wire.ordinal(),
+        other: port_wire.endpoints()[0],
+        end: port_wire.endpoints()[1],
+        bends: port_wire.bends().map(ToOwned::to_owned),
+    });
+    s.open_snapshot(Arc::new(with_leg));
+
+    let preview = &s.execute(PREVIEW_MERGE, &json!({"sheet":child.id()})).unwrap()["merge_preview"];
+    assert_eq!(preview["can_merge"], json!(true), "{preview}");
+    assert_eq!(preview["offset"], json!({"x_nm": 4 * GRID_NM, "y_nm": 0}));
+    assert_eq!(preview["wires"], json!([]));
+    assert_eq!(preview["junctions"], json!([]));
+    assert!(preview.get("refusal").is_none(), "{preview}");
+
+    apply(&mut s, MERGE, json!({"sheet":child.id()}));
+    let merged = s.project().unwrap();
+    assert_eq!(merged.sheets().len(), 1);
+    assert!(merged.wires().is_empty());
+    assert!(merged.junctions.is_empty());
+    assert!(merged.generated_legs.is_empty());
+    let note_positions: BTreeSet<(i64, i64)> = merged.texts().iter().map(|note| (note.at.x_nm, note.at.y_nm)).collect();
+    assert_eq!(note_positions, BTreeSet::from([(0, 0), (4 * GRID_NM, 0)]));
+    let docs = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(encode_documents(decode_documents(&docs).unwrap()).unwrap(), docs);
+}
+
+/// Shifted bends on retained child wires and retained generated legs that exceed
+/// `MAX_CENTER_NM` must still be rejected by both preview and apply without mutating state.
+#[test]
+fn merge_refuses_retained_wire_and_generated_leg_bends_exceeding_bounds() {
+    use crate::sheet_text::ADD as ADD_TEXT;
+    use crate::wire::GeneratedLeg;
+
+    let far_x = 775 * GRID_NM;
+    assert!(far_x <= MAX_CENTER_NM);
+    assert!(far_x + 4 * GRID_NM > MAX_CENTER_NM);
+
+    // 1. Retained wire whose bend exceeds MAX_CENTER_NM after the overlap shift.
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let main = s.project().unwrap().sheet_target();
+    let child = add_child(&mut s, main, "Child");
+    apply(&mut s, ADD_TEXT, json!({"sheet":main.id(),"text":"Parent note","x_nm":0,"y_nm":0}));
+    apply(&mut s, ADD_TEXT, json!({"sheet":child.id(),"text":"Child note","x_nm":0,"y_nm":0}));
+    apply(
+        &mut s,
+        DRAW_WIRE,
+        json!({
+            "sheet": child.id(),
+            "from": {"x_nm": 20 * GRID_NM, "y_nm": 0},
+            "to": {"x_nm": 40 * GRID_NM, "y_nm": 4 * GRID_NM},
+            "bends": [{"x_nm": far_x, "y_nm": 0}, {"x_nm": far_x, "y_nm": 4 * GRID_NM}],
+        }),
+    );
+
+    let before = s.snapshot().unwrap();
+    let rev = s.revision();
+    let preview_err = s.execute(PREVIEW_MERGE, &json!({"sheet":child.id()})).unwrap_err();
+    assert_eq!(preview_err.code(), ErrorCode::InvalidParams);
+    assert!(preview_err.to_string().contains("sheet coordinate bounds"), "{preview_err}");
+    let merge_err = s.apply(MERGE, &json!({"sheet":child.id(),"expected_revision":rev})).unwrap_err();
+    assert_eq!(merge_err.code(), ErrorCode::InvalidParams);
+    assert!(merge_err.to_string().contains("sheet coordinate bounds"), "{merge_err}");
+    assert_eq!(s.revision(), rev);
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+
+    // 2. Retained generated leg whose bend exceeds MAX_CENTER_NM after the overlap shift
+    //    even when the retained wire's own bends fit.
+    let mut sg = Session::default();
+    sg.apply("project.new", &json!({})).unwrap();
+    let g_main = sg.project().unwrap().sheet_target();
+    let g_child = add_child(&mut sg, g_main, "ChildLeg");
+    apply(&mut sg, ADD_TEXT, json!({"sheet":g_main.id(),"text":"Parent note","x_nm":0,"y_nm":0}));
+    apply(&mut sg, ADD_TEXT, json!({"sheet":g_child.id(),"text":"Child note","x_nm":0,"y_nm":0}));
+    apply(
+        &mut sg,
+        DRAW_WIRE,
+        json!({
+            "sheet": g_child.id(),
+            "from": {"x_nm": 20 * GRID_NM, "y_nm": 0},
+            "to": {"x_nm": 40 * GRID_NM, "y_nm": 4 * GRID_NM},
+            "bends": [{"x_nm": 40 * GRID_NM, "y_nm": 0}],
+        }),
+    );
+    let mut with_leg = (*sg.snapshot().unwrap()).clone();
+    let child_idx = with_leg.sheets.iter().position(|sheet| sheet.sheet_id == g_child.id()).unwrap();
+    let retained_wire = with_leg.sheets[child_idx].wires[0].clone();
+    Arc::make_mut(&mut Arc::make_mut(&mut with_leg.sheets)[child_idx].generated_legs).push(GeneratedLeg {
+        wire: retained_wire.ordinal(),
+        other: retained_wire.endpoints()[0],
+        end: retained_wire.endpoints()[1],
+        bends: Some(vec![Point { x_nm: far_x, y_nm: 0 }, Point { x_nm: far_x, y_nm: 4 * GRID_NM }]),
+    });
+    sg.open_snapshot(Arc::new(with_leg));
+
+    let g_before = sg.snapshot().unwrap();
+    let g_rev = sg.revision();
+    let g_preview_err = sg.execute(PREVIEW_MERGE, &json!({"sheet":g_child.id()})).unwrap_err();
+    assert_eq!(g_preview_err.code(), ErrorCode::InvalidParams);
+    assert!(g_preview_err.to_string().contains("sheet coordinate bounds"), "{g_preview_err}");
+    let g_merge_err = sg.apply(MERGE, &json!({"sheet":g_child.id(),"expected_revision":g_rev})).unwrap_err();
+    assert_eq!(g_merge_err.code(), ErrorCode::InvalidParams);
+    assert!(g_merge_err.to_string().contains("sheet coordinate bounds"), "{g_merge_err}");
+    assert_eq!(sg.revision(), g_rev);
+    assert!(Arc::ptr_eq(&g_before, &sg.snapshot().unwrap()));
+}

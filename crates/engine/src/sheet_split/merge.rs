@@ -134,6 +134,14 @@ fn snap_up_grid(delta: i64) -> i64 {
     if rem == 0 { delta } else { delta.saturating_add(GRID_NM - rem) }
 }
 
+/// Return the ordinals of wires on `child` that terminate on a child hierarchical port being
+/// removed by the merge.
+fn removed_child_wire_ordinals(child: &crate::sheets::SchematicSheet) -> BTreeSet<u64> {
+    let child_label_ids: BTreeSet<u64> = child.labels.iter().map(|label| label.id).collect();
+    let is_removed_port = |end: WireEndpoint| matches!(end, WireEndpoint::Label(id) | WireEndpoint::SheetPin(id) if child_label_ids.contains(&id));
+    child.wires.iter().filter(|wire| wire.endpoints.iter().any(|end| is_removed_port(*end))).map(|wire| wire.ordinal).collect()
+}
+
 /// Choose the grid-aligned placement offset for child objects moving onto `parent`.
 ///
 /// When no child symbol, junction, net label or text note shares an exact coordinate with a
@@ -173,13 +181,24 @@ fn placement_offset(project: &Project, parent_index: usize, child_index: usize) 
     let child_min_x = child_points.iter().map(|pt| pt.x_nm).min().unwrap_or(0);
     let dx = snap_up_grid(parent_max_x.saturating_sub(child_min_x).saturating_add(4 * GRID_NM));
     let offset = Point { x_nm: dx, y_nm: 0 };
-    // Verify every shifted coordinate (including wire bends and generated-leg bends) stays
-    // inside sheet bounds.
-    for pt in child_points
-        .into_iter()
-        .chain(child.wires.iter().filter_map(|wire| wire.bends.as_ref()).flatten().copied())
-        .chain(child.generated_legs.iter().filter_map(|leg| leg.bends.as_ref()).flatten().copied())
-    {
+    let removed_child_wires = removed_child_wire_ordinals(child);
+    let wire_bends = child
+        .wires
+        .iter()
+        .filter(|wire| !removed_child_wires.contains(&wire.ordinal))
+        .filter_map(|wire| wire.bends.as_ref())
+        .flatten()
+        .copied();
+    let leg_bends = child
+        .generated_legs
+        .iter()
+        .filter(|leg| !removed_child_wires.contains(&leg.wire))
+        .filter_map(|leg| leg.bends.as_ref())
+        .flatten()
+        .copied();
+    // Verify every shifted coordinate on retained geometry (excluding discarded port wires and
+    // their generated legs) stays inside sheet bounds.
+    for pt in child_points.into_iter().chain(wire_bends).chain(leg_bends) {
         shift_point(pt, offset)?;
     }
     Ok(offset)
@@ -507,7 +526,7 @@ fn merge_plan(project: &Project, child_id: Uuid) -> Result<MergePreview, Command
     let local_label_conflicts = local_label_conflicts(project, parent_index, child_index);
     let designator_clashes = designator_clashes(project, parent_index, child_index);
 
-    let child_label_ids: BTreeSet<u64> = child.labels.iter().map(|label| label.id).collect();
+    let removed_child_wires = removed_child_wire_ordinals(child);
     let symbols: Vec<MovedSymbol> = child
         .symbols
         .iter()
@@ -515,12 +534,7 @@ fn merge_plan(project: &Project, child_id: Uuid) -> Result<MergePreview, Command
         .collect();
     let part_instances: Vec<String> =
         child.symbols.iter().map(|symbol| symbol.component).collect::<BTreeSet<_>>().into_iter().map(|id| format!("component-{id}")).collect();
-    let wires: Vec<String> = child
-        .wires
-        .iter()
-        .filter(|wire| !wire.endpoints.iter().any(|end| matches!(end, WireEndpoint::Label(id) if child_label_ids.contains(id))))
-        .map(|wire| wire.id())
-        .collect();
+    let wires: Vec<String> = child.wires.iter().filter(|wire| !removed_child_wires.contains(&wire.ordinal)).map(|wire| wire.id()).collect();
     let junctions: Vec<String> = child.junctions.keys().map(|id| format!("junction-{id}")).collect();
     let net_labels: Vec<String> = child.net_labels.iter().map(|label| label.object_id()).collect();
     let texts: Vec<String> = child.texts.iter().map(|text| text.object_id()).collect();
