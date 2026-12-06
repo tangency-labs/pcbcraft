@@ -86,6 +86,23 @@ impl Walker<'_> {
         Ok(lo)
     }
 
+    /// Union electrical contacts touching `contour` on `layers` into `net`, returning `false`
+    /// if the copper would join more than one resolved net.
+    async fn collect_contact_net(&self, contour: &Contour, layers: &[Uuid], batch: &mut RouteBatch, net: &mut Option<usize>) -> Result<bool, Stop> {
+        for index in self.query.candidates_batched(contour, layers, batch).await.map_err(Stop::Failed)? {
+            batch.visit().await;
+            let item = &self.query[index];
+            if !item.mechanical && !self.query.is_tie_bridge(index) && item.contour.gap(contour) <= 0. {
+                match item.intended_nets.as_slice() {
+                    [] => (),
+                    [contact] if net.is_none_or(|prior| prior == *contact) => *net = Some(*contact),
+                    _ => return Ok(false),
+                }
+            }
+        }
+        Ok(true)
+    }
+
     /// Resolve the route's minimum without allowing an overwide speculative center leg to
     /// acquire a foreign net. Then re-probe every leg with the contacts its actual copper makes.
     async fn certify_gap(&mut self, request: &Request, points: Vec<Point>) -> Result<Option<Plan>, Stop> {
@@ -97,22 +114,31 @@ impl Walker<'_> {
         super::super::search::yield_unit().await;
         let mut batch = RouteBatch::default();
         let mut net = self.route_nets.first().copied();
-        for (leg, width) in points.windows(2).zip(widths) {
-            let contour = Contour::capsule(leg[0], leg[1], width as f64 / 2.);
-            for index in self.query.candidates_batched(&contour, &self.layers, &mut batch).await.map_err(Stop::Failed)? {
-                batch.visit().await;
-                let item = &self.query[index];
-                if !item.mechanical && item.contour.gap(&contour) <= 0. {
-                    match item.intended_nets.as_slice() {
-                        [] => (),
-                        [contact] if net.is_none_or(|prior| prior == *contact) => net = Some(*contact),
-                        _ => return Ok(None),
-                    }
+        for piece in super::joined_fixed_prefix(&request.fixed, request.head, request.layer) {
+            let (contour, single_layer);
+            let layers = match piece {
+                super::super::FixedCopper::Segment { start, end, layer, width_nm } => {
+                    contour = Contour::capsule(start, end, width_nm as f64 / 2.);
+                    single_layer = [layer];
+                    &single_layer[..]
                 }
+                super::super::FixedCopper::Via { at, diameter_nm } => {
+                    contour = Contour::capsule(at, at, diameter_nm as f64 / 2.);
+                    self.query.copper_layers()
+                }
+            };
+            if !self.collect_contact_net(&contour, layers, &mut batch, &mut net).await? {
+                return Ok(None);
             }
         }
-        // The pass above already includes every electrical contact of the provisional
-        // middle leg. No second full candidate scan is needed just to resolve its rules.
+        for (leg, width) in points.windows(2).zip(widths) {
+            let contour = Contour::capsule(leg[0], leg[1], width as f64 / 2.);
+            if !self.collect_contact_net(&contour, &self.layers, &mut batch, &mut net).await? {
+                return Ok(None);
+            }
+        }
+        // The passes above already include every electrical contact of the joined fixed prefix
+        // and the provisional legs. No second full candidate scan is needed just to resolve rules.
         let nets: Vec<_> = net.into_iter().collect();
         let rules = self.query.route_rules(&nets).map_err(Stop::Failed)?;
         if self.fixed_min_width_nm.is_some_and(|width| width < rules.min_track_width_nm) {

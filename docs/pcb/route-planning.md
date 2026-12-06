@@ -55,10 +55,13 @@ A straight walkaround approach through a gap between two opposing pads can use
 one narrower middle leg rather than detour, after checking the route head and
 reusing any still-legal `previous` path. Both shoulders keep the requested
 width up to the last legal whole-nanometre point at each end. The middle uses
-an applicable minimum width (the larger of the board minimum and the minimum of
-the net class the route's copper contacts) only if all three legs and any joined
-fixed-prefix segments pass the ordinary width, clearance, connectivity and
-board-edge checks together. The attempt is capped at one eighth of the remaining
+an applicable minimum width (the largest of the board minimum, `MIN_WIDTH_NM`,
+and the minimum of the net class contacted by the route or its joined fixed
+prefix) only if all three new legs pass the ordinary width, clearance,
+connectivity and board-edge checks together, and each joined fixed-prefix
+segment meets the resulting minimum width and same-layer chain spacing with
+those legs. This attempt does not check fixed-prefix copper against obstacles
+or the board edge. The attempt is capped at one eighth of the remaining
 probe budget (at most 128 probes) and is skipped when its worst-case probes do
 not fit that allowance, leaving at least seven eighths of the remaining budget
 for ordinary walkaround if it fails. If those checks fail, walkaround tries its

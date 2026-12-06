@@ -120,6 +120,11 @@ impl<'a> RouteObstacles<'a> {
         self.base.authority()
     }
 
+    /// All copper layers of the captured board, used when scanning through-vias.
+    pub(in crate::board) fn copper_layers(&self) -> &'a [Uuid] {
+        &self.base.copper_layers
+    }
+
     /// Resolve the same pair requirement for original and inherited memberships.
     pub(in crate::board) fn membership_clearance(&self, left: &[usize], right: &[usize]) -> i64 {
         self.base.membership_clearance(left, right)

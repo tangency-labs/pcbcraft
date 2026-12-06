@@ -1267,6 +1267,148 @@ fn fixed_prefix_narrower_than_class_minimum_is_rejected_by_neck_down_and_fallbac
     .unwrap();
 }
 
+/// Fixed-prefix copper contacts (including interior segment contacts and joined vias) enter the
+/// middle-leg class-minimum lookup, reject net conflicts, and never grant starting-contact
+/// clearance exemptions to a free-space pickup.
+#[test]
+fn neck_down_includes_fixed_prefix_contacts_without_broadening_clearance_exemptions() {
+    // Case 1: origin and all three provisional legs sit in free space; a classed pad (min 220_000)
+    // touches only the interior of the 300_000 nm fixed-prefix segment. Middle leg must use
+    // 220_000 (not board min 150_000) and commit cleanly.
+    let (mut s, _, _) = classed_neck_down_board(150_000, 15_000, 220_000, 15_000, None);
+    let front = copper_layers(&s)[0];
+    let (origin, mid, head, to) = (p(0, -4_500_000), p(0, -3_000_000), p(0, -1_400_000), p(0, 1_400_000));
+    let mut req = request(&s, head, to);
+    req.width_nm = 300_000;
+    req.origin = Some((origin, front));
+    req.fixed = vec![FixedCopper::Segment { start: origin, end: head, layer: front, width_nm: 300_000 }];
+    let plan = s.plan_route(&query(&s), &req, DEFAULT_BUDGET, &|| false).unwrap();
+    assert_eq!(plan.outcome, Outcome::Reached, "{plan:?}");
+    assert_eq!(plan.narrowed, Some(NarrowedLeg { index: 1, width_nm: 220_000 }));
+    let mut points = vec![origin];
+    points.extend_from_slice(&plan.points);
+    assert!(
+        s.execute(
+            ADD_TRACKS,
+            &json!({
+                "layer": front,
+                "points": points,
+                "segment_widths_nm": [300_000, 300_000, 150_000, 300_000],
+                "expected_revision": s.revision()
+            }),
+        )
+        .is_err()
+    );
+    s.execute(
+        ADD_TRACKS,
+        &json!({
+            "layer": front,
+            "points": points,
+            "segment_widths_nm": [300_000, 300_000, 220_000, 300_000],
+            "expected_revision": s.revision()
+        }),
+    )
+    .unwrap();
+    let drc = view(&s).check_design(view(&s).effective_rules().values);
+    assert!(!drc.violations.iter().any(|v| matches!(v.kind, Kind::TrackWidth | Kind::Clearance | Kind::Short)), "{drc:?}");
+
+    // Case 2: a multi-layer fixed prefix on back copper touches the front classed pad only through
+    // a joined fixed via at `mid`, transitioning back to front copper via a fixed via at `head`.
+    let (s_via, _, _) = classed_neck_down_board(150_000, 15_000, 220_000, 15_000, None);
+    let via_layers = copper_layers(&s_via);
+    let (via_front, via_back) = (via_layers[0], via_layers[1]);
+    let mut via_req = request(&s_via, head, to);
+    via_req.width_nm = 300_000;
+    via_req.layer = via_front;
+    via_req.origin = Some((origin, via_back));
+    via_req.fixed = vec![
+        FixedCopper::Segment { start: origin, end: mid, layer: via_back, width_nm: 300_000 },
+        FixedCopper::Segment { start: mid, end: head, layer: via_back, width_nm: 300_000 },
+        FixedCopper::Via { at: mid, diameter_nm: 600_000 },
+        FixedCopper::Via { at: head, diameter_nm: 600_000 },
+    ];
+    let via_plan = s_via.plan_route(&query(&s_via), &via_req, DEFAULT_BUDGET, &|| false).unwrap();
+    assert_eq!(via_plan.outcome, Outcome::Reached, "{via_plan:?}");
+    assert_eq!(via_plan.narrowed, Some(NarrowedLeg { index: 1, width_nm: 220_000 }));
+
+    // Case 3: pickup on one net while the fixed-prefix interior crosses a different net must
+    // reject neck-down rather than sizing to board minimum.
+    let (s_conflict, _, _) = classed_neck_down_board(150_000, 15_000, 220_000, 15_000, Some(15_000));
+    let conflict_layer = copper_layers(&s_conflict)[0];
+    let other_net_pad = p(2_550_000, 0);
+    let mut conflict_req = request(&s_conflict, head, to);
+    conflict_req.width_nm = 300_000;
+    conflict_req.origin = Some((other_net_pad, conflict_layer));
+    conflict_req.fixed = vec![
+        FixedCopper::Segment { start: other_net_pad, end: origin, layer: conflict_layer, width_nm: 300_000 },
+        FixedCopper::Segment { start: origin, end: head, layer: conflict_layer, width_nm: 300_000 },
+    ];
+    let conflict_plan = s_conflict.plan_route(&query(&s_conflict), &conflict_req, DEFAULT_BUDGET, &|| false).unwrap();
+    assert!(conflict_plan.narrowed.is_none(), "{conflict_plan:?}");
+
+    // Case 4: starting-contact clearance exemptions stay separate from the fixed-prefix net union.
+    // Both gap pads share the classed net touched by the fixed-prefix interior, while pickup is in
+    // free space. At 25_000 nm clearance, a 220_000 nm leg leaves only 15_000 nm to each pad and
+    // must be rejected (no same-net exemption); at 15_000 nm clearance it fits and narrows to 220_000.
+    for (clearance_nm, expect_narrowed) in [(25_000, false), (15_000, true)] {
+        let mut s_same = Session::default();
+        s_same.apply("project.new", &json!({"create_board":true})).unwrap();
+        let mut symbols = Vec::new();
+        for (i, (x, y)) in [(-1_575_000, 0), (1_575_000, 0), (-975_000, -3_000_000)].into_iter().enumerate() {
+            add(&mut s_same, crate::PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":(i as i64) * 10_160_000}));
+            let symbol = s_same.project().unwrap().symbols().last().unwrap().id();
+            add(
+                &mut s_same,
+                crate::PLACE_FOOTPRINT,
+                json!({"symbol":symbol,"definition":"resistor-0805","mapping":{"1":"1","2":"2"},"x_nm":x,"y_nm":y}),
+            );
+            symbols.push(symbol);
+        }
+        add(&mut s_same, crate::CONNECT_PINS, json!({"from":{"symbol":symbols[0],"terminal":"2"},"to":{"symbol":symbols[2],"terminal":"2"}}));
+        add(&mut s_same, crate::CONNECT_PINS, json!({"from":{"symbol":symbols[1],"terminal":"1"},"to":{"symbol":symbols[2],"terminal":"2"}}));
+        add(&mut s_same, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+        add(&mut s_same, crate::board::update::INITIALIZE_BASELINE, json!({}));
+        let board = view(&s_same).target.board;
+        add(
+            &mut s_same,
+            crate::SET_RULES,
+            json!({"board":board,"rules":crate::board::rules::Values {
+                clearance_nm, min_track_width_nm: 150_000, preferred_track_width_nm: 300_000, ..Default::default()
+            }}),
+        );
+        let fp = view(&s_same).footprints().find(|fp| fp.pads.iter().any(|pad| pad.number == "2" && pad.center == mid)).unwrap().id;
+        let target_net = view(&s_same).net_class_target_for_copper(&format!("{fp}:2")).unwrap().unwrap();
+        add(
+            &mut s_same,
+            crate::net_classes::CREATE,
+            json!({"name":"Route class","rules":{"clearance_nm":clearance_nm,"min_track_width_nm":220_000,"preferred_track_width_nm":300_000}}),
+        );
+        let class_id = s_same.project().unwrap().net_classes().definitions.iter().find(|c| c.name == "Route class").unwrap().id;
+        add(&mut s_same, crate::nets::SET_CLASSES, json!({"target":target_net,"classes":[class_id]}));
+        let same_layer = copper_layers(&s_same)[0];
+        let mut same_req = request(&s_same, head, to);
+        same_req.width_nm = 300_000;
+        same_req.origin = Some((origin, same_layer));
+        same_req.fixed = vec![FixedCopper::Segment { start: origin, end: head, layer: same_layer, width_nm: 300_000 }];
+        let same_plan = s_same.plan_route(&query(&s_same), &same_req, DEFAULT_BUDGET, &|| false).unwrap();
+        if expect_narrowed {
+            assert_eq!(same_plan.outcome, Outcome::Reached, "{same_plan:?}");
+            assert_eq!(same_plan.narrowed, Some(NarrowedLeg { index: 1, width_nm: 220_000 }));
+        } else {
+            assert!(same_plan.narrowed.is_none(), "{same_plan:?}");
+        }
+    }
+
+    // Case 5: when both board and class minimums are below MIN_WIDTH_NM, neck-down floors the
+    // middle leg at MIN_WIDTH_NM rather than zero.
+    let s_floor = neck_down_board(0, 100_000);
+    let mut floor_req = request(&s_floor, p(0, -3_000_000), p(0, 3_000_000));
+    floor_req.width_nm = 300_000;
+    let floor_plan = s_floor.plan_route(&query(&s_floor), &floor_req, DEFAULT_BUDGET, &|| false).unwrap();
+    assert_eq!(floor_plan.outcome, Outcome::Reached, "{floor_plan:?}");
+    assert_eq!(floor_plan.narrowed, Some(NarrowedLeg { index: 1, width_nm: crate::board::track::MIN_WIDTH_NM }));
+}
+
 /// A command-created 0805 pair and connected rails matching the pad-gap walkaround report.
 fn pad_gap_board() -> Session {
     pad_gap_board_with_pickup(false)

@@ -897,10 +897,11 @@ pub(super) fn simplify(points: &[Point]) -> Vec<Point> {
     out
 }
 
-/// Narrowest segment in the contiguous fixed prefix joined at `head`, including earlier
-/// segments connected across fixed vias at layer-change junctions.
-fn fixed_prefix_min_width(fixed: &[super::FixedCopper], mut head: Point, mut layer: Uuid) -> Option<i64> {
-    let mut min_width: Option<i64> = None;
+/// Contiguous fixed prefix joined at `head` on `layer`, including earlier segments connected
+/// across fixed vias at layer-change junctions and any fixed vias sitting on joined vertices.
+pub(super) fn joined_fixed_prefix(fixed: &[super::FixedCopper], mut head: Point, mut layer: Uuid) -> Vec<super::FixedCopper> {
+    let mut pieces = Vec::new();
+    let mut vertices = BTreeSet::from([(head.x_nm, head.y_nm)]);
     for piece in fixed.iter().rev() {
         let super::FixedCopper::Segment { start, end, layer: seg_layer, width_nm } = *piece else { continue };
         if end != head {
@@ -912,8 +913,28 @@ fn fixed_prefix_min_width(fixed: &[super::FixedCopper], mut head: Point, mut lay
             }
             layer = seg_layer;
         }
-        min_width = Some(min_width.map_or(width_nm, |m| m.min(width_nm)));
+        pieces.push(super::FixedCopper::Segment { start, end, layer: seg_layer, width_nm });
+        vertices.insert((start.x_nm, start.y_nm));
         head = start;
     }
-    min_width
+    for piece in fixed {
+        if let super::FixedCopper::Via { at, diameter_nm } = *piece
+            && vertices.contains(&(at.x_nm, at.y_nm))
+        {
+            pieces.push(super::FixedCopper::Via { at, diameter_nm });
+        }
+    }
+    pieces
+}
+
+/// Narrowest segment in the contiguous fixed prefix joined at `head`, including earlier
+/// segments connected across fixed vias at layer-change junctions.
+fn fixed_prefix_min_width(fixed: &[super::FixedCopper], head: Point, layer: Uuid) -> Option<i64> {
+    joined_fixed_prefix(fixed, head, layer)
+        .into_iter()
+        .filter_map(|piece| match piece {
+            super::FixedCopper::Segment { width_nm, .. } => Some(width_nm),
+            super::FixedCopper::Via { .. } => None,
+        })
+        .min()
 }
