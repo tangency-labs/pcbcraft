@@ -131,6 +131,9 @@ pub(crate) const LOCAL_NETS_BOARD_FORMAT: &str = "pcbcraft-board/66";
 /// Format 66 vocabulary plus separate paste openings in a board-local pad override. Written
 /// only when such an override exists, so boards without one keep their earlier format.
 pub(crate) const WINDOWED_PASTE_BOARD_FORMAT: &str = "pcbcraft-board/67";
+/// Format 67 vocabulary plus via protection on a via or as the board default. Written only
+/// when protection is present, so boards without it keep their earlier format.
+pub(crate) const VIA_PROTECTION_BOARD_FORMAT: &str = "pcbcraft-board/68";
 /// The current vocabulary plus circular-arc drawing edges, required only for boards with such edges.
 pub(super) const CURVED_DRAWING_BOARD_FORMAT: &str = "pcbcraft-board/76";
 const PROFILE_BOARD_FORMAT: &str = "pcbcraft-board/22";
@@ -439,6 +442,8 @@ struct BoardDocument {
     relations: Option<Box<serde_json::value::RawValue>>,
     #[serde(default, deserialize_with = "present")]
     local_nets: Option<Vec<crate::board::local_nets::Row>>,
+    #[serde(default, deserialize_with = "present")]
+    via_protection: Option<crate::board::via_protection::ViaProtection>,
     #[serde(default, deserialize_with = "present")]
     arcs: Option<Vec<crate::board::arc::ArcTrack>>,
     #[serde(default, deserialize_with = "present")]
@@ -1153,6 +1158,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
             format: BOARD_FORMAT.into(),
             relations: None,
             local_nets: None,
+            via_protection: None,
             zones: None,
             pour_keepouts: None,
             rules: None,
@@ -1181,11 +1187,17 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     if curved_drawings != has_drawing_arcs {
         return Err(format!("board.json: curved drawings require {CURVED_DRAWING_BOARD_FORMAT}, which requires at least one drawing arc"));
     }
-    let supports_windowed_paste = curved_drawings || board.format == WINDOWED_PASTE_BOARD_FORMAT;
+    let supports_via_protection = curved_drawings || board.format == VIA_PROTECTION_BOARD_FORMAT;
+    let has_via_protection =
+        board.via_protection.is_some() || board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.protection.is_some()));
+    if (!supports_via_protection && has_via_protection) || (board.format == VIA_PROTECTION_BOARD_FORMAT && !has_via_protection) {
+        return Err("board.json: via protection requires board format 68 or 76, and format 68 requires a via protection or board default".into());
+    }
+    let supports_windowed_paste = supports_via_protection || board.format == WINDOWED_PASTE_BOARD_FORMAT;
     let has_windowed_paste =
         board.footprints.iter().any(|footprint| footprint.pad_overrides.values().any(crate::board::definition::RectPad::has_paste_openings));
     if (!supports_windowed_paste && has_windowed_paste) || (board.format == WINDOWED_PASTE_BOARD_FORMAT && !has_windowed_paste) {
-        return Err("board.json: separate paste openings in a pad override require board format 67 or 76, and format 67 requires one".into());
+        return Err("board.json: separate paste openings in a pad override require board format 67 or later, and format 67 requires one".into());
     }
     let supports_local_nets = supports_windowed_paste || board.format == LOCAL_NETS_BOARD_FORMAT;
     let has_local_nets = board.local_nets.as_ref().is_some_and(|rows| !rows.is_empty());
@@ -1226,24 +1238,24 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let current = supports_test_points || board.format == UNMARKED_BOARD_FORMAT;
     let grouped = board.format == GROUP_BOARD_FORMAT;
     if (!supports_test_points && board.test_points.is_some()) || board.test_points.as_ref().is_some_and(Vec::is_empty) {
-        return Err("board.json: test-point marks require format 43, 59–67 or 76 and a nonempty array.".into());
+        return Err("board.json: test-point marks require format 43, 59–68 or 76 and a nonempty array.".into());
     }
     let with_teardrops = board.format == TEARDROP_BOARD_FORMAT;
     if (!current && !grouped && with_teardrops != board.teardrops.is_some()) || board.teardrops.as_ref().is_some_and(Vec::is_empty) {
-        return Err("board.json: teardrops require board format 37, 41, 42, 43, 59–67 or 76 and a nonempty array".into());
+        return Err("board.json: teardrops require board format 37, 41, 42, 43, 59–68 or 76 and a nonempty array".into());
     }
     let arc_and_footprint_lock_format = board.format == ARC_LOCKED_FOOTPRINT_BOARD_FORMAT;
     let curved = board.format == ARC_BOARD_FORMAT || arc_and_footprint_lock_format;
     if (!current && !grouped && curved != board.arcs.is_some()) || board.arcs.as_ref().is_some_and(Vec::is_empty) {
         return Err(
-            "board.json: circular copper arcs require format 26, 35, 41, 42, 43, 59–67 or 76 and a nonempty array; format 26 requires arcs, as does format 35."
+            "board.json: circular copper arcs require format 26, 35, 41, 42, 43, 59–68 or 76 and a nonempty array; format 26 requires arcs, as does format 35."
                 .into(),
         );
     }
     let footprint_locks = board.format == LOCKED_FOOTPRINT_BOARD_FORMAT || arc_and_footprint_lock_format;
     if !current && !grouped && !with_teardrops && footprint_locks != board.footprints.iter().any(|footprint| footprint.locked) {
         return Err(
-            "board.json: active footprint locks require board format 34, 35, 37, 41, 42, 43, 59–67 or 76; each of formats 34 and 35 requires an authored footprint lock."
+            "board.json: active footprint locks require board format 34, 35, 37, 41, 42, 43, 59–68 or 76; each of formats 34 and 35 requires an authored footprint lock."
                 .into(),
         );
     }
@@ -1253,7 +1265,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let has_assigned_vias = board.vias.as_ref().is_some_and(|vias| vias.iter().any(|via| via.net_assignment.is_some()));
     if (assigned_vias && !has_assigned_vias) || (!extended_board_format && !reported && !assigned_vias && has_assigned_vias) {
         return Err(
-            "board.json: explicit via assignments require format 24, 25, 26, 34, 35, 41, 42, 43, 59–67 or 76; format 24 requires an assignment."
+            "board.json: explicit via assignments require format 24, 25, 26, 34, 35, 41, 42, 43, 59–68 or 76; format 24 requires an assignment."
                 .into(),
         );
     }
@@ -1263,7 +1275,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         || (!extended_board_format && !reported && !assigned_vias && !profiled && !stacked && board.assembly_profiles.is_some())
     {
         return Err(
-            "board.json: assembly profile adoptions require format 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, 59–67 or 76. Format 22 requires at least one profile."
+            "board.json: assembly profile adoptions require format 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, 59–68 or 76. Format 22 requires at least one profile."
                 .into(),
         );
     }
@@ -1276,7 +1288,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         || (!extended_board_format && !reported && !assigned_vias && !originated && !profiled && !stacked && board.placement_origin.is_some())
     {
         return Err(
-            "board.json: a placement origin requires format 21, 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, 59–67 or 76, and format 21 requires a placement origin."
+            "board.json: a placement origin requires format 21, 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, 59–68 or 76, and format 21 requires a placement origin."
                 .into(),
         );
     }
@@ -1289,7 +1301,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         || board.zones.as_ref().is_some_and(|zones| zones.is_empty())
     {
         return Err(
-            "board.json: zones require format 20, 21, 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, 59–67 or 76 and a nonempty array; format 20 requires zones."
+            "board.json: zones require format 20, 21, 22, 23, 24, 25, 26, 34, 35, 41, 42, 43, 59–68 or 76 and a nonempty array; format 20 requires zones."
                 .into(),
         );
     }
@@ -1535,7 +1547,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         let value: serde_json::Value = serde_json::from_str(raw.get()).map_err(|error| format!("board.json: {error}"))?;
         if let Some(groups) = value["stackup"].get("layer_groups") {
             if !current {
-                return Err("board.json: the layer_groups field requires board format 41, 42, 43, 59–67 or 76.".into());
+                return Err("board.json: the layer_groups field requires board format 41, 42, 43, 59–68 or 76.".into());
             }
             if groups.as_array().is_some_and(Vec::is_empty) {
                 return Err("board.json: layer_groups must be omitted when empty.".into());
@@ -1545,6 +1557,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     let setup = match (board.format.as_str(), board.setup) {
         (
             CURVED_DRAWING_BOARD_FORMAT
+            | VIA_PROTECTION_BOARD_FORMAT
             | WINDOWED_PASTE_BOARD_FORMAT
             | LOCAL_NETS_BOARD_FORMAT
             | BOARD_TEXT_FORMAT
@@ -1561,6 +1574,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         ) => Some(decode_setup(&value, false)?),
         (
             CURVED_DRAWING_BOARD_FORMAT
+            | VIA_PROTECTION_BOARD_FORMAT
             | WINDOWED_PASTE_BOARD_FORMAT
             | LOCAL_NETS_BOARD_FORMAT
             | BOARD_TEXT_FORMAT
@@ -1646,19 +1660,19 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         .transpose()?;
     let has_groups = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_group_format);
     if !current && grouped != has_groups {
-        return Err("board.json: named layer groups require board format 41, 42, 43, 59–67 or 76; format 41 requires at least one group.".into());
+        return Err("board.json: named layer groups require board format 41, 42, 43, 59–68 or 76; format 41 requires at least one group.".into());
     }
     let material_reports = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_report_format);
     if (reported && !material_reports) || (!extended_board_format && !reported && material_reports) {
         return Err(
-            "board.json: thermal conductivity, thermal expansion, dielectric strength and tracking reports require board format 25, 26, 34, 35, 41, 42, 43, 59–67 or 76; format 25 requires at least one of them."
+            "board.json: thermal conductivity, thermal expansion, dielectric strength and tracking reports require board format 25, 26, 34, 35, 41, 42, 43, 59–68 or 76; format 25 requires at least one of them."
                 .into(),
         );
     }
     let stack_fields = setup.as_ref().is_some_and(crate::board::setup::BoardSetup::requires_stack_format);
     if (stacked && !stack_fields) || (!extended_board_format && !reported && !assigned_vias && !stacked && stack_fields) {
         return Err(
-            "board.json: copper roles, base copper, copper thickness qualifiers and finished board thickness require board format 23, 24, 25, 26, 34, 35, 41, 42, 43, 59–67 or 76; format 23 requires at least one of them."
+            "board.json: copper roles, base copper, copper thickness qualifiers and finished board thickness require board format 23, 24, 25, 26, 34, 35, 41, 42, 43, 59–68 or 76; format 23 requires at least one of them."
                 .into(),
         );
     }
@@ -1671,7 +1685,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
         }
         if used.insert(path.clone()) {
             let value: serde_json::Value = parse(documents, &path)?;
-            refuse_newer_format(&path, value["format"].as_str().unwrap_or_default(), crate::library::SYMBOL_FORMAT_V8)?;
+            refuse_newer_format(&path, value["format"].as_str().unwrap_or_default(), crate::library::SYMBOL_FORMAT_V9)?;
             let definition = crate::library::read_saved_copy(value.clone()).map_err(|error| format!("{path}: {error}"))?;
             if definition.library != component.library
                 || definition.id != component.definition
@@ -1873,6 +1887,7 @@ pub fn decode_documents(documents: &Documents) -> Result<Arc<Project>, String> {
     Arc::make_mut(&mut project_data.board).placement_origin = board.placement_origin;
     Arc::make_mut(&mut project_data.board).assembly_profiles = board.assembly_profiles.unwrap_or_default();
     Arc::make_mut(&mut project_data.board).outline = board.outline;
+    Arc::make_mut(&mut project_data.board).via_protection = board.via_protection;
     Arc::make_mut(&mut project_data.board).pad_override_format = board.format == PAD_OVERRIDE_BOARD_FORMAT
         || (supports_board_only && project_data.board.footprints().iter().any(|footprint| !footprint.pad_overrides.is_empty()));
     for assignment in board.assignments.into_iter().flatten() {
@@ -1976,7 +1991,7 @@ fn decode_zone(raw: &serde_json::value::RawValue, has_island_policy: bool, suppo
     }
     if has_island_policy != policy.options.remove_unconnected_islands.is_some() {
         return Err(format!(
-            "board.json: remove_unconnected_islands is required in {CURRENT_BOARD_FORMAT}–67 and {CURVED_DRAWING_BOARD_FORMAT} zone options and forbidden in earlier formats"
+            "board.json: remove_unconnected_islands is required in {CURRENT_BOARD_FORMAT}–68 and {CURVED_DRAWING_BOARD_FORMAT} zone options and forbidden in earlier formats"
         ));
     }
     serde_json::from_str(raw.get()).map_err(|error| format!("board.json: {error}"))
@@ -3775,6 +3790,9 @@ fn board_metadata_tail(bytes: &mut impl Write, project: &Project) -> Result<(), 
     if let Some(outline) = &board.outline {
         writeln!(bytes, "  \"outline\": {},", serde_json::to_string(outline).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     }
+    if let Some(protection) = board.via_protection {
+        writeln!(bytes, "  \"via_protection\": \"{}\",", protection.as_str()).map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 
@@ -3847,7 +3865,9 @@ fn board_write_format(
         return CURVED_DRAWING_BOARD_FORMAT;
     }
     let placements = placement_format();
-    if placements.has_windowed_overrides {
+    if board.via_protection.is_some() || board.vias.iter().any(|via| via.protection.is_some()) {
+        VIA_PROTECTION_BOARD_FORMAT
+    } else if placements.has_windowed_overrides {
         WINDOWED_PASTE_BOARD_FORMAT
     } else if !board.local_nets.is_empty() {
         LOCAL_NETS_BOARD_FORMAT

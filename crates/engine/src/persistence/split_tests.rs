@@ -652,7 +652,7 @@ fn newer_document_formats_are_refused_as_newer() {
         path if path.ends_with("/instances.json") => CURRENT_INSTANCES_FORMAT,
         path if path.ends_with("/board.json") => super::documents::CURVED_DRAWING_BOARD_FORMAT,
         path if path.starts_with("sheets/") => super::documents::SHEET_PIN_FORMAT,
-        path if path.starts_with("library/symbols/") => crate::library::SYMBOL_FORMAT_V8,
+        path if path.starts_with("library/symbols/") => crate::library::SYMBOL_FORMAT_V9,
         path if path.starts_with("library/footprints/") => *crate::board::definition::FORMATS.last().unwrap(),
         path => panic!("unexpected versioned document {path}"),
     };
@@ -2025,18 +2025,20 @@ fn curved_board_76_coexists_with_63_through_67_and_downgrades_cleanly() {
     }));
     apply(&mut s, SET_PAD_PROPERTIES, json!({"footprint": footprint_id, "pad": "1", "properties": windowed}));
 
-    // Attach pour keepout (/64) and local net (/66) to the snapshot.
+    // Attach pour keepout (/64), local net (/66), and via protection (/68) to the snapshot.
     let mut full = (*s.snapshot().unwrap()).clone();
     let keepout = PourKeepout { name: "Antenna keepout".into(), layers: vec![copper_layer], points: zone_exterior.to_vec(), holes: Vec::new() };
     Arc::make_mut(&mut full.board).pour_keepouts.push(keepout.clone());
     let local_nets = LocalNets::from_rows(vec![Row::Net { id: 1, name: "LOCAL_RF".into() }], &full.board).unwrap();
     Arc::make_mut(&mut full.board).local_nets = Arc::new(local_nets);
+    Arc::make_mut(&mut full.board).via_protection = Some(crate::board::via_protection::ViaProtection::TentedTop);
     let full = Arc::new(full);
 
     let (_, reopened_full) = verify_format(&full, super::documents::CURVED_DRAWING_BOARD_FORMAT);
     assert_eq!(reopened_full.board.zones[0].holes, vec![zone_hole.to_vec()]);
     assert_eq!(reopened_full.board.pour_keepouts, vec![keepout]);
     assert_eq!(reopened_full.board.local_nets.rows().len(), 1);
+    assert_eq!(reopened_full.board.via_protection, Some(crate::board::via_protection::ViaProtection::TentedTop));
     assert!(reopened_full.boards().next().unwrap().drawings().iter().any(|d| d.id == text_id && d.text.as_ref() == Some(&label)));
     assert!(reopened_full.boards().next().unwrap().drawings().iter().any(|d| d.id == curved_id && d.arcs.len() == 2));
     assert_eq!(
@@ -2055,9 +2057,15 @@ fn curved_board_76_coexists_with_63_through_67_and_downgrades_cleanly() {
         4
     );
 
-    // 4. Remove curved drawing -> downgrades cleanly to /67 (windowed paste overrides).
-    let mut step_67 = (*reopened_full).clone();
-    Arc::make_mut(&mut step_67.board).drawings.as_mut().unwrap().items.retain(|d| d.id != curved_id);
+    // 4. Remove curved drawing -> downgrades cleanly to /68 (via protection).
+    let mut step_68 = (*reopened_full).clone();
+    Arc::make_mut(&mut step_68.board).drawings.as_mut().unwrap().items.retain(|d| d.id != curved_id);
+    let step_68 = Arc::new(step_68);
+    let (_, reopened_68) = verify_format(&step_68, super::documents::VIA_PROTECTION_BOARD_FORMAT);
+
+    // 5. Remove via protection -> downgrades cleanly to /67 (windowed paste overrides).
+    let mut step_67 = (*reopened_68).clone();
+    Arc::make_mut(&mut step_67.board).via_protection = None;
     let step_67 = Arc::new(step_67);
     let (_, reopened_67) = verify_format(&step_67, super::documents::WINDOWED_PASTE_BOARD_FORMAT);
 
