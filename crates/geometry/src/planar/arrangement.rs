@@ -212,10 +212,10 @@ fn intersect(
     if *events > MAX_SEGMENTS {
         return None;
     }
-    for hit in hits.basic_intersects {
-        let point = Vec2::new(hit.point.x, hit.point.y);
-        let ia = hit.start_index1;
-        let ib = hit.start_index2;
+    let mut basic: Vec<_> =
+        hits.basic_intersects.iter().map(|hit| (hit.start_index1, hit.start_index2, Vec2::new(hit.point.x, hit.point.y))).collect();
+    merge_touching_hits(first, second, &mut basic);
+    for (ia, ib, point) in basic {
         first.cuts[ia].parameters.push(parameter(first.segments[ia], point)?);
         second.cuts[ib].parameters.push(parameter(second.segments[ib], point)?);
     }
@@ -246,6 +246,55 @@ fn intersect(
         second.cuts[ib].add_shared(v, same_direction, first_source);
     }
     Some(())
+}
+
+/// Report a touching point once. Where a circle touches a line or another circle, the square
+/// root in the intersection can split one touching point into two hits a few hundredths of a
+/// nanometre apart, which would leave a piece too short to classify. Hits closer than the
+/// model tolerance become one point on every segment they name: a boundary vertex there if
+/// one lies on all of them, otherwise their mean. A group that no such point fits is left as
+/// reported, so it is refused exactly as before.
+fn merge_touching_hits(first: &Boundary, second: &Boundary, hits: &mut [(usize, usize, Vec2)]) {
+    if hits.len() < 2 {
+        return;
+    }
+    let mut order: Vec<usize> = (0..hits.len()).collect();
+    order.sort_unstable_by(|&a, &b| hits[a].2.x.total_cmp(&hits[b].2.x));
+    let mut grouped = vec![false; hits.len()];
+    for (position, &i) in order.iter().enumerate() {
+        if grouped[i] {
+            continue;
+        }
+        let mut group = vec![i];
+        for &j in &order[position + 1..] {
+            if hits[j].2.x - hits[i].2.x > TOLERANCE_MM {
+                break;
+            }
+            if !grouped[j] && distance(hits[i].2, hits[j].2) <= TOLERANCE_MM {
+                group.push(j);
+            }
+        }
+        if group.len() < 2 {
+            continue;
+        }
+        let fits = |point: Vec2| {
+            group.iter().all(|&k| {
+                let (ia, ib, _) = hits[k];
+                parameter(first.segments[ia], point).is_some() && parameter(second.segments[ib], point).is_some()
+            })
+        };
+        let mean = group.iter().fold(Vec2::new(0.0, 0.0), |sum, &k| sum + hits[k].2) * (1.0 / group.len() as f64);
+        let vertices =
+            group.iter().flat_map(|&k| [first.segments[hits[k].0], second.segments[hits[k].1]]).flat_map(|seg| [at(seg, 0.0), at(seg, 1.0)]);
+        let Some(point) = vertices.flatten().filter(|&v| distance(v, mean) <= TOLERANCE_MM).find(|&v| fits(v)).or_else(|| fits(mean).then_some(mean))
+        else {
+            continue;
+        };
+        for &k in &group {
+            hits[k].2 = point;
+            grouped[k] = true;
+        }
+    }
 }
 
 /// Apply all cutters to one stock arrangement so intermediate faces do not have
@@ -612,7 +661,11 @@ fn cell(p: Vec2) -> (i64, i64) {
     ((p.x / JOIN_MM).floor() as i64, (p.y / JOIN_MM).floor() as i64)
 }
 
-/// Join supported pieces into closed loops when each join has a unique continuation.
+/// Join supported pieces into closed loops. Where several pieces start at one point, as
+/// where two outlines touch at a single point, an arriving piece continues with the first
+/// departing piece clockwise from its own reverse. That keeps each loop around its own
+/// wedge of material, so touching islands stay separate loops. A loop that passes through
+/// such a point twice, as two touching holes do, is split there into simple loops.
 fn stitch(pieces: Vec<Seg2>) -> Option<Vec<Loop2>> {
     let mut starts = BTreeMap::new();
     for (i, &piece) in pieces.iter().enumerate() {
@@ -621,22 +674,33 @@ fn stitch(pieces: Vec<Seg2>) -> Option<Vec<Loop2>> {
     }
     let mut incoming = vec![false; pieces.len()];
     let mut outgoing = Vec::with_capacity(pieces.len());
+    // Pieces that start at one touching point share a vertex: the root of their set.
+    let mut vertex: Vec<usize> = (0..pieces.len()).collect();
+    let mut shared = vec![false; pieces.len()];
     for &piece in &pieces {
         let end = at(piece, 1.0)?;
         let (x, y) = cell(end);
-        let mut next = None;
+        let mut candidates = Vec::new();
         for dx in -1..=1 {
             for dy in -1..=1 {
-                if let Some(candidates) = starts.get(&(x + dx, y + dy)) {
-                    for &(p, i) in candidates {
-                        if distance(p, end) <= JOIN_MM && next.replace(i).is_some() {
-                            return None;
-                        }
-                    }
+                if let Some(nearby) = starts.get(&(x + dx, y + dy)) {
+                    candidates.extend(nearby.iter().filter(|(p, _)| distance(*p, end) <= JOIN_MM).map(|&(_, i)| i));
                 }
             }
         }
-        let next = next?;
+        let next = match candidates.as_slice() {
+            [] => return None,
+            [only] => *only,
+            several => {
+                let joined = several.iter().map(|&i| root(&mut vertex, i)).min()?;
+                for &i in several {
+                    let other = root(&mut vertex, i);
+                    vertex[other] = joined;
+                    shared[i] = true;
+                }
+                clockwise_next(piece, several, &pieces)?
+            }
+        };
         if std::mem::replace(&mut incoming[next], true) {
             return None;
         }
@@ -649,24 +713,95 @@ fn stitch(pieces: Vec<Seg2>) -> Option<Vec<Loop2>> {
         if visited[start] {
             continue;
         }
-        let mut segs = Vec::new();
+        let mut path = Vec::new();
+        let mut on_path = BTreeMap::new();
         let mut next = start;
         while !std::mem::replace(&mut visited[next], true) {
-            segs.push(pieces[next]);
+            if shared[next] {
+                let at_vertex = root(&mut vertex, next);
+                if let Some(&from) = on_path.get(&at_vertex) {
+                    let closed: Vec<usize> = path.drain(from..).collect();
+                    for &piece in &closed {
+                        if shared[piece] {
+                            on_path.remove(&root(&mut vertex, piece));
+                        }
+                    }
+                    loops.push(simple_loop(&closed, &pieces)?);
+                }
+                on_path.insert(at_vertex, path.len());
+            }
+            path.push(next);
             next = outgoing[next];
         }
         if next != start || loops.len() >= MAX_LOOPS {
             return None;
         }
-        let lp = Loop2 { segs };
-        // Stitching must yield simple closed profiles even when an intersection was
-        // reported close to a pre-existing boundary vertex.
-        if !bulge::simple(&bulge::to_polyline(&lp)?) {
-            return None;
-        }
-        loops.push(lp);
+        loops.push(simple_loop(&path, &pieces)?);
     }
-    Some(loops)
+    (loops.len() <= MAX_LOOPS).then_some(loops)
+}
+
+/// The set a piece's start belongs to, compressing the path to it.
+fn root(vertex: &mut [usize], mut i: usize) -> usize {
+    while vertex[i] != i {
+        vertex[i] = vertex[vertex[i]];
+        i = vertex[i];
+    }
+    i
+}
+
+/// Close a stitched run of pieces into a loop. Stitching must yield simple closed profiles
+/// even when an intersection was reported close to a pre-existing boundary vertex.
+fn simple_loop(run: &[usize], pieces: &[Seg2]) -> Option<Loop2> {
+    let lp = Loop2 { segs: run.iter().map(|&i| pieces[i]).collect() };
+    bulge::simple(&bulge::to_polyline(&lp)?).then_some(lp)
+}
+
+/// Pick the departing piece first clockwise from the reverse of the arriving piece. Pieces
+/// that leave in the same direction, such as a circle touching a line, are ordered by how
+/// they bend. Two departures that cannot be told apart return `None`.
+fn clockwise_next(arriving: Seg2, candidates: &[usize], pieces: &[Seg2]) -> Option<usize> {
+    const SAME_ANGLE: f64 = 1e-6;
+    let (angle, bend) = heading(arriving, true)?;
+    let mut best: Option<((u8, f64), usize)> = None;
+    for &i in candidates {
+        let (direction, curvature) = heading(pieces[i], false)?;
+        let turn = (angle - direction).rem_euclid(TAU);
+        let key = if turn > SAME_ANGLE && TAU - turn > SAME_ANGLE {
+            (1, turn)
+        } else if (curvature - bend).abs() <= SAME_ANGLE * curvature.abs().max(bend.abs()) {
+            return None;
+        } else if curvature < bend {
+            // Bending right of the reversed arrival is just clockwise of it.
+            (0, curvature)
+        } else {
+            // Bending left of it is almost a full turn clockwise.
+            (2, -curvature)
+        };
+        match best {
+            Some((other, _)) if other == key => return None,
+            Some((other, _)) if other < key => {}
+            _ => best = Some((key, i)),
+        }
+    }
+    best.map(|(_, i)| i)
+}
+
+/// The direction in radians and signed curvature of a piece where it leaves its start, or,
+/// with `reversed`, of the piece traversed backwards from its end.
+fn heading(seg: Seg2, reversed: bool) -> Option<(f64, f64)> {
+    let (direction, curvature) = match seg {
+        Seg2::Line { a, b } => {
+            let d = b - a;
+            (d.y.atan2(d.x), 0.0)
+        }
+        Seg2::Arc { radius, start, sweep, .. } if radius > 0.0 && sweep != 0.0 => {
+            let angle = if reversed { start + sweep } else { start };
+            (angle + FRAC_PI_2.copysign(sweep), sweep.signum() / radius)
+        }
+        _ => return None,
+    };
+    Some(if reversed { (direction + std::f64::consts::PI, -curvature) } else { (direction, curvature) })
 }
 
 /// Assign each negative loop to the smallest containing positive outline. Decline unowned holes.
@@ -692,7 +827,8 @@ fn assemble(loops: Vec<Loop2>, work: &mut usize) -> Option<Vec<Region2>> {
     }
     outlines.sort_by(|a, b| a.area.total_cmp(&b.area));
     for (hole, envelope) in holes {
-        let point = solidcore_convert::vec2(bounds::first_point(&hole)?);
+        // A vertex may be a point where the hole touches its outline; a midpoint never is.
+        let point = solidcore_convert::vec2(at(*hole.segs.first()?, 0.5)?);
         spend(work, outlines.len())?;
         let mut owner = None;
         for (i, outer) in outlines.iter().enumerate() {
@@ -800,6 +936,39 @@ mod tests {
         let actual = union(&[a, b, c]).unwrap();
         assert_eq!(actual.region_count(), expected.region_count());
         assert!((actual.area().unwrap().value_nm2 - expected.area().unwrap().value_nm2).abs() < 1.0);
+    }
+
+    /// Round pads that touch the squares of an exposed-pad lattice at one point each. One row
+    /// lands on circle and line roundoff that reports each touching point twice. The union keeps
+    /// every pad a separate loop. Cutting it from a board, also in the kernel's form with the
+    /// square edges split at the touching points, opens every pad and keeps the gaps between
+    /// them, whether a gap comes out as its own island or as part of the board's face.
+    #[test]
+    fn pads_touching_at_a_point_unite_and_cut_as_separate_loops() {
+        let (xs, ys) = ([-2_900_000, -1_500_000, -100_000], [1_050_000, 2_450_000, 3_850_000]);
+        let mut pads: Vec<_> =
+            xs.iter().flat_map(|&x| ys.iter().map(move |&y| rectangle(x - 450_000, y - 450_000, x + 450_000, y + 450_000))).collect();
+        for centre in ys.iter().flat_map(|&y| [[-2_200_000, y], [-800_000, y]]).chain(xs.iter().flat_map(|&x| [[x, 1_750_000], [x, 3_150_000]])) {
+            pads.push(Regions::circle(centre, 500_000).unwrap());
+        }
+        let exact = (9. * 0.81 + 12. * std::f64::consts::PI * 0.0625) * 1e12;
+        let united = union(&pads).expect("touching pads unite analytically");
+        assert_eq!(united.region_count(), 21);
+        assert!((united.area().unwrap().value_nm2 - exact).abs() < 100.0);
+
+        let regions: Vec<_> = pads.iter().flat_map(|pad| pad.regions.clone()).collect();
+        let split = super::super::kernel::union(&mut super::super::kernel::context(), &regions).unwrap();
+        let board = rectangle(-5_000_000, -2_000_000, 2_000_000, 6_000_000);
+        for openings in [united, split] {
+            let mask = boolean(&board, &openings, Operation::Difference).expect("touching openings cut analytically");
+            assert!((mask.area().unwrap().value_nm2 - (56e12 - exact)).abs() < 100.0);
+            for (point, covered) in
+                [([-2_900_000, 1_050_000], false), ([-2_200_000, 1_050_000], false), ([-2_200_000, 1_750_000], true), ([-2_200_000, 700_000], true)]
+            {
+                assert_eq!(mask.contains(point).unwrap(), Some(covered), "{point:?}");
+            }
+            assert!(!mask.display_mesh(500).unwrap().triangles.is_empty());
+        }
     }
 
     #[test]

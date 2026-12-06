@@ -467,7 +467,10 @@ mod tests {
             .is_err()
         );
         assert_eq!(result.boolean(&region, Operation::Intersection).unwrap_err().code(), crate::ErrorCode::KernelInternal);
+        // The direct display mesher needs no kernel body, but it must refuse the operand too.
+        assert_eq!(result.display_mesh(5_000).unwrap_err().code(), crate::ErrorCode::KernelInternal);
         let independent = Regions::from_worker_bytes(&bytes).unwrap();
         assert!(!independent.boolean(&region, Operation::Intersection).unwrap().is_empty());
+        assert!(!independent.display_mesh(5_000).unwrap().triangles.is_empty());
     }
 }
