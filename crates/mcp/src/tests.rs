@@ -3755,7 +3755,8 @@ fn connected_shove_drag_over_mcp_matches_the_editor_command() {
         shapes.sort();
         shapes
     };
-    let editor = setup.project().unwrap().board_view(board).unwrap().tracks().iter().map(|t| t.inspect()).collect();
+    // Inspection reports each track with its resolved net (#925), so compare routed records.
+    let editor = setup.project().unwrap().board_view(board).unwrap().inspect_routed().tracks;
     assert_eq!(shape(tracks.clone()), shape(editor));
 
     let stale = call(&mut server, "execute", json!({"command":pcbcraft_engine::RESHAPE_TRACKS,"params":params}));

@@ -14,7 +14,10 @@
 //! Openings use the pad exporter without process expansion: mask includes pads on the outer
 //! copper layer, while paste excludes through-hole pads. Rounded pad macros use circular
 //! primitives; exceptional snapped contours and obround strokes retain their existing fallbacks.
-//! Vias receive no automatic mask opening; authored mask artwork can still open them.
+//! Vias receive no automatic mask opening unless their stated protection opens that face (open
+//! vias and the uncovered face of a one-sided tent), at the via pad diameter; authored mask
+//! artwork can still open any via. A via protection schedule lists every via with a stated
+//! protection beside the drill files; see [`via_schedule`].
 //! Mounting-side pads follow the placement side; silkscreen follows the top or bottom legend.
 //! X2 aperture functions describe the emitted features without changing their geometry.
 //! Copper object attributes describe intended nets and component pins.
@@ -26,6 +29,7 @@ mod drill_chart;
 mod object_attributes;
 mod outline_view;
 mod pours;
+mod via_schedule;
 pub(super) use pours::check_island as check_pour_island;
 
 pub use self::drill_chart::{DrillChart, DrillChartRow};
@@ -1007,6 +1011,11 @@ impl BoardView<'_> {
                     gerber.pad(&land, *placed_cardinal && land.cardinal, ApertureFunction::Material)?;
                 }
             }
+            for via in self.vias() {
+                if self.via_protection(via).is_some_and(|protection| protection.opens_mask(surface == Side::Back)) {
+                    gerber.stroke(&[via.at], via.diameter_nm, Some(ApertureFunction::Material));
+                }
+            }
             for footprint in board.footprints() {
                 let Some(definition) = board.definition_for(footprint) else { continue };
                 let mounting = (surface == Side::Back) == footprint.bottom;
@@ -1101,6 +1110,9 @@ impl BoardView<'_> {
                 if let Some(contents) = machining_schedule(frame, self.machined_recesses_for(Some(plated))) {
                     files.push(Output { name: format!("{base}{suffix}"), contents });
                 }
+            }
+            if let Some(contents) = via_schedule::schedule(self, frame)? {
+                files.push(Output { name: format!("{base}{}", via_schedule::SUFFIX), contents });
             }
         }
         if selection.assembly_layers() {
