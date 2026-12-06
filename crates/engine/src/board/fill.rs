@@ -1074,6 +1074,10 @@ pub(super) fn trim_disconnects(fill: &Fill, trimmed: &[Vec<Option<Vec<Regions>>>
     Ok(lost)
 }
 
+/// What [`net_groups`] returns: each contact root's group, and each pour's zone index, island
+/// index and group.
+type NetGroups = (BTreeMap<ContactRoot, usize>, Vec<(usize, usize, usize)>);
+
 /// Group the contacts of `zones` (one net), keyed by `root`, through their pours: each
 /// island, or its pieces when `pieces` returns some, joins the contacts of that island it
 /// touches, and pours of different zones on one layer join where they overlap. Returns each
@@ -1087,7 +1091,7 @@ fn net_groups<'a>(
     geometry: &BoardGeometry,
     root: &impl Fn(usize) -> Result<ContactRoot, String>,
     pieces: impl Fn(usize, usize) -> Option<&'a [Regions]>,
-) -> Result<(BTreeMap<ContactRoot, usize>, Vec<(usize, usize, usize)>), String> {
+) -> Result<NetGroups, String> {
     /// Union-find with path compression; disposable per call.
     fn find(parent: &mut [usize], i: usize) -> usize {
         if parent[i] != i {
