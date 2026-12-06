@@ -349,8 +349,7 @@ mod tests {
                 continue;
             }
             let Ok(bytes) = std::fs::read(&path) else {
-                let encoded = base64::engine::general_purpose::STANDARD.encode(&png);
-                failures.push(format!("MISSING {}: GOLDEN_B64:{}:{}", path.display(), view_slug(view), encoded));
+                failures.push(format!("missing golden snapshot {} (re-run with UPDATE_SNAPSHOTS=1)", path.display()));
                 continue;
             };
             let golden = Image::from_png(&bytes).unwrap();

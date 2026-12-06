@@ -1009,6 +1009,24 @@ enum RenderShortcut {
     Fit,
 }
 
+/// Consume one key press only when no modifier key is held (unlike `InputState::consume_key`,
+/// which ignores Shift on non-letter keys such as digits).
+fn consume_unmodified_key(input: &mut egui::InputState, key: egui::Key) -> bool {
+    let mut consumed = false;
+    input.events.retain(|event| {
+        if !consumed
+            && let egui::Event::Key { key: event_key, pressed: true, modifiers, .. } = event
+            && *event_key == key
+            && modifiers.matches_exact(egui::Modifiers::NONE)
+        {
+            consumed = true;
+            return false;
+        }
+        true
+    });
+    consumed
+}
+
 impl PcbApp {
     /// Named-view and fit keyboard shortcuts for the focused 3D render pane.
     fn render_shortcuts(&mut self, ctx: &Context) {
@@ -1018,12 +1036,15 @@ impl PcbApp {
         let id = self.views.active.id();
         let Some(state) = self.views.view_mut(id).and_then(|view| view.render.as_mut()) else { return };
         let action = ctx.input_mut(|input| {
+            if !input.modifiers.is_none() {
+                return None;
+            }
             for (key, view) in VIEW_SHORTCUTS {
-                if input.consume_key(egui::Modifiers::NONE, key) {
+                if consume_unmodified_key(input, key) {
                     return Some(RenderShortcut::Orient(view));
                 }
             }
-            input.consume_key(egui::Modifiers::NONE, egui::Key::F).then_some(RenderShortcut::Fit)
+            consume_unmodified_key(input, egui::Key::F).then_some(RenderShortcut::Fit)
         });
         match action {
             Some(RenderShortcut::Orient(view)) => {
@@ -2108,6 +2129,7 @@ mod tests {
             (egui::Modifiers::SHIFT, egui::Key::Num2),
             (egui::Modifiers::ALT, egui::Key::Num0),
             (egui::Modifiers::COMMAND, egui::Key::F),
+            (egui::Modifiers::SHIFT, egui::Key::F),
         ] {
             h.key_press_modifiers(modifiers, key);
             h.run();
