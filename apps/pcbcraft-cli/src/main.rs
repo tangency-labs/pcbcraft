@@ -181,9 +181,8 @@ impl CliHeadless {
             }
         }
         let view_str = params.get("view").and_then(Value::as_str).ok_or_else(|| invalid("missing or invalid `view`".into()))?;
-        let view = parse_view(view_str).ok_or_else(|| {
-            invalid(format!("unknown view `{view_str}`; expected top, bottom, front, back, left, right, iso or isometric"))
-        })?;
+        let view = parse_view(view_str)
+            .ok_or_else(|| invalid(format!("unknown view `{view_str}`; expected top, bottom, front, back, left, right, iso or isometric")))?;
         let parse_side = |key: &str, default: u32| -> Result<u32, Failure> {
             match params.get(key) {
                 None | Some(Value::Null) => Ok(default),
@@ -204,9 +203,7 @@ impl CliHeadless {
                 project.resolve_board(Some(id)).map_err(Failure::from)?
             }
         };
-        let board = project
-            .board_view(target)
-            .ok_or_else(|| Failure::new(ErrorCode::NotFound, "the addressed board is unavailable"))?;
+        let board = project.board_view(target).ok_or_else(|| Failure::new(ErrorCode::NotFound, "the addressed board is unavailable"))?;
         let snapshot = render_board(board, view, size).map_err(|message| Failure::new(ErrorCode::Unavailable, message))?;
         let png_base64 = snapshot.image.to_png_base64().map_err(|message| Failure::new(ErrorCode::Unavailable, message))?;
         let reply = json!({
@@ -220,10 +217,7 @@ impl CliHeadless {
             "png_base64": png_base64,
         });
         check_reply_size(&reply).map_err(|_| {
-            Failure::new(
-                ErrorCode::CapExceeded,
-                format!("The {}×{} snapshot exceeds the MCP reply limit; ask for a smaller size", size[0], size[1]),
-            )
+            Failure::new(ErrorCode::CapExceeded, format!("The {}×{} snapshot exceeds the MCP reply limit; ask for a smaller size", size[0], size[1]))
         })?;
         Ok(reply)
     }

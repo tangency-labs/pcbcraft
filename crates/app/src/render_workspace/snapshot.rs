@@ -27,15 +27,8 @@ pub const DEFAULT_SIZE: [u32; 2] = [800, 600];
 pub const BACKGROUND: [u8; 4] = [0, 0, 0, 0];
 
 /// Every named view supported by headless snapshots, in deterministic order.
-pub const ALL_VIEWS: [StandardView; 7] = [
-    StandardView::Top,
-    StandardView::Bottom,
-    StandardView::Front,
-    StandardView::Back,
-    StandardView::Left,
-    StandardView::Right,
-    StandardView::Iso,
-];
+pub const ALL_VIEWS: [StandardView; 7] =
+    [StandardView::Top, StandardView::Bottom, StandardView::Front, StandardView::Back, StandardView::Left, StandardView::Right, StandardView::Iso];
 
 /// Parse a lowercase named-view identifier accepted by CLI and headless MCP snapshot commands.
 pub fn parse_view(name: &str) -> Option<StandardView> {
@@ -311,9 +304,7 @@ mod tests {
     }
 
     fn golden_path(view: StandardView) -> std::path::PathBuf {
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/snapshots/board_3d")
-            .join(format!("{}.png", view_slug(view)))
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/snapshots/board_3d").join(format!("{}.png", view_slug(view)))
     }
 
     fn update_snapshots(value: Option<&std::ffi::OsStr>) -> bool {
