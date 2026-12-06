@@ -285,7 +285,8 @@ impl BoardState {
         {
             return Ok(cache.connectivity.clone());
         }
-        let pcbcraft_engine::board::track::CopperPresentation { copper, names, net_memberships, net_ids } = board.copper_presentation(include_ids)?;
+        let pcbcraft_engine::board::track::CopperPresentation { copper, names, net_memberships, net_ids, .. } =
+            board.copper_presentation(include_ids)?;
         let connectivity = Arc::new(crate::board_appearance::Connectivity {
             copper,
             nets: names,
@@ -846,6 +847,11 @@ impl EditorView {
         }
         let DocumentTarget::Board(target) = self.target()? else { return None };
         Some((self.input(session)?, target))
+    }
+
+    /// Capture current project input only when it addresses a schematic sheet.
+    pub(super) fn sheet_input(&self, session: &Session) -> Option<ViewInput> {
+        self.input(session).filter(|input| matches!(input.target, Some(DocumentTarget::Sheet(_))))
     }
 
     /// Permit layout controls for definition and unavailable views without granting project edit
