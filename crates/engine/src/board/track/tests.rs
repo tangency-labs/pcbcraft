@@ -472,6 +472,88 @@ fn a_via_overlapping_a_land_edge_touches_it() {
     assert!(!touches(p(1_000_000, 300_000)), "clear of the land");
 }
 
+/// A refused route names where it joins two nets (#908): the segment that touches the other
+/// net's copper, that obstacle, the layer and the point, so a client can fix that segment.
+#[test]
+fn a_refused_route_locates_the_segment_and_obstacle_that_join_two_nets() {
+    let mut s = routed_fixture();
+    let [front, back] = copper_layers(&s)[..] else { panic!("two copper layers") };
+    let (a, b) = {
+        let f = view(&s).footprints().find(|f| f.pads.iter().all(|p| p.net.is_some()) && f.pads[0].net != f.pads[1].net).unwrap();
+        (f.pads[0].center, f.pads[1].center)
+    };
+    // Net B reaches a via 4 mm below pad `b` through a front stub.
+    let q = Point { x_nm: b.x_nm, y_nm: b.y_nm + 4_000_000 };
+    route(&mut s, front, &[b, q]).unwrap();
+    place_via(&mut s, q).unwrap();
+    let via = view(&s).vias()[0].id;
+    // Net A leaves pad `a` on front, drops to back at vertex 1, and its fourth segment (index 3)
+    // runs through the via on back copper, clear of the front stub.
+    let side = (b.x_nm - a.x_nm).signum();
+    let (y, beyond) = (a.y_nm + 2_000_000, b.x_nm + 2_000_000 * side);
+    let points = [
+        a,
+        Point { x_nm: a.x_nm, y_nm: y },
+        Point { x_nm: beyond, y_nm: y },
+        Point { x_nm: beyond, y_nm: q.y_nm },
+        Point { x_nm: b.x_nm - 2_000_000 * side, y_nm: q.y_nm },
+    ];
+    let error = route_with_vias(&mut s, front, &points, &[(1, back)]).unwrap_err();
+    assert!(error.to_string().starts_with("this track would connect nets"), "the message is unchanged: {error}");
+    assert_eq!(error.code(), crate::error_codes::ErrorCode::InvalidParams);
+    let details = error.details();
+    assert_eq!(details["edited"]["kind"], "track", "{details}");
+    assert_eq!(details["edited"]["segment"], 3, "{details}");
+    assert_eq!(details["obstacle"], json!({"id": via.to_string(), "kind": "via"}), "{details}");
+    assert_eq!(details["layer"], json!(back), "{details}");
+    assert_eq!(details["at"], json!(q), "{details}");
+    assert_eq!(details["nets"].as_array().map(Vec::len), Some(2), "{details}");
+}
+
+/// A route that ends on another net's pad blames that pad, not its own previous segment.
+#[test]
+fn a_route_ending_on_another_nets_pad_names_that_pad() {
+    let mut s = routed_fixture();
+    let front = copper_layers(&s)[0];
+    let (owner, (first, a), (number, b)) = {
+        let f = view(&s).footprints().find(|f| f.pads.iter().all(|p| p.net.is_some()) && f.pads[0].net != f.pads[1].net).unwrap();
+        (f.id.clone(), (f.pads[0].number.clone(), f.pads[0].center), (f.pads[1].number.clone(), f.pads[1].center))
+    };
+    let error = route(&mut s, front, &detour(a, b)).unwrap_err();
+    let details = error.details();
+    assert_eq!(details["edited"]["segment"], 2, "the last segment reaches the pad: {details}");
+    assert_eq!(details["obstacle"], json!({"id": format!("{owner}:{number}"), "kind": "pad"}), "{details}");
+    assert_eq!(details["layer"], json!(front), "{details}");
+
+    // One straight segment meets its starting pad first, whichever pad that is.
+    for (from, to, far) in [(a, b, &number), (b, a, &first)] {
+        let details = route(&mut s, front, &[from, to]).unwrap_err().details();
+        assert_eq!(details["edited"]["segment"], 0, "{details}");
+        assert_eq!(details["obstacle"]["id"], format!("{owner}:{far}"), "the far pad is the obstacle: {details}");
+    }
+}
+
+/// A route that starts on the end of a long net-A track meets that track before another net's
+/// pad, even where the track's middle lies beyond the pad along the route.
+#[test]
+fn a_route_meets_the_track_it_starts_on_before_a_pad() {
+    let mut s = routed_fixture();
+    let front = copper_layers(&s)[0];
+    let (owner, a, (number, b)) = {
+        let f = view(&s).footprints().find(|f| f.pads.iter().all(|p| p.net.is_some()) && f.pads[0].net != f.pads[1].net).unwrap();
+        (f.id.clone(), f.pads[0].center, (f.pads[1].number.clone(), f.pads[1].center))
+    };
+    let side = (b.x_nm - a.x_nm).signum();
+    let p = |x: i64, y: i64| Point { x_nm: x, y_nm: y };
+    // Net A runs down from pad `a`, back 6 mm and diagonally up to `d`, 2 mm beyond pad `b`.
+    let d = p(b.x_nm + 2_000_000 * side, b.y_nm);
+    let corner = p(a.x_nm - 6_000_000 * side, a.y_nm + 3_000_000);
+    route(&mut s, front, &[a, p(a.x_nm, a.y_nm + 3_000_000), corner, d]).unwrap();
+    let error = route(&mut s, front, &[d, p(a.x_nm - 3_000_000 * side, d.y_nm)]).unwrap_err();
+    let details = error.details();
+    assert_eq!(details["obstacle"], json!({"id": format!("{owner}:{number}"), "kind": "pad"}), "pad `b` is met first: {details}");
+}
+
 /// A track that crosses a pad with both ends outside its land joins that pad's copper island, and
 /// leaves other pads out of it. A crossing like that over pads on two different nets is refused.
 #[test]

@@ -201,6 +201,10 @@ pub struct CopperEditJob {
     phase: u8,
     candidate: Option<Arc<Project>>,
     added: BTreeSet<Uuid>,
+    /// Where each added track and via sits on a requested route, to place a refused join.
+    route: RouteIndex,
+    /// The direct pad policy the island pass used, `None` when it joined no pad pairs.
+    pad_ties: Option<DirectPadTies>,
     moved_footprints: BTreeSet<String>,
     carry: Option<CarryPass>,
     pitch_next: usize,
@@ -379,6 +383,8 @@ impl Session {
             phase: 0,
             candidate: None,
             added: BTreeSet::new(),
+            route: RouteIndex::new(),
+            pad_ties: None,
             moved_footprints: BTreeSet::new(),
             carry: None,
             pitch_next: 0,
@@ -831,9 +837,10 @@ impl CopperEditJob {
                 if self.command == ADD_TRACKS {
                     self.displacements = replacements::Changes::from_params(&self.params)?;
                 }
-                let CandidateEdit { candidate, added, replacements } =
+                let CandidateEdit { candidate, added, route, replacements } =
                     edit_candidate(&self.context.source.snapshot, self.command, &self.params, self.displacements.as_ref())?;
                 self.added = added;
+                self.route = route;
                 self.replacement_origins = replacements;
                 self.candidate = candidate.map(Arc::new);
                 if matches!(self.command, ADD_TRACKS | ADD_VIA)
@@ -932,6 +939,7 @@ impl CopperEditJob {
                         builder
                     };
                     self.builder = Some(builder);
+                    self.pad_ties = Some(ties);
                     self.phase = 3;
                     self.work = 0;
                     return Ok(false);
@@ -953,14 +961,10 @@ impl CopperEditJob {
                 if let (Some(builder), Some(lands), Some(candidate)) = (&mut self.builder, &self.lands, &self.candidate) {
                     let (tracks, vias) = (&candidate.board.tracks, &candidate.board.vias);
                     let members = builder.members();
-                    if !allow_overlap
-                        && let Some((a, b)) = short_from_members(candidate, lands, tracks, vias, &members, &self.added, &BTreeSet::new())
-                    {
-                        reject_short(
-                            defer_short,
-                            &mut self.deferred_short,
-                            CommandError::InvalidParams(format!("this track would connect nets {a} and {b}")),
-                        )?;
+                    let items = CopperItems { lands, tracks, vias, arcs: &[] };
+                    if !allow_overlap && let Some(join) = short_from_members(candidate, items, &members, &self.added, &BTreeSet::new(), None, None) {
+                        let error = join.refuse(|a, b| format!("this track would connect nets {a} and {b}"), &self.route);
+                        reject_short(defer_short, &mut self.deferred_short, error)?;
                     }
                     if self.check_route_vias
                         || self.replacement_origins.is_some()
@@ -970,8 +974,10 @@ impl CopperEditJob {
                         || has_placed_net_ties(candidate)
                     {
                         let copper = IslandBuilder::copper_from_members(lands, tracks, vias, &members);
+                        let ties = direct_pad_ties(candidate, self.context.source.target);
                         builder.begin_pad_contacts();
-                        builder.install_direct_pad_ties(lands, &direct_pad_ties(candidate, self.context.source.target));
+                        builder.install_direct_pad_ties(lands, &ties);
+                        self.pad_ties = Some(ties);
                         self.class_islands = Some((copper, members));
                     } else if needs_relations {
                         builder.begin_pad_contacts();
@@ -1003,8 +1009,11 @@ impl CopperEditJob {
                         });
                     }
                     let mut members = builder.finish_members();
-                    if let Some((a, b)) = short_from_members(candidate, lands, tracks, vias, &members, &self.added, &self.moved_footprints) {
-                        return Err(CommandError::InvalidParams(format!("this move would connect nets {a} and {b}")));
+                    let items = CopperItems { lands, tracks, vias, arcs: &[] };
+                    if let Some(join) =
+                        short_from_members(candidate, items, &members, &self.added, &self.moved_footprints, None, self.pad_ties.as_ref())
+                    {
+                        return Err(join.refuse(|a, b| format!("this move would connect nets {a} and {b}"), &self.route));
                     }
                     if let Some((copper, routed)) = self.class_islands.take() {
                         let view =
@@ -1091,14 +1100,12 @@ impl CopperEditJob {
                         });
                     }
                     let merged = builder.finish_members();
+                    let items = CopperItems { lands, tracks: view.tracks(), vias: view.vias(), arcs: &[] };
                     if !allow_overlap
-                        && let Some((a, b)) = short_from_members(project, lands, view.tracks(), view.vias(), &merged, &self.added, &BTreeSet::new())
+                        && let Some(join) = short_from_members(project, items, &merged, &self.added, &BTreeSet::new(), None, self.pad_ties.as_ref())
                     {
-                        reject_short(
-                            defer_short,
-                            &mut self.deferred_short,
-                            CommandError::InvalidParams(format!("This copper would connect nets {a} and {b}.")),
-                        )?;
+                        let error = join.refuse(|a, b| format!("This copper would connect nets {a} and {b}."), &self.route);
+                        reject_short(defer_short, &mut self.deferred_short, error)?;
                     }
                     if needs_relations {
                         self.relation_groups = Some(merged.clone());
