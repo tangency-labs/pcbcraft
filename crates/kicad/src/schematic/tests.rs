@@ -160,7 +160,7 @@ fn sheets_buses_and_unsupported_items_are_kept_apart_or_noted() {
     assert_eq!(s.sheets[0].pins, [SheetPin { name: "VIN".into(), shape: Some("input".into()), at: mm(20.0, 25.0) }]);
     // Drawings and text are notes; whatever can carry a connection is lost, which callers refuse.
     let notes: Vec<_> = s.notes.iter().map(|(what, _)| what).collect();
-    assert_eq!(notes, ["image left out", "text box left out"]);
+    assert_eq!(notes, ["image left out", "text box that is blank or out of range left out"]);
     let lost: Vec<_> = s.lost.iter().map(|(what, _)| what).collect();
     assert_eq!(
         lost,
@@ -384,4 +384,47 @@ fn a_library_symbol_with_other_body_styles_is_lost_by_value() {
         assert_eq!(s.lost.iter().collect::<Vec<_>>(), [(lost, 1)], "{setting}");
         assert!(!s.lib_symbols["L:G"].de_morgan);
     }
+}
+
+#[test]
+fn sheet_text_keeps_its_vertical_justification_and_text_boxes_their_frame() {
+    let s = read_schematic(&file(
+        r#"(text "a" (at 1 2 0) (effects (font (size 2 2)) (justify left bottom)))
+           (text "b" (at 0 0 0) (effects (font (size 1.27 1.27)) (justify right top)))
+           (text "c" (at 0 0 0))
+           (text_box "one\ntwo" (at 10 20 0) (size 30 8) (margins 1 2 3 4) (effects (font (size 1.27 1.27)) (justify left top)))
+           (text_box "plain" (at 0 0 90) (size 5 6) (effects (font (size 2 2))))
+           (text_box "stroked" (at 0 0 0) (size 5 6) (stroke (width 0.4)) (effects (font (size 2 2))))
+           (text_box "borderless" (at 0 0 0) (size 5 6) (stroke (width -1)) (effects (font (size 2 2))))
+           (text_box " " (at 0 0 0) (size 5 6))"#,
+    ))
+    .unwrap();
+    let vertical: Vec<_> = s.texts.iter().map(|t| t.vjustify).collect();
+    assert_eq!(vertical, [VJustify::Bottom, VJustify::Top, VJustify::Center]);
+    let [first, second, stroked, borderless] = s.text_boxes.as_slice() else { panic!("{:?}", s.text_boxes) };
+    assert_eq!((first.text.text.as_str(), first.text.at, first.size), ("one\ntwo", mm(10.0, 20.0), mm(30.0, 8.0)));
+    assert_eq!(
+        (first.text.justify, first.text.vjustify, first.margins_nm),
+        (Justify::Left, VJustify::Top, [1_000_000, 2_000_000, 3_000_000, 4_000_000])
+    );
+    // Without margins, KiCad's default: three quarters of the letter height.
+    assert_eq!((second.text.rotation_mdeg, second.margins_nm), (90_000, [1_500_000; 4]));
+    // Plus half the box's stroke width, as KiCad 10.0.6 draws it: 1.7 mm for a 0.4 mm stroke,
+    // 1 mm for a -1 (no border) stroke.
+    assert_eq!((stroked.margins_nm, borderless.margins_nm), ([1_700_000; 4], [1_000_000; 4]));
+    assert_eq!((second.text.justify, second.text.vjustify), (Justify::Center, VJustify::Center));
+    assert_eq!(s.notes.iter().collect::<Vec<_>>(), [("text box that is blank or out of range left out", 1)]);
+}
+
+#[test]
+fn a_text_box_in_the_legacy_corner_form_keeps_its_text_from_either_corner() {
+    // KiCad 10.0.6 upgrades `(start 20 20) (end 50 30)` to `(at 20 20 0) (size 30 10)`, and
+    // `(start 50 60) (end 20 50)` to `(at 50 60 0) (size -30 -10)`.
+    let s = read_schematic(include_str!("../../tests/fixtures/text-box-corners-kicad8.kicad_sch")).unwrap();
+    let boxes: Vec<_> = s.text_boxes.iter().map(|b| (b.text.text.as_str(), b.text.at, b.size, b.margins_nm)).collect();
+    assert_eq!(
+        boxes,
+        [("Corners in order", mm(20.0, 20.0), mm(30.0, 10.0), [952_500; 4]), ("Corners reversed", mm(50.0, 60.0), mm(-30.0, -10.0), [952_500; 4]),]
+    );
+    assert!(s.notes.is_empty(), "{:?}", s.notes);
 }

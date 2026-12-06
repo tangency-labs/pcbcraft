@@ -50,6 +50,12 @@ pub struct ArcTrack {
     pub direction: Direction,
 }
 impl ArcTrack {
+    /// The swept centerline length (radius times sweep), rounded to the nanometre; `None`
+    /// when the arc's geometry does not resolve.
+    pub fn length_nm(&self) -> Option<i64> {
+        geometry::ArcGeometry::from_track(self).ok().map(|arc| (arc.radius() * arc.sweep()).round() as i64)
+    }
+
     /// Exact squared radius in nm²; out-of-range center/start coordinates return an error.
     pub fn radius_squared_nm2(&self) -> Result<i128, String> {
         if !crate::wire::valid_point(&self.center) || !crate::wire::valid_point(&self.start) {
@@ -146,7 +152,7 @@ impl Session {
         self.check_revision(params)?;
         let project = self.open_project()?;
         let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
-        let mut arcs: Vec<ArcTrack> = serde_json::from_value(params["arcs"].clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
+        let mut arcs = parse_records(&params["arcs"]).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
         validate(project, &arcs).map_err(CommandError::InvalidParams)?;
         if !arcs.is_empty() && !project.board.teardrops.is_empty() {
             return Err(CommandError::Unavailable(super::teardrop::UNSUPPORTED.into()));
@@ -166,16 +172,39 @@ impl Session {
     }
 }
 
+/// Derived fields that board inspection adds to each arc row (#925). Records copied from the
+/// inspection may carry them back; replacement ignores them and stores the exact record.
+pub const INSPECTION_ONLY_FIELDS: [&str; 5] = ["net", "net_id", "net_status", "connected_to_pad", "geometry_error"];
+
+/// Parse a complete arc list after dropping [`INSPECTION_ONLY_FIELDS`] from each record object.
+/// Every other unknown field, explicit null or malformed record is still refused.
+pub(crate) fn parse_records(value: &Value) -> Result<Vec<ArcTrack>, serde_json::Error> {
+    let mut value = value.clone();
+    if let Some(records) = value.as_array_mut() {
+        for record in records.iter_mut().filter_map(Value::as_object_mut) {
+            for field in INSPECTION_ONLY_FIELDS {
+                record.remove(field);
+            }
+        }
+    }
+    serde_json::from_value(value)
+}
+
 /// Catalog vocabulary for full-list record replacement; an empty list removes all arcs.
+/// Inspection-only fields are listed as accepted and ignored, with no constraint of their own.
 pub(crate) fn schema() -> Value {
-    json!({"type":"array","maxItems":MAX_ARCS,
+    let mut schema = json!({"type":"array","maxItems":MAX_ARCS,
         "description":"Integer nanometre fields require JSON integer tokens; fractional, exponent and negative-zero spellings are refused even where JSON Schema type:integer permits their mathematical value.",
         "items":{"type":"object","additionalProperties":false,
         "required":["id","layer","width_nm","center","start","end","direction"],
         "properties":{"id":{"type":"string","format":"uuid"},"layer":{"type":"string","format":"uuid"},
             "width_nm":{"type":"integer","minimum":super::track::MIN_WIDTH_NM,"maximum":super::track::MAX_WIDTH_NM},
             "center":crate::point_schema(),"start":crate::point_schema(),"end":crate::point_schema(),
-            "direction":{"type":"string","enum":["clockwise","counterclockwise"]}}}})
+            "direction":{"type":"string","enum":["clockwise","counterclockwise"]}}}});
+    for field in INSPECTION_ONLY_FIELDS {
+        schema["items"]["properties"][field] = json!({"description":"Board inspection output; ignored."});
+    }
+    schema
 }
 
 #[cfg(test)]
