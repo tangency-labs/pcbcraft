@@ -2213,13 +2213,15 @@ mod tests {
     }
 
     /// An out-of-bounds single or group move leaves the original drawing visible on release.
+    /// The body starts near the ±500 mm format-8 bound, since a move past ±100 mm now moves the
+    /// draft to format 8 instead of being refused (#1039).
     #[test]
     fn refused_move_release_paints_original_geometry() {
         use egui_kittest::kittest::Queryable;
         use pcbcraft_engine::library_graphics::{Fill, Geometry, Graphic};
-        let min = Point { x_nm: 93_980_000, y_nm: 0 };
-        let max = Point { x_nm: 99_060_000, y_nm: 5_080_000 };
-        let center = Point { x_nm: 96_520_000, y_nm: 2_540_000 };
+        let min = Point { x_nm: 493_980_000, y_nm: 0 };
+        let max = Point { x_nm: 499_060_000, y_nm: 5_080_000 };
+        let center = Point { x_nm: 496_520_000, y_nm: 2_540_000 };
         for group in [false, true] {
             let mut app = crate::PcbApp::default();
             app.new_library_item(Kind::Symbol);
@@ -2247,7 +2249,7 @@ mod tests {
             let area = h.get_by_label("Library canvas").rect();
             let (from, to) = {
                 let camera = &h.state().library_editors.documents[&id].camera;
-                (camera.screen(center, area), camera.screen(Point { x_nm: 101_600_000, y_nm: center.y_nm }, area))
+                (camera.screen(center, area), camera.screen(Point { x_nm: 501_600_000, y_nm: center.y_nm }, area))
             };
             assert!(area.contains(to));
             let ink = Tokens::get().canvas_ink;
@@ -2288,9 +2290,10 @@ mod tests {
         }
     }
 
-    /// A resize past the ±100 mm drawing bound is flagged during the drag instead of being
+    /// A resize past the ±500 mm drawing bound is flagged during the drag instead of being
     /// previewed as valid, and the release frame that refuses it paints the original body
-    /// with the revision unchanged (#730).
+    /// with the revision unchanged (#730). Past ±100 mm the draft moves to format 8 (#1039),
+    /// so the body starts near the format-8 bound.
     #[test]
     fn resize_past_the_drawing_bound_is_flagged_and_release_paints_the_original() {
         use egui_kittest::kittest::Queryable;
@@ -2298,7 +2301,7 @@ mod tests {
         let mut app = crate::PcbApp::default();
         app.new_library_item(Kind::Symbol);
         let id = app.library_editors.active.unwrap();
-        let (min, max) = (Point { x_nm: 95_000_000, y_nm: 0 }, Point { x_nm: 99_060_000, y_nm: 5_080_000 });
+        let (min, max) = (Point { x_nm: 495_000_000, y_nm: 0 }, Point { x_nm: 499_060_000, y_nm: 5_080_000 });
         let body = {
             let doc = app.library_editors.documents.get_mut(&id).unwrap();
             let body =
@@ -2319,7 +2322,7 @@ mod tests {
         let (from, to, bound_x) = {
             let doc = &h.state().library_editors.documents[&id];
             let screen = |point| doc.camera.screen(point, area);
-            (screen(max), screen(Point { x_nm: 101_600_000, y_nm: max.y_nm }), screen(Point { x_nm: 100_000_000, y_nm: 0 }).x)
+            (screen(max), screen(Point { x_nm: 501_600_000, y_nm: max.y_nm }), screen(Point { x_nm: 500_000_000, y_nm: 0 }).x)
         };
         assert!(area.contains(to), "the drag target {to:?} must be on the canvas {area:?}");
         let ink = Tokens::get().canvas_ink;
