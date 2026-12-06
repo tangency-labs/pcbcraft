@@ -478,9 +478,9 @@ fn a_via_overlapping_a_land_edge_touches_it() {
 fn a_refused_route_locates_the_segment_and_obstacle_that_join_two_nets() {
     let mut s = routed_fixture();
     let [front, back] = copper_layers(&s)[..] else { panic!("two copper layers") };
-    let (a, b) = {
+    let (a, b, nets) = {
         let f = view(&s).footprints().find(|f| f.pads.iter().all(|p| p.net.is_some()) && f.pads[0].net != f.pads[1].net).unwrap();
-        (f.pads[0].center, f.pads[1].center)
+        (f.pads[0].center, f.pads[1].center, [f.pads[0].net.clone().unwrap(), f.pads[1].net.clone().unwrap()])
     };
     // Net B reaches a via 4 mm below pad `b` through a front stub.
     let q = Point { x_nm: b.x_nm, y_nm: b.y_nm + 4_000_000 };
@@ -507,7 +507,16 @@ fn a_refused_route_locates_the_segment_and_obstacle_that_join_two_nets() {
     assert_eq!(details["obstacle"], json!({"id": via.to_string(), "kind": "via"}), "{details}");
     assert_eq!(details["layer"], json!(back), "{details}");
     assert_eq!(details["at"], json!(q), "{details}");
-    assert_eq!(details["nets"].as_array().map(Vec::len), Some(2), "{details}");
+    let mut named: Vec<String> = serde_json::from_value(details["nets"].clone()).unwrap();
+    named.sort();
+    let mut expected = nets.to_vec();
+    expected.sort();
+    assert_eq!(named, expected, "the two pads' nets: {details}");
+    assert_eq!(
+        error.to_string(),
+        format!("this track would connect nets {} and {}", details["nets"][0].as_str().unwrap(), details["nets"][1].as_str().unwrap()),
+        "message and details agree"
+    );
 }
 
 /// A route whose final layer-change via alone reaches another net's copper names that via by
