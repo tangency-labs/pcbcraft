@@ -42,6 +42,15 @@ registration is saved in personal settings and reloaded in the background at
 startup. **Refresh** rereads the selected folder; **Relocate** chooses its new
 location. Missing sources remain listed with their names and errors.
 
+On desktop, choosing an empty folder in **Add library** offers **Create a library
+here** instead of an error: the **New library** form opens with that folder
+shown, its name prefilled from the folder name. Enter the library name, portable
+ID and license, then choose **Create library here** to write `library.json` into
+that folder itself and register it. **Cancel** writes nothing, and choosing a
+folder through **Add library** alone never writes files. A folder that contains
+other files but no `library.json` keeps the ordinary load error, and
+**Relocate** does not offer creation.
+
 On desktop a bundle is validated and installed into a new folder chosen in the
 picker. Existing files/folders are never overwritten, and registration happens
 only after the complete installation succeeds. A bundle whose every included
