@@ -177,7 +177,8 @@ fn chamfer_cutout_corner_updates_cutout_and_downstream() {
 
     assert_eq!(s.project().unwrap().boards().next().unwrap().profile_drawings().unwrap().len(), 2);
     let drc_report = s.execute(CHECK_DESIGN, &json!({})).unwrap();
-    assert_eq!(drc_report["design_check"]["counts"]["no_outline"], 0);
+    assert_eq!(drc_report["design_check"]["counts"].get("no_outline"), None);
+    assert_eq!(drc_report["design_check"]["counts"].get("ambiguous_outline"), None);
 
     // Fabrication Gerber profile sees 4 outer segments + 5 chamfered cutout segments = 9 strokes.
     let outputs = s.project().unwrap().boards().next().unwrap().fabrication_outputs().unwrap();

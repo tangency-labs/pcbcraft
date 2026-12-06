@@ -63,8 +63,8 @@ fn ribbon_chamfer_previews_commits_remembers_distance_and_undoes() {
     let before = h.state().session.snapshot().unwrap();
     let rev_before = h.state().session.revision();
 
-    click(&mut h, "Draw");
-    click(&mut h, "Chamfer");
+    click_tab(&mut h, "Draw");
+    click(&mut h, "Chamfer corners of a board outline");
     assert!(matches!(h.state().dialog, Dialog::OutlineCorners(_)));
 
     // Preview is active immediately with default 1 mm distance and has not mutated the project.
@@ -100,7 +100,7 @@ fn ribbon_chamfer_previews_commits_remembers_distance_and_undoes() {
     assert_same_content(&before, &h.state().session.snapshot().unwrap());
 
     // Reopen Chamfer: remembered distance (2.5 mm) is pre-filled.
-    click(&mut h, "Chamfer");
+    click(&mut h, "Chamfer corners of a board outline");
     let field_value = h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Chamfer distance").value();
     assert_eq!(field_value.as_deref(), Some("2.5"));
     click(&mut h, "Cancel");
