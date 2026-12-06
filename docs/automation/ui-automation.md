@@ -126,7 +126,10 @@ Net Classes pages use `net_classes:VIEW_ID:page:KEY`, with `classes`,
 `net_classes:VIEW_ID:page` first. Class definitions are scoped to their
 class ID or `new` while drafting. Net and voltage choices use their
 electrical identities. Discover the exact handles with `ui.handles` after
-opening each chooser.
+opening each chooser. From the standalone Rules modal, `net_classes:VIEW_ID:pairs`
+opens Differential pairs, which exposes `differential_pairs:VIEW_ID:filter`,
+`pair`, `new`, `remove`, `mark_reviewed`, `name`, `positive`, `negative`, and
+`discard`, with chooser rows keyed by pair or persistent net UUID.
 
 Routing sizes use `routing_size:VIEW_ID:width` and
 `routing_size:VIEW_ID:via` in the Layout ribbon. Open them to discover
@@ -238,9 +241,12 @@ Custom dimensions appear after choosing Custom. The pad modal also exposes
 Selected tracks and vias expose the editable fields under
 `copper_properties:VIEW_ID:SELECTION_KEY`. Discover the current selection
 key with `ui.handles` and keep it opaque. Fields include `width`,
-`via_pad`, `via_drill`, `via_net`, and `lock`. The lock choices use
-`lock:locked` and `lock:unlocked`. After changing the selection, discover
-its handles again.
+`via_pad`, `via_drill`, `via_net`, `via_protection` and `lock`. The lock
+choices use `lock:locked` and `lock:unlocked`. Open `via_protection` before
+clicking a choice: `via_protection:board_default` or
+`via_protection:VALUE` with a [via protection](../pcb/via-protection.md)
+value such as `via_protection:filled_capped`. After changing the selection,
+discover its handles again.
 
 In PCB Layout, **Analyze → Checks → Voltage Drop** is available through
 `toolbar:Checks:Voltage Drop`. The trial publishes named controls under
