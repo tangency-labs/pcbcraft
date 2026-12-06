@@ -1996,10 +1996,10 @@ fn split_group_secondary_case_in(case: &str, mixed: bool) {
     let ctx = h.ctx.clone();
     h.state_mut().split_editors(&ctx, true);
     let owner = h.state().views.active.id();
-    let other = h.state().views.hosts[&h.state().views.host].layout.views().into_iter().find(|id| *id != owner).unwrap();
-    if mixed {
+    let other = h.state().views.hosts[&h.state().views.host].layout.visible_views().into_iter().find(|id| *id != owner).unwrap();
+    {
         let app = h.state_mut();
-        app.views.switch_workspace(other, crate::Workspace::Schematic, &app.session);
+        app.views.switch_workspace(other, if mixed { crate::Workspace::Schematic } else { crate::Workspace::Board }, &app.session);
     }
     let [(a, a_at), (b, _)] = footprint_pair(&h);
     h.state_mut().select_board_items(pcbcraft_engine::board::clipboard::BoardSelection {
@@ -2223,7 +2223,7 @@ fn split_board_and_schematic_items<'a>() -> SplitSchematicFixture<'a> {
     let ctx = h.ctx.clone();
     h.state_mut().split_editors(&ctx, true);
     let owner = h.state().views.active.id();
-    let other = h.state().views.hosts[&h.state().views.host].layout.views().into_iter().find(|id| *id != owner).unwrap();
+    let other = h.state().views.hosts[&h.state().views.host].layout.visible_views().into_iter().find(|id| *id != owner).unwrap();
     {
         let app = h.state_mut();
         app.views.switch_workspace(other, crate::Workspace::Schematic, &app.session);
@@ -2292,7 +2292,7 @@ fn split_group_drag_routed_schematic_context_menus_do_not_hijack_stale_items() {
             button(*item_pos, PointerButton::Secondary, false),
         ]);
         h.run();
-        assert!(h.query_by_label(*item_label).is_some(), "normal right-click opens {item_label}");
+        assert!(h.query_by_label(item_label).is_some(), "normal right-click opens {item_label}");
         #[cfg(not(target_arch = "wasm32"))]
         assert!(pcbcraft_chrome::automation::targets(&h.ctx).iter().any(|t| t.name == *item_target), "missing {item_target}");
         h.key_press(Key::Escape);
@@ -2319,7 +2319,7 @@ fn split_group_drag_routed_schematic_context_menus_do_not_hijack_stale_items() {
         for frame in 1..=2 {
             h.run();
             assert!(h.query_by_label("Disconnect and Move").is_some(), "symbol menu persists on frame {frame} after {item_label}");
-            assert!(h.query_by_label(*item_label).is_none(), "stale {item_label} hijacked symbol menu on frame {frame}");
+            assert!(h.query_by_label(item_label).is_none(), "stale {item_label} hijacked symbol menu on frame {frame}");
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let prefix = format!("canvas_menu:{}:schematic:symbol:", other.0);
@@ -2363,7 +2363,7 @@ fn split_group_drag_routed_secondary_click_opens_schematic_item_menus() {
         ]);
         for frame in 1..=2 {
             h.run();
-            assert!(h.query_by_label(*item_label).is_some(), "routed click opens {item_label} on frame {frame}");
+            assert!(h.query_by_label(item_label).is_some(), "routed click opens {item_label} on frame {frame}");
             #[cfg(not(target_arch = "wasm32"))]
             assert!(
                 pcbcraft_chrome::automation::targets(&h.ctx).iter().any(|t| t.name == *item_target),
