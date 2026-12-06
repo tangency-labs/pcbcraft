@@ -88,12 +88,16 @@ fn set_filter(h: &mut Harness<'_, PcbApp>, text: &str) -> TestResult {
 }
 
 fn record_and_settle(h: &mut Harness<'_, PcbApp>, modifiers: Modifiers, key: Key) {
-    h.input_mut().modifiers = modifiers;
+    if !modifiers.is_none() {
+        h.event(egui::Event::ModifiersChanged(modifiers));
+    }
     h.event(egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers });
     h.step();
 
-    h.input_mut().modifiers = Modifiers::NONE;
     h.event(egui::Event::Key { key, physical_key: Some(key), pressed: false, repeat: false, modifiers: Modifiers::NONE });
+    if !modifiers.is_none() {
+        h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+    }
     h.step();
 
     // Advance past RECORD_SETTLE_SECONDS (1.0 s) using the harness's 0.1 s step dt.
