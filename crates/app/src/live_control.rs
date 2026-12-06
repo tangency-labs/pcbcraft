@@ -633,6 +633,11 @@ impl PcbApp {
     /// Run opted-in local MCP's explicit filesystem query without blocking the editor, holding a
     /// project snapshot, or joining a worker at shutdown. The peer owns its response and lease.
     pub(super) fn start_remote_saved_where_used(&mut self, ctx: &egui::Context, request: Request) {
+        const EXPIRED: &str = "Saved-project where-used request expired or disconnected";
+        if request.expired() {
+            request.answer(Err(Failure::new(ErrorCode::Cancelled, EXPIRED)));
+            return;
+        }
         if let Some(failure) = (LiveEditor { app: self, ctx }).refusal_failure(pcbcraft_engine::library::sources::WHERE_USED) {
             request.answer(Err(failure));
             return;
@@ -643,12 +648,13 @@ impl PcbApp {
         }
         let reply = request.reply.clone();
         if let Err(error) = thread::Builder::new().name("pcbcraft-saved-where-used".into()).spawn(move || {
-            if !request.expired() {
+            let answer = if request.expired() {
+                Err(Failure::new(ErrorCode::Cancelled, EXPIRED))
+            } else {
                 let answer = pcbcraft_mcp::search_saved_where_used(&request.body()["params"]["params"], || request.expired());
-                if !request.expired() {
-                    request.answer(answer);
-                }
-            }
+                if request.expired() { Err(Failure::new(ErrorCode::Cancelled, EXPIRED)) } else { answer }
+            };
+            request.answer(answer);
         }) {
             let _ = reply.try_send(
                 json!({"error": format!("Could not start saved-project search: {error}"), "code": ErrorCode::Unavailable.as_str(), "details": {}}),
@@ -3064,9 +3070,10 @@ mod saved_where_used_tests {
         );
     }
 
-    /// An expired or disconnected client gets no answer: the worker drops its reply unsent.
+    /// An expired or disconnected saved-project query is answered with `cancelled` instead of
+    /// closing the response channel without a reply (#794).
     #[test]
-    fn expired_or_disconnected_saved_where_used_sends_no_answer() {
+    fn expired_or_disconnected_saved_where_used_answers_cancelled() {
         let (_dir, params) = fixture();
         let ctx = egui::Context::default();
         let mut app = PcbApp::default();
@@ -3078,8 +3085,53 @@ mod saved_where_used_tests {
                 authority.cancel();
             }
             app.start_remote_saved_where_used(&ctx, r);
-            assert!(matches!(reply.recv_timeout(Duration::from_secs(10)), Err(mpsc::RecvTimeoutError::Disconnected)), "disconnected={disconnected}");
+            let answer = reply.try_recv().expect("expired or disconnected saved where-used must answer cancelled");
+            assert_eq!(answer["code"], ErrorCode::Cancelled.as_str(), "disconnected={disconnected}: {answer}");
         }
+    }
+
+    /// Saved-project `library.where_used` uses `Waits.deferred` (not `Waits.command`) and returns
+    /// a typed `cancelled` reply with `details.wait_s` when its deferred wait expires (#794).
+    #[test]
+    fn saved_where_used_uses_deferred_wait_and_returns_typed_expiry() -> io::Result<()> {
+        let (_dir, params) = fixture();
+        let saved_body = json!({"method":"engine.execute","params":params});
+        let open_body = json!({"method":"engine.execute","params":{
+            "command":WHERE_USED,"inspect":false,"params":{"library":"demo","kind":"symbol","definition":"drawing","definition_revision":1}
+        }});
+        let waits = Waits { command: Duration::from_millis(100), deferred: Duration::from_secs(1) };
+        assert!(is_deferred_job(&saved_body));
+        assert_eq!(waits.for_request(&saved_body), waits.deferred);
+        assert!(!is_deferred_job(&open_body));
+        assert_eq!(waits.for_request(&open_body), waits.command);
+
+        let ctx = egui::Context::default();
+        let endpoint = LiveControl::start_with_waits(&ctx, waits)?;
+        let mut client = Connection::connect(endpoint.port, &endpoint.token, saved_body.clone(), Duration::from_secs(10))?;
+        let request = endpoint.requests.recv_timeout(Duration::from_secs(2)).unwrap();
+        thread::sleep(waits.command * 3);
+        assert!(!request.expired(), "saved-project where-used must outlast Waits.command");
+        let reply = client.receive(4096)?.expect("an expired saved-project where-used must get a reply");
+        assert_eq!(reply["code"], ErrorCode::Cancelled.as_str(), "{reply}");
+        assert_eq!(reply["details"]["wait_s"], 1, "{reply}");
+        assert!(reply["error"].as_str().unwrap().contains(WHERE_USED), "{reply}");
+        assert!(request.expired());
+
+        // Also exercise the editor/worker-first expiry path: answering `cancelled` right as the
+        // deadline passes upgrades to the same typed `details.wait_s` reply instead of closing empty.
+        let mut app = PcbApp::default();
+        let mut client = Connection::connect(endpoint.port, &endpoint.token, saved_body, Duration::from_secs(10))?;
+        let request = endpoint.requests.recv_timeout(Duration::from_secs(2)).unwrap();
+        thread::sleep(request.deadline.saturating_duration_since(Instant::now()));
+        while Instant::now() < request.deadline {
+            thread::yield_now();
+        }
+        app.start_remote_saved_where_used(&ctx, request);
+        let reply = client.receive(4096)?.expect("worker-observed expiry must still send a typed reply");
+        assert_eq!(reply["code"], ErrorCode::Cancelled.as_str(), "{reply}");
+        assert_eq!(reply["details"]["wait_s"], 1, "{reply}");
+        assert!(reply["error"].as_str().unwrap().contains(WHERE_USED), "{reply}");
+        Ok(())
     }
 
     /// The in-app Assistant endpoint denies saved mode in every permission mode, without searching.

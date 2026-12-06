@@ -208,7 +208,7 @@ fn selected_with_reader(
     readable_documents(baseline)
 }
 
-/// One bounded read of the registered documents and native pin namespace of a held folder.
+/// One bounded read of the registered documents, native pin namespace and packaged assets of a held folder.
 fn read_selected(root: &crate::bound::Directory) -> Result<Documents, String> {
     use pcbcraft_engine::persistence::{project_board_path, project_instances_path, project_sheet_paths};
     let entry = root.read(ENTRY_POINT, MAX_DOCUMENT_BYTES).map_err(error)?.ok_or("No project.json in the selected project folder")?;
@@ -218,8 +218,8 @@ fn read_selected(root: &crate::bound::Directory) -> Result<Documents, String> {
     for relative in paths {
         read_selected_document(root, &relative, &mut documents, &mut remaining_bytes)?;
     }
+    let mut remaining_entries = MAX_DOCUMENTS * 2;
     if let Some(library) = root.child("library", false).map_err(error)? {
-        let mut remaining_entries = MAX_DOCUMENTS * 2;
         for kind in ["symbols", "footprints", "parts", "categories", "manufacturer-parts"] {
             let Some(family) = library.child(kind, false).map_err(error)? else { continue };
             for id in family.names(&mut remaining_entries).map_err(error)? {
@@ -239,6 +239,19 @@ fn read_selected(root: &crate::bound::Directory) -> Result<Documents, String> {
                         )?;
                     }
                 }
+            }
+        }
+    }
+    if let Some(assets) = root.child("assets", false).map_err(error)? {
+        for name in assets.names(&mut remaining_entries).map_err(error)? {
+            let relative = format!("assets/{name}");
+            if is_document_path(&relative) {
+                append_selected(
+                    assets.read(&name, remaining_bytes.min(MAX_DOCUMENT_BYTES)).map_err(error)?,
+                    relative,
+                    &mut documents,
+                    &mut remaining_bytes,
+                )?;
             }
         }
     }

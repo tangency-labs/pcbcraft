@@ -300,3 +300,71 @@ fn saved_where_used_refuses_newer_format_split_project_with_unknown_field() {
         report.inputs[0].outcome
     );
 }
+
+/// A saved split-folder project carrying a packaged footprint asset decodes and reports exact
+/// instance counts, while keeping asset reads handle-bound and ignoring unrelated files in `assets/`.
+#[test]
+fn saved_where_used_searches_split_folder_with_packaged_footprint_asset() {
+    use sha2::{Digest, Sha256};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let mut docs = encode_documents(fixture("Packaged Asset Project", 2).snapshot().unwrap()).unwrap();
+    let payload = b"synthetic packaged footprint asset bytes";
+    let digest = format!("{:x}", Sha256::digest(payload));
+    let asset_path = format!("assets/{digest}");
+    let footprint_path = "library/footprints/basic-components/resistor-0402.r4.json";
+    let mut footprint: Value = serde_json::from_slice(&docs[footprint_path]).unwrap();
+    footprint["format"] = json!("pcbcraft-footprint/21");
+    footprint["assets"] = json!([{
+        "id": "drawing",
+        "sha256": digest,
+        "media_type": "image/png",
+        "storage": "packaged",
+        "path": asset_path,
+    }]);
+    docs.insert(footprint_path.to_owned(), serde_json::to_vec(&footprint).unwrap());
+    docs.insert(asset_path.clone(), payload.to_vec());
+
+    let folder = dir.join("packaged-split");
+    crate::save(&folder, None, &docs, &mut |_| Ok(())).unwrap();
+    fs::write(folder.join("assets/unrelated.txt"), b"ignored").unwrap();
+    let archive = dir.join("packaged.pc");
+    fs::write(&archive, encode_packed(decode_documents(&docs).unwrap()).unwrap()).unwrap();
+
+    let paths: Vec<_> = [folder.clone(), archive].into_iter().map(|p| p.into_os_string().into_string().unwrap()).collect();
+    let report = search(Query::new(key(), paths).unwrap(), || false).unwrap();
+    assert_eq!(report.instance_count, 4);
+    assert!(
+        matches!(&report.inputs[0].outcome, Outcome::Searched { name, instance_count: 2, .. } if name == "Packaged Asset Project"),
+        "{:?}",
+        report.inputs[0].outcome
+    );
+    assert!(
+        matches!(&report.inputs[1].outcome, Outcome::Searched { name, instance_count: 2, .. } if name == "Packaged Asset Project"),
+        "{:?}",
+        report.inputs[1].outcome
+    );
+
+    #[cfg(unix)]
+    {
+        // A symlink inside `assets/` is refused rather than followed.
+        let managed = folder.join(&asset_path);
+        let outside = dir.join("outside-asset");
+        fs::rename(&managed, &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &managed).unwrap();
+        let path = folder.clone().into_os_string().into_string().unwrap();
+        let report = search(Query::new(key(), vec![path]).unwrap(), || false).unwrap();
+        assert!(matches!(&report.inputs[0].outcome, Outcome::Unreadable { .. }), "{:?}", report.inputs[0].outcome);
+    }
+
+    // Removing the packaged asset makes the project unreadable (confirming `assets/` was required).
+    fs::remove_file(folder.join(&asset_path)).unwrap();
+    let path = folder.into_os_string().into_string().unwrap();
+    let report = search(Query::new(key(), vec![path]).unwrap(), || false).unwrap();
+    assert!(
+        matches!(&report.inputs[0].outcome, Outcome::Unreadable { reason } if reason.contains("missing or mismatched packaged footprint asset")),
+        "{:?}",
+        report.inputs[0].outcome
+    );
+}
