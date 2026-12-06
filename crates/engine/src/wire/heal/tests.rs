@@ -627,7 +627,10 @@ fn indexed_multi_symbol_drag_connects_and_inserts_with_undo() {
     assert_eq!(after.wires.len(), 3);
     let sym0_pins = after.symbols[0].terminals();
     let sym1_pins = after.symbols[1].terminals();
-    assert_ne!(after.connectivity().net_for(sym0_pins[0]), after.connectivity().net_for(sym0_pins[1]));
+    let connectivity = after.connectivity();
+    let pin0_net = connectivity.net_for(sym0_pins[0]).expect("symbol 0 pin 0 must attach to a net");
+    let pin1_net = connectivity.net_for(sym0_pins[1]).expect("symbol 0 pin 1 must attach to a net");
+    assert_ne!(pin0_net, pin1_net);
     assert!(after.wires.iter().any(|w| w.endpoints.contains(&WireEndpoint::Terminal(sym1_pins[0]))));
     s.apply("edit.undo", &Value::Null).unwrap();
     crate::assert_same_content(&before, &s.snapshot().unwrap());
