@@ -40,7 +40,9 @@ Equal endpoints, either endpoint at the center, and distinct endpoints on the
 same positive radial ray are rejected. Full circles are unsupported, rather
 than interpreting equal endpoints as either zero or a complete turn.
 
-A board holds at most 4,096 arcs, in UUID order. Unknown fields, explicit null,
+A board holds at most 4,096 arcs, in UUID order. The derived inspection fields
+`net`, `net_id`, `net_status`, `connected_to_pad` and `geometry_error` are
+accepted and ignored, so inspected arcs can be sent back unchanged. Other unknown fields, explicit null,
 invalid directions, duplicate identities, foreign/non-copper layers and invalid
 dimensions fail before any project or history change. This is geometric record
 validation, not a manufacturing tolerance or a claim that a route is safe.
@@ -54,7 +56,9 @@ geometry without chord substitution. Contact tests and spatial bounds include
 the end projected onto the start circle as well as the authored round end.
 Via inspection resolves derived `net` and
 `connected_to_pad` across arcs while retaining authored `net_assignment`,
-`assignment_mode` and registry `net_state`.
+`assignment_mode` and registry `net_state`. Each inspected arc reports the same
+derived `net`, `net_id`, `net_status` and `connected_to_pad` as straight tracks (see
+[resolved nets of routed copper](../automation/board-commands.md#resolved-nets-of-routed-copper)).
 
 PCB Layout draws circular tracks with bounded screen-space sampling and supports
 pan, zoom, Fit, and layer visibility. If the board also contains saved teardrop
