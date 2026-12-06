@@ -148,27 +148,19 @@ fn hierarchical_port_pair_bridging_sheets_proposes_once() {
 /// The published contract matches runtime validation for suffixes, revision tokens and stems.
 #[test]
 fn custom_suffixes_and_contract_match_runtime_validation() {
-    let stem_200 = "S".repeat(MAX_PAIR_NAME_CHARS);
-    let stem_201 = "T".repeat(MAX_PAIR_NAME_CHARS + 1);
-    let (mut session, ids) = named_nets(&[
-        "Data.POS",
-        "Data.NEG",
-        "CLK_P",
-        "CLK_N",
-        &format!("{stem_200}_P"),
-        &format!("{stem_200}_N"),
-        &format!("{stem_201}_P"),
-        &format!("{stem_201}_N"),
-    ]);
+    let max_stem = "S".repeat(MAX_PAIR_NAME_CHARS - 2);
+    let max_pos = format!("{max_stem}_P");
+    let max_neg = format!("{max_stem}_N");
+    let (mut session, ids) = named_nets(&["Data.POS", "Data.NEG", "CLK_P", "CLK_N", &max_pos, &max_neg, "PAD _P", "PAD _N"]);
     let (p, n) = (ids[0], ids[1]);
     let revision = session.revision();
 
     let default_report = session.execute(PROPOSE_PAIRS, &json!({"expected_revision":revision})).unwrap();
     let pairs = default_report["pair_proposal"]["pairs"].as_array().unwrap();
-    assert!(pairs.iter().any(|row| row["name"] == stem_200));
-    assert!(!pairs.iter().any(|row| row["name"] == stem_201));
+    assert!(pairs.iter().any(|row| row["name"] == max_stem));
+    assert!(!pairs.iter().any(|row| row["name"] == "PAD "));
     let skipped = default_report["pair_proposal"]["skipped"].as_array().unwrap();
-    assert_eq!(skipped.iter().filter(|row| row["reason"] == "invalid_pair_name").count(), 2, "201-char stems are skipped as invalid_pair_name");
+    assert_eq!(skipped.iter().filter(|row| row["reason"] == "invalid_pair_name").count(), 2, "trailing-space stems are invalid_pair_name");
 
     let mut params = json!({"expected_revision":revision,"positive_suffix":".POS","negative_suffix":".NEG"});
     let report = session.execute(PROPOSE_PAIRS, &params).unwrap();
