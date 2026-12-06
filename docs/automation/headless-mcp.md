@@ -81,18 +81,23 @@ behavior and other refusal cases.
 `design_check` with the `rules` used, `violations` (each with a `kind`, `message`,
 representative `at` point and `items`), `counts` per kind and the `total`. `counts` and
 `total` always cover every finding, while `violations` lists one page of them in a
-deterministic order (kind, then position, then items). Optional `offset` (0 to 4,294,967,295, default 0) and
-`limit` (1–1000, default 1000) choose the page; the report echoes `offset` and `limit`
-and gives `next_offset`, the offset of the next page, or `null` once the page reaches the
-last finding. Repeat the request with `offset` set to `next_offset` to read every finding;
-pages of the same revision and rules never overlap or skip while the copper pours stay as
-they are. Each report also gives `fingerprint`, 32 hex digits that digest every finding,
-listed or not, so all pages of one finding set share it. `pcb.unfill_zones` and
-`pcb.refill_zones` keep the revision but can change the findings: pass the first page's
-`fingerprint` with each later page request, and the report adds `stale`, which is `true`
-when this check's findings differ from that page's. Read again from offset 0 then. A
-`fingerprint` that is not 32 lowercase hex digits is refused as `invalid_params`. An offset at or past `total`
-returns an empty page. A non-integer, negative or out-of-range `offset` or `limit` is
+deterministic order (kind, then position, then items). `limit` (1–1000, default 1000)
+sets the page size. The report gives `next`, an opaque cursor for the last listed finding,
+or `null` once the page reaches the last finding. Repeat the request with `after` set to
+`next` to read every finding; each such request keeps at most `limit` findings in memory
+however late the page is. `offset` (0–9000, default 0) is also accepted and the report
+echoes `offset`, the position of its first listed finding, and `limit`, and gives
+`next_offset`. An offset page keeps its whole prefix in memory, so offsets above 9000 are
+refused and point to `after`; `offset` and `after` cannot be combined. Pages of the same
+revision and rules never overlap or skip while the copper pours stay as they are. Each
+report also gives `fingerprint`, 32 hex digits that digest every finding, listed or not,
+so all pages of one finding set share it. `pcb.unfill_zones` and `pcb.refill_zones` keep
+the revision but can change the findings: pass the first page's `fingerprint` with each
+later page request, and the report adds `stale`, which is `true` when this check's
+findings differ from that page's. Read again from the first page then. A `fingerprint`
+that is not 32 lowercase hex digits, or an `after` that is not an earlier report's
+`next`, is refused as `invalid_params`. A page at or past `total` is empty. A
+non-integer, negative or out-of-range `offset` or `limit` is
 refused as `invalid_params`. For pads, tracks, vias and holes, a `clearance` finding's `at` is the
 middle of the gap between the nearest copper of its two objects, an `outside_board`
 finding's is a point of the copper that is off the board, and an `edge_clearance`
@@ -173,6 +178,8 @@ false; the typed board snapshot exposes the same flag. Geometry, size and deleti
 commands refuse the whole edit when they would modify existing locked copper,
 including indirect footprint/segment transforms. No-op operations remain no-ops.
 Copy/paste preserve locks on new identities; Cut of protected copper is refused.
+On a board with relations, locking or unlocking tracks or vias is a metadata-only
+edit and is never refused as `affected_short`.
 
 `pcb.merge_tracks` takes an explicit `board`, `expected_revision` and `tracks` (unique
 UUIDs) and merges the listed unlocked segments that share a layer and width and lie on
@@ -189,6 +196,12 @@ The result is `revision` plus `merge_tracks`: `before` and `after` track records
 unchanged; otherwise the merge is one undo step. A report that would encode to more
 than 15 MiB is refused with `cap_exceeded` before anything changes, dry run or not, so
 the reply always fits the live editor's limit; merge fewer tracks at a time.
+On a board with relations, an applied merge checks relation references the same way
+as other board edits. Deleted duplicates count as removed copper: if a changed island
+that holds a relation's footprint is shorted, the merge is refused with
+`affected_short` and nothing changes. A merge has no relation review, so a remap or
+lost reference would be refused with `remap_required` or `would_lose` and
+`details.rows`.
 
 `pcb.add_via` places one standalone through via from `at`, with optional `via_diameter_nm` and
 `via_drill_nm`, in one undo step, refusing a second via at the same position, a pad
@@ -265,6 +278,10 @@ headless session is separate from the app window. Send `inspect: false` with
 Commands that return their own data, such as exports, clipboard queries, library
 search and source lists, template and parameter queries and
 [schematic annotation preview](../schematic/annotation.md), retain that data.
+Board relation commands also retain their own replies, including query data,
+the preview token and disclosure, and the clipboard from a checked Cut only
+after successful `pcb.apply_relation_preview`. Suppressing inspection does not
+change command permissions or approval requirements.
 `schematic.set_symbol_fields` with `dry_run: true` still returns the full
 preview, including the changed native documents. Use `annotate.preview` as the
 read-only dry run, then `annotate.apply` with its separate session-local token
@@ -274,6 +291,72 @@ read-only `resolve_counterparts` tool returns complete pin/pad sets and explicit
 unavailable states at a captured revision; see [pin/pad correspondence](../formats/pin-pad-correspondence.md)
 for qualified addresses and the versioned response. `cross_probe` retains its
 singular compatibility response.
+
+### Save a headless session
+
+An editable headless session started with `pcbcraft-cli mcp --project P` can
+write its result back to `P` with `file.save`, which takes no parameters:
+
+```json
+{"command":"file.save","params":{}}
+```
+
+It runs the desktop editor's File › Save through the same storage code, and
+returns when the write is done. Documents the session did not change keep their
+exact bytes, so saving an unedited project changes nothing and moving one part
+changes only that part's lines. Upgrades applied on opening, such as paper for a
+sheet without any, are written only with a later edit to that document. A
+project saved in an older format is rewritten in the current one by its first
+save, as the desktop editor's Save does. The reply gives the written `path`, its `format`
+(`folder` or `archive`; Save keeps the opened form) and the session `revision`;
+the revision and Undo history are unchanged. A second `file.save` after more
+edits writes against what the first one saved.
+
+The session records the project's documents (or archive bytes) when it opens it.
+If the project changed on disk since then, or since this session last saved it,
+for example because the desktop editor saved it, `file.save` returns `unavailable`
+and leaves the files as they were; use `file.save_as` to keep the session's
+edits elsewhere. The session does not hold the project's save lock while it runs:
+it takes the lock only while opening and while each save checks the files and
+publishes them, and fails at once rather than waiting when another writer holds
+it, even for a save with nothing to write. After `project.new` replaces the opened
+project, `file.save` returns `unavailable` instead of writing the new project over
+the opened one; use `file.save_as`. A session started without `--project` has no
+saved location, so `file.save` returns `unavailable`. `file.save_as` also returns `unavailable` until the session
+has a project, for example after `project.new`.
+
+If a folder save fails after publishing its recovery journal, a retry can replay
+the save and then report `Project folder changed on disk` because the session
+still has its previous baseline. Use `file.save_as` to keep any newer edits, then
+reopen the original folder in an editable session before saving to it again.
+The [shared retry fix is tracked in #1046](https://github.com/tangency-labs/pcbcraft/issues/1046).
+
+#### Save a headless copy
+
+An editable headless session started by `pcbcraft-cli mcp` can also keep its result
+as a new project with `file.save_as`, using the live command's `path` and `format`
+parameters:
+
+```json
+{"command":"file.save_as","params":{"path":"/absolute/path/board-copy","format":"archive"}}
+```
+
+`path` must be absolute. `format` is `folder` for a new project folder or
+`archive` for a `.pc` file; an archive name without `.pc` gains it. The session's
+current snapshot is written through the same storage path as
+`pcbcraft-cli import-kicad`, so opening the copy and saving it unchanged rewrites
+nothing. The reply gives the written `path`, its `format` and the session
+`revision` that was written; the session, its revision and Undo history are
+unchanged. An existing file or folder, a destination inside the project folder
+the session opened (including one under folders that don't exist yet), or a
+missing or relative path returns `invalid_params` and writes nothing. Other write
+failures, such as a missing parent folder elsewhere, return `unavailable`. The
+opened project is never written, and `file.save` keeps writing to the opened
+project, not to the copy.
+
+Every other `file.` command still returns `needs_live_editor`. `list_commands`
+and `describe_command` list `file.save` and `file.save_as` with the session's
+scope; a `--read-only` session refuses both with `out_of_scope`.
 
 To give a reviewer only command-level read access, start a separate headless process:
 
@@ -294,8 +377,8 @@ session can run. The mark comes from the same check `execute` applies, and
 the descriptor or filtered list in `structuredContent.command` or
 `structuredContent.commands`, with the same `allowed` markings.
 Queries, data exports and transient previews remain available; project edits,
-Undo/Redo, Cut and library-source changes return `out_of_scope` without changing
-the snapshot or the file. Startup does not recover an interrupted folder save;
+Undo/Redo, Cut, library-source changes, `file.save` and `file.save_as` return `out_of_scope`
+without changing the snapshot or writing a file. Startup does not recover an interrupted folder save;
 if recovery is needed, have the owner open the project normally first. A command
 added to the catalog must be explicitly classified as a read before a read-only
 session can run it.
