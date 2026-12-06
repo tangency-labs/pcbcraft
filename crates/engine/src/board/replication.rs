@@ -636,11 +636,8 @@ impl crate::Session {
         let name = |part: usize| format!("footprint-{}", footprints[part]);
         let rows = |parts: &mut dyn Iterator<Item = usize>| parts.map(|part| (name(part), reference(part))).unzip::<_, _, Vec<_>, Vec<_>>();
         let (source_ids, source_refs) = rows(&mut source.iter().copied());
-        let source_rows: Vec<Value> = source_ids
-            .iter()
-            .zip(&source_refs)
-            .map(|(footprint, reference)| json!({"footprint":footprint,"reference":reference}))
-            .collect();
+        let source_rows: Vec<Value> =
+            source_ids.iter().zip(&source_refs).map(|(footprint, reference)| json!({"footprint":footprint,"reference":reference})).collect();
         let mut budget = ReplyBudget::new(reply_budget);
         let mut reply = json!({"revision":self.revision(),"block":{"board":target,"source":source_rows,"targets":[]}});
         budget.write_json(&reply)?;
@@ -648,11 +645,8 @@ impl crate::Session {
         // Check the exact encoded size of every target before expanding target or undecided rows.
         let source_id_bytes: Vec<usize> = source_ids.iter().map(json_bytes).collect();
         let source_ref_bytes: Vec<usize> = source_refs.iter().map(json_bytes).collect();
-        let undecided_row_bytes: Vec<usize> = source_ids
-            .iter()
-            .zip(&source_refs)
-            .map(|(id, reference)| json_bytes(&json!({"source":id,"reference":reference})))
-            .collect();
+        let undecided_row_bytes: Vec<usize> =
+            source_ids.iter().zip(&source_refs).map(|(id, reference)| json_bytes(&json!({"source":id,"reference":reference}))).collect();
         let empty_target_bytes = json_bytes(&json!({"parts":[],"undecided":[],"ambiguous":[]}));
         let part_row_overhead = json_bytes(&json!({"source":"","target":"","source_reference":"","target_reference":""})).saturating_sub(8);
         let ambiguous_group_overhead = json_bytes(&json!({"source":[],"references":[],"targets":[],"target_references":[]}));
