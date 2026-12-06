@@ -434,15 +434,17 @@ fn loops(graph: &Graph, incident: &[Vec<usize>], net: &NetCopper<'_>, findings: 
     }
 }
 
-/// Corner findings at free points where exactly two straight pieces meet.
+/// Corner findings at free points where exactly two straight pieces meet. Each
+/// piece's direction runs from its own end at the node, which for a split piece
+/// is on the trunk's centreline rather than at the node's point.
 fn corners(graph: &Graph, incident: &[Vec<usize>], findings: &mut Vec<Finding>) {
     for (node, kind) in graph.nodes.iter().enumerate() {
         let Node::Point(_, at) = *kind else { continue };
         let [first, second] = incident[node][..] else { continue };
         let direction = |edge: usize| -> Option<(f64, f64)> {
             let (a, b) = graph.edges[edge].ends?;
-            let other = if a == at { b } else { a };
-            Some(((other.x_nm - at.x_nm) as f64, (other.y_nm - at.y_nm) as f64))
+            let (near, far) = if graph.edges[edge].from == node { (a, b) } else { (b, a) };
+            Some(((far.x_nm - near.x_nm) as f64, (far.y_nm - near.y_nm) as f64))
         };
         let (Some(u), Some(v)) = (direction(first), direction(second)) else { continue };
         let (length_u, length_v) = (u.0.hypot(u.1), v.0.hypot(v.1));

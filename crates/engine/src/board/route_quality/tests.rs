@@ -334,6 +334,19 @@ mod graph {
         assert_eq!(analysis.findings.len(), 3_002);
     }
 
+    /// A zero-length dot 0.03 mm off a straight track's centreline splits it, so
+    /// the dot's node joins only the two trunk pieces. Their directions follow the
+    /// trunk's centreline, so the straight trunk is not a corner.
+    #[test]
+    fn an_off_centre_dot_on_a_straight_track_is_not_a_corner() {
+        let front = id(100);
+        let tracks = [track(0, front, (0, 0), (4_000_000, 0)), track(1, front, (2_000_000, 30_000), (2_000_000, 30_000))];
+        let analysis = run(&tracks, &[], false);
+        let kinds: Vec<&str> = analysis.findings.iter().map(|finding| finding.kind).collect();
+        assert!(!kinds.iter().any(|kind| kind.ends_with("corner")), "{kinds:?}");
+        assert_eq!(analysis.routed_length_nm.round() as i64, 4_000_000);
+    }
+
     /// A 1 mm square whose lower side is the middle of a 3 mm track: the loop is
     /// 4 mm, counting only the split piece on the cycle.
     #[test]
