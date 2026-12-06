@@ -2615,10 +2615,7 @@ fn non_plated_hole_capture_enforces_max_holes() {
 
     let mut draft = (*footprint_editor().snapshot()).clone();
     for i in 0..=(MAX_HOLES as u64) {
-        draft.objects.insert(
-            10_000 + i,
-            Primitive::NonPlatedHole { hole: npth(Point { x_nm: (i as i64) * 500_000, y_nm: 5_000_000 }, 1_000_000) },
-        );
+        draft.objects.insert(10_000 + i, Primitive::NonPlatedHole { hole: npth(Point { x_nm: (i as i64) * 500_000, y_nm: 5_000_000 }, 1_000_000) });
     }
     let draft_err = Capture::from_item(&draft).unwrap_err();
     assert!(matches!(draft_err, CheckError::TooLarge { limit: MAX_HOLES, .. }), "got {draft_err:?}");
