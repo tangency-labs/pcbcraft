@@ -369,3 +369,107 @@ fn custom_shortcuts_mcp_automation_targets_cover_shortcuts_workflow() -> TestRes
     assert!(find_target(&h, "keymap:conflict:cancel").is_some_and(|t| t.enabled));
     Ok(())
 }
+
+#[test]
+fn custom_shortcuts_exiting_global_search_on_other_page_stops_capture() -> TestResult {
+    let mut h = new_harness(PcbApp::default());
+    click(&mut h, "Preferences");
+    h.get_by_label("Theme");
+
+    // Search for a shortcut while staying on Appearance, then start capturing.
+    click_target(&mut h, "preferences:search")?;
+    h.event(egui::Event::Text("Draw wire".to_owned()));
+    h.run();
+    h.run();
+    click_target(&mut h, "keymap:capture:schematic.draw_wire")?;
+    h.get_by_label("Press a key...");
+
+    // Clicking the already-selected sidebar page (Appearance) clears global search without
+    // changing state.page; capture must stop so Ctrl+F and Escape still work.
+    click_target(&mut h, "preferences:page:Appearance")?;
+    h.get_by_label("Theme");
+    assert!(h.query_by_label("Press a key...").is_none());
+
+    // Ctrl+F focuses preferences:search again (proving keys_captured is false).
+    h.key_press_modifiers(Modifiers::COMMAND, Key::F);
+    h.run();
+    h.event(egui::Event::Text("Draw wire".to_owned()));
+    h.run();
+    h.run();
+    assert!(h.query_by_label("Press a key...").is_none());
+    click_target(&mut h, "keymap:capture:schematic.draw_wire")?;
+    h.get_by_label("Press a key...");
+
+    // Clicking the search field's Clear button while capturing on Appearance also exits global
+    // search and stops capture, leaving Escape free to close Preferences.
+    let clear = h.query_by_label("Clear search").or_else(|| h.query_by_label("Clear")).ok_or_else(|| {
+        let buttons: Vec<_> =
+            h.query_all_by_role(egui::accesskit::Role::Button).filter_map(|node| node.accesskit_node().label().map(str::to_owned)).collect();
+        format!("search clear button not found among buttons: {buttons:?}")
+    })?;
+    clear.click();
+    h.run();
+    h.run();
+    h.get_by_label("Theme");
+    assert!(find_target(&h, "keymap:capture:schematic.draw_wire").is_none());
+    assert!(h.query_by_label("Press a key...").is_none());
+
+    // Escape now dismisses Preferences cleanly rather than being swallowed by stale capture.
+    h.key_press(Key::Escape);
+    h.run();
+    assert!(find_target(&h, "preferences:search").is_none(), "Preferences should close on Escape");
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn custom_shortcuts_add_agent_from_preferences_holds_unapplied_edits() -> TestResult {
+    let mut h = new_harness(PcbApp::default());
+    open_shortcuts_on_schematic(&mut h);
+    set_filter(&mut h, "schematic.draw_wire")?;
+
+    // Edit a shortcut without applying it, then open Add agent from the AI page.
+    click_target(&mut h, "keymap:capture:schematic.draw_wire")?;
+    record_and_settle(&mut h, Modifiers::NONE, Key::J);
+    assert_eq!(h.state().keymap().effective(keymap::SCHEMATIC_DRAW_WIRE).as_deref(), Some("J"));
+
+    click(&mut h, "AI");
+    h.get_by_label("Show AI features");
+    click(&mut h, "Add agent…");
+    h.get_by_label("Add agent");
+
+    // While Dialog::Agent holds the suspended Preferences window, persistence must still write
+    // the kept snapshot rather than the unapplied shortcut edit.
+    let mut storage = MemoryStorage::default();
+    h.state_mut().save(&mut storage);
+    assert_eq!(storage.0.get(keymap::STORAGE_KEY).map(String::as_str), Some("{}"));
+
+    // Returning from Add agent and cancelling Preferences restores the original binding.
+    click(&mut h, "Cancel");
+    h.get_by_label("Show AI features");
+    let mut returned_storage = MemoryStorage::default();
+    h.state_mut().save(&mut returned_storage);
+    assert_eq!(returned_storage.0.get(keymap::STORAGE_KEY).map(String::as_str), Some("{}"));
+
+    click(&mut h, "Cancel");
+    assert_eq!(h.state().keymap().effective(keymap::SCHEMATIC_DRAW_WIRE).as_deref(), Some("W"));
+    assert!(h.state().keymap().custom.is_empty());
+
+    // Returning from Add agent and confirming with OK persists the edited shortcut.
+    click(&mut h, "Preferences");
+    click(&mut h, "Shortcuts");
+    set_filter(&mut h, "schematic.draw_wire")?;
+    click_target(&mut h, "keymap:capture:schematic.draw_wire")?;
+    record_and_settle(&mut h, Modifiers::NONE, Key::J);
+    click(&mut h, "AI");
+    click(&mut h, "Add agent…");
+    h.get_by_label("Add agent");
+    click(&mut h, "Cancel");
+    click(&mut h, "OK");
+
+    let mut confirmed_storage = MemoryStorage::default();
+    h.state_mut().save(&mut confirmed_storage);
+    let saved = confirmed_storage.0.get(keymap::STORAGE_KEY).cloned().unwrap_or_default();
+    assert_eq!(keymap::Keymap::parse(&saved).effective(keymap::SCHEMATIC_DRAW_WIRE).as_deref(), Some("J"));
+    Ok(())
+}

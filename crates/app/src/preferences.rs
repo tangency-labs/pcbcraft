@@ -400,6 +400,7 @@ pub(crate) struct PageData<'a> {
     pub preferences: &'a mut Preferences,
     libraries: &'a mut crate::placement_filters::Editor,
     pub keymap: &'a mut crate::keymap::Keymap,
+    shortcuts_shown: bool,
     pending_scale: &'a mut Option<u16>,
     #[cfg(not(target_arch = "wasm32"))]
     saving: &'a mut Option<(u8, u8)>,
@@ -505,6 +506,7 @@ impl PreferencesWindow {
             preferences,
             libraries,
             keymap,
+            shortcuts_shown: false,
             pending_scale: &mut self.pending_scale,
             #[cfg(not(target_arch = "wasm32"))]
             saving: &mut self.saving,
@@ -514,10 +516,19 @@ impl PreferencesWindow {
             request: None,
         };
         let action = settings::paged_window(ctx, "preferences_window", "Preferences", &mut self.state, &pages, &mut data, footer);
-        if self.state.page != previous_page {
+        let is_searching = settings::searching(&self.state.query);
+        if action != settings::Action::None
+            || self.state.page != previous_page
+            || (was_searching && !is_searching)
+            || (!is_searching && self.state.page != SHORTCUTS)
+            || !data.shortcuts_shown
+        {
+            if data.keymap.capturing() {
+                ctx.request_repaint();
+            }
             data.keymap.stop_capture();
         }
-        if was_searching && !settings::searching(&self.state.query) && self.state.page == SHORTCUTS {
+        if was_searching && !is_searching && self.state.page == SHORTCUTS {
             data.keymap.clear_filter();
         }
         // Discard an interrupted drag even when search or a page switch hid the slider.
@@ -550,18 +561,13 @@ impl PreferencesWindow {
         }
         match action {
             settings::Action::None => Outcome::Open,
-            settings::Action::Ok => {
-                data.keymap.stop_capture();
-                Outcome::Closed
-            }
+            settings::Action::Ok => Outcome::Closed,
             settings::Action::Apply => {
-                data.keymap.stop_capture();
                 self.kept = *data.preferences;
                 self.kept_keymap = data.keymap.custom.clone();
                 Outcome::Open
             }
             settings::Action::Cancel => {
-                data.keymap.stop_capture();
                 data.keymap.custom = self.kept_keymap.clone();
                 // Explicit live preference changes must survive Cancel, too.
                 *data.preferences = Preferences {
@@ -572,7 +578,6 @@ impl PreferencesWindow {
                 Outcome::Closed
             }
             settings::Action::Defaults => {
-                data.keymap.stop_capture();
                 if self.state.page == SHORTCUTS {
                     data.keymap.reset_all();
                     return Outcome::Open;
@@ -925,6 +930,9 @@ pub(crate) fn navigation_shortcut_rows(ctx: &egui::Context, navigation: Navigati
 /// Interactive keyboard shortcuts editor driven by [`crate::keymap::Keymap::page`].
 fn shortcuts_page(ui: &mut Ui, data: &mut PageData<'_>) {
     let searching = settings::is_searching(ui);
+    if !settings::is_probing(ui) {
+        data.shortcuts_shown = true;
+    }
     let query = settings::search_query(ui);
     if !searching {
         settings::heading(ui, "Shortcuts", "Click a shortcut to rebind it. Esc cancels recording.");

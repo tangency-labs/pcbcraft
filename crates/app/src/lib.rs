@@ -703,10 +703,17 @@ impl PcbApp {
         self.automation.observing = observing;
     }
 
-    /// Keymap overrides to persist: while Preferences is open, hold the last applied snapshot
-    /// so unapplied edits are written only when confirmed with Apply or OK.
+    /// Keymap overrides to persist: while Preferences is open (including while adding an agent
+    /// from it), hold the last applied snapshot so unapplied edits are written only when confirmed
+    /// with Apply or OK.
     fn persisted_keymap(&self) -> std::borrow::Cow<'_, keymap::Keymap> {
-        if let Dialog::Preferences(window) = &self.dialog {
+        let open_preferences = match &self.dialog {
+            Dialog::Preferences(window) => Some(window),
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::Agent { return_to: Some(window), .. } => Some(window),
+            _ => None,
+        };
+        if let Some(window) = open_preferences {
             std::borrow::Cow::Owned(keymap::Keymap::from_custom(window.kept_keymap().clone()))
         } else {
             std::borrow::Cow::Borrowed(&self.keymap)
