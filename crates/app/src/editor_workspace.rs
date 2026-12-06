@@ -770,15 +770,17 @@ impl EditorViews {
     /// placement, or the PCB side alone when a placed part is pending removal.
     pub(super) fn probe_update_parts(&mut self, source: ViewId, board: BoardTarget, parts: &BTreeSet<u64>, session: &Session) {
         let Some(view) = session.project().and_then(|project| project.board_view(board)) else { return };
-        self.show_report_probe(source, board, parts, view.footprints_for_parts(parts), view, session);
+        self.show_report_probe(source, board, parts, view.footprints_for_parts(parts), view, session, true);
     }
 
-    /// Project a current finding. The marker, not the owning placement, locates the fault.
-    fn probe_drc_finding(&mut self, source: ViewId, board: BoardTarget, index: usize, session: &Session) {
+    /// Project a current finding. The marker, not the owning placement, locates the fault. The
+    /// owning view frames the finding itself, so peer board views keep their cameras; schematic
+    /// views still reveal the linked parts.
+    pub(super) fn probe_drc_finding(&mut self, source: ViewId, board: BoardTarget, index: usize, session: &Session) {
         let Some(view) = session.project().and_then(|project| project.board_view(board)) else { return };
         let Some(items) = self.view(source).and_then(|view| view.board.drc.finding_items(session, board, index)) else { return };
         let (parts, footprints) = Self::resolve_drc_items(items, view);
-        self.show_report_probe(source, board, &parts, footprints, view, session);
+        self.show_report_probe(source, board, &parts, footprints, view, session, false);
     }
 
     /// Recognize DRC footprint and pad addresses, not track/via IDs, text or coordinates.
@@ -796,7 +798,9 @@ impl EditorViews {
     }
 
     /// Resolve a report once. Work scales with the clicked row's addresses plus at most one
-    /// pass over native symbols, not that pass multiplied by the number of open views.
+    /// pass over native symbols, not that pass multiplied by the number of open views. With
+    /// `reveal_boards` false, board views highlight the report without panning to it.
+    #[allow(clippy::too_many_arguments)]
     fn show_report_probe(
         &mut self,
         source: ViewId,
@@ -805,6 +809,7 @@ impl EditorViews {
         footprints: BTreeSet<String>,
         project: BoardView<'_>,
         session: &Session,
+        reveal_boards: bool,
     ) {
         let Some(input) = self.view(source).and_then(|view| view.input(session)) else { return };
         if self.owner(source).is_none() {
@@ -827,7 +832,7 @@ impl EditorViews {
             }
         }
         let schematic = by_sheet.into_iter().map(|(sheet, (at, selection))| (sheet, (at, Arc::new(selection)))).collect();
-        let board_anchor = footprints.first().and_then(|id| project.footprint_anchor(id));
+        let board_anchor = footprints.first().filter(|_| reveal_boards).and_then(|id| project.footprint_anchor(id));
         self.selection_source = None;
         self.pending_reveal.clear();
         self.report_probe = Some(ReportProbe {
@@ -1663,10 +1668,10 @@ impl PcbApp {
             // In Compact it also follows a right-docked Selection filters card instead of overlapping it.
             let drc_area = follow(drc_area, [on_side(&self.views.active.panels, FILTERS, Position::Right, filters_rect)], compact);
             let revision = self.session.revision();
-            match self.views.active.board.drc.show(ui, drc_area, revision, self.preferences.units) {
+            let view = self.views.active.id();
+            match self.views.active.board.drc.show(ui, drc_area, revision, self.preferences.units, view) {
                 crate::board_drc::Action::Focus { at, board, index } => {
-                    self.views.probe_drc_finding(self.views.active.id(), board, index, &self.session);
-                    self.views.active.camera.center_on(at);
+                    self.focus_drc_finding(at, board, index);
                     self.repaint_editors(ui.ctx());
                 }
                 crate::board_drc::Action::Rerun => self.run_drc(),
@@ -2054,7 +2059,7 @@ mod tests {
         views.switch_workspace(pcb, Workspace::Board, &session);
         for (name, items, expected) in cases {
             let (parts, footprints) = EditorViews::resolve_drc_items(&items, board_view);
-            views.show_report_probe(pcb, board, &parts, footprints, board_view, &session);
+            views.show_report_probe(pcb, board, &parts, footprints, board_view, &session, true);
             let expected_symbols: BTreeSet<_> = expected.iter().map(|&i| symbols[i].clone()).collect();
             let expected_placements: BTreeSet<_> = expected.iter().map(|&i| ids[i].clone()).collect();
             assert_eq!(views.schematic_paint_highlight(schematic, &session).symbols, expected_symbols, "{name}");

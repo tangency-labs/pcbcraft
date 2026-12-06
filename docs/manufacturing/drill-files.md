@@ -33,3 +33,8 @@ drill hit. Export stops instead of writing a slot whose width rounds to zero, a
 longer slot whose cap centres fall on the same board grid point (possible at
 rotations other than quarter turns), or one whose distinct cap centres round to
 the same 0.001 mm output point. Curved or general rout paths are not written.
+
+Vias with a stated [via protection](../pcb/via-protection.md#fabrication-output)
+stay in `-PTH.drl` under their ordinary tool. The package lists them, with their
+IPC-4761 type, in `-Via-Protection.csv` at the same positions and drill sizes,
+and the Manufacturing review refuses a schedule row without a matching plated hit.

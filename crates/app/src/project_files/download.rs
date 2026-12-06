@@ -1,7 +1,7 @@
 //! Incremental browser download preparation, testable without a browser or a download side effect.
 use pcbcraft_engine::{
     Project,
-    persistence::{Documents, DocumentsEncoder},
+    persistence::{Documents, DocumentsEncoder, retain_unchanged_documents},
 };
 use std::sync::Arc;
 
@@ -68,7 +68,7 @@ impl Encoder {
         }
         let Some(mut documents) = self.current.step(records)? else { return Ok(None) };
         if let (Some(canonical), Some(original)) = (&self.canonical, &self.original) {
-            super::retain_unchanged_documents(&mut documents, canonical, original, self.old_board.as_deref(), self.new_board.as_deref())?;
+            retain_unchanged_documents(&mut documents, canonical, original, self.old_board.as_deref(), self.new_board.as_deref())?;
         }
         Ok(Some(documents))
     }
