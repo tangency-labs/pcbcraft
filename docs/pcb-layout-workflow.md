@@ -125,8 +125,8 @@ footprints.
 ### Check the board
 
 Choose **Analyze → DRC**. The DRC card lists findings and the canvas shows where
-they occur. Select a finding to center it, then run the check again after
-editing. The removed track from the routing exercise produces the unrouted
+they occur. Select a finding to select and frame its objects, then run the
+check again after editing; an out-of-date finding does not navigate. The removed track from the routing exercise produces the unrouted
 connection in this example.
 
 [![DRC reports one unrouted connection on the LED flasher and marks it on the board.](book/images/drc-unrouted.png)](book/images/drc-unrouted.png)
