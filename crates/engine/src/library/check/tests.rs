@@ -2567,7 +2567,8 @@ fn process_overrides_windowed_paste_and_extended_shapes_are_measured() -> Result
                 Point { x_nm: 125_000, y_nm: -125_000 },
                 Point { x_nm: 125_000, y_nm: 125_000 },
                 Point { x_nm: -125_000, y_nm: 125_000 },
-            ],
+            ]
+            .into(),
             stroke_nm: 0,
         },
         None,
@@ -2610,7 +2611,7 @@ fn non_plated_hole_capture_enforces_max_holes() {
     let transported_err = Capture::from_documents(&with_holes(MAX_HOLES + 1), &Catalog::default()).unwrap_err();
     assert!(matches!(transported_err, CheckError::Malformed { .. }), "got {transported_err:?}");
 
-    let mut draft = footprint_editor().snapshot();
+    let mut draft = (*footprint_editor().snapshot()).clone();
     for i in 0..=(MAX_HOLES as u64) {
         draft.objects.insert(
             10_000 + i,

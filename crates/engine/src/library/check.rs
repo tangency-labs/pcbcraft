@@ -177,6 +177,8 @@ impl std::fmt::Display for CheckError {
     }
 }
 
+impl std::error::Error for CheckError {}
+
 /// Stable rule identities. Their declaration order is the report order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub enum RuleId {
@@ -1041,11 +1043,10 @@ fn land_area_ratio_per_mille(geometry: &LandGeometry) -> Option<f64> {
         PadShape::Rectangle | PadShape::RoundedRectangle | PadShape::Oval | PadShape::Circle => {
             let (width, height) = (geometry.width_nm as f64, geometry.height_nm as f64);
             let half_short = geometry.width_nm.min(geometry.height_nm) as f64 / 2.;
-            let radius = match geometry.shape {
+            let radius = match &geometry.shape {
                 PadShape::Rectangle => 0.,
                 PadShape::RoundedRectangle => (geometry.corner_radius_nm as f64).clamp(0., half_short),
-                PadShape::Oval | PadShape::Circle => half_short,
-                _ => unreachable!(),
+                _ => half_short,
             };
             // For a circular outline, cancel π so equality does not depend on floating roundoff.
             if width == height && radius == width / 2. {
