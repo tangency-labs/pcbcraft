@@ -762,9 +762,12 @@ launch `target/debug/pcbcraft-cli` with arguments
 repository as its working directory. Use `.exe` on Windows. Running that command
 in a terminal waits for MCP input; it is not an interactive command prompt.
 Headless edits change only that process's in-memory session. They do not edit an
-open GUI window or save back to the file. For a review that must not edit even
-that snapshot, add `--read-only` to the headless arguments. See
-[headless MCP](automation/headless-mcp.md#headless-mcp) for scope discovery and refusal details.
+open GUI window or save back to the file. To keep the result, call `execute` with
+`{"command":"file.save_as","params":{"path":"/absolute/path/copy","format":"folder"}}`
+(or `"format":"archive"` for a `.pc` file). It writes a new project there and
+refuses existing destinations; the opened project stays unchanged. For a review
+that must not edit even that snapshot, add `--read-only` to the headless arguments. See
+[headless MCP](automation/headless-mcp.md#save-a-headless-copy) for saving, and for scope discovery and refusal details.
 
 To read back a connectivity export, call `execute` with
 `{"command":"project.export_netlist","params":{}}`. Take the text from
