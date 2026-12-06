@@ -1018,7 +1018,14 @@ contact and via-mediated connections, even with a zero clearance rule. A board w
 reviewed connectivity uses its accepted terminal membership; pending schematic edits
 do not change that intent until accepted. Clearance remains a separate check, so
 direct pad contact can produce both a short and a clearance finding. Click a finding
-to center the view on its marker; the
+to select its objects in the view that owns the card and frame them with the Zoom to
+selection margin and zoom limit. Pads select their footprints. A finding without
+bounded objects, such as a missing outline, centers its marker instead. Split and
+detached views of the same board keep their cameras; schematic views still reveal the
+linked parts. Selection uses the ordinary path, so Properties follows it; it keeps only
+the objects the view's selection filters allow, while framing covers them all. It never
+changes the project, its revision or Undo history. Each row is a live target named
+`board_drc:{view}:finding:{index}`. The
 status bar shows the result, and an edit marks it out of date until **Run again**.
 The card shows stage progress and **Cancel check** while work is pending. Pan and
 zoom remain usable. **Esc** cancels unfinished work when the canvas owns keyboard

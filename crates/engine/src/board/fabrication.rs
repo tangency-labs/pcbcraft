@@ -28,6 +28,7 @@ mod opening_area;
 mod opening_report;
 mod outline_view;
 mod pours;
+pub(super) use pours::check_island as check_pour_island;
 
 pub use self::drill_chart::{DrillChart, DrillChartRow};
 use self::object_attributes::{Object, RoutedNets};
