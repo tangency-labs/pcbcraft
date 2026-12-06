@@ -114,7 +114,7 @@ impl Walker<'_> {
         super::super::search::yield_unit().await;
         let mut batch = RouteBatch::default();
         let mut net = self.route_nets.first().copied();
-        for piece in super::joined_fixed_prefix(&request.fixed, request.head, request.layer) {
+        for piece in super::joined_fixed_prefix(&request.fixed, request.head, request.layer, request.width_nm) {
             let (contour, single_layer);
             let layers = match piece {
                 super::super::FixedCopper::Segment { start, end, layer, width_nm } => {
@@ -141,11 +141,8 @@ impl Walker<'_> {
         // and the provisional legs. No second full candidate scan is needed just to resolve rules.
         let nets: Vec<_> = net.into_iter().collect();
         let rules = self.query.route_rules(&nets).map_err(Stop::Failed)?;
-        if self.fixed_min_width_nm.is_some_and(|width| width < rules.min_track_width_nm) {
-            return Ok(None);
-        }
         widths[1] = widths[1].max(rules.min_track_width_nm);
-        if widths[1] >= request.width_nm {
+        if self.fixed_min_width_nm.is_some_and(|width| width < widths[1]) || widths[1] >= request.width_nm {
             return Ok(None);
         }
         self.path_membership = Some(nets.clone());

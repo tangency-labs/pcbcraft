@@ -166,7 +166,7 @@ impl<'a> Walker<'a> {
             progress,
             clear: BTreeSet::new(),
             prefer_side: None,
-            fixed_min_width_nm: fixed_prefix_min_width(&request.fixed, request.head, request.layer),
+            fixed_min_width_nm: fixed_prefix_min_width(&request.fixed, request.head, request.layer, request.width_nm),
         };
         walker.prefer_side = walker.side(&request.previous);
         Ok(walker)
@@ -897,40 +897,54 @@ pub(super) fn simplify(points: &[Point]) -> Vec<Point> {
     out
 }
 
-/// Contiguous fixed prefix joined at `head` on `layer`, including earlier segments connected
-/// across fixed vias at layer-change junctions and any fixed vias sitting on joined vertices.
-pub(super) fn joined_fixed_prefix(fixed: &[super::FixedCopper], mut head: Point, mut layer: Uuid) -> Vec<super::FixedCopper> {
-    let mut pieces = Vec::new();
-    let mut vertices = BTreeSet::from([(head.x_nm, head.y_nm)]);
-    for piece in fixed.iter().rev() {
-        let super::FixedCopper::Segment { start, end, layer: seg_layer, width_nm } = *piece else { continue };
-        if end != head {
-            break;
-        }
-        if seg_layer != layer {
-            if !fixed.iter().any(|p| matches!(p, super::FixedCopper::Via { at, .. } if *at == head)) {
-                break;
+/// Fixed copper physically connected to `(head, layer)` at `width_nm`, including segments joined
+/// on the same layer or across through-hole vias and any fixed vias touching joined copper (at
+/// vertices or along segment interiors).
+pub(super) fn joined_fixed_prefix(fixed: &[super::FixedCopper], head: Point, layer: Uuid, width_nm: i64) -> Vec<super::FixedCopper> {
+    if fixed.is_empty() {
+        return Vec::new();
+    }
+    let items: Vec<_> = fixed
+        .iter()
+        .map(|piece| {
+            let (contour, piece_layer) = match *piece {
+                super::FixedCopper::Segment { start, end, layer, width_nm } => (Contour::capsule(start, end, width_nm as f64 / 2.), Some(layer)),
+                super::FixedCopper::Via { at, diameter_nm } => (Contour::capsule(at, at, diameter_nm as f64 / 2.), None),
+            };
+            let bounds = contour.bounds();
+            (contour, bounds, piece_layer)
+        })
+        .collect();
+    let overlaps = |a: [f64; 4], b: [f64; 4]| a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3];
+    let touches = |(a, a_bounds, a_layer): &(Contour, [f64; 4], Option<Uuid>), (b, b_bounds, b_layer): &(Contour, [f64; 4], Option<Uuid>)| {
+        (a_layer.is_none() || b_layer.is_none() || a_layer == b_layer) && overlaps(*a_bounds, *b_bounds) && a.touches(b)
+    };
+    let head_contour = Contour::capsule(head, head, width_nm as f64 / 2.);
+    let head_bounds = head_contour.bounds();
+    let seed = (head_contour, head_bounds, Some(layer));
+    let mut visited = vec![false; fixed.len()];
+    let mut remaining: Vec<usize> = (0..fixed.len()).collect();
+    let mut frontier = vec![None];
+    while let Some(current) = frontier.pop() {
+        let source = current.map_or(&seed, |index| &items[index]);
+        let mut i = 0;
+        while i < remaining.len() {
+            let index = remaining[i];
+            if touches(source, &items[index]) {
+                visited[index] = true;
+                frontier.push(Some(index));
+                remaining.swap_remove(i);
+            } else {
+                i += 1;
             }
-            layer = seg_layer;
-        }
-        pieces.push(super::FixedCopper::Segment { start, end, layer: seg_layer, width_nm });
-        vertices.insert((start.x_nm, start.y_nm));
-        head = start;
-    }
-    for piece in fixed {
-        if let super::FixedCopper::Via { at, diameter_nm } = *piece
-            && vertices.contains(&(at.x_nm, at.y_nm))
-        {
-            pieces.push(super::FixedCopper::Via { at, diameter_nm });
         }
     }
-    pieces
+    fixed.iter().zip(visited).filter(|&(_, joined)| joined).map(|(piece, _)| piece.clone()).collect()
 }
 
-/// Narrowest segment in the contiguous fixed prefix joined at `head`, including earlier
-/// segments connected across fixed vias at layer-change junctions.
-fn fixed_prefix_min_width(fixed: &[super::FixedCopper], head: Point, layer: Uuid) -> Option<i64> {
-    joined_fixed_prefix(fixed, head, layer)
+/// Narrowest segment in the fixed prefix physically connected to `(head, layer)` at `width_nm`.
+fn fixed_prefix_min_width(fixed: &[super::FixedCopper], head: Point, layer: Uuid, width_nm: i64) -> Option<i64> {
+    joined_fixed_prefix(fixed, head, layer, width_nm)
         .into_iter()
         .filter_map(|piece| match piece {
             super::FixedCopper::Segment { width_nm, .. } => Some(width_nm),

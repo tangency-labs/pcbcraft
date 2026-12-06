@@ -1331,6 +1331,28 @@ fn neck_down_includes_fixed_prefix_contacts_without_broadening_clearance_exempti
     assert_eq!(via_plan.outcome, Outcome::Reached, "{via_plan:?}");
     assert_eq!(via_plan.narrowed, Some(NarrowedLeg { index: 1, width_nm: 220_000 }));
 
+    // Case 2b: the same multi-layer prefix with a single unsplit back-layer segment passing over
+    // the fixed via at `mid` (and also with an off-centerline fixed via tangent to the segment)
+    // must still include that via in the class-minimum lookup; a disjoint via must not.
+    for via_at in [mid, p(450_000, -3_000_000)] {
+        via_req.fixed = vec![
+            FixedCopper::Segment { start: origin, end: head, layer: via_back, width_nm: 300_000 },
+            FixedCopper::Via { at: via_at, diameter_nm: 600_000 },
+            FixedCopper::Via { at: head, diameter_nm: 600_000 },
+        ];
+        let unsplit_plan = s_via.plan_route(&query(&s_via), &via_req, DEFAULT_BUDGET, &|| false).unwrap();
+        assert_eq!(unsplit_plan.outcome, Outcome::Reached, "{unsplit_plan:?}");
+        assert_eq!(unsplit_plan.narrowed, Some(NarrowedLeg { index: 1, width_nm: 220_000 }));
+    }
+    via_req.fixed = vec![
+        FixedCopper::Segment { start: origin, end: head, layer: via_back, width_nm: 300_000 },
+        FixedCopper::Via { at: p(0, 3_000_000), diameter_nm: 600_000 },
+        FixedCopper::Via { at: head, diameter_nm: 600_000 },
+    ];
+    let disjoint_plan = s_via.plan_route(&query(&s_via), &via_req, DEFAULT_BUDGET, &|| false).unwrap();
+    assert_eq!(disjoint_plan.outcome, Outcome::Reached, "{disjoint_plan:?}");
+    assert_eq!(disjoint_plan.narrowed, Some(NarrowedLeg { index: 1, width_nm: 150_000 }));
+
     // Case 3: pickup on one net while the fixed-prefix interior crosses a different net must
     // reject neck-down rather than sizing to board minimum.
     let (s_conflict, _, _) = classed_neck_down_board(150_000, 15_000, 220_000, 15_000, Some(15_000));
@@ -1407,6 +1429,22 @@ fn neck_down_includes_fixed_prefix_contacts_without_broadening_clearance_exempti
     let floor_plan = s_floor.plan_route(&query(&s_floor), &floor_req, DEFAULT_BUDGET, &|| false).unwrap();
     assert_eq!(floor_plan.outcome, Outcome::Reached, "{floor_plan:?}");
     assert_eq!(floor_plan.narrowed, Some(NarrowedLeg { index: 1, width_nm: crate::board::track::MIN_WIDTH_NM }));
+
+    // Case 6: when a connected net class specifies a minimum below the board minimum, the
+    // resulting minimum width stays at the board minimum and rejects any narrower fixed prefix.
+    let (s_board_min, _, _) = classed_neck_down_board(220_000, 15_000, 150_000, 15_000, None);
+    let board_min_layer = copper_layers(&s_board_min)[0];
+    let mut board_min_req = request(&s_board_min, head, to);
+    board_min_req.width_nm = 300_000;
+    board_min_req.origin = Some((origin, board_min_layer));
+    board_min_req.fixed = vec![FixedCopper::Segment { start: origin, end: head, layer: board_min_layer, width_nm: 200_000 }];
+    let rejected = s_board_min.plan_route(&query(&s_board_min), &board_min_req, DEFAULT_BUDGET, &|| false).unwrap();
+    assert!(rejected.narrowed.is_none(), "{rejected:?}");
+    assert_ne!(rejected.outcome, Outcome::Reached, "{rejected:?}");
+    board_min_req.fixed = vec![FixedCopper::Segment { start: origin, end: head, layer: board_min_layer, width_nm: 220_000 }];
+    let accepted = s_board_min.plan_route(&query(&s_board_min), &board_min_req, DEFAULT_BUDGET, &|| false).unwrap();
+    assert_eq!(accepted.outcome, Outcome::Reached, "{accepted:?}");
+    assert_eq!(accepted.narrowed, Some(NarrowedLeg { index: 1, width_nm: 220_000 }));
 }
 
 /// A command-created 0805 pair and connected rails matching the pad-gap walkaround report.
