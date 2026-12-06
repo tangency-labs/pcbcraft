@@ -385,8 +385,6 @@ mod tests {
         time: f64,
         dt: f32,
         view: Rect,
-        covered: &[Rect],
-        nav_bars: &[Rect],
         enabled: bool,
         details: &mut bool,
         state: &mut FrameRate,
@@ -394,7 +392,7 @@ mod tests {
         let input = egui::RawInput { screen_rect: Some(view), time: Some(time), predicted_dt: dt, ..Default::default() };
         let output = ctx.run_ui(input, |ui| {
             crate::automation::begin(ui.ctx(), true);
-            paint(ui, view, covered, nav_bars, enabled, details, FrameMeta { frame_ms: 4.2, renderer: "Vulkan · Test GPU" }, state);
+            paint(ui, view, &[], &[], enabled, details, FrameMeta { frame_ms: 4.2, renderer: "Vulkan · Test GPU" }, state);
         });
         let out_delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
         let targets = crate::automation::targets(ctx);
@@ -444,10 +442,10 @@ mod tests {
         let mut state = FrameRate::default();
         let mut details = false;
 
-        let (delay, _) = run_frame(&ctx, 1.0, 1.0 / 60.0, view, &[], &[], true, &mut details, &mut state);
+        let (delay, _) = run_frame(&ctx, 1.0, 1.0 / 60.0, view, true, &mut details, &mut state);
         assert!(delay > Duration::from_secs(1) && delay < Duration::from_secs(2), "active frame should arm one 1.1s idle check, got {delay:?}");
 
-        let (idle_delay, _) = run_frame(&ctx, 2.5, 1.5, view, &[], &[], true, &mut details, &mut state);
+        let (idle_delay, _) = run_frame(&ctx, 2.5, 1.5, view, true, &mut details, &mut state);
         assert_eq!(state.label().as_deref(), Some("0 FPS"));
         assert!(idle_delay > Duration::from_secs(3600), "idle frame must not arm any repaint, got {idle_delay:?}");
     }
@@ -461,18 +459,18 @@ mod tests {
         let mut details = false;
 
         // Prime an active frame, then simulate a multi-pass frame at the exact same timestamp (dt == 0).
-        let _ = run_frame(&ctx, 1.0, 1.0 / 60.0, view, &[], &[], true, &mut details, &mut state);
-        let (zero_dt_delay, _) = run_frame(&ctx, 1.0, 0.0, view, &[], &[], true, &mut details, &mut state);
+        let _ = run_frame(&ctx, 1.0, 1.0 / 60.0, view, true, &mut details, &mut state);
+        let (zero_dt_delay, _) = run_frame(&ctx, 1.0, 0.0, view, true, &mut details, &mut state);
         assert!(zero_dt_delay > Duration::from_secs(3600), "zero-dt pass must not arm a wake, got {zero_dt_delay:?}");
 
         // Transition to idle, then emit one post-idle maintenance frame (was_idle == true): must stay silent.
-        let _ = run_frame(&ctx, 3.0, 2.0, view, &[], &[], true, &mut details, &mut state);
+        let _ = run_frame(&ctx, 3.0, 2.0, view, true, &mut details, &mut state);
         assert_eq!(state.label().as_deref(), Some("0 FPS"));
-        let (maint_delay, _) = run_frame(&ctx, 3.016, 0.016, view, &[], &[], true, &mut details, &mut state);
+        let (maint_delay, _) = run_frame(&ctx, 3.016, 0.016, view, true, &mut details, &mut state);
         assert!(maint_delay > Duration::from_secs(3600), "single post-idle frame must not arm a wake, got {maint_delay:?}");
 
         // A second consecutive active frame means genuine motion and re-arms the single idle check.
-        let (active_delay, _) = run_frame(&ctx, 3.032, 0.016, view, &[], &[], true, &mut details, &mut state);
+        let (active_delay, _) = run_frame(&ctx, 3.032, 0.016, view, true, &mut details, &mut state);
         assert!(active_delay > Duration::from_secs(1) && active_delay < Duration::from_secs(2), "expected 1.1s wake, got {active_delay:?}");
     }
 
@@ -488,7 +486,7 @@ mod tests {
             if dt > IDLE_AFTER {
                 state.record(1.0 / 60.0);
             }
-            let (_, targets) = run_frame(&ctx, 1.0, dt as f32, view, &[], &[], true, &mut details, &mut state);
+            let (_, targets) = run_frame(&ctx, 1.0, dt as f32, view, true, &mut details, &mut state);
             let readout = targets.iter().find(|target| target.name == "viewport:frame_rate").expect("readout published");
             widths.push(readout.rect.width());
         }
@@ -549,18 +547,18 @@ mod tests {
             let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
             let mut state = FrameRate::default();
             let mut details = true;
-            let (_, targets) = run_frame(&ctx, 1.0, 1.0 / 60.0, view, &[], &[], true, &mut details, &mut state);
+            let (_, targets) = run_frame(&ctx, 1.0, 1.0 / 60.0, view, true, &mut details, &mut state);
             assert!(targets.iter().any(|target| target.name == "viewport:frame_rate"), "dark={dark}");
             assert!(targets.iter().any(|target| target.name == "viewport:frame_details"), "dark={dark}");
 
             // A viewport too short for the graph omits the details panel without panicking.
             let tiny = Rect::from_min_size(pos2(0.0, 0.0), vec2(240.0, 120.0));
-            let (_, tiny_targets) = run_frame(&ctx, 1.016, 1.0 / 60.0, tiny, &[], &[], true, &mut details, &mut state);
+            let (_, tiny_targets) = run_frame(&ctx, 1.016, 1.0 / 60.0, tiny, true, &mut details, &mut state);
             assert!(tiny_targets.iter().any(|target| target.name == "viewport:frame_rate"));
             assert!(!tiny_targets.iter().any(|target| target.name == "viewport:frame_details"));
 
             // Disabling resets state and publishes nothing.
-            let (disabled_delay, disabled_targets) = run_frame(&ctx, 1.032, 1.0 / 60.0, view, &[], &[], false, &mut details, &mut state);
+            let (disabled_delay, disabled_targets) = run_frame(&ctx, 1.032, 1.0 / 60.0, view, false, &mut details, &mut state);
             assert!(state.label().is_none() && state.samples().len() == 0);
             assert!(disabled_targets.is_empty());
             assert!(disabled_delay > Duration::from_secs(3600));
