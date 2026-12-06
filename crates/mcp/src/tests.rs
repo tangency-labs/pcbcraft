@@ -3764,15 +3764,42 @@ fn reusable_block_commands_have_live_and_headless_parity() {
     let h_proj = headless.call("project.inspect", json!({})).unwrap()["project"].clone();
     let l_proj = live.session.inspect()["project"].clone();
     assert_eq!(l_proj["components"], h_proj["components"]);
+    assert_eq!(l_proj["netlist"], h_proj["netlist"]);
+    let sheet_names = |proj: &Value| -> std::collections::BTreeMap<String, String> {
+        proj["sheets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| (s["id"].as_str().unwrap().to_owned(), s["name"].as_str().unwrap().to_owned()))
+            .collect()
+    };
+    let h_names = sheet_names(&h_proj);
+    let l_names = sheet_names(&l_proj);
     assert_eq!(l_proj["sheets"].as_array().unwrap().len(), h_proj["sheets"].as_array().unwrap().len());
     for (ls, hs) in l_proj["sheets"].as_array().unwrap().iter().zip(h_proj["sheets"].as_array().unwrap().iter()) {
         assert_eq!(ls["name"], hs["name"]);
         assert_eq!(ls["schematic"]["symbols"], hs["schematic"]["symbols"]);
         assert_eq!(ls["schematic"]["wires"], hs["schematic"]["wires"]);
         assert_eq!(ls["schematic"]["net_labels"], hs["schematic"]["net_labels"]);
-        assert_eq!(ls["schematic"]["labels"], hs["schematic"]["labels"]);
+        assert_eq!(ls["schematic"]["hierarchical_labels"], hs["schematic"]["hierarchical_labels"]);
         assert_eq!(ls["schematic"]["texts"], hs["schematic"]["texts"]);
-        assert_eq!(ls["schematic"]["sheet_symbols"], hs["schematic"]["sheet_symbols"]);
+        let norm_syms = |sheet: &Value, names: &std::collections::BTreeMap<String, String>| -> Vec<Value> {
+            sheet["schematic"]["sheet_symbols"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|sym| {
+                    let mut v = sym.clone();
+                    if let Some(id) = sym["child"].as_str()
+                        && let Some(name) = names.get(id)
+                    {
+                        v["child"] = json!(name);
+                    }
+                    v
+                })
+                .collect()
+        };
+        assert_eq!(norm_syms(ls, &l_names), norm_syms(hs, &h_names));
     }
     live.session.apply("edit.undo", &Value::Null).unwrap();
     assert_eq!(live.session.inspect()["project"], before_live);

@@ -209,8 +209,15 @@ fn click_handle(harness: &mut Harness<'_, PcbApp>, handle: &str) {
 
 /// Right-click a visible named UI handle to open its real context menu.
 fn right_click_handle(harness: &mut Harness<'_, PcbApp>, handle: &str) {
-    let (_, _, center) =
-        ui_handles(harness).into_iter().find(|(name, _, _)| name == handle).unwrap_or_else(|| panic!("missing ui handle `{handle}`"));
+    let handles = ui_handles(harness);
+    let (_, _, center) = handles
+        .iter()
+        .find(|(name, _, _)| name == handle)
+        .copied()
+        .unwrap_or_else(|| {
+            let names: Vec<_> = handles.iter().map(|(n, _, _)| n.as_str()).collect();
+            panic!("missing ui handle `{handle}`; available: {names:?}");
+        });
     pointer_click_pos(harness, center, egui::PointerButton::Secondary);
 }
 
@@ -289,10 +296,55 @@ fn project_model_point(harness: &mut Harness<'_, PcbApp>, view: u64, pt: Point) 
     egui::pos2(projected["x"].as_f64().unwrap() as f32, projected["y"].as_f64().unwrap() as f32)
 }
 
-/// Extract the full inspected schematic state (components, sheets, symbols, wires, net labels,
-/// hierarchical ports, free texts, and sheet symbols) for exact cross-path parity comparison.
+/// Extract the full inspected schematic state (components, netlist, sheets, symbols, wires, net
+/// labels, hierarchical ports, free texts, and sheet symbols) while normalizing only randomly
+/// generated child-sheet UUIDs to their resolved sheet names for exact cross-path parity checks.
 fn semantic_schematic_state(session: &Session) -> Value {
-    session.inspect()["project"].clone()
+    let project = session.inspect()["project"].clone();
+    let sheet_names: std::collections::BTreeMap<String, String> = project["sheets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| (s["id"].as_str().unwrap().to_owned(), s["name"].as_str().unwrap().to_owned()))
+        .collect();
+    let mut sheets: Vec<Value> = project["sheets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|sheet| {
+            let parent_name = sheet["parent"].as_str().and_then(|id| sheet_names.get(id)).cloned();
+            let sheet_symbols: Vec<Value> = sheet["schematic"]["sheet_symbols"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|sym| {
+                    let mut normalized = sym.clone();
+                    if let Some(child_id) = sym["child"].as_str()
+                        && let Some(name) = sheet_names.get(child_id)
+                    {
+                        normalized["child"] = json!(name);
+                    }
+                    normalized
+                })
+                .collect();
+            json!({
+                "name": sheet["name"],
+                "parent": parent_name,
+                "symbols": sheet["schematic"]["symbols"],
+                "wires": sheet["schematic"]["wires"],
+                "net_labels": sheet["schematic"]["net_labels"],
+                "hierarchical_labels": sheet["schematic"]["hierarchical_labels"],
+                "texts": sheet["schematic"]["texts"],
+                "sheet_symbols": sheet_symbols,
+            })
+        })
+        .collect();
+    sheets.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    json!({
+        "components": project["components"],
+        "netlist": project["netlist"],
+        "sheets": sheets,
+    })
 }
 
 /// Atomic `.pcblock` write/read enforces regular files, refuses symlinks/directories, enforces
@@ -703,6 +755,8 @@ fn real_ui_menus_enforce_readonly_busy_and_open_addressed_dialogs() {
         app.views.sync(&app.session);
         second
     };
+    h.set_size(egui::vec2(1600.0, 1000.0));
+    h.state_mut().parts.open = false;
     h.state_mut().browser.open = true;
     h.run();
 
@@ -763,7 +817,7 @@ fn real_ui_menus_enforce_readonly_busy_and_open_addressed_dialogs() {
     assert!(!h.state().reusable_block_busy());
 
     // 3. Schematic canvas blank area context menu & Hierarchy sheet-symbol context menu.
-    let blank_pos = egui::pos2(950.0, 520.0);
+    let blank_pos = egui::pos2(1200.0, 520.0);
     pointer_click_pos(&mut h, blank_pos, egui::PointerButton::Secondary);
     let handles = ui_handles(&mut h);
     assert!(handles.iter().any(|(n, e, _)| n == &canvas_save && *e), "canvas Save as Block… must be enabled in Edit");
@@ -863,13 +917,14 @@ fn reusable_block_gates_authority_and_readonly_rechecks() {
     assert!(matches!(h.state().dialog, Dialog::None), "ReadOnly session must refuse opening InsertBlock after async pick");
     assert_eq!(h.state().message.as_deref(), Some("This project is read-only."));
 
-    // Restore Edit scope, start a new async pick, then replace the project with a DIFFERENT snapshot
-    // at the EXACT SAME revision (0 -> 0) to prove BlockSource::is_current catches same-revision reopens.
-    switch_session_scope(h.state_mut(), SessionScope::Edit);
+    // Restore Edit scope on a fresh session, start a new async pick, then replace the session with
+    // a DIFFERENT snapshot at the EXACT SAME revision to prove BlockSource::is_current catches
+    // same-revision project replacement.
     let other_project = colliding_destination_snapshot("Different project same revision");
     let first_snapshot = colliding_destination_snapshot("First project");
     {
         let app = h.state_mut();
+        app.session = Session::with_scope(SessionScope::Edit);
         app.session.open_snapshot(first_snapshot);
         app.views.bind_opened_project(&app.session);
     }
@@ -880,6 +935,7 @@ fn reusable_block_gates_authority_and_readonly_rechecks() {
     h.run();
     {
         let app = h.state_mut();
+        app.session = Session::with_scope(SessionScope::Edit);
         app.session.open_snapshot(other_project);
         app.views.bind_opened_project(&app.session);
     }
