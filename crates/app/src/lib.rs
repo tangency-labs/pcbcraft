@@ -541,6 +541,12 @@ pub struct PcbApp {
     leave_warning: Option<bool>,
     /// The palette and zoom last applied, so they are set only when they change.
     applied: Option<(bool, f32)>,
+    /// Smoothed frame-rate state and bounded frame-time history for the bottom-right HUD.
+    frame_rate: pcbcraft_chrome::frame_rate::FrameRate,
+    /// Last frame's UI CPU time in milliseconds, read from eframe's frame info.
+    frame_ms: f64,
+    /// Cached GPU backend and adapter name for the frame-rate details panel (`"CPU"` fallback).
+    renderer_label: String,
     /// Recovery snapshots of unsaved work and the opt-in timed save to the project.
     #[cfg(not(target_arch = "wasm32"))]
     autosave: autosave::Autosave,
@@ -647,6 +653,14 @@ impl PcbApp {
         let mut views = EditorViews::default();
         views.set_grid_defaults(preferences.schematic_grid_nm, preferences.board_grid_nm);
         views.set_snap_defaults(preferences.schematic_grid_snap, preferences.board_grid_snap);
+        let renderer_label = cc
+            .wgpu_render_state
+            .as_ref()
+            .map(|state| {
+                let info = state.adapter.get_info();
+                format!("{:?} · {}", info.backend, info.name)
+            })
+            .unwrap_or_else(|| "CPU".to_owned());
         Self {
             library_sources: native_sources::Sources::restore(cc.storage.and_then(|s| s.get_string(native_sources::STORAGE_KEY))),
             home: true,
@@ -659,6 +673,7 @@ impl PcbApp {
             ),
             routing_presets: board_presets::Presets::from_storage(cc.storage.and_then(|storage| storage.get_string(board_presets::STORAGE_KEY))),
             views,
+            renderer_label,
             #[cfg(not(target_arch = "wasm32"))]
             render_worker: render_workspace::Worker::new(cc.wgpu_render_state.clone()),
             #[cfg(not(target_arch = "wasm32"))]
@@ -3433,7 +3448,8 @@ impl PcbApp {
         #[cfg(not(target_arch = "wasm32"))]
         let painted_dialog = std::mem::discriminant(&self.dialog);
         pcbcraft_chrome::automation::begin(ui.ctx(), observing);
-        self.editor_host_contents(ui, integrated_titlebar);
+        let workspace = self.editor_host_contents(ui, integrated_titlebar);
+        self.paint_frame_rate(ui, workspace);
         // Native host gestures remain outside every workspace's early return,
         // while automation publishes only after the complete host pass.
         if integrated_titlebar {
@@ -3444,8 +3460,48 @@ impl PcbApp {
         self.automation_painted(ui.ctx(), painted_dialog);
     }
 
-    /// Dispatch workspace content without bypassing the common native-host epilogue.
-    fn editor_host_contents(&mut self, ui: &mut Ui, integrated_titlebar: bool) {
+    /// Paint the optional bottom-right FPS readout on the main host over the active workspace.
+    /// Restricting sampling to the main host avoids double-counting `unstable_dt` when detached
+    /// editor windows render in the same frame.
+    fn paint_frame_rate(&mut self, ui: &mut Ui, workspace: egui::Rect) {
+        if self.views.host != self.views.main {
+            return;
+        }
+        let mut covered = Vec::new();
+        let mut nav_bars = Vec::new();
+        if !self.home {
+            if let Some(host) = self.views.hosts.get(&self.views.host) {
+                covered.extend_from_slice(&host.workspace_cards);
+                nav_bars.extend_from_slice(&host.navigation_bars);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let assistant = self.assistant.covered_rect(workspace);
+                if assistant.is_positive() {
+                    covered.push(assistant);
+                }
+            }
+        }
+        let renderer = if self.renderer_label.is_empty() { "CPU" } else { self.renderer_label.as_str() };
+        let meta = pcbcraft_chrome::frame_rate::FrameMeta { frame_ms: self.frame_ms, renderer };
+        let interactive = matches!(self.dialog, Dialog::None);
+        ui.add_enabled_ui(interactive, |ui| {
+            pcbcraft_chrome::frame_rate::paint(
+                ui,
+                workspace,
+                &covered,
+                &nav_bars,
+                self.preferences.show_frame_rate,
+                &mut self.preferences.frame_rate_details,
+                meta,
+                &mut self.frame_rate,
+            );
+        });
+    }
+
+    /// Dispatch workspace content without bypassing the common native-host epilogue, returning
+    /// the main workspace rectangle above the status bar for host-level overlays.
+    fn editor_host_contents(&mut self, ui: &mut Ui, integrated_titlebar: bool) -> egui::Rect {
         let ctx = ui.ctx().clone();
         self.observe_editor_drag(&ctx);
         self.editor_window_geometry(&ctx);
@@ -3470,20 +3526,16 @@ impl PcbApp {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if self.views.active.render.is_some() && !(main && self.home) {
-            self.render_frame(ui, integrated_titlebar);
-            return;
+            return self.render_frame(ui, integrated_titlebar);
         }
         if self.views.active.manufacturing.is_some() && !(main && self.home) {
-            self.manufacturing_frame(ui, integrated_titlebar);
-            return;
+            return self.manufacturing_frame(ui, integrated_titlebar);
         }
         if self.views.active.library.is_some() && !(main && self.home) {
-            self.library_workspace_frame(ui, integrated_titlebar);
-            return;
+            return self.library_workspace_frame(ui, integrated_titlebar);
         }
         if self.views.active.definition.is_some() && !(main && self.home) {
-            self.library_frame(ui, integrated_titlebar);
-            return;
+            return self.library_frame(ui, integrated_titlebar);
         }
         let before = (self.session.revision(), self.preferences, std::mem::discriminant(&self.dialog), self.home, self.library_editors.stamp());
         let had_dialog = !matches!(self.dialog, Dialog::None);
@@ -3503,34 +3555,38 @@ impl PcbApp {
             && self.arrangement_dialog_host().is_none()
             && self.rule_dialog_host().is_none();
         self.app_bar(ui, enabled);
-        ui.add_enabled_ui(enabled, |ui| {
-            let workspace = if self.home && main {
-                self.status(ui);
-                self.home_page(ui);
-                None
-            } else {
-                let ribbon = self.ribbon(ui);
-                self.views.sync(&self.session);
-                if !matches!(self.dialog, Dialog::None) {
-                    self.cancel_dialog_gestures();
+        let overlay_rect = ui
+            .add_enabled_ui(enabled, |ui| {
+                let (overlay_rect, workspace) = if self.home && main {
+                    self.status(ui);
+                    let area = ui.available_rect_before_wrap();
+                    self.home_page(ui);
+                    (area, None)
+                } else {
+                    let ribbon = self.ribbon(ui);
+                    self.views.sync(&self.session);
+                    if !matches!(self.dialog, Dialog::None) {
+                        self.cancel_dialog_gestures();
+                    }
+                    if egui::DragAndDrop::payload::<PartDrag>(&ctx).is_some_and(|drag| !self.views.active.accepts(drag.source, &self.session)) {
+                        egui::DragAndDrop::clear_payload(&ctx);
+                    }
+                    self.status(ui);
+                    let workspace = ui.available_rect_before_wrap();
+                    self.editor_workspace(ui, workspace);
+                    self.paint_ribbon_background(ribbon);
+                    (workspace, Some(workspace))
+                };
+                #[cfg(not(target_arch = "wasm32"))]
+                if main {
+                    let can_edit = workspace.is_some() && matches!(self.dialog, Dialog::None) && !self.files.busy() && !self.project_action_pending();
+                    self.host_assistant(&ctx, workspace, can_edit, self.session.project().is_some());
                 }
-                if egui::DragAndDrop::payload::<PartDrag>(&ctx).is_some_and(|drag| !self.views.active.accepts(drag.source, &self.session)) {
-                    egui::DragAndDrop::clear_payload(&ctx);
-                }
-                self.status(ui);
-                let workspace = ui.available_rect_before_wrap();
-                self.editor_workspace(ui, workspace);
-                self.paint_ribbon_background(ribbon);
-                Some(workspace)
-            };
-            #[cfg(not(target_arch = "wasm32"))]
-            if main {
-                let can_edit = workspace.is_some() && matches!(self.dialog, Dialog::None) && !self.files.busy() && !self.project_action_pending();
-                self.host_assistant(&ctx, workspace, can_edit, self.session.project().is_some());
-            }
-            #[cfg(target_arch = "wasm32")]
-            let _ = workspace;
-        });
+                #[cfg(target_arch = "wasm32")]
+                let _ = workspace;
+                overlay_rect
+            })
+            .inner;
         self.integrated_titlebar = integrated;
         let dialog_host = self
             .arrangement_dialog_host()
@@ -3559,6 +3615,7 @@ impl PcbApp {
             self.repaint_editors(&ctx);
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
+        overlay_rect
     }
 }
 
@@ -3691,6 +3748,7 @@ impl eframe::App for PcbApp {
     /// Draw visible hosts, then release a dismissed native root and
     /// flush changed presentation settings and desktop history without an electrical edit or save.
     fn ui(&mut self, ui: &mut Ui, frame: &mut Frame) {
+        self.frame_ms = frame.info().cpu_usage.map_or(0.0, |seconds| f64::from(seconds) * 1000.0);
         let before = self.preferences;
         let previous_libraries = self.library_preferences.clone();
         self.frame_inner(ui, !IN_BROWSER);

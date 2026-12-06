@@ -638,7 +638,7 @@ impl PcbApp {
     }
 
     /// Paint the standard shell in a read-only host, with no PCB edit shortcuts.
-    pub(crate) fn render_frame(&mut self, ui: &mut Ui, integrated: bool) {
+    pub(crate) fn render_frame(&mut self, ui: &mut Ui, integrated: bool) -> egui::Rect {
         let ctx = ui.ctx().clone();
         let enabled = matches!(self.dialog, Dialog::None) && !self.files.busy() && !self.project_action_pending();
         let previous = std::mem::replace(&mut self.integrated_titlebar, integrated);
@@ -648,14 +648,17 @@ impl PcbApp {
         if main {
             self.assistant_shortcuts(&ctx);
         }
-        ui.add_enabled_ui(enabled, |ui| {
-            self.render_ribbon(ui);
-            let area = ui.available_rect_before_wrap();
-            self.editor_workspace(ui, area);
-            if main {
-                self.host_assistant(&ctx, Some(area), false, self.session.project().is_some());
-            }
-        });
+        let area = ui
+            .add_enabled_ui(enabled, |ui| {
+                self.render_ribbon(ui);
+                let area = ui.available_rect_before_wrap();
+                self.editor_workspace(ui, area);
+                if main {
+                    self.host_assistant(&ctx, Some(area), false, self.session.project().is_some());
+                }
+                area
+            })
+            .inner;
         let dialog_host = self
             .arrangement_dialog_host()
             .or_else(|| self.rule_dialog_host())
@@ -665,6 +668,7 @@ impl PcbApp {
         if self.views.host == dialog_host {
             self.project_dialogs(&ctx);
         }
+        area
     }
 
     /// Offer board selection and Fit through the standard workspace ribbon.
