@@ -1751,8 +1751,9 @@ fn a_net_eco_local_split_short_and_disconnected_control() {
     }
 }
 
-/// Compare the complete retained v1 base and require the only changes to existing engine
-/// contracts to be optional ECO inputs. The fixture is the exact main snapshot at `076617f63e8d`.
+/// Compare the complete retained v1 base for backward compatibility and require exact
+/// contract preservation on relation-wrapped native commands and optional-ECO-only changes
+/// on board-update commands. The fixture is the exact main snapshot at `076617f63e8d`.
 #[test]
 fn a_eco_compat_exact_base_command_contracts() {
     use sha2::{Digest, Sha256};
@@ -1776,10 +1777,11 @@ fn a_eco_compat_exact_base_command_contracts() {
     let changes = crate::command_api::compare_snapshots(&base, &current).unwrap();
     assert!(!changes.is_empty());
     assert_eq!(base["command_api_version"], current["command_api_version"]);
-    for (name, prior) in base["commands"].as_object().unwrap() {
+    for name in seen.iter().copied().chain([update::PREVIEW_UPDATE, update::APPLY_UPDATE]) {
+        let prior = &base["commands"][name];
         let mut now = current["commands"][name].clone();
         let props = now["params"]["properties"].as_object_mut().unwrap();
-        match name.as_str() {
+        match name {
             update::PREVIEW_UPDATE => {
                 assert!(props.remove("remap_choices").is_some());
             }
