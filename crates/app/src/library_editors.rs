@@ -62,6 +62,8 @@ struct Document {
     reference_preview: Option<(u64, ReferencePaths, bool)>,
     user_artwork_paths: Option<(u64, Vec<pcbcraft_engine::board::user_artwork::Path>)>,
     reference_images: reference_images::Textures,
+    /// The assembly label preview and its stroke width, derived once per authoring revision.
+    assembly_label_preview: Option<(u64, ReferencePaths, i64)>,
     bound_view: Option<crate::ViewId>,
     presentations: BTreeMap<crate::ViewId, views::Presentation>,
     selected: Option<u64>,
@@ -365,6 +367,7 @@ impl Editors {
                 reference_preview: None,
                 user_artwork_paths: None,
                 reference_images: Default::default(),
+                assembly_label_preview: None,
                 session: Session::new(item, saved)?,
                 publish_source: None,
                 bound_view: None,

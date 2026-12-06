@@ -460,12 +460,14 @@ of `categories/*.json`, `manufacturer-parts/*.json`, `models/*.json` or
 validate those files; use `library.load_source` to validate the whole source.
 
 Every footprint format this build reads is accepted, including footprints with
-plated slots, opposite-side copper (`pcbcraft-footprint/8`) and per-layer pad
-stacks (`pcbcraft-footprint/9`). Format `pcbcraft-footprint/7` and later accept
+plated slots, opposite-side copper (`pcbcraft-footprint/8`), per-layer pad
+stacks (`pcbcraft-footprint/9`), polygon pads (`pcbcraft-footprint/10`) and assembly label settings
+(`pcbcraft-footprint/21`). Format `pcbcraft-footprint/7` and later accept
 any supported mix of holes and optional orientation metadata;
-`pcbcraft-footprint/6` refuses orientation metadata, and formats 8 and 9 must
-match their authored pad-stack fields. An older format must match the authored
-holes. Part documents and
+`pcbcraft-footprint/6` refuses orientation metadata, formats 8 and 9 must
+match their authored pad-stack fields, and only `pcbcraft-footprint/21`
+accepts `assembly_label` (with optional per-layer pad stacks). An older format
+must match the authored holes. Part documents and
 drafts must meet the [native format requirements](part-schema.md#native-format-requirements),
 including the format-specific rules for symbols, ratings and descriptive metadata.
 A part that uses a supported format but has invalid values, such as a description
