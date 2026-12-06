@@ -14,6 +14,7 @@ mod bound;
 pub use bound::{ExternalOutput, PreviewFolder, output_filename};
 pub mod conversion;
 mod folder;
+pub mod in_place;
 pub mod kicad;
 pub mod layout;
 pub mod library;
