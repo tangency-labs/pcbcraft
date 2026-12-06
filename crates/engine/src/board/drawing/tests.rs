@@ -325,7 +325,7 @@ fn curved_drawing_validation_format_clipboard_move_and_fabrication_refusal() {
             json!({"layer":layer,"points":[p(5_000_000, 0),p(0, 5_000_000)],"arcs":[{"edge":0,"center":p(0, 0),"direction":"clockwise","extra":1}],"closed":false}),
             "circular arc edge",
         ),
-        (json!({"layer":layer,"points":[p(0, 0),p(5_000_000, 0)],"closed":true}), "2–256 bounded distinct consecutive points"),
+        (json!({"layer":layer,"points":[p(0, 0),p(5_000_000, 0)],"closed":true}), "3–256 bounded distinct consecutive points"),
     ];
     for (mut params, expected_msg) in bad_cases {
         params["expected_revision"] = json!(s.revision());

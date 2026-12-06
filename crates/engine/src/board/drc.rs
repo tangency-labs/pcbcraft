@@ -203,40 +203,50 @@ fn in_contour(point: Point, contour: &OutlineContour) -> bool {
     if point.x_nm < contour.bounds[0] || point.x_nm > contour.bounds[2] || point.y_nm < contour.bounds[1] || point.y_nm > contour.bounds[3] {
         return false;
     }
-    let (x, y) = (point.x_nm as f64, point.y_nm as f64);
     let mut crossings = 0usize;
-    for edge in &contour.edges {
-        match *edge {
-            ContourEdge::Line(a, b) => {
-                if contour.curved {
-                    if point_on_segment(point, a, b) {
-                        return false;
-                    }
-                    // Use the exact sign of X_intersection - X_query, not a rounded
-                    // intersection coordinate. Keep the historical straight-only path below.
-                    let dx = i128::from(b.x_nm - a.x_nm);
-                    let dy = i128::from(b.y_nm - a.y_nm);
-                    let px = i128::from(point.x_nm - a.x_nm);
-                    let py = i128::from(point.y_nm - a.y_nm);
-                    if (a.y_nm > point.y_nm) != (b.y_nm > point.y_nm) && (dx * py - dy * px).signum() == dy.signum() {
-                        crossings += 1;
-                    }
-                } else {
-                    let (ax, ay, bx, by) = (a.x_nm as f64, a.y_nm as f64, b.x_nm as f64, b.y_nm as f64);
-                    if (ay > y) != (by > y) && x < ax + (y - ay) * (bx - ax) / (by - ay) {
-                        crossings += 1;
-                    }
-                }
-            }
-            ContourEdge::Arc(arc) => {
-                if point_on_arc(point, arc) {
-                    return false;
-                }
-                crossings += arc_horizontal_crossings(point, arc);
-            }
-        }
+    for &edge in &contour.edges {
+        let Some(hits) = contour_edge_crossings(point, edge, contour.curved) else {
+            return false;
+        };
+        crossings += hits;
     }
     crossings % 2 == 1
+}
+
+/// The half-open horizontal ray test shared by eager and stepped straight-outline containment.
+fn ray_crosses(point: Point, a: Point, b: Point) -> bool {
+    let (x, y) = (point.x_nm as f64, point.y_nm as f64);
+    let (ax, ay, bx, by) = (a.x_nm as f64, a.y_nm as f64, b.x_nm as f64, b.y_nm as f64);
+    (ay > y) != (by > y) && x < ax + (y - ay) * (bx - ax) / (by - ay)
+}
+
+/// Horizontal ray crossings of one contour edge to the right of `point`, or `None` when
+/// `point` lies directly on a curved contour's boundary (excluded from the fill).
+fn contour_edge_crossings(point: Point, edge: ContourEdge, curved: bool) -> Option<usize> {
+    match edge {
+        ContourEdge::Line(a, b) => {
+            if curved {
+                if point_on_segment(point, a, b) {
+                    return None;
+                }
+                // Use the exact sign of X_intersection - X_query, not a rounded
+                // intersection coordinate. Keep the historical straight-only path below.
+                let dx = i128::from(b.x_nm - a.x_nm);
+                let dy = i128::from(b.y_nm - a.y_nm);
+                let px = i128::from(point.x_nm - a.x_nm);
+                let py = i128::from(point.y_nm - a.y_nm);
+                Some(usize::from((a.y_nm > point.y_nm) != (b.y_nm > point.y_nm) && (dx * py - dy * px).signum() == dy.signum()))
+            } else {
+                Some(usize::from(ray_crosses(point, a, b)))
+            }
+        }
+        ContourEdge::Arc(arc) => {
+            if point_on_arc(point, arc) {
+                return None;
+            }
+            Some(arc_horizontal_crossings(point, arc))
+        }
+    }
 }
 
 /// The midpoint of two points, as a violation marker.
@@ -869,6 +879,7 @@ impl OutlineContour {
 /// cut-out is board again, as for the 3D board substrate. Each multi-contour component is
 /// recorded in `ambiguous` so DRC reports that nesting among those meeting drawings could not
 /// be resolved.
+#[derive(Default)]
 pub(super) struct Outline {
     /// Whether any outline drawing exists, even one that is not closed.
     pub(super) drawn: bool,
@@ -914,6 +925,16 @@ fn bounds_meet(a: [i64; 4], b: [i64; 4]) -> bool {
     a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3]
 }
 
+/// Whether two contour edges cross, touch or share any boundary point.
+fn contour_edges_meet(u: ContourEdge, v: ContourEdge) -> bool {
+    bounds_meet(u.bounds(), v.bounds())
+        && match (u, v) {
+            (ContourEdge::Line(p, q), ContourEdge::Line(r, s)) => courtyard::segments_meet(p, q, r, s),
+            (ContourEdge::Line(p, q), ContourEdge::Arc(arc)) | (ContourEdge::Arc(arc), ContourEdge::Line(p, q)) => segment_meets_arc(p, q, arc),
+            (ContourEdge::Arc(x), ContourEdge::Arc(y)) => arcs_meet(x, y),
+        }
+}
+
 /// Whether two closed contours cross, touch or share any boundary point. Only edges that reach
 /// the other contour's bounds are compared, so contours far apart, or a small cut-out well
 /// inside the outer contour, cost little.
@@ -922,18 +943,7 @@ fn contours_meet(a: &OutlineContour, b: &OutlineContour) -> bool {
         return false;
     }
     let b_edges: Vec<_> = b.edges.iter().copied().filter(|edge| bounds_meet(edge.bounds(), a.bounds)).collect();
-    a.edges.iter().copied().filter(|edge| bounds_meet(edge.bounds(), b.bounds)).any(|u| {
-        b_edges.iter().any(|&v| {
-            bounds_meet(u.bounds(), v.bounds())
-                && match (u, v) {
-                    (ContourEdge::Line(p, q), ContourEdge::Line(r, s)) => courtyard::segments_meet(p, q, r, s),
-                    (ContourEdge::Line(p, q), ContourEdge::Arc(arc)) | (ContourEdge::Arc(arc), ContourEdge::Line(p, q)) => {
-                        segment_meets_arc(p, q, arc)
-                    }
-                    (ContourEdge::Arc(x), ContourEdge::Arc(y)) => arcs_meet(x, y),
-                }
-        })
-    })
+    a.edges.iter().copied().filter(|edge| bounds_meet(edge.bounds(), b.bounds)).any(|u| b_edges.iter().any(|&v| contour_edges_meet(u, v)))
 }
 
 /// The copper's smallest distance to any outline edge, and whether an edge enters its interior.
@@ -1136,10 +1146,7 @@ impl Outline {
                 let (gap, crosses) = edge.measure(contour);
                 (edge.drawing, gap, crosses)
             })
-            .min_by(|a, b| {
-                let crossing_priority = if outside { std::cmp::Ordering::Equal } else { b.2.cmp(&a.2) };
-                crossing_priority.then_with(|| a.1.total_cmp(&b.1)).then_with(|| a.0.cmp(&b.0))
-            })
+            .min_by(|a, b| edge_order(outside, a, b))
     }
 }
 
@@ -1263,6 +1270,20 @@ pub(crate) mod short_tests;
 
 mod courtyard;
 mod silkscreen;
+/// Crossings take precedence on the board; outside, attribute by distance, then drawing ID.
+fn edge_order(outside: bool, a: &(Uuid, f64, bool), b: &(Uuid, f64, bool)) -> std::cmp::Ordering {
+    let crossing_priority = if outside { std::cmp::Ordering::Equal } else { b.2.cmp(&a.2) };
+    crossing_priority.then_with(|| a.1.total_cmp(&b.1)).then_with(|| a.0.cmp(&b.0))
+}
+
+mod move_edge;
+#[cfg(test)]
+pub(super) use move_edge::EDGE_VISITS;
+pub(super) use move_edge::MoveEdge;
+mod move_outline;
+pub(super) use move_outline::MoveOutline;
+#[cfg(test)]
+pub(super) use move_outline::{RELEASED as MOVE_OUTLINE_RELEASED, STEPS as MOVE_OUTLINE_STEPS};
 
 mod job;
 pub use job::{CheckJob, CheckProgress, CheckSource};

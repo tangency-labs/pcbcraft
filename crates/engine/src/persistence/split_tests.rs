@@ -1805,12 +1805,22 @@ fn metered_board_drawing_checks_select_curved_format_and_short_circuit() {
             "closed": false
         }),
     );
-    let curved_id = s.project().unwrap().board.drawings.as_ref().unwrap().items.last().unwrap().id;
+    let curved_id = s.project().unwrap().board.drawings.as_ref().unwrap().items.iter().find(|item| !item.arcs.is_empty()).unwrap().id;
     for index in 3..5_i64 {
         apply(&mut s, ADD_DRAWING, json!({"layer":outline_layer,"points":straight_points(index),"closed":false}));
     }
 
-    let curved = s.snapshot().unwrap();
+    // Place the curved drawing deterministically at index 2 (after two straight drawings and before two more)
+    // so short-circuiting does not depend on random UUID sort order.
+    let mut curved_ordered = (*s.snapshot().unwrap()).clone();
+    let items = &mut Arc::make_mut(&mut curved_ordered.board).drawings.as_mut().unwrap().items;
+    let curved_pos = items.iter().position(|item| item.id == curved_id).unwrap();
+    let curved_item = items.remove(curved_pos);
+    items.insert(2, curved_item);
+    for (index, item) in items.iter_mut().enumerate() {
+        item.id = uuid::Uuid::from_u128(index as u128 + 1);
+    }
+    let curved = Arc::new(curved_ordered);
     let mut encoder = DocumentsEncoder::new(curved.clone());
     let mut seen_curved = Vec::new();
     let curved_docs = bounded_document_steps("curved drawing check save", 2048, || {
