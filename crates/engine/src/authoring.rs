@@ -1121,6 +1121,50 @@ impl Item {
         Ok(())
     }
 
+    /// Move a symbol draft that its current format refused to the smallest wider format that
+    /// accepts it, such as format 6 for a pin off the 1.27 mm grid or beyond 12.7 mm and format 8
+    /// for geometry beyond 100 mm. `error` is the current format's refusal.
+    ///
+    /// Promotion only widens pin and drawing reach: coincident pins that the current format
+    /// refuses stay refused, even when format 8 (which includes format 7's shared contacts) is
+    /// needed for the reach. Footprints,
+    /// drafts already in format 8 and drafts no wider format accepts keep their format and return
+    /// the refusal of the widest format tried, such as the 500 mm limit.
+    fn promote_symbol_format(&mut self, error: String) -> Result<(), String> {
+        let wider: &[&str] = match (self.kind, self.format.as_str()) {
+            (Kind::Symbol, FORMAT | MULTI_UNIT_FORMAT | PIN_FUNCTION_FORMAT) => &[EXACT_SYMBOL_FORMAT, WIDE_SYMBOL_FORMAT],
+            (Kind::Symbol, EXACT_SYMBOL_FORMAT | SHARED_CONTACT_FORMAT) => &[WIDE_SYMBOL_FORMAT],
+            _ => return Err(error),
+        };
+        let shared_contacts = self.format == SHARED_CONTACT_FORMAT;
+        let original = self.format.clone();
+        let mut refusal = error;
+        for format in wider {
+            self.format = (*format).into();
+            match self.validate() {
+                Ok(()) if shared_contacts || *format != WIDE_SYMBOL_FORMAT => return Ok(()),
+                Ok(()) => match self.shared_pin_position() {
+                    None => return Ok(()),
+                    Some(number) => refusal = format!("pin {number} shares a position with another pin"),
+                },
+                Err(next) => refusal = next,
+            }
+        }
+        self.format = original;
+        Err(refusal)
+    }
+
+    /// The number of the first pin that shares its position with another pin in the same unit.
+    fn shared_pin_position(&self) -> Option<String> {
+        std::iter::once(&self.objects).chain(self.other_units.values()).find_map(|objects| {
+            let mut positions = std::collections::BTreeSet::new();
+            objects.values().find_map(|object| match object {
+                Primitive::Pin { number, at, .. } if !positions.insert((at.x_nm, at.y_nm)) => Some(number.clone()),
+                _ => None,
+            })
+        })
+    }
+
     /// Decode a bounded editor document before opening it; no project or source file is changed.
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() > MAX_BYTES {
@@ -1578,7 +1622,7 @@ impl Session {
                 }
                 next.revision = self.next_content_revision;
                 next.allocation = Allocation { object: cursor - 1, revision: self.next_content_revision };
-                next.validate()?;
+                next.validate().or_else(|error| next.promote_symbol_format(error))?;
                 // Every action that adds courtyard artwork, changes a primitive into courtyard
                 // artwork, or changes a courtyard's stroke must satisfy the minimum courtyard
                 // stroke; geometry-only edits preserve a stroke that was valid when saved. Any
@@ -2028,7 +2072,7 @@ mod tests {
                         name,
                         electrical_type,
                         alternates: Vec::new(),
-                        at: Point { x_nm: 1, y_nm: 0 },
+                        at: Point { x_nm: 500_000_001, y_nm: 0 },
                         appearance: None
                     }
                 }
@@ -2036,6 +2080,63 @@ mod tests {
             .is_err()
         );
         assert!(!s.dirty());
+    }
+    /// Replace pin 1 (object 1) of a new symbol draft with a copy at `at`.
+    fn move_pin(s: &mut Session, at: Point) -> Result<u64, String> {
+        let Primitive::Pin { number, name, electrical_type, alternates, appearance, .. } = s.snapshot().objects[&1].clone() else {
+            panic!("pin expected")
+        };
+        s.execute(
+            s.revision(),
+            Action::Replace { object: 1, primitive: Primitive::Pin { number, name, electrical_type, alternates, at, appearance } },
+        )
+    }
+    /// An edit beyond the format-5 pin grid or reach moves a draft to the smallest format that
+    /// holds it in the same Undo step; symbols that still fit keep their format and bytes.
+    #[test]
+    fn symbol_drafts_move_to_the_smallest_format_that_holds_their_pins() {
+        let mut s = Session::new(Item::new(Kind::Symbol).unwrap(), false).unwrap();
+        let original = s.snapshot().export_native().unwrap().to_string();
+        // Inside 12.7 mm on the grid: no promotion, and undo restores the exact bytes.
+        move_pin(&mut s, Point { x_nm: -5_080_000, y_nm: 12_700_000 }).unwrap();
+        assert_eq!(s.snapshot().format(), FORMAT);
+        assert_eq!(s.snapshot().native().unwrap()["format"], library::SYMBOL_FORMAT_V5);
+        s.execute(s.revision(), Action::Undo).unwrap();
+        assert_eq!(s.snapshot().export_native().unwrap().to_string(), original);
+        // Pin 8 of a seven-pin column at 2.54 mm pitch: format 6 is enough.
+        let pin_8 = Point { x_nm: -5_080_000, y_nm: 15_240_000 };
+        move_pin(&mut s, pin_8).unwrap();
+        assert_eq!(s.snapshot().format(), EXACT_SYMBOL_FORMAT);
+        let exported = library::parse_symbol(&s.snapshot().export_native().unwrap().to_string()).unwrap();
+        assert_eq!(exported.format(), library::SYMBOL_FORMAT_V6);
+        assert_eq!(exported.pins()[0].offset, pin_8);
+        let reopened = Item::decode(&s.snapshot().encode().unwrap()).unwrap();
+        assert_eq!(reopened.encode().unwrap(), s.snapshot().encode().unwrap());
+        // Off the grid within 12.7 mm also needs format 6.
+        s.execute(s.revision(), Action::Undo).unwrap();
+        assert_eq!(s.snapshot().format(), FORMAT);
+        assert_eq!(s.snapshot().export_native().unwrap().to_string(), original);
+        move_pin(&mut s, Point { x_nm: -5_080_001, y_nm: 0 }).unwrap();
+        assert_eq!(s.snapshot().format(), EXACT_SYMBOL_FORMAT);
+        // Beyond 100 mm needs format 8; beyond 500 mm stays refused with the wide limit.
+        move_pin(&mut s, Point { x_nm: -5_080_000, y_nm: 150_000_000 }).unwrap();
+        assert_eq!(s.snapshot().format(), WIDE_SYMBOL_FORMAT);
+        assert_eq!(s.snapshot().native().unwrap()["format"], library::SYMBOL_FORMAT_V8);
+        let revision = s.revision();
+        assert!(move_pin(&mut s, Point { x_nm: -5_080_000, y_nm: 600_000_000 }).unwrap_err().contains("500 mm"));
+        assert_eq!((s.revision(), s.snapshot().format()), (revision, WIDE_SYMBOL_FORMAT));
+        for _ in 0..2 {
+            s.execute(s.revision(), Action::Undo).unwrap();
+        }
+        assert_eq!(s.snapshot().format(), FORMAT);
+        // Promotion never turns coincident pins into a shared contact.
+        assert!(move_pin(&mut s, Point { x_nm: 5_080_000, y_nm: 0 }).unwrap_err().contains("shares a position"));
+        let mut far = Session::new(Item::new(Kind::Symbol).unwrap(), false).unwrap();
+        let rectangle = Primitive::Rectangle { min: Point { x_nm: 0, y_nm: 0 }, max: Point { x_nm: 1_000_000, y_nm: 150_000_000 } };
+        far.execute(0, Action::Replace { object: 2, primitive: rectangle }).unwrap();
+        assert_eq!(far.snapshot().format(), WIDE_SYMBOL_FORMAT);
+        far.execute(far.revision(), Action::Undo).unwrap();
+        assert_eq!(far.snapshot().format(), FORMAT);
     }
     /// Standalone exports use existing schemas and cannot bypass an unrecorded source license.
     #[test]

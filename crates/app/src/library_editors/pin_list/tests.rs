@@ -294,3 +294,25 @@ fn pin_table_offers_lead_style_only_with_a_length() {
     row.length = "2.54".into();
     assert!(row.editable(4) && row.editable(5), "a length gives the pin a lead to style");
 }
+
+/// Issue #1039: seven pins down one side at 2.54 mm pitch put pin 8 at Y 15.24 mm, beyond the
+/// format-5 reach. OK applies them, moving the draft to the exact-coordinate format in the same
+/// Undo step.
+#[test]
+fn pin_table_applies_a_pin_beyond_twelve_point_seven_millimetres() {
+    let (mut app, id) = open_table();
+    let revision = app.library_editors.documents[&id].session.revision();
+    let format = |app: &PcbApp| app.library_editors.documents[&id].session.snapshot().export_native().unwrap()["format"].clone();
+    assert_eq!(format(&app), "pcbcraft-symbol/5");
+    let mut draft = take_draft(&mut app);
+    for _ in 3..=8 {
+        draft.add_row();
+    }
+    assert_eq!((draft.rows[7].number.as_str(), draft.rows[7].y.as_str()), ("8", "15.24"));
+    assert!(app.apply_library_pin_list(&draft).unwrap(), "{:?}", draft.error);
+    assert_eq!(pins(&app, id).len(), 8);
+    assert_eq!(format(&app), "pcbcraft-symbol/6");
+    app.library_editors.edit(id, revision + 1, Action::Undo).unwrap();
+    assert_eq!(pins(&app, id).len(), 2);
+    assert_eq!(format(&app), "pcbcraft-symbol/5");
+}

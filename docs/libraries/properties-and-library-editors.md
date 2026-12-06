@@ -188,9 +188,10 @@ number; in a multi-unit symbol that is a number no unit uses yet. Selected pin n
 remain unchanged so users can name related signals.
 
 Fields accept explicit mm, mil or inch lengths and store integer nanometres.
-Drawing and movement snap to the editor grid; symbol attachment points retain the
-native 1.27 mm grid and ±12.7 mm limit. Non-electrical symbol drawing may extend to
-±100 mm, or ±500 mm in a version-8 definition. Set origin moves the entire definition relative to one selected anchor,
+Drawing and movement snap to the editor grid. A new symbol keeps attachment
+points on the 1.27 mm grid within ±12.7 mm and drawing within ±100 mm. An edit
+beyond that moves the draft to [version 6 or 8](symbol-schema.md) in the same
+Undo step, so pins may reach ±100 mm, or ±500 mm in a version-8 definition. Set origin moves the entire definition relative to one selected anchor,
 subject to the same validation. The origin remains visible on the canvas.
 M starts a move, R/Shift+R rotates, P places a pin/pad, L draws a line, T places
 text, E/double-click opens expanded properties and Escape cancels a gesture.
@@ -234,7 +235,8 @@ leaves documents intact. Browser downloads and native-definition exports do not
 confirm a durable editor save, so they retain the unsaved state.
 
 Export Native Definition writes a new standalone file. Exports and new
-published revisions use [`pcbcraft-symbol/5`](symbol-schema.md) for symbols and
+published revisions use [`pcbcraft-symbol/5`](symbol-schema.md) for symbols, or
+the wider format the draft has moved to or was opened in, and
 [`pcbcraft-footprint/21`](footprint-schema.md) for footprints, including after
 optional records are removed. Older published and project-pinned revisions
 keep their original formats and addresses. Keep the editor item for the symbol's license
